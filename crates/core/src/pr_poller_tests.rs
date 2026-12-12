@@ -1175,3 +1175,545 @@ async fn a_reader_during_a_pause_returns_at_once_with_or_without_cached_state() 
     }
     assert_eq!(fake.reads(), 1, "no poll starts during the pause");
 }
+
+fn settled_review_snapshot(
+    head: &str,
+    armed: bool,
+    verdict: crate::pr::ReviewVerdict,
+    reviewed_head: &str,
+    open_count: usize,
+    comment_body: &str,
+    edited_at: Option<&str>,
+) -> crate::pr::Snapshot {
+    let mut snap = snapshot();
+    snap.url = URL.to_owned();
+    snap.head = head.to_owned();
+    snap.review_decision = "REVIEW_REQUIRED".into();
+    snap.checks = vec![crate::pr::Check {
+        name: "ci".into(),
+        state: crate::pr::CheckState::Passed,
+        link: String::new(),
+        required: true,
+    }];
+    snap.auto_merge = armed.then(|| crate::pr::AutoMerge {
+        enabled_at: "2026-10-20T05:01:00Z".into(),
+        enabled_by: "ada".into(),
+        merge_method: "SQUASH".into(),
+    });
+    snap.comments = vec![crate::pr::Comment {
+        author: "github-actions[bot]".into(),
+        body: comment_body.to_owned(),
+        at: "2026-10-20T05:00:00Z".into(),
+        last_edited_at: edited_at.map(str::to_owned),
+        url: format!("{URL}#issuecomment-1"),
+    }];
+    let review = crate::pr::CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some(reviewed_head.to_owned()),
+        verdict,
+        open_count,
+    };
+    snap.reviewed_head_is_current = review.reviewed_head_is_current(head);
+    snap.comment_review = Some(review);
+    snap
+}
+
+fn reply_snapshot(snap: crate::pr::Snapshot) -> Reply {
+    Arc::new(move |_| {
+        Ok(Fetched {
+            snapshot: snap.clone(),
+            quota: None,
+        })
+    })
+}
+
+/// Reproduces the `#30679`/`#31736` inter-call race where the automated review
+/// comment flips to blocking between `merge_pr` arming auto-merge and the next
+/// `watch_pr` entering its first poll. Must wake in 0s instead of sleeping for
+/// the full 30m (1,800s) timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_pr_catches_comment_verdict_flip_between_merge_pr_and_next_watch() {
+    let head = "d22594bf953132987cd025ed464d70137a0c2eab";
+    let s1_settled = settled_review_snapshot(
+        head,
+        false,
+        crate::pr::ReviewVerdict::Pending,
+        "d22594b",
+        0,
+        "Review in progress",
+        None,
+    );
+    let s2_armed_pending = settled_review_snapshot(
+        head,
+        true,
+        crate::pr::ReviewVerdict::Pending,
+        "d22594b",
+        0,
+        "Review in progress",
+        None,
+    );
+    let s3_armed_blocking = settled_review_snapshot(
+        head,
+        true,
+        crate::pr::ReviewVerdict::Blocking,
+        "d22594b",
+        2,
+        "Found 2 blocking issues",
+        Some("2026-10-20T05:01:02Z"),
+    );
+
+    let fake = Fake::new(
+        vec![
+            reply_snapshot(s1_settled),
+            reply_snapshot(s3_armed_blocking),
+        ],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    let pollers = fake.pollers();
+
+    // 1. watch_pr #1 returns required_checks_settled.
+    let first = pollers
+        .watch_for(
+            Some("thread-a"),
+            "/tmp",
+            URL,
+            &[Event::RequiredChecksSettled],
+            Duration::from_secs(1800),
+            |_| {},
+            |err| panic!("unexpected poll error: {err}"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first["events"],
+        serde_json::json!(["required_checks_settled"])
+    );
+
+    // 2. merge_pr arms auto-merge (returning s2_armed_pending to thread-a).
+    pollers.publish(URL, s2_armed_pending.clone(), Instant::now());
+    pollers.remember_returned("thread-a", URL, Arc::new(s2_armed_pending));
+
+    // 3. Automated review flips to blocking BEFORE watch_pr #2 enters its first poll.
+    let started = Instant::now();
+    let second = pollers
+        .watch_for(
+            Some("thread-a"),
+            "/tmp",
+            URL,
+            &[
+                Event::Closed,
+                Event::CheckFailed,
+                Event::ReviewChanged,
+                Event::NewComments,
+            ],
+            Duration::from_secs(1800),
+            |_| {},
+            |err| panic!("unexpected poll error: {err}"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "watch_pr #2 must wake immediately, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(second["timedOut"], false);
+    assert_eq!(second["elapsedSecs"], 0);
+    assert_eq!(
+        second["events"],
+        serde_json::json!(["review_changed", "new_comments"])
+    );
+    assert!(
+        second["summary"].as_str().unwrap().contains("[edited]"),
+        "summary should highlight the edited comment against merge_pr's snapshot: {}",
+        second["summary"]
+    );
+}
+
+/// Reproduces the variant where the review comment ALREADY flipped to blocking
+/// before `merge_pr` returned its armed snapshot: `watch_pr` wakes immediately
+/// once with `review_changed` (not 1,800s), acknowledges that SHA so a repeat
+/// `watch_pr` on the same SHA does not spin, ignores a stale blocking verdict
+/// after pushing a new SHA, and wakes again if the new SHA also gets blocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn watch_pr_wakes_once_for_already_blocking_armed_pr_and_rearms_on_new_head() {
+    let head1 = "d22594bf953132987cd025ed464d70137a0c2eab";
+    let head2 = "a22594bf953132987cd025ed464d70137a0c2eab";
+    let s1_settled = settled_review_snapshot(
+        head1,
+        false,
+        crate::pr::ReviewVerdict::Pending,
+        "d22594b",
+        0,
+        "Review in progress",
+        None,
+    );
+    let s2_armed_blocking = settled_review_snapshot(
+        head1,
+        true,
+        crate::pr::ReviewVerdict::Blocking,
+        "d22594b",
+        3,
+        "Found 3 blocking issues on d22594b",
+        Some("2026-10-20T05:00:58Z"),
+    );
+    let s3_pushed_stale_comment = settled_review_snapshot(
+        head2,
+        true,
+        crate::pr::ReviewVerdict::Blocking,
+        "d22594b",
+        3,
+        "Found 3 blocking issues on d22594b",
+        Some("2026-10-20T05:00:58Z"),
+    );
+    let s4_head2_blocking = settled_review_snapshot(
+        head2,
+        true,
+        crate::pr::ReviewVerdict::Blocking,
+        "a22594b",
+        1,
+        "Found 1 blocking issue on a22594b",
+        Some("2026-10-20T05:05:00Z"),
+    );
+
+    let fake = Fake::new(
+        vec![
+            reply_snapshot(s1_settled),
+            reply_snapshot(s2_armed_blocking.clone()),
+        ],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    let pollers = fake.pollers();
+    let until = [
+        Event::Closed,
+        Event::CheckFailed,
+        Event::ReviewChanged,
+        Event::NewComments,
+    ];
+
+    // watch_pr #1 returns required_checks_settled.
+    let first = pollers
+        .watch_for(
+            Some("thread-b"),
+            "/tmp",
+            URL,
+            &[Event::RequiredChecksSettled],
+            Duration::from_secs(1800),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first["events"],
+        serde_json::json!(["required_checks_settled"])
+    );
+
+    // Comment flips to blocking BEFORE merge_pr runs; merge_pr returns s2_armed_blocking.
+    pollers.publish(URL, s2_armed_blocking.clone(), Instant::now());
+    pollers.remember_returned("thread-b", URL, Arc::new(s2_armed_blocking.clone()));
+
+    // watch_pr #2 enters with identical s2_armed_blocking: must STILL wake in 0s!
+    let started = Instant::now();
+    let second = pollers
+        .watch_for(
+            Some("thread-b"),
+            "/tmp",
+            URL,
+            &until,
+            Duration::from_secs(1800),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(second["timedOut"], false);
+    assert_eq!(second["elapsedSecs"], 0);
+    assert_eq!(second["events"], serde_json::json!(["review_changed"]));
+
+    // A repeat watch_pr #3 on the exact same head1 with the same blocking review
+    // must NOT spin immediately (head1 was acknowledged).
+    let third = pollers
+        .watch_for(
+            Some("thread-b"),
+            "/tmp",
+            URL,
+            &until,
+            Duration::from_millis(120),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        third["timedOut"], true,
+        "already-acknowledged blocking review at head1 must not spin"
+    );
+
+    // After pushing head2 while the sticky comment still references head1 (stale),
+    // watch_pr must wait for head2's review instead of waking on head1's old comment.
+    *fake.replies.lock() = VecDeque::from([reply_snapshot(s3_pushed_stale_comment)]);
+    let fourth = pollers
+        .watch_for(
+            Some("thread-b"),
+            "/tmp",
+            URL,
+            &until,
+            Duration::from_millis(120),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fourth["timedOut"], true,
+        "stale blocking comment on older head1 must not wake head2"
+    );
+
+    // Once head2 itself receives a blocking verdict (even if pr_status saw it first),
+    // watch_pr wakes immediately for head2.
+    pollers.remember_returned("thread-b", URL, Arc::new(s4_head2_blocking.clone()));
+    *fake.replies.lock() = VecDeque::from([reply_snapshot(s4_head2_blocking)]);
+    let started = Instant::now();
+    let fifth = pollers
+        .watch_for(
+            Some("thread-b"),
+            "/tmp",
+            URL,
+            &until,
+            Duration::from_secs(1800),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(fifth["timedOut"], false);
+    assert_eq!(fifth["events"], serde_json::json!(["review_changed"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caller_baselines_are_isolated_per_thread_and_canonicalized_across_url_case() {
+    let mixed = "https://github.com/Acme/Repo/pull/7";
+    let lower = "https://github.com/acme/repo/pull/7";
+    let head = "d22594bf953132987cd025ed464d70137a0c2eab";
+    let mut before = settled_review_snapshot(
+        head,
+        false,
+        crate::pr::ReviewVerdict::Pending,
+        "d22594b",
+        0,
+        "Initial comment",
+        None,
+    );
+    before.url = mixed.to_owned();
+    let mut after = settled_review_snapshot(
+        head,
+        false,
+        crate::pr::ReviewVerdict::Pending,
+        "d22594b",
+        0,
+        "Edited comment",
+        Some("2026-10-20T05:02:00Z"),
+    );
+    after.url = lower.to_owned();
+
+    let fake = Fake::new(
+        vec![reply_snapshot(after)],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    let pollers = fake.pollers();
+
+    // thread-1 saw `before` under mixed-case URL; thread-2 has never seen this PR.
+    pollers.remember_returned("thread-1", mixed, Arc::new(before));
+
+    // thread-1 watching lower-case URL sees the comment edit immediately.
+    let res1 = pollers
+        .watch_for(
+            Some("thread-1"),
+            "/tmp",
+            lower,
+            &[Event::NewComments],
+            Duration::from_secs(10),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1["events"], serde_json::json!(["new_comments"]));
+
+    // thread-2 has no prior baseline, so `after` is its fresh baseline and it waits.
+    let res2 = pollers
+        .watch_for(
+            Some("thread-2"),
+            "/tmp",
+            lower,
+            &[Event::NewComments],
+            Duration::from_millis(120),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2["timedOut"], true);
+
+    // Purging thread-1 drops its baseline.
+    pollers.forget_caller("thread-1");
+    let res1_after_forget = pollers
+        .watch_for(
+            Some("thread-1"),
+            "/tmp",
+            lower,
+            &[Event::NewComments],
+            Duration::from_millis(120),
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1_after_forget["timedOut"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_head_review_retry_through_pending_wakes_watch_pr_after_acknowledgment() {
+    let head = "d22594bf953132987cd025ed464d70137a0c2eab";
+    for armed in [true, false] {
+        let failed = settled_review_snapshot(
+            head,
+            armed,
+            crate::pr::ReviewVerdict::FailedRun,
+            "d22594b",
+            0,
+            "Review run failed",
+            None,
+        );
+        let pending = settled_review_snapshot(
+            head,
+            armed,
+            crate::pr::ReviewVerdict::Pending,
+            "d22594b",
+            0,
+            "Review retry in progress",
+            Some("2026-10-20T05:02:00Z"),
+        );
+        let failed_again = settled_review_snapshot(
+            head,
+            armed,
+            crate::pr::ReviewVerdict::FailedRun,
+            "d22594b",
+            0,
+            "Review run failed",
+            Some("2026-10-20T05:03:00Z"),
+        );
+
+        let fake = Fake::new(
+            vec![
+                reply_snapshot(pending.clone()),
+                reply_snapshot(failed.clone()),
+                reply_snapshot(failed.clone()),
+                reply_snapshot(pending.clone()),
+                reply_snapshot(failed_again),
+            ],
+            quota(5000, Duration::from_secs(3600)),
+        );
+        let pollers = fake.pollers();
+
+        // First watch observes Pending -> FailedRun and acknowledges FailedRun at `head`.
+        let ack = pollers
+            .watch_for(
+                Some("thread-retry"),
+                "/tmp",
+                URL,
+                &[Event::ReviewChanged],
+                Duration::from_secs(10),
+                |_| {},
+                |err| panic!("unexpected poll error: {err}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["events"], serde_json::json!(["review_changed"]));
+
+        // Second watch (review_changed-only) starts on the same acknowledged FailedRun,
+        // then sees a same-head retry pass through Pending and fail again identically.
+        let retry = pollers
+            .watch_for(
+                Some("thread-retry"),
+                "/tmp",
+                URL,
+                &[Event::ReviewChanged],
+                Duration::from_secs(10),
+                |_| {},
+                |err| panic!("unexpected poll error: {err}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retry["timedOut"], false,
+            "same-head retry through Pending must wake review_changed (armed={armed})"
+        );
+        assert_eq!(retry["events"], serde_json::json!(["review_changed"]));
+    }
+}
+
+/// If a post-merge read contains new feedback alongside an unconfirmed merge
+/// (e.g. de-armed/ejected), `publish` updates the shared cache without advancing
+/// the caller's returned baseline, so the next `watch_pr` still catches the
+/// unseen comment/review transition.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_merge_publish_does_not_advance_caller_baseline() {
+    let head = "d22594bf953132987cd025ed464d70137a0c2eab";
+    let before = settled_review_snapshot(
+        head,
+        false,
+        crate::pr::ReviewVerdict::Pending,
+        "d22594b",
+        0,
+        "Review in progress",
+        None,
+    );
+    let post_merge_failed = settled_review_snapshot(
+        head,
+        false,
+        crate::pr::ReviewVerdict::Blocking,
+        "d22594b",
+        2,
+        "Found 2 blocking issues during failed merge",
+        Some("2026-10-20T05:02:00Z"),
+    );
+
+    let fake = Fake::new(
+        vec![reply_snapshot(post_merge_failed.clone())],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    let pollers = fake.pollers();
+
+    // Caller previously received `before`.
+    pollers.remember_returned("thread-merge-err", URL, Arc::new(before.clone()));
+
+    // `merge_pr` publishes the post-merge read, then `confirm_merge_outcome` fails
+    // (PR is neither merged, queued, nor armed), so `remember_returned` is NOT called.
+    pollers.publish(URL, post_merge_failed.clone(), Instant::now());
+    assert!(
+        crate::workflow::confirm_merge_outcome(&before, &post_merge_failed, false, None).is_err()
+    );
+
+    // Caller's next `watch_pr` still compares against `before` and catches the unseen review!
+    let next = pollers
+        .watch_for(
+            Some("thread-merge-err"),
+            "/tmp",
+            URL,
+            &[Event::ReviewChanged, Event::NewComments],
+            Duration::from_secs(10),
+            |_| {},
+            |err| panic!("unexpected poll error: {err}"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["timedOut"], false);
+    assert_eq!(
+        next["events"],
+        serde_json::json!(["review_changed", "new_comments"])
+    );
+}

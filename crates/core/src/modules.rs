@@ -347,6 +347,16 @@ pub trait ExtensionModule: Send + Sync + 'static {
     /// with a terminal request error, so modules can invalidate cached
     /// provider capability state immediately.
     fn on_model_request_policy_failure(&self, _core: &Core, _provider: &Provider) {}
+
+    /// Optional parser for an automated in-place review comment (such as a
+    /// sticky CI review bot comment) on a pull request. The first registered
+    /// module returning `Some` populates [`crate::pr::Snapshot::comment_review`].
+    fn parse_comment_review(
+        &self,
+        _comments: &[crate::pr::Comment],
+    ) -> Option<crate::pr::CommentReview> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -736,6 +746,14 @@ pub(crate) fn on_model_request_policy_failure(core: &Core, provider: &Provider) 
     for module in registered_modules() {
         module.on_model_request_policy_failure(core, provider);
     }
+}
+
+pub(crate) fn parse_comment_review(
+    comments: &[crate::pr::Comment],
+) -> Option<crate::pr::CommentReview> {
+    registered_modules()
+        .into_iter()
+        .find_map(|module| module.parse_comment_review(comments))
 }
 
 #[cfg(test)]

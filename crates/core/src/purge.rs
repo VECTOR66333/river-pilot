@@ -217,6 +217,7 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
     }
     crate::modules::on_thread_purged(&core.state.root, id)?;
     crate::artifact_shares::on_thread_purged(core, id)?;
+    crate::pr_poller::pollers().forget_caller(id);
     {
         let store = core.state.store.lock();
         crate::store::atomically_conn(&store.conn, "purge_mark", |conn| {

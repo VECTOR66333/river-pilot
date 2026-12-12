@@ -70,17 +70,31 @@ fn create_thread(core: &Core, title: &str, cwd: &Path) -> Result<String> {
     Ok(id)
 }
 
-async fn poll_paused_until(mut pred: impl FnMut() -> bool) -> bool {
-    for i in 0..500 {
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn wait_paused_until(
+    awaited: &str,
+    mut pred: impl FnMut() -> bool,
+    mut observe: impl FnMut() -> String,
+) {
+    let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    let mut yields = 0usize;
+    loop {
         if pred() {
-            return true;
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "timed out after {TEST_WAIT_TIMEOUT:?} waiting for {awaited}; last observed: {}",
+                observe()
+            );
         }
         tokio::task::yield_now().await;
-        if i >= 8 {
+        yields = yields.saturating_add(1);
+        if yields >= 8 {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    pred()
 }
 
 async fn advance_paused(by: Duration) {
@@ -1648,18 +1662,28 @@ async fn github_gist_crash_recovery_pagination_and_uncertain_timeout_grace() -> 
         |r| r.get(0),
     )?;
     // Wait for pass 1 (pre-grace) to scan all 6 pages, persist `zz_orphan_550`, and delete it!
-    assert!(
-        poll_paused_until(|| {
+    wait_paused_until(
+        "pass 1 to scan past 500 gists, persist discovered ID, and delete orphan",
+        || {
             !fake.state.lock().gists.contains_key("zz_orphan_550")
                 && get_share(&core.state.store.lock(), &share_id)
                     .ok()
                     .flatten()
                     .and_then(|r| r.remote_id)
                     .is_some_and(|rid| rid.contains("zz_orphan_550"))
-        })
-        .await,
-        "pass 1 must scan past 500 gists, persist discovered ID, and delete orphan"
-    );
+        },
+        || {
+            let (orphan_present, calls) = {
+                let st = fake.state.lock();
+                (st.gists.contains_key("zz_orphan_550"), st.calls.len())
+            };
+            let share = get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten();
+            format!("orphan_present={orphan_present}, share={share:?}, calls={calls}")
+        },
+    )
+    .await;
     {
         let st = fake.state.lock();
         assert!(
@@ -1684,17 +1708,23 @@ async fn github_gist_crash_recovery_pagination_and_uncertain_timeout_grace() -> 
     // the persisted concrete ID directly with ZERO `/gists?per_page=100` scan!
     fake.state.lock().calls.clear();
     advance_paused(Duration::from_secs(121)).await;
-    let confirmed = poll_paused_until(|| {
-        get_share(&core.state.store.lock(), &share_id)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.state == ShareState::Revoked && !row.upload_uncertain)
-    })
+    wait_paused_until(
+        "post-grace confirmation pass to mark Revoked even with 550 unrelated gists",
+        || {
+            get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.state == ShareState::Revoked && !row.upload_uncertain)
+        },
+        || {
+            let share = get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten();
+            let calls = fake.state.lock().calls.len();
+            format!("share={share:?}, calls={calls}")
+        },
+    )
     .await;
-    assert!(
-        confirmed,
-        "post-grace confirmation pass must succeed and mark Revoked even with 550 unrelated gists"
-    );
     {
         let st = fake.state.lock();
         assert!(
@@ -1738,17 +1768,18 @@ async fn github_gist_crash_recovery_pagination_and_uncertain_timeout_grace() -> 
         [],
         |r| r.get(0),
     )?;
-    assert!(
-        poll_paused_until(|| {
+    wait_paused_until(
+        "pass 1 to complete scanning all 6 pages cleanly when no orphan exists yet",
+        || {
             fake.state
                 .lock()
                 .calls
                 .iter()
                 .any(|c| c.args.iter().any(|a| a.contains("page=6")))
-        })
-        .await,
-        "pass 1 must complete scanning all 6 pages cleanly when no orphan exists yet"
-    );
+        },
+        || format!("calls={}", fake.state.lock().calls.len()),
+    )
+    .await;
     let compact2: String = share_id2
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1766,17 +1797,26 @@ async fn github_gist_crash_recovery_pagination_and_uncertain_timeout_grace() -> 
         },
     );
     advance_paused(Duration::from_secs(121)).await;
-    let confirmed2 = poll_paused_until(|| {
-        get_share(&core.state.store.lock(), &share_id2)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.state == ShareState::Revoked && !row.upload_uncertain)
-    })
+    wait_paused_until(
+        "post-grace scan to delete late-arriving gist past 500 gists",
+        || {
+            get_share(&core.state.store.lock(), &share_id2)
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.state == ShareState::Revoked && !row.upload_uncertain)
+        },
+        || {
+            let (late_present, calls) = {
+                let st = fake.state.lock();
+                (st.gists.contains_key("zz_late_2"), st.calls.len())
+            };
+            let share = get_share(&core.state.store.lock(), &share_id2)
+                .ok()
+                .flatten();
+            format!("share={share:?}, late_present={late_present}, calls={calls}")
+        },
+    )
     .await;
-    assert!(
-        confirmed2,
-        "post-grace scan must delete late-arriving gist past 500 gists"
-    );
     assert!(!fake.state.lock().gists.contains_key("zz_late_2"));
 
     core.state.agent.shutdown();

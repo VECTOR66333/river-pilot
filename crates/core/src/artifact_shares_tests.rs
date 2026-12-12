@@ -8548,18 +8548,24 @@ impl ShareProvider for GraceTestProvider {
 
 /// Yields to the paused current-thread Tokio scheduler until `pred` becomes true
 /// without touching Tokio's virtual timer wheel (`tokio::time::sleep` would
-/// auto-advance paused virtual time).
+/// auto-advance paused virtual time), bounded by a 30 s real-time deadline.
 async fn poll_paused_until(mut pred: impl FnMut() -> bool) -> bool {
-    for i in 0..500 {
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let until = std::time::Instant::now() + DEADLINE;
+    let mut yields = 0usize;
+    loop {
         if pred() {
             return true;
         }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
         tokio::task::yield_now().await;
-        if i >= 20 {
-            std::thread::sleep(Duration::from_millis(1));
+        yields = yields.saturating_add(1);
+        if yields >= 20 {
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
-    pred()
 }
 
 /// Lets spawned workers park in their grace timer, then advances paused Tokio time by `by`.

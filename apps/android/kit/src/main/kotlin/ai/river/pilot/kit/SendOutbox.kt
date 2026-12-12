@@ -66,6 +66,11 @@ internal class SendOutbox(
         }
     }
 
+    /** Ensures saved outbox entries have loaded, retrying after any startup read failure. */
+    suspend fun ensureLoaded() {
+        writes.withLock { load() }
+    }
+
     /** Called under writes so an unreadable outbox can never be overwritten by a new send. */
     private suspend fun load() {
         if (loaded) return

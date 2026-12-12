@@ -44,6 +44,17 @@ class QuestionDrafts(
         item: Item,
     ) = DraftKey(host, item.threadId, item.id)
 
+    /** Whether [thread] has any unfinished or in-flight question answer draft on this device. */
+    fun hasDraft(thread: ThreadKey): Boolean =
+        flow.value.any { (key, draft) ->
+            key.host == thread.host &&
+                key.thread == thread.thread &&
+                (draft.sending ||
+                    draft.answers.values.any { answer ->
+                        answer.text.isNotBlank() || answer.selected.isNotEmpty() || answer.skipped == true
+                    })
+        }
+
     /** Drops the drafts of requests a loaded snapshot no longer lists as pending: answered, dismissed or deleted. */
     private fun prune(hosts: List<HostState>) {
         val snapshots = hosts.mapNotNull { host -> host.snapshot?.let { host.id to it } }.toMap()

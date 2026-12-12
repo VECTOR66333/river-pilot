@@ -3489,6 +3489,9 @@ async fn execute_inner(
             if current.note.is_none() {
                 record_pr(core, id, current.snapshot.record())?;
             }
+            if agent {
+                crate::pr_poller::pollers().remember_returned(id, &url, current.snapshot.clone());
+            }
             json!({"summary": current.summary(), "pr": current.snapshot.as_ref()})
         }
         "watch_pr" => {
@@ -3507,7 +3510,8 @@ async fn execute_inner(
             let minutes = input["timeout_minutes"].as_u64().unwrap_or(30).min(360);
             let owner = id.to_owned();
             crate::pr_poller::pollers()
-                .watch(
+                .watch_for(
+                    agent.then_some(id),
                     &cwd,
                     &url,
                     &until,
@@ -3581,20 +3585,10 @@ async fn execute_inner(
             crate::pr_poller::pollers().publish(&url, merged.clone(), read_at);
             let outcome = confirm_merge_outcome(&snapshot, &merged, queued, committed_mutation)?;
             record_pr(core, id, merged.record())?;
-            let (journal, note) = match outcome {
-                MergeOutcome::Merged => (format!("Merged {url}"), None),
-                MergeOutcome::Queued => (
-                    format!("Queued {url} on the merge queue"),
-                    Some(
-                        "Queued on the merge queue; GitHub merges it and deletes the branch once the queue's checks pass. Call watch_pr with until closed, check_failed, review_changed, and new_comments, and act on each result until it closes.",
-                    ),
-                ),
-                MergeOutcome::Armed => (
-                    format!("Armed auto-merge on {url}"),
-                    Some(
-                        "Auto-merge armed: GitHub merges it, or adds it to the merge queue, once its required checks and reviews pass, and later pushes keep it armed. It no longer awaits the user's merge. Call watch_pr with until closed, check_failed, review_changed, and new_comments, and act on each result until it closes.",
-                    ),
-                ),
+            let journal = match outcome {
+                MergeOutcome::Merged => format!("Merged {url}"),
+                MergeOutcome::Queued => format!("Queued {url} on the merge queue"),
+                MergeOutcome::Armed => format!("Armed auto-merge on {url}"),
             };
             if step != MergeStep::Report(outcome) {
                 state.store.lock().with_journal_actor(actor, |store| {
@@ -3606,10 +3600,14 @@ async fn execute_inner(
                     )
                 })?;
             }
-            let summary = match note {
-                Some(note) => format!("{note}\n{}", merged.summary(None)),
-                None => merged.summary(None),
-            };
+            let summary = merge_summary(outcome, &merged);
+            if agent {
+                crate::pr_poller::pollers().remember_returned(
+                    id,
+                    &url,
+                    std::sync::Arc::new(merged.clone()),
+                );
+            }
             json!({"outcome": outcome, "summary": summary, "pr": merged})
         }
         "discover_prs" => {
@@ -5255,6 +5253,43 @@ pub(crate) enum MergeStep {
     Merge,
     /// Waiting on required checks or reviews: arm GitHub auto-merge.
     Arm,
+}
+
+/// Formats the human- and agent-readable summary returned by `merge_pr`.
+/// For `MergeOutcome::Armed`, surfaces `reviewDecision` and the current review
+/// verdict immediately so callers notice when a blocking review already holds.
+pub(crate) fn merge_summary(outcome: MergeOutcome, merged: &crate::pr::Snapshot) -> String {
+    let note = match outcome {
+        MergeOutcome::Merged => None,
+        MergeOutcome::Queued => Some(
+            "Queued on the merge queue; GitHub merges it and deletes the branch once the queue's checks pass. Call watch_pr with until closed, check_failed, review_changed, and new_comments, and act on each result until it closes."
+                .to_owned(),
+        ),
+        MergeOutcome::Armed => {
+            let review_decision = if merged.review_decision.is_empty() {
+                "none"
+            } else {
+                merged.review_decision.as_str()
+            };
+            let verdict = merged.current_review_verdict_label();
+            let mut text = format!(
+                "Auto-merge armed (reviewDecision: {review_decision}; review verdict: {verdict}): GitHub merges it, or adds it to the merge queue, once its required checks and reviews pass, and later pushes keep it armed. It no longer awaits the user's merge."
+            );
+            if merged.has_blocking_review_on_head() {
+                text.push_str(
+                    " Note: the current head already carries a blocking review/verdict; inspect and address it before waiting on merge.",
+                );
+            }
+            text.push_str(
+                " Call watch_pr with until closed, check_failed, review_changed, and new_comments, and act on each result until it closes.",
+            );
+            Some(text)
+        }
+    };
+    match note {
+        Some(note) => format!("{note}\n{}", merged.summary(None)),
+        None => merged.summary(None),
+    }
 }
 
 /// What `merge_pr` does with the PR in `snapshot`. GitHub's rules decide

@@ -7,13 +7,17 @@ import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.PlacementConfirmation
 import ai.river.pilot.kit.ThreadGrouping
+import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.WarpSection
 import ai.river.pilot.kit.mark
+import ai.river.pilot.kit.placementActions
+import ai.river.pilot.kit.placementConfirmation
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -51,7 +55,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -60,6 +66,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -115,6 +122,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -255,7 +263,15 @@ internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) ->
 }
 
 @Composable
-fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRow>, waitingCount: Int, bottomClearance: Dp, onHeaderScrolled: (Boolean) -> Unit) {
+fun ThreadListScreen(
+    model: AppModel,
+    placement: Placement,
+    fleet: List<ThreadRow>,
+    waitingCount: Int,
+    bottomClearance: Dp,
+    notices: SnackbarHostState? = null,
+    onHeaderScrolled: (Boolean) -> Unit,
+) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val selected = model.orderingHost
@@ -276,6 +292,7 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
     val chief = remember(fleet, selected, preferredHostId) { ThreadTriage.chief(fleet, if (unified) preferredHostId else host?.id) }
     val needsOnly = model.sidebarNeedsYou
     var arrangingHostId by rememberSaveable(selected, placement) { mutableStateOf<String?>(null) }
+    var confirmingMove by remember(selected, placement) { mutableStateOf<Pair<String, PlacementConfirmation>?>(null) }
     val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
     var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
     val folds = remember(sections, needsOnly, expandedVersion) {
@@ -285,6 +302,7 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val owners = remember(hosts) { hosts.associateBy { it.id } }
+    val fullRowIds = remember(hosts) { hosts.associate { h -> h.id to h.snapshot?.threads.orEmpty().mapTo(HashSet()) { it.id } } }
     val scope = rememberCoroutineScope()
     val counts = remember(sections) { sections.flatMap { it.rows }.groupingBy { it.overviewState }.eachCount() }
     val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
@@ -356,13 +374,41 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
                         val row = member.row
                         val owner = owners[row.hostId]
                         val online = owner != null && isHostConnected(owner, connection, hostConnections, pairingStatuses)
+                        // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
+                        // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
+                        // can never bypass confirmation or pin rules.
+                        val hasFullRow = row.thread.id in fullRowIds[row.hostId].orEmpty()
+                        val canEditPlacement = online && hasFullRow && owner?.snapshot?.capabilities?.placementEdits == true
                         SectionSurface(
                             section.color, first = !project && index == 0,
                             last = index == fold.members.lastIndex && fold.quiet == 0,
                             dividerStart = rowTextInset + threadIndent(member.depth),
                         ) {
-                            ThreadRowView(row, member.depth, showHost, online, onOpen = { model.open(row.key) },
-                                onAction = { action -> scope.launch { model.store.act(row.hostId, action) } })
+                            ThreadRowView(
+                                row = row,
+                                depth = member.depth,
+                                showHost = showHost,
+                                online = online,
+                                canEditPlacement = canEditPlacement,
+                                onOpen = { model.open(row.key) },
+                                onAction = { action -> scope.launch { model.store.act(row.hostId, action) } },
+                                onSetPlacement = { target ->
+                                    val confirm = placementConfirmation(row.thread, target, hosts, row.hostId)
+                                    if (confirm != null) {
+                                        confirmingMove = row.hostId to confirm
+                                    } else {
+                                        scope.launch {
+                                            try {
+                                                model.store.performAction(row.hostId, Action.SetPlacement(row.thread.id, target))
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (failure: Exception) {
+                                                notices?.showSnackbar(failure.message ?: "Could not update thread placement.")
+                                            }
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                     if (fold.quiet > 0) item(key = "fold/${section.id}") {
@@ -381,6 +427,29 @@ fun ThreadListScreen(model: AppModel, placement: Placement, fleet: List<ThreadRo
             val hostSections = remember(hosts, targetHostId, placement, pairedNames) { ThreadTriage.sections(hosts, targetHostId, placement, pairedHostNames = pairedNames) }
             ArrangeWarpsSheet(model, targetHostId, placement, hostSections, onClose = { arrangingHostId = null })
         }
+    }
+    confirmingMove?.let { (hostId, confirmation) ->
+        PlacementConfirmDialog(
+            confirmation = confirmation,
+            onDismiss = { confirmingMove = null },
+            onConfirm = {
+                if (confirmation.target == Placement.Retired) {
+                    val rootKey = ThreadKey(hostId, confirmation.thread.id)
+                    if (model.hasUnsentWork(listOf(rootKey))) {
+                        throw IllegalStateException(
+                            "This thread has an unsent message or draft. Send, copy, or clear it before retiring the thread."
+                        )
+                    }
+                    val descendants = confirmation.familyKeys - rootKey
+                    if (descendants.isNotEmpty() && model.hasUnsentWork(descendants)) {
+                        throw IllegalStateException(
+                            "A subthread has an unsent message or draft. Send, copy, or clear it before retiring this thread."
+                        )
+                    }
+                }
+                model.store.performAction(hostId, Action.SetPlacement(confirmation.thread.id, confirmation.target))
+            },
+        )
     }
 }
 
@@ -477,9 +546,133 @@ private fun ProjectCounts(counts: Map<OverviewState, Int>, modifier: Modifier = 
     }
 }
 
+private fun placementLabel(target: Placement): String = when (target) {
+    Placement.Active -> "Move to Active"
+    Placement.Backlog -> "Move to Backlog"
+    Placement.Retired -> "Retire"
+}
+
+@Composable
+internal fun PlacementConfirmDialog(
+    confirmation: PlacementConfirmation,
+    onDismiss: () -> Unit,
+    onConfirm: suspend () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var moving by remember(confirmation) { mutableStateOf(false) }
+    var refusal by remember(confirmation) { mutableStateOf<String?>(null) }
+    val verb = placementLabel(confirmation.target)
+    val busyVerb = if (confirmation.target == Placement.Retired) "Retiring…" else "Moving…"
+    val title = confirmation.thread.title.ifEmpty { "Untitled" }
+    val effect =
+        if (confirmation.target == Placement.Retired) {
+            "Persistence turns off, so it stops waking itself."
+        } else {
+            "It keeps waking itself. To stop that, use Stop persisting."
+        }
+    val subthreads = confirmation.subthreads
+    val subthreadNote =
+        if (subthreads.isEmpty()) {
+            null
+        } else {
+            val one = subthreads.size == 1
+            val prefix =
+                if (confirmation.target == Placement.Backlog) {
+                    if (one) "Its persistent subthread moves with it and keeps waking itself"
+                    else "${subthreads.size} persistent subthreads move with it and keep waking themselves"
+                } else {
+                    if (one) "Its persistent subthread retires with it"
+                    else "${subthreads.size} persistent subthreads retire with it"
+                }
+            "$prefix: ${subthreads.joinToString(", ")}"
+        }
+    val unknownSubthreads = confirmation.unknownSubthreads
+    val unknownNote =
+        if (unknownSubthreads.isEmpty()) {
+            null
+        } else {
+            val one = unknownSubthreads.size == 1
+            val prefix =
+                if (confirmation.target == Placement.Backlog) {
+                    if (one) "Subthread persistence on another computer couldn’t be checked; if persistent it keeps waking itself"
+                    else "Persistence for ${unknownSubthreads.size} subthreads on another computer couldn’t be checked; persistent ones keep waking themselves"
+                } else {
+                    if (one) "Subthread persistence on another computer couldn’t be checked; retiring turns persistence off"
+                    else "Persistence for ${unknownSubthreads.size} subthreads on another computer couldn’t be checked; retiring turns persistence off"
+                }
+            "$prefix: ${unknownSubthreads.joinToString(", ")}"
+        }
+    AlertDialog(
+        onDismissRequest = { if (!moving) onDismiss() },
+        title = { Text("$verb $title?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (confirmation.target == Placement.Retired) {
+                    Text("It leaves this list. You can restore it from the desktop.")
+                }
+                if (confirmation.thread.isPersistent) Text(effect)
+                if (subthreadNote != null) Text(subthreadNote)
+                if (unknownNote != null) Text(unknownNote)
+                refusal?.let { message ->
+                    Text(
+                        message,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("placement-confirm-error").semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !moving,
+                colors =
+                    if (confirmation.target == Placement.Retired) {
+                        ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                    } else {
+                        ButtonDefaults.textButtonColors()
+                    },
+                onClick = {
+                    moving = true
+                    refusal = null
+                    scope.launch {
+                        try {
+                            onConfirm()
+                            onDismiss()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            refusal = failure.message ?: "Could not update thread placement."
+                            moving = false
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("placement-confirm-accept"),
+            ) {
+                Text(if (moving) busyVerb else verb)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !moving,
+                onClick = onDismiss,
+                modifier = Modifier.testTag("placement-confirm-cancel"),
+            ) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        },
+    )
+}
+
 @Composable
 internal fun ThreadRowView(
-    row: ThreadRow, depth: Int, showHost: Boolean, online: Boolean, onOpen: () -> Unit, onAction: (Action) -> Unit,
+    row: ThreadRow,
+    depth: Int,
+    showHost: Boolean,
+    online: Boolean,
+    onOpen: () -> Unit,
+    onAction: (Action) -> Unit,
+    canEditPlacement: Boolean = false,
+    onSetPlacement: ((Placement) -> Unit)? = null,
 ) {
     val thread = row.thread
     var menu by remember(row.key, online) { mutableStateOf(false) }
@@ -494,9 +687,17 @@ internal fun ThreadRowView(
         closeActions()
         onAction(action)
     }
+    fun choosePlacement(target: Placement) {
+        menu = false
+        closeActions()
+        onSetPlacement?.invoke(target)
+    }
     val readLabel = if (thread.unread) "Mark as read" else "Mark as unread"
     val changeRead = { perform(Action.SetUnread(thread.id, !thread.unread)) }
     val stop = { perform(Action.Stop(thread.id)) }
+    val moves = remember(thread, canEditPlacement, onSetPlacement != null) {
+        if (onSetPlacement == null) emptyList() else placementActions(thread, canEditPlacement)
+    }
     val indent = threadIndent(depth)
     val windowWidth = LocalWindowInfo.current.containerSize.width
     val inlineTime = with(LocalDensity.current) { windowWidth.toDp() - indent >= 300.dp && fontScale <= 1.3f }
@@ -527,6 +728,9 @@ internal fun ThreadRowView(
                     if (online) customActions = buildList {
                         add(CustomAccessibilityAction(readLabel) { changeRead(); true })
                         if (thread.isRunning) add(CustomAccessibilityAction("Stop") { stop(); true })
+                        for (move in moves) {
+                            if (move.enabled) add(CustomAccessibilityAction(placementLabel(move.placement)) { choosePlacement(move.placement); true })
+                        }
                     }
                 }.heightIn(min = if (detail.isEmpty()) RiverPilotMetrics.touchTarget else 67.dp)
                 .padding(start = listInset + indent, end = listInset, top = 12.dp, bottom = 12.dp),
@@ -548,6 +752,13 @@ internal fun ThreadRowView(
         DropdownMenu(expanded = menu && online, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(readLabel) }, onClick = changeRead)
             if (thread.isRunning) DropdownMenuItem(text = { Text("Stop") }, onClick = stop)
+            for (move in moves) {
+                DropdownMenuItem(
+                    text = { Text(placementLabel(move.placement)) },
+                    enabled = move.enabled,
+                    onClick = { choosePlacement(move.placement) },
+                )
+            }
         }
     }
 }

@@ -75,8 +75,9 @@ abstract class RiverPilotJourneyBase {
         owner: LifecycleOwner? = null,
         commands: Boolean = false,
         steers: Boolean = true,
+        placementEdits: Boolean = true,
     ) {
-        host = MobileFixtureHost(newThreads, followUpQuestion, commands, steers)
+        host = MobileFixtureHost(newThreads, followUpQuestion, commands, steers, placementEdits)
         val url = "wss://127.0.0.1/client"
         relay =
             RelayClient(url, { host }, Dispatchers.Default.limitedParallelism(1))
@@ -252,6 +253,7 @@ class MobileFixtureHost(
     followUpQuestion: String?,
     private val commands: Boolean = false,
     private val steers: Boolean = true,
+    private val placementEdits: Boolean = true,
 ) : WebSocketConnection {
     private fun fixture(name: String): JsonObject =
         RiverPilotJson.parseToJsonElement(
@@ -272,8 +274,21 @@ class MobileFixtureHost(
 
     /** Every action a test's taps sent, as the host would parse it. */
     val actions = LinkedBlockingQueue<JsonObject>()
+    /** Every `(hostId, action)` sent via `act`, so multi-host tests can verify routing. */
+    val actionCalls = LinkedBlockingQueue<Pair<String, JsonObject>>()
+    /** Optional per-host snapshot transform `(hostId, baseSnapshot) -> snapshot`. */
+    @Volatile var snapshotOverride: ((String, JsonObject) -> JsonObject)? = null
     val imageReads = LinkedBlockingQueue<JsonObject>()
     val bodyReads = LinkedBlockingQueue<JsonObject>()
+
+    fun publishThread(threadId: String, thread: JsonObject) =
+        publish(
+            buildJsonObject {
+                put("kind", "thread")
+                put("threadId", threadId)
+                put("thread", thread)
+            }
+        )
 
     fun publishToolHeader(item: ai.river.pilot.kit.Item) =
         publish(
@@ -328,6 +343,7 @@ class MobileFixtureHost(
     private val macs = fixture("relay_hosts.json").getValue("hosts").jsonArray
     private val mac = macs.first()
     val id = mac.jsonObject.getValue("id").jsonPrimitive.content
+    val secondHost = macs[1].jsonObject.getValue("id").jsonPrimitive.content
     @Volatile
     private var snapshot =
         fixture("result_snapshot.json").getValue("result").jsonObject.let { original ->
@@ -647,7 +663,10 @@ class MobileFixtureHost(
 
     private fun snapshotResult(): JsonObject {
         val supported = snapshot.getValue("capabilities").jsonObject - "turns" - "items"
-        val capabilities = (if (commands) supported else supported - "commands").let { if (steers) it else it - "steers" }
+        val capabilities =
+            (if (commands) supported else supported - "commands")
+                .let { if (steers) it else it - "steers" }
+                .let { if (placementEdits) it else it - "placementEdits" }
         val titles =
             retiredTitle
                 ?.let { (id, title) ->
@@ -739,9 +758,9 @@ class MobileFixtureHost(
         val result: JsonElement =
             when (frame.getValue("call").jsonPrimitive.content) {
                 "snapshot" -> {
-                    if (holdSecondSnapshot && frame.getValue("host").jsonPrimitive.content != id)
-                        return
-                    if (frame.getValue("host").jsonPrimitive.content == id) {
+                    val targetHost = frame.getValue("host").jsonPrimitive.content
+                    if (holdSecondSnapshot && targetHost != id) return
+                    if (targetHost == id) {
                         synchronized(heldSnapshots) {
                             snapshotReads++
                             if (holdSnapshots) {
@@ -750,7 +769,8 @@ class MobileFixtureHost(
                             }
                         }
                     }
-                    snapshotResult()
+                    val base = snapshotResult()
+                    snapshotOverride?.invoke(targetHost, base) ?: base
                 }
                 "transcript_page" -> {
                     val page =
@@ -854,8 +874,10 @@ class MobileFixtureHost(
                     }
                 }
                 "act" -> {
+                    val targetHost = frame.getValue("host").jsonPrimitive.content
                     val action = args.getValue("action").jsonObject
                     actions.add(action)
+                    actionCalls.add(targetHost to action)
                     val name = action.getValue("action").jsonPrimitive.content
                     // What the host does about each, so the phone follows its events and not its
                     // own tap.

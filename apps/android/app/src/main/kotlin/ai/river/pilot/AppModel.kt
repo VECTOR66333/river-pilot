@@ -1035,6 +1035,27 @@ class AppModel(
 
     internal fun messageDraft(key: ThreadKey?, queuedMessage: String? = null) = messageDrafts.editor(key, queuedMessage)
 
+    /**
+     * Whether this device holds any unsent outbox message or local composer/queued-edit draft for
+     * any thread in [keys], matching desktop's guard before retiring a thread (`App.tsx`). Retries
+     * outbox loading if startup restore failed, propagating I/O failures so Retire never proceeds
+     * without confirming saved outbox state.
+     */
+    internal suspend fun hasUnsentWork(keys: Collection<ThreadKey>): Boolean {
+        store.ensureOutboxLoaded()
+        val pending = store.pending.value
+        for (key in keys) {
+            if (pending[key].orEmpty().isNotEmpty()) return true
+            if (drafts.hasDraft(key)) return true
+            val queuedIds =
+                store.host(key.host)?.snapshot?.queued.orEmpty()
+                    .filter { it.threadId == key.thread }
+                    .map { it.id }
+            if (messageDrafts.hasUnsentDraft(key, queuedIds)) return true
+        }
+        return false
+    }
+
     fun open(key: ThreadKey) {
         if (route != key) paths[selectedTab] = paths[selectedTab].orEmpty() + key
         showSettings = false

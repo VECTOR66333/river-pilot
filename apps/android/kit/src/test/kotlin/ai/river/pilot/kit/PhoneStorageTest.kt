@@ -195,6 +195,33 @@ class PhoneStorageTest {
     }
 
     @Test
+    fun ensureOutboxLoadedThrowsWhileUnreadableAndRestoresOnceReadable() = runTest {
+        val directory = temporary.newFolder()
+        val storage = PhoneStorage(directory, "wss://relay.test/client")
+        val first = PendingSend(item("old", kind = ItemKind.User, thread = key.thread), commandId = "original", queuedAt = 0L)
+        storage.writeOutbox(listOf(PhoneStorage.Envelope(key.host, first)))
+        val file = directory.walkTopDown().single { it.name == "outbox.json" }
+        val original = file.resolveSibling("original")
+        assertTrue(file.renameTo(original))
+        assertTrue(file.mkdir())
+
+        val harness = Harness(this, storageDirectory = directory)
+        harness.store.start()
+        runCurrent()
+        assertTrue(harness.store.pending.value.isEmpty())
+
+        // While outbox storage is unreadable, ensureOutboxLoaded throws rather than reporting empty.
+        kotlin.test.assertFailsWith<Exception> { harness.store.ensureOutboxLoaded() }
+
+        // Once readable again, ensureOutboxLoaded restores the saved send into pending.
+        assertTrue(file.delete())
+        assertTrue(original.renameTo(file))
+        harness.store.ensureOutboxLoaded()
+        runCurrent()
+        assertEquals(listOf("old"), harness.store.pending.value.getValue(key).map { it.id })
+    }
+
+    @Test
     fun localReceiptArrivesOnceTheCommandIsOnDiskWhileHostAcknowledgementIsPending() = runTest {
         val directory = temporary.newFolder()
         val harness = Harness(this, storageDirectory = directory, responder = responder { null })

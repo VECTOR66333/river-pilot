@@ -20,8 +20,8 @@ use crate::{
     store::Store,
     workflow::{
         MergeOutcome, MergeStep, STARTED, begin_binding, bind_existing_workspace, create_worktree,
-        finish_setup, inspect_workspace, merge_outcome, merge_step, merge_with, quick_workspace,
-        refresh_created_workspace, restart_setup, run_within, setup_worktree,
+        finish_setup, inspect_workspace, merge_outcome, merge_step, merge_summary, merge_with,
+        quick_workspace, refresh_created_workspace, restart_setup, run_within, setup_worktree,
     },
 };
 
@@ -2943,6 +2943,58 @@ fn a_pr_closed_or_ejected_after_queuing_is_not_reported_queued() -> Result<()> {
         MergeOutcome::Queued
     );
     Ok(())
+}
+
+#[test]
+fn armed_merge_summary_surfaces_review_decision_and_current_review_verdict() {
+    let mut blocked = merge_snapshot("BLOCKED");
+    blocked.head = "d22594bf953132987cd025ed464d70137a0c2eab".into();
+    blocked.review_decision = "REVIEW_REQUIRED".into();
+    blocked.auto_merge = armed();
+    blocked.comment_review = Some(crate::pr::CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some("d22594b".into()),
+        verdict: crate::pr::ReviewVerdict::Blocking,
+        open_count: 3,
+    });
+    blocked.reviewed_head_is_current = true;
+
+    let summary = merge_summary(MergeOutcome::Armed, &blocked);
+    assert!(
+        summary.contains("reviewDecision: REVIEW_REQUIRED"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains(
+            "review verdict: CI review blocking on d22594b (current head, 3 open issues)"
+        ),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("current head already carries a blocking review/verdict"),
+        "{summary}"
+    );
+
+    let mut pending = blocked.clone();
+    pending.comment_review = Some(crate::pr::CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some("d22594b".into()),
+        verdict: crate::pr::ReviewVerdict::Pending,
+        open_count: 0,
+    });
+    let pending_summary = merge_summary(MergeOutcome::Armed, &pending);
+    assert!(
+        pending_summary.contains("reviewDecision: REVIEW_REQUIRED"),
+        "{pending_summary}"
+    );
+    assert!(
+        pending_summary.contains("review verdict: CI review pending on d22594b (current head)"),
+        "{pending_summary}"
+    );
+    assert!(
+        !pending_summary.contains("already carries a blocking review/verdict"),
+        "{pending_summary}"
+    );
 }
 
 #[test]

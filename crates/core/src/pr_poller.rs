@@ -179,6 +179,23 @@ pub struct Pollers {
 /// observations instead of hitting GitHub again.
 const CACHE_CAP: usize = 512;
 
+/// Maximum per-`(thread_id, canonical_pr_url)` caller baselines retained for
+/// inter-call `watch_pr` transition detection.
+const CALLER_STATE_CAP: usize = 1024;
+
+#[derive(Clone)]
+struct CallerState {
+    /// Last PR snapshot returned to this caller by `watch_pr`, `pr_status`,
+    /// or `merge_pr`.
+    last_returned: Arc<Snapshot>,
+    /// Commit SHA where `watch_pr` already delivered a `review_changed` wake
+    /// for a blocking review on head, preventing repeat immediate wakes on the
+    /// same unchanged SHA.
+    acknowledged_blocking_head: Option<String>,
+    /// Last access time for bounded eviction.
+    touched: Instant,
+}
+
 #[derive(Clone)]
 struct Cached {
     snapshot: Option<Arc<Snapshot>>,
@@ -197,6 +214,7 @@ struct Cached {
 struct Shared {
     entries: HashMap<String, Entry>,
     cache: HashMap<String, Cached>,
+    caller_states: HashMap<(String, String), CallerState>,
     ticking: bool,
     quota: Option<Quota>,
     generations: u64,
@@ -372,6 +390,81 @@ impl Pollers {
         self.current(cwd, url, max_age).await?.fresh()
     }
 
+    /// Records the latest PR snapshot returned to `caller` (from `pr_status`
+    /// or `merge_pr`) so the caller's next `watch_pr` evaluates transitions
+    /// against it instead of losing changes that landed between calls.
+    pub fn remember_returned(&self, caller: &str, url: &str, snapshot: Arc<Snapshot>) {
+        let mut shared = self.shared.lock();
+        let key = (caller.to_owned(), cache_key(url));
+        let now = Instant::now();
+        let acknowledged_blocking_head = if snapshot.has_blocking_review_on_head() {
+            shared
+                .caller_states
+                .get(&key)
+                .and_then(|existing| existing.acknowledged_blocking_head.clone())
+                .filter(|head| head == &snapshot.head)
+        } else {
+            None
+        };
+        caller_state_evict_if_full(&mut shared.caller_states, &key);
+        shared.caller_states.insert(
+            key,
+            CallerState {
+                last_returned: snapshot,
+                acknowledged_blocking_head,
+                touched: now,
+            },
+        );
+    }
+
+    /// Drops all remembered PR caller baselines for a purged thread.
+    pub fn forget_caller(&self, caller: &str) {
+        self.shared
+            .lock()
+            .caller_states
+            .retain(|(thread_id, _), _| thread_id != caller);
+    }
+
+    fn caller_state(&self, caller: &str, url: &str) -> Option<CallerState> {
+        let mut shared = self.shared.lock();
+        let key = (caller.to_owned(), cache_key(url));
+        let state = shared.caller_states.get_mut(&key)?;
+        state.touched = Instant::now();
+        Some(state.clone())
+    }
+
+    fn remember_watch_result(
+        &self,
+        caller: &str,
+        url: &str,
+        snapshot: Arc<Snapshot>,
+        acknowledged_blocking: bool,
+    ) {
+        let mut shared = self.shared.lock();
+        let key = (caller.to_owned(), cache_key(url));
+        let now = Instant::now();
+        let acknowledged_blocking_head = if acknowledged_blocking {
+            Some(snapshot.head.clone())
+        } else if snapshot.has_blocking_review_on_head() {
+            shared
+                .caller_states
+                .get(&key)
+                .and_then(|existing| existing.acknowledged_blocking_head.clone())
+                .filter(|head| head == &snapshot.head)
+        } else {
+            None
+        };
+        caller_state_evict_if_full(&mut shared.caller_states, &key);
+        shared.caller_states.insert(
+            key,
+            CallerState {
+                last_returned: snapshot,
+                acknowledged_blocking_head,
+                touched: now,
+            },
+        );
+    }
+
     /// Waits until one of `until` holds or `timeout` passes, and reports the
     /// current state either way. A failed poll never ends the watch: the
     /// poller retries with backoff, and `on_error` and the result report it.
@@ -381,19 +474,44 @@ impl Pollers {
         url: &str,
         until: &[Event],
         timeout: Duration,
+        on_poll: impl FnMut(&Snapshot),
+        on_error: impl FnMut(&str),
+    ) -> Result<Value> {
+        self.watch_for(None, cwd, url, until, timeout, on_poll, on_error)
+            .await
+    }
+
+    /// Like [`Self::watch`], scoped to an optional `caller` (thread ID). When
+    /// `caller` has a previously returned snapshot for `url` (from an earlier
+    /// `watch_pr`, `pr_status`, or `merge_pr`), transitions are evaluated
+    /// against that snapshot immediately on entry so events arriving between
+    /// calls are never missed. Also wakes immediately with `review_changed`
+    /// when `auto_merge` is armed, review is required or changes were
+    /// requested, and the current head already carries an unacknowledged
+    /// blocking review or comment-review verdict.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn watch_for(
+        &self,
+        caller: Option<&str>,
+        cwd: &str,
+        url: &str,
+        until: &[Event],
+        timeout: Duration,
         mut on_poll: impl FnMut(&Snapshot),
         mut on_error: impl FnMut(&str),
     ) -> Result<Value> {
         let started = Instant::now();
         let deadline = started + timeout;
+        let prior = caller.and_then(|thread_id| self.caller_state(thread_id, url));
         let mut subscription = self.subscribe(cwd, url);
         let first_poll = deadline.max(started + self.timing.read_timeout);
-        let (baseline, mut last, mut fresh) = loop {
+        let fresh_cutoff = started.checked_sub(self.timing.min_gap).unwrap_or(started);
+        let (first_snapshot, mut last, mut fresh) = loop {
             let polled = subscription.wait(self.timing.min_gap, first_poll).await;
             if let Some(polled) = &polled
                 && let Some(snapshot) = polled.snapshot.clone()
             {
-                let fresh = polled.observed_since(started - self.timing.min_gap);
+                let fresh = polled.observed_since(fresh_cutoff);
                 match &polled.error {
                     Some(error) => on_error(error),
                     None if fresh => on_poll(&snapshot),
@@ -413,15 +531,42 @@ impl Pollers {
             on_error(&error);
             subscription.changed(deadline).await;
         };
-        let mut current = baseline.clone();
+        let baseline = prior.as_ref().map_or_else(
+            || first_snapshot.clone(),
+            |state| state.last_returned.clone(),
+        );
+        let mut acknowledged_blocking_head = prior
+            .as_ref()
+            .and_then(|state| state.acknowledged_blocking_head.clone());
+        let mut current = first_snapshot;
         let mut previous = baseline.clone();
         loop {
             let events = if fresh {
-                pr::watch_events(&baseline, &previous, &current, until)
+                if !current.has_blocking_review_on_head()
+                    || acknowledged_blocking_head.as_deref() != Some(current.head.as_str())
+                {
+                    acknowledged_blocking_head = None;
+                }
+                let mut events = pr::watch_events(&baseline, &previous, &current, until);
+                if should_wake_on_armed_blocking_review(
+                    &current,
+                    until,
+                    acknowledged_blocking_head.as_deref(),
+                ) && !events.contains(&Event::ReviewChanged)
+                {
+                    events.push(Event::ReviewChanged);
+                    events.sort();
+                }
+                events
             } else {
                 Vec::new()
             };
             if !events.is_empty() || Instant::now() >= deadline {
+                if fresh && let Some(thread_id) = caller {
+                    let ack_blocking = events.contains(&Event::ReviewChanged)
+                        && current.has_blocking_review_on_head();
+                    self.remember_watch_result(thread_id, url, current.clone(), ack_blocking);
+                }
                 let now = Instant::now();
                 let mut result = json!({
                     "events": events,
@@ -845,6 +990,37 @@ fn snapshot_for_url(snapshot: &Arc<Snapshot>, url: &str) -> Arc<Snapshot> {
         let mut owned = (**snapshot).clone();
         owned.url = url.to_owned();
         Arc::new(owned)
+    }
+}
+
+fn should_wake_on_armed_blocking_review(
+    current: &Snapshot,
+    until: &[Event],
+    acknowledged_blocking_head: Option<&str>,
+) -> bool {
+    until.contains(&Event::ReviewChanged)
+        && current.state == "OPEN"
+        && current.auto_merge.is_some()
+        && matches!(
+            current.review_decision.as_str(),
+            "REVIEW_REQUIRED" | "CHANGES_REQUESTED"
+        )
+        && current.has_blocking_review_on_head()
+        && acknowledged_blocking_head != Some(current.head.as_str())
+}
+
+fn caller_state_evict_if_full(
+    states: &mut HashMap<(String, String), CallerState>,
+    key: &(String, String),
+) {
+    if states.len() >= CALLER_STATE_CAP
+        && !states.contains_key(key)
+        && let Some(oldest) = states
+            .iter()
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| key.clone())
+    {
+        states.remove(&oldest);
     }
 }
 

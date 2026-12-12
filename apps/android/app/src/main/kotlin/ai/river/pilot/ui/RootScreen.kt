@@ -233,7 +233,7 @@ private fun PairedShell(model: AppModel) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     screens.SaveableStateProvider(page) {
                         when (tab) {
-                            AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance) { headerScrolled = it }
+                            AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance, notices) { headerScrolled = it }
                             AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
                         }

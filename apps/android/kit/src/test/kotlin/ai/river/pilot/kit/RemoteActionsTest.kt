@@ -80,6 +80,9 @@ class RemoteActionsTest {
                 Action.CompleteNeed("t", "n", "v") to """{"action":"complete_need","id":"t","need":"n","version":"v"}""",
                 Action.DismissAlert("t", "s1") to """{"action":"dismiss_alert","id":"t","item":"s1"}""",
                 Action.DismissError("t", "e1") to """{"action":"dismiss_error","id":"t","item":"e1"}""",
+                Action.SetPlacement("t", Placement.Backlog) to """{"action":"set_placement","id":"t","placement":"backlog"}""",
+                Action.SetPlacement("t", Placement.Retired) to """{"action":"set_placement","id":"t","placement":"retired"}""",
+                Action.SetPlacement("t", Placement.Active) to """{"action":"set_placement","id":"t","placement":"active"}""",
             )
         for ((action, wire) in written) assertEquals(parse(wire), action.json, "$action")
     }
@@ -769,5 +772,341 @@ class RemoteActionsTest {
         assertEquals(emptyList(), after.items.filter { it.isOpenAlert })
         assertNull(after.alerts[Fixtures.JANITOR], "the thread no longer needs the user for it")
         assertEquals(JsonPrimitive("dismiss_alert"), Action.DismissAlert(Fixtures.JANITOR, "s1").json["action"])
+    }
+
+    @Test
+    fun setPlacementIsGatedOnPlacementEditsCapability() =
+        runTest {
+            val capable = Fixtures.snapshotJson()
+            val older =
+                JsonObject(
+                    capable + ("capabilities" to JsonObject(capable.getValue("capabilities").jsonObject - "placementEdits")),
+                )
+            var snapshot = capable
+            val harness =
+                Harness(this, responder = { frame ->
+                    when (frame.getValue("call").jsonPrimitive.content) {
+                        "snapshot" -> FakeHost.result(frame, snapshot)
+                        "needs" -> FakeHost.result(frame, needs())
+                        else -> FakeHost.responder()(frame)
+                    }
+                })
+            harness.connect(this)
+
+            // Capable host accepts SetPlacement and sends the exact wire action.
+            harness.store.performAction(Fixtures.MAC, Action.SetPlacement(Fixtures.SHIP, Placement.Backlog))
+            runCurrent()
+            val sent = harness.socket.calls("act").single().args().getValue("action")
+            assertEquals(Action.SetPlacement(Fixtures.SHIP, Placement.Backlog).json, sent)
+
+            // Older host without placementEdits is rejected locally without touching the socket.
+            snapshot = older
+            harness.store.resync(Fixtures.MAC)
+            runCurrent()
+            assertNull(harness.mac().snapshot?.capabilities?.placementEdits)
+            assertFailsWith<IllegalStateException> {
+                harness.store.performAction(Fixtures.MAC, Action.SetPlacement(Fixtures.SHIP, Placement.Retired))
+            }
+            assertEquals(1, harness.socket.calls("act").size, "old daemon must not receive SetPlacement")
+        }
+
+    @Test
+    fun threadPersistenceDecodesOnNewAndOldSnapshots() {
+        val withPersistence =
+            parse(
+                """{"id":"t1","title":"Standing","cwd":"/repo","model":"m","placement":"active","position":0,"status":"idle","unread":false,"persistent":{"tickSecs":3600,"failures":0}}""",
+            ).decode<RiverPilotThread>()
+        assertTrue(withPersistence.isPersistent)
+        assertEquals(3600L, withPersistence.persistent?.tickSecs)
+
+        val withoutPersistence =
+            parse(
+                """{"id":"t2","title":"Plain","cwd":"/repo","model":"m","placement":"active","position":1,"status":"idle","unread":false}""",
+            ).decode<RiverPilotThread>()
+        assertFalse(withoutPersistence.isPersistent)
+        assertNull(withoutPersistence.persistent)
+    }
+
+    @Test
+    fun placementActionsAndConfirmationMirrorDesktopRules() {
+        val activeIdle = thread("t-active", placement = Placement.Active, status = ThreadStatus.Idle)
+        val activeRunning = thread("t-run", placement = Placement.Active, status = ThreadStatus.Running)
+        val backlogIdle = thread("t-back", placement = Placement.Backlog, status = ThreadStatus.Idle)
+        val retired = thread("t-ret", placement = Placement.Retired, status = ThreadStatus.Idle)
+        val pinned = activeIdle.copy(id = "t-pin", delegate = true)
+        val child = activeIdle.copy(id = "t-child", parent = activeIdle.id)
+
+        assertEquals(emptyList(), placementActions(activeIdle, canEditPlacement = false))
+        assertEquals(
+            listOf(
+                PlacementMenuAction(Placement.Backlog, enabled = true),
+                PlacementMenuAction(Placement.Retired, enabled = true),
+            ),
+            placementActions(activeIdle, canEditPlacement = true),
+        )
+        assertEquals(
+            listOf(
+                PlacementMenuAction(Placement.Backlog, enabled = true),
+                PlacementMenuAction(Placement.Retired, enabled = false),
+            ),
+            placementActions(activeRunning, canEditPlacement = true),
+        )
+        assertEquals(
+            listOf(
+                PlacementMenuAction(Placement.Active, enabled = true),
+                PlacementMenuAction(Placement.Retired, enabled = true),
+            ),
+            placementActions(backlogIdle, canEditPlacement = true),
+        )
+        assertEquals(emptyList(), placementActions(retired, canEditPlacement = true))
+        assertEquals(emptyList(), placementActions(retired.copy(parent = activeIdle.id), canEditPlacement = true))
+        assertEquals(emptyList(), placementActions(pinned, canEditPlacement = true))
+        assertEquals(
+            listOf(PlacementMenuAction(Placement.Active, enabled = true)),
+            placementActions(pinned.copy(placement = Placement.Backlog), canEditPlacement = true),
+        )
+        assertEquals(emptyList(), placementActions(child, canEditPlacement = true))
+
+        fun currentHost(
+            id: String,
+            threads: List<RiverPilotThread>,
+            sidebar: List<SidebarThread>? = null,
+            placementEdits: Boolean? = true,
+            online: Boolean = true,
+            syncing: Boolean = false,
+            syncGeneration: Int = 1,
+        ) =
+            HostState(
+                id = id,
+                name = id,
+                online = online,
+                lastSeen = 0L,
+                syncing = syncing,
+                syncGeneration = syncGeneration,
+                snapshot =
+                    Snapshot(
+                        threads = threads,
+                        items = emptyList(),
+                        queued = emptyList(),
+                        alerts = emptyMap(),
+                        capabilities = Capabilities(placementEdits = placementEdits),
+                        sidebarThreads = sidebar,
+                    ),
+            )
+
+        val standing = activeIdle.copy(id = "t-stand", title = "Monitor", persistent = ThreadPersistence(3600))
+        val standingBacklog = standing.copy(placement = Placement.Backlog)
+        val plainParent = activeIdle.copy(id = "t-parent", title = "Parent")
+        val standingChild = activeIdle.copy(id = "t-sub", title = "Watcher", parent = plainParent.id, persistent = ThreadPersistence(1800))
+        val retiredStandingChild = standingChild.copy(id = "t-sub-ret", title = "Old Watcher", placement = Placement.Retired)
+        val grandchild = activeIdle.copy(id = "t-grand", title = "Deep", parent = standingChild.id, persistent = ThreadPersistence(900))
+        val family = listOf(plainParent, standingChild, retiredStandingChild, grandchild)
+
+        // Plain thread moving to Backlog needs no confirmation; Retire always confirms on Android.
+        assertNull(placementConfirmation(activeIdle, Placement.Backlog, listOf(currentHost("mac", listOf(activeIdle))), "mac"))
+        val plainRetireConfirm =
+            placementConfirmation(activeIdle, Placement.Retired, listOf(currentHost("mac", listOf(activeIdle))), "mac")
+        assertEquals(Placement.Retired, plainRetireConfirm?.target)
+        assertEquals(emptyList(), plainRetireConfirm?.subthreads)
+        assertEquals(
+            Placement.Retired,
+            placementConfirmation(backlogIdle, Placement.Retired, listOf(currentHost("mac", listOf(backlogIdle))), "mac")?.target,
+        )
+        assertNull(placementConfirmation(backlogIdle, Placement.Active, listOf(currentHost("mac", listOf(backlogIdle))), "mac"))
+
+        // Persistent thread confirms Backlog and Retire, never Active.
+        val standingHosts = listOf(currentHost("mac", listOf(standing)))
+        val backlogConfirm = placementConfirmation(standing, Placement.Backlog, standingHosts, "mac")
+        assertEquals(Placement.Backlog, backlogConfirm?.target)
+        assertEquals(emptyList(), backlogConfirm?.subthreads)
+        val retireConfirm = placementConfirmation(standing, Placement.Retired, standingHosts, "mac")
+        assertEquals(Placement.Retired, retireConfirm?.target)
+        val standingBacklogHosts = listOf(currentHost("mac", listOf(standingBacklog)))
+        assertEquals(Placement.Retired, placementConfirmation(standingBacklog, Placement.Retired, standingBacklogHosts, "mac")?.target)
+        assertNull(placementConfirmation(standingBacklog, Placement.Active, standingBacklogHosts, "mac"))
+        assertNull(placementConfirmation(standingBacklog, Placement.Backlog, standingBacklogHosts, "mac"))
+
+        // Non-persistent parent with persistent non-retired descendants confirms and lists only live persistent ones;
+        // already-retired descendants stay out of familyKeys so unreachable retired drafts cannot block parent Retire.
+        val parentConfirm = placementConfirmation(plainParent, Placement.Retired, listOf(currentHost("mac", family)), "mac")
+        assertEquals(listOf("Watcher", "Deep"), parentConfirm?.subthreads)
+        assertEquals(emptyList(), parentConfirm?.unknownSubthreads)
+        assertEquals(
+            setOf(
+                ThreadKey("mac", plainParent.id),
+                ThreadKey("mac", standingChild.id),
+                ThreadKey("mac", grandchild.id),
+            ),
+            parentConfirm?.familyKeys,
+        )
+
+        // Cycle safety in parent links through familyPersistence.
+        val cycA = activeIdle.copy(id = "c-a", title = "Cycle A", parent = "c-b", persistent = ThreadPersistence(600))
+        val cycB = activeIdle.copy(id = "c-b", title = "Cycle B", parent = "c-a", persistent = ThreadPersistence(600))
+        val cycleFamily = familyPersistence("mac", "c-a", listOf(currentHost("mac", listOf(cycA, cycB))))
+        assertEquals(listOf("Cycle B"), cycleFamily.persistentSubthreads)
+        assertEquals(setOf(ThreadKey("mac", "c-a"), ThreadKey("mac", "c-b")), cycleFamily.familyKeys)
+    }
+
+    @Test
+    fun crossComputerFamilyPersistenceCoversKnownOlderCachedDuplicateAndUnavailableDescendants() {
+        val parent = thread("t-parent", title = "Coordinator", placement = Placement.Active, status = ThreadStatus.Idle)
+        val vmPersistentChild =
+            thread("t-vm-stand", title = "VM Monitor", placement = Placement.Active, status = ThreadStatus.Idle)
+                .copy(parent = parent.id, persistent = ThreadPersistence(1800))
+        val vmPlainChild =
+            thread("t-vm-plain", title = "VM Plain", placement = Placement.Active, status = ThreadStatus.Idle)
+                .copy(parent = parent.id)
+        val vmUnknownStub =
+            SidebarThread(
+                id = "t-vm-offline",
+                host = "vm-offline",
+                title = "Offline Child",
+                placement = Placement.Active,
+                position = 0,
+                parent = parent.id,
+                status = ThreadStatus.Idle,
+                unread = false,
+            )
+
+        fun hostState(
+            id: String,
+            threads: List<RiverPilotThread>,
+            sidebar: List<SidebarThread>? = null,
+            placementEdits: Boolean? = true,
+            online: Boolean = true,
+            syncing: Boolean = false,
+            syncGeneration: Int = 1,
+        ) =
+            HostState(
+                id = id,
+                name = id,
+                online = online,
+                lastSeen = 0L,
+                syncing = syncing,
+                syncGeneration = syncGeneration,
+                snapshot =
+                    Snapshot(
+                        threads = threads,
+                        items = emptyList(),
+                        queued = emptyList(),
+                        alerts = emptyMap(),
+                        capabilities = Capabilities(placementEdits = placementEdits),
+                        sidebarThreads = sidebar,
+                    ),
+            )
+
+        // 1. Cross-computer persistent descendant on another current capable host triggers Backlog and Retire confirmation.
+        val macHost = hostState("mac", listOf(parent))
+        val vmHost = hostState("vm", listOf(vmPersistentChild))
+        val crossBacklog = placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmHost), "mac")
+        assertEquals(listOf("VM Monitor"), crossBacklog?.subthreads)
+        assertEquals(emptyList(), crossBacklog?.unknownSubthreads)
+        assertEquals(
+            setOf(ThreadKey("mac", parent.id), ThreadKey("vm", vmPersistentChild.id)),
+            crossBacklog?.familyKeys,
+        )
+
+        // 2. Non-persistent child on another current capable host needs no Backlog confirmation.
+        val vmPlainCurrent = hostState("vm", listOf(vmPlainChild), placementEdits = true)
+        assertNull(placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmPlainCurrent), "mac"))
+
+        // 3. Older descendant host without `placementEdits` omits `persistent` on the wire -> treated as unknown, not non-persistent.
+        val vmOlderHost = hostState("vm", listOf(vmPlainChild), placementEdits = null)
+        val olderBacklog = placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmOlderHost), "mac")
+        assertEquals(emptyList(), olderBacklog?.subthreads)
+        assertEquals(listOf("VM Plain"), olderBacklog?.unknownSubthreads)
+
+        // 4. Cached / offline / unsynced descendant host (even with placementEdits=true) -> treated as unknown.
+        val vmCachedOffline = hostState("vm", listOf(vmPlainChild), placementEdits = true, online = false)
+        val offlineBacklog = placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmCachedOffline), "mac")
+        assertEquals(listOf("VM Plain"), offlineBacklog?.unknownSubthreads)
+        val vmUnsynced = hostState("vm", listOf(vmPlainChild), placementEdits = true, syncGeneration = 0)
+        val unsyncedBacklog = placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmUnsynced), "mac")
+        assertEquals(listOf("VM Plain"), unsyncedBacklog?.unknownSubthreads)
+
+        // 5. Descendant visible only via sidebarThreads (owning host absent) confirms conservatively.
+        val macWithOfflineChild = hostState("mac", listOf(parent), sidebar = listOf(vmUnknownStub))
+        val unknownBacklog = placementConfirmation(parent, Placement.Backlog, listOf(macWithOfflineChild), "mac")
+        assertEquals(emptyList(), unknownBacklog?.subthreads)
+        assertEquals(listOf("Offline Child"), unknownBacklog?.unknownSubthreads)
+        assertEquals(
+            setOf(ThreadKey("mac", parent.id), ThreadKey("vm-offline", vmUnknownStub.id)),
+            unknownBacklog?.familyKeys,
+        )
+
+        // 6. Duplicate thread IDs on two hosts never cross-wire unrelated families.
+        val macRoot = thread("dup-root", title = "Mac Root", placement = Placement.Active, status = ThreadStatus.Idle)
+        val macChild = thread("mac-child", title = "Mac Child", placement = Placement.Active, status = ThreadStatus.Idle).copy(parent = "dup-root")
+        val vmRoot = thread("dup-root", title = "VM Root", placement = Placement.Active, status = ThreadStatus.Idle)
+        val vmChild =
+            thread("vm-child", title = "VM Persistent Child", placement = Placement.Active, status = ThreadStatus.Idle)
+                .copy(parent = "dup-root", persistent = ThreadPersistence(600))
+        val dupHosts = listOf(hostState("mac", listOf(macRoot, macChild)), hostState("vm", listOf(vmRoot, vmChild)))
+        val macFamily = familyPersistence("mac", "dup-root", dupHosts)
+        assertEquals(setOf(ThreadKey("mac", "dup-root"), ThreadKey("mac", "mac-child")), macFamily.familyKeys)
+        assertEquals(emptyList(), macFamily.persistentSubthreads)
+        assertNull(placementConfirmation(macRoot, Placement.Backlog, dupHosts, "mac"))
+        val vmFamily = familyPersistence("vm", "dup-root", dupHosts)
+        assertEquals(setOf(ThreadKey("vm", "dup-root"), ThreadKey("vm", "vm-child")), vmFamily.familyKeys)
+        assertEquals(listOf("VM Persistent Child"), vmFamily.persistentSubthreads)
+
+        // 7. Authoritative null parent on owning host's full row is never overwritten by a stale sidebar stub.
+        val independentVmThread =
+            thread("t-independent", title = "Now Independent", placement = Placement.Active, status = ThreadStatus.Idle)
+                .copy(parent = null, persistent = ThreadPersistence(600))
+        val staleSidebarStub =
+            SidebarThread(
+                id = independentVmThread.id,
+                host = "vm",
+                title = independentVmThread.title,
+                placement = Placement.Active,
+                position = 0,
+                parent = parent.id,
+                status = ThreadStatus.Idle,
+                unread = false,
+            )
+        val macWithStaleStub = hostState("mac", listOf(parent), sidebar = listOf(staleSidebarStub))
+        val vmWithIndependent = hostState("vm", listOf(independentVmThread))
+        val detachedFamily = familyPersistence("mac", parent.id, listOf(macWithStaleStub, vmWithIndependent))
+        assertEquals(setOf(ThreadKey("mac", parent.id)), detachedFamily.familyKeys)
+        assertEquals(emptyList(), detachedFamily.persistentSubthreads)
+        assertNull(placementConfirmation(parent, Placement.Backlog, listOf(macWithStaleStub, vmWithIndependent), "mac"))
+
+        // 8. Descendant confirmed retired in its owning host's retiredTitles is excluded despite a stale active sidebar stub.
+        val retiredTitleChildId = "t-retired-title-child"
+        val staleRetiredStub =
+            SidebarThread(
+                id = retiredTitleChildId,
+                host = "vm",
+                title = "Retired On Desktop",
+                placement = Placement.Active,
+                position = 0,
+                parent = parent.id,
+                status = ThreadStatus.Idle,
+                unread = false,
+            )
+        val macWithStaleRetiredStub = hostState("mac", listOf(parent), sidebar = listOf(staleRetiredStub))
+        val vmWithRetiredTitle =
+            HostState(
+                id = "vm",
+                name = "vm",
+                online = true,
+                lastSeen = 0L,
+                syncGeneration = 1,
+                snapshot =
+                    Snapshot(
+                        threads = emptyList(),
+                        items = emptyList(),
+                        queued = emptyList(),
+                        alerts = emptyMap(),
+                        capabilities = Capabilities(placementEdits = true),
+                        retiredTitles = mapOf(retiredTitleChildId to "Retired On Desktop"),
+                    ),
+            )
+        val retiredTitleFamily = familyPersistence("mac", parent.id, listOf(macWithStaleRetiredStub, vmWithRetiredTitle))
+        assertEquals(setOf(ThreadKey("mac", parent.id)), retiredTitleFamily.familyKeys)
+        assertEquals(emptyList(), retiredTitleFamily.unknownSubthreads)
+        assertNull(placementConfirmation(parent, Placement.Backlog, listOf(macWithStaleRetiredStub, vmWithRetiredTitle), "mac"))
     }
 }

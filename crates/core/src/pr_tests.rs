@@ -6,9 +6,9 @@ const FIRST: &str = "Review in progress.";
 const SECOND: &str = "Found three issues; see the review threads.";
 
 use crate::pr::{
-    AutoMerge, Check, CheckState, Comment, Cursors, Event, MergeQueue, Review, Snapshot, Thread,
-    branch_path, classify, detail_pages, from_responses, parse_url, required_contexts, transitions,
-    watch_events,
+    AutoMerge, Check, CheckState, Comment, CommentReview, Cursors, Event, MergeQueue, Review,
+    ReviewVerdict, Snapshot, Thread, branch_path, classify, detail_pages, from_responses,
+    parse_url, required_contexts, transitions, watch_events,
 };
 
 pub(crate) fn snapshot() -> Snapshot {
@@ -48,6 +48,8 @@ pub(crate) fn snapshot() -> Snapshot {
         reviews: vec![],
         comments: vec![],
         threads: vec![],
+        comment_review: None,
+        reviewed_head_is_current: false,
     }
 }
 
@@ -1115,5 +1117,132 @@ async fn batch_reads_keeps_first_page_for_paginated_prs_so_detail_pages_only_fet
             checks: None,
         })],
         "the batched first page is reused and only page 2 is fetched"
+    );
+}
+
+#[test]
+fn comment_review_verdict_transitions_and_head_currency() {
+    let mut pending = snapshot();
+    pending.head = HEAD.into();
+    pending.comment_review = Some(CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some("d22594b".into()),
+        verdict: ReviewVerdict::Pending,
+        open_count: 0,
+    });
+    pending.reviewed_head_is_current = true;
+    assert_eq!(pending.comment_review_verdict(), None);
+    assert!(!pending.has_blocking_review_on_head());
+
+    let mut blocking = pending.clone();
+    blocking.comment_review = Some(CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some("d22594b".into()),
+        verdict: ReviewVerdict::Blocking,
+        open_count: 3,
+    });
+    assert!(blocking.has_blocking_review_on_head());
+    assert_eq!(
+        transitions(&pending, &blocking, &[Event::ReviewChanged]),
+        vec![Event::ReviewChanged],
+        "pending -> blocking wakes review_changed"
+    );
+    assert!(
+        transitions(&blocking, &blocking, &[Event::ReviewChanged]).is_empty(),
+        "unchanged blocking verdict does not repeat review_changed"
+    );
+    let summary = blocking.summary(None);
+    assert!(
+        summary.contains("CI review: blocking on commit d22594b (current head) · 3 open issues"),
+        "{summary}"
+    );
+
+    let mut lgtm = blocking.clone();
+    lgtm.comment_review = Some(CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some("d22594b".into()),
+        verdict: ReviewVerdict::Lgtm,
+        open_count: 0,
+    });
+    assert!(!lgtm.has_blocking_review_on_head());
+    assert_eq!(
+        transitions(&blocking, &lgtm, &[Event::ReviewChanged]),
+        vec![Event::ReviewChanged]
+    );
+
+    // Pushing a new commit invalidates head currency without firing ReviewChanged.
+    let mut pushed = blocking.clone();
+    pushed.head = NEXT_HEAD.into();
+    pushed.reviewed_head_is_current = false;
+    assert!(!pushed.has_blocking_review_on_head());
+    assert_eq!(
+        transitions(&blocking, &pushed, &Event::ALL),
+        vec![Event::HeadMoved]
+    );
+    assert!(
+        pushed
+            .summary(None)
+            .contains("CI review: blocking on commit d22594b (not current head) · 3 open issues")
+    );
+
+    let mut failed = lgtm.clone();
+    failed.comment_review = Some(CommentReview {
+        label: "CI review".into(),
+        reviewed_head: Some("d22594b".into()),
+        verdict: ReviewVerdict::FailedRun,
+        open_count: 0,
+    });
+    assert!(failed.has_blocking_review_on_head());
+    assert_eq!(
+        transitions(&lgtm, &failed, &[Event::ReviewChanged]),
+        vec![Event::ReviewChanged]
+    );
+    assert!(
+        failed.summary(None).contains(
+            "CI review run FAILED on d22594b — no verdict (current head) · 0 open issues"
+        )
+    );
+}
+
+#[test]
+fn native_changes_requested_on_current_head_counts_as_blocking_until_superseded() {
+    let mut snap = snapshot();
+    assert!(!snap.has_blocking_review_on_head());
+    snap.reviews.push(Review {
+        author: "reviewer".into(),
+        state: "CHANGES_REQUESTED".into(),
+        commit: "older-sha".into(),
+        at: "2026-10-20T01:00:00Z".into(),
+    });
+    assert!(
+        !snap.has_blocking_review_on_head(),
+        "blocking review on an older commit is stale"
+    );
+    snap.reviews.push(Review {
+        author: "reviewer".into(),
+        state: "CHANGES_REQUESTED".into(),
+        commit: snap.head.clone(),
+        at: "2026-10-20T02:00:00Z".into(),
+    });
+    assert!(snap.has_blocking_review_on_head());
+    snap.reviews.push(Review {
+        author: "reviewer".into(),
+        state: "COMMENTED".into(),
+        commit: snap.head.clone(),
+        at: "2026-10-20T02:05:00Z".into(),
+    });
+    assert!(
+        snap.has_blocking_review_on_head(),
+        "a follow-up COMMENTED review does not clear CHANGES_REQUESTED"
+    );
+    snap.reviews.push(Review {
+        author: "reviewer".into(),
+        state: "APPROVED".into(),
+        commit: snap.head.clone(),
+        at: "2026-10-20T02:10:00Z".into(),
+    });
+    assert!(
+        !snap.has_blocking_review_on_head(),
+        "an APPROVED review by the same author on current head clears it"
     );
 }

@@ -10,6 +10,9 @@ name = "river_pilot_core"
 
 [features]
 desktop-test = []
+# Hooks other crates' tests use, such as a shorter uncertain-upload grace window.
+# Never turned on by a build that ships.
+test-support = []
 
 [dependencies]
 anyhow = "1"

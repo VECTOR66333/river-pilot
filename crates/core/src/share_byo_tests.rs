@@ -1048,7 +1048,15 @@ fn create_thread(core: &Core, title: &str, cwd: &Path) -> Result<String> {
     Ok(id)
 }
 
-async fn wait_on_notify(notify: &Notify, mut pred: impl FnMut() -> bool) {
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn wait_on_notify(
+    notify: &Notify,
+    awaited: &str,
+    mut pred: impl FnMut() -> bool,
+    mut observe: impl FnMut() -> String,
+) {
+    let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
     loop {
         let notified = notify.notified();
         tokio::pin!(notified);
@@ -1056,27 +1064,35 @@ async fn wait_on_notify(notify: &Notify, mut pred: impl FnMut() -> bool) {
         if pred() {
             return;
         }
-        notified.await;
-    }
-}
-
-async fn yield_until(mut pred: impl FnMut() -> bool) -> bool {
-    for _ in 0..10_000 {
-        if pred() {
-            return true;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "timed out after {TEST_WAIT_TIMEOUT:?} waiting for {awaited}; last observed: {}",
+                observe()
+            );
         }
-        tokio::task::yield_now().await;
+        let _ = tokio::time::timeout(remaining, notified).await;
     }
-    pred()
 }
 
-async fn advance_paused(by: Duration) {
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(by).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
+async fn wait_until(
+    awaited: &str,
+    mut pred: impl FnMut() -> bool,
+    mut observe: impl FnMut() -> String,
+) {
+    let deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        if pred() {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "timed out after {TEST_WAIT_TIMEOUT:?} waiting for {awaited}; last observed: {}",
+                observe()
+            );
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
     }
 }
 
@@ -2007,11 +2023,14 @@ async fn http_revoke_strict_confirmation_rejects_202_html_and_negative_ack() -> 
 
 // ---------------------------------------------------------------------------
 // 9. Grace fence + live-sync reschedule end-to-end with real Core and real
-//    `HttpByoShareProvider` over loopback HTTP (`start_paused = true`).
+//    `HttpByoShareProvider` over loopback HTTP (real time with short
+//    per-instance grace and retry timing).
 // ---------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> {
+    const TEST_GRACE_MS: i64 = 10_000;
+
     let dir = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
     let config = dir.path().join("config.toml");
@@ -2055,9 +2074,23 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
     .await;
 
     let (core, events_notify) = make_core_with_events(dir.path())?;
+    // A 10 s grace window gives ~9.5 s of scheduling slack beyond the 375 ms
+    // 5-attempt retry schedule sum; once mid-grace assertions pass, we expire
+    // the test grace deadline and wake the parked retry task so the test stays
+    // sub-second while exercising the exact rescheduled retry path.
     core.state
         .shares
-        .set_uncertain_upload_grace_ms_for_test(Some(PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS));
+        .set_uncertain_upload_grace_ms_for_test(Some(TEST_GRACE_MS));
+    core.state.shares.set_live_sync_retry_timing_for_test(
+        vec![
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+            Duration::from_millis(75),
+            Duration::from_millis(100),
+            Duration::from_millis(125),
+        ],
+        Duration::from_millis(50),
+    );
     let provider = Arc::new(HttpByoShareProvider::new(
         http_cfg("byo-live", &server.base_url),
         config,
@@ -2108,24 +2141,71 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
         },
     )
     .await?;
-    wait_on_notify(&server.responded, || put_calls.load(Ordering::SeqCst) >= 1).await;
-    assert!(
-        yield_until(|| {
+    wait_on_notify(
+        &server.responded,
+        "1st live-sync PUT (503) to reach mock server",
+        || put_calls.load(Ordering::SeqCst) >= 1,
+        || format!("put_calls={}", put_calls.load(Ordering::SeqCst)),
+    )
+    .await;
+    wait_until(
+        "1st live-sync retry to hit grace fence and reschedule without sending HTTP",
+        || {
             core.state
                 .shares
-                .uncertain_upload_grace_remaining(&share_id)
-                .is_some()
-        })
-        .await,
-        "1st live-sync PUT (503) must fail and arm 120s grace"
+                .grace_fenced_live_sync_reschedules_for_test()
+                >= 1
+        },
+        || {
+            format!(
+                "reschedules={}, put_calls={}, grace_remaining={:?}",
+                core.state
+                    .shares
+                    .grace_fenced_live_sync_reschedules_for_test(),
+                put_calls.load(Ordering::SeqCst),
+                core.state
+                    .shares
+                    .uncertain_upload_grace_remaining(&share_id),
+            )
+        },
+    )
+    .await;
+    // Verify the fenced retry was scheduled past the 10 s grace window, then
+    // wait past the entire 375 ms sum of `LIVE_SYNC_RETRY_DELAYS` (leaving
+    // ~9.5 s of scheduling slack before the 10 s grace expires) to verify
+    // directly that grace fencing neither spun retries nor burned the retry
+    // budget into a pause.
+    let scheduled_delay_1 = core
+        .state
+        .shares
+        .live_sync_retry_delay_for_test(&share_id)
+        .expect("grace-fenced live sync must keep a scheduled retry");
+    assert!(
+        scheduled_delay_1 >= Duration::from_secs(5),
+        "grace-fenced retry must be scheduled past the 10 s grace window, got {scheduled_delay_1:?}"
     );
+    tokio::time::sleep(Duration::from_millis(450)).await;
     assert_eq!(put_calls.load(Ordering::SeqCst), 1);
-
-    advance_paused(Duration::from_secs(3)).await;
-    assert_eq!(put_calls.load(Ordering::SeqCst), 1);
-
-    advance_paused(Duration::from_secs(110)).await;
-    assert_eq!(put_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        core.state
+            .shares
+            .grace_fenced_live_sync_reschedules_for_test(),
+        1,
+        "grace-fenced live sync must wait until remaining + slack instead of spinning retries"
+    );
+    assert!(
+        core.state
+            .shares
+            .uncertain_upload_grace_remaining(&share_id)
+            .is_some(),
+        "1st live-sync PUT (503) must keep uncertain upload grace active across the retry budget window"
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .sha256,
+        v1_sha
+    );
     let mid_list = handle(
         &core,
         Actor::User,
@@ -2142,20 +2222,37 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
         "live sync must NOT pause during grace wait: {}",
         mid_list["shares"][0]
     );
-    assert_eq!(
-        get_share(&core.state.store.lock(), &share_id)?
-            .unwrap()
-            .sha256,
-        v1_sha
-    );
 
-    advance_paused(Duration::from_secs(10)).await;
-    wait_on_notify(&events_notify, || {
-        get_share(&core.state.store.lock(), &share_id)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.revision == 2 && r.sha256 != v1_sha)
-    })
+    core.state
+        .shares
+        .expire_grace_and_wake_live_sync_for_test(&share_id);
+    wait_on_notify(
+        &events_notify,
+        "post-grace live-sync PUT #2 to commit brief v2",
+        || {
+            get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.revision == 2 && r.sha256 != v1_sha)
+        },
+        || {
+            let share = get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten();
+            let puts = put_calls.load(Ordering::SeqCst);
+            let reschedules = core
+                .state
+                .shares
+                .grace_fenced_live_sync_reschedules_for_test();
+            let grace_remaining = core
+                .state
+                .shares
+                .uncertain_upload_grace_remaining(&share_id);
+            format!(
+                "share={share:?}, put_calls={puts}, reschedules={reschedules}, grace_remaining={grace_remaining:?}"
+            )
+        },
+    )
     .await;
     assert_eq!(put_calls.load(Ordering::SeqCst), 2);
     assert_eq!(last_put_text.lock().as_deref(), Some("# Version 2\n"));
@@ -2166,6 +2263,10 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
     // Second edit (v2 -> v3): PUT #3 returns 202 Accepted with valid JSON!
     // Must be treated as uncertain upload error (NOT completed), arm grace,
     // keep live-sync active, and automatically retry PUT #4 after grace!
+    let reschedules_before_202 = core
+        .state
+        .shares
+        .grace_fenced_live_sync_reschedules_for_test();
     handle(
         &core,
         Actor::User,
@@ -2180,16 +2281,45 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
         },
     )
     .await?;
-    wait_on_notify(&server.responded, || put_calls.load(Ordering::SeqCst) >= 3).await;
+    wait_on_notify(
+        &server.responded,
+        "3rd live-sync PUT (202 Accepted) to reach mock server",
+        || put_calls.load(Ordering::SeqCst) >= 3,
+        || format!("put_calls={}", put_calls.load(Ordering::SeqCst)),
+    )
+    .await;
+    wait_until(
+        "202 Accepted live-sync retry to hit grace fence and reschedule",
+        || {
+            core.state.shares.grace_fenced_live_sync_reschedules_for_test()
+                > reschedules_before_202
+        },
+        || {
+            format!(
+                "reschedules={} (before={reschedules_before_202}), put_calls={}, grace_remaining={:?}",
+                core.state.shares.grace_fenced_live_sync_reschedules_for_test(),
+                put_calls.load(Ordering::SeqCst),
+                core.state.shares.uncertain_upload_grace_remaining(&share_id),
+            )
+        },
+    )
+    .await;
+    assert_eq!(put_calls.load(Ordering::SeqCst), 3);
     assert!(
-        yield_until(|| {
-            core.state
-                .shares
-                .uncertain_upload_grace_remaining(&share_id)
-                .is_some()
-        })
-        .await,
+        core.state
+            .shares
+            .uncertain_upload_grace_remaining(&share_id)
+            .is_some(),
         "202 Accepted on live-sync PUT must arm uncertain upload grace"
+    );
+    let scheduled_delay_2 = core
+        .state
+        .shares
+        .live_sync_retry_delay_for_test(&share_id)
+        .expect("202 Accepted grace-fenced live sync must keep a scheduled retry");
+    assert!(
+        scheduled_delay_2 >= Duration::from_secs(5),
+        "202 Accepted retry must be scheduled past the 10 s grace window, got {scheduled_delay_2:?}"
     );
     assert_eq!(
         get_share(&core.state.store.lock(), &share_id)?
@@ -2205,13 +2335,36 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
         v2_sha
     );
 
-    advance_paused(Duration::from_secs(123)).await;
-    wait_on_notify(&events_notify, || {
-        get_share(&core.state.store.lock(), &share_id)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.revision == 3 && r.sha256 != v2_sha)
-    })
+    core.state
+        .shares
+        .expire_grace_and_wake_live_sync_for_test(&share_id);
+    wait_on_notify(
+        &events_notify,
+        "post-grace live-sync PUT #4 to commit brief v3",
+        || {
+            get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.revision == 3 && r.sha256 != v2_sha)
+        },
+        || {
+            let share = get_share(&core.state.store.lock(), &share_id)
+                .ok()
+                .flatten();
+            let puts = put_calls.load(Ordering::SeqCst);
+            let reschedules = core
+                .state
+                .shares
+                .grace_fenced_live_sync_reschedules_for_test();
+            let grace_remaining = core
+                .state
+                .shares
+                .uncertain_upload_grace_remaining(&share_id);
+            format!(
+                "share={share:?}, put_calls={puts}, reschedules={reschedules}, grace_remaining={grace_remaining:?}"
+            )
+        },
+    )
     .await;
     assert_eq!(put_calls.load(Ordering::SeqCst), 4);
     assert_eq!(last_put_text.lock().as_deref(), Some("# Version 3\n"));
@@ -2226,7 +2379,7 @@ async fn http_live_sync_grace_fence_reschedules_without_pausing() -> Result<()> 
 //     `UploadGraceActiveError` (NOT `PreUploadError`) with ZERO HTTP request.
 // ---------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn http_update_grace_fence_rejects_directly_without_http_request() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
@@ -2392,7 +2545,7 @@ async fn build_providers_skips_unbuildable_entries_and_returns_valid_providers()
 //     and `publish` 404/410 stay ordinary retryable errors.
 // ---------------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn http_update_remote_gone_mapping_and_core_settlement() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
@@ -2444,6 +2597,10 @@ async fn http_update_remote_gone_mapping_and_core_settlement() -> Result<()> {
     core.state
         .shares
         .set_uncertain_upload_grace_ms_for_test(Some(PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS));
+    core.state.shares.set_live_sync_retry_timing_for_test(
+        vec![Duration::from_millis(25), Duration::from_millis(50)],
+        Duration::from_millis(25),
+    );
     let provider = Arc::new(HttpByoShareProvider::new(
         http_cfg("byo-gone", &server.base_url),
         config,
@@ -2540,12 +2697,27 @@ async fn http_update_remote_gone_mapping_and_core_settlement() -> Result<()> {
         },
     )
     .await?;
-    wait_on_notify(&events_notify, || {
-        get_share(&core.state.store.lock(), &live_share_id)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.state == ShareState::Revoked)
-    })
+    wait_on_notify(
+        &events_notify,
+        "live-synced share to settle to ShareState::Revoked after 410 Gone",
+        || {
+            get_share(&core.state.store.lock(), &live_share_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.state == ShareState::Revoked)
+        },
+        || {
+            let share = get_share(&core.state.store.lock(), &live_share_id)
+                .ok()
+                .flatten();
+            let puts = put_calls.load(Ordering::SeqCst);
+            let has_retry = core
+                .state
+                .shares
+                .has_live_sync_retry_for_test(&live_share_id);
+            format!("share={share:?}, put_calls={puts}, has_retry={has_retry}")
+        },
+    )
     .await;
     let revoked_row = get_share(&core.state.store.lock(), &live_share_id)?.unwrap();
     assert_eq!(revoked_row.state, ShareState::Revoked);
@@ -2553,7 +2725,18 @@ async fn http_update_remote_gone_mapping_and_core_settlement() -> Result<()> {
     assert_eq!(revoked_row.remote_id, None);
     assert_eq!(revoked_row.url, "");
     assert_eq!(put_calls.load(Ordering::SeqCst), puts_before_410 + 1);
-    advance_paused(Duration::from_secs(300)).await;
+    assert!(
+        !core
+            .state
+            .shares
+            .has_live_sync_retry_for_test(&live_share_id),
+        "live sync must not keep a retry timer after 410 RemoteGone"
+    );
+    assert!(
+        !core.state.shares.is_watching(&live_share_id),
+        "live sync must not keep a watcher after 410 RemoteGone"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         put_calls.load(Ordering::SeqCst),
         puts_before_410 + 1,

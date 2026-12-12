@@ -1204,6 +1204,7 @@ fn the_actions_the_android_app_writes_parse_and_are_allowed_from_a_phone() -> Re
         "complete_need",
         "dismiss_alert",
         "dismiss_error",
+        "set_placement",
     ] {
         assert!(names.contains(name), "the Android test writes no `{name}`");
     }

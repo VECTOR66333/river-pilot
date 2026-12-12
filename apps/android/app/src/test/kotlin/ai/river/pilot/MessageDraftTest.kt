@@ -599,4 +599,43 @@ class MessageDraftTest {
             restored.attachments,
         )
     }
+
+    @Test
+    fun legacyQueuedDraftMatchesOnlyItsThreadQueuedMessages() = runTest {
+        val io = StandardTestDispatcher(testScheduler)
+        fun repository() = MessageDrafts(temporary.root, "relay", backgroundScope, io)
+        val otherKey = key.copy(thread = "other-thread")
+        val seed = repository().editor(otherKey, "queued-1")
+        seed.enter()
+        runCurrent()
+        seed.openQueuedEdit()
+        seed.leave()
+        runCurrent()
+        val file = temporary.root.walk().single(File::isFile)
+        DataOutputStream(file.outputStream()).use {
+            it.writeUTF("old-request")
+            it.write("Legacy queued edit".toByteArray())
+        }
+
+        // Legacy queued draft matches only its exact (thread, queuedMessageId), never unrelated
+        // threads.
+        val fresh = repository()
+        runCurrent()
+        assertEquals(null, fresh.recoveredDrafts.value.single().thread)
+        assertFalse(fresh.hasUnsentDraft(key, listOf("queued-1")))
+        assertFalse(fresh.hasUnsentDraft(otherKey, emptyList()))
+        assertTrue(fresh.hasUnsentDraft(otherKey, listOf("queued-1")))
+
+        // Once associated and cleared, even the matching queued message ID is unblocked.
+        val associated = fresh.editor(otherKey, "queued-1")
+        associated.enter()
+        runCurrent()
+        assertFalse(fresh.hasUnsentDraft(key))
+        assertTrue(fresh.hasUnsentDraft(otherKey))
+
+        associated.discard()
+        associated.leave()
+        runCurrent()
+        assertFalse(fresh.hasUnsentDraft(otherKey, listOf("queued-1")))
+    }
 }

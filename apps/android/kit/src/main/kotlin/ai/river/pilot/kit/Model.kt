@@ -81,6 +81,12 @@ data class ThreadSetup(
     val detail: String,
 )
 
+/** Persistence configuration on a standing thread (`tickSecs` heartbeat interval). */
+@Serializable
+data class ThreadPersistence(
+    val tickSecs: Long? = null,
+)
+
 @Serializable
 data class RiverPilotThread(
     val id: String,
@@ -106,8 +112,12 @@ data class RiverPilotThread(
     val window: Long? = null,
     /** The context window the user chose, in tokens; absent for the model's default. */
     val contextWindow: Long? = null,
+    /** Present on a persistent thread; retiring clears it on the host. */
+    val persistent: ThreadPersistence? = null,
 ) {
     val isRunning: Boolean get() = status.isBusy
+
+    val isPersistent: Boolean get() = persistent != null
 
     /**
      * How Send delivers a message the computer takes now: into the running turn, as Enter does on the
@@ -417,6 +427,8 @@ data class Capabilities(
     val commands: Boolean? = null,
     val newThreads: Boolean? = null,
     val warpEdits: Boolean? = null,
+    /** The host permits `Action.SetPlacement` from a phone. */
+    val placementEdits: Boolean? = null,
     /** The host serves `models`. */
     val models: Boolean? = null,
     /** A thread's row carries its effort and context window, and `models` each model's choices of both. */
@@ -800,6 +812,8 @@ sealed interface Action {
 
     data class SetUnread(val threadId: String, val unread: Boolean) : Action
 
+    data class SetPlacement(val threadId: String, val placement: Placement) : Action
+
     data class CancelTool(val threadId: String, val call: String) : Action
 
     data class KillThread(val threadId: String) : Action
@@ -893,6 +907,11 @@ sealed interface Action {
                         put("action", "set_unread")
                         put("id", action.threadId)
                         put("unread", action.unread)
+                    }
+                    is SetPlacement -> {
+                        put("action", "set_placement")
+                        put("id", action.threadId)
+                        put("placement", action.placement.toJson())
                     }
                     is CancelTool -> {
                         put("action", "cancel_tool")

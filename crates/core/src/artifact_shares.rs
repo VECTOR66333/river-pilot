@@ -795,6 +795,10 @@ struct LiveSyncRetryEntry {
     target_kind: ShareTargetKind,
     target_ref: String,
     cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    scheduled_delay: Duration,
+    #[cfg(test)]
+    wake: Arc<Notify>,
 }
 
 #[cfg(test)]
@@ -833,8 +837,14 @@ pub struct Shares {
     protected_override: SharesMutex<Option<ProtectedDirs>>,
     #[cfg(test)]
     fail_file_watcher: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     uncertain_upload_grace_ms: AtomicI64,
+    #[cfg(any(test, feature = "test-support"))]
+    revoke_worker_errors: SharesMutex<HashMap<String, usize>>,
+    #[cfg(test)]
+    live_sync_retry_timing: SharesMutex<Option<(Vec<Duration>, Duration)>>,
+    #[cfg(test)]
+    grace_fenced_live_sync_reschedules: AtomicUsize,
     #[cfg(test)]
     after_begin_publish_hook: SharesMutex<Option<BeginPublishHook>>,
 }
@@ -856,8 +866,14 @@ impl Default for Shares {
             protected_override: SharesMutex::default(),
             #[cfg(test)]
             fail_file_watcher: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             uncertain_upload_grace_ms: AtomicI64::new(-1),
+            #[cfg(any(test, feature = "test-support"))]
+            revoke_worker_errors: SharesMutex::default(),
+            #[cfg(test)]
+            live_sync_retry_timing: SharesMutex::default(),
+            #[cfg(test)]
+            grace_fenced_live_sync_reschedules: AtomicUsize::new(0),
             #[cfg(test)]
             after_begin_publish_hook: SharesMutex::default(),
         }
@@ -1019,23 +1035,85 @@ impl Shares {
     }
 
     fn uncertain_upload_grace_ms(&self) -> i64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             match self.uncertain_upload_grace_ms.load(Ordering::Relaxed) {
                 v if v >= 0 => v,
-                _ => DEFAULT_TEST_GRACE_MS,
+                _ => {
+                    #[cfg(test)]
+                    {
+                        DEFAULT_TEST_GRACE_MS
+                    }
+                    #[cfg(not(test))]
+                    {
+                        PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS
+                    }
+                }
             }
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             PRODUCTION_UNCERTAIN_UPLOAD_GRACE_MS
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_uncertain_upload_grace_ms_for_test(&self, ms: Option<i64>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_uncertain_upload_grace_ms_for_test(&self, ms: Option<i64>) {
         self.uncertain_upload_grace_ms
             .store(ms.map_or(-1, |v| v.max(0)), Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn revoke_worker_errors_for_test(&self, share_id: &str) -> usize {
+        self.revoke_worker_errors
+            .lock()
+            .get(share_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_sync_retry_timing_for_test(
+        &self,
+        delays: Vec<Duration>,
+        grace_reschedule_slack: Duration,
+    ) {
+        *self.live_sync_retry_timing.lock() = Some((delays, grace_reschedule_slack));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grace_fenced_live_sync_reschedules_for_test(&self) -> usize {
+        self.grace_fenced_live_sync_reschedules
+            .load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_sync_retry_for_test(&self, share_id: &str) -> bool {
+        self.live_sync_retries.lock().contains_key(share_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_sync_retry_delay_for_test(&self, share_id: &str) -> Option<Duration> {
+        self.live_sync_retries
+            .lock()
+            .get(share_id)
+            .map(|entry| entry.scheduled_delay)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_grace_and_wake_live_sync_for_test(&self, share_id: &str) {
+        let now = tokio::time::Instant::now();
+        if let Some((_, deadline)) = self.grace_monotonic_deadlines.lock().get_mut(share_id) {
+            *deadline = now;
+        }
+        let wake = self
+            .live_sync_retries
+            .lock()
+            .get(share_id)
+            .map(|entry| entry.wake.clone());
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
     }
 
     #[cfg(test)]
@@ -3723,8 +3801,30 @@ fn enqueue_pending_revoke_worker(
                     }
                     Ok(RevokeOutcome::NeedsAnotherPass) => continue,
                     Ok(RevokeOutcome::WaitingGrace { until }) => (false, Some(until)),
-                    Ok(RevokeOutcome::RetryableError) => (false, None),
+                    Ok(RevokeOutcome::RetryableError) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            *worker
+                                .state
+                                .shares
+                                .revoke_worker_errors
+                                .lock()
+                                .entry(share_id.clone())
+                                .or_insert(0) += 1;
+                        }
+                        (false, None)
+                    }
                     Err(error) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        {
+                            *worker
+                                .state
+                                .shares
+                                .revoke_worker_errors
+                                .lock()
+                                .entry(share_id.clone())
+                                .or_insert(0) += 1;
+                        }
                         warn!(
                             share_id = %share_id,
                             error = %format!("{error:#}"),
@@ -4722,12 +4822,34 @@ fn schedule_live_sync_retry(
         return;
     }
     let (delay, next_attempt) = match grace_remaining {
-        Some(remaining) => (
-            remaining.saturating_add(Duration::from_secs(1)),
-            retry_attempt,
-        ),
+        Some(remaining) => {
+            #[cfg(test)]
+            let slack = core
+                .state
+                .shares
+                .live_sync_retry_timing
+                .lock()
+                .as_ref()
+                .map_or(Duration::from_secs(1), |(_, slack)| *slack);
+            #[cfg(not(test))]
+            let slack = Duration::from_secs(1);
+            (remaining.saturating_add(slack), retry_attempt)
+        }
         None => {
-            let Some(&delay) = LIVE_SYNC_RETRY_DELAYS.get(retry_attempt) else {
+            #[cfg(test)]
+            let retry_delay = core
+                .state
+                .shares
+                .live_sync_retry_timing
+                .lock()
+                .as_ref()
+                .map_or_else(
+                    || LIVE_SYNC_RETRY_DELAYS.get(retry_attempt).copied(),
+                    |(delays, _)| delays.get(retry_attempt).copied(),
+                );
+            #[cfg(not(test))]
+            let retry_delay = LIVE_SYNC_RETRY_DELAYS.get(retry_attempt).copied();
+            let Some(delay) = retry_delay else {
                 let sanitized = sanitize_live_sync_error(reason);
                 core.state
                     .shares
@@ -4741,6 +4863,8 @@ fn schedule_live_sync_retry(
         }
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let wake = Arc::new(Notify::new());
     {
         let mut retries = core.state.shares.live_sync_retries.lock();
         if let Some(prev) = retries.insert(
@@ -4750,14 +4874,31 @@ fn schedule_live_sync_retry(
                 target_kind: row.target_kind,
                 target_ref: row.target_ref.clone(),
                 cancel: cancel.clone(),
+                #[cfg(test)]
+                scheduled_delay: delay,
+                #[cfg(test)]
+                wake: wake.clone(),
             },
         ) {
             prev.cancel.store(true, Ordering::Release);
         }
     }
+    #[cfg(test)]
+    if grace_remaining.is_some() {
+        core.state
+            .shares
+            .grace_fenced_live_sync_reschedules
+            .fetch_add(1, Ordering::SeqCst);
+    }
     let worker = core.clone();
     let share_id = row.id.clone();
     core.runtime().spawn(async move {
+        #[cfg(test)]
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = wake.notified() => {}
+        }
+        #[cfg(not(test))]
         tokio::time::sleep(delay).await;
         if cancel.load(Ordering::Acquire)
             || worker.state.agent.shutting_down()

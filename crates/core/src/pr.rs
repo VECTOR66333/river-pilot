@@ -62,7 +62,8 @@ pub enum Event {
     RequiredChecksSettled,
     /// At least one check has failed.
     CheckFailed,
-    /// A review was submitted or the review decision changed.
+    /// A review was submitted, the review decision changed, or an automated
+    /// in-place review comment reached a new verdict.
     ReviewChanged,
     /// An issue or review-thread comment was added or edited.
     NewComments,
@@ -141,6 +142,56 @@ impl Comment {
             }
             Some(_) => "",
         }
+    }
+}
+
+/// Verdict of an automated in-place review comment (such as a sticky CI review
+/// bot comment), parsed by a registered [`crate::modules::ExtensionModule`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Lgtm,
+    Blocking,
+    Pending,
+    FailedRun,
+}
+
+impl ReviewVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lgtm => "lgtm",
+            Self::Blocking => "blocking",
+            Self::Pending => "pending",
+            Self::FailedRun => "failed_run",
+        }
+    }
+
+    /// Whether this verdict blocks merging until addressed or re-run.
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::Blocking | Self::FailedRun)
+    }
+}
+
+/// Summary of an automated in-place review comment parsed from a PR's issue
+/// comments.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentReview {
+    /// Display name of the automated reviewer (e.g. `"CI review"`).
+    pub label: String,
+    pub reviewed_head: Option<String>,
+    pub verdict: ReviewVerdict,
+    pub open_count: usize,
+}
+
+impl CommentReview {
+    /// Whether `reviewed_head` matches `head` (prefix match for short SHAs).
+    pub fn reviewed_head_is_current(&self, head: &str) -> bool {
+        !head.is_empty()
+            && self
+                .reviewed_head
+                .as_ref()
+                .is_some_and(|sha| !sha.is_empty() && head.starts_with(sha))
     }
 }
 
@@ -266,6 +317,13 @@ pub struct Snapshot {
     pub reviews: Vec<Review>,
     pub comments: Vec<Comment>,
     pub threads: Vec<Thread>,
+    /// Automated in-place review comment verdict parsed by a registered
+    /// extension module, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_review: Option<CommentReview>,
+    /// Whether `comment_review.reviewed_head` matches `head`.
+    #[serde(default)]
+    pub reviewed_head_is_current: bool,
 }
 
 pub struct Repo {
@@ -801,6 +859,11 @@ pub fn from_responses(
         .iter()
         .flat_map(|page| comments(&page["data"]["repository"]["pullRequest"]["comments"]))
         .collect();
+    let head = text(&view["headRefOid"]);
+    let comment_review = crate::modules::parse_comment_review(&issue_comments);
+    let reviewed_head_is_current = comment_review
+        .as_ref()
+        .is_some_and(|review| review.reviewed_head_is_current(&head));
     let state = text(&view["state"]);
     let rollup: Vec<&Value> = view["statusCheckRollup"]
         .as_array()
@@ -818,7 +881,7 @@ pub fn from_responses(
         state,
         draft: view["isDraft"].as_bool().unwrap_or(false),
         head_branch: text(&view["headRefName"]),
-        head: text(&view["headRefOid"]),
+        head,
         base: text(&view["baseRefName"]),
         mergeable: text(&view["mergeable"]),
         merge_state: text(&view["mergeStateStatus"]),
@@ -871,6 +934,8 @@ pub fn from_responses(
                 comments: comments(&node["comments"]),
             })
             .collect(),
+        comment_review,
+        reviewed_head_is_current,
     }
 }
 
@@ -996,6 +1061,79 @@ impl Snapshot {
         })
     }
 
+    /// The automated review comment's finished verdict: what it decided, on
+    /// which commit, with how many open issues. `None` while a review is in
+    /// progress or absent.
+    pub fn comment_review_verdict(&self) -> Option<&CommentReview> {
+        self.comment_review
+            .as_ref()
+            .filter(|review| review.verdict != ReviewVerdict::Pending)
+    }
+
+    /// Whether the current head commit already carries a blocking review or
+    /// automated comment-review verdict (including a failed automated review run).
+    pub fn has_blocking_review_on_head(&self) -> bool {
+        if self.head.is_empty() {
+            return false;
+        }
+        if self.comment_review.as_ref().is_some_and(|review| {
+            review.verdict.is_blocking() && review.reviewed_head_is_current(&self.head)
+        }) {
+            return true;
+        }
+        let mut latest_by_author: HashMap<&str, &str> = HashMap::new();
+        for review in &self.reviews {
+            if review.commit == self.head && review.state != "COMMENTED" {
+                latest_by_author.insert(review.author.as_str(), review.state.as_str());
+            }
+        }
+        latest_by_author
+            .values()
+            .any(|state| *state == "CHANGES_REQUESTED")
+    }
+
+    /// Short description of the current review verdict (automated review comment
+    /// and/or latest GitHub review), suitable for compact summaries such as
+    /// `merge_pr`'s `armed` note.
+    pub fn current_review_verdict_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(review) = &self.comment_review {
+            let head = review.reviewed_head.as_deref().unwrap_or("unknown");
+            let current = if review.reviewed_head_is_current(&self.head) {
+                "current head"
+            } else {
+                "not current head"
+            };
+            let detail = if review.open_count > 0 || review.verdict.is_blocking() {
+                format!(", {} open issues", review.open_count)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{} {} on {head} ({current}{detail})",
+                review.label,
+                review.verdict.as_str(),
+            ));
+        }
+        if let Some(latest) = self.reviews.last() {
+            let commit = &latest.commit[..latest.commit.len().min(8)];
+            let scope = if !self.head.is_empty() && latest.commit == self.head {
+                "current head"
+            } else {
+                "older commit"
+            };
+            parts.push(format!(
+                "{} by {} on {commit} ({scope})",
+                latest.state, latest.author,
+            ));
+        }
+        if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join("; ")
+        }
+    }
+
     /// Whether the open PR has merge conflicts with its base branch.
     pub fn conflicting(&self) -> bool {
         self.state == "OPEN" && (self.mergeable == "CONFLICTING" || self.merge_state == "DIRTY")
@@ -1102,6 +1240,27 @@ impl Snapshot {
                 out.push_str(&format!("\n  pending: {}{}", check.name, required(check)));
             }
         }
+        if let Some(review) = &self.comment_review {
+            let head = review.reviewed_head.as_deref().unwrap_or("unknown");
+            let current = if review.reviewed_head_is_current(&self.head) {
+                "current head"
+            } else {
+                "not current head"
+            };
+            if review.verdict == ReviewVerdict::FailedRun {
+                out.push_str(&format!(
+                    "\n{} run FAILED on {head} — no verdict ({current}) · {} open issues",
+                    review.label, review.open_count,
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\n{}: {} on commit {head} ({current}) · {} open issues",
+                    review.label,
+                    review.verdict.as_str(),
+                    review.open_count,
+                ));
+            }
+        }
         let seen: HashMap<&str, &Comment> = since
             .into_iter()
             .flat_map(Self::all_comments)
@@ -1196,6 +1355,8 @@ pub fn transitions(before: &Snapshot, after: &Snapshot, until: &[Event]) -> Vec<
             Event::CheckFailed => after.count(CheckState::Failed) > 0,
             Event::ReviewChanged => {
                 before.review_decision != after.review_decision
+                    || (after.comment_review_verdict().is_some()
+                        && before.comment_review_verdict() != after.comment_review_verdict())
                     || before.reviews.len() != after.reviews.len()
                     || before.reviews.last() != after.reviews.last()
             }
@@ -1232,7 +1393,9 @@ pub fn transitions(before: &Snapshot, after: &Snapshot, until: &[Event]) -> Vec<
 }
 
 /// What a watch that started at `baseline` reports once it polls `current`
-/// after `previous`: the wanted `transitions` since the baseline, plus
+/// after `previous`: the wanted `transitions` since the baseline, a completed
+/// automated comment-review verdict that changed since `previous` (such as a
+/// same-head retry passing through `Pending` back to the same verdict), plus
 /// `conflict` when the PR turned conflicting since the previous poll, which
 /// is reported unwanted because a conflict blocks the merge and can stop
 /// checks from running.
@@ -1243,6 +1406,14 @@ pub fn watch_events(
     until: &[Event],
 ) -> Vec<Event> {
     let mut events = transitions(baseline, current, until);
+    if until.contains(&Event::ReviewChanged)
+        && !events.contains(&Event::ReviewChanged)
+        && current.comment_review_verdict().is_some()
+        && previous.comment_review_verdict() != current.comment_review_verdict()
+    {
+        events.push(Event::ReviewChanged);
+        events.sort();
+    }
     if current.conflicting() && !previous.conflicting() && !events.contains(&Event::Conflict) {
         events.push(Event::Conflict);
         events.sort();

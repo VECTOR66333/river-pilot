@@ -154,6 +154,59 @@ internal class MessageDrafts(
 
     fun editor(record: DraftRecord) = editor(record.filename, record)
 
+    /**
+     * Whether this device holds any unsent composer draft, queued-message edit, unreadable draft,
+     * or legacy `queued-` edit matching any of [queuedMessageIds] on [thread]. Checks live editors,
+     * scanned records, and on-disk draft files when startup scan is still in progress or previously
+     * failed.
+     */
+    suspend fun hasUnsentDraft(
+        thread: ThreadKey,
+        queuedMessageIds: Collection<String> = emptyList(),
+    ): Boolean {
+        val threadFile = id(thread.host + "\u0000" + thread.thread)
+        val expectedQueuedFiles =
+            queuedMessageIds.mapTo(HashSet()) { messageId ->
+                "queued-" + id(thread.host + "\u0000" + thread.thread + "\u0000" + messageId)
+            }
+        fun matchesFile(filename: String): Boolean =
+            filename == threadFile || filename in expectedQueuedFiles
+        if (
+            editors.entries.any { (filename, editor) ->
+                (matchesFile(filename) || editor.belongsTo(thread)) && editor.hasUnsentContent
+            }
+        ) {
+            return true
+        }
+        if (
+            records.values.any { record ->
+                (record.thread == thread || matchesFile(record.filename)) &&
+                    (record.hasChanges || record.unreadable)
+            }
+        ) {
+            return true
+        }
+        if (!scanning && !scanError.value) return false
+        return withContext(io) {
+            if (Files.notExists(directory.toPath())) return@withContext false
+            val files =
+                directory.listFiles { file ->
+                    file.isFile && !file.name.startsWith(".") && file.name != "new-message"
+                } ?: return@withContext true
+            files.any { file ->
+                try {
+                    val record = readDraftRecord(file)
+                    (record.thread == thread || matchesFile(file.name)) &&
+                        (record.hasChanges || record.unreadable)
+                } catch (_: NoSuchFileException) {
+                    false
+                } catch (_: IOException) {
+                    matchesFile(file.name)
+                }
+            }
+        }
+    }
+
     private fun editor(filename: String, owner: DraftRecord?): MessageDraft =
         editors
             .getOrPut(filename) {
@@ -355,6 +408,11 @@ internal class MessageDraft(
 
     val queuedEditOpen
         get() = content.queuedOpen || openingQueuedEdit
+
+    val hasUnsentContent
+        get() = content.hasChanges || queuedEditOpen || problem == DraftProblem.Read
+
+    fun belongsTo(thread: ThreadKey): Boolean = owner?.thread == thread
 
     // Opening an unmodified message also survives leaving the thread. Loading an existing
     // edit takes precedence over the host's prompt, including an intentionally empty edit.

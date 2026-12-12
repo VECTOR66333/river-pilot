@@ -854,6 +854,12 @@ class ThreadStore(
                 if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
                 check(host(host)?.snapshot?.capabilities?.warpEdits == true) { "Update River Pilot on this computer to edit warps." }
             }
+            if (action is Action.SetPlacement) {
+                if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
+                check(host(host)?.snapshot?.capabilities?.placementEdits == true) {
+                    "Update River Pilot on this computer to move or retire threads."
+                }
+            }
             relay.call(host, "act", buildJsonObject { put("action", action.json) })
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -861,6 +867,10 @@ class ThreadStore(
             error.value = failure.message
             throw failure
         }
+    }
+
+    suspend fun ensureOutboxLoaded() {
+        outbox?.ensureLoaded()
     }
 
     suspend fun act(
