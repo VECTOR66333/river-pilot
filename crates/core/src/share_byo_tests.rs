@@ -33,9 +33,9 @@ use crate::{
     session::{Request, handle},
     share_byo::{
         HttpByoShareProvider, HttpProviderConfig, MAX_PROVIDER_ID_LEN, MAX_RESPONSE_BYTES,
-        OutstandingSharesError, ProviderEntry, ShareProvidersFile, build_auth_value,
-        delete_provider, ensure_not_reserved, has_outstanding_shares, outstanding_shares_error,
-        read_secret, save_provider, secret_account, validate_url,
+        OutstandingSharesError, ProviderEntry, ShareProviderAction, ShareProvidersFile,
+        build_auth_value, delete_provider, ensure_not_reserved, has_outstanding_shares,
+        outstanding_shares_error, read_secret, save_provider, secret_account, validate_url,
     },
     store::Store,
 };
@@ -133,7 +133,7 @@ fn secret_namespace_is_disjoint_from_model_provider_api_keys() -> Result<()> {
     let cfg = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("foo", "https://share.example.test"),
         Some("share-token-456"),
     )?;
@@ -146,7 +146,7 @@ fn secret_namespace_is_disjoint_from_model_provider_api_keys() -> Result<()> {
     );
 
     // Deleting the BYO provider never deletes the model provider's secret.
-    assert!(delete_provider(&config, &secrets, &store, "foo")?);
+    assert!(delete_provider(&config, &secrets, |f| f(&store), "foo")?);
     assert_eq!(secrets.read(&model_acct)?, "model-api-key-123");
     assert_eq!(secrets.read_optional(&share_acct)?, None);
 
@@ -154,7 +154,7 @@ fn secret_namespace_is_disjoint_from_model_provider_api_keys() -> Result<()> {
     let cfg2 = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("foo", "https://share.example.test"),
         Some("share-token-789"),
     )?;
@@ -174,7 +174,7 @@ fn secret_namespace_is_disjoint_from_model_provider_api_keys() -> Result<()> {
     save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg(&max_id, "https://share.example.test"),
         None,
     )?;
@@ -183,7 +183,7 @@ fn secret_namespace_is_disjoint_from_model_provider_api_keys() -> Result<()> {
         save_provider(
             &config,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg(&too_long, "https://share.example.test"),
             None,
         )
@@ -296,21 +296,32 @@ url = "https://gist-clash.example.test"
     save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("http-two", "https://two.example.test"),
         Some("tok-two"),
     )?;
     let mut updated_future = http_cfg("http-future", "https://future.example.test");
     updated_future.label = "HTTP Future Renamed".into();
-    save_provider(&config, &secrets, &store, updated_future, Some("tok-fut"))?;
-    assert!(delete_provider(&config, &secrets, &store, "http-two")?);
+    save_provider(
+        &config,
+        &secrets,
+        |f| f(&store),
+        updated_future,
+        Some("tok-fut"),
+    )?;
+    assert!(delete_provider(
+        &config,
+        &secrets,
+        |f| f(&store),
+        "http-two"
+    )?);
 
     // Refuses saving reserved built-in ID or overwriting/deleting preserved Unknown entries.
     assert!(
         save_provider(
             &config,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg("github-gist", "https://clash.example.test"),
             None,
         )
@@ -320,7 +331,7 @@ url = "https://gist-clash.example.test"
         save_provider(
             &config,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg("http-bad", "https://clash.example.test"),
             None,
         )
@@ -330,14 +341,14 @@ url = "https://gist-clash.example.test"
         save_provider(
             &config,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg("future-s3", "https://clash.example.test"),
             None,
         )
         .is_err()
     );
-    assert!(delete_provider(&config, &secrets, &store, "http-bad").is_err());
-    assert!(delete_provider(&config, &secrets, &store, "future-s3").is_err());
+    assert!(delete_provider(&config, &secrets, |f| f(&store), "http-bad").is_err());
+    assert!(delete_provider(&config, &secrets, |f| f(&store), "future-s3").is_err());
 
     let reloaded = ShareProvidersFile::load_from(&providers_path)?;
     assert_eq!(reloaded.extra, top_extra_before);
@@ -432,7 +443,7 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("guarded", "https://orig.example.test"),
         Some("guard-secret"),
     )?;
@@ -443,14 +454,14 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     // Active share: URL change and delete MUST fail with `ActiveOrPending` and keep TOML + secret intact.
     assert!(has_outstanding_shares(&store, "guarded")?);
     assert!(matches!(
-        outstanding_shares_error(&store, "guarded", "changing its URL")?,
+        outstanding_shares_error(&store, "guarded", ShareProviderAction::ChangeUrl)?,
         Some(OutstandingSharesError::ActiveOrPending { ref provider_id, action })
-            if provider_id == "guarded" && action == "changing its URL"
+            if provider_id == "guarded" && action == ShareProviderAction::ChangeUrl
     ));
     let url_err = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("guarded", "https://new-host.example.test"),
         Some("new-secret"),
     )
@@ -458,14 +469,14 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     assert!(matches!(
         url_err.downcast_ref::<OutstandingSharesError>(),
         Some(OutstandingSharesError::ActiveOrPending { provider_id, action })
-            if provider_id == "guarded" && *action == "changing its URL"
+            if provider_id == "guarded" && *action == ShareProviderAction::ChangeUrl
     ));
-    let del_err = delete_provider(&config, &secrets, &store, "guarded")
+    let del_err = delete_provider(&config, &secrets, |f| f(&store), "guarded")
         .expect_err("delete with active share must fail");
     assert!(matches!(
         del_err.downcast_ref::<OutstandingSharesError>(),
         Some(OutstandingSharesError::ActiveOrPending { provider_id, action })
-            if provider_id == "guarded" && *action == "deleting it"
+            if provider_id == "guarded" && *action == ShareProviderAction::Delete
     ));
     assert_eq!(fs_err::read_to_string(&providers_path)?, toml_before);
     assert!(secrets.read_optional(&acct)?.is_some());
@@ -473,7 +484,7 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     // Same-URL label/secret update MUST still be allowed while share is active!
     let mut same_url = http_cfg("guarded", "https://orig.example.test");
     same_url.label = "Guarded Renamed".into();
-    let saved = save_provider(&config, &secrets, &store, same_url, Some("rotated"))?;
+    let saved = save_provider(&config, &secrets, |f| f(&store), same_url, Some("rotated"))?;
     assert_eq!(
         read_secret(&secrets, &config, &saved)?
             .as_deref()
@@ -487,7 +498,7 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     let readd_err = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("guarded", "https://readded.example.test"),
         Some("new-tok"),
     )
@@ -495,7 +506,7 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     assert!(matches!(
         readd_err.downcast_ref::<OutstandingSharesError>(),
         Some(OutstandingSharesError::ActiveOrPending { provider_id, action })
-            if provider_id == "guarded" && *action == "re-adding it"
+            if provider_id == "guarded" && *action == ShareProviderAction::ReAdd
     ));
     write_private(&providers_path, &toml_before)?;
 
@@ -508,7 +519,7 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
         ("revoked", 0, 1, false),
         ("abandoned", 0, 0, true),
     ] {
-        let expect_err = |err: &anyhow::Error, expected_action: &str| match (
+        let expect_err = |err: &anyhow::Error, expected_action: ShareProviderAction| match (
             retired,
             err.downcast_ref::<OutstandingSharesError>(),
         ) {
@@ -536,32 +547,32 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
         let err = save_provider(
             &config,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg("guarded", "https://new-host.example.test"),
             None,
         )
         .expect_err("expected URL change blocked");
         assert!(
-            expect_err(&err, "changing its URL"),
+            expect_err(&err, ShareProviderAction::ChangeUrl),
             "wrong error on URL change for state={state} uncertain={uncertain} in_flight={in_flight}: {err:#}"
         );
-        let err = delete_provider(&config, &secrets, &store, "guarded")
+        let err = delete_provider(&config, &secrets, |f| f(&store), "guarded")
             .expect_err("expected delete blocked");
         assert!(
-            expect_err(&err, "deleting it"),
+            expect_err(&err, ShareProviderAction::Delete),
             "wrong error on delete for state={state} uncertain={uncertain} in_flight={in_flight}: {err:#}"
         );
         write_private(&providers_path, "")?;
         let err = save_provider(
             &config,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg("guarded", "https://readded.example.test"),
             None,
         )
         .expect_err("expected re-add blocked");
         assert!(
-            expect_err(&err, "re-adding it"),
+            expect_err(&err, ShareProviderAction::ReAdd),
             "wrong error on re-add for state={state} uncertain={uncertain} in_flight={in_flight}: {err:#}"
         );
         write_private(&providers_path, &toml_before)?;
@@ -570,9 +581,9 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     // Active + abandoned together prioritizes `ActiveOrPending`.
     insert_share_row(&store, "sh-2", "guarded", "active", 0, 0)?;
     assert!(matches!(
-        outstanding_shares_error(&store, "guarded", "deleting it")?,
+        outstanding_shares_error(&store, "guarded", ShareProviderAction::Delete)?,
         Some(OutstandingSharesError::ActiveOrPending { ref provider_id, action })
-            if provider_id == "guarded" && action == "deleting it"
+            if provider_id == "guarded" && action == ShareProviderAction::Delete
     ));
     store
         .conn
@@ -586,18 +597,23 @@ fn outstanding_shares_block_url_change_and_deletion_until_cleanly_revoked() -> R
     )?;
     assert!(!has_outstanding_shares(&store, "guarded")?);
     assert_eq!(
-        outstanding_shares_error(&store, "guarded", "deleting it")?,
+        outstanding_shares_error(&store, "guarded", ShareProviderAction::Delete)?,
         None
     );
     let moved = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("guarded", "https://new-host.example.test"),
         Some("moved-secret"),
     )?;
     assert_eq!(moved.url, "https://new-host.example.test");
-    assert!(delete_provider(&config, &secrets, &store, "guarded")?);
+    assert!(delete_provider(
+        &config,
+        &secrets,
+        |f| f(&store),
+        "guarded"
+    )?);
     assert_eq!(secrets.read_optional(&acct)?, None);
     assert!(
         ShareProvidersFile::load_from(&providers_path)?
@@ -624,7 +640,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     let cfg_a = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("acme", "https://a.example.test"),
         Some("top-secret-alpha-777"),
     )?;
@@ -638,7 +654,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     // Same-URL metadata update with `secret = None` MUST preserve the existing token!
     let mut renamed_a = cfg_a.clone();
     renamed_a.label = "Acme Renamed".into();
-    let renamed_a = save_provider(&config, &secrets, &store, renamed_a, None)?;
+    let renamed_a = save_provider(&config, &secrets, |f| f(&store), renamed_a, None)?;
     assert_eq!(
         read_secret(&secrets, &config, &renamed_a)?
             .as_deref()
@@ -662,7 +678,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     let cfg_b = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("acme", "https://b.example.test"),
         None,
     )?;
@@ -674,7 +690,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     let back_to_a = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("acme", "https://a.example.test"),
         None,
     )?;
@@ -682,7 +698,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     let cfg_b = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("acme", "https://b.example.test"),
         None,
     )?;
@@ -691,7 +707,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     let saved_b = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         cfg_b.clone(),
         Some("secret-for-b"),
     )?;
@@ -711,13 +727,13 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
         let ro_saved = save_provider(
             &ro_cfg,
             &secrets,
-            &store,
+            |f| f(&store),
             http_cfg("acme-ro", "https://ro.example.test"),
             Some("keep-on-write-fail"),
         )?;
         let ro_acct = secret_account(&ro_cfg, "acme-ro");
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500))?;
-        let res = save_provider(&ro_cfg, &secrets, &store, ro_saved.clone(), Some(""));
+        let res = save_provider(&ro_cfg, &secrets, |f| f(&store), ro_saved.clone(), Some(""));
         std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700))?;
         assert!(
             res.is_err(),
@@ -733,9 +749,9 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
         assert!(secrets.read_optional(&ro_acct)?.is_some());
     }
     secrets.fail_delete.store(true, Ordering::SeqCst);
-    assert!(save_provider(&config, &secrets, &store, saved_b.clone(), Some("")).is_err());
+    assert!(save_provider(&config, &secrets, |f| f(&store), saved_b.clone(), Some("")).is_err());
     secrets.fail_delete.store(false, Ordering::SeqCst);
-    save_provider(&config, &secrets, &store, saved_b.clone(), Some(""))?;
+    save_provider(&config, &secrets, |f| f(&store), saved_b.clone(), Some(""))?;
     assert_eq!(
         secrets.read_optional(&secret_account(&config, "acme"))?,
         None
@@ -749,13 +765,13 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
 
     // Delete-before-remove invariant: secret delete failure preserves TOML entry.
     secrets.fail_delete.store(true, Ordering::SeqCst);
-    assert!(delete_provider(&config, &secrets, &store, "acme").is_err());
+    assert!(delete_provider(&config, &secrets, |f| f(&store), "acme").is_err());
     let still_there = ShareProvidersFile::load_from(&providers_path)?;
     assert_eq!(still_there.entries.len(), 1);
     assert_eq!(still_there.entries[0].id().as_deref(), Some("acme"));
 
     secrets.fail_delete.store(false, Ordering::SeqCst);
-    assert!(delete_provider(&config, &secrets, &store, "acme")?);
+    assert!(delete_provider(&config, &secrets, |f| f(&store), "acme")?);
     assert_eq!(
         secrets.read_optional(&secret_account(&config, "acme"))?,
         None
@@ -774,7 +790,7 @@ fn secret_dest_mismatch_empty_secret_delete_before_remove_and_zero_secret_leak()
     let bad_tok_err = save_provider(
         &config,
         &secrets,
-        &store,
+        |f| f(&store),
         http_cfg("leak-check", "https://a.example.test"),
         Some(&format!("bad\r\n{canary}")),
     )
@@ -1426,16 +1442,13 @@ url = "{base}"
     let mut cfg = http_cfg("redir", &server_a.base_url);
     cfg.auth_header = "X-Api-Key".into();
     cfg.auth_scheme = String::new();
-    let cfg = {
-        let store = core.state.store.lock();
-        save_provider(
-            &config,
-            secrets.as_ref(),
-            &store,
-            cfg,
-            Some("raw-secret-token"),
-        )?
-    };
+    let cfg = save_provider(
+        &config,
+        secrets.as_ref(),
+        |f| f(&core.state.store.lock()),
+        cfg,
+        Some("raw-secret-token"),
+    )?;
     let provider = HttpByoShareProvider::new(cfg, config.clone(), secrets.clone())?
         .with_timeout(Duration::from_secs(5));
 
@@ -1507,18 +1520,17 @@ url = "{base}"
     })
     .await;
     let moved_cfg = {
-        let store = core.state.store.lock();
         save_provider(
             &config,
             secrets.as_ref(),
-            &store,
+            |f| f(&core.state.store.lock()),
             http_cfg("dest-check", "https://orig.example.test"),
             Some("never-forward-token"),
         )?;
         save_provider(
             &config,
             secrets.as_ref(),
-            &store,
+            |f| f(&core.state.store.lock()),
             http_cfg("dest-check", &dest_server.base_url),
             None,
         )?
@@ -2829,6 +2841,2652 @@ async fn http_update_remote_gone_mapping_and_core_settlement() -> Result<()> {
         );
         assert_eq!(row.remote_id, orig_remote);
     }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 13. Condition #2 — `share_byo` actor gate: local `Actor::User` (non-shared)
+//     allowed; phone (`Actor::RemoteControl`), linked peer (`Actor::Peer`),
+//     shared client (`shared_client = true`), and agent turns
+//     (`workflow::execute_in_turn`) are ALL refused, and forwarding to a peer
+//     is refused before sending any bytes.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_actor_gate_refuses_phone_peer_shared_client_and_agent_allows_local_user()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+
+    let tid = create_thread(&core, "Actor Gate Thread", ws.path())?;
+    {
+        let store = core.state.store.lock();
+        let mut thread = store.thread(&tid)?;
+        thread.active_turn = true;
+        store.save_thread(&thread)?;
+    }
+
+    let req = |input: Value| Request::Workflow {
+        thread_id: String::new(),
+        operation: "share_byo".into(),
+        input: Some(input),
+    };
+
+    // 1. Local desktop user (`Actor::User`, `shared_client = false`) -> ALLOWED!
+    let listed =
+        crate::session::handle_in(&core, Actor::User, req(json!({ "action": "list" })), None)
+            .await?;
+    assert_eq!(listed["providers"], json!([]));
+    let saved = crate::session::handle_in(
+        &core,
+        Actor::User,
+        req(json!({
+            "action": "save",
+            "config": {
+                "id": "gate-srv",
+                "label": "Gate Server",
+                "url": "https://gate.example.test",
+            },
+            "secret": "gate-tok",
+        })),
+        None,
+    )
+    .await?;
+    assert_eq!(saved["provider"]["id"], "gate-srv");
+
+    let ops = [
+        json!({ "action": "list" }),
+        json!({
+            "action": "save",
+            "config": { "id": "blocked", "label": "Blocked", "url": "https://b.example.test" },
+            "secret": "nope",
+        }),
+        json!({ "action": "delete", "id": "gate-srv" }),
+    ];
+
+    // 2. Phone (`Actor::RemoteControl`) -> REFUSED!
+    for input in &ops {
+        let err = crate::session::handle_in(&core, Actor::RemoteControl, req(input.clone()), None)
+            .await
+            .expect_err("phone must be refused share_byo");
+        assert_eq!(format!("{err:#}"), "Not available on this host");
+    }
+
+    // 3. Linked peer (`Actor::Peer(_)`) -> REFUSED!
+    for input in &ops {
+        let err = crate::session::handle_in(
+            &core,
+            Actor::Peer("linked-computer".into()),
+            req(input.clone()),
+            None,
+        )
+        .await
+        .expect_err("linked peer must be refused share_byo");
+        assert_eq!(format!("{err:#}"), "Not available on this host");
+    }
+
+    // 4. Shared client (`Actor::User`, `shared_client = true`) -> REFUSED!
+    for input in &ops {
+        let err = crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            req(input.clone()),
+            None,
+            crate::session::CallPolicy::default(),
+            true,
+        )
+        .await
+        .expect_err("shared client must be refused share_byo");
+        assert_eq!(format!("{err:#}"), "Not available on this host");
+    }
+
+    // 5. Agent turn, tool definitions, and direct in-process paths skipping `handle_in` -> REFUSED.
+    assert!(
+        !crate::workflow::agent_may("share_byo"),
+        "share_byo must not appear in AGENT_OPERATIONS"
+    );
+    assert!(
+        crate::tools::definition("share_byo").is_err()
+            && crate::tools::definitions()
+                .all(|def| def.name != "share_byo" && def.operation != "share_byo"),
+        "share_byo must not be registered as an agent tool"
+    );
+    for input in &ops {
+        let err = crate::workflow::execute_in_turn(&core, &tid, "share_byo", input.clone(), None)
+            .await
+            .expect_err("agent turn must be refused share_byo");
+        assert_eq!(format!("{err:#}"), "share_byo is not an agent tool");
+
+        let direct_agent = crate::workflow::execute(&core, &tid, "share_byo", input.clone(), true)
+            .await
+            .expect_err("workflow::execute(agent=true) must refuse share_byo");
+        assert_eq!(
+            format!("{direct_agent:#}"),
+            "share_byo is not an agent tool"
+        );
+
+        let session_agent = crate::workflow::execute_for_session(
+            &core,
+            &tid,
+            "share_byo",
+            input.clone(),
+            true,
+            false,
+        )
+        .await
+        .expect_err("workflow::execute_for_session(agent=true) must refuse share_byo");
+        assert_eq!(
+            format!("{session_agent:#}"),
+            "share_byo is not an agent tool"
+        );
+
+        let direct_dispatch = crate::artifact_shares::execute_workflow(
+            &core,
+            &tid,
+            "share_byo",
+            input.clone(),
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect_err("artifact_shares::execute_workflow(agent=true) must refuse share_byo");
+        assert_eq!(
+            format!("{direct_dispatch:#}"),
+            "share_byo is not an agent tool"
+        );
+
+        let direct_shared = crate::workflow::execute_for_session(
+            &core,
+            &tid,
+            "share_byo",
+            input.clone(),
+            false,
+            true,
+        )
+        .await
+        .expect_err("workflow::execute_for_session(shared_client=true) must refuse share_byo");
+        assert_eq!(format!("{direct_shared:#}"), "Not available on this host");
+
+        let mut peer_out = crate::workflow::PeerExecOut::default();
+        let direct_peer = crate::workflow::execute_for_peer(
+            &core,
+            &tid,
+            "share_byo",
+            input.clone(),
+            &Actor::Peer("peer-host".into()),
+            &crate::session::CallPolicy::default(),
+            &mut peer_out,
+        )
+        .await
+        .expect_err("workflow::execute_for_peer must refuse share_byo");
+        assert_eq!(format!("{direct_peer:#}"), "Not available on this host");
+    }
+
+    // 6. Forwarding `share_byo` to a linked peer MUST be refused before sending anything!
+    struct CountingSession(Arc<AtomicUsize>);
+    impl crate::peers::Session for CountingSession {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": crate::peers::DIAL_CAPABILITIES}})
+        }
+    }
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    core.state.peers.register(Arc::new(crate::peers::Peer::new(
+        "peer-host".into(),
+        "peer".into(),
+        Arc::new(CountingSession(forwarded.clone())),
+    )))?;
+    let fwd_err = crate::session::handle_in(
+        &core,
+        Actor::User,
+        req(json!({
+            "action": "save",
+            "host": "peer-host",
+            "config": { "id": "fwd", "label": "Fwd", "url": "https://fwd.example.test" },
+            "secret": "never-forward-secret",
+        })),
+        None,
+    )
+    .await
+    .expect_err("share_byo must never forward to a linked peer");
+    assert_eq!(format!("{fwd_err:#}"), "Not available on this host");
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
+
+    // Local user's saved provider survived all refused attempts untouched.
+    let still =
+        crate::session::handle_in(&core, Actor::User, req(json!({ "action": "list" })), None)
+            .await?;
+    assert_eq!(still["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(still["providers"][0]["id"], "gate-srv");
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 14. Condition #1 + Fold P1 #2 + Opus P2 #3 — Lock-free secret I/O proven
+//     via `try_lock()` during BOTH `secrets.save()` AND `secrets.delete()`,
+//     atomic re-check race regression tests for BOTH `delete` (preserving &
+//     restoring credentials so an authenticated `revoke` still succeeds!)
+//     and `save` (URL change via `with_store`, zero `#[cfg(test)]` hooks!).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_delete_and_save_races_drop_store_lock_and_abort_on_recheck() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let providers_path = ShareProvidersFile::path_beside(&config);
+    let core = make_core(dir.path())?;
+
+    let expected_auth = "Bearer del-tok-123";
+    let revoke_hits = Arc::new(AtomicUsize::new(0));
+    let revoke_hits_bg = revoke_hits.clone();
+    let revoke_server = MockServer::start(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some(expected_auth) {
+            return MockResp::empty(401);
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("DELETE", "/shares/rem-race-del") => {
+                revoke_hits_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::empty(204)
+            }
+            _ => MockResp::empty(404),
+        }
+    })
+    .await;
+
+    struct RacingSecrets {
+        inner: MemorySecrets,
+        core: Core,
+        arm_delete_race: AtomicBool,
+        raced_provider: String,
+        save_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
+        race_triggered: AtomicBool,
+    }
+    impl Secrets for RacingSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            // Instant failure (never hang) if `store.lock()` is ever held during `secrets.save()`!
+            let _guard = self
+                .core
+                .state
+                .store
+                .try_lock()
+                .expect("store.lock() must NOT be held during secrets.save()");
+            drop(_guard);
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.save(account, key)
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.inner.read(account)
+        }
+        fn read_optional(&self, account: &str) -> Result<Option<String>> {
+            self.inner.read_optional(account)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            // Instant failure (never hang) if `store.lock()` is ever held during `secrets.delete()`!
+            let guard = self
+                .core
+                .state
+                .store
+                .try_lock()
+                .expect("store.lock() must NOT be held during secrets.delete()");
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            if self.arm_delete_race.swap(false, Ordering::SeqCst) {
+                self.race_triggered.store(true, Ordering::SeqCst);
+                insert_share_row(&guard, "sh-race-del", &self.raced_provider, "active", 0, 0)?;
+                guard.conn.execute(
+                    "UPDATE artifact_shares SET remote_id = 'rem-race-del' WHERE id = 'sh-race-del'",
+                    [],
+                )?;
+            }
+            drop(guard);
+            self.inner.delete(account)
+        }
+    }
+
+    let racing_secrets = Arc::new(RacingSecrets {
+        inner: MemorySecrets::default(),
+        core: core.clone(),
+        arm_delete_race: AtomicBool::new(false),
+        raced_provider: "race-del".into(),
+        save_calls: AtomicUsize::new(0),
+        delete_calls: AtomicUsize::new(0),
+        race_triggered: AtomicBool::new(false),
+    });
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config.clone(), racing_secrets.clone());
+
+    let call = |input: Value| {
+        let c = core.clone();
+        async move {
+            handle(
+                &c,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_byo".into(),
+                    input: Some(input),
+                },
+            )
+            .await
+        }
+    };
+
+    // Part A: Successful URL-change `save` exercising `try_lock()` on BOTH `secrets.save` AND `secrets.delete`!
+    call(json!({
+        "action": "save",
+        "config": { "id": "move-ok", "label": "Move OK", "url": "https://m1.example.test" },
+        "secret": "m1-tok",
+    }))
+    .await?;
+    call(json!({
+        "action": "save",
+        "config": { "id": "move-ok", "label": "Move OK", "url": "https://m2.example.test" },
+    }))
+    .await?;
+    call(json!({
+        "action": "save",
+        "config": { "id": "move-ok", "label": "Move OK", "url": "https://m3.example.test" },
+        "secret": "m3-tok",
+    }))
+    .await?;
+    assert!(racing_secrets.save_calls.load(Ordering::SeqCst) >= 2);
+    assert!(racing_secrets.delete_calls.load(Ordering::SeqCst) >= 1);
+
+    // Part B: `delete` race — active share appears during `secrets.delete()`.
+    // Must abort, leave TOML intact, RESTORE original credentials, AND allow authenticated revoke!
+    call(json!({
+        "action": "save",
+        "config": {
+            "id": "race-del",
+            "label": "Race Delete",
+            "url": revoke_server.base_url,
+        },
+        "secret": "del-tok-123",
+    }))
+    .await?;
+    let toml_before_del = fs_err::read_to_string(&providers_path)?;
+
+    racing_secrets.arm_delete_race.store(true, Ordering::SeqCst);
+    let del_err = call(json!({ "action": "delete", "id": "race-del" }))
+        .await
+        .expect_err(
+            "delete must abort on re-check when an active share appears during secrets.delete",
+        );
+    assert!(
+        racing_secrets.race_triggered.load(Ordering::SeqCst),
+        "test hook inside secrets.delete must have executed"
+    );
+    assert!(
+        matches!(
+            del_err.downcast_ref::<OutstandingSharesError>(),
+            Some(OutstandingSharesError::ActiveOrPending { provider_id, action })
+                if provider_id == "race-del" && *action == ShareProviderAction::Delete
+        ),
+        "expected OutstandingSharesError::ActiveOrPending(Delete) on delete race, got: {del_err:#}"
+    );
+    assert_eq!(
+        fs_err::read_to_string(&providers_path)?,
+        toml_before_del,
+        "share-providers.toml must stay untouched when delete re-check aborts"
+    );
+    assert_eq!(
+        read_secret(
+            racing_secrets.as_ref(),
+            &config,
+            &http_cfg("race-del", &revoke_server.base_url),
+        )?
+        .as_deref()
+        .map(String::as_str),
+        Some("del-tok-123"),
+        "aborted delete MUST restore original credentials"
+    );
+    // Proves the restored token actually authenticates remote revocation of the raced share!
+    let revoked = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": "sh-race-del" })),
+        },
+    )
+    .await?;
+    assert_eq!(revoked["share"]["state"], "revoked");
+    assert_eq!(revoke_hits.load(Ordering::SeqCst), 1);
+
+    // Part C: `save` (URL-change) race via `with_store` callback (ZERO `#[cfg(test)]` hooks!):
+    // Check #1 (invocation 0) sees clean; before Re-check #2 (invocation 1), active share appears!
+    call(json!({
+        "action": "save",
+        "config": {
+            "id": "race-save",
+            "label": "Race Save",
+            "url": "https://old.example.test",
+        },
+        "secret": "keep-save-tok-789",
+    }))
+    .await?;
+    let toml_before_save = fs_err::read_to_string(&providers_path)?;
+    let store_calls = AtomicUsize::new(0);
+    let save_err = save_provider(
+        &config,
+        racing_secrets.as_ref(),
+        |f| {
+            let n = store_calls.fetch_add(1, Ordering::SeqCst);
+            let store = core
+                .state
+                .store
+                .try_lock()
+                .expect("store.lock() must not be held on with_store re-entry");
+            if n == 1 {
+                insert_share_row(&store, "sh-race-save", "race-save", "active", 0, 0)?;
+            }
+            f(&store)
+        },
+        http_cfg("race-save", "https://new.example.test"),
+        Some("new-save-tok-999"),
+    )
+    .expect_err("URL-change save must abort on re-check when an active share appears");
+    assert_eq!(store_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        matches!(
+            save_err.downcast_ref::<OutstandingSharesError>(),
+            Some(OutstandingSharesError::ActiveOrPending { provider_id, action })
+                if provider_id == "race-save" && *action == ShareProviderAction::ChangeUrl
+        ),
+        "expected OutstandingSharesError::ActiveOrPending(ChangeUrl) on save race, got: {save_err:#}"
+    );
+    assert_eq!(
+        fs_err::read_to_string(&providers_path)?,
+        toml_before_save,
+        "share-providers.toml must keep old URL when save re-check aborts"
+    );
+    assert_eq!(
+        read_secret(
+            racing_secrets.as_ref(),
+            &config,
+            &http_cfg("race-save", "https://old.example.test"),
+        )?
+        .as_deref()
+        .map(String::as_str),
+        Some("keep-save-tok-789"),
+        "existing secret slot must remain untouched when save re-check aborts"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 15. Condition #3 — Full `share_byo` workflow contract (`list`, `save`,
+//     `delete`), ZERO secret/envelope bytes in every JSON reply and error
+//     (including JSON parse errors and secret-store errors, plus always
+//     emitting EVENT on TOML write), and `RetiredByForgottenShares` Display.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_workflow_contract_zero_secrets_and_retired_id_display() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+
+    let canary = "canary-byo-tok-77419";
+    let base_url = "https://byo.example.test";
+
+    struct EchoingFailSecrets {
+        inner: MemorySecrets,
+        fail_save: AtomicBool,
+        fail_read: AtomicBool,
+        fail_delete: AtomicBool,
+    }
+    impl Secrets for EchoingFailSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            if self.fail_save.load(Ordering::SeqCst) {
+                // Intentionally echoes raw JSON envelope to prove `redact_err` redacts it!
+                bail!("simulated store save failure echoing {key}");
+            }
+            self.inner.save(account, key)
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                bail!("simulated store read failure");
+            }
+            self.inner.read(account)
+        }
+        fn read_optional(&self, account: &str) -> Result<Option<String>> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                bail!("simulated store read failure");
+            }
+            self.inner.read_optional(account)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            if self.fail_delete.load(Ordering::SeqCst) {
+                bail!("simulated store delete failure");
+            }
+            self.inner.delete(account)
+        }
+    }
+
+    let secrets = Arc::new(EchoingFailSecrets {
+        inner: MemorySecrets::default(),
+        fail_save: AtomicBool::new(false),
+        fail_read: AtomicBool::new(false),
+        fail_delete: AtomicBool::new(false),
+    });
+
+    struct CaptureEvents(Arc<Mutex<Vec<(String, Value)>>>);
+    impl Events for CaptureEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+    }
+    let captured_events = Arc::new(Mutex::new(Vec::new()));
+    let store = Store::open(dir.path())?;
+    let state = State::new(
+        Install {
+            root: dir.path().to_path_buf(),
+            resource_dir: dir.path().to_path_buf(),
+            system_config_dir: dir.path().to_path_buf(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?;
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(CaptureEvents(captured_events.clone())),
+        Arc::new(NoopPlatform),
+    );
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config.clone(), secrets.clone());
+
+    let assert_no_secret = |text: &str| {
+        assert!(!text.contains(canary), "leaked canary secret: {text}");
+        assert!(
+            !text.contains("\"dest\""),
+            "leaked secret JSON envelope: {text}"
+        );
+    };
+
+    let call = |input: Value| {
+        let c = core.clone();
+        async move {
+            handle(
+                &c,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_byo".into(),
+                    input: Some(input),
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. `list` starts empty.
+    let empty_list = call(json!({ "action": "list" })).await?;
+    assert_eq!(empty_list, json!({ "providers": [] }));
+
+    // 2. `save` creates provider with camelCase fields, emits EVENT, and hides secret.
+    captured_events.lock().clear();
+    let saved = call(json!({
+        "action": "save",
+        "config": {
+            "id": "My-BYO",
+            "label": "My BYO",
+            "url": format!("{base_url}/"),
+            "authHeader": "X-Share-Key",
+            "authScheme": "",
+            "authGated": true,
+            "audienceLabel": "Staff Only",
+        },
+        "secret": canary,
+    }))
+    .await?;
+    assert_no_secret(&saved.to_string());
+    assert_eq!(
+        saved["provider"],
+        json!({
+            "id": "my-byo",
+            "kind": "http",
+            "label": "My BYO",
+            "url": base_url,
+            "authHeader": "X-Share-Key",
+            "authScheme": "",
+            "authGated": true,
+            "audienceLabel": "Staff Only",
+            "effectiveAudienceLabel": "Staff Only",
+            "hasSecret": true,
+        })
+    );
+    assert_eq!(saved["providers"].as_array().unwrap().len(), 1);
+    assert!(
+        captured_events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == crate::artifact_shares::EVENT),
+        "save must emit artifact_shares::EVENT"
+    );
+
+    // 3. `list` reports `hasSecret: true`, and degrades cleanly to `hasSecret: false` on read error.
+    let listed = call(json!({ "action": "list" })).await?;
+    assert_no_secret(&listed.to_string());
+    assert_eq!(listed["providers"][0]["hasSecret"], true);
+
+    secrets.fail_read.store(true, Ordering::SeqCst);
+    let list_on_err = call(json!({ "action": "list" })).await?;
+    assert_no_secret(&list_on_err.to_string());
+    assert_eq!(list_on_err["providers"][0]["hasSecret"], false);
+    secrets.fail_read.store(false, Ordering::SeqCst);
+
+    // 4. Same-URL update with `secret` omitted/null keeps existing secret.
+    let renamed = call(json!({
+        "action": "save",
+        "config": {
+            "id": "my-byo",
+            "label": "My BYO Renamed",
+            "url": base_url,
+            "authHeader": "X-Share-Key",
+            "authScheme": "",
+            "authGated": true,
+            "audienceLabel": null,
+        },
+        "secret": null,
+    }))
+    .await?;
+    assert_no_secret(&renamed.to_string());
+    assert_eq!(renamed["provider"]["hasSecret"], true);
+    assert_eq!(renamed["provider"]["effectiveAudienceLabel"], "Restricted");
+
+    // 5. Zero-secret checks on JSON parse errors and secret-store errors
+    //    (still emitting EVENT when share-providers.toml was written!).
+    let bad_type_err = call(json!({
+        "action": "save",
+        "config": {
+            "id": "my-byo",
+            "label": "Bad Type",
+            "url": base_url,
+            "authGated": canary,
+        },
+    }))
+    .await
+    .expect_err("wrong-type authGated must fail");
+    assert_eq!(
+        format!("{bad_type_err:#}"),
+        "Invalid share_byo request payload"
+    );
+    assert_no_secret(&format!("{bad_type_err:?}"));
+
+    let bad_action_err = call(json!({ "action": canary }))
+        .await
+        .expect_err("unknown action must fail");
+    assert_eq!(
+        format!("{bad_action_err:#}"),
+        "Invalid share_byo request payload"
+    );
+    assert_no_secret(&format!("{bad_action_err:?}"));
+
+    // Unsupported `"test"` action is rejected cleanly until its dedicated PR.
+    let unsupported_test = call(json!({ "action": "test", "id": "my-byo" }))
+        .await
+        .expect_err("test action is split out of PR 3b-2");
+    assert_eq!(
+        format!("{unsupported_test:#}"),
+        "Invalid share_byo request payload"
+    );
+
+    // Post-TOML secret-save failure must STILL emit `artifact_shares::EVENT` and scrub secret!
+    captured_events.lock().clear();
+    secrets.fail_save.store(true, Ordering::SeqCst);
+    let save_store_err = call(json!({
+        "action": "save",
+        "config": { "id": "my-byo", "label": "My BYO Post-TOML Fail", "url": base_url },
+        "secret": canary,
+    }))
+    .await
+    .expect_err("failing secret save must return error");
+    assert_no_secret(&format!("{save_store_err:#}"));
+    assert_no_secret(&format!("{save_store_err:?}"));
+    assert!(
+        captured_events
+            .lock()
+            .iter()
+            .any(|(name, payload)| name == crate::artifact_shares::EVENT
+                && payload["providerId"] == "my-byo"),
+        "save must emit artifact_shares::EVENT whenever share-providers.toml was written"
+    );
+    secrets.fail_save.store(false, Ordering::SeqCst);
+
+    secrets.fail_read.store(true, Ordering::SeqCst);
+    let del_read_err = call(json!({ "action": "delete", "id": "my-byo" }))
+        .await
+        .expect_err("failing secret read during delete must fail closed");
+    assert_no_secret(&format!("{del_read_err:#}"));
+    secrets.fail_read.store(false, Ordering::SeqCst);
+
+    secrets.fail_delete.store(true, Ordering::SeqCst);
+    let del_store_err = call(json!({ "action": "delete", "id": "my-byo" }))
+        .await
+        .expect_err("failing secret delete must fail closed");
+    assert_no_secret(&format!("{del_store_err:#}"));
+    secrets.fail_delete.store(false, Ordering::SeqCst);
+
+    // 6. Explicit `secret: ""` on `save` clears saved secret.
+    let cleared = call(json!({
+        "action": "save",
+        "config": { "id": "my-byo", "label": "My BYO", "url": base_url },
+        "secret": "",
+    }))
+    .await?;
+    assert_no_secret(&cleared.to_string());
+    assert_eq!(cleared["provider"]["hasSecret"], false);
+
+    // 7. `RetiredByForgottenShares` Display polish for `delete` vs URL change!
+    insert_share_row(
+        &core.state.store.lock(),
+        "sh-abandoned",
+        "my-byo",
+        "abandoned",
+        0,
+        0,
+    )?;
+    let retired_del = call(json!({ "action": "delete", "id": "my-byo" }))
+        .await
+        .expect_err("retired provider cannot be deleted");
+    assert!(matches!(
+        retired_del.downcast_ref::<OutstandingSharesError>(),
+        Some(OutstandingSharesError::RetiredByForgottenShares { provider_id, action })
+            if provider_id == "my-byo" && *action == ShareProviderAction::Delete
+    ));
+    assert_eq!(
+        format!("{retired_del:#}"),
+        "Provider \"my-byo\" is retired because forgotten shares remain recorded; it cannot be deleted"
+    );
+    let retired_url = call(json!({
+        "action": "save",
+        "config": { "id": "my-byo", "label": "My BYO", "url": "https://moved.example.test" },
+    }))
+    .await
+    .expect_err("retired provider cannot change URL");
+    assert_eq!(
+        format!("{retired_url:#}"),
+        "Provider \"my-byo\" is retired by forgotten shares; choose a new ID instead of changing its URL"
+    );
+
+    // Clean up abandoned row and verify `delete` emits EVENT and returns `{ deleted, providers }`.
+    core.state
+        .store
+        .lock()
+        .conn
+        .execute("DELETE FROM artifact_shares WHERE id = 'sh-abandoned'", [])?;
+    captured_events.lock().clear();
+    let deleted = call(json!({ "action": "delete", "id": "My-BYO" })).await?;
+    assert_no_secret(&deleted.to_string());
+    assert_eq!(deleted, json!({ "deleted": "my-byo", "providers": [] }));
+    assert!(
+        captured_events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == crate::artifact_shares::EVENT),
+        "delete must emit artifact_shares::EVENT"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 16. Requirement #4 — Dynamic BYO registration in `artifact_shares::providers`:
+//     `share_byo save` -> `share_providers` immediately exposes it ->
+//     `share_create` / `share_update` / `share_revoke` succeed end-to-end ->
+//     `share_byo delete` removes it; corrupt/non-0600 TOML falls back cleanly
+//     so built-in providers stay unaffected.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_dynamic_registration_end_to_end_lifecycle_and_corrupt_config_fallback()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let providers_path = ShareProvidersFile::path_beside(&config);
+    let secrets = Arc::new(MemorySecrets::default());
+    fs_err::write(ws.path().join("brief.md"), "# Dynamic v1\n")?;
+
+    let expected_auth = "Bearer e2e-dynamic-tok-555";
+    let server = MockServer::start(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some(expected_auth) {
+            return MockResp::empty(401);
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/shares") => MockResp::json(
+                201,
+                json!({ "id": "dyn-1", "url": "https://dyn.example.test/s/dyn-1" }),
+            ),
+            ("PUT", "/shares/dyn-1") => MockResp::json(
+                200,
+                json!({ "id": "dyn-1", "url": "https://dyn.example.test/s/dyn-1" }),
+            ),
+            ("DELETE", "/shares/dyn-1") => MockResp::empty(204),
+            _ => MockResp::empty(404),
+        }
+    })
+    .await;
+
+    // Note: NO `set_test_providers`! Exercises real dynamic `providers(core)` registration.
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+    let tid = create_thread(&core, "Dynamic BYO Thread", ws.path())?;
+
+    let wf = |tid: &str, op: &str, input: Value| {
+        let c = core.clone();
+        let tid = tid.to_owned();
+        let op = op.to_owned();
+        async move {
+            handle(
+                &c,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: tid,
+                    operation: op,
+                    input: Some(input),
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Save BYO provider via `share_byo`.
+    wf(
+        "",
+        "share_byo",
+        json!({
+            "action": "save",
+            "config": {
+                "id": "dyn-srv",
+                "label": "Dynamic Server",
+                "url": server.base_url,
+                "authGated": true,
+                "audienceLabel": "Acme Eng Only",
+            },
+            "secret": "e2e-dynamic-tok-555",
+        }),
+    )
+    .await?;
+
+    // 2. `share_providers` immediately returns the saved BYO provider with accurate audienceLabel,
+    //    and consecutive `load_providers` calls reuse the cached `Arc` instance until invalidated!
+    let cached_a = crate::share_byo::load_providers_status(&core).providers;
+    let cached_b = crate::share_byo::load_providers_status(&core).providers;
+    assert_eq!(cached_a.len(), 1);
+    assert!(
+        Arc::ptr_eq(&cached_a[0], &cached_b[0]),
+        "unchanged share-providers.toml must hit BYO provider cache"
+    );
+
+    let provs = wf("", "share_providers", json!({})).await?;
+    let byo_info = provs["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "dyn-srv")
+        .expect("saved BYO provider must appear in share_providers");
+    assert_eq!(byo_info["label"], "Dynamic Server");
+    assert_eq!(byo_info["audienceKind"], "custom");
+    assert_eq!(byo_info["audienceLabel"], "Acme Eng Only");
+    assert_eq!(byo_info["capabilities"]["authGated"], true);
+    assert_eq!(byo_info["status"]["kind"], "ready");
+
+    // 3. End-to-end `share_create` -> `share_update` -> `share_revoke` through real Core!
+    let created = wf(
+        &tid,
+        "share_create",
+        json!({
+            "provider": "dyn-srv",
+            "targetKind": "file",
+            "targetRef": "brief.md",
+        }),
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["share"]["url"], "https://dyn.example.test/s/dyn-1");
+    assert_eq!(created["share"]["audienceLabel"], "Acme Eng Only");
+
+    fs_err::write(ws.path().join("brief.md"), "# Dynamic v2\n")?;
+    let updated = wf(&tid, "share_update", json!({ "id": share_id })).await?;
+    assert_eq!(updated["share"]["revision"], 2);
+
+    // Deleting while active must fail.
+    assert!(
+        wf(
+            "",
+            "share_byo",
+            json!({ "action": "delete", "id": "dyn-srv" })
+        )
+        .await
+        .is_err()
+    );
+
+    let revoked = wf(&tid, "share_revoke", json!({ "id": share_id })).await?;
+    assert_eq!(revoked["share"]["state"], "revoked");
+
+    // 4. Deleting via `share_byo` succeeds now and immediately removes it from `share_providers`.
+    let deleted = wf(
+        "",
+        "share_byo",
+        json!({ "action": "delete", "id": "dyn-srv" }),
+    )
+    .await?;
+    assert_eq!(deleted["deleted"], "dyn-srv");
+    let provs_after = wf("", "share_providers", json!({})).await?;
+    let list_after = provs_after["providers"].as_array().unwrap();
+    assert!(!list_after.iter().any(|p| p["id"] == "dyn-srv"));
+    assert!(
+        list_after
+            .iter()
+            .any(|p| p["id"] == crate::share_github::GIST_PROVIDER_ID),
+        "built-in GitHub Gist provider must remain available"
+    );
+
+    // 5. Corrupt (and on Unix non-0600) `share-providers.toml` must NOT break built-in providers,
+    //    and failed loads must leave `ByoState::cache` empty so transient failures recover immediately.
+    write_private(&providers_path, "not valid toml = [[\n")?;
+    let provs_corrupt = wf("", "share_providers", json!({})).await?;
+    assert!(
+        !core.state.shares.byo.has_cached_providers(),
+        "corrupt config load failure must not populate BYO provider cache"
+    );
+    assert!(
+        provs_corrupt["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == crate::share_github::GIST_PROVIDER_ID)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // First cache a valid 0600 provider, then chmod to 0644 (same len & mtime!) ->
+        // file stamp MUST detect mode change and fail closed!
+        write_private(
+            &providers_path,
+            "[[providers]]\nkind = \"http\"\nid = \"loose\"\nlabel = \"Loose\"\nurl = \"https://loose.example.test\"\n",
+        )?;
+        assert_eq!(
+            crate::share_byo::load_providers_status(&core)
+                .providers
+                .len(),
+            1
+        );
+        assert!(core.state.shares.byo.has_cached_providers());
+        std::fs::set_permissions(&providers_path, std::fs::Permissions::from_mode(0o644))?;
+        let provs_loose = wf("", "share_providers", json!({})).await?;
+        assert!(
+            !core.state.shares.byo.has_cached_providers(),
+            "failed load must clear BYO provider cache rather than caching an empty list"
+        );
+        let loose_list = provs_loose["providers"].as_array().unwrap();
+        assert!(!loose_list.iter().any(|p| p["id"] == "loose"));
+        assert!(
+            loose_list
+                .iter()
+                .any(|p| p["id"] == crate::share_github::GIST_PROVIDER_ID)
+        );
+        // Restoring 0600 immediately recovers `loose` and repopulates the cache.
+        std::fs::set_permissions(&providers_path, std::fs::Permissions::from_mode(0o600))?;
+        let recovered = crate::share_byo::load_providers_status(&core).providers;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].id(), "loose");
+        assert!(core.state.shares.byo.has_cached_providers());
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 17. Fold P1 #1 — Preflight-to-`begin_publish` race coordination:
+//     (A) An in-flight BYO `delete` holding `ProviderMutationGuard` aborts a
+//         concurrent `share_create_workflow` at `begin_publish` BEFORE
+//         `config_generation` even bumps, with ZERO HTTP upload and ZERO rows.
+//     (B) A completed BYO URL-change `save` during `share_create_workflow`
+//         preflight bumps `config_generation` and aborts `share_create` at
+//         `begin_publish`, with ZERO HTTP upload and ZERO rows.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_preflight_to_begin_publish_race_aborts_publish_on_mutation_and_generation()
+-> Result<()> {
+    use river_pilot_harness::tools::BoxFuture;
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    fs_err::write(ws.path().join("race.md"), "# Race Doc\n")?;
+
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits_bg = post_hits.clone();
+    let server_a = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/shares") => {
+            post_hits_bg.fetch_add(1, Ordering::SeqCst);
+            MockResp::json(
+                201,
+                json!({ "id": "rem-race", "url": "https://a.example.test/s/rem-race" }),
+            )
+        }
+        _ => MockResp::empty(404),
+    })
+    .await;
+
+    struct PausingDeleteSecrets {
+        inner: MemorySecrets,
+        gate: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+    impl Secrets for PausingDeleteSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.inner.save(account, key)
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.inner.read(account)
+        }
+        fn read_optional(&self, account: &str) -> Result<Option<String>> {
+            self.inner.read_optional(account)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                release
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("timed out waiting for secrets.delete test release");
+            }
+            self.inner.delete(account)
+        }
+    }
+
+    struct GatedProvider {
+        inner: Arc<HttpByoShareProvider>,
+        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+    impl ShareProvider for GatedProvider {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn label(&self) -> &str {
+            self.inner.label()
+        }
+        fn default_audience_kind(&self) -> ShareAudienceKind {
+            self.inner.default_audience_kind()
+        }
+        fn supports_audience(&self, kind: ShareAudienceKind) -> bool {
+            self.inner.supports_audience(kind)
+        }
+        fn audience_label(&self, kind: ShareAudienceKind, emails: &[String]) -> String {
+            self.inner.audience_label(kind, emails)
+        }
+        fn capabilities(&self) -> crate::artifact_shares::ShareCapabilities {
+            self.inner.capabilities()
+        }
+        fn status<'a>(
+            &'a self,
+            core: &'a Core,
+        ) -> BoxFuture<'a, crate::artifact_shares::ShareProviderStatus> {
+            let gate = self.gate.lock().take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    tokio::time::timeout(Duration::from_secs(5), release)
+                        .await
+                        .expect("timed out waiting for share_create status release")
+                        .ok();
+                }
+                self.inner.status(core).await
+            })
+        }
+        fn publish<'a>(
+            &'a self,
+            core: &'a Core,
+            upload: ShareUpload,
+        ) -> BoxFuture<'a, Result<crate::artifact_shares::ShareRemoteResult>> {
+            self.inner.publish(core, upload)
+        }
+        fn update<'a>(
+            &'a self,
+            core: &'a Core,
+            upload: ShareUpload,
+        ) -> BoxFuture<'a, Result<crate::artifact_shares::ShareRemoteResult>> {
+            self.inner.update(core, upload)
+        }
+        fn revoke<'a>(&'a self, core: &'a Core, req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+            self.inner.revoke(core, req)
+        }
+    }
+
+    let secrets = Arc::new(PausingDeleteSecrets {
+        inner: MemorySecrets::default(),
+        gate: Mutex::new(None),
+    });
+    let core = make_core(dir.path())?;
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config.clone(), secrets.clone());
+    let tid = create_thread(&core, "Preflight Race Thread", ws.path())?;
+
+    // Save provider and install gated wrapper matching its ID.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "race-pub", "label": "Race Pub", "url": server_a.base_url },
+                "secret": "race-pub-tok",
+            })),
+        },
+    )
+    .await?;
+
+    let inner = Arc::new(HttpByoShareProvider::new(
+        http_cfg("race-pub", &server_a.base_url),
+        config.clone(),
+        secrets.clone(),
+    )?);
+    let gated = Arc::new(GatedProvider {
+        inner,
+        gate: Mutex::new(None),
+    });
+    core.state.shares.set_test_providers(vec![gated.clone()]);
+
+    // Subcase A: In-flight `delete` holds `ProviderMutationGuard` during `secrets.delete()`.
+    let (pub_entered_tx, pub_entered_rx) = oneshot::channel();
+    let (pub_rel_tx, pub_rel_rx) = oneshot::channel();
+    *gated.gate.lock() = Some((pub_entered_tx, pub_rel_rx));
+    let core_pub = core.clone();
+    let tid_pub = tid.clone();
+    let pub_task = tokio::spawn(async move {
+        handle(
+            &core_pub,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_pub,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "race-pub",
+                    "targetKind": "file",
+                    "targetRef": "race.md",
+                })),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), pub_entered_rx)
+        .await
+        .expect("timed out waiting for share_create preflight (subcase A)")?;
+
+    // Start `share_byo delete`, paused inside `secrets.delete()` (guard held, gen NOT bumped yet!).
+    let (del_entered_tx, del_entered_rx) = oneshot::channel();
+    let (del_rel_tx, del_rel_rx) = std::sync::mpsc::channel();
+    *secrets.gate.lock() = Some((del_entered_tx, del_rel_rx));
+    let core_del = core.clone();
+    let del_task = tokio::spawn(async move {
+        handle(
+            &core_del,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_byo".into(),
+                input: Some(json!({ "action": "delete", "id": "race-pub" })),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), del_entered_rx)
+        .await
+        .expect("timed out waiting for secrets.delete pause")?;
+
+    // Release `share_create` while `delete` is mid-flight -> MUST abort on `ProviderMutationGuard`!
+    let _ = pub_rel_tx.send(());
+    let pub_err_a = tokio::time::timeout(Duration::from_secs(5), pub_task)
+        .await
+        .expect("timed out waiting for share_create abort (subcase A)")?
+        .expect_err("share_create must abort while provider is mutating");
+    assert_eq!(
+        format!("{pub_err_a:#}"),
+        "Share provider configuration changed; retry publishing"
+    );
+    let _ = del_rel_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), del_task)
+        .await
+        .expect("timed out waiting for share_byo delete completion")??;
+    assert_eq!(post_hits.load(Ordering::SeqCst), 0);
+    let count_a: i64 = core.state.store.lock().conn.query_row(
+        "SELECT COUNT(*) FROM artifact_shares WHERE provider = 'race-pub'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count_a, 0);
+
+    // Subcase B: Re-add provider, pause `share_create` in preflight, COMPLETE URL-change `save`
+    // (dropping guard, bumping `config_generation`), then release `share_create` -> MUST abort!
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "race-pub", "label": "Race Pub", "url": server_a.base_url },
+                "secret": "race-pub-tok",
+            })),
+        },
+    )
+    .await?;
+
+    let (pub_entered_tx, pub_entered_rx) = oneshot::channel();
+    let (pub_rel_tx, pub_rel_rx) = oneshot::channel();
+    *gated.gate.lock() = Some((pub_entered_tx, pub_rel_rx));
+    let core_pub = core.clone();
+    let tid_pub = tid.clone();
+    let pub_task = tokio::spawn(async move {
+        handle(
+            &core_pub,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_pub,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "race-pub",
+                    "targetKind": "file",
+                    "targetRef": "race.md",
+                })),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), pub_entered_rx)
+        .await
+        .expect("timed out waiting for share_create preflight (subcase B)")?;
+
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "race-pub", "label": "Race Pub Moved", "url": "https://moved.example.test" },
+                "secret": "moved-tok",
+            })),
+        },
+    )
+    .await?;
+
+    let _ = pub_rel_tx.send(());
+    let pub_err_b = tokio::time::timeout(Duration::from_secs(5), pub_task)
+        .await
+        .expect("timed out waiting for share_create abort (subcase B)")?
+        .expect_err("share_create must abort when provider URL changed during preflight");
+    assert_eq!(
+        format!("{pub_err_b:#}"),
+        "Share provider configuration changed; retry publishing"
+    );
+    assert_eq!(post_hits.load(Ordering::SeqCst), 0);
+    let count_b: i64 = core.state.store.lock().conn.query_row(
+        "SELECT COUNT(*) FROM artifact_shares WHERE provider = 'race-pub'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count_b, 0);
+
+    // Subcase C (per-provider generation isolation): mutating `"race-pub"` during
+    // an overlapping preflight publish on unrelated `"other-byo"` MUST NOT abort
+    // `"other-byo"`!
+    let other_inner = Arc::new(HttpByoShareProvider::new(
+        http_cfg("other-byo", &server_a.base_url),
+        config.clone(),
+        secrets.clone(),
+    )?);
+    let other_gated = Arc::new(GatedProvider {
+        inner: other_inner,
+        gate: Mutex::new(None),
+    });
+    core.state
+        .shares
+        .set_test_providers(vec![gated.clone(), other_gated.clone()]);
+    let (other_entered_tx, other_entered_rx) = oneshot::channel();
+    let (other_rel_tx, other_rel_rx) = oneshot::channel();
+    *other_gated.gate.lock() = Some((other_entered_tx, other_rel_rx));
+    let core_other = core.clone();
+    let tid_other = tid.clone();
+    let other_task = tokio::spawn(async move {
+        handle(
+            &core_other,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid_other,
+                operation: "share_create".into(),
+                input: Some(json!({
+                    "provider": "other-byo",
+                    "targetKind": "file",
+                    "targetRef": "race.md",
+                })),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), other_entered_rx)
+        .await
+        .expect("timed out waiting for other-byo preflight (subcase C)")?;
+
+    // Mutate unrelated `"race-pub"` while `"other-byo"` is paused in preflight.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "race-pub", "label": "Race Pub Unrelated", "url": "https://other-moved.example.test" },
+                "secret": "unrelated-tok",
+            })),
+        },
+    )
+    .await?;
+
+    let _ = other_rel_tx.send(());
+    let other_ok = tokio::time::timeout(Duration::from_secs(5), other_task)
+        .await
+        .expect("timed out waiting for other-byo publish (subcase C)")??;
+    assert_eq!(other_ok["share"]["provider"], "other-byo");
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+    // Subcase D (failed `file.save_to` still fences prior generation): when writing
+    // `share-providers.toml` fails (unwritable dir), `provider_generation("race-pub")`
+    // was ALREADY bumped before `file.save_to`, fencing any preflight holding the prior gen!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ro_dir = dir.path().join("ro-fence");
+        fs_err::create_dir(&ro_dir)?;
+        let ro_cfg = ro_dir.join("config.toml");
+        core.state
+            .shares
+            .byo
+            .set_test_storage(ro_cfg, secrets.clone());
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_byo".into(),
+                input: Some(json!({
+                    "action": "save",
+                    "config": { "id": "fence-fail", "label": "Fence Fail", "url": "https://f1.example.test" },
+                })),
+            },
+        )
+        .await?;
+        let gen_before = core.state.shares.byo.provider_generation("fence-fail");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500))?;
+        let write_err = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_byo".into(),
+                input: Some(json!({
+                    "action": "save",
+                    "config": { "id": "fence-fail", "label": "Fence Fail 2", "url": "https://f2.example.test" },
+                })),
+            },
+        )
+        .await;
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700))?;
+        assert!(write_err.is_err(), "unwritable dir must fail file.save_to");
+        assert!(
+            core.state.shares.byo.provider_generation("fence-fail") > gen_before,
+            "generation must bump BEFORE file.save_to so failed writes still fence preflight"
+        );
+        assert!(
+            core.state
+                .shares
+                .byo
+                .ensure_publish_allowed("fence-fail", gen_before)
+                .is_err()
+        );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 18. Receipt digest secret-independence test (Captain 12337682):
+//     `receipts::digest` produces the EXACT same digest for `share_byo` across
+//     distinct `"secret"` values AND with `"secret"` omitted, while changing
+//     any non-secret field (or another workflow op's `"secret"`) changes it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn share_byo_receipt_digest_strips_secret_only() -> Result<()> {
+    let wf = |op: &str, input: Value| Request::Workflow {
+        thread_id: String::new(),
+        operation: op.into(),
+        input: Some(input),
+    };
+
+    let d_secret_a = crate::receipts::digest(&wf(
+        "share_byo",
+        json!({
+            "action": "save",
+            "config": { "id": "my-byo", "label": "My BYO", "url": "https://a.example.test" },
+            "secret": "secret-alpha-1",
+        }),
+    ))?;
+    let d_secret_b = crate::receipts::digest(&wf(
+        "share_byo",
+        json!({
+            "action": "save",
+            "config": { "id": "my-byo", "label": "My BYO", "url": "https://a.example.test" },
+            "secret": "secret-beta-2",
+        }),
+    ))?;
+    let d_omitted = crate::receipts::digest(&wf(
+        "share_byo",
+        json!({
+            "action": "save",
+            "config": { "id": "my-byo", "label": "My BYO", "url": "https://a.example.test" },
+        }),
+    ))?;
+
+    assert_eq!(
+        d_secret_a, d_secret_b,
+        "different share_byo secret values must hash identically"
+    );
+    assert_eq!(
+        d_secret_a, d_omitted,
+        "present vs omitted share_byo secret must hash identically"
+    );
+
+    // Changing any non-secret field MUST change the digest.
+    let d_diff_url = crate::receipts::digest(&wf(
+        "share_byo",
+        json!({
+            "action": "save",
+            "config": { "id": "my-byo", "label": "My BYO", "url": "https://b.example.test" },
+            "secret": "secret-alpha-1",
+        }),
+    ))?;
+    let d_diff_label = crate::receipts::digest(&wf(
+        "share_byo",
+        json!({
+            "action": "save",
+            "config": { "id": "my-byo", "label": "Other Label", "url": "https://a.example.test" },
+            "secret": "secret-alpha-1",
+        }),
+    ))?;
+    assert_ne!(d_secret_a, d_diff_url, "changing url must change digest");
+    assert_ne!(
+        d_secret_a, d_diff_label,
+        "changing label must change digest"
+    );
+
+    // Unrelated workflow ops MUST NOT have `"secret"` stripped.
+    let d_other_a = crate::receipts::digest(&wf("other_op", json!({ "secret": "a" })))?;
+    let d_other_b = crate::receipts::digest(&wf("other_op", json!({ "secret": "b" })))?;
+    assert_ne!(
+        d_other_a, d_other_b,
+        "secret stripping must be scoped strictly to share_byo"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 19. Fold P2 #3 — Rotating credentials via `share_byo` wakes paused live
+//     sync without a second artifact edit (real time, short injected retry
+//     schedule, bounded waits, zero `start_paused`).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_save_wakes_paused_live_sync_after_credential_rotation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets::default());
+
+    let put_auth_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let put_auth_bg = put_auth_seen.clone();
+    let server = MockServer::start(move |req| {
+        let auth = req
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/shares") if auth == "Bearer expired-tok" => MockResp::json(
+                201,
+                json!({ "id": "rem-live-rot", "url": "https://rot.example.test/s/rem-live-rot" }),
+            ),
+            ("PUT", "/shares/rem-live-rot") => {
+                put_auth_bg.lock().push(auth.clone());
+                if auth == "Bearer fresh-tok" {
+                    MockResp::json(
+                        200,
+                        json!({ "id": "rem-live-rot", "url": "https://rot.example.test/s/rem-live-rot" }),
+                    )
+                } else {
+                    MockResp::empty(401)
+                }
+            }
+            _ => MockResp::empty(404),
+        }
+    })
+    .await;
+
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+    core.state
+        .shares
+        .set_debounce_for_test(Duration::from_millis(5));
+    core.state.shares.set_live_sync_retry_timing_for_test(
+        vec![Duration::from_millis(5), Duration::from_millis(5)],
+        Duration::from_millis(5),
+    );
+    let tid = create_thread(&core, "Live Rotation Thread", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({
+            "title": "Rotation Brief",
+            "summary": "Initial",
+            "text": "# Version 1\n",
+        }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+
+    // 1. Save BYO provider with soon-to-expire token and create live-synced brief share.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "live-rot", "label": "Live Rot", "url": server.base_url },
+                "secret": "expired-tok",
+            })),
+        },
+    )
+    .await?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-rot",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["share"]["revision"], 1);
+
+    // 2. Edit brief -> PUT returns 401 -> bounded retries exhaust and live sync pauses!
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief_id,
+                "revision": 1,
+                "text": "# Version 2\n",
+            })),
+        },
+    )
+    .await?;
+    let pause_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        let listed = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+            },
+        )
+        .await?;
+        let row = &listed["shares"][0];
+        if row["liveSyncError"].is_string() {
+            assert_eq!(row["revision"], 1);
+            assert_eq!(row["localChanged"], true);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < pause_deadline,
+            "timed out waiting for live sync to pause after 401 retries; share={row}, put_auth_seen={:?}",
+            *put_auth_seen.lock()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3. Rotate token via `share_byo save` (NO second brief edit!) ->
+    //    `notify_providers_changed` wakes paused live sync, uploads v2, clears pause!
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "live-rot", "label": "Live Rot", "url": server.base_url },
+                "secret": "fresh-tok",
+            })),
+        },
+    )
+    .await?;
+
+    let resume_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        let listed = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+            },
+        )
+        .await?;
+        let row = &listed["shares"][0];
+        if row["revision"] == 2 && row["liveSyncError"].is_null() {
+            assert_eq!(row["id"], share_id);
+            assert_eq!(row["localChanged"], false);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < resume_deadline,
+            "timed out waiting for share_byo rotation to wake live sync; share={row}, put_auth_seen={:?}",
+            *put_auth_seen.lock()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        put_auth_seen
+            .lock()
+            .iter()
+            .any(|auth| auth == "Bearer fresh-tok"),
+        "woken live sync must authenticate with rotated token"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 20. Captain P1 (fdb7bf05) — Corrupt `share-providers.toml` fails closed on
+//     `share_create` / `share_update`, retries pending `share_revoke` with
+//     backoff instead of parking as `ProviderMissing`, recovers automatically
+//     once valid TOML is restored on disk (WITHOUT calling `share_byo` or
+//     restarting), and STILL parks as `ProviderMissing` when a valid config
+//     genuinely omits the provider.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_config_load_failure_retries_revoke_until_recovery_and_fails_closed_on_publish_update()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let providers_path = ShareProvidersFile::path_beside(&config);
+    let secrets = Arc::new(MemorySecrets::default());
+    fs_err::write(ws.path().join("other.md"), "# Other File\n")?;
+
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let put_hits = Arc::new(AtomicUsize::new(0));
+    let delete_hits = Arc::new(AtomicUsize::new(0));
+    let next_remote = Arc::new(AtomicUsize::new(1));
+    let (post_bg, put_bg, del_bg, rem_bg) = (
+        post_hits.clone(),
+        put_hits.clone(),
+        delete_hits.clone(),
+        next_remote.clone(),
+    );
+    let server = MockServer::start(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/shares") => {
+                post_bg.fetch_add(1, Ordering::SeqCst);
+                let n = rem_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::json(
+                    201,
+                    json!({ "id": format!("rem-{n}"), "url": format!("https://acme.example.test/s/rem-{n}") }),
+                )
+            }
+            ("PUT", p) if p.starts_with("/shares/") => {
+                put_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::json(
+                    200,
+                    json!({ "id": p.trim_start_matches("/shares/"), "url": format!("https://acme.example.test{p}") }),
+                )
+            }
+            ("DELETE", p) if p.starts_with("/shares/rem-") => {
+                if req.headers.get("authorization").map(String::as_str)
+                    != Some("Bearer acme-revoke-tok")
+                {
+                    return MockResp::empty(401);
+                }
+                del_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::empty(204)
+            }
+            _ => MockResp::empty(404),
+        }
+    })
+    .await;
+
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+    let tid = create_thread(&core, "Config Load Failure Thread", ws.path())?;
+    let brief1 = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Brief 1", "summary": "S1", "text": "# Brief 1 v1\n" }),
+    )?;
+    let brief1_id = brief1["id"].as_str().unwrap().to_owned();
+    let brief2 = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Brief 2", "summary": "S2", "text": "# Brief 2 v1\n" }),
+    )?;
+    let brief2_id = brief2["id"].as_str().unwrap().to_owned();
+    let brief3 = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Brief 3", "summary": "S3", "text": "# Brief 3 v1\n" }),
+    )?;
+    let brief3_id = brief3["id"].as_str().unwrap().to_owned();
+
+    // 1. Save valid BYO provider `acme` and publish a brief share.
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "acme", "label": "Acme", "url": server.base_url },
+                "secret": "acme-revoke-tok",
+            })),
+        },
+    )
+    .await?;
+    let valid_toml = fs_err::read_to_string(&providers_path)?;
+
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acme",
+                "targetKind": "brief",
+                "targetRef": brief1_id,
+            })),
+        },
+    )
+    .await?;
+    let share1_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Corrupt `share-providers.toml` on disk (portable across Unix + Windows).
+    write_private(&providers_path, "not valid toml = [[\n")?;
+
+    // 3. Fail closed while config is broken: `share_create`, `share_update`, and
+    //    `share_forget_removed_provider` MUST fail with exact unresolved/load errors!
+    let create_err = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acme",
+                "targetKind": "file",
+                "targetRef": "other.md",
+            })),
+        },
+    )
+    .await
+    .expect_err("share_create must fail closed while share-providers.toml is corrupt");
+    assert!(
+        format!("{create_err:#}").contains("is not configured"),
+        "unexpected create error: {create_err:#}"
+    );
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief1_id,
+                "revision": 1,
+                "text": "# Brief 1 v2\n",
+            })),
+        },
+    )
+    .await?;
+    let update_err = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share1_id })),
+        },
+    )
+    .await
+    .expect_err("share_update must fail closed while share-providers.toml is corrupt");
+    assert!(
+        format!("{update_err:#}").contains("is not configured"),
+        "unexpected update error: {update_err:#}"
+    );
+    let forget_corrupt_err = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "acme" })),
+        },
+    )
+    .await
+    .expect_err("share_forget_removed_provider must fail closed while config is corrupt");
+    assert!(
+        format!("{forget_corrupt_err:#}").contains("could not be loaded cleanly"),
+        "unexpected forget error: {forget_corrupt_err:#}"
+    );
+    assert_eq!(post_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(put_hits.load(Ordering::SeqCst), 0);
+    let row_count: i64 = core.state.store.lock().conn.query_row(
+        "SELECT COUNT(*) FROM artifact_shares WHERE provider = 'acme'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(row_count, 1);
+
+    // 4. `share_revoke` while config fails to load MUST defer with `RetryableError`
+    //    (incrementing `revoke_worker_errors`) and MUST NOT park as `ProviderMissing`!
+    let rev1 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share1_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev1["share"]["state"], "pending_revoke");
+    assert!(
+        core.state.shares.revoke_worker_errors_for_test(&share1_id) >= 1,
+        "revoke worker must record RetryableError when share-providers.toml fails to load"
+    );
+    assert!(
+        !core.state.shares.is_revoke_parked(&share1_id),
+        "revoke must NOT park as ProviderMissing while share-providers.toml failed to load"
+    );
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+    // 5. Restore valid `share-providers.toml` on disk (WITHOUT calling `share_byo` or restarting):
+    //    background revoke retry must automatically recover, send DELETE with valid auth,
+    //    and settle the share to `revoked`!
+    write_private(&providers_path, &valid_toml)?;
+    wait_until(
+        "background revoke worker to recover after share-providers.toml is fixed on disk",
+        || {
+            let state: Option<String> = core
+                .state
+                .reader
+                .lock()
+                .conn
+                .query_row(
+                    "SELECT state FROM artifact_shares WHERE id = ?1",
+                    [&share1_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            state.as_deref() == Some("revoked") && delete_hits.load(Ordering::SeqCst) == 1
+        },
+        || {
+            format!(
+                "delete_hits={} errors={} parked={}",
+                delete_hits.load(Ordering::SeqCst),
+                core.state.shares.revoke_worker_errors_for_test(&share1_id),
+                core.state.shares.is_revoke_parked(&share1_id),
+            )
+        },
+    )
+    .await;
+
+    // 6. Valid TOML with malformed `kind = "http"` entry (`auth_gated = "yes"`) alongside
+    //    a healthy HTTP provider (`healthy`): healthy provider still works, malformed `acme`
+    //    fails closed on create/update/forget, revoke defers instead of parking, and fixing
+    //    `auth_gated = true` on disk automatically settles the revoke!
+    let created2 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acme",
+                "targetKind": "brief",
+                "targetRef": brief2_id,
+            })),
+        },
+    )
+    .await?;
+    let share2_id = created2["share"]["id"].as_str().unwrap().to_owned();
+    let broken_http_toml = format!(
+        "[[providers]]\nkind = \"http\"\nid = \"acme\"\nlabel = \"Acme\"\nurl = \"{}\"\nauth_gated = \"yes\"\n\n[[providers]]\nkind = \"http\"\nid = \"healthy\"\nlabel = \"Healthy\"\nurl = \"{}\"\n",
+        server.base_url, server.base_url
+    );
+    write_private(&providers_path, &broken_http_toml)?;
+
+    // Healthy sibling HTTP provider in the SAME file MUST still work!
+    let healthy_pub = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "healthy",
+                "targetKind": "file",
+                "targetRef": "other.md",
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(healthy_pub["share"]["provider"], "healthy");
+
+    // Malformed `acme` fails closed on create, update, and forget!
+    let bad_http_create = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acme",
+                "targetKind": "brief",
+                "targetRef": brief3_id,
+            })),
+        },
+    )
+    .await
+    .expect_err("share_create must fail closed for malformed http entry");
+    assert!(format!("{bad_http_create:#}").contains("is not configured"));
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({ "id": brief2_id, "revision": 1, "text": "# Brief 2 v2\n" })),
+        },
+    )
+    .await?;
+    let bad_http_update = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_update".into(),
+            input: Some(json!({ "id": share2_id })),
+        },
+    )
+    .await
+    .expect_err("share_update must fail closed for malformed http entry");
+    assert!(format!("{bad_http_update:#}").contains("is not configured"));
+    let bad_http_forget = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "acme" })),
+        },
+    )
+    .await
+    .expect_err("share_forget_removed_provider must fail closed when any http entry is invalid");
+    assert!(format!("{bad_http_forget:#}").contains("could not be loaded cleanly"));
+
+    // Revoking `share2` while `acme` is malformed defers (RetryableError, NOT parked!).
+    let rev2 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share2_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev2["share"]["state"], "pending_revoke");
+    assert!(core.state.shares.revoke_worker_errors_for_test(&share2_id) >= 1);
+    assert!(!core.state.shares.is_revoke_parked(&share2_id));
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 1);
+
+    // Fix `auth_gated = true` on disk (zero `share_byo`, zero restart) -> settles to `revoked`!
+    let fixed_http_toml = broken_http_toml.replace("auth_gated = \"yes\"", "auth_gated = true");
+    write_private(&providers_path, &fixed_http_toml)?;
+    wait_until(
+        "background revoke worker to settle after malformed http entry is repaired on disk",
+        || {
+            let state: Option<String> = core
+                .state
+                .reader
+                .lock()
+                .conn
+                .query_row(
+                    "SELECT state FROM artifact_shares WHERE id = ?1",
+                    [&share2_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            state.as_deref() == Some("revoked") && delete_hits.load(Ordering::SeqCst) == 2
+        },
+        || {
+            format!(
+                "delete_hits={} errors={} parked={}",
+                delete_hits.load(Ordering::SeqCst),
+                core.state.shares.revoke_worker_errors_for_test(&share2_id),
+                core.state.shares.is_revoke_parked(&share2_id),
+            )
+        },
+    )
+    .await;
+
+    // 7. Per-ID `unavailable_ids` + trimmed `kind` checks (Opus P2-1 & P3-1):
+    //    `kind = "htp"`, `kind = "s3"` with ID `"acme"`, and `kind = " http "` with bad
+    //    `auth_gated` ALL refuse `share_forget_removed_provider` (both by `provider` and `ids`)
+    //    and defer revoke instead of parking; then clean `kind = "s3"` with ID `"future-s3"`
+    //    (genuinely omitting `"acme"`) STILL parks as `ProviderMissing` and allows forget!
+    let created3 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acme",
+                "targetKind": "brief",
+                "targetRef": brief3_id,
+            })),
+        },
+    )
+    .await?;
+    let share3_id = created3["share"]["id"].as_str().unwrap().to_owned();
+    for bad_variant in [
+        format!(
+            "[[providers]]\nkind = \"htp\"\nid = \"acme\"\nlabel = \"Acme\"\nurl = \"{}\"\n",
+            server.base_url
+        ),
+        "[[providers]]\nkind = \"s3\"\nid = \"acme\"\nbucket = \"docs\"\n".to_owned(),
+        format!(
+            "[[providers]]\nkind = \" http \"\nid = \"other\"\nlabel = \"Other\"\nurl = \"{}\"\nauth_gated = \"yes\"\n",
+            server.base_url
+        ),
+    ] {
+        write_private(&providers_path, &bad_variant)?;
+        assert!(
+            handle(
+                &core,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_forget_removed_provider".into(),
+                    input: Some(json!({ "provider": "acme" })),
+                },
+            )
+            .await
+            .is_err(),
+            "forget by provider must refuse variant: {bad_variant}"
+        );
+        assert!(
+            handle(
+                &core,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_forget_removed_provider".into(),
+                    input: Some(json!({ "ids": [share3_id] })),
+                },
+            )
+            .await
+            .is_err(),
+            "forget by share ids must refuse variant: {bad_variant}"
+        );
+    }
+    // Revoke under `kind = "htp"` with `id = "acme"` defers (RetryableError, NOT parked!).
+    write_private(
+        &providers_path,
+        &format!(
+            "[[providers]]\nkind = \"htp\"\nid = \"acme\"\nlabel = \"Acme\"\nurl = \"{}\"\n",
+            server.base_url
+        ),
+    )?;
+    let rev3_htp = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share3_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev3_htp["share"]["state"], "pending_revoke");
+    assert!(core.state.shares.revoke_worker_errors_for_test(&share3_id) >= 1);
+    assert!(!core.state.shares.is_revoke_parked(&share3_id));
+
+    // Clean future-kind TOML omitting `"acme"` parks cleanly and allows forget!
+    write_private(
+        &providers_path,
+        "[[providers]]\nkind = \"s3\"\nid = \"future-s3\"\nbucket = \"docs\"\n",
+    )?;
+    let rev3 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid,
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share3_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev3["share"]["state"], "pending_revoke");
+    assert!(
+        core.state.shares.is_revoke_parked(&share3_id),
+        "genuinely omitted provider in valid future-kind TOML must still park as ProviderMissing"
+    );
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 2);
+
+    let forgotten = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "acme" })),
+        },
+    )
+    .await?;
+    assert_eq!(forgotten["forgotten"], 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 21. Captain 67c4e399 (3a + 3b) — Unified `last_good_stamp` wake & restart:
+//     (1) Removed -> restored provider wakes parked revoke via `share_providers`.
+//     (2) Backed-off in-flight revoke (in its 2s backoff sleep) wakes
+//         IMMEDIATELY (< 750ms) when repaired TOML is loaded via `share_providers`.
+//     (3) Parked revoke survives daemon restart and completes remotely via
+//         `recover_pending_revokes(&core2)` on the same SQLite DB.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_parked_and_backed_off_revokes_recover_on_config_restore_and_restart()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let providers_path = ShareProvidersFile::path_beside(&config);
+    let secrets = Arc::new(MemorySecrets::default());
+
+    let delete_hits = Arc::new(AtomicUsize::new(0));
+    let next_remote = Arc::new(AtomicUsize::new(1));
+    let (del_bg, rem_bg) = (delete_hits.clone(), next_remote.clone());
+    let server = MockServer::start(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some("Bearer wake-tok") {
+            return MockResp::empty(401);
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/shares") => {
+                let n = rem_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::json(
+                    201,
+                    json!({ "id": format!("rem-w{n}"), "url": format!("https://wake.example.test/s/rem-w{n}") }),
+                )
+            }
+            ("DELETE", p) if p.starts_with("/shares/rem-w") => {
+                del_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::empty(204)
+            }
+            _ => MockResp::empty(404),
+        }
+    })
+    .await;
+
+    let core = make_core(dir.path())?;
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config.clone(), secrets.clone());
+    let tid = create_thread(&core, "Wake Recovery Thread", ws.path())?;
+    let mut brief_ids = Vec::new();
+    for i in 1..=3 {
+        let b = core.state.store.lock().create_brief(
+            &tid,
+            json!({ "title": format!("Wake {i}"), "summary": "S", "text": format!("# W{i}\n") }),
+        )?;
+        brief_ids.push(b["id"].as_str().unwrap().to_owned());
+    }
+
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "acme", "label": "Acme", "url": server.base_url },
+                "secret": "wake-tok",
+            })),
+        },
+    )
+    .await?;
+    let valid_toml = fs_err::read_to_string(&providers_path)?;
+
+    // Part 1: Cleanly removed -> parked -> restored on disk -> `share_providers` wakes revoke!
+    let s1 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(
+                json!({ "provider": "acme", "targetKind": "brief", "targetRef": brief_ids[0] }),
+            ),
+        },
+    )
+    .await?;
+    let share1_id = s1["share"]["id"].as_str().unwrap().to_owned();
+    write_private(&providers_path, "")?;
+    let rev1 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share1_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev1["share"]["state"], "pending_revoke");
+    assert!(core.state.shares.is_revoke_parked(&share1_id));
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 0);
+
+    // Restore on disk and trigger `share_providers` (NO `share_byo`, NO restart).
+    write_private(&providers_path, &valid_toml)?;
+    let _ = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    wait_until(
+        "restored config to wake parked revoke via share_providers",
+        || {
+            let state: Option<String> = core
+                .state
+                .reader
+                .lock()
+                .conn
+                .query_row(
+                    "SELECT state FROM artifact_shares WHERE id = ?1",
+                    [&share1_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            state.as_deref() == Some("revoked") && delete_hits.load(Ordering::SeqCst) == 1
+        },
+        || format!("delete_hits={}", delete_hits.load(Ordering::SeqCst)),
+    )
+    .await;
+
+    // Part 2: Backed-off in-flight revoke (in 2s sleep after attempt 2) wakes IMMEDIATELY (< 750ms)
+    // when repaired TOML is loaded via `share_providers`!
+    let s2 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(
+                json!({ "provider": "acme", "targetKind": "brief", "targetRef": brief_ids[1] }),
+            ),
+        },
+    )
+    .await?;
+    let share2_id = s2["share"]["id"].as_str().unwrap().to_owned();
+    write_private(&providers_path, "not valid toml = [[\n")?;
+    let _ = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share2_id })),
+        },
+    )
+    .await?;
+    // Attempt 0 (0ms) -> 250ms -> Attempt 1 -> 1s -> Attempt 2 -> enters 2s backoff sleep!
+    wait_until(
+        "revoke worker to reach 2s backoff sleep (3 RetryableError attempts)",
+        || core.state.shares.revoke_worker_errors_for_test(&share2_id) >= 3,
+        || {
+            format!(
+                "errors={}",
+                core.state.shares.revoke_worker_errors_for_test(&share2_id)
+            )
+        },
+    )
+    .await;
+    write_private(&providers_path, &valid_toml)?;
+    let wake_t0 = std::time::Instant::now();
+    let _ = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    wait_until(
+        "in-flight backed-off revoke to wake immediately on config recovery",
+        || {
+            let state: Option<String> = core
+                .state
+                .reader
+                .lock()
+                .conn
+                .query_row(
+                    "SELECT state FROM artifact_shares WHERE id = ?1",
+                    [&share2_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            state.as_deref() == Some("revoked") && delete_hits.load(Ordering::SeqCst) == 2
+        },
+        || format!("delete_hits={}", delete_hits.load(Ordering::SeqCst)),
+    )
+    .await;
+    let wake_elapsed = wake_t0.elapsed();
+    assert!(
+        wake_elapsed < Duration::from_millis(750),
+        "notify_providers_changed must wake 2s-backed-off revoke immediately (took {wake_elapsed:?})"
+    );
+
+    // Part 3: Parked revoke survives daemon restart and completes via `recover_pending_revokes(&core2)`!
+    let s3 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(
+                json!({ "provider": "acme", "targetKind": "brief", "targetRef": brief_ids[2] }),
+            ),
+        },
+    )
+    .await?;
+    let share3_id = s3["share"]["id"].as_str().unwrap().to_owned();
+    write_private(&providers_path, "")?;
+    let rev3 = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid,
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share3_id })),
+        },
+    )
+    .await?;
+    assert_eq!(rev3["share"]["state"], "pending_revoke");
+    assert!(core.state.shares.is_revoke_parked(&share3_id));
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 2);
+    core.state.agent.shutdown();
+    drop(core);
+
+    // Restore config on disk, boot fresh `core2` on the SAME SQLite DB, run startup recovery.
+    write_private(&providers_path, &valid_toml)?;
+    let core2 = make_core(dir.path())?;
+    core2.state.shares.byo.set_test_storage(config, secrets);
+    let recovered = crate::artifact_shares::recover_pending_revokes(&core2).await?;
+    assert_eq!(recovered, 1);
+    assert_eq!(delete_hits.load(Ordering::SeqCst), 3);
+    let final_state: String = core2.state.reader.lock().conn.query_row(
+        "SELECT state FROM artifact_shares WHERE id = ?1",
+        [&share3_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(final_state, "revoked");
+
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 22. Fold P2 #2 — Live-sync edit during broken `share-providers.toml`
+//     schedules retry/pause (`"Share provider unavailable"`) instead of
+//     dropping the edit, and automatically uploads once config is restored!
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_live_sync_retries_and_uploads_after_config_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let providers_path = ShareProvidersFile::path_beside(&config);
+    let secrets = Arc::new(MemorySecrets::default());
+
+    let put_hits = Arc::new(AtomicUsize::new(0));
+    let put_bg = put_hits.clone();
+    let server = MockServer::start(move |req| {
+        if req.headers.get("authorization").map(String::as_str) != Some("Bearer live-cfg-tok") {
+            return MockResp::empty(401);
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/shares") => MockResp::json(
+                201,
+                json!({ "id": "rem-lcfg", "url": "https://lcfg.example.test/s/rem-lcfg" }),
+            ),
+            ("PUT", "/shares/rem-lcfg") => {
+                put_bg.fetch_add(1, Ordering::SeqCst);
+                MockResp::json(
+                    200,
+                    json!({ "id": "rem-lcfg", "url": "https://lcfg.example.test/s/rem-lcfg" }),
+                )
+            }
+            _ => MockResp::empty(404),
+        }
+    })
+    .await;
+
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+    core.state
+        .shares
+        .set_debounce_for_test(Duration::from_millis(5));
+    core.state.shares.set_live_sync_retry_timing_for_test(
+        vec![Duration::from_millis(5), Duration::from_millis(5)],
+        Duration::from_millis(5),
+    );
+    let tid = create_thread(&core, "Live Sync Config Recovery", ws.path())?;
+    let brief = core.state.store.lock().create_brief(
+        &tid,
+        json!({ "title": "Live Cfg Brief", "summary": "S", "text": "# Version 1\n" }),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(json!({
+                "action": "save",
+                "config": { "id": "acme", "label": "Acme", "url": server.base_url },
+                "secret": "live-cfg-tok",
+            })),
+        },
+    )
+    .await?;
+    let valid_toml = fs_err::read_to_string(&providers_path)?;
+
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "acme",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(created["share"]["revision"], 1);
+
+    // Corrupt config and edit brief -> live sync MUST schedule retry & pause instead of dropping!
+    write_private(&providers_path, "not valid toml = [[\n")?;
+    handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({ "id": brief_id, "revision": 1, "text": "# Version 2\n" })),
+        },
+    )
+    .await?;
+
+    let pause_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        let listed = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+            },
+        )
+        .await?;
+        let row = &listed["shares"][0];
+        if row["liveSyncError"] == "Share provider unavailable" {
+            assert_eq!(row["revision"], 1);
+            assert_eq!(row["localChanged"], true);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < pause_deadline,
+            "timed out waiting for liveSyncError='Share provider unavailable'; share={row}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(put_hits.load(Ordering::SeqCst), 0);
+
+    // Restore config on disk and trigger `share_providers` (NO second brief edit, NO `share_byo`)!
+    write_private(&providers_path, &valid_toml)?;
+    let _ = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+
+    let resume_deadline = std::time::Instant::now() + TEST_WAIT_TIMEOUT;
+    loop {
+        let listed = handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({ "targetKind": "brief", "targetRef": brief_id })),
+            },
+        )
+        .await?;
+        let row = &listed["shares"][0];
+        if row["revision"] == 2 && row["liveSyncError"].is_null() {
+            assert_eq!(row["localChanged"], false);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < resume_deadline,
+            "timed out waiting for live sync to upload missed edit after config recovery; share={row}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(put_hits.load(Ordering::SeqCst), 1);
 
     core.state.agent.shutdown();
     Ok(())

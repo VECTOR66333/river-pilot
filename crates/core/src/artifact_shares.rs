@@ -57,6 +57,7 @@ pub(crate) fn is_share_workflow_op(operation: &str) -> bool {
             | "share_set_live_sync"
             | "share_revoke"
             | "share_forget_removed_provider"
+            | "share_byo"
             | crate::tools::SHARE_ARTIFACT
     )
 }
@@ -802,10 +803,19 @@ struct LiveSyncRetryEntry {
 }
 
 #[cfg(test)]
-type BeginPublishHook = (
+type GateHook = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
+
+#[cfg(test)]
+async fn pass_gate_hook(slot: &SharesMutex<Option<GateHook>>) {
+    let hook = slot.lock().take();
+    if let Some((entered, release)) = hook {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+}
 
 /// Per-`Core` runtime state for live-sync file watchers, per-`source_key` upload
 /// serialization locks, and background revocation workers.
@@ -833,6 +843,7 @@ pub struct Shares {
     clearing_fence: AtomicUsize,
     debounce: SharesMutex<Duration>,
     providers_override: SharesMutex<Option<Vec<Arc<dyn ShareProvider>>>>,
+    pub(crate) byo: crate::share_byo::ByoState,
     #[cfg(test)]
     protected_override: SharesMutex<Option<ProtectedDirs>>,
     #[cfg(test)]
@@ -846,7 +857,11 @@ pub struct Shares {
     #[cfg(test)]
     grace_fenced_live_sync_reschedules: AtomicUsize,
     #[cfg(test)]
-    after_begin_publish_hook: SharesMutex<Option<BeginPublishHook>>,
+    after_begin_publish_hook: SharesMutex<Option<GateHook>>,
+    #[cfg(test)]
+    before_park_revoke_hook: SharesMutex<Option<GateHook>>,
+    #[cfg(test)]
+    before_live_sync_preflight_hook: SharesMutex<Option<GateHook>>,
 }
 
 impl Default for Shares {
@@ -862,6 +877,7 @@ impl Default for Shares {
             clearing_fence: AtomicUsize::new(0),
             debounce: SharesMutex::new(DEFAULT_LIVE_SYNC_DEBOUNCE),
             providers_override: SharesMutex::default(),
+            byo: crate::share_byo::ByoState::default(),
             #[cfg(test)]
             protected_override: SharesMutex::default(),
             #[cfg(test)]
@@ -876,6 +892,10 @@ impl Default for Shares {
             grace_fenced_live_sync_reschedules: AtomicUsize::new(0),
             #[cfg(test)]
             after_begin_publish_hook: SharesMutex::default(),
+            #[cfg(test)]
+            before_park_revoke_hook: SharesMutex::default(),
+            #[cfg(test)]
+            before_live_sync_preflight_hook: SharesMutex::default(),
         }
     }
 }
@@ -979,7 +999,7 @@ impl Shares {
         self.live_sync_paused.lock().clear();
     }
 
-    fn source_lock(&self, source_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn source_lock(&self, source_key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.source_locks.lock();
         if let Some(existing) = locks.get(source_key).and_then(Weak::upgrade) {
             return existing;
@@ -1117,16 +1137,46 @@ impl Shares {
     }
 
     #[cfg(test)]
-    pub(crate) fn arm_after_begin_publish_hook(
-        &self,
+    fn arm_gate_hook(
+        slot: &SharesMutex<Option<GateHook>>,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
         let (etx, erx) = tokio::sync::oneshot::channel();
         let (rtx, rrx) = tokio::sync::oneshot::channel();
-        *self.after_begin_publish_hook.lock() = Some((etx, rrx));
+        *slot.lock() = Some((etx, rrx));
         (erx, rtx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_after_begin_publish_hook(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate_hook(&self.after_begin_publish_hook)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_before_park_revoke_hook(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate_hook(&self.before_park_revoke_hook)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_before_live_sync_preflight_hook(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate_hook(&self.before_live_sync_preflight_hook)
     }
 
     /// Remaining monotonic grace duration while an earlier uncertain upload
@@ -1259,21 +1309,33 @@ pub fn has_providers() -> bool {
     !crate::modules::share_providers().is_empty()
 }
 
-/// Returns whether `core` has at least one share provider available (honoring
-/// both registered extension modules and per-`Core` test overrides).
+/// Fast-path provider check (honors test overrides without BYO disk I/O).
 pub(crate) fn has_providers_for(core: &Core) -> bool {
-    !providers(core).is_empty()
+    if let Some(local) = core.state.shares.providers_override.lock().as_ref() {
+        return !local.is_empty();
+    }
+    true
+}
+
+fn providers_with_byo_status(core: &Core) -> crate::share_byo::ByoLoad {
+    if let Some(providers) = core.state.shares.providers_override.lock().clone() {
+        return crate::share_byo::ByoLoad {
+            providers,
+            ..Default::default()
+        };
+    }
+    let mut byo = crate::share_byo::load_providers_status(core);
+    let mut out = crate::modules::share_providers();
+    out.push(Arc::new(crate::share_github::GitHubGistShareProvider::new()));
+    out.extend(byo.providers);
+    byo.providers = out;
+    byo
 }
 
 /// Returns all share providers available to `core` (extension modules first,
-/// then the built-in GitHub Gist provider).
+/// then the built-in GitHub Gist provider, then configured BYO HTTP providers).
 pub fn providers(core: &Core) -> Vec<Arc<dyn ShareProvider>> {
-    if let Some(local) = core.state.shares.providers_override.lock().clone() {
-        return local;
-    }
-    let mut out = crate::modules::share_providers();
-    out.push(Arc::new(crate::share_github::GitHubGistShareProvider::new()));
-    out
+    providers_with_byo_status(core).providers
 }
 
 fn find_provider(core: &Core, id: Option<&str>) -> Result<Arc<dyn ShareProvider>> {
@@ -3110,8 +3172,12 @@ fn hash_file_off_lock(canonical_path: &str) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-fn to_share_view(core: &Core, record: ShareRecord, local_changed: bool) -> ShareView {
-    let available = providers(core);
+fn to_share_view(
+    core: &Core,
+    available: &[Arc<dyn ShareProvider>],
+    record: ShareRecord,
+    local_changed: bool,
+) -> ShareView {
     let found = available.iter().find(|p| p.id() == record.provider);
     let provider_missing = found.is_none();
     let provider_label = found
@@ -3392,38 +3458,61 @@ pub(crate) fn mark_share_pending_revoke(
     core: &Core,
     share_id: &str,
 ) -> Result<Option<ShareRecord>> {
+    mark_share_pending_revoke_inner(core, share_id, true).map(|(row, _)| row)
+}
+
+/// Transitions an `active` or `pending_publish` share to `pending_revoke`
+/// without incrementing `revoke_generation` if revocation is already pending or
+/// settled. Used by preflight privacy/security refusals before any upload is
+/// dispatched so a concurrent in-flight revoke is never invalidated into a
+/// duplicate remote revoke.
+fn mark_active_share_pending_revoke(core: &Core, share_id: &str) -> Result<bool> {
+    mark_share_pending_revoke_inner(core, share_id, false).map(|(_, transitioned)| transitioned)
+}
+
+fn mark_share_pending_revoke_inner(
+    core: &Core,
+    share_id: &str,
+    bump_if_pending: bool,
+) -> Result<(Option<ShareRecord>, bool)> {
     let now_ts = monotonic_now_ms();
     let updated_at = crate::store::utc_now();
-    let record = {
+    let (record, transitioned) = {
         let mut store = core.state.store.lock();
-        store.with_durable_commit(|store| {
-            store.atomically("mark_share_pending_revoke", |store| {
-                let Some(existing) = get_share(store, share_id)? else {
-                    return Ok(None);
-                };
-                if matches!(existing.state, ShareState::Revoked | ShareState::Abandoned) {
-                    return Ok(Some(existing));
-                }
-                store.conn.execute(
-                    "UPDATE artifact_shares
-                     SET state = 'pending_revoke',
-                         live_sync = 0,
-                         revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
-                         revoke_generation = revoke_generation + 1,
-                         updated_at = ?3
-                     WHERE id = ?1",
-                    params![share_id, now_ts, updated_at],
-                )?;
-                crate::store::sync_flag_schema_version_conn(&store.conn)?;
-                get_share(store, share_id)
-            })
-        })?
+        let existing = get_share(&store, share_id)?;
+        let should_update = existing.as_ref().is_some_and(|row| {
+            matches!(row.state, ShareState::Active | ShareState::PendingPublish)
+                || (bump_if_pending && row.state == ShareState::PendingRevoke)
+        });
+        if should_update {
+            store.with_durable_commit(|store| {
+                store.atomically("mark_share_pending_revoke", |store| {
+                    let changed = store.conn.execute(
+                        "UPDATE artifact_shares
+                         SET state = 'pending_revoke',
+                             live_sync = 0,
+                             revoked_at_ms = coalesce(revoked_at_ms, max(?2, coalesce(CAST(strftime('%s',updated_at) AS INTEGER)*1000+CAST(substr(strftime('%f',updated_at),4,3) AS INTEGER), 0))),
+                             revoke_generation = revoke_generation + 1,
+                             updated_at = ?3
+                         WHERE id = ?1
+                           AND (state IN ('active', 'pending_publish') OR (?4 != 0 AND state = 'pending_revoke'))",
+                        params![share_id, now_ts, updated_at, i64::from(bump_if_pending)],
+                    )?;
+                    if changed > 0 {
+                        crate::store::sync_flag_schema_version_conn(&store.conn)?;
+                    }
+                    Ok((get_share(store, share_id)?, changed > 0))
+                })
+            })?
+        } else {
+            (existing, false)
+        }
     };
     core.state.shares.stop_watcher(share_id);
-    if let Some(ref row) = record {
+    if transitioned && let Some(ref row) = record {
         emit_changed(core, row.thread_id.as_deref(), &row.id);
     }
-    Ok(record)
+    Ok((record, transitioned))
 }
 
 /// Immediately stops live-sync and transitions all `active` and `pending_publish`
@@ -3580,7 +3669,20 @@ pub(crate) async fn execute_remote_revoke_once(
         }
     };
 
-    let Some(provider) = providers(core).into_iter().find(|p| p.id() == row.provider) else {
+    let loaded = providers_with_byo_status(core);
+    let found = loaded.providers.iter().find(|p| p.id() == row.provider);
+    let Some(provider) = found.cloned() else {
+        if loaded.is_unavailable(&row.provider) {
+            core.state.shares.parked_revokes.lock().remove(&row.id);
+            warn!(
+                share_id = %row.id,
+                provider = %row.provider,
+                "deferring pending share revoke while share provider config failed to load"
+            );
+            return Ok(RevokeOutcome::RetryableError);
+        }
+        #[cfg(test)]
+        pass_gate_hook(&core.state.shares.before_park_revoke_hook).await;
         if core
             .state
             .shares
@@ -3596,6 +3698,7 @@ pub(crate) async fn execute_remote_revoke_once(
         }
         return Ok(RevokeOutcome::ProviderMissing(row.provider));
     };
+    core.state.shares.parked_revokes.lock().remove(&row.id);
 
     let workspace_path = row
         .canonical_path
@@ -4061,19 +4164,28 @@ pub(crate) async fn recover_pending_revokes(core: &Core) -> Result<usize> {
     let mut completed = 0usize;
     for id in pending_ids {
         core.state.shares.stop_watcher(&id);
-        match execute_remote_revoke_until_settled(core, &id).await {
-            Ok(RevokeOutcome::Confirmed) => completed += 1,
-            Ok(RevokeOutcome::ProviderMissing(_)) => {}
-            Ok(RevokeOutcome::WaitingGrace { until }) => {
-                let _ = enqueue_pending_revoke_worker(core, id, false, Some(until));
+        // Coordinate through `in_flight_revokes` so zero duplicate revoke workers
+        // can run for `id` and any concurrent `notify_providers_changed` sets
+        // `dirty = true` to force a re-check before parking.
+        if let Some(done_rx) = enqueue_pending_revoke_worker(core, id.clone(), true, None) {
+            let _ = done_rx.await;
+        }
+        let confirmed = {
+            let reader = core.state.reader.lock();
+            match get_share(&reader, &id) {
+                Ok(row) => row.is_none_or(|row| row.state == ShareState::Revoked),
+                Err(error) => {
+                    warn!(
+                        share_id = %id,
+                        error = %format!("{error:#}"),
+                        "reading recovered share state"
+                    );
+                    false
+                }
             }
-            Ok(RevokeOutcome::RetryableError | RevokeOutcome::NeedsAnotherPass) => {
-                spawn_pending_revoke_worker(core, id);
-            }
-            Err(error) => {
-                warn!(share_id = %id, error = %format!("{error:#}"), "startup share revoke error");
-                spawn_pending_revoke_worker(core, id);
-            }
+        };
+        if confirmed {
+            completed += 1;
         }
     }
 
@@ -4936,6 +5048,14 @@ pub fn notify_providers_changed(core: &Core) {
     if core.state.agent.shutting_down() || is_history_deletion_fenced(core) {
         return;
     }
+    // Mark in-flight revoke workers dirty before reading/clearing `parked_revokes`.
+    // Workers insert into `parked_revokes` first and then inspect `dirty` before
+    // leaving `in_flight_revokes`, so this opposite order guarantees no provider
+    // change can slip between parking and worker exit.
+    for state in core.state.shares.in_flight_revokes.lock().values_mut() {
+        state.dirty = true;
+        state.wake.notify_one();
+    }
     let had_parked = {
         let mut parked = core.state.shares.parked_revokes.lock();
         let non_empty = !parked.is_empty();
@@ -5068,6 +5188,9 @@ async fn sync_live_share_attempt(
 
     let (target_ref, cwd) = row_preflight_target(core, &row).await;
 
+    #[cfg(test)]
+    pass_gate_hook(&core.state.shares.before_live_sync_preflight_hook).await;
+
     let mut preflight = None;
     for attempt in 0..=LIVE_SYNC_TRANSIENT_RETRIES {
         match preflight_share_classified(
@@ -5093,8 +5216,9 @@ async fn sync_live_share_attempt(
                     "live-sync preflight security/privacy refusal ({}); stopping sync and auto-revoking share",
                     err
                 );
-                let _ = mark_share_pending_revoke(core, &row.id)?;
-                spawn_pending_revoke_worker(core, row.id);
+                if mark_active_share_pending_revoke(core, &row.id)? {
+                    spawn_pending_revoke_worker(core, row.id);
+                }
                 return Ok(false);
             }
             Err(PreflightError::CallerUnauthorized(_)) => return Ok(false),
@@ -5145,7 +5269,11 @@ async fn sync_live_share_attempt(
         return Ok(false);
     }
 
-    let provider = find_provider(core, Some(&row.provider))?;
+    let Ok(provider) = find_provider(core, Some(&row.provider)) else {
+        let reason = "Share provider unavailable";
+        schedule_live_sync_retry(core, &row, retry_attempt, reason, None);
+        return Ok(false);
+    };
     match provider.status(core).await {
         ShareProviderStatus::Ready => {}
         ShareProviderStatus::SignInRequired { label, .. } => {
@@ -5653,6 +5781,7 @@ pub(crate) async fn share_list_workflow(
     // Enforce the central authorization choke point BEFORE hashing or returning rows.
     let core_for_hash = core.clone();
     let views = tokio::task::spawn_blocking(move || -> Vec<ShareView> {
+        let available = providers(&core_for_hash);
         let caller_ref = match agent_caller_tid.as_deref() {
             Some(tid) => ShareCaller::Agent {
                 caller_thread_id: tid,
@@ -5692,7 +5821,7 @@ pub(crate) async fn share_list_workflow(
                 } else {
                     false
                 };
-                to_share_view(&core_for_hash, row, changed)
+                to_share_view(&core_for_hash, &available, row, changed)
             })
             .collect()
     })
@@ -5806,7 +5935,9 @@ pub(crate) async fn share_create_workflow(
         ),
     };
 
+    let byo_gens = core.state.shares.byo.snapshot_generations();
     let provider = find_provider(core, provider_id)?;
+    let byo_gen = byo_gens.get(provider.id()).copied().unwrap_or(0);
     let caps = provider.capabilities();
     if live_sync && !caps.live_updates {
         bail!(
@@ -5938,6 +6069,8 @@ pub(crate) async fn share_create_workflow(
                 if privacy_watermark_moved_since(core, store, preflight.start_watermark)? {
                     bail!("Thread privacy changed while preparing share; retry");
                 }
+                let byo = &core.state.shares.byo;
+                byo.ensure_publish_allowed(provider.id(), byo_gen)?;
 
                 let existing = find_active_by_source(store, provider.id(), &source_key)?;
                 match existing {
@@ -6048,13 +6181,7 @@ pub(crate) async fn share_create_workflow(
     };
 
     #[cfg(test)]
-    {
-        let hook = core.state.shares.after_begin_publish_hook.lock().take();
-        if let Some((entered, release)) = hook {
-            let _ = entered.send(());
-            let _ = release.await;
-        }
-    }
+    pass_gate_hook(&core.state.shares.after_begin_publish_hook).await;
 
     let upload = ShareUpload {
         share_id: share_id.clone(),
@@ -6243,7 +6370,7 @@ pub(crate) async fn share_create_workflow(
             }
 
             emit_changed(&task_core, record.thread_id.as_deref(), &record.id);
-            Ok(json!({ "share": to_share_view(&task_core, record, false) }))
+            Ok(json!({ "share": to_share_view(&task_core, &providers(&task_core), record, false) }))
         }
         .await;
         let _ = tx.send(outcome);
@@ -6298,8 +6425,7 @@ pub(crate) async fn share_update_workflow(
     {
         Ok(p) => p,
         Err(err) => {
-            if err.is_security_or_privacy() {
-                let _ = mark_share_pending_revoke(core, &row.id)?;
+            if err.is_security_or_privacy() && mark_active_share_pending_revoke(core, &row.id)? {
                 spawn_pending_revoke_worker(core, row.id);
             }
             return Err(err.into_anyhow());
@@ -6321,7 +6447,7 @@ pub(crate) async fn share_update_workflow(
         if cleared || rearmed_change {
             emit_changed(core, row.thread_id.as_deref(), &row.id);
         }
-        return Ok(json!({ "share": to_share_view(core, row, false) }));
+        return Ok(json!({ "share": to_share_view(core, &providers(core), row, false) }));
     }
 
     let provider = find_provider(core, Some(&row.provider))?;
@@ -6540,7 +6666,7 @@ pub(crate) async fn share_update_workflow(
                 arm_file_watcher_or_pause(&task_core, &updated_row);
             }
             emit_changed(&task_core, updated_row.thread_id.as_deref(), &task_id);
-            Ok(json!({ "share": to_share_view(&task_core, updated_row, false) }))
+            Ok(json!({ "share": to_share_view(&task_core, &providers(&task_core), updated_row, false) }))
         }
         .await;
         let _ = tx.send(outcome);
@@ -6602,8 +6728,7 @@ pub(crate) async fn share_set_live_sync_workflow(
         )
         .await
         {
-            if err.is_security_or_privacy() {
-                let _ = mark_share_pending_revoke(core, &row.id)?;
+            if err.is_security_or_privacy() && mark_active_share_pending_revoke(core, &row.id)? {
                 spawn_pending_revoke_worker(core, row.id);
             }
             return Err(err.into_anyhow());
@@ -6645,7 +6770,7 @@ pub(crate) async fn share_set_live_sync_workflow(
     }
 
     emit_changed(core, updated.thread_id.as_deref(), &updated.id);
-    Ok(json!({ "share": to_share_view(core, updated, false) }))
+    Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
 }
 
 /// Revokes a share (persisting durable `pending_revoke` + `revoked_at_ms` +
@@ -6678,7 +6803,7 @@ pub(crate) async fn share_revoke_workflow(
         let reader = core.state.reader.lock();
         get_share(&reader, id)?.context("Share not found")?
     };
-    Ok(json!({ "share": to_share_view(core, updated, false) }))
+    Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
 }
 
 /// Enriches a `share_artifact(op="publish")` agent approval payload using the
@@ -6935,10 +7060,13 @@ pub(crate) async fn share_forget_removed_provider_workflow(
         "Either provider or ids is required for share_forget_removed_provider"
     );
 
-    let registered: HashSet<String> = providers(core)
-        .into_iter()
-        .map(|p| p.id().to_owned())
-        .collect();
+    let loaded = providers_with_byo_status(core);
+    let ok = !loaded.failed && provider_arg.is_none_or(|p| !loaded.is_unavailable(p));
+    ensure!(
+        ok,
+        "Share provider config could not be loaded cleanly; fix it first"
+    );
+    let registered: HashSet<_> = loaded.providers.iter().map(|p| p.id().to_owned()).collect();
     if let Some(prov) = provider_arg {
         ensure!(
             !registered.contains(prov),
@@ -6964,6 +7092,11 @@ pub(crate) async fn share_forget_removed_provider_workflow(
                                 "Share {id} does not belong to provider {prov:?}"
                             );
                         }
+                        ensure!(
+                            !loaded.is_unavailable(&row.provider),
+                            "Share provider {:?} config is invalid; fix it before forgetting share {id}",
+                            row.provider
+                        );
                         ensure!(
                             !registered.contains(&row.provider),
                             "Share provider {:?} is currently installed; revoke share {id} normally",
@@ -7030,7 +7163,7 @@ pub(crate) async fn share_forget_removed_provider_workflow(
     let count = forgotten_rows.len();
     let views: Vec<ShareView> = forgotten_rows
         .into_iter()
-        .map(|row| to_share_view(core, row, false))
+        .map(|row| to_share_view(core, &loaded.providers, row, false))
         .collect();
     Ok(json!({ "forgotten": count, "shares": views }))
 }
@@ -7068,6 +7201,10 @@ pub(crate) fn execute_workflow<'a>(
             "share_revoke" => share_revoke_workflow(core, &input, caller).await,
             "share_forget_removed_provider" => {
                 share_forget_removed_provider_workflow(core, &input, caller).await
+            }
+            "share_byo" => {
+                ensure!(!agent, "share_byo is not an agent tool");
+                crate::share_byo::handle_workflow(core, input).await
             }
             crate::tools::SHARE_ARTIFACT => {
                 share_artifact_tool(core, thread_id, input, caller).await

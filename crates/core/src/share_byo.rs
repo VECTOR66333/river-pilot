@@ -1,10 +1,10 @@
 //! Bring-your-own (BYO) HTTP [`ShareProvider`] backend, forward/rollback-safe
 //! `share-providers.toml` storage, and single-slot destination-tagged secrets.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -43,6 +43,13 @@ pub(crate) fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 fn scrub_reqwest(err: reqwest::Error) -> String {
     crate::credentials::scrub(&err.without_url().to_string())
+}
+fn redact_err(err: &anyhow::Error, needles: &[&str]) -> String {
+    let mut msg = crate::credentials::scrub(&format!("{err:#}"));
+    for s in needles.iter().copied().filter(|s| !s.is_empty()) {
+        msg = msg.replace(s, "[REDACTED]");
+    }
+    msg
 }
 /// Rejects provider IDs reserved by built-in share providers (e.g. `github-gist`).
 pub(crate) fn ensure_not_reserved(id: &str) -> Result<()> {
@@ -102,36 +109,57 @@ impl HttpProviderConfig {
         Ok(())
     }
 }
+/// Mutation blocked by outstanding or forgotten shares for a BYO provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareProviderAction {
+    ChangeUrl,
+    ReAdd,
+    Delete,
+}
 /// Reason a BYO share provider ID cannot be repointed, re-added, or deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutstandingSharesError {
     /// Active, pending, in-flight, or uncertain shares must be revoked first.
     ActiveOrPending {
         provider_id: String,
-        action: &'static str,
+        action: ShareProviderAction,
     },
     /// Forgotten (`abandoned`) shares remain recorded for this ID; pick a new ID.
     RetiredByForgottenShares {
         provider_id: String,
-        action: &'static str,
+        action: ShareProviderAction,
     },
 }
 impl std::fmt::Display for OutstandingSharesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
+        use ShareProviderAction::*;
+        let (id, a, retired) = match self {
             Self::ActiveOrPending {
                 provider_id,
                 action,
-            } => write!(
-                f,
-                "Revoke active or pending shares for provider {provider_id:?} before {action}"
-            ),
+            } => (provider_id, *action, false),
             Self::RetiredByForgottenShares {
                 provider_id,
                 action,
-            } => write!(
+            } => (provider_id, *action, true),
+        };
+        let p = match a {
+            ChangeUrl => "changing its URL",
+            ReAdd => "re-adding it",
+            Delete => "deleting it",
+        };
+        match (retired, a) {
+            (false, _) => write!(
                 f,
-                "Provider {provider_id:?} is retired by forgotten shares; choose a new ID instead of {action}"
+                "Revoke active or pending shares for provider {id:?} before {p}"
+            ),
+            (true, Delete) => write!(
+                f,
+                "Provider {id:?} is retired because forgotten shares remain recorded; it cannot be deleted"
+            ),
+            (true, _) => write!(
+                f,
+                "Provider {id:?} is retired by forgotten shares; choose a new ID instead of {p}"
             ),
         }
     }
@@ -275,35 +303,39 @@ impl ShareProvidersFile {
         Ok(pos)
     }
 
-    /// Builds active [`ShareProvider`] instances, skipping unknown kinds,
-    /// built-in ID clashes, and unbuildable entries.
-    pub fn build_providers(
-        &self,
-        config_path: &Path,
-        secrets: Arc<dyn Secrets>,
-    ) -> Result<Vec<Arc<dyn ShareProvider>>> {
-        let mut providers: Vec<Arc<dyn ShareProvider>> = Vec::new();
+    fn build_providers_status(&self, p: &Path, s: Arc<dyn Secrets>) -> Result<ByoLoad> {
+        let mut out = ByoLoad::default();
         for entry in &self.entries {
-            let ProviderEntry::Http(cfg) = entry else {
-                continue;
-            };
-            if ensure_not_reserved(&cfg.id).is_err() {
-                tracing::warn!(id = %cfg.id, "skipping BYO provider colliding with built-in");
-                continue;
-            }
-            match HttpByoShareProvider::new(cfg.clone(), config_path.to_path_buf(), secrets.clone())
-            {
-                Ok(built) => providers.push(Arc::new(built)),
-                Err(error) => {
-                    tracing::warn!(
-                        provider = %cfg.id,
-                        error = %format!("{error:#}"),
-                        "skipping invalid BYO HTTP share provider"
-                    );
+            match entry {
+                ProviderEntry::Unknown(val) => {
+                    if let Some(id) = entry.id() {
+                        out.unavailable_ids.insert(id);
+                    }
+                    let k = val.get("kind").and_then(toml::Value::as_str).map(str::trim);
+                    if k.is_none_or(|s| s.eq_ignore_ascii_case("http")) {
+                        out.failed = true;
+                    }
+                }
+                ProviderEntry::Http(cfg) if ensure_not_reserved(&cfg.id).is_err() => {
+                    tracing::warn!(id = %cfg.id, "skipping BYO provider colliding with built-in");
+                }
+                ProviderEntry::Http(cfg) => {
+                    match HttpByoShareProvider::new(cfg.clone(), p.to_path_buf(), s.clone()) {
+                        Ok(built) => out.providers.push(Arc::new(built)),
+                        Err(err) => {
+                            out.failed = true;
+                            out.unavailable_ids.insert(cfg.id.clone());
+                            tracing::warn!(provider = %cfg.id, error = %format!("{err:#}"), "skipping invalid BYO HTTP provider");
+                        }
+                    }
                 }
             }
         }
-        Ok(providers)
+        Ok(out)
+    }
+    /// Builds active [`ShareProvider`] instances, skipping unknown kinds and invalid entries.
+    pub fn build_providers(&self, p: &Path, s: Arc<dyn Secrets>) -> Result<Providers> {
+        Ok(self.build_providers_status(p, s)?.providers)
     }
 }
 /// Disjoint profile-scoped secret slot (`share-{hash}-{id}`) for BYO provider `id`.
@@ -323,7 +355,10 @@ pub fn read_secret(
 ) -> Result<Option<Zeroizing<String>>> {
     let expected = canonical_dest(config)?;
     let acct = secret_account(config_path, &normalize_id(&config.id)?);
-    let Some(raw) = secrets.read_optional(&acct).context("Read share secret")? else {
+    let Some(raw) = secrets
+        .read_optional(&acct)
+        .map_err(|err| anyhow!("Read share secret: {}", redact_err(&err, &[])))?
+    else {
         return Ok(None);
     };
     let raw = Zeroizing::new(raw);
@@ -342,7 +377,7 @@ pub fn read_secret(
 pub fn outstanding_shares_error(
     store: &Store,
     provider_id: &str,
-    action: &'static str,
+    action: ShareProviderAction,
 ) -> Result<Option<OutstandingSharesError>> {
     const SQL: &str = "SELECT \
         EXISTS(SELECT 1 FROM artifact_shares WHERE provider = ?1 \
@@ -368,25 +403,53 @@ pub fn outstanding_shares_error(
 }
 /// Whether `provider_id` has non-revoked, abandoned, in-flight, or uncertain shares.
 pub fn has_outstanding_shares(store: &Store, provider_id: &str) -> Result<bool> {
-    Ok(outstanding_shares_error(store, provider_id, "modifying it")?.is_some())
+    Ok(outstanding_shares_error(store, provider_id, ShareProviderAction::Delete)?.is_some())
 }
-fn ensure_no_outstanding_shares(store: &Store, id: &str, action: &'static str) -> Result<()> {
+fn ensure_no_outstanding_shares(
+    store: &Store,
+    id: &str,
+    action: ShareProviderAction,
+) -> Result<()> {
     if let Some(err) = outstanding_shares_error(store, id, action)? {
         return Err(err.into());
     }
     Ok(())
 }
-/// Saves/updates an HTTP provider; blocks built-in IDs and URL change/re-add with shares.
-pub fn save_provider(
+type WithStore<'a> = &'a dyn Fn(&mut dyn FnMut(&Store) -> Result<()>) -> Result<()>;
+
+fn save_provider_inner(
     config_path: &Path,
     secrets: &dyn Secrets,
-    store: &Store,
+    with_store: WithStore<'_>,
     mut config: HttpProviderConfig,
     secret: Option<&str>,
+    mut coord: Option<(&ByoState, &mut Option<String>)>,
 ) -> Result<HttpProviderConfig> {
     config.validate_and_normalize()?;
     let id = config.id.clone();
     ensure_not_reserved(&id)?;
+    let _lock = SAVE_LOCK.lock();
+    let path = ShareProvidersFile::path_beside(config_path);
+    let acct = secret_account(config_path, &id);
+    let mut file = ShareProvidersFile::load_from(&path)?;
+    let mut url_changed = false;
+    let guard_action = if let Some(idx) = file.http_pos(&id)? {
+        if let ProviderEntry::Http(existing) = &file.entries[idx] {
+            url_changed = canonical_dest(existing)? != config.url;
+            for (k, v) in &existing.extra {
+                config.extra.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        file.entries[idx] = ProviderEntry::Http(config.clone());
+        url_changed.then_some(ShareProviderAction::ChangeUrl)
+    } else {
+        file.entries.push(ProviderEntry::Http(config.clone()));
+        Some(ShareProviderAction::ReAdd)
+    };
+    let _mut_guard = coord.as_ref().map(|(c, _)| c.begin_mutation(&id));
+    if let Some(action) = guard_action {
+        with_store(&mut |s| ensure_no_outstanding_shares(s, &id, action))?;
+    }
     let trimmed = secret.map(str::trim);
     let encoded = if let Some(token) = trimmed.filter(|t| !t.is_empty()) {
         build_auth_value(&config.auth_scheme, token)?;
@@ -395,45 +458,51 @@ pub fn save_provider(
             secret: token,
         })
         .map_err(|_| anyhow!("Encode share secret"))?;
-        Some(Zeroizing::new(raw))
+        Some((token, Zeroizing::new(raw)))
     } else {
         None
     };
-    let _lock = SAVE_LOCK.lock();
-    let path = ShareProvidersFile::path_beside(config_path);
-    let acct = secret_account(config_path, &id);
-    let mut file = ShareProvidersFile::load_from(&path)?;
-    let mut url_changed = false;
-    if let Some(idx) = file.http_pos(&id)? {
-        if let ProviderEntry::Http(existing) = &file.entries[idx] {
-            url_changed = canonical_dest(existing)? != config.url;
-            if url_changed {
-                ensure_no_outstanding_shares(store, &id, "changing its URL")?;
-            }
-            let extra = &mut config.extra;
-            for (key, val) in &existing.extra {
-                extra.entry(key.clone()).or_insert_with(|| val.clone());
-            }
+    with_store(&mut |s| {
+        if let Some(action) = guard_action {
+            ensure_no_outstanding_shares(s, &id, action)?;
         }
-        file.entries[idx] = ProviderEntry::Http(config.clone());
-    } else {
-        ensure_no_outstanding_shares(store, &id, "re-adding it")?;
-        file.entries.push(ProviderEntry::Http(config.clone()));
-    }
-    file.save_to(&path)?;
-    if let Some(raw) = encoded {
-        secrets.save(&acct, &raw).context("Save share secret")?;
+        if let Some((c, _)) = coord.as_ref() {
+            c.fence_write(&id);
+        }
+        file.save_to(&path)?;
+        if let Some((c, written)) = coord.as_mut() {
+            c.fence_write(&id);
+            **written = Some(id.clone());
+        }
+        Ok(())
+    })?;
+    if let Some((token, raw)) = encoded {
+        secrets
+            .save(&acct, &raw)
+            .map_err(|e| anyhow!("Save share secret: {}", redact_err(&e, &[&raw, token])))?;
     } else if trimmed == Some("") || url_changed {
-        secrets.delete(&acct).context("Remove share secret")?;
+        secrets
+            .delete(&acct)
+            .map_err(|e| anyhow!("Remove share secret: {}", redact_err(&e, &[])))?;
     }
     Ok(config)
 }
-/// Blocks deletion with outstanding shares, then deletes secret slot BEFORE TOML entry.
-pub fn delete_provider(
+/// Saves/updates an HTTP provider with short-locked store checks and lock-free secret I/O.
+pub fn save_provider(
     config_path: &Path,
     secrets: &dyn Secrets,
-    store: &Store,
+    with_store: impl Fn(&mut dyn FnMut(&Store) -> Result<()>) -> Result<()>,
+    config: HttpProviderConfig,
+    secret: Option<&str>,
+) -> Result<HttpProviderConfig> {
+    save_provider_inner(config_path, secrets, &with_store, config, secret, None)
+}
+fn delete_provider_inner(
+    config_path: &Path,
+    secrets: &dyn Secrets,
+    with_store: WithStore<'_>,
     id: &str,
+    coord: Option<&ByoState>,
 ) -> Result<bool> {
     let norm = normalize_id(id)?;
     let _lock = SAVE_LOCK.lock();
@@ -443,11 +512,49 @@ pub fn delete_provider(
     let Some(pos) = file.http_pos(&norm)? else {
         return Ok(false);
     };
-    ensure_no_outstanding_shares(store, &norm, "deleting it")?;
-    secrets.delete(&acct).context("Remove share secret")?;
+    let _mut_guard = coord.map(|c| c.begin_mutation(&norm));
+    with_store(&mut |s| ensure_no_outstanding_shares(s, &norm, ShareProviderAction::Delete))?;
+    let prev_secret = secrets
+        .read_optional(&acct)
+        .map_err(|e| anyhow!("Read share secret: {}", redact_err(&e, &[])))?
+        .map(Zeroizing::new);
+    secrets
+        .delete(&acct)
+        .map_err(|e| anyhow!("Remove share secret: {}", redact_err(&e, &[])))?;
     file.entries.remove(pos);
-    file.save_to(&path)?;
+    let write_res = with_store(&mut |s| {
+        ensure_no_outstanding_shares(s, &norm, ShareProviderAction::Delete)?;
+        if let Some(c) = coord {
+            c.fence_write(&norm);
+        }
+        file.save_to(&path)?;
+        if let Some(c) = coord {
+            c.fence_write(&norm);
+        }
+        Ok(())
+    });
+    if let Err(err) = write_res {
+        if let Some(prev) = prev_secret
+            && let Err(e) = secrets.save(&acct, &prev)
+        {
+            let inner = serde_json::from_str::<SecretEnvelope>(&prev)
+                .ok()
+                .map(|s| s.secret);
+            let needles = [prev.as_str(), inner.as_deref().map_or("", String::as_str)];
+            tracing::warn!(provider = %norm, error = %redact_err(&e, &needles), "secret restore failed");
+        }
+        return Err(err);
+    }
     Ok(true)
+}
+/// Blocks deletion with outstanding shares, removes secret outside store lock, and restores it on abort.
+pub fn delete_provider(
+    config_path: &Path,
+    secrets: &dyn Secrets,
+    with_store: impl Fn(&mut dyn FnMut(&Store) -> Result<()>) -> Result<()>,
+    id: &str,
+) -> Result<bool> {
+    delete_provider_inner(config_path, secrets, &with_store, id, None)
 }
 pub(crate) fn reset_secret_accounts(config_path: &Path, secrets: &dyn Secrets) {
     let path = ShareProvidersFile::path_beside(config_path);
@@ -821,4 +928,280 @@ impl ShareProvider for HttpByoShareProvider {
             Ok(())
         })
     }
+}
+
+#[cfg(unix)]
+type FileStamp = (u64, Option<SystemTime>, bool, u64, u32);
+#[cfg(not(unix))]
+type FileStamp = (u64, Option<SystemTime>, bool);
+type Providers = Vec<Arc<dyn ShareProvider>>;
+type StampKey = (PathBuf, Option<FileStamp>);
+#[derive(Clone, Default)]
+pub(crate) struct ByoLoad {
+    pub providers: Providers,
+    pub failed: bool,
+    pub unavailable_ids: HashSet<String>,
+}
+impl ByoLoad {
+    pub(crate) fn is_unavailable(&self, id: &str) -> bool {
+        self.failed || self.unavailable_ids.contains(id)
+    }
+}
+#[derive(Default)]
+struct ByoCache {
+    entry: Option<(StampKey, ByoLoad)>,
+    last_warn: Option<StampKey>,
+    last_good: Option<StampKey>,
+}
+/// Per-`Core` BYO provider cache and publish-vs-mutation coordination state (leaf locks only).
+#[derive(Default)]
+pub(crate) struct ByoState {
+    mutating: parking_lot::Mutex<Vec<String>>,
+    generations: parking_lot::Mutex<HashMap<String, u64>>,
+    cache: parking_lot::Mutex<ByoCache>,
+    #[cfg(test)]
+    storage: parking_lot::Mutex<Option<(PathBuf, Arc<dyn Secrets>)>>,
+}
+impl ByoState {
+    pub(crate) fn snapshot_generations(&self) -> HashMap<String, u64> {
+        self.generations.lock().clone()
+    }
+    pub(crate) fn provider_generation(&self, id: &str) -> u64 {
+        self.generations.lock().get(id).copied().unwrap_or(0)
+    }
+    fn fence_write(&self, id: &str) {
+        *self.generations.lock().entry(id.to_owned()).or_default() += 1;
+        self.invalidate_cache();
+    }
+    pub(crate) fn ensure_publish_allowed(&self, id: &str, expected_gen: u64) -> Result<()> {
+        let busy = self.mutating.lock().iter().any(|p| p == id);
+        ensure!(
+            !busy && self.provider_generation(id) == expected_gen,
+            "Share provider configuration changed; retry publishing"
+        );
+        Ok(())
+    }
+    pub(crate) fn invalidate_cache(&self) {
+        self.cache.lock().entry = None;
+    }
+    fn begin_mutation(&self, id: &str) -> ProviderMutationGuard<'_> {
+        self.mutating.lock().push(id.to_owned());
+        ProviderMutationGuard(self, id.to_owned())
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_storage(&self, config_path: PathBuf, secrets: Arc<dyn Secrets>) {
+        *self.storage.lock() = Some((config_path, secrets));
+        *self.cache.lock() = ByoCache::default();
+    }
+    #[cfg(test)]
+    pub(crate) fn has_cached_providers(&self) -> bool {
+        self.cache.lock().entry.is_some()
+    }
+}
+struct ProviderMutationGuard<'a>(&'a ByoState, String);
+impl Drop for ProviderMutationGuard<'_> {
+    fn drop(&mut self) {
+        let mut list = self.0.mutating.lock();
+        if let Some(pos) = list.iter().position(|x| x == &self.1) {
+            list.remove(pos);
+        }
+    }
+}
+fn storage(core: &Core) -> (PathBuf, Arc<dyn Secrets>) {
+    #[cfg(test)]
+    if let Some(pair) = core.state.shares.byo.storage.lock().clone() {
+        return pair;
+    }
+    (crate::config::file(), core.state.api_keys.secrets())
+}
+fn file_stamp(path: &Path) -> std::io::Result<StampKey> {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((path.to_path_buf(), None));
+        }
+        Err(e) => return Err(e),
+    };
+    let (mt, sym) = (m.modified().ok(), m.file_type().is_symlink());
+    #[cfg(unix)]
+    let meta = {
+        use std::os::unix::fs::MetadataExt as _;
+        (m.len(), mt, sym, m.ino(), m.mode())
+    };
+    #[cfg(not(unix))]
+    let meta = (m.len(), mt, sym);
+    Ok((path.to_path_buf(), Some(meta)))
+}
+/// Loads configured BYO HTTP share providers with file-stamp caching for parsed configs,
+/// returning [`ByoLoad`] and notifying whenever a config edit changes or repairs providers.
+pub(crate) fn load_providers_status(core: &Core) -> ByoLoad {
+    let (config_path, secrets) = storage(core);
+    let path = ShareProvidersFile::path_beside(&config_path);
+    let byo = &core.state.shares.byo;
+    let key = file_stamp(&path);
+    if let Ok(ref k) = key
+        && let Some((_, load)) = byo.cache.lock().entry.as_ref().filter(|(ck, _)| ck == k)
+    {
+        return load.clone();
+    }
+    let loaded = match &key {
+        Ok((_, None)) => Ok(ByoLoad::default()),
+        _ => ShareProvidersFile::load_from(&path)
+            .and_then(|file| file.build_providers_status(&config_path, secrets)),
+    };
+    let (out, notify, warn_msg) = {
+        let mut cache = byo.cache.lock();
+        let (out, notify, msg) = match loaded {
+            Ok(out) => {
+                if let Ok(ref k) = key {
+                    cache.entry = Some((k.clone(), out.clone()));
+                }
+                let changed = key
+                    .as_ref()
+                    .is_ok_and(|k| cache.last_good.replace(k.clone()).is_some_and(|p| p != *k));
+                let recovered = !out.failed && cache.last_warn.take().is_some();
+                let msg = out.failed.then(|| "invalid HTTP provider".to_owned());
+                (out, changed || recovered, msg)
+            }
+            Err(err) => {
+                cache.entry = None;
+                let out = ByoLoad {
+                    failed: true,
+                    ..Default::default()
+                };
+                (out, false, Some(format!("{err:#}")))
+            }
+        };
+        let warn_msg = msg.filter(|_| {
+            let wkey = key.unwrap_or_else(|_| (path.clone(), None));
+            cache.last_warn.replace(wkey.clone()).as_ref() != Some(&wkey)
+        });
+        (out, notify, warn_msg)
+    };
+    if let Some(msg) = warn_msg {
+        tracing::warn!(path = %path.display(), error = %msg, "skipping BYO share providers");
+    }
+    if notify {
+        shares::notify_providers_changed(core);
+    }
+    out
+}
+/// Safe wire projection of one configured BYO HTTP provider (never carries secret bytes).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByoProviderView {
+    pub id: String,
+    pub kind: &'static str,
+    pub label: String,
+    pub url: String,
+    pub auth_header: String,
+    pub auth_scheme: String,
+    pub auth_gated: bool,
+    pub audience_label: Option<String>,
+    pub effective_audience_label: String,
+    pub has_secret: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpProviderInput {
+    id: String,
+    label: String,
+    url: String,
+    auth_header: Option<String>,
+    auth_scheme: Option<String>,
+    auth_gated: Option<bool>,
+    audience_label: Option<String>,
+}
+impl HttpProviderInput {
+    fn into_config(self) -> HttpProviderConfig {
+        HttpProviderConfig {
+            id: self.id,
+            label: self.label,
+            url: self.url,
+            auth_header: self.auth_header.unwrap_or_else(default_auth_header),
+            auth_scheme: self.auth_scheme.unwrap_or_else(default_auth_scheme),
+            auth_gated: self.auth_gated.unwrap_or(false),
+            audience_label: self.audience_label,
+            extra: toml::Table::new(),
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ByoWorkflowInput {
+    List,
+    Save {
+        config: HttpProviderInput,
+        secret: Option<String>,
+    },
+    Delete {
+        id: String,
+    },
+}
+fn list_views(p: &Path, secrets: &dyn Secrets) -> Result<Vec<ByoProviderView>> {
+    let file = ShareProvidersFile::load_from(&ShareProvidersFile::path_beside(p))?;
+    let mut out = Vec::new();
+    for e in &file.entries {
+        let ProviderEntry::Http(c) = e else { continue };
+        let has_secret = read_secret(secrets, p, c)
+            .unwrap_or_else(|err| {
+                tracing::warn!(provider = %c.id, error = %redact_err(&err, &[]), "secret inspect failed");
+                None
+            })
+            .is_some();
+        out.push(ByoProviderView {
+            id: c.id.clone(),
+            kind: "http",
+            label: c.label.clone(),
+            url: c.url.clone(),
+            auth_header: c.auth_header.clone(),
+            auth_scheme: c.auth_scheme.clone(),
+            auth_gated: c.auth_gated,
+            audience_label: c.audience_label.clone(),
+            effective_audience_label: c.effective_audience_label().into(),
+            has_secret,
+        });
+    }
+    Ok(out)
+}
+/// Local-user-only workflow handler for the generic `share_byo` operation.
+pub(crate) async fn handle_workflow(core: &Core, input: Value) -> Result<Value> {
+    let req: ByoWorkflowInput =
+        serde_json::from_value(input).map_err(|_| anyhow!("Invalid share_byo request payload"))?;
+    let (path, sec) = storage(core);
+    let bg = core.clone();
+    let (res, changed) = tokio::task::spawn_blocking(move || {
+        let mut changed = None;
+        let with = |cb: &mut dyn FnMut(&Store) -> Result<()>| cb(&bg.state.store.lock());
+        let res: Result<Value> = (|| match req {
+            ByoWorkflowInput::List => Ok(json!({ "providers": list_views(&path, sec.as_ref())? })),
+            ByoWorkflowInput::Save { config, secret } => {
+                let tok = secret.map(Zeroizing::new);
+                let raw = tok.as_deref().map(String::as_str);
+                let c = Some((&bg.state.shares.byo, &mut changed));
+                let cfg = config.into_config();
+                let saved = save_provider_inner(&path, sec.as_ref(), &with, cfg, raw, c)?;
+                let views = list_views(&path, sec.as_ref())?;
+                let v = views.iter().find(|x| x.id == saved.id).context("Missing")?;
+                Ok(json!({ "provider": v, "providers": views }))
+            }
+            ByoWorkflowInput::Delete { id } => {
+                let norm = normalize_id(&id)?;
+                let byo = Some(&bg.state.shares.byo);
+                if delete_provider_inner(&path, sec.as_ref(), &with, &norm, byo)? {
+                    changed = Some(norm.clone());
+                }
+                Ok(json!({ "deleted": norm, "providers": list_views(&path, sec.as_ref())? }))
+            }
+        })();
+        (res, changed)
+    })
+    .await?;
+    if let Some(id) = changed {
+        core.state.shares.byo.invalidate_cache();
+        let ev = json!({ "host": core.state.host, "providerId": id });
+        let _ = core.emit(shares::EVENT, ev);
+        shares::notify_providers_changed(core);
+    }
+    res
 }

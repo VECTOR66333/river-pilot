@@ -3394,6 +3394,9 @@ pub(crate) async fn handle_in_with_session_policy(
                 obj.insert("local".into(), json!(true));
             }
             let flag_seq_before = crate::store::current_flag_enable_seq();
+            if operation == "share_byo" && (actor != Actor::User || shared_client) {
+                bail!("Not available on this host");
+            }
             if (matches!(actor, Actor::Peer(_)) || shared_client)
                 && crate::artifact_shares::is_share_workflow_op(&operation)
             {
@@ -5451,7 +5454,13 @@ fn declared_backend(method: &str) -> Result<()> {
 fn forwardable(request: &Request) -> Result<()> {
     match request {
         Request::Backend { method, .. } => declared_backend(method),
-        Request::Workflow { operation, .. } => crate::workflow::declared(operation),
+        Request::Workflow { operation, .. } => {
+            crate::workflow::declared(operation)?;
+            if operation == "share_byo" {
+                bail!("Not available on this host");
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

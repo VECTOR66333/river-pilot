@@ -52,7 +52,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -149,9 +148,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.finishBody("abc", next = 3)
         more.assertDoesNotExist()
         summary.performClick()
-        compose.waitUntil(10_000) {
-            compose.onAllNodesWithText("abc").fetchSemanticsNodes().isNotEmpty()
-        }
+        settled { compose.onAllNodesWithText("abc").fetchSemanticsNodes().isNotEmpty() }
         more.performClick()
         settled { host.bodyReads.size == 2 }
         assertEquals(
@@ -161,9 +158,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
             },
         )
         host.finishBody("def", next = null)
-        compose.waitUntil(10_000) {
-            compose.onAllNodesWithText("abcdef").fetchSemanticsNodes().isNotEmpty()
-        }
+        settled { compose.onAllNodesWithText("abcdef").fetchSemanticsNodes().isNotEmpty() }
         more.assertDoesNotExist()
         summary.performClick()
         compose.onNodeWithText("abcdef").assertDoesNotExist()
@@ -386,7 +381,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
             1f,
         )
         allow.performClick()
-        compose.waitUntil(10_000) { host.approvals.isNotEmpty() }
+        settled { host.approvals.isNotEmpty() }
         val key = ThreadKey(host.id, host.approvalThread)
         compose.runOnIdle { model.open(key) }
         val heading = compose.onNodeWithText(resources.getString(R.string.approval_heading))
@@ -398,10 +393,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         deny.assertIsNotEnabled()
         host.resolveRequest("ap1")
         host.finishApproval()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.approvals.pending.value.isEmpty()
-        }
+        settled { model.store.approvals.pending.value.isEmpty() }
         allow.assertDoesNotExist()
         assertEquals(1, host.approvals.size)
     }
@@ -418,10 +410,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         val allow = compose.onNodeWithTag("approve")
         val deny = compose.onNodeWithTag("deny")
         fun waitsWith(message: String) {
-            compose.waitUntil(10_000) {
-                ShadowLooper.idleMainLooper()
-                compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty()
-            }
+            settled { compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
             allow.assertIsNotEnabled()
             deny.assertIsEnabled()
             compose.onNodeWithTag("approval-load-ap1").assertHasClickAction()
@@ -441,10 +430,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         )
 
         host.cutRequest("ap1", full, textBytes = null)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            compose.onAllNodesWithTag("approval-wait-ap1").fetchSemanticsNodes().isEmpty()
-        }
+        settled { compose.onAllNodesWithTag("approval-wait-ap1").fetchSemanticsNodes().isEmpty() }
         allow.assertIsEnabled()
         deny.assertIsEnabled()
         compose.onNodeWithText(full).assertIsDisplayed()
@@ -458,8 +444,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         val key = ThreadKey(host.id, host.approvalThread)
         compose.runOnIdle { model.open(key) }
         host.cutRequest("ap1", full.take(12), textBytes = 2048)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             compose
                 .onAllNodesWithText(resources.getString(R.string.approval_cut_loading))
                 .fetchSemanticsNodes()
@@ -471,10 +456,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.relist("ap1", full)
         val snapshots = host.snapshotReads
         compose.onNodeWithTag("approval-load-ap1").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            compose.onAllNodesWithTag("approval-wait-ap1").fetchSemanticsNodes().isEmpty()
-        }
+        settled { compose.onAllNodesWithTag("approval-wait-ap1").fetchSemanticsNodes().isEmpty() }
         assertTrue(host.snapshotReads > snapshots)
         compose.onNodeWithTag("approve").assertIsEnabled()
     }
@@ -487,8 +469,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         val key = ThreadKey(host.id, host.approvalThread)
         compose.runOnIdle { model.open(key) }
         host.cutRequest("ap1", full.take(12), textBytes = 2048)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             compose
                 .onAllNodesWithText(resources.getString(R.string.approval_cut_loading))
                 .fetchSemanticsNodes()
@@ -498,18 +479,14 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.holdSnapshots = true
         val snapshots = host.snapshotReads
         compose.onNodeWithTag("approval-load-ap1").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             host.snapshotReads == snapshots + 1 && model.store.host(host.id)?.syncing == true
         }
         // The first answer is on its way: a second tap must not ask again and discard it.
         compose.onNodeWithTag("approval-load-ap1").performClick()
         compose.waitForIdle()
         host.releaseSnapshots()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            compose.onAllNodesWithTag("approval-wait-ap1").fetchSemanticsNodes().isEmpty()
-        }
+        settled { compose.onAllNodesWithTag("approval-wait-ap1").fetchSemanticsNodes().isEmpty() }
         assertEquals(snapshots + 1, host.snapshotReads)
         compose.onNodeWithTag("approve").assertIsEnabled()
     }
@@ -520,16 +497,10 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         // The page holds the request cut short; the computer's current list no longer has it.
         host.listOnlyOnPages("ap1", host.approvalText.take(12), textBytes = 2048)
         compose.runOnIdle { model.store.resync(host.id) }
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.host(host.id)?.snapshot?.items?.none { it.id == "ap1" } == true
-        }
+        settled { model.store.host(host.id)?.snapshot?.items?.none { it.id == "ap1" } == true }
         val key = ThreadKey(host.id, host.approvalThread)
         compose.runOnIdle { model.open(key) }
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.transcript(key).items.any { it.id == "ap1" && it.textBytes != null }
-        }
+        settled { model.store.transcript(key).items.any { it.id == "ap1" && it.textBytes != null } }
         assertTrue(
             compose
                 .onAllNodesWithText(host.approvalText.take(12), substring = true)
@@ -565,18 +536,14 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.holdSecondSnapshot = true
         host.publishMacs(includeSecond = true)
         openInbox()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.hosts.value.any { it.id != host.id && it.syncing }
-        }
+        settled { model.store.hosts.value.any { it.id != host.id && it.syncing } }
         compose.onNodeWithTag("inbox-unavailable").assertIsDisplayed()
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("inbox-ap1"))
         compose.onNodeWithTag("inbox-ap1").assertIsDisplayed()
         host.resolveRequest("ap1")
         host.resolveRequest("q1")
         host.publishMacs(includeSecond = false)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             model.store.hosts.value.any { it.id != host.id && !it.online } &&
                 model.store.host(host.id)?.snapshot?.items?.none { it.isPendingRequest } == true
         }
@@ -584,8 +551,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("inbox-empty").assertDoesNotExist()
         host.holdSecondSnapshot = false
         host.publishMacs(includeSecond = true)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             model.store.hosts.value.all { it.online && it.syncGeneration > 0 && !it.syncing }
         }
         // Each host's needs reply can arrive after its snapshot.
@@ -601,27 +567,20 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         host.resolveRequest("q1")
         openInbox()
         val empty = compose.onNodeWithTag("inbox-empty")
-        fun waitForEmpty() =
-            compose.waitUntil(10_000) {
-                compose.onAllNodesWithTag("inbox-empty").fetchSemanticsNodes().size == 1
-            }
+        fun waitForEmpty() = settled {
+            compose.onAllNodesWithTag("inbox-empty").fetchSemanticsNodes().size == 1
+        }
         waitForEmpty()
         empty.assertIsDisplayed()
 
         host.holdNeeds = true
         host.publishNeeds(emptyList())
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            host.heldNeeds.isNotEmpty()
-        }
+        settled { host.heldNeeds.isNotEmpty() }
         compose.onNodeWithTag("inbox-unavailable").assertIsDisplayed()
         empty.assertDoesNotExist()
 
         host.failHeldNeeds()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.error.value != null
-        }
+        settled { model.store.error.value != null }
         compose.onNodeWithTag("inbox-unavailable").assertIsDisplayed()
         empty.assertDoesNotExist()
 
@@ -637,105 +596,62 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         connect()
         val key = ThreadKey(host.id, host.runningThread)
         fun unread() = model.store.host(key.host)?.thread(key.thread)?.unread == true
-        fun afterEvents(check: () -> Boolean): () -> Boolean = {
-            ShadowLooper.idleMainLooper()
-            check()
-        }
         fun markUnread(stage: String) {
             compose.onNodeWithContentDescription("Thread options").performClick()
             compose.onNodeWithText("Mark as unread").performClick()
-            compose.waitUntil(stage, 10_000, afterEvents { host.heldMarks.isNotEmpty() })
+            settled(stage) { host.heldMarks.isNotEmpty() }
         }
 
         host.holdMarkUnread = true
         host.publishUnread(key.thread, true)
-        compose.waitUntil("the initial unread event arrives", 10_000, afterEvents { unread() })
+        settled("the initial unread event arrives") { unread() }
         compose.runOnIdle { model.open(key) }
-        compose.waitUntil(
-            "opening the thread acknowledges the initial unread event",
-            10_000,
-            afterEvents { !unread() },
-        )
+        settled("opening the thread acknowledges the initial unread event") { !unread() }
         markUnread("the host receives the first unread action")
         // The host can publish the change before it confirms the menu action.
         host.publishUnread(key.thread, true)
-        compose.waitUntil(
-            "the change is visible before the RPC result",
-            10_000,
-            afterEvents { unread() },
-        )
+        settled("the change is visible before the RPC result") { unread() }
         compose.onNodeWithContentDescription("Updating read status").assertIsDisplayed()
         compose.onNodeWithTag("settings").assertIsDisplayed().assertHasClickAction()
         host.finishMark()
-        compose.waitUntil(
-            "the confirmed change returns to the previous screen",
-            10_000,
-            afterEvents { model.route == null },
-        )
+        settled("the confirmed change returns to the previous screen") { model.route == null }
         assertTrue(unread())
         assertEquals(listOf(false, true), host.readChanges.toList())
 
         compose.runOnIdle { model.open(key) }
-        compose.waitUntil(
-            "reopening the thread acknowledges the reminder",
-            10_000,
-            afterEvents { !unread() },
-        )
+        settled("reopening the thread acknowledges the reminder") { !unread() }
         markUnread("the host receives the unread action it will reject")
         host.finishMark(error = "Read state could not be updated")
-        compose.waitUntil(
-            "the rejected change reaches the store",
-            10_000,
-            afterEvents { model.store.error.value != null },
-        )
+        settled("the rejected change reaches the store") { model.store.error.value != null }
         compose.onNodeWithContentDescription("Thread options").assertIsDisplayed()
         assertEquals(key, model.route)
         host.publishUnread(key.thread, true)
-        compose.waitUntil(
-            "new unread activity is acknowledged after the rejection",
-            10_000,
-            afterEvents { host.readChanges.size >= 5 && !unread() },
-        )
+        settled("new unread activity is acknowledged after the rejection") {
+            host.readChanges.size >= 5 && !unread()
+        }
         assertEquals(listOf(false, true, false, true, false), host.readChanges.toList())
 
         // The change reached the host even when its RPC result was lost.
         markUnread("the host receives the unread action whose result times out")
         host.publishUnread(key.thread, true)
-        compose.waitUntil(
-            "the host echoes the change before timing out",
-            10_000,
-            afterEvents { unread() },
-        )
+        settled("the host echoes the change before timing out") { unread() }
         host.finishMark(error = "Response timed out")
-        compose.waitUntil(
-            "the echoed change survives a lost RPC result",
-            10_000,
-            afterEvents { model.route == null },
-        )
+        settled("the echoed change survives a lost RPC result") { model.route == null }
         assertTrue(unread())
 
         compose.runOnIdle { model.open(key) }
-        compose.waitUntil(
-            "reopening the thread acknowledges the echoed change",
-            10_000,
-            afterEvents { !unread() },
-        )
+        settled("reopening the thread acknowledges the echoed change") { !unread() }
         markUnread("the host receives the unread action before navigation")
         val other = ThreadKey(host.id, host.waitingThread)
         compose.runOnIdle { model.open(other) }
-        compose.waitUntil(
-            "the destination transcript is loaded",
-            10_000,
-            afterEvents { model.store.transcript(other).loaded },
-        )
+        settled("the destination transcript is loaded") { model.store.transcript(other).loaded }
         host.finishMark()
         val marker = "after-unread-result"
         host.publishItem(other.thread, marker, "assistant", "Ready for review", 100)
-        compose.waitUntil(
-            "the destination receives the event following the RPC result",
-            10_000,
-            afterEvents { model.store.transcript(other).items.any { it.id == marker } },
-        )
+        settled("the destination receives the event following the RPC result") {
+            model.store.transcript(other).items.any { it.id == marker }
+        }
+        compose.waitForIdle()
         assertEquals(other, model.route)
     }
 

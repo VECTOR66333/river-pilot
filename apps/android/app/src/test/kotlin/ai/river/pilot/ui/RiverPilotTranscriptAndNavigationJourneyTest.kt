@@ -51,7 +51,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -98,11 +97,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun conversationShowsTimesOnRequestAndKeepsTheDraftInSettings() {
         connect()
-        val key = ThreadKey(host.id, host.runningThread)
-        compose.runOnIdle { model.open(key) }
-        // The page reaches the store on the main thread, which nothing else here runs once the
-        // screen is still.
-        settled { model.store.transcript(key).loaded }
+        val key = open(host.runningThread)
         host.publishStatus(key.thread, ThreadStatus.Idle)
         host.publishItem(
             key.thread,
@@ -127,10 +122,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             "2025-05-12T08:10:00Z",
             answers = "layout-request",
         )
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.transcript(key).items.any { it.id == "layout-reply" }
-        }
+        settled { model.store.transcript(key).items.any { it.id == "layout-reply" } }
         compose.onNodeWithTag("assistant-layout-reply").assertIsDisplayed()
         val age = compose.onNodeWithTag("age-layout-reply")
         age.assertDoesNotExist()
@@ -155,6 +147,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         options.performClick()
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("Done").performClick()
+        settled { model.messageDraft(key).ready }
         composer.assertTextContains("Follow up")
         age.assertIsDisplayed()
     }
@@ -163,11 +156,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun delayedSendConfirmationKeepsTheOlderReplyBeingRead() {
         connect()
-        val key = ThreadKey(host.id, host.runningThread)
-        compose.runOnIdle { model.open(key) }
-        // The page reaches the store on the main thread, which nothing else here runs once the
-        // screen is still.
-        settled { model.store.transcript(key).loaded }
+        val key = open(host.runningThread)
         for (seq in 1..45) host.publishItem(
             key.thread,
             "history-$seq",
@@ -176,10 +165,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             seq,
             "2025-05-12T08:10:00Z",
         )
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.transcript(key).items.any { it.id == "history-45" }
-        }
+        settled { model.store.transcript(key).items.any { it.id == "history-45" } }
 
         val options = compose.onNodeWithContentDescription("Thread options")
         options.performClick()
@@ -190,7 +176,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val prompt = "Check the latest reply"
         compose.onNodeWithTag("composer").performTextInput(prompt)
         compose.onNodeWithTag("send").performClick()
-        compose.waitUntil(10_000) { host.sends.isNotEmpty() }
+        settled { host.sends.isNotEmpty() }
         compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
         compose.onNodeWithTag("jump-to-latest").assertIsDisplayed()
         val anchor = checkNotNull(model.store.transcript(key).scrollAnchor)
@@ -209,8 +195,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             46,
         )
         host.publishItem(key.thread, "fresh-reply", "assistant", "A new reply arrived", 47)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             model.store.pending.value[key].isNullOrEmpty() &&
                 model.store.transcript(key).items.any { it.id == "fresh-reply" }
         }
@@ -243,7 +228,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("send")
         accessibleTarget(send)
         send.performClick()
-        compose.waitUntil(10_000) { host.answers.isNotEmpty() }
+        settled { host.answers.isNotEmpty() }
     }
 
     @Test
@@ -263,7 +248,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("send")
         accessibleTarget(send)
         send.performClick()
-        compose.waitUntil(10_000) { host.answers.isNotEmpty() }
+        settled { host.answers.isNotEmpty() }
     }
 
     @Test
@@ -280,7 +265,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("composer").performTextInput("Use the roots")
         compose.onNodeWithTag("send").performClick()
 
-        compose.waitUntil(10_000) { host.answers.isNotEmpty() }
+        settled { host.answers.isNotEmpty() }
         val frame = host.answers.element()
         val args = frame.getValue("args").jsonObject
         assertEquals(host.id, frame.getValue("host").jsonPrimitive.content)
@@ -297,7 +282,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("option-Leaf").performClick().assertIsSelected()
         compose.onNodeWithTag("send").assertIsNotEnabled()
         compose.onNodeWithTag("answer").performClick()
-        compose.waitUntil(10_000) { host.answers.isNotEmpty() }
+        settled { host.answers.isNotEmpty() }
         val answer =
             host.answers
                 .element()
@@ -343,7 +328,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             .onNode(hasTestTag("answer-text-q2") and inSheet)
             .assertTextContains("Ship the reviewed changes")
         compose.onNode(hasTestTag("answer") and inSheet).assertIsDisplayed().performClick()
-        compose.waitUntil(10_000) { host.answers.isNotEmpty() }
+        settled { host.answers.isNotEmpty() }
         val answers =
             host.answers.element().getValue("args").jsonObject.getValue("answers").jsonObject
         assertEquals(
@@ -376,7 +361,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
             .performClick()
             .performTextInput("Readable")
         compose.onNodeWithTag("send").assertIsDisplayed().performClick()
-        compose.waitUntil(10_000) { host.answers.isNotEmpty() }
+        settled { host.answers.isNotEmpty() }
         compose.runOnIdle { assertTrue(surfaceLuminance < 0.5f) }
     }
 
@@ -385,6 +370,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         connect(newThreads = false)
         compose.onNodeWithTag("tab-Search").performClick()
         compose.onNodeWithTag("new-message").performClick()
+        settled { model.messageDraft(null).ready }
         compose.onNodeWithText("Choose a thread").assertIsDisplayed()
         val prompt = "Check the certificate chain"
         compose.onNodeWithTag("new-message-text").performTextInput(prompt)
@@ -392,7 +378,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithText(host.waitingTitle).performScrollTo().performClick()
         compose.onNodeWithTag("new-message-text").assertTextContains(prompt)
         compose.onNodeWithTag("new-message-send").assertIsDisplayed().performClick()
-        compose.waitUntil(10_000) { host.sends.isNotEmpty() }
+        settled { host.sends.isNotEmpty() }
         val sent = host.sends.element()
         assertEquals(host.id, sent.getValue("host").jsonPrimitive.content)
         val action = sent.getValue("args").jsonObject.getValue("action").jsonObject
@@ -408,6 +394,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     fun newMessageStartsAThreadOnTheShownMacAndOpensIt() {
         connect()
         compose.onNodeWithTag("new-message").performClick()
+        settled { model.messageDraft(null).ready }
         compose.onNodeWithText("New thread").assertIsDisplayed()
         val header = compose.onNodeWithText("New message").getBoundsInRoot()
         val cancel = compose.onNodeWithText("Cancel").getBoundsInRoot()
@@ -421,10 +408,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val prompt = "Review build timing"
         compose.onNodeWithTag("new-message-text").performTextInput(prompt)
         compose.onNodeWithTag("new-message-send").assertIsDisplayed().performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            host.creations.isNotEmpty() && model.route?.thread != null
-        }
+        settled { host.creations.isNotEmpty() && model.route?.thread != null }
         val created = host.creations.element()
         val args = created.getValue("args").jsonObject
         assertEquals(host.id, created.getValue("host").jsonPrimitive.content)
@@ -440,10 +424,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     fun openingAPullRequestsThreadReturnsToPullRequests() {
         connect()
         compose.onNodeWithTag("tab-PullRequests").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.dashboard.snapshots.value[host.id]?.prs?.isNotEmpty() == true
-        }
+        settled { model.dashboard.snapshots.value[host.id]?.prs?.isNotEmpty() == true }
         compose.onNodeWithText("1 ready to merge").assertIsDisplayed()
         compose.onNodeWithText("1 ready").assertIsDisplayed()
         val row = compose.onNodeWithTag("pr-pr-check")
@@ -480,16 +461,12 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         connect()
         host.holdSecondDashboard = true
         host.publishMacs(includeSecond = true)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             host.id in model.dashboard.snapshots.value &&
                 model.store.hosts.value.any { it.name == "Mac mini" && it.snapshot != null }
         }
         host.publishMacs(includeSecond = false)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.hosts.value.any { it.name == "Mac mini" && !it.online }
-        }
+        settled { model.store.hosts.value.any { it.name == "Mac mini" && !it.online } }
         compose.onNodeWithTag("tab-PullRequests").performClick()
         compose.onNodeWithText(host.prTitle).assertIsDisplayed()
         val notice = compose.onNodeWithText("Waiting for Mac mini to reconnect.")
@@ -534,10 +511,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     fun returningFromASearchResultKeepsTheQuery() {
         connect()
         compose.onNodeWithTag("tab-Search").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.dashboard.snapshots.value[host.id]?.history?.isNotEmpty() == true
-        }
+        settled { model.dashboard.snapshots.value[host.id]?.history?.isNotEmpty() == true }
         compose.onNodeWithText("TODAY").assertIsDisplayed()
         compose.onNodeWithText("Reviewed the Android layout").assertIsDisplayed()
         val preview = File(File("build/reports/dashboard").apply { mkdirs() }, "search.png")
@@ -611,7 +585,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithContentDescription("Thread options").performClick()
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("Done").performClick()
-        compose.waitForIdle()
+        settled { model.messageDraft(key).ready }
         assertTrue(model.store.transcript(key).shown.any { it.id == "win-51" })
 
         // Sending a message from older history resumes following newest and unpins the floor so

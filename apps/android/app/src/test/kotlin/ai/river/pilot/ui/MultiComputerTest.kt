@@ -239,8 +239,6 @@ class MultiComputerTest {
     fun switchingToOfflinePairedComputerTriggersReconnectAndSwitchingBackShowsOnline() {
         val aOffline = AtomicInteger(1)
         val aAttempts = AtomicInteger(0)
-        val connA = FakeHostConnection("host-a", "Ada's Mac")
-        val connB = FakeHostConnection("host-b", "Fedora")
         PairingPreferences(app).saveAll(listOf(pairingA, pairingB))
 
         val model =
@@ -262,10 +260,16 @@ class MultiComputerTest {
                                         if (aOffline.get() > 0) {
                                             throw IOException("host A unreachable")
                                         } else {
-                                            Admission(connA, pairingA)
+                                            // A fresh reconnect can replace an in-flight dial, so
+                                            // each admitted session needs its own open connection.
+                                            Admission(
+                                                FakeHostConnection("host-a", "Ada's Mac"),
+                                                pairingA,
+                                            )
                                         }
                                     }
-                                    epB -> Admission(connB, pairingB)
+                                    epB ->
+                                        Admission(FakeHostConnection("host-b", "Fedora"), pairingB)
                                     else -> error("unexpected $addr")
                                 }
                         }

@@ -67,19 +67,21 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         connect(commands = true, steers = false)
         val url = relay.url
         val app = RuntimeEnvironment.getApplication() as Application
-        val key = ThreadKey(host.id, host.runningThread)
-        compose.runOnIdle { model.open(key) }
+        val key = open(host.runningThread)
         val field = compose.onNodeWithTag("composer")
         val prompt = "keep this draft until it is on disk"
         field.performTextReplacement(prompt)
-        val request = model.messageDraft(key).requestId
+        val draft = model.messageDraft(key)
+        val request = draft.requestId
         compose.runOnIdle { model.showSettings = true }
-        compose.waitUntil(10_000) {
-            File(app.noBackupFilesDir, "river-pilot-drafts").walkTopDown().any {
-                it.isFile && !it.name.endsWith(".tmp")
-            }
+        settled {
+            !draft.retainingText &&
+                File(app.noBackupFilesDir, "river-pilot-drafts").walkTopDown().any {
+                    it.isFile && !it.name.startsWith(".")
+                }
         }
         compose.runOnIdle { model.showSettings = false }
+        settled { model.messageDraft(key).ready }
         field.assertTextContains(prompt)
         val folder =
             File(
@@ -90,23 +92,22 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         val blocked = File(folder, "outbox.json.tmp")
         assertTrue(blocked.mkdir())
         compose.onNodeWithTag("send").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.error.value != null && model.store.pending.value[key].isNullOrEmpty()
+        settled {
+            model.store.error.value != null &&
+                model.store.pending.value[key].isNullOrEmpty() &&
+                !model.messageDraft(key).retainingText
         }
         field.assertTextContains(prompt)
         assertTrue(host.sends.isEmpty())
         recreateModel(MobileFixtureHost(true, null, commands = true, steers = false))
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             model.store.host(key.host)?.hasCurrentSnapshot == true && model.messageDraft(key).ready
         }
         field.assertTextContains(prompt)
         assertEquals(request, model.messageDraft(key).requestId)
         assertTrue(blocked.delete())
         compose.onNodeWithTag("send").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             host.sends.size == 1 &&
                 model.messageDraft(key).text.isEmpty() &&
                 model.store.pending.value[key].isNullOrEmpty()
@@ -122,12 +123,12 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         val app = RuntimeEnvironment.getApplication() as Application
         val prompt = "Start this thread once"
         compose.onNodeWithTag("new-message").performClick()
+        settled { model.messageDraft(null).ready }
         compose.onNodeWithTag("new-message-text").performTextInput(prompt)
         compose.onNodeWithTag("new-message-send").performClick()
         // The computer took the start, but its answer did not arrive.
         settled { host.creations.size == 1 }
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             compose
                 .onAllNodesWithText(app.getString(R.string.conversation_start_unconfirmed))
                 .fetchSemanticsNodes()
@@ -210,7 +211,9 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         val send = compose.onNodeWithTag("new-message-send")
         val retry = compose.onNodeWithText(app.getString(R.string.draft_retry))
         compose.onNodeWithTag("new-message").performClick()
+        settled { model.messageDraft(null).ready }
         field.performTextInput(original)
+        settled { model.messageDraft(null).text == original }
         val first = model.messageDraft(null)
         val request = first.requestId
         restartInSettings(MobileFixtureHost(true, null))
@@ -243,6 +246,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
 
         compose.runOnIdle { model.showSettings = true }
         waitFor("new-message-text", present = false)
+        settled { !model.messageDrafts.hasPendingWork }
         reopenDamagedSheet()
         compose.onNodeWithTag("discard-unreadable-draft").assertIsDisplayed().performClick()
         settled { model.messageDraft(null).ready && !record.exists() }
@@ -267,23 +271,18 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         val prompt = "save this message before closing the sheet"
         compose.onNodeWithTag("tab-Search").performClick()
         compose.onNodeWithTag("new-message").performClick()
+        settled { model.messageDraft(null).ready }
         compose.onNodeWithText(host.waitingTitle).performScrollTo().performClick()
         val field = compose.onNodeWithTag("new-message-text")
         field.performTextInput(prompt)
         compose.onNodeWithTag("new-message-send").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.error.value != null && model.store.pending.value.isEmpty()
-        }
+        settled { model.store.error.value != null && model.store.pending.value.isEmpty() }
         field.assertTextContains(prompt)
         assertEquals(null, model.route)
         assertTrue(host.sends.isEmpty())
         assertTrue(blocked.delete())
         compose.onNodeWithTag("new-message-send").performClick()
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            host.sends.size == 1 && model.route == ThreadKey(host.id, host.waitingThread)
-        }
+        settled { host.sends.size == 1 && model.route == ThreadKey(host.id, host.waitingThread) }
         assertEquals(
             prompt,
             host.sends
@@ -311,8 +310,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
 
         fun resumeAndWaitForTitle() {
             compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.STARTED }
-            compose.waitUntil(10_000) {
-                ShadowLooper.idleMainLooper()
+            settled {
                 model.dashboard.snapshots.value[host.id]?.prs?.firstOrNull()?.title == host.prTitle
             }
         }
@@ -321,10 +319,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.CREATED }
         val revision = model.store.dashboardRevision.value
         host.changePullRequestTitle("Updated on the desktop")
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.dashboardRevision.value != revision
-        }
+        settled { model.store.dashboardRevision.value != revision }
         compose.mainClock.advanceTimeBy(2_000)
         assertEquals(original, model.dashboard.snapshots.value[host.id]?.prs?.firstOrNull()?.title)
         resumeAndWaitForTitle()
@@ -336,8 +331,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         connect()
         compose.onNodeWithTag("settings").performClick()
         host.publishMacs(includeSecond = true)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
+        settled {
             model.store.hosts.value.size == 2 && model.store.hosts.value.all { it.snapshot != null }
         }
         val primary = compose.onNodeWithText("Ada's MacBook Pro")
@@ -371,10 +365,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         second.assertIsSelected()
         compose.onNodeWithText("Dark").assertHasClickAction()
         host.publishMacs(includeSecond = false)
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.hosts.value.any { it.name == "Mac mini" && !it.online }
-        }
+        settled { model.store.hosts.value.any { it.name == "Mac mini" && !it.online } }
         second.assertIsSelected().assertTextContains("Last seen", substring = true)
     }
 
@@ -387,12 +378,12 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
             fontScale.floatValue = 2f
             model.open(key)
         }
+        settled { model.store.transcript(key).loaded }
         val header = compose.onNodeWithTag("thread-heading")
         val recovery = compose.onNodeWithTag("thread-recovery")
         fun status(value: ThreadStatus) {
             host.publishStatus(key.thread, value)
-            compose.waitUntil(10_000) {
-                ShadowLooper.idleMainLooper()
+            settled {
                 model.store.hosts.value
                     .firstOrNull { it.id == key.host }
                     ?.thread(key.thread)
@@ -574,6 +565,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
                 model.store.host(key.host)?.snapshot?.queued?.single { it.threadId == key.thread }
             )
         compose.onNodeWithTag("edit-queued-${queued.id}").performScrollTo().performClick()
+        settled { model.messageDraft(key, queued.id).ready }
         compose.onNodeWithTag("queued-editor").assertTextContains(queued.prompt)
         compose
             .onNodeWithTag("queued-editor")
@@ -604,6 +596,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
                 model.store.host(key.host)?.snapshot?.queued?.single { it.threadId == key.thread }
             )
         compose.onNodeWithTag("edit-queued-${queued.id}").performScrollTo().performClick()
+        settled { model.messageDraft(key, queued.id).ready }
         compose.onNodeWithTag("queued-editor").performTextReplacement("Half a thought")
         settled { edits().size == 1 }
         // The computer must not keep holding a message nobody is editing.
@@ -619,6 +612,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         // Back in the thread the editor still has the text, and holds the message again.
         compose.runOnIdle { model.open(key) }
         waitFor("queued-editor")
+        settled { model.messageDraft(key, queued.id).ready }
         compose.onNodeWithTag("queued-editor").assertTextContains("Half a thought")
         settled { edits().size == 3 }
         assertEquals("true", text(edits().last(), "editing"))
@@ -638,12 +632,14 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
             )
         val composerText = "A separate draft for this thread"
         val editedText = "My unfinished changes to the queued message"
+        val composerDraft = model.messageDraft(key)
         compose.onNodeWithTag("composer").performTextReplacement(composerText)
         compose.onNodeWithTag("edit-queued-${message.id}").performScrollTo().performClick()
+        settled { model.messageDraft(key, message.id).ready }
         compose.onNodeWithTag("queued-editor").performTextReplacement(editedText)
         val queuedDraft = model.messageDraft(key, message.id)
         compose.runOnIdle { model.back() }
-        settled { edits().size == 2 && !queuedDraft.retainingText }
+        settled { edits().size == 2 && !composerDraft.retainingText && !queuedDraft.retainingText }
         assertEquals("false", text(edits().last(), "editing"))
 
         host.deliverQueued(key.thread, message.id)
@@ -672,6 +668,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("discard-recovered-${message.id}").performClick()
         waitFor(recovered, present = false)
         compose.runOnIdle { model.showSettings = false }
+        settled { model.messageDraft(key).ready }
         compose.onNodeWithTag("composer").assertTextContains(composerText)
         assertTrue(host.sends.isEmpty())
     }

@@ -114,8 +114,17 @@ impl Named {
     }
 }
 
-fn digest(request: &Request) -> Result<String> {
-    let written = serde_json::to_vec(&sorted(serde_json::to_value(request)?))?;
+pub(crate) fn digest(request: &Request) -> Result<String> {
+    let mut value = serde_json::to_value(request)?;
+    // Defense-in-depth: `session.rs` currently limits commands to `Request::Act` so workflows
+    // do not enter `command_receipts` today; omit BYO `secret` so unsalted token hashes never persist.
+    if value["request"] == "workflow"
+        && value["operation"] == "share_byo"
+        && let Some(obj) = value["input"].as_object_mut()
+    {
+        obj.remove("secret");
+    }
+    let written = serde_json::to_vec(&sorted(value))?;
     Ok(hex::encode(Sha256::digest(written)))
 }
 

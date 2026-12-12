@@ -74,6 +74,18 @@ internal class MessageDrafts(
     private var threadPresent: (ThreadKey) -> Boolean? = { null }
     private var queuePresent: (ThreadKey, String) -> Boolean? = { _, _ -> null }
 
+    /** Whether any startup scan, cleanup, or open editor still has pending disk or submit work. */
+    val hasPendingWork: Boolean
+        get() = scanning || cleaning.isNotEmpty() || editors.values.any { it.isBusy }
+
+    /**
+     * Starts saving every open editor with unsaved changes immediately instead of waiting for its
+     * debounce delay.
+     */
+    fun flushSaves() {
+        editors.values.toList().forEach { it.save() }
+    }
+
     init {
         scan()
     }
@@ -396,6 +408,10 @@ internal class MessageDraft(
 
     val retainingText
         get() = writing || revision != saved || submissions.isNotEmpty() || openingQueuedEdit
+
+    /** Whether this editor has an active read, write, debounced save, or in-flight send. */
+    val isBusy: Boolean
+        get() = reading || writing || scheduledSave?.isActive == true || submissions.isNotEmpty()
 
     val canSubmit
         get() = ready && revision !in submissions

@@ -20,6 +20,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -65,7 +67,13 @@ abstract class RiverPilotJourneyBase {
     protected var surfaceLuminance = 1f
 
     protected lateinit var relay: RelayClient
-    protected lateinit var model: AppModel
+    private val currentModel = mutableStateOf<AppModel?>(null)
+    protected var model: AppModel
+        get() = checkNotNull(currentModel.value) { "connect() must run before accessing model" }
+        set(value) {
+            currentModel.value = value
+        }
+
     private val openedRelays = LinkedHashSet<RelayClient>()
     private val openedModels = LinkedHashSet<AppModel>()
 
@@ -87,8 +95,10 @@ abstract class RiverPilotJourneyBase {
         PairingPreferences(RuntimeEnvironment.getApplication())
             .save(DirectPairing(url, ByteArray(32), host.id, "Fixture Mac", "phone"))
         compose.runOnUiThread {
-            model = AppModel(RuntimeEnvironment.getApplication(), relay).also(openedModels::add)
-            model.store.start()
+            val started =
+                AppModel(RuntimeEnvironment.getApplication(), relay).also(openedModels::add)
+            started.store.start()
+            model = started
         }
         compose.setContent {
             val density = LocalDensity.current.density
@@ -99,14 +109,11 @@ abstract class RiverPilotJourneyBase {
                 RiverPilotTheme {
                     val surface = MaterialTheme.colorScheme.surface
                     SideEffect { surfaceLuminance = surface.luminance() }
-                    RootScreen(model)
+                    currentModel.value?.let { RootScreen(it) }
                 }
             }
         }
-        compose.waitUntil(10_000) {
-            ShadowLooper.idleMainLooper()
-            model.store.host(host.id)?.let { it.snapshot != null && !it.syncing } == true
-        }
+        settled { model.store.host(host.id)?.let { it.snapshot != null && !it.syncing } == true }
     }
 
     /**
@@ -116,6 +123,7 @@ abstract class RiverPilotJourneyBase {
     protected fun dismissedNewMessage(text: String, dismiss: () -> Unit): String {
         val field = compose.onNodeWithTag("new-message-text")
         compose.onNodeWithTag("new-message").performClick()
+        settled { model.messageDraft(null).ready }
         field.performTextInput(text)
         settled { model.messageDraft(null).text == text }
         val editor = model.messageDraft(null)
@@ -146,17 +154,32 @@ abstract class RiverPilotJourneyBase {
     protected fun open(thread: String): ThreadKey {
         val key = ThreadKey(host.id, thread)
         compose.runOnIdle { model.open(key) }
-        settled { model.store.transcript(key).loaded }
+        settled { model.store.transcript(key).loaded && model.messageDraft(key).ready }
         return key
     }
 
-    /** Waits for `condition`, flushing pending recompositions and main-looper work meanwhile. */
-    protected fun settled(condition: () -> Boolean) {
+    /**
+     * Waits for `condition`, flushing pending recompositions, snapshot notifications, and
+     * main-looper work meanwhile.
+     *
+     * Robolectric's looper reset between tests can clear an unrun `GlobalSnapshotManager`
+     * trampoline on `AndroidUiDispatcher.Main` while leaving its static dispatch flag set, so
+     * calling `Snapshot.sendApplyNotifications()` here ensures Compose observes state writes even
+     * when the trampoline is no longer reposting.
+     */
+    protected fun settled(
+        description: String? = null,
+        timeoutMillis: Long = 10_000,
+        condition: () -> Boolean,
+    ) {
         compose.waitForIdle()
-        compose.waitUntil(10_000) {
+        val poll: () -> Boolean = {
             ShadowLooper.idleMainLooper()
+            Snapshot.sendApplyNotifications()
             condition()
         }
+        if (description == null) compose.waitUntil(timeoutMillis, poll)
+        else compose.waitUntil(description, timeoutMillis, poll)
     }
 
     /**
@@ -193,21 +216,38 @@ abstract class RiverPilotJourneyBase {
 
     protected fun edits() = host.actions.filter { text(it, "action") == "edit_queued" }
 
+    /**
+     * Models a graceful process restart: flushes and awaits pending draft work before closing the
+     * previous model and bringing up a fresh [AppModel] with the saved navigation state.
+     */
     protected fun recreateModel(nextHost: MobileFixtureHost) {
-        val url = relay.url
+        val previous = model
+        val previousRelay = relay
+        val url = previousRelay.url
         val app = RuntimeEnvironment.getApplication() as Application
-        val navigation = model.saveNavigation()
-        runBlocking { relay.close() }
+        val navigation = previous.saveNavigation()
+        // Flush and await every pending draft write before closing the old AppModel so the
+        // recreated process reads settled on-disk files instead of racing an in-flight `.writing`
+        // rename.
+        compose.runOnIdle { previous.messageDrafts.flushSaves() }
+        settled { !previous.messageDrafts.hasPendingWork }
+        runBlocking {
+            previous.close()
+            previousRelay.close()
+        }
+        openedModels.remove(previous)
+        openedRelays.remove(previousRelay)
         host = nextHost
         relay =
             RelayClient(url, { host }, Dispatchers.Default.limitedParallelism(1))
                 .also(openedRelays::add)
         compose.runOnUiThread {
-            model = AppModel(app, relay).also(openedModels::add)
-            model.restoreNavigation(navigation)
-            model.store.start()
-            fontScale.floatValue = 1.05f
+            val recreated = AppModel(app, relay).also(openedModels::add)
+            recreated.restoreNavigation(navigation)
+            recreated.store.start()
+            model = recreated
         }
+        compose.waitForIdle()
     }
 
     protected fun restartInSettings(nextHost: MobileFixtureHost) {
@@ -218,7 +258,7 @@ abstract class RiverPilotJourneyBase {
 
     @After
     fun disconnect() {
-        if (::model.isInitialized) openedModels.add(model)
+        currentModel.value?.let(openedModels::add)
         if (::relay.isInitialized) openedRelays.add(relay)
         runBlocking {
             for (opened in openedModels) opened.close()
@@ -226,6 +266,8 @@ abstract class RiverPilotJourneyBase {
         }
         openedModels.clear()
         openedRelays.clear()
+        currentModel.value = null
+        ShadowLooper.idleMainLooper()
         clearPictureCache()
     }
 

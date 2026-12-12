@@ -137,6 +137,10 @@ impl ApiKeys {
         }
     }
 
+    pub(crate) fn secrets(&self) -> Arc<dyn Secrets> {
+        self.secrets.clone()
+    }
+
     /// Registers active key-backed session accounts and returns any previously
     /// registered accounts that were removed.
     pub fn configure(&self, config_path: &Path, providers: &[Provider]) -> Vec<String> {

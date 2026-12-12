@@ -399,7 +399,7 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
                 }
             JsonObject(base + ("threads" to JsonArray(threads)) + ("sidebarThreads" to JsonArray(sidebar)))
         }
-        model.store.resync(host.id)
+        compose.runOnIdle { model.store.resync(host.id) }
         settled {
             model.store.host(host.id)?.snapshot?.threads?.firstOrNull { it.id == threadId }?.placement == Placement.Backlog
         }
@@ -432,7 +432,7 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
             val sidebar = listOf(stubSidebar) + base.getValue("sidebarThreads").jsonArray
             JsonObject(base + ("sidebarThreads" to JsonArray(sidebar)))
         }
-        model.store.resync(host.id)
+        compose.runOnIdle { model.store.resync(host.id) }
         waitFor("thread-$stubId")
 
         // Even though host advertises placementEdits=true, the missing full row must hide placement items.
@@ -492,7 +492,7 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
             }
         }
         host.publishMacs(includeSecond = true)
-        model.store.resync(host.id)
+        compose.runOnIdle { model.store.resync(host.id) }
         settled { model.store.host(host.secondHost)?.hasCurrentSnapshot == true }
         waitFor("thread-$vmThreadId")
 
@@ -507,8 +507,10 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
         macCanEdit = false
         vmCanEdit = true
         host.actionCalls.clear()
-        model.store.resync(host.id)
-        model.store.resync(host.secondHost)
+        compose.runOnIdle {
+            model.store.resync(host.id)
+            model.store.resync(host.secondHost)
+        }
         settled {
             model.store.host(host.id)?.snapshot?.capabilities?.placementEdits != true &&
                 model.store.host(host.secondHost)?.snapshot?.capabilities?.placementEdits == true
@@ -592,12 +594,11 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
             val sidebar = listOf(idleSidebar) + base.getValue("sidebarThreads").jsonArray
             JsonObject(base + ("threads" to JsonArray(threads)) + ("sidebarThreads" to JsonArray(sidebar)))
         }
-        model.store.resync(host.id)
+        compose.runOnIdle { model.store.resync(host.id) }
         waitFor("thread-$threadId")
 
         // Open the thread, wait for its draft editor to load, enter an unsent local draft, and return to the sidebar.
         val key = open(threadId)
-        settled { model.messageDraft(key).ready }
         compose.onNodeWithTag("composer").performTextInput("do not lose this draft")
         settled { model.messageDraft(key).text == "do not lose this draft" }
         compose.runOnIdle { model.back() }
@@ -616,8 +617,8 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
         // Cancelling, reopening the thread to clear the draft, and retrying Retire succeeds.
         compose.onNodeWithTag("placement-confirm-cancel").performClick()
         open(threadId)
-        settled { model.messageDraft(key).ready }
         compose.runOnIdle { model.messageDraft(key).discard() }
+        settled { !model.messageDraft(key).retainingText }
         compose.runOnIdle { model.back() }
         waitFor("thread-$threadId")
 
@@ -775,7 +776,7 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
             }
         }
         host.publishMacs(includeSecond = true)
-        model.store.resync(host.id)
+        compose.runOnIdle { model.store.resync(host.id) }
         settled {
             model.store.host(host.secondHost)?.snapshot?.retiredTitles?.containsKey(retiredChildId) == true &&
                 model.store.host(host.id)?.snapshot?.threads?.any { it.id == parentId } == true
@@ -789,6 +790,7 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
             childDraft.text = "orphaned draft on retired child"
             childDraft.leave()
         }
+        settled { !childDraft.retainingText }
         waitFor("thread-$parentId")
 
         // Retiring the parent must succeed despite the stale active stub and orphaned draft on the retired child.

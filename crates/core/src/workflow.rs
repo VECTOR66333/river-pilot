@@ -148,6 +148,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("share_set_live_sync", Replay::Unsafe),
     ("share_revoke", Replay::Unsafe),
     ("share_forget_removed_provider", Replay::Unsafe),
+    ("share_byo", Replay::Unsafe),
     (crate::tools::SHARE_ARTIFACT, Replay::Unsafe),
 ];
 
@@ -3710,6 +3711,7 @@ async fn execute_inner(
         | "share_set_live_sync"
         | "share_revoke"
         | "share_forget_removed_provider"
+        | "share_byo"
         | crate::tools::SHARE_ARTIFACT => {
             crate::artifact_shares::execute_workflow(
                 core,
@@ -3757,6 +3759,7 @@ async fn execute_inner(
         "share_set_live_sync",
         "share_revoke",
         "share_forget_removed_provider",
+        "share_byo",
         crate::tools::SHARE_ARTIFACT,
     ]
     .contains(&operation)

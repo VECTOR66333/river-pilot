@@ -10582,6 +10582,7 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
             | "share_set_live_sync"
             | "share_revoke"
             | "share_forget_removed_provider"
+            | "share_byo"
             | "share_artifact"
             | "sleep_thread"
             | "thread_instructions"

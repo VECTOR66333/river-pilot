@@ -638,4 +638,48 @@ class MessageDraftTest {
         runCurrent()
         assertFalse(fresh.hasUnsentDraft(otherKey, listOf("queued-1")))
     }
+
+    @Test
+    fun flushSavesDrainsDebouncedEditsAndReadFailureLeavesNoPendingWork() = runTest {
+        val io = StandardTestDispatcher(testScheduler)
+        fun repository() = MessageDrafts(temporary.root, "relay", backgroundScope, io)
+
+        val drafts = repository()
+        val editor = drafts.editor(key)
+        editor.enter()
+        runCurrent()
+        assertFalse(drafts.hasPendingWork)
+
+        editor.text = "Debounced text"
+        assertTrue(editor.isBusy)
+        assertTrue(drafts.hasPendingWork)
+        drafts.flushSaves()
+        runCurrent()
+        assertFalse(editor.isBusy)
+        assertFalse(drafts.hasPendingWork)
+
+        val reopened = repository().editor(key)
+        reopened.enter()
+        runCurrent()
+        assertEquals("Debounced text", reopened.text)
+
+        val queuedKey = key.copy(thread = "broken-queued")
+        val seed = repository().editor(queuedKey, "q1")
+        seed.enter()
+        runCurrent()
+        seed.openQueuedEdit()
+        seed.leave()
+        runCurrent()
+        val queuedFile = temporary.root.walk().single { it.isFile && it.name.startsWith("queued-") }
+        queuedFile.writeBytes(byteArrayOf(0x7f))
+
+        val broken = repository()
+        val failed = broken.editor(queuedKey, "q1")
+        failed.openQueuedEdit()
+        failed.enter()
+        runCurrent()
+        assertEquals(DraftProblem.Read, failed.problem)
+        assertFalse(failed.isBusy)
+        assertFalse(broken.hasPendingWork)
+    }
 }

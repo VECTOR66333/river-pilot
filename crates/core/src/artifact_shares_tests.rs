@@ -37,12 +37,14 @@ use crate::{
 
 struct RecordingEvents {
     events: Mutex<Vec<(String, Value)>>,
+    notify: tokio::sync::Notify,
 }
 
 impl RecordingEvents {
     fn new() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -53,11 +55,38 @@ impl RecordingEvents {
             .filter(|(event, _)| event == name)
             .count()
     }
+
+    async fn wait_until(
+        &self,
+        awaited: &str,
+        mut pred: impl FnMut() -> bool,
+        mut observe: impl FnMut() -> String,
+    ) {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if pred() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out after {TIMEOUT:?} waiting for {awaited}; last observed: {}",
+                    observe()
+                );
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
 }
 
 impl Events for RecordingEvents {
     fn emit(&self, name: &str, payload: Value) -> Result<()> {
         self.events.lock().push((name.to_owned(), payload));
+        self.notify.notify_waiters();
         Ok(())
     }
 }
@@ -1822,7 +1851,7 @@ async fn direct_store_set_flag_and_replica_write_auto_revoke_shares() -> Result<
     let file_a = ws.path().join("direct-flag.md");
     fs_err::write(&file_a, "# Direct store flag test\n")?;
 
-    let (core, _events) = make_core(root.path())?;
+    let (core, events) = make_core(root.path())?;
     let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
     core.state.shares.set_test_providers(vec![provider.clone()]);
 
@@ -1849,19 +1878,29 @@ async fn direct_store_set_flag_and_replica_write_auto_revoke_shares() -> Result<
     core.state.store.lock().set_flag(&tid, "private", true)?;
 
     // Spawned post-commit task stops live-sync watcher (off `store.lock()`) and completes remote revoke.
-    let mut revoked = false;
-    for _ in 0..50 {
-        let row = get_share(&core.state.store.lock(), &share_id)?.unwrap();
-        if row.state == ShareState::Revoked && !core.state.shares.is_watching(&share_id) {
-            revoked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        revoked,
-        "direct store.set_flag must stop watcher, transition to pending_revoke, and complete remote revoke"
-    );
+    events
+        .wait_until(
+            "direct store.set_flag to stop watcher and complete remote revoke",
+            || {
+                get_share(&core.state.store.lock(), &share_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.state == ShareState::Revoked)
+                    && !core.state.shares.is_watching(&share_id)
+            },
+            || {
+                format!(
+                    "state={:?} watching={} revokes={}",
+                    get_share(&core.state.store.lock(), &share_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.state),
+                    core.state.shares.is_watching(&share_id),
+                    provider.revoke_calls().len(),
+                )
+            },
+        )
+        .await;
     assert_eq!(provider.revoke_calls().len(), 1);
 
     // Also verify `replica_put_thread` marking a replica thread private marks its shares `pending_revoke`
@@ -1899,19 +1938,27 @@ async fn direct_store_set_flag_and_replica_write_auto_revoke_shares() -> Result<
         .lock()
         .replica_put_thread(&replica_thread)?;
 
-    let mut rep_revoked = false;
-    for _ in 0..50 {
-        let row = get_share(&core.state.store.lock(), &rep_share_id)?.unwrap();
-        if row.state == ShareState::Revoked {
-            rep_revoked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        rep_revoked,
-        "replica_put_thread turning private must auto-revoke shares"
-    );
+    events
+        .wait_until(
+            "replica_put_thread turning private to auto-revoke shares",
+            || {
+                get_share(&core.state.store.lock(), &rep_share_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.state == ShareState::Revoked)
+            },
+            || {
+                format!(
+                    "state={:?} revokes={}",
+                    get_share(&core.state.store.lock(), &rep_share_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.state),
+                    provider.revoke_calls().len(),
+                )
+            },
+        )
+        .await;
     assert_eq!(provider.revoke_calls().len(), 2);
 
     core.state.agent.shutdown();
@@ -10504,5 +10551,185 @@ async fn share_provider_state_cleared_only_after_history_reset_revokes_all_share
         "history reset must clear share_provider_state after all shares are revoked"
     );
     core_after.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_sync_preflight_privacy_refusal_racing_in_flight_revoke_issues_single_remote_revoke()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("race-preflight.md"), "# Race preflight\n")?;
+
+    let (core, events) = make_core(root.path())?;
+    let prov = GatedRevokeProvider::new("live-race-prov");
+    core.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let tid = create_thread(&core, "Live Sync Preflight Race", ws.path())?;
+    let (pre_entered, pre_release) = core.state.shares.arm_before_live_sync_preflight_hook();
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "live-race-prov",
+                "targetKind": "file",
+                "targetRef": "race-preflight.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    let source_key = get_share(&core.state.store.lock(), &share_id)?
+        .unwrap()
+        .source_key;
+
+    // Wait until the initial live-sync reconcile task has observed `Active` and paused right
+    // before `preflight_share_classified`.
+    tokio::time::timeout(Duration::from_secs(10), pre_entered)
+        .await
+        .expect("timed out waiting for initial live-sync reconcile to reach preflight")?;
+
+    // Pause the revoke worker inside `provider.revoke` (generation 1) triggered by `set_flag`.
+    let (rev_entered, rev_release) = prov.arm_revoke_gate();
+    core.state.store.lock().set_flag(&tid, "private", true)?;
+    tokio::time::timeout(Duration::from_secs(10), rev_entered)
+        .await
+        .expect("timed out waiting for set_flag revoke worker to enter provider.revoke")?;
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .revoke_generation,
+        1
+    );
+
+    // Release live-sync preflight: it observes the private thread, hits SecurityOrPrivacy,
+    // and exits (releasing `source_lock`) WITHOUT bumping `revoke_generation`.
+    let _ = pre_release.send(());
+    let source_lock = core.state.shares.source_lock(&source_key);
+    let _serial = tokio::time::timeout(Duration::from_secs(10), source_lock.lock())
+        .await
+        .expect("timed out waiting for live-sync reconcile task to exit");
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .revoke_generation,
+        1,
+        "preflight privacy refusal on an already pending_revoke share must not bump revoke_generation"
+    );
+
+    // Release generation-1 revoke and confirm exactly one remote revoke ran.
+    let _ = rev_release.send(());
+    events
+        .wait_until(
+            "in-flight revoke to confirm with a single remote call",
+            || {
+                get_share(&core.state.store.lock(), &share_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|row| row.state == ShareState::Revoked)
+                    && !core.state.shares.is_watching(&share_id)
+            },
+            || {
+                format!(
+                    "state={:?} watching={} revokes={}",
+                    get_share(&core.state.store.lock(), &share_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.state),
+                    core.state.shares.is_watching(&share_id),
+                    prov.revoke_count.load(Ordering::SeqCst),
+                )
+            },
+        )
+        .await;
+    assert_eq!(
+        prov.revoke_count.load(Ordering::SeqCst),
+        1,
+        "concurrent live-sync preflight privacy refusal must not trigger a second remote revoke"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_pending_revokes_concurrent_notify_providers_changed_before_park_settles_revoked()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("startup-race.md"), "# Startup race\n")?;
+
+    let (core, _events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("late-prov", "Late Provider");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let tid = create_thread(&core, "Startup Revoke Race Thread", ws.path())?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid,
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "late-prov",
+                "targetKind": "file",
+                "targetRef": "startup-race.md",
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    // Persist a `pending_revoke` row while its provider is not yet registered at startup.
+    core.state.store.lock().conn.execute(
+        "UPDATE artifact_shares
+         SET state = 'pending_revoke', live_sync = 0, revoked_at_ms = 12345, revoke_generation = 1
+         WHERE id = ?1",
+        [&share_id],
+    )?;
+    core.state.shares.set_test_providers(vec![]);
+
+    // Pause startup recovery between loading providers (empty) and inserting into `parked_revokes`.
+    let (park_entered, park_release) = core.state.shares.arm_before_park_revoke_hook();
+    let recover_core = core.clone();
+    let recover_task = tokio::spawn(async move { recover_pending_revokes(&recover_core).await });
+
+    tokio::time::timeout(Duration::from_secs(10), park_entered)
+        .await
+        .expect("timed out waiting for recover_pending_revokes to reach pre-park window")?;
+    assert!(
+        !core.state.shares.is_revoke_parked(&share_id),
+        "hook must pause before inserting share into parked_revokes"
+    );
+
+    // Concurrent provider registration + notification arrives before the share is parked.
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+    crate::artifact_shares::notify_providers_changed(&core);
+    let _ = park_release.send(());
+
+    let recovered = tokio::time::timeout(Duration::from_secs(10), recover_task)
+        .await
+        .expect("timed out waiting for recover_pending_revokes to complete")??;
+    assert_eq!(
+        recovered, 1,
+        "concurrent notify_providers_changed during startup recovery must rerun and settle revoke"
+    );
+    assert_eq!(
+        get_share(&core.state.store.lock(), &share_id)?
+            .unwrap()
+            .state,
+        ShareState::Revoked
+    );
+    assert!(
+        !core.state.shares.is_revoke_parked(&share_id),
+        "settled share must not remain parked"
+    );
+    assert_eq!(provider.revoke_calls().len(), 1);
+
+    core.state.agent.shutdown();
     Ok(())
 }
