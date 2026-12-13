@@ -660,6 +660,14 @@ pub struct Peers {
     /// (including legacy refusals that report no host id and therefore write
     /// no SQLite row), keyed by destination name to removal epoch.
     pinned_shared_names: Mutex<HashMap<String, u64>>,
+    /// Serializes snapshotting `summary()` with emitting `river-pilot-hosts`
+    /// so a slower caller cannot publish an older host summary after a newer one.
+    ///
+    /// Lock order: (`config::PUBLISH` / `Link::state_emitting`) -> `hosts_emitting`
+    /// -> (`Peers` maps / `Link::state` / `phone_feed` sinks & `last_hosts`).
+    /// Never acquire `hosts_emitting` while holding any `Peers` map, `Link::state`,
+    /// or `phone_feed` lock.
+    hosts_emitting: Mutex<()>,
 }
 
 /// `link::INSTANCE`, unless a test restarts the daemon.
@@ -3409,6 +3417,7 @@ pub fn start(core: &Core) {
 
 /// Tells the interface what every link looks like now.
 pub fn emit_hosts(core: &Core) {
+    let _emitting = core.state.peers.hosts_emitting.lock();
     let hosts = core.state.peers.summary();
     let _ = core.emit("river-pilot-hosts", json!({"hosts": hosts}));
 }

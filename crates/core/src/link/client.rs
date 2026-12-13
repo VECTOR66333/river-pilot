@@ -222,6 +222,18 @@ pub struct Link {
     focus_sending: Mutex<()>,
     selected: AtomicBool,
     state: Mutex<State>,
+    /// Held while a state transition that publishes `river-pilot-attach` is
+    /// recorded and delivered, so a snapshot captured before a newer transition
+    /// (for example `data: down` captured just before control drops to
+    /// `reconnecting`) cannot reach `events` out of order.
+    ///
+    /// Lock order: `state_emitting` -> `state` -> (`syncing` / `samples_sent` /
+    /// `Half::live` / `Half::writer` / `fallback` / `phone_endpoint::CONTROL.active`),
+    /// then `state` is dropped before `events.emit` -> (`Store` / `HOSTS_SAVES` /
+    /// `Peers::hosts_emitting`). Never acquire `state_emitting` while holding
+    /// any lock downstream of it. Non-emitting `pong`/`check_quiet` fast paths
+    /// lock only `state` so routine heartbeats do not stall behind slow listeners.
+    state_emitting: Mutex<()>,
     /// The daemon predates the split: one `attach` stream carries
     /// everything, in its own frames.
     legacy: AtomicBool,
@@ -949,6 +961,7 @@ impl Link {
                 host: label.clone(),
                 attempts: 0,
             }),
+            state_emitting: Mutex::new(()),
             label,
             transport,
             handshake,
@@ -1651,26 +1664,25 @@ impl Link {
     /// The interface reports how far its catch-up after a data connection
     /// opened has come; `None` means it is in sync.
     pub fn sync_progress(&self, progress: Option<Value>) {
-        self.syncing.lock().clone_from(&progress);
-        let mut state = self.state.lock();
-        if let State::Connected {
-            syncing, gap_since, ..
-        } = &mut *state
-        {
-            let was = syncing.is_some();
-            *syncing = progress;
-            if syncing.is_none() {
-                *gap_since = None;
+        self.emit_state(|state| {
+            self.syncing.lock().clone_from(&progress);
+            if let State::Connected {
+                syncing, gap_since, ..
+            } = state
+            {
+                let was = syncing.is_some();
+                *syncing = progress;
+                if syncing.is_none() {
+                    *gap_since = None;
+                }
+                if was && syncing.is_none() {
+                    info!(host = %self.label, "window caught up");
+                }
+                was || syncing.is_some()
+            } else {
+                false
             }
-            if was && syncing.is_none() {
-                info!(host = %self.label, "window caught up");
-            }
-            if was || syncing.is_some() {
-                let snapshot = self.state_json(&state);
-                drop(state);
-                let _ = self.events.emit("river-pilot-attach", snapshot);
-            }
-        }
+        });
     }
 
     /// Makes sure both connections are live: a live one is probed and kept,
@@ -3118,8 +3130,7 @@ impl Link {
         if let Some(home) = &hello.home {
             daemon["home"] = json!(home);
         }
-        let (snapshot, was_upgrade_wait) = {
-            let mut state = self.state.lock();
+        let was_upgrade_wait = self.emit_state_with(|state| {
             self.control
                 .connected_on_fallback
                 .store(on_fallback, Ordering::Release);
@@ -3151,9 +3162,8 @@ impl Link {
                 },
                 quiet_since: None,
             };
-            (self.state_json(&state), was_upgrade_wait)
-        };
-        let _ = self.events.emit("river-pilot-attach", snapshot);
+            (true, was_upgrade_wait)
+        });
         // If we just recovered from `Missing` (15s `MISSING_POLL`) or
         // `Migrating`, wake `Role::Data` immediately if it is still sleeping so
         // events resume without lag (never interrupting a normal initial
@@ -3166,20 +3176,18 @@ impl Link {
     fn data_up(&self, on_fallback: bool, native: bool) {
         let tailing = self.tailing();
         let catching_up = (!tailing).then(|| json!({"phase": "catching_up"}));
-        self.syncing.lock().clone_from(&catching_up);
-        let snapshot = {
-            let mut state = self.state.lock();
+        self.emit_state(|state| {
+            self.syncing.lock().clone_from(&catching_up);
             self.data
                 .connected_on_fallback
                 .store(on_fallback, Ordering::Release);
             self.data.native.store(native, Ordering::Release);
-            if let State::Connected { data, syncing, .. } = &mut *state {
+            if let State::Connected { data, syncing, .. } = state {
                 *data = Updown::Up;
                 *syncing = catching_up;
             }
-            self.state_json(&state)
-        };
-        let _ = self.events.emit("river-pilot-attach", snapshot);
+            true
+        });
         if tailing && let Some(cursor) = self.tail.lock().clone() {
             self.data.send_normal(encode(&Line::Msg(DataMsg::Tail {
                 after: cursor.after,
@@ -3215,26 +3223,29 @@ impl Link {
                         )))));
                     }
                 }
-                let since = match &*self.state.lock() {
-                    State::Reconnecting { since, .. }
-                    | State::Connected {
-                        quiet_since: Some(since),
-                        ..
-                    } => since.clone(),
-                    _ => chrono::Utc::now().to_rfc3339(),
-                };
                 let pct = migration
                     .percent
                     .map(|p| format!(" ({p}%)"))
                     .unwrap_or_default();
                 let error = format!("migrating to River Pilot: {}{pct}", migration.phase_label);
-                self.set_state(State::Reconnecting {
-                    host: self.label.clone(),
-                    since,
-                    attempts,
-                    error,
-                    refused: false,
-                    migration: Some(Box::new(migration)),
+                self.emit_state(|state| {
+                    let since = match &*state {
+                        State::Reconnecting { since, .. }
+                        | State::Connected {
+                            quiet_since: Some(since),
+                            ..
+                        } => since.clone(),
+                        _ => chrono::Utc::now().to_rfc3339(),
+                    };
+                    *state = State::Reconnecting {
+                        host: self.label.clone(),
+                        since,
+                        attempts,
+                        error,
+                        refused: false,
+                        migration: Some(Box::new(migration)),
+                    };
+                    true
                 });
             }
             Role::Data => {
@@ -3375,8 +3386,7 @@ impl Link {
                         )))));
                     }
                 }
-                let snapshot = {
-                    let mut state = self.state.lock();
+                self.emit_state(|state| {
                     let since = match &*state {
                         State::Reconnecting { since, .. }
                         | State::Connected {
@@ -3403,9 +3413,8 @@ impl Link {
                         refused,
                         migration: None,
                     };
-                    self.state_json(&state)
-                };
-                let _ = self.events.emit("river-pilot-attach", snapshot);
+                    true
+                });
             }
             Role::Data => {
                 // The daemon tells a new data connection whether its agents
@@ -3426,22 +3435,18 @@ impl Link {
                         self.label
                     )))));
                 }
-                let snapshot = {
-                    let mut state = self.state.lock();
+                self.emit_state(|state| {
                     self.data
                         .connected_on_fallback
                         .store(false, Ordering::Release);
                     self.data.native.store(false, Ordering::Release);
-                    if let State::Connected { data, .. } = &mut *state {
+                    if let State::Connected { data, .. } = state {
                         *data = Updown::Down;
-                        Some(self.state_json(&state))
+                        true
                     } else {
-                        None
+                        false
                     }
-                };
-                if let Some(snapshot) = snapshot {
-                    let _ = self.events.emit("river-pilot-attach", snapshot);
-                }
+                });
             }
         }
         (error, auth_or_host_key_line)
@@ -3451,27 +3456,36 @@ impl Link {
     /// for an answer, and answering again once both have one. A data
     /// connection that dropped keeps the report until it is back.
     fn check_quiet(&self) {
-        let quiet = self.quiet_for().filter(|quiet| *quiet >= QUIET_AFTER);
-        let data_down = !self.legacy.load(Ordering::Relaxed) && !self.data.up();
-        let mut state = self.state.lock();
-        let State::Connected { quiet_since, .. } = &mut *state else {
-            return;
+        let next_quiet = |state: &State| -> Option<Option<String>> {
+            let State::Connected { quiet_since, .. } = state else {
+                return None;
+            };
+            let quiet = self.quiet_for().filter(|quiet| *quiet >= QUIET_AFTER);
+            let data_down = !self.legacy.load(Ordering::Relaxed) && !self.data.up();
+            let next = match quiet {
+                Some(quiet) => quiet_since.clone().or_else(|| {
+                    let since = chrono::Duration::from_std(quiet).unwrap_or_default();
+                    Some((chrono::Utc::now() - since).to_rfc3339())
+                }),
+                None if data_down => quiet_since.clone(),
+                None => None,
+            };
+            (next != *quiet_since).then_some(next)
         };
-        let next = match quiet {
-            Some(quiet) => quiet_since.clone().or_else(|| {
-                let since = chrono::Duration::from_std(quiet).unwrap_or_default();
-                Some((chrono::Utc::now() - since).to_rfc3339())
-            }),
-            None if data_down => quiet_since.clone(),
-            None => None,
-        };
-        if next == *quiet_since {
+        if next_quiet(&self.state.lock()).is_none() {
             return;
         }
-        *quiet_since = next;
-        let snapshot = self.state_json(&state);
-        drop(state);
-        let _ = self.events.emit("river-pilot-attach", snapshot);
+        self.emit_state(|state| {
+            let Some(next) = next_quiet(state) else {
+                return false;
+            };
+            if let State::Connected { quiet_since, .. } = state {
+                *quiet_since = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// How long a connection that is up has left a ping unanswered. A
@@ -3497,13 +3511,28 @@ impl Link {
             .max()
     }
 
-    fn set_state(&self, state: State) {
-        let snapshot = {
-            let mut guard = self.state.lock();
-            *guard = state;
-            self.state_json(&guard)
+    fn emit_state(&self, update: impl FnOnce(&mut State) -> bool) {
+        self.emit_state_with(|state| (update(state), ()));
+    }
+
+    fn emit_state_with<R>(&self, update: impl FnOnce(&mut State) -> (bool, R)) -> R {
+        let _emitting = self.state_emitting.lock();
+        let (snapshot, out) = {
+            let mut state = self.state.lock();
+            let (emit, out) = update(&mut state);
+            (emit.then(|| self.state_json(&state)), out)
         };
-        let _ = self.events.emit("river-pilot-attach", snapshot);
+        if let Some(snapshot) = snapshot {
+            let _ = self.events.emit("river-pilot-attach", snapshot);
+        }
+        out
+    }
+
+    fn set_state(&self, next: State) {
+        self.emit_state(|state| {
+            *state = next;
+            true
+        });
     }
 
     fn handshake(&self, role: Role, hello: std::result::Result<Hello, HandshakeError>) {
@@ -3527,28 +3556,33 @@ impl Link {
         if role != Role::Control {
             return;
         }
-        let (shown, samples) = {
-            let live = self.control.live.lock();
-            (live.shown(), live.samples())
-        };
-        let mut state = self.state.lock();
-        if let State::Connected {
-            rtt_ms,
-            samples: shown_samples,
-            ..
-        } = &mut *state
-        {
-            *rtt_ms = shown;
-            *shown_samples = samples;
-            let mut sent = self.samples_sent.lock();
-            if changed || sent.elapsed() >= SAMPLES_EVERY {
-                *sent = std::time::Instant::now();
-                drop(sent);
-                let snapshot = self.state_json(&state);
-                drop(state);
-                let _ = self.events.emit("river-pilot-attach", snapshot);
+        let apply = |state: &mut State, stamp: bool| -> bool {
+            let (shown, samples) = {
+                let live = self.control.live.lock();
+                (live.shown(), live.samples())
+            };
+            if let State::Connected {
+                rtt_ms,
+                samples: shown_samples,
+                ..
+            } = state
+            {
+                *rtt_ms = shown;
+                *shown_samples = samples;
+                let mut sent = self.samples_sent.lock();
+                if changed || sent.elapsed() >= SAMPLES_EVERY {
+                    if stamp {
+                        *sent = std::time::Instant::now();
+                    }
+                    return true;
+                }
             }
+            false
+        };
+        if !apply(&mut self.state.lock(), false) {
+            return;
         }
+        self.emit_state(|state| apply(state, true));
     }
 
     /// A daemon's hello says it is shared, or this daemon holds its host as
@@ -4092,13 +4126,22 @@ impl Link {
                 self.control.live.lock().replied();
                 if self.control.live.lock().is_ping(id) {
                     if let Some(pong) = &ok {
-                        let mut state = self.state.lock();
-                        if let State::Connected { daemon, .. } = &mut *state {
-                            *daemon = Some(json!({
-                                "host": pong["host"],
-                                "version": pong["version"],
-                                "capabilities": pong["capabilities"],
-                            }));
+                        let info = json!({
+                            "host": pong["host"],
+                            "version": pong["version"],
+                            "capabilities": pong["capabilities"],
+                        });
+                        let needs_update = matches!(
+                            &*self.state.lock(),
+                            State::Connected { daemon, .. } if daemon.as_ref() != Some(&info)
+                        );
+                        if needs_update {
+                            self.emit_state(|state| {
+                                if let State::Connected { daemon, .. } = state {
+                                    *daemon = Some(info);
+                                }
+                                false
+                            });
                         }
                     }
                     self.pong(Role::Control, id);
@@ -9016,5 +9059,133 @@ while IFS= read -r _; do :; done
         tokio::time::timeout(Duration::from_secs(5), link.ended())
             .await
             .expect("link never ended");
+    }
+
+    #[test]
+    fn data_disconnect_cannot_deliver_stale_connected_state_after_control_disconnect() {
+        struct OrderedAttachEvents {
+            link: Mutex<Option<std::sync::Weak<Link>>>,
+            recorded: Mutex<Vec<Value>>,
+            data_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_data: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            control_recorded: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+        impl Events for OrderedAttachEvents {
+            fn emit(&self, name: &str, payload: Value) -> Result<()> {
+                if name != "river-pilot-attach" {
+                    return Ok(());
+                }
+                // Re-entrantly reading `Link::state()` inside `river-pilot-attach`
+                // (as `peers::Sink::link_changed` -> `emit_hosts` -> `summary()` does)
+                // must never deadlock.
+                if let Some(link) = self.link.lock().as_ref().and_then(std::sync::Weak::upgrade) {
+                    let _ = link.state();
+                }
+                if payload["state"] == "connected"
+                    && payload["data"] == "down"
+                    && let Some(entered) = self.data_entered.lock().take()
+                {
+                    let _ = entered.send(());
+                    if let Some(release) = self.release_data.lock().take() {
+                        let _ = release.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                let is_reconnecting = payload["state"] == "reconnecting";
+                self.recorded.lock().push(payload);
+                if is_reconnecting && let Some(recorded) = self.control_recorded.lock().take() {
+                    let _ = recorded.send(());
+                }
+                Ok(())
+            }
+        }
+
+        let (data_entered_tx, data_entered_rx) = std::sync::mpsc::channel();
+        let (release_data_tx, release_data_rx) = std::sync::mpsc::channel();
+        let (control_recorded_tx, control_recorded_rx) = std::sync::mpsc::channel();
+        let events = Arc::new(OrderedAttachEvents {
+            link: Mutex::new(None),
+            recorded: Mutex::new(Vec::new()),
+            data_entered: Mutex::new(Some(data_entered_tx)),
+            release_data: Mutex::new(Some(release_data_rx)),
+            control_recorded: Mutex::new(Some(control_recorded_tx)),
+        });
+        let link = Link::new(
+            "peer".into(),
+            Transport::Command { argv: Vec::new() },
+            Side {
+                host: "hub".into(),
+                name: "hub".into(),
+                capabilities: Vec::new(),
+                events: events.clone(),
+                platform: Arc::new(NoopPlatform),
+                handler: None,
+                broadcast: None,
+            },
+        );
+        *events.link.lock() = Some(Arc::downgrade(&link));
+
+        let (control_writer, _control_sent) = writer();
+        let (data_writer, _data_sent) = writer();
+        link.control_opened(control_writer, &hello(&[]));
+        *link.data.writer.lock() = Some(data_writer);
+        link.control_up(&hello(&[]), false, false);
+        link.data_up(false, false);
+        events.recorded.lock().clear();
+
+        let (data_done_tx, data_done_rx) = std::sync::mpsc::channel();
+        let data_link = link.clone();
+        let data_thread = std::thread::spawn(move || {
+            let _ = data_link.disconnected(Role::Data, "reconnecting on request".into(), 0, false);
+            let _ = data_done_tx.send(());
+        });
+        data_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("data disconnect should emit connected/data=down");
+
+        let (control_started_tx, control_started_rx) = std::sync::mpsc::channel();
+        let (control_done_tx, control_done_rx) = std::sync::mpsc::channel();
+        let control_link = link.clone();
+        let control_thread = std::thread::spawn(move || {
+            let _ = control_started_tx.send(());
+            let _ = control_link.disconnected(
+                Role::Control,
+                "peer answered nothing for 15001 ms after a ping".into(),
+                0,
+                false,
+            );
+            let _ = control_done_tx.send(());
+        });
+        control_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("control disconnect thread should start");
+        // Give control disconnect a generous window to overtake if attach emission is not serialized.
+        let _ = control_recorded_rx.recv_timeout(Duration::from_millis(300));
+        let _ = release_data_tx.send(());
+
+        data_done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("data disconnect thread deadlocked");
+        control_done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("control disconnect thread deadlocked");
+        data_thread.join().expect("data thread panicked");
+        control_thread.join().expect("control thread panicked");
+
+        assert_eq!(link.state()["state"], "reconnecting");
+        let recorded = events.recorded.lock();
+        let states: Vec<(&str, Option<&str>)> = recorded
+            .iter()
+            .map(|payload| {
+                (
+                    payload["state"].as_str().unwrap_or(""),
+                    payload["data"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![("connected", Some("down")), ("reconnecting", None)],
+            "stale data=down snapshot must never be delivered after control transitions to reconnecting"
+        );
     }
 }

@@ -10129,3 +10129,129 @@ async fn failing_background_completion_stops_retrying_after_attempt_cap() -> Res
     assert!(!hub.state.store.lock().replica_complete(&tid)?);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emit_hosts_never_publishes_stale_summary_after_newer_state() -> Result<()> {
+    struct DynamicStateSession(Arc<parking_lot::Mutex<Value>>);
+    impl Session for DynamicStateSession {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async { bail!("unused") })
+        }
+        fn connected(&self) -> bool {
+            self.0.lock()["state"] == "connected"
+        }
+        fn state(&self) -> Value {
+            self.0.lock().clone()
+        }
+    }
+
+    struct BlockingHostsEvents {
+        recorded: parking_lot::Mutex<Vec<Value>>,
+        first_entered: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_first: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        second_recorded: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl Events for BlockingHostsEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            if name != "river-pilot-hosts" {
+                return Ok(());
+            }
+            let state = payload["hosts"][0]["state"].as_str().unwrap_or("");
+            if state == "connected"
+                && let Some(entered) = self.first_entered.lock().take()
+            {
+                let _ = entered.send(());
+                if let Some(release) = self.release_first.lock().take() {
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            let is_reconnecting = state == "reconnecting";
+            self.recorded.lock().push(payload);
+            if is_reconnecting && let Some(recorded) = self.second_recorded.lock().take() {
+                let _ = recorded.send(());
+            }
+            Ok(())
+        }
+    }
+
+    let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
+    let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+    let (second_recorded_tx, second_recorded_rx) = std::sync::mpsc::channel();
+    let events = Arc::new(BlockingHostsEvents {
+        recorded: parking_lot::Mutex::new(Vec::new()),
+        first_entered: parking_lot::Mutex::new(Some(first_entered_tx)),
+        release_first: parking_lot::Mutex::new(Some(release_first_rx)),
+        second_recorded: parking_lot::Mutex::new(Some(second_recorded_tx)),
+    });
+    let (_hub_root, base_hub) = crate::session_tests::core()?;
+    let hub = Core::new(
+        base_hub.state.clone(),
+        events.clone(),
+        Arc::new(NoopPlatform),
+    );
+    let session_state = Arc::new(parking_lot::Mutex::new(json!({
+        "state": "connected",
+        "data": "down",
+        "quietSince": "2026-12-13T08:31:56.594712786+00:00"
+    })));
+    let peer = Arc::new(Peer::new(
+        "peer-host-id".into(),
+        "peer".into(),
+        Arc::new(DynamicStateSession(session_state.clone())),
+    ));
+    hub.state.peers.register(peer)?;
+
+    let (first_done_tx, first_done_rx) = std::sync::mpsc::channel();
+    let first_hub = hub.clone();
+    let first = std::thread::spawn(move || {
+        crate::peers::emit_hosts(&first_hub);
+        let _ = first_done_tx.send(());
+    });
+    first_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first emit_hosts should reach Events::emit");
+
+    *session_state.lock() = json!({
+        "state": "reconnecting",
+        "since": "2026-12-13T08:31:56.594712786+00:00",
+        "attempts": 0,
+        "error": "peer answered nothing for 15001 ms after a ping"
+    });
+    let (second_started_tx, second_started_rx) = std::sync::mpsc::channel();
+    let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+    let second_hub = hub.clone();
+    let second = std::thread::spawn(move || {
+        let _ = second_started_tx.send(());
+        crate::peers::emit_hosts(&second_hub);
+        let _ = second_done_tx.send(());
+    });
+    second_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second emit_hosts thread should start");
+    let _ = second_recorded_rx.recv_timeout(Duration::from_millis(300));
+    let _ = release_first_tx.send(());
+
+    first_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("first emit_hosts thread deadlocked");
+    second_done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("second emit_hosts thread deadlocked");
+    first.join().expect("first emit_hosts thread panicked");
+    second.join().expect("second emit_hosts thread panicked");
+
+    let recorded = events.recorded.lock();
+    let states: Vec<&str> = recorded
+        .iter()
+        .map(|payload| payload["hosts"][0]["state"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        states,
+        vec!["connected", "reconnecting"],
+        "emit_hosts must not publish a stale host summary after a newer transition"
+    );
+    Ok(())
+}
