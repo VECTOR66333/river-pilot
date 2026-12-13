@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Actions, DaemonCapabilities } from '../src/hooks';
+import { Actions, DaemonCapabilities, Files } from '../src/hooks';
 import { Inbox } from '../src/Inbox';
 import type { Item, NeedsHuman, Thread, Warp } from '../src/types';
 
@@ -471,4 +471,57 @@ it('tags all recommended options on a multiple=true decision card in Needs you',
   expect(
     buttons.map((button) => button.querySelector('.question-option-recommended')?.textContent),
   ).toEqual(['Recommended', 'Recommended', 'Recommended']);
+});
+
+it('resolves relative and remote-host images on decision cards using the declaring thread workspace and host', async () => {
+  const readImage = vi.fn().mockResolvedValue({
+    url: 'data:image/png;base64,iVBORw0KGgo=',
+    path: '/remote/repo/out/chart.png',
+  });
+  const remoteThread = {
+    id: 'remote-owner',
+    title: 'Remote thread',
+    status: 'idle',
+    cwd: '/remote/repo',
+    host: 'vm-remote',
+  } as Thread;
+  const decision = need('img-decision', 'decision', {
+    threadId: 'remote-owner',
+    ownerHost: 'vm-remote',
+    title: 'Approve chart?',
+    context: 'Check the plot:\n![Chart](out/chart.png)',
+    question: {
+      id: 'img-item',
+      threadId: 'remote-owner',
+      kind: 'question',
+      state: 'pending',
+      text: 'Approve chart?',
+      request: {
+        id: 'img-item',
+        question: true,
+        blocking: false,
+        questions: [{ id: 'img-item', question: 'Approve chart?', options: ['Yes', 'No'] }],
+      },
+    },
+  });
+  await act(async () =>
+    root.render(
+      <Files.Provider value={{ local: false, readImage }}>
+        <Actions.Provider value={{ act: action, answer, explain: vi.fn() }}>
+          <Inbox
+            needs={[decision]}
+            items={[]}
+            threads={[remoteThread]}
+            warps={[]}
+            openThread={openThread}
+            fail={fail}
+          />
+        </Actions.Provider>
+      </Files.Provider>,
+    ),
+  );
+  expect(readImage).toHaveBeenCalledWith('out/chart.png', '/remote/repo', 'vm-remote');
+  expect(detail()?.querySelector<HTMLImageElement>('.need-brief img')?.src).toBe(
+    'data:image/png;base64,iVBORw0KGgo=',
+  );
 });

@@ -117,6 +117,8 @@ pub const LOCAL: &[&str] = &[
     // read by this host's own `resolved_decisions`, which answers for its
     // own threads.
     "brief_links",
+    // Local index of inline Markdown images snapshotted into `<root>/captures/<thread_id>/`.
+    "image_captures",
     // How far this host's dreams have read its own threads' transcripts,
     // in this database's own event numbers.
     "memory_dream_read",

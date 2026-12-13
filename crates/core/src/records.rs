@@ -4726,6 +4726,14 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
             if has_brief_links {
                 conn.execute("DELETE FROM brief_links WHERE thread_id=?1", [id])?;
             }
+            let has_image_captures: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_captures')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_image_captures {
+                conn.execute("DELETE FROM image_captures WHERE thread_id=?1", [id])?;
+            }
             let flags = crate::store::row_flags_for_delete(conn, id)?;
             let was_flagged = !flags.is_empty();
             let owner_host: Option<String> = conn
@@ -4988,6 +4996,11 @@ impl<I: Iterator<Item = Result<Value>>> serde::Serialize for Items<'_, I> {
         }
         sequence.end()
     }
+}
+
+pub(crate) fn ensure_dir(path: &Path) -> Result<()> {
+    fs_err::create_dir_all(path)?;
+    Ok(())
 }
 
 pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {

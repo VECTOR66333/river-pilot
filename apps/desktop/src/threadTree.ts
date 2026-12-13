@@ -1,7 +1,8 @@
 import { fileHost } from './hosts';
 import { hasListedEfforts, modelEffort } from './models';
+import { hideClosing, hideDismissedAlerts, holdReads, reapplyPending, type Intent } from './state';
 import { isIdle, isRunning } from './threadStatus';
-import type { Thread, Warp } from './types';
+import type { Snapshot, Thread, Warp } from './types';
 
 export interface ThreadBranch {
   thread: Thread;
@@ -93,6 +94,40 @@ export function keepCreated(
   }
   if (!added.length) return shown;
   return [...added, ...shown].sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+}
+
+/**
+ * Builds a React `setState` updater that overlays optimistic client state onto
+ * `derived`. Every mutable overlay collection is snapshotted at call time
+ * alongside `derived` so a confirming peer event settling an intent before
+ * React flushes the updater (while its own repaint waits for the next
+ * animation frame) cannot tear the snapshot and flash pre-edit values.
+ */
+export function applyDerivedOverlay(
+  derived: Pick<Snapshot, 'threads' | 'items' | 'queued' | 'alerts' | 'inboxPending' | 'activity'>,
+  overlays: {
+    awaiting: Set<string>;
+    uncertain: { keys(): Iterable<string> };
+    reading?: ReadonlySet<string>;
+    hiddenAlerts: Iterable<string>;
+    pending: Iterable<Intent>;
+    closing: ReadonlySet<string>;
+  },
+  extra?: Partial<Pick<Snapshot, 'needsHuman' | 'repoUrls'>>,
+): (current: Snapshot) => Snapshot {
+  for (const thread of derived.threads) overlays.awaiting.delete(thread.id);
+  const awaiting = new Set(overlays.awaiting);
+  const uncertain = new Set(overlays.uncertain.keys());
+  const reading = overlays.reading?.size ? new Set(overlays.reading) : undefined;
+  const hiddenAlerts = new Set(overlays.hiddenAlerts);
+  const pending = [...overlays.pending].sort((a, b) => a.at - b.at);
+  const closing = new Set(overlays.closing);
+  return (current) => {
+    const threads = keepCreated(derived.threads, current.threads, new Set(awaiting), uncertain);
+    const merged: Snapshot = { ...current, ...derived, ...extra, threads };
+    const seen = hideDismissedAlerts(reading ? holdReads(merged, reading) : merged, hiddenAlerts);
+    return hideClosing(pending.length ? reapplyPending(seen, pending) : seen, closing);
+  };
 }
 
 export function warpActivity(threads: Thread[]) {

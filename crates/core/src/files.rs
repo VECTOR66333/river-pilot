@@ -28,7 +28,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The largest HTML page read. A page that carries its own images or code is
 /// often past what the editor takes; a window shows it, and does not edit it.
 const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Files {
@@ -521,14 +521,17 @@ fn image(path: &Path) -> Result<ImageDocument> {
     })
 }
 
-/// The type of the image `bytes` begins, if it is one a preview shows. The
-/// first `IMAGE_HEAD` bytes of a file decide it.
+/// The type of the image `bytes` begins, if it is one a preview shows. Raster
+/// formats are sniffed from their magic bytes and SVG prologues from the first
+/// `SVG_HEAD` bytes.
 pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     image_mime(bytes).or_else(|| svg_document(bytes).then_some("image/svg+xml"))
 }
 
-/// As much of a file as `image_type` reads.
+/// As much of a file as raster sniffing (`open_image`) reads.
 const IMAGE_HEAD: usize = 4096;
+/// As much of a file as `svg_document` inspects for an SVG root element.
+const SVG_HEAD: usize = 16 * 1024;
 
 /// The extensions of the raster image types `open_image` may hand to an
 /// external app. SVG is excluded because external browsers execute embedded
@@ -552,12 +555,17 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 /// Whether `bytes` is an SVG document: text whose first element, after any
 /// XML declaration, doctype, or comments, is `<svg>`. Binary data and other
 /// XML or HTML are not, so a web page cannot pose as an image. Only the first
-/// 4 KiB is inspected; a prologue longer than that is not an SVG we preview.
+/// 16 KiB is inspected; a prologue longer than that is not an SVG we preview.
 fn svg_document(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(IMAGE_HEAD)];
+    let head = &bytes[..bytes.len().min(SVG_HEAD)];
     if head.contains(&0) {
         return false;
     }
+    let head = match std::str::from_utf8(head) {
+        Ok(valid) => valid.as_bytes(),
+        Err(err) if err.error_len().is_none() => &head[..err.valid_up_to()],
+        Err(_) => head,
+    };
     let text = String::from_utf8_lossy(head);
     let mut rest = text.trim_start_matches('\u{feff}').trim_start();
     loop {
@@ -572,7 +580,7 @@ fn svg_document(bytes: &[u8]) -> bool {
             };
             rest = after[end + 3..].trim_start();
         } else if let Some(after) = rest.strip_prefix("<!") {
-            let Some(end) = after.find('>') else {
+            let Some(end) = find_xml_decl_end(after) else {
                 return false;
             };
             rest = after[end + 1..].trim_start();
@@ -580,9 +588,35 @@ fn svg_document(bytes: &[u8]) -> bool {
             break;
         }
     }
-    rest.strip_prefix("<svg")
-        .and_then(|after| after.chars().next())
-        .is_some_and(|next| next.is_ascii_whitespace() || next == '>' || next == '/')
+    rest.get(..4)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("<svg"))
+        && rest[4..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_whitespace() || next == '>' || next == '/')
+}
+
+/// Finds the closing `>` of an XML declaration such as `<!DOCTYPE svg [ ... ]>`,
+/// respecting quoted literals and `[...]` internal subsets.
+fn find_xml_decl_end(after: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    for (idx, b) in after.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn open_external(platform: &dyn Platform, path: &str, cwd: &str) -> Result<()> {
@@ -1219,7 +1253,10 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-fn open_regular_nofollow(path: &Path, label: &str) -> Result<(std::fs::File, std::fs::Metadata)> {
+pub(crate) fn open_regular_nofollow(
+    path: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1277,7 +1314,7 @@ fn open_regular_nofollow(path: &Path, label: &str) -> Result<(std::fs::File, std
 }
 
 #[cfg(unix)]
-fn open_regular_anchored(
+pub(crate) fn open_regular_anchored(
     root_dir: &std::fs::File,
     relative: &Path,
     display_path: &Path,
@@ -1458,7 +1495,7 @@ fn open_intermediate_dir_nofollow(path: &Path, display_path: &Path) -> Result<st
 }
 
 #[cfg(windows)]
-fn open_regular_anchored(
+pub(crate) fn open_regular_anchored(
     root_dir: &std::fs::File,
     relative: &Path,
     display_path: &Path,

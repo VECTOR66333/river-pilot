@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { ThreadFamily } from '../src/ThreadFamily';
 import { SubagentHistory } from '../src/SubagentHistory';
 import {
+  applyDerivedOverlay,
   branchContains,
   createdPosition,
   delegatedCounts,
@@ -17,7 +18,8 @@ import {
   warpActivity,
   workspaceSource,
 } from '../src/threadTree';
-import type { Thread } from '../src/types';
+import { receiveRow, type Intent } from '../src/state';
+import type { Snapshot, Thread } from '../src/types';
 
 const thread = (id: string, patch: Partial<Thread> = {}): Thread => ({
   id,
@@ -744,5 +746,101 @@ describe('workspaceSource', () => {
     expect(
       workspaceSource([missing, remote, retired, binding], undefined, new Set()),
     ).toBeUndefined();
+  });
+});
+
+describe('applyDerivedOverlay', () => {
+  it('keeps optimistic overlays consistent if a confirming peer event settles refs before React flushes', () => {
+    const staleRow: Thread = thread('renamed', {
+      title: 'Dropped rename',
+      unread: true,
+      rev: 5,
+    });
+    const confirmingRow: Thread = {
+      ...staleRow,
+      title: 'Slow rename',
+      unread: false,
+      rev: 6,
+    };
+    const provisional: Thread = thread('provisional', { title: 'New peer thread', position: 1 });
+    const held = new Map<string, Thread>([['renamed', staleRow]]);
+    const intent: Intent = {
+      id: 'rename-1',
+      threadId: 'renamed',
+      action: { action: 'set_title', id: 'renamed', title: 'Slow rename' },
+      at: 1,
+      rev: 6,
+    };
+    const pending = new Map<string, Intent>([[intent.id, intent]]);
+    const reading = new Set<string>(['renamed']);
+    const awaiting = new Set<string>(['provisional']);
+    const uncertain = new Map<string, number>();
+    const closing = new Set<string>();
+    const current: Snapshot = {
+      threads: [{ ...staleRow, title: 'Slow rename', unread: false }, provisional],
+      items: [],
+      queued: [],
+      alerts: {},
+      activity: {},
+      inboxPending: {},
+    };
+
+    // Queued repaint captures stale derived rows while the confirming event has not landed yet.
+    const staleDerived = {
+      threads: [staleRow],
+      items: [],
+      queued: [],
+      alerts: {},
+      activity: {},
+      inboxPending: {},
+    };
+    const queuedUpdater = applyDerivedOverlay(staleDerived, {
+      awaiting,
+      uncertain,
+      reading,
+      hiddenAlerts: [],
+      pending: pending.values(),
+      closing,
+    });
+
+    // Before React executes `queuedUpdater`, a peer event confirms the rename, clears the read hold,
+    // and confirms the provisional thread while deferring its own repaint to the next frame.
+    receiveRow(held, pending, confirmingRow);
+    reading.delete('renamed');
+    awaiting.delete('provisional');
+    expect(pending.size).toBe(0);
+
+    // Flushing the queued updater (including a second StrictMode pass) must not flash stale state.
+    for (const rendered of [queuedUpdater(current), queuedUpdater(current)]) {
+      expect(rendered.threads.find((t) => t.id === 'renamed')).toMatchObject({
+        title: 'Slow rename',
+        unread: false,
+      });
+      expect(rendered.threads.map((t) => t.id)).toContain('provisional');
+    }
+
+    // The next frame's repaint applies the confirming rows cleanly with empty overlays.
+    const freshDerived = {
+      threads: [confirmingRow, provisional],
+      items: [],
+      queued: [],
+      alerts: {},
+      activity: {},
+      inboxPending: {},
+    };
+    const next = applyDerivedOverlay(freshDerived, {
+      awaiting,
+      uncertain,
+      reading,
+      hiddenAlerts: [],
+      pending: pending.values(),
+      closing,
+    })(current);
+    expect(next.threads.find((t) => t.id === 'renamed')).toMatchObject({
+      title: 'Slow rename',
+      unread: false,
+      rev: 6,
+    });
+    expect(next.threads.map((t) => t.id)).toContain('provisional');
   });
 });

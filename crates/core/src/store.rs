@@ -1266,7 +1266,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS replica_gone(thread_id TEXT PRIMARY KEY, generation TEXT NOT NULL, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS replica_inbox(thread_id TEXT PRIMARY KEY, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS peer_outbox(id TEXT PRIMARY KEY, to_host TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));
-            CREATE INDEX IF NOT EXISTS peer_outbox_host ON peer_outbox(to_host,created_at);",
+            CREATE INDEX IF NOT EXISTS peer_outbox_host ON peer_outbox(to_host,created_at);
+            CREATE TABLE IF NOT EXISTS image_captures(thread_id TEXT NOT NULL, ref_path TEXT NOT NULL, cwd TEXT NOT NULL, canonical_path TEXT NOT NULL, capture_name TEXT NOT NULL, captured_at TEXT NOT NULL, PRIMARY KEY(thread_id, ref_path, cwd));
+            CREATE INDEX IF NOT EXISTS image_captures_canonical ON image_captures(canonical_path);
+            CREATE INDEX IF NOT EXISTS image_captures_ref ON image_captures(ref_path, cwd);
+            INSERT OR IGNORE INTO maintenance(task, through, done)
+            SELECT 'image_captures_cutoff', coalesce(max(rowid), 0), 1 FROM items;",
             )?;
             space_retired_positions_conn(&tx)?;
             tx.execute_batch(

@@ -169,6 +169,9 @@ mod machine_memory_tests;
 pub mod made_images;
 #[cfg(test)]
 mod made_images_tests;
+pub mod markdown_images;
+#[cfg(test)]
+mod markdown_images_tests;
 pub mod memory;
 pub mod memory_agent;
 pub mod memory_dream;

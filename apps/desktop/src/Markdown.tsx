@@ -1157,7 +1157,7 @@ function LocalTime({ className, children }: ComponentProps<'time'>) {
 }
 
 function MarkdownImage({ src, alt }: ComponentProps<'img'>) {
-  const { cwd, host, open } = useContext(MarkdownContext);
+  const { cwd, host, open, streaming } = useContext(MarkdownContext);
   const linkHref = useContext(ImageLinkHref);
   return (
     <ImagePreview
@@ -1165,6 +1165,7 @@ function MarkdownImage({ src, alt }: ComponentProps<'img'>) {
       alt={alt ?? ''}
       cwd={cwd}
       host={host}
+      streaming={streaming}
       linkHref={linkHref}
       onOpenLink={linkHref ? (target, options) => open(target, options) : undefined}
     />

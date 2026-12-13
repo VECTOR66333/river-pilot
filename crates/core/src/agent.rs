@@ -3281,6 +3281,11 @@ impl Host for RiverPilotHost {
                 }
                 let definition = crate::tools::definition(name)?;
                 if definition.operation == "notify_user" {
+                    let capture_texts = crate::markdown_images::notify_markdown_texts(&arguments);
+                    if !capture_texts.is_empty() {
+                        crate::markdown_images::capture(&self.core, &self.thread_id, capture_texts)
+                            .await;
+                    }
                     return crate::notify::publish(
                         &self.core,
                         &self.thread_id,
@@ -3566,27 +3571,32 @@ async fn forward_events(
                 receipt,
             } => {
                 let queued = Instant::now();
-                let mut store = core.state.store.lock();
-                if core.state.agent.kill_epoch(&thread_id) != epoch {
-                    drop(store);
+                let persisted = {
+                    let mut store = core.state.store.lock();
+                    if core.state.agent.kill_epoch(&thread_id) != epoch {
+                        None
+                    } else {
+                        let locked = Instant::now();
+                        let result = if replace_tool_output {
+                            store
+                                .event(
+                                    &json!({"kind":"toolOutputCapture", "threadId":thread_id, "item":item}),
+                                )
+                                .with_context(|| {
+                                    format!("Recording tool output capture for thread {thread_id}")
+                                })
+                                .map(|_| None)
+                        } else {
+                            persist_item(&mut store, &thread_id, &item)
+                        };
+                        Some((locked, result))
+                    }
+                };
+                let Some((locked, result)) = persisted else {
                     debug!(%thread_id, "dropping a killed session's history item");
                     let _ = receipt.send(Ok(()));
                     continue;
-                }
-                let locked = Instant::now();
-                let result = if replace_tool_output {
-                    store
-                        .event(
-                            &json!({"kind":"toolOutputCapture", "threadId":thread_id, "item":item}),
-                        )
-                        .with_context(|| {
-                            format!("Recording tool output capture for thread {thread_id}")
-                        })
-                        .map(|_| None)
-                } else {
-                    persist_item(&mut store, &thread_id, &item)
                 };
-                drop(store);
                 let written = Instant::now();
                 if written - queued > SLOW_PERSIST {
                     warn!(
@@ -3641,6 +3651,7 @@ async fn forward_events(
                 }
                 let ui = ui_items(&thread_id, &item, &mut live.calls, false);
                 let viewed = ui.viewed.clone();
+                capture_assistant_markdown_images(&core, &thread_id, &ui.items).await;
                 let result = ui
                     .into_iter()
                     .try_for_each(|ui| {
@@ -3671,7 +3682,9 @@ async fn forward_events(
                         call.clone(),
                     );
                 }
-                for ui in ui_items(&thread_id, &item, &mut live.calls, false) {
+                let ui = ui_items(&thread_id, &item, &mut live.calls, false);
+                capture_assistant_markdown_images(&core, &thread_id, &ui.items).await;
+                for ui in ui {
                     live.attempt_items.insert(ui.id.clone());
                     emit(&core, &thread_id, RuntimeEvent::Item { item: Box::new(ui) });
                 }
@@ -3959,6 +3972,26 @@ async fn forward_events(
     }
     publish_streamed(&core, &thread_id, &mut live);
     live
+}
+
+/// Snapshots inline Markdown images from completed assistant items before they
+/// are emitted so peers (including previews retrying when streaming ends on
+/// `Event::ItemDone`) find the capture already on disk.
+async fn capture_assistant_markdown_images(
+    core: &Core,
+    thread_id: &str,
+    items: &[crate::model::Item],
+) {
+    let markdown_images: Vec<String> = items
+        .iter()
+        .filter(|entry| {
+            entry.kind == ItemKind::Assistant && crate::markdown_images::has_candidate(&entry.text)
+        })
+        .map(|entry| entry.text.clone())
+        .collect();
+    if !markdown_images.is_empty() {
+        crate::markdown_images::capture(core, thread_id, markdown_images).await;
+    }
 }
 
 fn utc_time(time: std::time::SystemTime) -> String {

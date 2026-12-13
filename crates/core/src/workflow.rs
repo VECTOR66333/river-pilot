@@ -743,6 +743,11 @@ async fn execute_inner(
         };
     let state = &core.state;
     crate::legacy::reject_remote_input(&input, &format!("The {operation} workflow request"))?;
+    let capture_texts = if peer_policy.is_none() && (agent || !shared_client) {
+        workflow_markdown_texts(operation, &input)
+    } else {
+        Vec::new()
+    };
     if agent {
         let thread = state.store.lock().thread(id)?;
         if !thread.active_turn {
@@ -766,6 +771,9 @@ async fn execute_inner(
         if !allowed {
             bail!("{operation} is not an agent tool");
         }
+    }
+    if !capture_texts.is_empty() {
+        crate::markdown_images::capture(core, id, capture_texts).await;
     }
     let actor = if agent {
         JournalActor::Thread(id.to_owned())
@@ -3778,6 +3786,54 @@ async fn execute_inner(
         }
     }
     Ok(result)
+}
+
+fn workflow_markdown_texts(operation: &str, input: &Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut push = |value: Option<&str>| {
+        if let Some(text) = value
+            && crate::markdown_images::has_candidate(text)
+        {
+            texts.push(text.to_owned());
+        }
+    };
+    match operation {
+        "create_brief" | "update_brief" => {
+            push(input["text"].as_str());
+            push(input["summary"].as_str());
+        }
+        "update_note" => {
+            push(input["plan"].as_str());
+            push(input["overview"].as_str());
+            push(input["text"].as_str());
+            push(input["summary"].as_str());
+        }
+        "create_plan" | "update_plan" => {
+            push(input["overview"].as_str());
+            push(input["plan"].as_str());
+            if let Some(todos) = input["todos"].as_array() {
+                for todo in todos {
+                    push(todo["content"].as_str());
+                }
+            }
+        }
+        "board" => {
+            push(input["context"].as_str());
+            push(input["question"].as_str());
+            push(input["blocked_on"].as_str());
+        }
+        "ask_question" => {
+            if let Some(questions) = input["questions"].as_array() {
+                for question in questions {
+                    push(question["context"].as_str());
+                    push(question["question"].as_str());
+                    push(question["blocked_on"].as_str());
+                }
+            }
+        }
+        _ => {}
+    }
+    texts
 }
 
 fn plan_result(mut plan: Value, agent: bool) -> Value {

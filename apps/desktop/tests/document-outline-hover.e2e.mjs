@@ -31,6 +31,19 @@ async function setClearwater(mode) {
   await settleAnimations();
 }
 
+async function waitForOutline(read, check, description) {
+  let last;
+  try {
+    await browser.waitUntil(async () => {
+      last = await read();
+      return check(last);
+    });
+  } catch (error) {
+    throw new Error(`${description}: ${JSON.stringify(last)}`, { cause: error });
+  }
+  await settleAnimations();
+}
+
 async function setPaneWidth(width) {
   await browser.execute((width) => {
     const handle = document.querySelector('[aria-label="Resize document pane"]');
@@ -206,9 +219,21 @@ describe('Plan outline hover preview popover', () => {
       }),
     );
 
+    const readSlotWidth = () =>
+      browser.execute(
+        (slotSel) =>
+          Math.round(document.querySelector(slotSel)?.getBoundingClientRect().width ?? 0),
+        SLOT,
+      );
+
     // Collapse the outline and wait for the 200 ms width transition to settle at 36 px.
     await $(TOGGLE).click();
-    await settleAnimations();
+    await $(REOPEN).waitForDisplayed();
+    await waitForOutline(
+      readSlotWidth,
+      (width) => width === 36,
+      'Outline did not collapse to 36 px',
+    );
     const collapsed = await browser.execute(
       (slotSel, reopenSel) => {
         const slot = document.querySelector(slotSel);
@@ -516,16 +541,22 @@ describe('Plan outline hover preview popover', () => {
       hasDockedOutline: true,
       openAttr: 'true',
     });
-    await settleAnimations();
-    const pinnedWidth = await browser.execute(
-      (slotSel) => Math.round(document.querySelector(slotSel).getBoundingClientRect().width),
-      SLOT,
+    await waitForOutline(
+      readSlotWidth,
+      (width) => width === 200,
+      'Pinned outline did not settle at 200 px',
     );
+    const pinnedWidth = await readSlotWidth();
     assert.equal(pinnedWidth, 200);
 
     // Collapsing again returns cleanly to the 36 px rail.
     await $(TOGGLE).click();
-    await settleAnimations();
+    await $(REOPEN).waitForDisplayed();
+    await waitForOutline(
+      readSlotWidth,
+      (width) => width === 36,
+      'Recollapsed outline did not settle at 36 px',
+    );
     const recollapsed = await browser.execute(
       (slotSel) => ({
         slotWidth: Math.round(document.querySelector(slotSel).getBoundingClientRect().width),
@@ -708,7 +739,11 @@ describe('Plan outline hover preview popover', () => {
     assert.equal(maxed.saved, '480');
 
     await setPaneWidth(1040);
-    await settleAnimations();
+    await waitForOutline(
+      measureOutline,
+      (current) => current.slotWidth <= 400 && current.bodyWidth >= 638,
+      'Outline did not clamp dynamically at 1040 px pane',
+    );
     const clampedNarrow = await measureOutline();
     assert.ok(
       clampedNarrow.slotWidth <= 400 && clampedNarrow.bodyWidth >= 638,
@@ -717,7 +752,11 @@ describe('Plan outline hover preview popover', () => {
     assert.equal(clampedNarrow.saved, '480');
 
     await setPaneWidth(1160);
-    await settleAnimations();
+    await waitForOutline(
+      measureOutline,
+      (current) => current.slotWidth === 480,
+      'Outline did not restore to 480 px after widening pane to 1160 px',
+    );
     const restoredWide = await measureOutline();
     assert.equal(restoredWide.slotWidth, 480);
 
@@ -732,15 +771,25 @@ describe('Plan outline hover preview popover', () => {
     });
     await setPaneWidth(1160);
     await $(DIVIDER).waitForDisplayed();
-    await settleAnimations();
+    await waitForOutline(
+      measureOutline,
+      (current) => current.slotWidth === custom.slotWidth,
+      `Outline did not restore saved width ${custom.slotWidth} px after reload`,
+    );
     const afterReload = await measureOutline();
     assert.equal(afterReload.slotWidth, custom.slotWidth);
 
     await $(TOGGLE).click();
+    await $(DIVIDER).waitForExist({ reverse: true });
     await settleAnimations();
     assert.equal(await $(DIVIDER).isExisting(), false);
     await $(REOPEN).click();
-    await settleAnimations();
+    await $(DIVIDER).waitForDisplayed();
+    await waitForOutline(
+      measureOutline,
+      (current) => current.slotWidth === custom.slotWidth,
+      `Outline did not reopen to saved width ${custom.slotWidth} px`,
+    );
     const afterReopen = await measureOutline();
     assert.equal(afterReopen.slotWidth, custom.slotWidth);
 
@@ -750,7 +799,11 @@ describe('Plan outline hover preview popover', () => {
         .querySelector(dividerSel)
         .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     }, DIVIDER);
-    await settleAnimations();
+    await waitForOutline(
+      measureOutline,
+      (current) => current.slotWidth === 200,
+      'Double-clicking divider did not reset outline width to 200 px',
+    );
     const afterReset = await measureOutline();
     assert.equal(afterReset.slotWidth, 200);
     assert.equal(afterReset.saved, '200');

@@ -127,6 +127,7 @@ export function ImagePreview({
   name,
   cwd,
   host,
+  streaming,
   linkHref,
   onOpenLink,
   variant = 'inline',
@@ -139,6 +140,8 @@ export function ImagePreview({
   cwd?: string;
   /** The host the image is on; `null` for this machine. */
   host: string | null;
+  /** Whether the surrounding message is still streaming; a failed read retries once it settles. */
+  streaming?: boolean;
   /** Outer Markdown link destination when the image is wrapped in `[![alt](src)](href)`. */
   linkHref?: string;
   /** Opens `linkHref` when activated from the image badge or menu. */
@@ -178,6 +181,25 @@ export function ImagePreview({
     throw new Error(`Unsupported image source: ${src}`);
   }, [src, cwd, host, files]);
   const image = usePeerRead(host, load);
+  // A streamed message can render an outside-workspace image before the host
+  // snapshots it on message completion; retry once after streaming ends.
+  const retryAfterStream = useRef(false);
+  const { value: imageValue, error: imageError, retry: retryImage } = image;
+  useEffect(() => {
+    if (streaming) {
+      retryAfterStream.current = true;
+      return;
+    }
+    if (!retryAfterStream.current) return;
+    if (imageValue !== undefined) {
+      retryAfterStream.current = false;
+      return;
+    }
+    if (imageError === 'failed') {
+      retryAfterStream.current = false;
+      retryImage();
+    }
+  }, [streaming, imageValue, imageError, retryImage]);
   // An image the window still holds shows while it is read again, and while its host is away.
   const held =
     image.value === undefined && image.error !== 'failed' && path !== undefined

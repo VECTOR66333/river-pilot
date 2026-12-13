@@ -1361,7 +1361,23 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
         }
         "read_image" => {
             let ImageArgs { path, cwd } = serde_json::from_value(args)?;
-            let image = crate::files::read_image(path, cwd).await?;
+            let image = match crate::files::read_image(path.clone(), cwd.clone()).await {
+                Ok(image) => image,
+                Err(original_err) => {
+                    match crate::markdown_images::read_captured_image(
+                        core,
+                        &Actor::RemoteControl,
+                        &crate::session::CallPolicy::default(),
+                        &path,
+                        &cwd,
+                    )
+                    .await
+                    {
+                        Ok(Some(captured)) => captured,
+                        _ => return Err(original_err),
+                    }
+                }
+            };
             Ok(serde_json::to_value(image)?)
         }
         "needs" => {

@@ -70,14 +70,12 @@ import {
   applyMetadataEvent,
   baseBefore,
   hideClosing,
-  hideDismissedAlerts,
   pruneDismissedAlerts,
   type Intent,
   holdReads,
   shownUnread,
   isLocalAction,
   loadDeferred,
-  reapplyPending,
   refusalNote,
   receiveAnswer,
   receiveRow,
@@ -189,6 +187,7 @@ import { SidebarPullRequests, ThreadPullRequests } from './ThreadPullRequests';
 import { SidebarSimulators, ThreadSimulators } from './ThreadSimulators';
 import { SubagentHistory } from './SubagentHistory';
 import {
+  applyDerivedOverlay,
   branchContains,
   createdPosition,
   familyDropPosition,
@@ -3250,21 +3249,16 @@ export function App() {
       markUnconfirmed.current();
       const derived = shownOf(rows, peers, localActivity);
       pruneDismissedAlerts(dismissedAlerts.current, derived.items, resolvedItems);
-      const hiddenAlerts = new Set(dismissedAlerts.current.keys());
-      setState((current) => {
-        const threads = keepCreated(
-          derived.threads,
-          current.threads,
-          awaitingRow.current,
-          uncertainCreates.current,
-        );
-        const seen = hideDismissedAlerts(
-          holdReads({ ...current, ...derived, threads }, reading.current),
-          hiddenAlerts,
-        );
-        const pending = [...pendingIntents.current.values()].sort((a, b) => a.at - b.at);
-        return hideClosing(pending.length ? reapplyPending(seen, pending) : seen, closing.current);
-      });
+      setState(
+        applyDerivedOverlay(derived, {
+          awaiting: awaitingRow.current,
+          uncertain: uncertainCreates.current,
+          reading: reading.current,
+          hiddenAlerts: dismissedAlerts.current.keys(),
+          pending: pendingIntents.current.values(),
+          closing: closing.current,
+        }),
+      );
     };
     void (async () => {
       stops.push(
@@ -3594,29 +3588,23 @@ export function App() {
         for (const thread of derived.threads) confirm(thread);
         reading.current.clear();
         pruneDismissedAlerts(dismissedAlerts.current, derived.items, [], true);
-        const hiddenAlerts = new Set(dismissedAlerts.current.keys());
-        setState((current) => {
-          const next = hideDismissedAlerts(
+        setState(
+          applyDerivedOverlay(
+            derived,
             {
-              ...current,
-              ...derived,
-              threads: keepCreated(
-                derived.threads,
-                current.threads,
-                awaitingRow.current,
-                uncertainCreates.current,
-              ),
+              awaiting: awaitingRow.current,
+              uncertain: uncertainCreates.current,
+              reading: reading.current,
+              hiddenAlerts: dismissedAlerts.current.keys(),
+              pending: pendingIntents.current.values(),
+              closing: closing.current,
+            },
+            {
               needsHuman: needsHuman ?? snapshot.needsHuman ?? [],
               repoUrls: repoUrls ?? snapshot.repoUrls ?? {},
             },
-            hiddenAlerts,
-          );
-          const pending = [...pendingIntents.current.values()].sort((a, b) => a.at - b.at);
-          return hideClosing(
-            pending.length ? reapplyPending(next, pending) : next,
-            closing.current,
-          );
-        });
+          ),
+        );
         setWarps(warpsOf(rowsStore.get()));
         setWelcome(snapshot.welcome);
         if (configsHeard === configsBefore) setConfig(mergeConfig(snapshot.config));

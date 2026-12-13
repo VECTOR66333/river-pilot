@@ -547,7 +547,13 @@ describe('Image previews', () => {
       await menu.$(`[role="menuitem"]*=${label}`).click();
       await $('.image-lightbox [role="menu"]').waitForExist({ reverse: true });
     };
-    assert.equal(await $('.image-lightbox button:not([role="menuitem"])').isExisting(), false);
+    // On Linux and Windows, frameless window controls portal into the topmost open dialog
+    // so they remain interactive above its top-layer backdrop; the lightbox itself has none.
+    assert.equal(await $('.image-lightbox header').isExisting(), false);
+    assert.equal(
+      await $('.image-lightbox button:not([role="menuitem"]):not(.window-control)').isExisting(),
+      false,
+    );
     await choose('Copy image');
     await browser.waitUntil(() => browser.execute(() => !!window.__riverPilotClipboardImage), {
       timeoutMsg: 'the image was never copied',

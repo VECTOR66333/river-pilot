@@ -4044,18 +4044,39 @@ pub(crate) async fn handle_in_with_session_policy(
         Request::ReadImage {
             path, cwd, known, ..
         } => {
-            let image =
-                match confine_peer_image_path(core, &actor, shared_client, &path, &cwd).await? {
-                    Some(ConfinedImageTarget::Anchored {
+            if !matches!(actor, Actor::User | Actor::Peer(_)) {
+                bail!(
+                    "{} may not access workspace documents on this host",
+                    actor.describe()
+                );
+            }
+            let direct =
+                match confine_peer_image_path(core, &actor, shared_client, &path, &cwd).await {
+                    Ok(Some(ConfinedImageTarget::Anchored {
                         root_dir,
                         relative,
                         resolved,
-                    }) => files::read_image_anchored(root_dir, relative, resolved).await?,
-                    Some(ConfinedImageTarget::Workspace(resolved)) => {
-                        files::read_image_resolved(resolved).await?
+                    })) => files::read_image_anchored(root_dir, relative, resolved).await,
+                    Ok(Some(ConfinedImageTarget::Workspace(resolved))) => {
+                        files::read_image_resolved(resolved).await
                     }
-                    None => files::read_image(path, cwd).await?,
+                    Ok(None) => files::read_image(path.clone(), cwd.clone()).await,
+                    Err(error) => Err(error),
                 };
+            let image = match direct {
+                Ok(image) => image,
+                Err(original_err) if !shared_client => {
+                    match crate::markdown_images::read_captured_image(
+                        core, &actor, &policy, &path, &cwd,
+                    )
+                    .await
+                    {
+                        Ok(Some(captured)) => captured,
+                        _ => return Err(original_err),
+                    }
+                }
+                Err(original_err) => return Err(original_err),
+            };
             let etag = etag_of(image.url.as_bytes());
             if known.as_deref() == Some(etag.as_str()) {
                 return Ok(json!({"path": image.path, "etag": etag, "unchanged": true}));
@@ -6663,7 +6684,7 @@ fn confinement_component_eq(
     }
 }
 
-fn confinement_strip_prefix_mode(
+pub(crate) fn confinement_strip_prefix_mode(
     path: &Path,
     base: &Path,
     case_insensitive: bool,
@@ -6681,14 +6702,22 @@ fn confinement_strip_prefix_mode(
     Some(path_it.collect())
 }
 
-fn confinement_starts_with_mode(path: &Path, base: &Path, case_insensitive: bool) -> bool {
+pub(crate) fn confinement_starts_with_mode(
+    path: &Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> bool {
     confinement_strip_prefix_mode(path, base, case_insensitive).is_some()
 }
 
 /// Whether `path` lies strictly beneath `base` by path components (`path`
 /// starts with `base` and has at least one additional component), normalizing
 /// Windows verbatim prefixes.
-fn confinement_strictly_under_mode(path: &Path, base: &Path, case_insensitive: bool) -> bool {
+pub(crate) fn confinement_strictly_under_mode(
+    path: &Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> bool {
     confinement_strip_prefix_mode(path, base, case_insensitive)
         .is_some_and(|rel| rel.components().next().is_some())
 }
@@ -6696,7 +6725,7 @@ fn confinement_strictly_under_mode(path: &Path, base: &Path, case_insensitive: b
 /// Returns `<data_dir>/worktrees/<entry>` when `target` lies inside a managed
 /// git worktree directory under `data_dir` (never `data_dir` itself, never
 /// `data_dir/worktrees` itself, and never any sibling data subdirectory).
-fn managed_worktree_root(target: &Path, data_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn managed_worktree_root(target: &Path, data_dir: &Path) -> Option<PathBuf> {
     let rel = confinement_strip_prefix_mode(target, data_dir, cfg!(target_os = "windows"))?;
     let mut components = rel.components();
     match components.next()? {
@@ -6973,7 +7002,7 @@ pub(crate) fn check_peer_image_path_confinement(
     Ok(ConfinedImageTarget::Workspace(resolved))
 }
 
-fn join_document_path(path: &str, cwd: &str) -> PathBuf {
+pub(crate) fn join_document_path(path: &str, cwd: &str) -> PathBuf {
     let expanded = PathBuf::from(crate::machine::expand_home(path));
     if expanded.is_absolute() {
         expanded
@@ -7008,7 +7037,7 @@ fn owned_raw_workspaces(core: &Core) -> Result<Vec<String>> {
     Ok(raw.into_iter().collect())
 }
 
-fn river_pilot_protected_roots(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub(crate) fn river_pilot_protected_roots(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut strict_raw = Vec::new();
     let mut data_raw = Vec::new();
     if let Some(config_dir) = crate::config::file().parent() {

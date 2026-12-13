@@ -3,8 +3,10 @@ import { DestinationHeader } from './DestinationHeader';
 import { inboxSummary } from './destinations';
 import { Actions, Recommendation, recommendedOptions } from './hooks';
 import { useSelfHost } from './HostChip';
+import { fileHost } from './hosts';
 import { imeKey } from './keys';
 import { ThreadFiles } from './Markdown';
+import { workspacePath } from './workspace';
 import {
   NeedCard,
   needContext,
@@ -104,6 +106,18 @@ export function Inbox({
   const found = rows.findIndex((need) => needKey(need) === picked?.key);
   const index = found >= 0 ? found : Math.min(picked?.index ?? 0, rows.length - 1);
   const current = rows.at(index);
+  const currentOwner = current
+    ? threads.find((thread) => thread.id === current.threadId && !thread.deleted)
+    : undefined;
+  const currentFiles = currentOwner
+    ? {
+        cwd: workspacePath(currentOwner),
+        host: fileHost(currentOwner) ?? null,
+        threadId: currentOwner.id,
+      }
+    : current?.ownerHost && current.ownerHost !== self
+      ? { host: current.ownerHost, threadId: current.threadId }
+      : undefined;
   const item =
     current &&
     (current.kind === 'question' || current.kind === 'approval') &&
@@ -306,6 +320,7 @@ export function Inbox({
                     proposal={current.memory ? proposals.get(current.memory) : undefined}
                     questionOpen
                     openThread={openThread}
+                    files={currentFiles}
                     fail={fail}
                   />
                 </ul>

@@ -448,7 +448,7 @@ export function NeedCard({
   questionOpen?: boolean;
   openThread(threadId: string, itemId?: string, needId?: string): void;
   /** Where the files the card links to resolve and open: its declaring thread's, as in that thread's chat. */
-  files?: LinkFiles;
+  files?: Partial<LinkFiles>;
   fail(error: unknown): void;
 }) {
   const context = needContext(need, threads, warps);

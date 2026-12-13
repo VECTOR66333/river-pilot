@@ -443,6 +443,22 @@ async fn svg_documents_read_as_images_but_stay_editable_text() -> Result<()> {
             ),
         ),
         ("bare.svg", "<svg/>".to_owned()),
+        (
+            "upper.svg",
+            "<SVG xmlns=\"http://www.w3.org/2000/svg\"/>".to_owned(),
+        ),
+        (
+            "internal-subset.svg",
+            format!("<!DOCTYPE svg [ <!ENTITY title \"Chart\"> ]>\n{svg}"),
+        ),
+        (
+            "long-comment.svg",
+            format!("<!-- {} -->\n{svg}", "x".repeat(5000)),
+        ),
+        (
+            "utf8-boundary.svg",
+            format!("{svg}<!-- {}é -->", "a".repeat(16384 - svg.len() - 6)),
+        ),
     ] {
         fs_err::write(root.path().join(name), &content)?;
         let image = read_image(name.into(), cwd.into()).await?;

@@ -1077,3 +1077,43 @@ it('loads home-relative image paths on macOS, Linux, and Windows without cwd', a
     expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
   }
 });
+
+it('retries a failed image read automatically once a streamed message finishes', async () => {
+  const readImage = vi
+    .fn<FileAccess['readImage']>()
+    .mockRejectedValueOnce(new Error('Peer document access denied'))
+    .mockResolvedValueOnce({
+      path: '/scratch/pipeline_simple.svg',
+      url: 'data:image/svg+xml;base64,PHN2Zy8+',
+    });
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const render = (streaming: boolean) =>
+    act(async () =>
+      root.render(
+        <Files.Provider value={{ local: false, readImage }}>
+          <ImagePreview
+            src="/scratch/pipeline_simple.svg"
+            alt="Pipeline"
+            cwd="/repo"
+            host="vm-remote"
+            streaming={streaming}
+          />
+        </Files.Provider>,
+      ),
+    );
+
+  // While streaming, the host has not captured the outside-workspace image yet.
+  await render(true);
+  expect(readImage).toHaveBeenCalledTimes(1);
+  expect(container.querySelector('.image-error')).not.toBeNull();
+
+  // Once the completed item arrives (streaming -> false), ImagePreview retries automatically.
+  await render(false);
+  expect(readImage).toHaveBeenCalledTimes(2);
+  expect(container.querySelector('img')?.getAttribute('src')).toBe(
+    'data:image/svg+xml;base64,PHN2Zy8+',
+  );
+  await act(async () => root.unmount());
+});
