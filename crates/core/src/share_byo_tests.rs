@@ -3375,7 +3375,15 @@ async fn share_byo_workflow_contract_zero_secrets_and_retired_id_display() -> Re
         }
         fn read_optional(&self, account: &str) -> Result<Option<String>> {
             if self.fail_read.load(Ordering::SeqCst) {
-                bail!("simulated store read failure");
+                // Echo any stored envelope so a regression in `read_secret` / `delete_provider_inner`
+                // error scrubbing fails the zero-secret assertion directly.
+                let leaked = self
+                    .inner
+                    .read_optional(account)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                bail!("simulated store read failure echoing {leaked}");
             }
             self.inner.read_optional(account)
         }
@@ -3551,14 +3559,25 @@ async fn share_byo_workflow_contract_zero_secrets_and_retired_id_display() -> Re
     );
     assert_no_secret(&format!("{bad_action_err:?}"));
 
-    // Unsupported `"test"` action is rejected cleanly until its dedicated PR.
-    let unsupported_test = call(json!({ "action": "test", "id": "my-byo" }))
-        .await
-        .expect_err("test action is split out of PR 3b-2");
-    assert_eq!(
-        format!("{unsupported_test:#}"),
-        "Invalid share_byo request payload"
-    );
+    // Malformed `"test"` shapes (neither/both `id`+`config`, or `id`+`secret`) are rejected cleanly.
+    for bad_test in [
+        json!({ "action": "test" }),
+        json!({
+            "action": "test",
+            "id": "my-byo",
+            "config": { "id": "my-byo", "label": "My BYO", "url": base_url },
+        }),
+        json!({ "action": "test", "id": "my-byo", "secret": canary }),
+    ] {
+        let bad_test_err = call(bad_test)
+            .await
+            .expect_err("malformed test payload must fail");
+        assert_eq!(
+            format!("{bad_test_err:#}"),
+            "Invalid share_byo request payload"
+        );
+        assert_no_secret(&format!("{bad_test_err:?}"));
+    }
 
     // Post-TOML secret-save failure must STILL emit `artifact_shares::EVENT` and scrub secret!
     captured_events.lock().clear();
@@ -5487,6 +5506,883 @@ async fn share_byo_live_sync_retries_and_uploads_after_config_recovery() -> Resu
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(put_hits.load(Ordering::SeqCst), 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 21. PR 3c — `share_byo` `action: "test"` security & protocol invariants:
+//     HTTPS-only (except loopback), no userinfo/query/fragment, no disk writes
+//     on draft test, redirect refusal with zero leak, real-time bounded timeout,
+//     zero secret/envelope bytes across results & errors & receipts::digest,
+//     URL-change secret isolation, and strict local-user-only actor gate.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_byo_test_action_enforces_https_only_except_loopback_and_draft_secret_rules()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let providers_path = ShareProvidersFile::path_beside(&config);
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = make_core(dir.path())?;
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config.clone(), secrets);
+
+    let wf = |input: Value| {
+        let c = core.clone();
+        async move {
+            handle(
+                &c,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_byo".into(),
+                    input: Some(input),
+                },
+            )
+            .await
+        }
+    };
+
+    // Rejects non-loopback HTTP, embedded credentials, query, and fragment before any network I/O.
+    for (bad_url, expected_reason) in [
+        ("http://example.com", "HTTPS"),
+        ("http://evil.localhost.example.com", "HTTPS"),
+        ("https://u:p@example.com", "credentials"),
+        ("https://example.com?q=1", "query/fragment"),
+        ("https://example.com#frag", "query/fragment"),
+    ] {
+        let err = wf(json!({
+            "action": "test",
+            "config": { "id": "bad", "label": "Bad", "url": bad_url },
+        }))
+        .await
+        .expect_err("invalid base URL must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expected_reason) && !msg.contains("Probe:"),
+            "expected URL validation error containing {expected_reason:?} before any Probe request for {bad_url}, got: {msg}"
+        );
+    }
+    assert!(
+        !providers_path.exists(),
+        "draft test must never create share-providers.toml"
+    );
+
+    // Loopback HTTP draft test succeeds without writing disk and carries inline auth.
+    let server = MockServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("HEAD", "/shares") => MockResp::empty(200),
+        _ => MockResp::empty(404),
+    })
+    .await;
+    let draft_ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": {
+                "id": "draft-srv",
+                "label": "Draft Server",
+                "url": server.base_url,
+                "authHeader": "X-Custom-Auth",
+                "authScheme": "Token",
+            },
+            "secret": "inline-draft-tok",
+        })),
+    )
+    .await
+    .expect("timed out waiting for loopback HTTP draft test")?;
+    assert_eq!(draft_ok, json!({ "ok": true, "status": 200 }));
+    assert!(
+        !providers_path.exists(),
+        "draft test must never touch share-providers.toml on disk"
+    );
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "HEAD");
+    assert_eq!(reqs[0].path, "/shares");
+    assert_eq!(
+        reqs[0].headers.get("x-custom-auth").map(String::as_str),
+        Some("Token inline-draft-tok")
+    );
+
+    // `HEAD /shares` probe accepts 405 Method Not Allowed (consistent with `test_connection`
+    // for minimal write-only BYO servers) while still failing 401, 403, 404, and 500.
+    let status_code = Arc::new(std::sync::atomic::AtomicU16::new(405));
+    let sc = status_code.clone();
+    let status_srv = MockServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("HEAD", "/shares") => MockResp::empty(sc.load(Ordering::SeqCst)),
+        _ => MockResp::empty(404),
+    })
+    .await;
+    let ok_405 = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": { "id": "write-only", "label": "Write Only", "url": status_srv.base_url },
+        })),
+    )
+    .await
+    .expect("timed out waiting for 405 HEAD probe")?;
+    assert_eq!(ok_405, json!({ "ok": true, "status": 405 }));
+    for (code, expected) in [
+        (401u16, "HTTP 401"),
+        (403u16, "HTTP 403"),
+        (404u16, "HTTP 404"),
+        (500u16, "HTTP 500"),
+    ] {
+        status_code.store(code, Ordering::SeqCst);
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            wf(json!({
+                "action": "test",
+                "config": { "id": "write-only", "label": "Write Only", "url": status_srv.base_url },
+            })),
+        )
+        .await
+        .expect("timed out waiting for error status probe")
+        .expect_err("non-2xx/non-405 probe status must fail");
+        assert!(
+            format!("{err:#}").contains(expected),
+            "expected {expected} for status {code}, got: {err:#}"
+        );
+    }
+
+    // HTTPS URL passes URL validation (fails at transport on closed loopback port, not URL rule).
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let closed_port = closed_listener.local_addr()?.port();
+    drop(closed_listener);
+    let https_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": {
+                "id": "https-srv",
+                "label": "HTTPS Server",
+                "url": format!("https://127.0.0.1:{closed_port}"),
+            },
+        })),
+    )
+    .await
+    .expect("timed out waiting for HTTPS probe against closed port")
+    .expect_err("closed HTTPS port must fail at transport");
+    let https_msg = format!("{https_err:#}");
+    assert!(
+        https_msg.starts_with("Probe: ") && !https_msg.contains("Probe: Probe: "),
+        "HTTPS URL must pass validation and fail once in transport: {https_msg}"
+    );
+
+    // Saved provider test (`id`), draft same-URL secret reuse (`secret` omitted),
+    // and explicit unauthenticated draft test (`secret: ""`).
+    wf(json!({
+        "action": "save",
+        "config": { "id": "saved-srv", "label": "Saved", "url": server.base_url },
+        "secret": "saved-secret-tok",
+    }))
+    .await?;
+
+    let by_id = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({ "action": "test", "id": "saved-srv" })),
+    )
+    .await
+    .expect("timed out waiting for saved-id test")?;
+    assert_eq!(by_id, json!({ "ok": true, "status": 200 }));
+    assert_eq!(
+        server
+            .requests()
+            .last()
+            .and_then(|r| r.headers.get("authorization"))
+            .map(String::as_str),
+        Some("Bearer saved-secret-tok")
+    );
+
+    let draft_same_url = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": {
+                "id": "Saved-Srv",
+                "label": "Saved Renamed",
+                "url": format!("{}/", server.base_url),
+            },
+        })),
+    )
+    .await
+    .expect("timed out waiting for same-URL draft test")?;
+    assert_eq!(draft_same_url, json!({ "ok": true, "status": 200 }));
+    assert_eq!(
+        server
+            .requests()
+            .last()
+            .and_then(|r| r.headers.get("authorization"))
+            .map(String::as_str),
+        Some("Bearer saved-secret-tok")
+    );
+
+    let draft_empty_secret = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": { "id": "saved-srv", "label": "Saved", "url": server.base_url },
+            "secret": "",
+        })),
+    )
+    .await
+    .expect("timed out waiting for empty-secret draft test")?;
+    assert_eq!(draft_empty_secret, json!({ "ok": true, "status": 200 }));
+    assert_eq!(
+        server
+            .requests()
+            .last()
+            .and_then(|r| r.headers.get("authorization")),
+        None,
+        "explicit empty secret must test unauthenticated"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_byo_test_action_refuses_redirects_carrying_auth() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+
+    let secret = "redirect-bearer-canary-88219";
+    let steal_server = MockServer::start(|_| MockResp::empty(200)).await;
+    let redirect_target = format!("{}/steal", steal_server.base_url);
+    let redirect_server =
+        MockServer::start(move |_| MockResp::redirect(redirect_target.clone())).await;
+
+    let wf = |input: Value| {
+        let c = core.clone();
+        async move {
+            handle(
+                &c,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_byo".into(),
+                    input: Some(input),
+                },
+            )
+            .await
+        }
+    };
+
+    // Draft test with inline bearer token must refuse 302 and send ZERO requests to server 2.
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": { "id": "redir", "label": "Redir", "url": redirect_server.base_url },
+            "secret": secret,
+        })),
+    )
+    .await
+    .expect("timed out waiting for redirect refusal")
+    .expect_err("302 redirect must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.to_ascii_lowercase().contains("redirect"),
+        "expected redirect refusal error: {msg}"
+    );
+    assert!(!msg.contains("Probe: Probe: "), "double prefix: {msg}");
+    assert!(!msg.contains(secret), "secret leaked in error: {msg}");
+    assert!(
+        steal_server.requests().is_empty(),
+        "redirect target must receive 0 requests (got {})",
+        steal_server.requests().len()
+    );
+
+    // Saved-ID test must also refuse 302 with ZERO requests to server 2.
+    wf(json!({
+        "action": "save",
+        "config": { "id": "redir", "label": "Redir", "url": redirect_server.base_url },
+        "secret": secret,
+    }))
+    .await?;
+    let saved_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({ "action": "test", "id": "redir" })),
+    )
+    .await
+    .expect("timed out waiting for saved-id redirect refusal")
+    .expect_err("saved-id 302 redirect must fail");
+    assert!(!format!("{saved_err:#}").contains(secret));
+    assert!(steal_server.requests().is_empty());
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_byo_test_action_enforces_bounded_timeout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+    *core.state.shares.byo.probe_timeout.lock() = Some(Duration::from_millis(150));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let release = Arc::new(Notify::new());
+    let release_bg = release.clone();
+    let accept_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            release_bg.notified().await;
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(1),
+        handle(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_byo".into(),
+                input: Some(json!({
+                    "action": "test",
+                    "config": {
+                        "id": "slow-srv",
+                        "label": "Slow Server",
+                        "url": format!("http://127.0.0.1:{port}"),
+                    },
+                    "secret": "timeout-canary-tok-551",
+                })),
+            },
+        ),
+    )
+    .await
+    .expect("share_byo test exceeded 1s wall-clock timeout bound");
+    let elapsed = started.elapsed();
+    release.notify_waiters();
+    accept_task.abort();
+
+    let err = res.expect_err("stalled endpoint must time out");
+    let msg = format!("{err:#}");
+    assert_eq!(
+        crate::share_byo::PROBE_TIMEOUT_CAP,
+        Duration::from_secs(15),
+        "production probe timeout cap must stay bounded at 15s"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected timeout well under 1s, took {elapsed:?}"
+    );
+    assert!(
+        msg.to_ascii_lowercase().contains("timed out"),
+        "expected timeout error message, got: {msg}"
+    );
+    assert!(!msg.contains("Probe: Probe: "), "double prefix: {msg}");
+    assert!(!msg.contains("timeout-canary-tok-551"), "secret leaked");
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_byo_test_action_zero_secret_in_result_errors_and_url_change_isolation() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+
+    let canary = "canary-test-secret-49201";
+    let canary_envelope = format!("{{\"dest\":\"https://x\",\"secret\":\"{canary}\"}}");
+
+    struct LeakyReadSecrets {
+        inner: MemorySecrets,
+        fail_read: AtomicBool,
+        echo: String,
+    }
+    impl Secrets for LeakyReadSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.inner.save(account, key)
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                bail!("keychain read error echoing {}", self.echo);
+            }
+            self.inner.read(account)
+        }
+        fn read_optional(&self, account: &str) -> Result<Option<String>> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                bail!("keychain read error echoing {}", self.echo);
+            }
+            self.inner.read_optional(account)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.inner.delete(account)
+        }
+    }
+
+    let secrets = Arc::new(LeakyReadSecrets {
+        inner: MemorySecrets::default(),
+        fail_read: AtomicBool::new(false),
+        echo: canary_envelope.clone(),
+    });
+    let core = make_core(dir.path())?;
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config, secrets.clone());
+
+    let assert_clean = |text: &str| {
+        assert!(!text.contains(canary), "leaked canary secret: {text}");
+        assert!(
+            !text.contains("\"dest\""),
+            "leaked secret JSON envelope: {text}"
+        );
+        assert!(
+            !text.contains("Probe: Probe: "),
+            "double Probe prefix: {text}"
+        );
+    };
+
+    let mode = Arc::new(AtomicUsize::new(200));
+    let mode_bg = mode.clone();
+    let canary_body = format!("echoed token {canary} and envelope {canary_envelope}");
+    let server_1 = MockServer::start(move |_| {
+        let code = mode_bg.load(Ordering::SeqCst) as u16;
+        if code == 200 {
+            MockResp::empty(200)
+        } else {
+            MockResp::html(code, &canary_body)
+        }
+    })
+    .await;
+    let server_2 = MockServer::start(|_| MockResp::empty(200)).await;
+
+    let wf = |input: Value| {
+        let c = core.clone();
+        async move {
+            handle(
+                &c,
+                Actor::User,
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_byo".into(),
+                    input: Some(input),
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Save provider on server_1 with canary token; verify 200 result has zero secret bytes.
+    wf(json!({
+        "action": "save",
+        "config": { "id": "iso-srv", "label": "Iso", "url": server_1.base_url },
+        "secret": canary,
+    }))
+    .await?;
+    let ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({ "action": "test", "id": "iso-srv" })),
+    )
+    .await
+    .expect("timed out on 200 test")?;
+    assert_eq!(ok, json!({ "ok": true, "status": 200 }));
+    assert_clean(&ok.to_string());
+
+    // 2. HTTP 401 and 500 echoing raw token & envelope in body -> Err with zero secret bytes.
+    for code in [401usize, 500usize] {
+        mode.store(code, Ordering::SeqCst);
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            wf(json!({ "action": "test", "id": "iso-srv" })),
+        )
+        .await
+        .expect("timed out on non-2xx test")
+        .expect_err("non-2xx probe must fail");
+        assert_clean(&format!("{err:#}"));
+        assert_clean(&format!("{err:?}"));
+    }
+    mode.store(200, Ordering::SeqCst);
+
+    // 3. Secret-store read error echoing token & envelope -> Err with zero secret/envelope bytes.
+    secrets.fail_read.store(true, Ordering::SeqCst);
+    let read_err = wf(json!({ "action": "test", "id": "iso-srv" }))
+        .await
+        .expect_err("failing secret read must fail closed");
+    assert_clean(&format!("{read_err:#}"));
+    assert_clean(&format!("{read_err:?}"));
+    secrets.fail_read.store(false, Ordering::SeqCst);
+
+    // 4. Malformed JSON placing token in `authGated` -> Err with zero secret bytes.
+    let bad_json_err = wf(json!({
+        "action": "test",
+        "config": {
+            "id": "iso-srv",
+            "label": "Iso",
+            "url": server_1.base_url,
+            "authGated": canary,
+        },
+    }))
+    .await
+    .expect_err("malformed authGated type must fail");
+    assert_eq!(
+        format!("{bad_json_err:#}"),
+        "Invalid share_byo request payload"
+    );
+    assert_clean(&format!("{bad_json_err:?}"));
+
+    // 5. Draft test with CHANGED URL and omitted `secret` MUST NOT send server_1's saved token!
+    let moved_ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        wf(json!({
+            "action": "test",
+            "config": { "id": "iso-srv", "label": "Iso Moved", "url": server_2.base_url },
+        })),
+    )
+    .await
+    .expect("timed out on changed-URL draft test")?;
+    assert_eq!(moved_ok, json!({ "ok": true, "status": 200 }));
+    let s2_reqs = server_2.requests();
+    assert_eq!(s2_reqs.len(), 1);
+    assert_eq!(
+        s2_reqs[0].headers.get("authorization"),
+        None,
+        "draft test with changed URL and omitted secret must NEVER send old URL's saved token"
+    );
+
+    // 6. receipts::digest strips `"secret"` for `action: "test"` as well.
+    let req_test = |secret: Option<&str>| {
+        let mut input = json!({
+            "action": "test",
+            "config": { "id": "iso-srv", "label": "Iso", "url": "https://a.example.test" },
+        });
+        if let Some(s) = secret {
+            input["secret"] = json!(s);
+        }
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_byo".into(),
+            input: Some(input),
+        }
+    };
+    let d1 = crate::receipts::digest(&req_test(Some("tok-one")))?;
+    let d2 = crate::receipts::digest(&req_test(Some("tok-two")))?;
+    let d3 = crate::receipts::digest(&req_test(None))?;
+    assert_eq!(d1, d2);
+    assert_eq!(d1, d3);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_byo_test_action_actor_gate_refuses_non_local_user_and_agent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = make_core(dir.path())?;
+    core.state.shares.byo.set_test_storage(config, secrets);
+
+    let tid = create_thread(&core, "Test Action Gate Thread", ws.path())?;
+    {
+        let store = core.state.store.lock();
+        let mut thread = store.thread(&tid)?;
+        thread.active_turn = true;
+        store.save_thread(&thread)?;
+    }
+
+    let server = MockServer::start(|_| MockResp::empty(200)).await;
+    let req = |input: Value| Request::Workflow {
+        thread_id: String::new(),
+        operation: "share_byo".into(),
+        input: Some(input),
+    };
+
+    // Local Actor::User (!shared_client) -> ALLOWED!
+    crate::session::handle_in(
+        &core,
+        Actor::User,
+        req(json!({
+            "action": "save",
+            "config": { "id": "gate-test", "label": "Gate Test", "url": server.base_url },
+            "secret": "gate-test-tok",
+        })),
+        None,
+    )
+    .await?;
+    let ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::session::handle_in(
+            &core,
+            Actor::User,
+            req(json!({ "action": "test", "id": "gate-test" })),
+            None,
+        ),
+    )
+    .await
+    .expect("timed out on local user test action")?;
+    assert_eq!(ok, json!({ "ok": true, "status": 200 }));
+    assert_eq!(server.requests().len(), 1);
+
+    let test_inputs = [
+        json!({ "action": "test", "id": "gate-test" }),
+        json!({
+            "action": "test",
+            "config": { "id": "draft", "label": "Draft", "url": server.base_url },
+            "secret": "inline-tok",
+        }),
+    ];
+
+    for input in &test_inputs {
+        // Phone (`Actor::RemoteControl`) -> REFUSED.
+        let phone =
+            crate::session::handle_in(&core, Actor::RemoteControl, req(input.clone()), None)
+                .await
+                .expect_err("phone must be refused share_byo test");
+        assert_eq!(format!("{phone:#}"), "Not available on this host");
+
+        // Linked peer (`Actor::Peer`) -> REFUSED.
+        let peer = crate::session::handle_in(
+            &core,
+            Actor::Peer("linked-computer".into()),
+            req(input.clone()),
+            None,
+        )
+        .await
+        .expect_err("peer must be refused share_byo test");
+        assert_eq!(format!("{peer:#}"), "Not available on this host");
+
+        // Shared client (`shared_client = true`) -> REFUSED.
+        let shared = crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            req(input.clone()),
+            None,
+            crate::session::CallPolicy::default(),
+            true,
+        )
+        .await
+        .expect_err("shared_client must be refused share_byo test");
+        assert_eq!(format!("{shared:#}"), "Not available on this host");
+
+        // Direct agent & peer execution paths -> REFUSED.
+        let in_turn =
+            crate::workflow::execute_in_turn(&core, &tid, "share_byo", input.clone(), None)
+                .await
+                .expect_err("execute_in_turn must refuse share_byo test");
+        assert_eq!(format!("{in_turn:#}"), "share_byo is not an agent tool");
+
+        let direct_agent = crate::workflow::execute(&core, &tid, "share_byo", input.clone(), true)
+            .await
+            .expect_err("workflow::execute(agent=true) must refuse share_byo test");
+        assert_eq!(
+            format!("{direct_agent:#}"),
+            "share_byo is not an agent tool"
+        );
+
+        let direct_dispatch = crate::artifact_shares::execute_workflow(
+            &core,
+            &tid,
+            "share_byo",
+            input.clone(),
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect_err("artifact_shares::execute_workflow(agent=true) must refuse share_byo test");
+        assert_eq!(
+            format!("{direct_dispatch:#}"),
+            "share_byo is not an agent tool"
+        );
+    }
+
+    // Peer forwarding (`host: "peer-host"`) -> REFUSED with ZERO bytes sent!
+    struct CountingSession(Arc<AtomicUsize>);
+    impl crate::peers::Session for CountingSession {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": crate::peers::DIAL_CAPABILITIES}})
+        }
+    }
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    core.state.peers.register(Arc::new(crate::peers::Peer::new(
+        "peer-host".into(),
+        "peer".into(),
+        Arc::new(CountingSession(forwarded.clone())),
+    )))?;
+    let fwd_err = crate::session::handle_in(
+        &core,
+        Actor::User,
+        req(json!({
+            "action": "test",
+            "host": "peer-host",
+            "config": { "id": "fwd", "label": "Fwd", "url": server.base_url },
+            "secret": "never-forward-tok",
+        })),
+        None,
+    )
+    .await
+    .expect_err("share_byo test must never forward to a peer");
+    assert_eq!(format!("{fwd_err:#}"), "Not available on this host");
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
+
+    // None of the refused callers triggered a single probe request against the server!
+    assert_eq!(server.requests().len(), 1);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn share_byo_create_action_rejects_duplicates_and_old_decoder_refuses_create() -> Result<()> {
+    // 0a. Prove a pre-`create` daemon decoder (exact a9e47a65d11c schema: List | Save | Delete | Test)
+    // fails closed on `action: "create"` instead of silently treating it as an upsert.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum PreCreateWorkflowInput {
+        List,
+        Save {
+            config: Value,
+            secret: Option<String>,
+        },
+        Delete {
+            id: String,
+        },
+        Test(Value),
+    }
+    let create_payload = json!({
+        "action": "create",
+        "config": {
+            "id": "acme",
+            "label": "Acme Primary",
+            "url": "https://acme-a.example.test",
+        },
+        "secret": "tok-a",
+    });
+    assert!(
+        serde_json::from_value::<PreCreateWorkflowInput>(create_payload.clone()).is_err(),
+        "pre-create daemon enum must reject action='create'"
+    );
+
+    // 0b. Verify `receipts::digest` strips `secret` from `action: "create"` too.
+    let req = |input: Value| Request::Workflow {
+        thread_id: String::new(),
+        operation: "share_byo".into(),
+        input: Some(input),
+    };
+    let d1 = crate::receipts::digest(&req(create_payload.clone()))?;
+    let d2 = crate::receipts::digest(&req(json!({
+        "action": "create",
+        "config": {
+            "id": "acme",
+            "label": "Acme Primary",
+            "url": "https://acme-a.example.test",
+        },
+        "secret": "completely-different-secret",
+    })))?;
+    let d3 = crate::receipts::digest(&req(json!({
+        "action": "create",
+        "config": {
+            "id": "acme",
+            "label": "Acme Primary",
+            "url": "https://acme-b.example.test",
+        },
+        "secret": "tok-a",
+    })))?;
+    assert_eq!(d1, d2, "receipts::digest must omit secret on action=create");
+    assert_ne!(d1, d3, "receipts::digest must still hash config fields");
+
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets::default());
+    let core = make_core(dir.path())?;
+    core.state
+        .shares
+        .byo
+        .set_test_storage(config.clone(), secrets.clone());
+
+    // 1. `action: "create"` creates initial provider "acme" with URL A and token "tok-a".
+    let created = crate::session::handle_in(&core, Actor::User, req(create_payload), None).await?;
+    assert_eq!(created["provider"]["id"], "acme");
+    assert_eq!(created["provider"]["hasSecret"], true);
+
+    // 2. Duplicate `action: "create"` with case variant "Acme" MUST fail without modifying TOML or secrets.
+    let err = crate::session::handle_in(
+        &core,
+        Actor::User,
+        req(json!({
+            "action": "create",
+            "config": {
+                "id": "Acme",
+                "label": "Dup",
+                "url": "https://other.example.test",
+            },
+            "secret": "tok-b",
+        })),
+        None,
+    )
+    .await
+    .expect_err("action=create for existing provider ID must fail");
+    assert!(
+        format!("{err:#}").contains("already exists"),
+        "expected 'already exists' error, got: {err:#}"
+    );
+
+    let file = ShareProvidersFile::load_from(&ShareProvidersFile::path_beside(&config))?;
+    let entry = file
+        .entries
+        .iter()
+        .find_map(|e| match e {
+            ProviderEntry::Http(c) if c.id == "acme" => Some(c),
+            _ => None,
+        })
+        .expect("original acme entry must remain in share-providers.toml");
+    assert_eq!(entry.label, "Acme Primary");
+    assert_eq!(entry.url, "https://acme-a.example.test");
+    assert_eq!(
+        read_secret(secrets.as_ref(), &config, entry)?
+            .as_deref()
+            .map(String::as_str),
+        Some("tok-a"),
+        "original secret must remain untouched after rejected action=create"
+    );
+
+    // 3. `action: "save"` still updates "acme" normally (backwards-compatible upsert).
+    let updated = crate::session::handle_in(
+        &core,
+        Actor::User,
+        req(json!({
+            "action": "save",
+            "config": {
+                "id": "acme",
+                "label": "Acme Updated",
+                "url": "https://acme-a.example.test",
+            },
+        })),
+        None,
+    )
+    .await?;
+    assert_eq!(updated["provider"]["label"], "Acme Updated");
+    assert_eq!(updated["provider"]["hasSecret"], true);
 
     core.state.agent.shutdown();
     Ok(())

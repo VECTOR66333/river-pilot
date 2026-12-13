@@ -128,6 +128,9 @@ describe('HTML file preview', () => {
       const settle = (p, ms = 1000) => Promise.race([p, new Promise((r) => setTimeout(() => r('timeout'), ms))]);
       (async () => {
         probe.fetchSink = await settle(fetch(SINK + '/fetch').then((r) => 'ok:' + r.status, (e) => 'ERR:' + e.name));
+        // What the page itself holds is no network: a self-contained page reads its data so.
+        probe.fetchData = await settle(fetch('data:text/plain,own').then((r) => r.text(), (e) => 'ERR:' + e.name));
+        probe.fetchBlob = await settle(fetch(URL.createObjectURL(new Blob(['own']))).then((r) => r.text(), (e) => 'ERR:' + e.name));
         probe.fetchIpc = await settle(fetch('ipc://localhost/ping').then((r) => 'ok:' + r.status, (e) => 'ERR:' + e.name));
         probe.webImg = await settle(new Promise((res) => {
           const img = new Image();
@@ -223,6 +226,8 @@ describe('HTML file preview', () => {
       assert.equal(received.data.windowOpen, 'null');
       assert.equal(received.data.topNav, 'ERR:SecurityError');
       assert.match(received.data.fetchSink, /^ERR:/);
+      assert.equal(received.data.fetchData, 'own');
+      assert.equal(received.data.fetchBlob, 'own');
       assert.match(received.data.fetchIpc, /^ERR:/);
       assert.equal(received.data.webImg, 'error');
 
@@ -338,7 +343,7 @@ describe('HTML file preview', () => {
     );
     assert.equal(probe.data.naturalWidth, 400);
     assert.equal(probe.data.canvasRead, 'ERR:SecurityError', 'opaque origin taints canvas');
-    assert.match(probe.data.fetchLocal, /^ERR:/, 'connect-src none blocks fetch of local images');
+    assert.match(probe.data.fetchLocal, /^ERR:/, 'connect-src blocks fetch of local images');
 
     const box = await browser.execute((selector) => {
       const rect = document.querySelector(selector).getBoundingClientRect();

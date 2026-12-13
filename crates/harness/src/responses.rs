@@ -2294,7 +2294,7 @@ impl ResponsesClient for HttpClient {
         Box::pin(async move {
             let resends = AtomicU32::new(0);
             loop {
-                let mut body = request.body_for(&self.dialect);
+                let mut body = crate::images::fit(request.body_for(&self.dialect)).await?;
                 if self.breakpoints_rejected.load(Ordering::Relaxed)
                     && let Some(input) = body["input"].as_array_mut()
                 {

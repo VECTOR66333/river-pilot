@@ -36,7 +36,8 @@ export const SETTINGS_INDEX = [
   {
     page: 'sharing',
     label: 'Sharing',
-    groups: ['Active Shares'],
+    groups: ['Active Shares', 'Custom Share Destinations'],
+    also: 'custom share destination http byo',
   },
   {
     page: 'privacy',

@@ -461,6 +461,43 @@ async fn svg_documents_read_as_images_but_stay_editable_text() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn an_html_page_past_the_editor_limit_is_read_but_never_written() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().to_str().context("temporary path")?;
+    let files = Files::default();
+    let large = "a".repeat(2 * 1024 * 1024 + 1);
+    for name in ["page.html", "page.HTM"] {
+        fs_err::write(root.path().join(name), &large)?;
+        assert!(
+            matches!(files.preview(name, cwd)?, Preview::Text { .. }),
+            "{name}"
+        );
+        let page = files.read(name, cwd)?;
+        assert_eq!(page.content.len(), large.len());
+        let edited = format!("{large}b");
+        assert!(files.write(name, cwd, edited, &page.hash).is_err());
+        // A name under which it could not be read again is refused before it moves.
+        assert!(files.rename(name, cwd, "page.md").is_err());
+        assert!(!root.path().join("page.md").exists());
+        assert_eq!(files.read(name, cwd)?.hash, page.hash);
+    }
+    files.rename("page.html", cwd, "renamed.html")?;
+    for (name, limit, message) in [
+        ("notes.md", 2 * 1024 * 1024, "2 MiB"),
+        ("huge.html", 64 * 1024 * 1024, "64 MiB"),
+    ] {
+        fs_err::File::create(root.path().join(name))?.set_len(limit + 1)?;
+        assert!(
+            matches!(files.preview(name, cwd)?, Preview::TooLarge { .. }),
+            "{name}"
+        );
+        let error = files.read(name, cwd).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn images_above_the_text_limit_are_bounded_at_twenty_mib() -> Result<()> {
     let root = tempfile::tempdir()?;

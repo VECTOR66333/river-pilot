@@ -17,6 +17,7 @@ pub mod disk;
 pub mod environment;
 pub mod fixture;
 pub mod hosted_search;
+mod images;
 pub mod import;
 pub mod interactions;
 #[cfg(test)]

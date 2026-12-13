@@ -784,30 +784,43 @@ fn shared_warp_host(core: &Core, warp: &str) -> Option<String> {
         .and_then(|warp| warp.shared_host)
 }
 
-/// The shared daemon whose threads `threads` are, when they are one's: a
-/// warp of them is made there. Threads of a shared daemon never share a
-/// warp with this daemon's, a personal host's, or another shared daemon's.
-fn shared_warp_owner(core: &Core, threads: &[String]) -> Result<Option<String>> {
+/// The linked host that makes a warp of `threads`, when they are all its:
+/// it writes the warp and moves them in one transaction, and this daemon
+/// takes the warp in as it replicates that host's rows. `None` when they
+/// are all this daemon's. Threads on several hosts are refused before
+/// anything is written: no one host could make the warp with all of them.
+fn warp_home(core: &Core, threads: &[String]) -> Result<Option<String>> {
     // Read before the store is held: a host away is looked up in it.
     let shared = crate::peers::shared_hosts(core);
     let store = core.state.store.lock();
-    let (mut owner, mut personal) = (None::<String>, false);
+    let mut homes: Vec<Option<String>> = Vec::new();
     for id in threads {
         let thread = store
             .find_thread(id)?
             .with_context(|| format!("Thread {id} not found; no warp was made"))?;
-        if store.owns(&thread) || !shared.contains(&thread.host) {
-            personal = true;
-        } else if owner.as_ref().is_some_and(|owner| *owner != thread.host) {
-            bail!("Threads on different shared hosts cannot be combined into one warp");
-        } else {
-            owner = Some(thread.host);
+        let home = (!store.owns(&thread)).then_some(thread.host);
+        if !homes.contains(&home) {
+            homes.push(home);
         }
     }
-    if owner.is_some() && personal {
-        bail!("Threads on a shared host cannot be combined into a warp with personal threads");
+    match homes.as_slice() {
+        [] => Ok(None),
+        [home] => Ok(home.clone()),
+        several => match several
+            .iter()
+            .flatten()
+            .filter(|host| shared.contains(*host))
+            .count()
+        {
+            0 => bail!(
+                "Threads on different hosts cannot be combined into one new warp; no warp was made. Make it with one host's threads, then move the others into it"
+            ),
+            1 => bail!(
+                "Threads on a shared host cannot be combined into a warp with personal threads"
+            ),
+            _ => bail!("Threads on different shared hosts cannot be combined into one warp"),
+        },
     }
-    Ok(owner)
 }
 pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value> {
     let dispatch_started = std::time::Instant::now();
@@ -1318,10 +1331,7 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             threads,
             color,
         } => {
-            // A shared host's threads go into a warp of that host's, which
-            // it makes: what this daemon does never reaches it otherwise.
-            // They never share one with this daemon's or another host's.
-            if let Some(host) = shared_warp_owner(core, &threads)? {
+            if let Some(host) = warp_home(core, &threads)? {
                 return crate::peers::forward(
                     core,
                     &host,
@@ -1335,14 +1345,12 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 )
                 .await;
             }
-            let (warp, moved, elsewhere) = {
+            let (warp, moved) = {
                 let mut store = state.store.lock();
                 // Every member is looked up before anything is written, and
-                // the warp is made with this host's members in one
-                // transaction: an unknown or deleted member, or one that
-                // cannot move, leaves no warp and moves no thread. Members
-                // another host owns join once the warp exists here.
-                let mut elsewhere = Vec::new();
+                // the warp is made with its members in one transaction: an
+                // unknown or deleted member, or one that cannot move, leaves
+                // no warp and moves no thread.
                 let all = store.threads()?;
                 for id in &threads {
                     let thread = store
@@ -1355,17 +1363,14 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                     for member in all.iter().filter(|member| family.contains(&member.id)) {
                         crate::delegation::keeps_pin(member, member.placement, None)?;
                     }
-                    if !store.owns(&thread) {
-                        elsewhere.push(id.clone());
-                    }
                 }
-                let (warp, moved) = store.atomically("create_warp", |store| {
+                store.atomically("create_warp", |store| {
                     let mut warp = store.create_warp(&name)?;
                     if color.is_some() {
                         warp = store.update_warp(&warp.id, None, color)?;
                     }
                     let mut moved: Vec<Thread> = Vec::new();
-                    for id in threads.iter().filter(|id| !elsewhere.contains(id)) {
+                    for id in &threads {
                         let changed = store.with_journal_actor(actor.journal_actor(), |store| {
                             store.assign_warp(id, Some(&warp.id))
                         })?;
@@ -1373,23 +1378,11 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                         moved.extend(changed);
                     }
                     Ok((warp, moved))
-                })?;
-                (warp, moved, elsewhere)
+                })?
             };
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &moved)?;
             crate::delegation::flush_watches(core, actor.thread());
-            for id in elsewhere {
-                crate::peers::forward_to_owner(
-                    core,
-                    &id,
-                    Action::AssignWarp {
-                        id: id.clone(),
-                        warp: Some(warp.id.clone()),
-                    },
-                )
-                .await?;
-            }
             json!(warp)
         }
         Action::UpdateWarp { warp, name, color } => {

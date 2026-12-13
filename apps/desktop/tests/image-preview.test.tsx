@@ -136,17 +136,39 @@ it('keeps one fixed-height frame while the image loads, shows, fails and retries
   style.remove();
 });
 
+const resizeObserver = class {
+  observe() {}
+  disconnect() {}
+};
+/** Right-clicks the enlarged image; returns its menu's items by label. */
+async function lightboxMenu() {
+  vi.stubGlobal('ResizeObserver', resizeObserver);
+  await act(async () =>
+    document
+      .querySelector('dialog.image-lightbox .zoom-viewer')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+  );
+  const items = [...document.querySelectorAll<HTMLElement>('dialog [role="menuitem"]')];
+  return {
+    labels: items.map((item) => item.textContent),
+    choose: (label: string) =>
+      act(async () => items.find((item) => item.textContent!.startsWith(label))!.click()),
+  };
+}
+
 /** Shows the image at `src` and enlarges it; returns its lightbox. */
 async function enlarge(
   src: string,
   { host = null, local = true, cwd }: { host?: string | null; local?: boolean; cwd?: string } = {},
 ) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  HTMLDialogElement.prototype.showModal = vi.fn();
+  HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+    this.setAttribute('open', '');
+  };
   HTMLDialogElement.prototype.close = vi.fn();
   const readImage = vi
     .fn<FileAccess['readImage']>()
-    .mockResolvedValue({ url: 'data:image/png;base64,AAAA' });
+    .mockImplementation(async (path) => ({ url: 'data:image/png;base64,AAAA', path }));
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -159,20 +181,25 @@ async function enlarge(
   );
   await act(async () => container.querySelector<HTMLElement>('.image-thumbnail')!.click());
   const lightbox = document.querySelector<HTMLElement>('dialog.image-lightbox')!;
-  const button = (name: string) =>
-    [...lightbox.querySelectorAll('button')].find(
-      (button) => button.getAttribute('aria-label') === name || button.textContent === name,
-    );
-  return { lightbox, button, unmount: () => act(async () => root.unmount()) };
+  return { lightbox, unmount: () => act(async () => root.unmount()) };
 }
 
 it('opens an enlarged image file on this machine in its default app', async () => {
   vi.mocked(invoke).mockResolvedValue(undefined);
-  const shown = await enlarge('out/base%20models.png', { cwd: '/work/repo' });
-  expect(shown.button('Actual size')).toBeDefined();
-  await act(async () => shown.button('Open file')!.click());
+  const shown = await enlarge('/work/repo/out/base%20models.png', { cwd: '/work/repo' });
+  // The picture alone: what can be done with it is in its menu.
+  expect(shown.lightbox.querySelector('button, header')).toBeNull();
+  const menu = await lightboxMenu();
+  expect(menu.labels).toEqual([
+    'Copy image',
+    'Save image as…',
+    'Copy path',
+    'Reveal in Finder',
+    'Open in default app',
+  ]);
+  await menu.choose('Open in default app');
   expect(invoke).toHaveBeenCalledExactlyOnceWith('open_image_file', {
-    path: 'out/base models.png',
+    path: '/work/repo/out/base models.png',
     cwd: '/work/repo',
   });
   // The picture stays up: opening it elsewhere does not put it away here.
@@ -181,8 +208,8 @@ it('opens an enlarged image file on this machine in its default app', async () =
 
   // An absolute path needs no workspace.
   vi.mocked(invoke).mockClear();
-  const absolute = await enlarge('/tmp/Chart.PNG');
-  await act(async () => absolute.button('Open file')!.click());
+  await enlarge('/tmp/Chart.PNG');
+  await (await lightboxMenu()).choose('Open in default app');
   expect(invoke).toHaveBeenCalledExactlyOnceWith('open_image_file', {
     path: '/tmp/Chart.PNG',
     cwd: '',
@@ -204,8 +231,9 @@ it('offers no file to open for an image that is not an image file on this machin
     ['/tmp/kind.svg', {}],
   ] as const) {
     const shown = await enlarge(src, where);
-    expect(shown.button('Actual size'), src).toBeDefined();
-    expect(shown.button('Open file'), src).toBeUndefined();
+    const { labels } = await lightboxMenu();
+    expect(labels, src).toContain('Copy image');
+    expect(labels, src).not.toContain('Open in default app');
     await shown.unmount();
     document.body.innerHTML = '';
   }
@@ -215,7 +243,7 @@ it('offers no file to open for an image that is not an image file on this machin
 it('logs a file that would not open to the debug log, and keeps the image shown', async () => {
   vi.mocked(invoke).mockRejectedValue('Opening /tmp/kind.png in its default app: no app');
   const shown = await enlarge('/tmp/kind.png');
-  await act(async () => shown.button('Open file')!.click());
+  await (await lightboxMenu()).choose('Open in default app');
   expect(debugErrors().at(-1)).toBe('Opening /tmp/kind.png in its default app: no app');
   expect(shown.lightbox.querySelector('img')).not.toBeNull();
   expect(shown.lightbox.textContent).not.toContain('no app');
@@ -225,9 +253,12 @@ it('saves an image as its own bytes under its file name, from the corner and the
   vi.mocked(invoke).mockResolvedValue('/Users/me/Downloads/kind.png');
   const shown = await enlarge('/tmp/kind.png');
   const corner = document.querySelector<HTMLElement>('.image-actions [aria-label="Save image"]')!;
-  for (const save of [corner, shown.button('Save…')!]) {
+  for (const save of [
+    () => act(async () => corner.click()),
+    async () => (await lightboxMenu()).choose('Save image as…'),
+  ]) {
     vi.mocked(invoke).mockClear();
-    await act(async () => save.click());
+    await save();
     expect(invoke).toHaveBeenCalledExactlyOnceWith('save_file', expect.any(Uint8Array), {
       headers: { 'x-file-name': '"kind.png"' },
     });
@@ -312,44 +343,55 @@ it('steps through the images of its series with the arrow keys, in one lightbox'
   const shown = () => ({
     label: dialog()?.getAttribute('aria-label'),
     src: dialog()?.querySelector('.zoom-viewer img')?.getAttribute('src'),
-    position: dialog()?.querySelector('.lightbox-steps output')?.textContent,
   });
-  const at = (name: string, position: string) => ({
+  const at = (name: string) => ({
     label: name,
     src: `data:image/png;base64,${btoa(`/tmp/${name}.png`)}`,
-    position,
   });
   const press = (key: string, init: KeyboardEventInit = {}) =>
     act(async () => {
       dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...init }));
     });
-  const button = (name: string) =>
-    [...dialog()!.querySelectorAll('button')].find(
-      (button) => button.getAttribute('aria-label') === name || button.textContent === name,
-    )!;
+  /** The steps the image's menu offers. */
+  const steps = async () => {
+    const menu = await lightboxMenu();
+    // Escape puts away the menu alone.
+    await act(async () => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    return menu.labels.filter((label) => /image[←→]$/.test(label!));
+  };
 
   await act(async () => thumbnail('two').click());
   const lightbox = dialog();
   // The image that failed to load is not part of the series.
-  expect(shown()).toEqual(at('two', '2 of 3'));
+  expect(shown()).toEqual(at('two'));
   await press('ArrowRight');
-  expect(shown()).toEqual(at('three', '3 of 3'));
-  expect(button('Next image').disabled).toBe(true);
+  expect(shown()).toEqual(at('three'));
+  expect(await steps()).toEqual(['Previous image←']);
   await press('ArrowRight');
-  expect(shown()).toEqual(at('three', '3 of 3'));
+  expect(shown()).toEqual(at('three'));
   // Shortcuts with modifiers are left alone.
   await press('ArrowLeft', { metaKey: true });
   await press('ArrowLeft', { shiftKey: true });
-  expect(shown()).toEqual(at('three', '3 of 3'));
+  expect(shown()).toEqual(at('three'));
   await press('ArrowLeft');
   await press('ArrowLeft');
-  expect(shown()).toEqual(at('one', '1 of 3'));
-  expect(button('Previous image').disabled).toBe(true);
-  // The header's arrows step too, and each image starts fitted.
-  await act(async () => button('Actual size').click());
-  await act(async () => button('Next image').click());
-  expect(shown()).toEqual(at('two', '2 of 3'));
-  expect(button('Actual size')).toBeDefined();
+  expect(shown()).toEqual(at('one'));
+  expect(await steps()).toEqual(['Next image→']);
+  // The menu steps too, and its own arrow keys move in it, not through the series.
+  const menu = await lightboxMenu();
+  await act(async () => {
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }),
+    );
+  });
+  expect(shown()).toEqual(at('one'));
+  await menu.choose('Next image');
+  expect(shown()).toEqual(at('two'));
+  expect(await steps()).toEqual(['Previous image←', 'Next image→']);
   // One lightbox the whole way: it is not closed and opened again per image.
   expect(dialog()).toBe(lightbox);
 
@@ -358,7 +400,7 @@ it('steps through the images of its series with the arrow keys, in one lightbox'
 
   // An image outside any series has nothing to step to.
   await act(async () => thumbnail('elsewhere').click());
-  expect(dialog()?.querySelector('.lightbox-steps')).toBeNull();
+  expect(await steps()).toEqual([]);
   await press('ArrowLeft');
   expect(dialog()?.getAttribute('aria-label')).toBe('elsewhere');
   await act(async () => root.unmount());
@@ -396,34 +438,28 @@ it('follows its series while open, as images load, arrive and leave', async () =
       ),
     );
   const dialog = () => document.querySelector<HTMLDialogElement>('dialog.image-lightbox[open]');
-  const shown = () => [
-    dialog()?.getAttribute('aria-label'),
-    dialog()?.querySelector('.lightbox-steps output')?.textContent,
-  ];
+  const shown = () => dialog()?.getAttribute('aria-label');
   const press = (key: string) =>
     act(async () => {
       dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
     });
-  const next = () => dialog()!.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!;
 
   await show(['one', 'two']);
   await act(async () => container.querySelector<HTMLElement>('.image-thumbnail')!.click());
   // The second image is still loading: there is nothing to step to yet.
-  expect(shown()).toEqual(['one', undefined]);
+  expect(shown()).toBe('one');
   await press('ArrowRight');
-  expect(shown()).toEqual(['one', undefined]);
+  expect(shown()).toBe('one');
   await act(async () => loadTwo({ url: 'data:image/png;base64,AAAA' }));
-  expect(shown()).toEqual(['one', '1 of 2']);
+  expect(shown()).toBe('one');
   await press('ArrowRight');
-  expect(shown()).toEqual(['two', '2 of 2']);
-  expect(next().disabled).toBe(true);
+  expect(shown()).toBe('two');
 
   // A newer image arrives: the end of the series moves with it.
   await show(['one', 'two', 'three']);
-  expect(shown()).toEqual(['two', '2 of 3']);
-  expect(next().disabled).toBe(false);
+  expect(shown()).toBe('two');
   await press('ArrowRight');
-  expect(shown()).toEqual(['three', '3 of 3']);
+  expect(shown()).toBe('three');
 
   // The image shown leaves the transcript: the lightbox closes with it.
   await show(['one', 'two']);
@@ -462,10 +498,7 @@ it('keeps nested data-image-gallery strips separate from their enclosing gallery
   const thumbnail = (alt: string) =>
     container.querySelector<HTMLElement>(`.image-thumbnail:has(img[alt="${alt}"])`)!;
   const dialog = () => document.querySelector<HTMLDialogElement>('dialog.image-lightbox[open]');
-  const shown = () => [
-    dialog()?.getAttribute('aria-label'),
-    dialog()?.querySelector('.lightbox-steps output')?.textContent,
-  ];
+  const shown = () => dialog()?.getAttribute('aria-label');
   const press = (key: string) =>
     act(async () => {
       dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
@@ -473,17 +506,17 @@ it('keeps nested data-image-gallery strips separate from their enclosing gallery
 
   // Opening an image in the outer gallery skips images owned by the nested gallery.
   await act(async () => thumbnail('outer-1').click());
-  expect(shown()).toEqual(['outer-1', '1 of 2']);
+  expect(shown()).toBe('outer-1');
   await press('ArrowRight');
-  expect(shown()).toEqual(['outer-2', '2 of 2']);
+  expect(shown()).toBe('outer-2');
   await press('Escape');
   expect(dialog()).toBeNull();
 
   // Opening an image in the nested gallery steps only within that nested gallery.
   await act(async () => thumbnail('inner-1').click());
-  expect(shown()).toEqual(['inner-1', '1 of 2']);
+  expect(shown()).toBe('inner-1');
   await press('ArrowRight');
-  expect(shown()).toEqual(['inner-2', '2 of 2']);
+  expect(shown()).toBe('inner-2');
   await press('Escape');
   expect(dialog()).toBeNull();
   await act(async () => root.unmount());
@@ -602,7 +635,7 @@ describe('enlarged image', () => {
       scale: width / sizeOf(image()).width,
     };
   };
-  const fitted = () => dialog().querySelector('[title^="Fit"]')!.getAttribute('aria-pressed');
+  const fitted = () => String(viewer().hasAttribute('data-fitted'));
   /** The point of the picture, in its own pixels, under a point of the pane. */
   const under = (at: { clientX: number; clientY: number }) => {
     const { x, y, scale } = placed();
@@ -635,12 +668,6 @@ describe('enlarged image', () => {
     );
   const press = (key: string) =>
     send(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }), dialog());
-  async function click(label: string) {
-    await act(async () =>
-      dialog().querySelector<HTMLElement>(`[aria-label="${label}"], [title^="${label}"]`)!.click(),
-    );
-    await frame();
-  }
   /** One slow notch of a mouse wheel on a Mac, in the pixels WebKit reports. */
   const NOTCH = 4.000244140625;
 
@@ -653,7 +680,7 @@ describe('enlarged image', () => {
     expect(fitted()).toBe('true');
 
     // A picture smaller than the pane is not blown up to fill it.
-    await click('Next image');
+    await press('ArrowRight');
     expect(placed()).toEqual({ x: 420, y: 252, width: 160, height: 96, scale: 1 });
     expect(fitted()).toBe('true');
   });
@@ -743,7 +770,7 @@ describe('enlarged image', () => {
       () => 1000,
     );
     await act(async () => replay({ phase: 'begin', scale: 1, ...at }));
-    await click('Next image');
+    await press('ArrowRight');
     await act(async () => replay({ phase: 'end', scale: 1.2, ...at }));
     await frame();
     // The pinch ended, so Ctrl and the wheel zoom again.
@@ -754,7 +781,7 @@ describe('enlarged image', () => {
 
   it('pans with a two-finger scroll and a drag, as far as the edges', async () => {
     await enlargeFirst('sheet');
-    await click('Actual size');
+    await press('1');
     // 1900 by 720 in a pane of 1000 by 600, centered.
     expect(placed()).toEqual({ x: -450, y: -60, width: 1900, height: 720, scale: 1 });
 
@@ -779,25 +806,90 @@ describe('enlarged image', () => {
     expect(placed()).toMatchObject({ x: 0, y: 0 });
   });
 
+  it('closes on a click beside the image, not on the image, a drag or a press that closes its menu', async () => {
+    vi.stubGlobal('ResizeObserver', resizeObserver);
+    await enlargeFirst('mark');
+    image().getBoundingClientRect = () => new DOMRect(420, 252, 160, 96);
+    const click = async (from: [number, number], to = from) => {
+      await pointer('pointerdown', { clientX: from[0], clientY: from[1] });
+      await pointer('pointerup', { clientX: to[0], clientY: to[1] });
+      await pointer('click', { clientX: to[0], clientY: to[1] });
+    };
+    const open = () => document.querySelector('dialog.image-lightbox') !== null;
+    await click([500, 300]);
+    expect(open()).toBe(true);
+    await click([500, 300], [50, 50]);
+    expect(open()).toBe(true);
+    await lightboxMenu();
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+    await click([50, 50]);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(open()).toBe(true);
+    await click([50, 50]);
+    expect(open()).toBe(false);
+  });
+
+  it('keeps the image on a press in the margin that puts its menu away, and closes on the next', async () => {
+    vi.stubGlobal('ResizeObserver', resizeObserver);
+    await enlargeFirst('mark');
+    image().getBoundingClientRect = () => new DOMRect(420, 252, 160, 96);
+    // The margin around the viewer is the dialog itself, not the viewer.
+    const margin = async () => {
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
+        await send(
+          input(new MouseEvent(type, { bubbles: true, cancelable: true }), {
+            pointerType: 'mouse',
+            button: 0,
+            pointerId: 1,
+            clientX: 4,
+            clientY: 4,
+          }),
+          dialog(),
+        );
+    };
+    await lightboxMenu();
+    await margin();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.querySelector('dialog.image-lightbox')).not.toBeNull();
+    await margin();
+    expect(document.querySelector('dialog.image-lightbox')).toBeNull();
+  });
+
+  it.each([
+    ['Shift+F10', { key: 'F10', shiftKey: true }],
+    ['the Menu key', { key: 'ContextMenu' }],
+  ])('opens its menu from the keyboard with %s', async (_name, init) => {
+    vi.stubGlobal('ResizeObserver', resizeObserver);
+    await enlargeFirst('mark');
+    await send(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+    const items = [...document.querySelectorAll('dialog [role="menuitem"]')];
+    expect(items.map((item) => item.textContent)).toContain('Copy image');
+  });
+
   it('starts every image fitted: the next one, the one before, and one opened again', async () => {
     await enlargeFirst('sheet', 'mark');
     const fit = placed();
     await wheel({ deltaY: -20 * NOTCH, clientX: 100, clientY: 100 });
     expect(placed().scale).toBeGreaterThan(fit.scale * 2);
 
-    await click('Next image');
+    await press('0');
+    await press('ArrowRight');
     expect(showing()).toBe('mark');
-    expect(placed()).toEqual({ x: 420, y: 252, width: 160, height: 96, scale: 1 });
-    await click('Zoom in');
-    await click('Zoom in');
+    const small = { x: 420, y: 252, width: 160, height: 96, scale: 1 };
+    expect(placed()).toEqual(small);
+    await press('+');
+    await press('+');
     expect(placed().scale).toBeCloseTo(1.5625);
 
-    await click('Previous image');
+    await press('ArrowLeft');
     expect(showing()).toBe('sheet');
     expect(placed()).toEqual(fit);
     expect(fitted()).toBe('true');
+    await press('ArrowRight');
+    expect(placed()).toEqual(small);
+    await press('ArrowLeft');
 
-    await click('Zoom in');
+    await press('+');
     expect(placed().scale).toBeGreaterThan(fit.scale);
     await press('Escape');
     expect(document.querySelector('dialog.image-lightbox')).toBeNull();
@@ -843,9 +935,9 @@ describe('enlarged image', () => {
     readImage.mockClear();
     await wheel({ deltaY: -12 * NOTCH, clientX: 500, clientY: 300 });
     await wheel({ deltaX: 40, deltaY: 25 });
-    await click('Zoom in');
-    await click('Actual size');
-    await click('Fit');
+    await press('+');
+    await press('1');
+    await press('0');
     // The same element with the same source: an animation plays on through every step.
     expect(image()).toBe(shown);
     expect(shown.getAttribute('src')).toBe(src);

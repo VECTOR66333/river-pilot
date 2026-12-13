@@ -4,11 +4,12 @@ import {
   useRef,
   useState,
   type Key,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type RefObject,
 } from 'react';
 import { imeKey } from './keys';
-import { Lightbox } from './Lightbox';
+import { inMenu, Lightbox } from './Lightbox';
 import {
   clamp,
   fit,
@@ -23,6 +24,8 @@ import {
 
 /** One step of the zoom buttons and keys. */
 const STEP = 1.25;
+/** How far a press moves, in pixels, before it is a drag and not a click. */
+const DRAG = 4;
 /** Line and page wheel deltas, in pixels. */
 const LINE = 16;
 
@@ -153,7 +156,9 @@ class Zoom {
 /**
  * A lightbox that shows one image fitted to its pane, with zoom (buttons,
  * keys, pinch, a mouse wheel, Ctrl/Cmd+scroll, double-click) and pan (drag,
- * two-finger scroll, arrows).
+ * two-finger scroll, arrows). With `menu` it shows the image alone, without
+ * the header and its buttons: a right-click opens the menu, and a click beside
+ * the image closes it.
  */
 export function ZoomLightbox({
   className,
@@ -168,11 +173,12 @@ export function ZoomLightbox({
   actions,
   copy,
   step,
+  menu,
   close,
 }: {
   className: string;
   label: string;
-  closeLabel: string;
+  closeLabel?: string;
   anchor: RefObject<Element | null>;
   src: string;
   /** The image's intrinsic size, when its `naturalWidth` is not: WebKit reports an SVG image's laid-out size. */
@@ -199,6 +205,11 @@ export function ZoomLightbox({
    * Right arrow keys while there is nothing to pan to on that side.
    */
   step?: (by: -1 | 1) => void;
+  /**
+   * Opens the image's menu, in place of the header and its buttons: at the
+   * pointer, or at the middle of the view on Shift+F10 or the Menu key.
+   */
+  menu?: (event: ReactMouseEvent<HTMLElement>) => void;
   close(): void;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
@@ -209,9 +220,13 @@ export function ZoomLightbox({
   const sized = useRef(size);
   const limit = useRef(fitLimit);
   const steps = useRef(false);
+  const bare = menu !== undefined;
+  /** Closes the lightbox on a click beside the image, where it has no close button. */
+  const leave = useRef<() => void>(undefined);
   useLayoutEffect(() => {
     steps.current = step !== undefined;
-  }, [step]);
+    leave.current = bare ? close : undefined;
+  }, [step, bare, close]);
 
   useEffect(() => {
     const element = viewport.current!;
@@ -265,6 +280,37 @@ export function ZoomLightbox({
       } else controller.panBy(-event.deltaX * unit, -event.deltaY * unit);
     };
 
+    const dialog = element.closest('dialog');
+    // A press that only puts a menu away, or that drags, is not a click beside
+    // the image. Seen from the window first: the menu closes on this same press.
+    let pressed: { at: Point; menu: boolean } | undefined;
+    const press = (event: MouseEvent) => {
+      // The mousedown after a pointerdown is the same press, with its menu already gone.
+      if (event.type === 'mousedown' && pressed) return;
+      pressed = {
+        at: { x: event.clientX, y: event.clientY },
+        menu: dialog?.querySelector('[role="menu"]') != null,
+      };
+    };
+    // On the dialog, for the window's margin around the viewer too.
+    const click = (event: MouseEvent) => {
+      const from = pressed;
+      pressed = undefined;
+      const margin = event.target === dialog;
+      if (!margin && !element.contains(event.target as Node)) return;
+      // A click can come with no press of its own, as from an assistive tool.
+      if (from?.menu) return;
+      if (from && Math.hypot(event.clientX - from.at.x, event.clientY - from.at.y) > DRAG) return;
+      const box = element.querySelector('img')!.getBoundingClientRect();
+      const beside =
+        margin ||
+        event.clientX < box.left ||
+        event.clientX > box.right ||
+        event.clientY < box.top ||
+        event.clientY > box.bottom;
+      if (beside) leave.current?.();
+    };
+
     const pointerDown = (event: PointerEvent) => {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       element.setPointerCapture(event.pointerId);
@@ -302,10 +348,26 @@ export function ZoomLightbox({
     const doubleClick = (event: MouseEvent) => controller.step(point(event));
 
     // Plain keys only: shortcuts with modifiers, such as UI zoom, keep working.
-    const dialog = element.closest('dialog');
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || imeKey(event))
         return;
+      if (inMenu(event.target)) return;
+      if (
+        leave.current &&
+        (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
+      ) {
+        event.preventDefault();
+        const box = element.getBoundingClientRect();
+        element.dispatchEvent(
+          new MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            clientX: box.left + box.width / 2,
+            clientY: box.top + box.height / 2,
+          }),
+        );
+        return;
+      }
       const pan =
         (event.shiftKey ? 0.5 : 0.1) *
         Math.min(controller.viewport.width, controller.viewport.height);
@@ -351,6 +413,9 @@ export function ZoomLightbox({
     element.addEventListener('pointerup', pointerEnd);
     element.addEventListener('pointercancel', pointerEnd);
     element.addEventListener('dblclick', doubleClick);
+    dialog?.addEventListener('click', click);
+    window.addEventListener('pointerdown', press, true);
+    window.addEventListener('mousedown', press, true);
     dialog?.addEventListener('keydown', key);
     return () => {
       observer.disconnect();
@@ -365,6 +430,9 @@ export function ZoomLightbox({
       element.removeEventListener('pointerup', pointerEnd);
       element.removeEventListener('pointercancel', pointerEnd);
       element.removeEventListener('dblclick', doubleClick);
+      dialog?.removeEventListener('click', click);
+      window.removeEventListener('pointerdown', press, true);
+      window.removeEventListener('mousedown', press, true);
       dialog?.removeEventListener('keydown', key);
     };
   }, []);
@@ -389,6 +457,7 @@ export function ZoomLightbox({
       close={close}
       copy={copy}
       step={step}
+      bare={bare}
       actions={
         <>
           {actions}
@@ -438,7 +507,15 @@ export function ZoomLightbox({
         </>
       }
     >
-      <div ref={viewport} className="zoom-viewer" role="img" aria-label={alt} tabIndex={0}>
+      <div
+        ref={viewport}
+        className="zoom-viewer"
+        role="img"
+        aria-label={alt}
+        tabIndex={0}
+        data-fitted={fitted ? '' : undefined}
+        onContextMenu={menu}
+      >
         <img
           key={imageKey}
           ref={image}

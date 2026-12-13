@@ -1346,8 +1346,11 @@ pub fn brief_document_csp() -> &'static str {
 
 fn document_csp_for(session: &str, windows: bool, has_storage: bool, allow_images: bool) -> String {
     let origin = preview_origin_for(session, windows);
-    let connect = if has_storage {
-        format!(" connect-src {origin}{STATE_PATH};")
+    // `data:` and `blob:` hold what the page already has, so fetching one
+    // reaches no network and no file: a self-contained page reads its own
+    // embedded models and data this way.
+    let state = if has_storage {
+        format!(" {origin}{STATE_PATH}")
     } else {
         String::new()
     };
@@ -1357,7 +1360,7 @@ fn document_csp_for(session: &str, windows: bool, has_storage: bool, allow_image
         "data: blob:".to_owned()
     };
     format!(
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';{connect} img-src {img_src}; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts"
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src data: blob:{state}; img-src {img_src}; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts"
     )
 }
 
@@ -2084,7 +2087,7 @@ mod tests {
                     .unwrap();
                 assert!(csp.contains("default-src 'none'"), "{csp}");
                 assert!(csp.contains("script-src 'unsafe-inline'"), "{csp}");
-                assert!(!csp.contains("connect-src"), "{csp}");
+                assert!(csp.contains("connect-src data: blob:;"), "{csp}");
                 assert!(
                     csp.contains(&format!("img-src {expected_origin} data: blob:")),
                     "{csp}"
@@ -2265,7 +2268,9 @@ mod tests {
                     .unwrap();
                 assert!(csp.contains("script-src 'unsafe-inline'"), "{csp}");
                 assert!(
-                    csp.contains(&format!("connect-src {expected_origin}{STATE_PATH};")),
+                    csp.contains(&format!(
+                        "connect-src data: blob: {expected_origin}{STATE_PATH};"
+                    )),
                     "{csp}"
                 );
                 assert!(csp.contains("img-src data: blob:;"), "{csp}");
@@ -2408,7 +2413,7 @@ mod tests {
         let win_csp = document_csp_for(session, true, true, true);
         assert!(
             win_csp.contains(&format!(
-                "connect-src http://{}.{session}.localhost{STATE_PATH};",
+                "connect-src data: blob: http://{}.{session}.localhost{STATE_PATH};",
                 scheme()
             )),
             "{win_csp}"
@@ -2422,13 +2427,13 @@ mod tests {
         );
         assert!(!win_csp.contains("allow-same-origin"), "{win_csp}");
         assert!(
-            !document_csp_for(session, true, false, true).contains("connect-src"),
-            "unverified session must omit connect-src"
+            document_csp_for(session, true, false, true).contains("connect-src data: blob:;"),
+            "unverified session must not reach the state endpoint"
         );
         let win_brief_csp = document_csp_for(session, true, true, false);
         assert!(
             win_brief_csp.contains(&format!(
-                "connect-src http://{}.{session}.localhost{STATE_PATH};",
+                "connect-src data: blob: http://{}.{session}.localhost{STATE_PATH};",
                 scheme()
             )),
             "{win_brief_csp}"
@@ -2840,7 +2845,7 @@ mod tests {
                 .to_str()
                 .unwrap();
             assert!(
-                csp.contains(&format!("connect-src {origin}{STATE_PATH};")),
+                csp.contains(&format!("connect-src data: blob: {origin}{STATE_PATH};")),
                 "{csp}"
             );
             assert!(csp.contains("sandbox allow-scripts"), "{csp}");
@@ -2949,7 +2954,7 @@ mod tests {
             assert_eq!(res.body(), b"{}");
         }
 
-        // 3. Unverified preview omits connect-src and gets 404 on STATE_PATH.
+        // 3. Unverified preview omits the state endpoint from connect-src and gets 404 on STATE_PATH.
         let unverified = open_preview(&restarted, "<p>legacy</p>", None, None, true, None);
         assert_eq!(
             restarted

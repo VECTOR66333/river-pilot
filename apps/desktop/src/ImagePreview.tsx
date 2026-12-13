@@ -13,7 +13,7 @@ import {
   type RefObject,
 } from 'react';
 import { ActionMenu, atPointer, type MenuAction, type MenuPlace } from './ActionMenu';
-import { chordLabel, isWindows } from './keys';
+import { isWindows } from './keys';
 import {
   copyShownImage,
   copyShownText,
@@ -39,16 +39,14 @@ import { ZoomLightbox } from './ZoomLightbox';
  */
 const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp)$/i;
 
-/** What an enlarged image shows, and what its lightbox offers for it. */
+/** What an enlarged image shows, and what its menu offers for it. */
 interface Enlargeable {
   url: string;
   alt: string;
-  /** Opens the image's file in the app the system opens its type with. */
-  openFile?: () => void;
   /** Copies the image, confirming at `anchor`. */
   copy(anchor: HTMLElement | null): void;
-  /** Saves the image, confirming at `anchor`. */
-  save(anchor: HTMLElement | null): void;
+  /** What its right-click menu offers; each confirms at `anchor`. */
+  actions(anchor: HTMLElement | null): MenuAction[];
 }
 
 interface NaturalSize {
@@ -79,12 +77,12 @@ const enlargeable = new WeakMap<Element, RefObject<Enlargeable | undefined>>();
 let previewsVersion = 0;
 const previewListeners = new Set<() => void>();
 
-/** Copy image: on a preview, or in the lightbox. */
+/** Copy image, on a preview. */
 function copyClicked(copy: (anchor: HTMLElement) => void, anchor: HTMLElement) {
   copy(anchor);
 }
 
-/** Save image: on a preview, or in the lightbox. */
+/** Save image, on a preview. */
 function saveClicked(save: (anchor: HTMLElement) => void, anchor: HTMLElement) {
   save(anchor);
 }
@@ -203,8 +201,41 @@ export function ImagePreview({
   const saveName = file || alt || 'image';
   const copy = (anchor: HTMLElement | null) => url && copyShownImage(url, anchor);
   const save = (anchor: HTMLElement | null) => url && saveShownImage(url, saveName, anchor);
-  const shown: Enlargeable | undefined =
-    url && !error ? { url, alt, openFile, copy, save } : undefined;
+  const actions = (anchor: HTMLElement | null): MenuAction[] => [
+    ...(linkHref
+      ? [
+          {
+            label: 'Open link',
+            run: () => (onOpenLink ? onOpenLink(linkHref) : void openLinkDefaultBrowser(linkHref)),
+          },
+          {
+            label: 'Copy link URL',
+            run: () => void copyLinkUrl(linkHref, anchor),
+          },
+        ]
+      : []),
+    {
+      label: 'Copy image',
+      run: () => copy(anchor),
+      ...(linkHref ? { separator: true } : {}),
+    },
+    { label: 'Save image as…', run: () => save(anchor) },
+    ...(localPath
+      ? [
+          {
+            label: 'Copy path',
+            run: () => copyShownText(localPath, anchor),
+            separator: true,
+          },
+          {
+            label: isWindows() ? 'Reveal in File Explorer' : 'Reveal in Finder',
+            run: () => void revealItemInDir(localPath).catch((error: unknown) => report(error)),
+          },
+          ...(openFile ? [{ label: 'Open in default app', run: openFile }] : []),
+        ]
+      : []),
+  ];
+  const shown: Enlargeable | undefined = url && !error ? { url, alt, copy, actions } : undefined;
   const latest = useRef(shown);
   useLayoutEffect(() => {
     latest.current = shown;
@@ -220,40 +251,6 @@ export function ImagePreview({
       previewsChanged();
     };
   }, [showable]);
-  const actions: MenuAction[] = [
-    ...(linkHref
-      ? [
-          {
-            label: 'Open link',
-            run: () => (onOpenLink ? onOpenLink(linkHref) : void openLinkDefaultBrowser(linkHref)),
-          },
-          {
-            label: 'Copy link URL',
-            run: () => void copyLinkUrl(linkHref, preview.current),
-          },
-        ]
-      : []),
-    {
-      label: 'Copy image',
-      run: () => copy(preview.current),
-      ...(linkHref ? { separator: true } : {}),
-    },
-    { label: 'Save image as…', run: () => save(preview.current) },
-    ...(localPath
-      ? [
-          {
-            label: 'Copy path',
-            run: () => copyShownText(localPath, preview.current),
-            separator: true,
-          },
-          {
-            label: isWindows() ? 'Reveal in File Explorer' : 'Reveal in Finder',
-            run: () => void revealItemInDir(localPath).catch((error: unknown) => report(error)),
-          },
-          ...(openFile ? [{ label: 'Open in default app', run: openFile }] : []),
-        ]
-      : []),
-  ];
   // Its reads go on: a host that comes back brings the image back.
   if (error && fallback) return fallback;
   const thumbnail = variant === 'attachment';
@@ -384,7 +381,7 @@ export function ImagePreview({
         <ActionMenu
           at={menu}
           label="Image actions"
-          actions={actions}
+          actions={actions(menu.from.closest<HTMLElement>('.image-preview'))}
           close={() => setMenu(undefined)}
         />
       )}
@@ -396,10 +393,10 @@ export function ImagePreview({
 }
 
 /**
- * The enlarged image of the preview at `anchor`, which zooms and pans. The
- * arrow keys and the header's arrows step through the other images of its
- * series in the same lightbox, like a chat app's media viewer; each starts
- * fitted.
+ * The enlarged image of the preview at `anchor`: the image alone, which zooms
+ * and pans, with what can be done with it in its right-click menu. The arrow
+ * keys step through the other images of its series in the same lightbox, like
+ * a chat app's media viewer; each starts fitted.
  */
 function ImageLightbox({
   opened,
@@ -411,11 +408,11 @@ function ImageLightbox({
   anchor: RefObject<Element | null>;
   close(): void;
 }) {
-  // Renders again as previews come and go, so the count and arrows stay current.
+  // Renders again as previews come and go, so the arrow keys follow the series.
   useSyncExternalStore(subscribePreviews, () => previewsVersion);
   const opener = anchor.current!;
   const [{ preview, steps }, setShown] = useState({ preview: opener, steps: 0 });
-  const copyButton = useRef<HTMLButtonElement>(null);
+  const [menu, setMenu] = useState<MenuPlace & { from: HTMLElement }>();
   const series = seriesOf(opener);
   const index = series.indexOf(preview);
   const image = preview === opener ? opened : enlargeable.get(preview)?.current;
@@ -425,89 +422,49 @@ function ImageLightbox({
     if (gone) close();
   }, [gone, close]);
   if (!image) return null;
-  const { url, alt, openFile, copy, save } = image;
-  const count = series.length;
+  const { url, alt, copy, actions } = image;
   const step = (by: -1 | 1) => {
     const next = series[index + by];
     if (!next) return;
     setShown({ preview: next, steps: steps + 1 });
   };
+  const browse: MenuAction[] = [
+    ...(series[index - 1]
+      ? [{ label: 'Previous image', shortcut: '←', separator: true, run: () => step(-1) }]
+      : []),
+    ...(series[index + 1]
+      ? [{ label: 'Next image', shortcut: '→', separator: index === 0, run: () => step(1) }]
+      : []),
+  ];
   return (
-    <ZoomLightbox
-      className="image-lightbox"
-      label={alt || 'Image preview'}
-      closeLabel="Close image preview"
-      anchor={anchor}
-      src={url}
-      imageKey={steps}
-      fitLimit={1}
-      alt={alt || 'Image'}
-      close={close}
-      copy={() => copy(copyButton.current)}
-      step={count > 1 ? step : undefined}
-      actions={
-        <>
-          {count > 1 && (
-            <div className="lightbox-steps" role="group" aria-label="Browse images">
-              <button
-                type="button"
-                aria-label="Previous image"
-                title="Previous image (←)"
-                disabled={index <= 0}
-                onClick={() => {
-                  step(-1);
-                }}
-              >
-                ‹
-              </button>
-              <output>
-                {index + 1} of {count}
-              </output>
-              <button
-                type="button"
-                aria-label="Next image"
-                title="Next image (→)"
-                disabled={index === count - 1}
-                onClick={() => {
-                  step(1);
-                }}
-              >
-                ›
-              </button>
-            </div>
-          )}
-          <button
-            ref={copyButton}
-            type="button"
-            className="lightbox-action"
-            title={`Copy image (${chordLabel('cmd+c')})`}
-            onClick={(event) => copyClicked(copy, event.currentTarget)}
-          >
-            <CopyIcon size={13} />
-            Copy
-          </button>
-          <button
-            type="button"
-            className="lightbox-action"
-            title="Save image"
-            onClick={(event) => saveClicked(save, event.currentTarget)}
-          >
-            <SaveIcon size={13} />
-            Save…
-          </button>
-          {openFile && (
-            <button
-              type="button"
-              title="Open in its default app"
-              onClick={() => {
-                openFile();
-              }}
-            >
-              Open file
-            </button>
-          )}
-        </>
-      }
-    />
+    <>
+      <ZoomLightbox
+        className="image-lightbox"
+        label={alt || 'Image preview'}
+        anchor={anchor}
+        src={url}
+        imageKey={steps}
+        fitLimit={1}
+        alt={alt || 'Image'}
+        close={close}
+        copy={() => copy(document.querySelector<HTMLElement>('.image-lightbox .zoom-viewer img'))}
+        step={series.length > 1 ? step : undefined}
+        menu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const from = event.currentTarget;
+          setMenu({ x: event.clientX, y: event.clientY, from });
+        }}
+      />
+      {menu && (
+        <ActionMenu
+          at={menu}
+          label="Image actions"
+          className="content-context-menu"
+          actions={[...actions(menu.from.querySelector('img')), ...browse]}
+          close={() => setMenu(undefined)}
+        />
+      )}
+    </>
   );
 }

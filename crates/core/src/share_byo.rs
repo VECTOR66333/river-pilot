@@ -30,6 +30,10 @@ pub const FILE: &str = "share-providers.toml";
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Keeps `share-{8hex}-{id}` inside the 64-char secret-account budget (`64 - 15 = 49`).
 pub const MAX_PROVIDER_ID_LEN: usize = 49;
+/// Bounded timeout for lightweight `HEAD <base>/shares` connection probes.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+pub(crate) const PROBE_TIMEOUT_CAP: Duration = HTTP_REQUEST_TIMEOUT;
 /// Serializes in-process writes; cross-process writes are atomic last-writer-wins.
 static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 fn default_auth_header() -> String {
@@ -42,6 +46,9 @@ pub(crate) fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 fn scrub_reqwest(err: reqwest::Error) -> String {
+    if err.is_timeout() {
+        return "request timed out".into();
+    }
     crate::credentials::scrub(&err.without_url().to_string())
 }
 fn redact_err(err: &anyhow::Error, needles: &[&str]) -> String {
@@ -292,6 +299,12 @@ impl ShareProvidersFile {
         let text = toml::to_string_pretty(&root)?;
         crate::private_file::write(path, text.as_bytes(), "share providers config")
     }
+    fn find_http(&self, id: &str) -> Option<&HttpProviderConfig> {
+        self.entries.iter().find_map(|e| match e {
+            ProviderEntry::Http(c) if c.id == id => Some(c),
+            _ => None,
+        })
+    }
     fn http_pos(&self, id: &str) -> Result<Option<usize>> {
         let entries = &self.entries;
         let pos = entries.iter().position(|e| e.id().as_deref() == Some(id));
@@ -357,7 +370,7 @@ pub fn read_secret(
     let acct = secret_account(config_path, &normalize_id(&config.id)?);
     let Some(raw) = secrets
         .read_optional(&acct)
-        .map_err(|err| anyhow!("Read share secret: {}", redact_err(&err, &[])))?
+        .map_err(|_| anyhow!("Failed to read share secret"))?
     else {
         return Ok(None);
     };
@@ -423,6 +436,7 @@ fn save_provider_inner(
     with_store: WithStore<'_>,
     mut config: HttpProviderConfig,
     secret: Option<&str>,
+    create_only: bool,
     mut coord: Option<(&ByoState, &mut Option<String>)>,
 ) -> Result<HttpProviderConfig> {
     config.validate_and_normalize()?;
@@ -432,8 +446,13 @@ fn save_provider_inner(
     let path = ShareProvidersFile::path_beside(config_path);
     let acct = secret_account(config_path, &id);
     let mut file = ShareProvidersFile::load_from(&path)?;
+    let pos = file.http_pos(&id)?;
+    ensure!(
+        !(create_only && pos.is_some()),
+        "Share provider {id:?} already exists; choose a new ID or edit the existing destination"
+    );
     let mut url_changed = false;
-    let guard_action = if let Some(idx) = file.http_pos(&id)? {
+    let guard_action = if let Some(idx) = pos {
         if let ProviderEntry::Http(existing) = &file.entries[idx] {
             url_changed = canonical_dest(existing)? != config.url;
             for (k, v) in &existing.extra {
@@ -495,7 +514,15 @@ pub fn save_provider(
     config: HttpProviderConfig,
     secret: Option<&str>,
 ) -> Result<HttpProviderConfig> {
-    save_provider_inner(config_path, secrets, &with_store, config, secret, None)
+    save_provider_inner(
+        config_path,
+        secrets,
+        &with_store,
+        config,
+        secret,
+        false,
+        None,
+    )
 }
 fn delete_provider_inner(
     config_path: &Path,
@@ -516,7 +543,7 @@ fn delete_provider_inner(
     with_store(&mut |s| ensure_no_outstanding_shares(s, &norm, ShareProviderAction::Delete))?;
     let prev_secret = secrets
         .read_optional(&acct)
-        .map_err(|e| anyhow!("Read share secret: {}", redact_err(&e, &[])))?
+        .map_err(|_| anyhow!("Failed to read share secret"))?
         .map(Zeroizing::new);
     secrets
         .delete(&acct)
@@ -703,28 +730,35 @@ impl HttpByoShareProvider {
         Url::parse(&url).context("Invalid endpoint URL")
     }
 
+    async fn resolve_token(&self, secret: Option<&str>) -> Result<Option<Zeroizing<String>>> {
+        if let Some(tok) = non_empty(secret) {
+            return Ok(Some(Zeroizing::new(tok.to_owned())));
+        }
+        let (s, p, c) = (
+            self.secrets.clone(),
+            self.config_path.clone(),
+            self.config.clone(),
+        );
+        tokio::task::spawn_blocking(move || read_secret(s.as_ref(), &p, &c)).await?
+    }
+
+    fn build_req(&self, m: Method, url: Url, tok: Option<&str>) -> Result<RequestBuilder> {
+        let mut req = self.client.request(m, url).timeout(self.timeout);
+        if let Some(tok) = tok {
+            let name = HeaderName::from_bytes(self.config.auth_header.as_bytes())?;
+            req = req.header(name, build_auth_value(&self.config.auth_scheme, tok)?);
+        }
+        Ok(req)
+    }
+
     pub(crate) async fn prepare(
         &self,
         method: Method,
         url: Url,
         secret_override: Option<&str>,
     ) -> Result<RequestBuilder> {
-        let token = match non_empty(secret_override) {
-            Some(tok) => Some(Zeroizing::new(tok.to_owned())),
-            None => {
-                let secrets = self.secrets.clone();
-                let path = self.config_path.clone();
-                let config = self.config.clone();
-                let task = move || read_secret(secrets.as_ref(), &path, &config);
-                tokio::task::spawn_blocking(task).await??
-            }
-        };
-        let mut req = self.client.request(method, url).timeout(self.timeout);
-        if let Some(tok) = token {
-            let name = HeaderName::from_bytes(self.config.auth_header.as_bytes())?;
-            req = req.header(name, build_auth_value(&self.config.auth_scheme, &tok)?);
-        }
-        Ok(req)
+        let tok = self.resolve_token(secret_override).await?;
+        self.build_req(method, url, tok.as_deref().map(String::as_str))
     }
 
     async fn send(&self, req: RequestBuilder, op: &str) -> Result<Response> {
@@ -836,18 +870,29 @@ impl HttpByoShareProvider {
         })
     }
 
+    /// Sends `HEAD <base>/shares` with an already-resolved optional secret and returns its status.
+    /// Accepts `2xx` or `405 Method Not Allowed` (for minimal write-only BYO servers that omit `HEAD`).
+    pub(crate) async fn probe_with_secret(&self, token: Option<Zeroizing<String>>) -> Result<u16> {
+        let tok = token.as_deref().map(String::as_str);
+        let req = self
+            .build_req(Method::HEAD, self.endpoint_url(&["shares"])?, tok)?
+            .timeout(self.timeout.min(HTTP_REQUEST_TIMEOUT));
+        let resp = self
+            .send(req, "Probe")
+            .await
+            .map_err(|e| anyhow!("{}", redact_err(&e, &[tok.unwrap_or("")])))?;
+        match resp.status().as_u16() {
+            s @ (200..=299 | 405) => Ok(s),
+            s @ (401 | 403) => bail!("Endpoint rejected credentials (HTTP {s})"),
+            s => bail!("Share endpoint returned HTTP {s}"),
+        }
+    }
+
     /// Lightweight `HEAD <base>/shares` probe to verify endpoint reachability and auth.
     pub async fn test_connection(&self, secret: Option<&str>) -> Result<String> {
-        let url = self.endpoint_url(&["shares"])?;
-        let limit = self.timeout.min(Duration::from_secs(15));
-        let req = self.prepare(Method::HEAD, url, secret).await?;
-        let resp = self.send(req.timeout(limit), "Probe").await?;
-        let code = resp.status().as_u16();
-        match code {
-            200..=299 | 405 => Ok(format!("Connected to {}", self.config.label)),
-            401 | 403 => bail!("Endpoint rejected credentials (HTTP {code})"),
-            _ => bail!("Share endpoint returned HTTP {code}"),
-        }
+        self.probe_with_secret(self.resolve_token(secret).await?)
+            .await?;
+        Ok(format!("Connected to {}", self.config.label))
     }
 }
 
@@ -961,6 +1006,8 @@ pub(crate) struct ByoState {
     cache: parking_lot::Mutex<ByoCache>,
     #[cfg(test)]
     storage: parking_lot::Mutex<Option<(PathBuf, Arc<dyn Secrets>)>>,
+    #[cfg(test)]
+    pub(crate) probe_timeout: parking_lot::Mutex<Option<Duration>>,
 }
 impl ByoState {
     pub(crate) fn snapshot_generations(&self) -> HashMap<String, u64> {
@@ -1127,9 +1174,20 @@ impl HttpProviderInput {
     }
 }
 #[derive(Deserialize)]
+struct TestInput {
+    id: Option<String>,
+    config: Option<HttpProviderInput>,
+    secret: Option<String>,
+}
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum ByoWorkflowInput {
     List,
+    Create {
+        config: HttpProviderInput,
+        #[serde(default)]
+        secret: Option<String>,
+    },
     Save {
         config: HttpProviderInput,
         secret: Option<String>,
@@ -1137,6 +1195,7 @@ enum ByoWorkflowInput {
     Delete {
         id: String,
     },
+    Test(TestInput),
 }
 fn list_views(p: &Path, secrets: &dyn Secrets) -> Result<Vec<ByoProviderView>> {
     let file = ShareProvidersFile::load_from(&ShareProvidersFile::path_beside(p))?;
@@ -1164,23 +1223,74 @@ fn list_views(p: &Path, secrets: &dyn Secrets) -> Result<Vec<ByoProviderView>> {
     }
     Ok(out)
 }
+fn resolve_test(
+    p: &Path,
+    sec: &dyn Secrets,
+    req: TestInput,
+) -> Result<(HttpProviderConfig, Option<Zeroizing<String>>)> {
+    let load = || ShareProvidersFile::load_from(&ShareProvidersFile::path_beside(p));
+    match (req.id, req.config, req.secret.map(Zeroizing::new)) {
+        (Some(id), None, None) => {
+            let norm = normalize_id(&id)?;
+            ensure_not_reserved(&norm)?;
+            let cfg = load()?
+                .find_http(&norm)
+                .cloned()
+                .ok_or_else(|| anyhow!("Unknown share provider {norm:?}"))?;
+            let tok = read_secret(sec, p, &cfg)?;
+            Ok((cfg, tok))
+        }
+        (None, Some(input), secret) => {
+            let mut cfg = input.into_config();
+            cfg.validate_and_normalize()?;
+            ensure_not_reserved(&cfg.id)?;
+            let tok = match secret {
+                Some(s) => non_empty(Some(&s)).map(|t| Zeroizing::new(t.to_owned())),
+                None if load()?
+                    .find_http(&cfg.id)
+                    .is_some_and(|e| canonical_dest(e).is_ok_and(|d| d == cfg.url)) =>
+                {
+                    read_secret(sec, p, &cfg)?
+                }
+                None => None,
+            };
+            Ok((cfg, tok))
+        }
+        _ => bail!("Invalid share_byo request payload"),
+    }
+}
 /// Local-user-only workflow handler for the generic `share_byo` operation.
 pub(crate) async fn handle_workflow(core: &Core, input: Value) -> Result<Value> {
     let req: ByoWorkflowInput =
         serde_json::from_value(input).map_err(|_| anyhow!("Invalid share_byo request payload"))?;
     let (path, sec) = storage(core);
+    if let ByoWorkflowInput::Test(t) = req {
+        let (p2, s2) = (path.clone(), sec.clone());
+        let (cfg, tok) =
+            tokio::task::spawn_blocking(move || resolve_test(&p2, s2.as_ref(), t)).await??;
+        let provider = HttpByoShareProvider::new(cfg, path, sec)?;
+        #[cfg(test)]
+        let provider = match *core.state.shares.byo.probe_timeout.lock() {
+            Some(t) => provider.with_timeout(t),
+            None => provider,
+        };
+        return Ok(json!({ "ok": true, "status": provider.probe_with_secret(tok).await? }));
+    }
     let bg = core.clone();
     let (res, changed) = tokio::task::spawn_blocking(move || {
         let mut changed = None;
         let with = |cb: &mut dyn FnMut(&Store) -> Result<()>| cb(&bg.state.store.lock());
+        let is_create = matches!(req, ByoWorkflowInput::Create { .. });
         let res: Result<Value> = (|| match req {
             ByoWorkflowInput::List => Ok(json!({ "providers": list_views(&path, sec.as_ref())? })),
-            ByoWorkflowInput::Save { config, secret } => {
+            ByoWorkflowInput::Create { config, secret }
+            | ByoWorkflowInput::Save { config, secret } => {
                 let tok = secret.map(Zeroizing::new);
                 let raw = tok.as_deref().map(String::as_str);
                 let c = Some((&bg.state.shares.byo, &mut changed));
                 let cfg = config.into_config();
-                let saved = save_provider_inner(&path, sec.as_ref(), &with, cfg, raw, c)?;
+                let saved =
+                    save_provider_inner(&path, sec.as_ref(), &with, cfg, raw, is_create, c)?;
                 let views = list_views(&path, sec.as_ref())?;
                 let v = views.iter().find(|x| x.id == saved.id).context("Missing")?;
                 Ok(json!({ "provider": v, "providers": views }))
@@ -1193,6 +1303,7 @@ pub(crate) async fn handle_workflow(core: &Core, input: Value) -> Result<Value> 
                 }
                 Ok(json!({ "deleted": norm, "providers": list_views(&path, sec.as_ref())? }))
             }
+            ByoWorkflowInput::Test { .. } => unreachable!(),
         })();
         (res, changed)
     })

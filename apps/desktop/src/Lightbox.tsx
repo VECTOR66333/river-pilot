@@ -3,13 +3,20 @@ import { createPortal } from 'react-dom';
 import { claimEscape } from './hooks';
 import { imeKey } from './keys';
 
+/** Whether `target` is in an open menu, which takes the arrow keys itself. */
+export function inMenu(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('[role="menu"]') !== null;
+}
+
 /** Space kept between a lightbox and the edges of the pane it covers. */
 const INSET = 12;
 
 /**
  * A modal for content that outgrows its place in the transcript. It covers
  * the pane (`data-lightbox-scope`) that holds its anchor, or the window when
- * no pane holds it.
+ * no pane holds it. With `bare` it has no frame or header, only its content,
+ * centered in the window whatever pane it came from: a click beside it or
+ * Escape closes it.
  */
 export function Lightbox({
   className,
@@ -20,11 +27,13 @@ export function Lightbox({
   children,
   copy,
   step,
+  bare = false,
   close,
 }: {
   className: string;
   label: string;
-  closeLabel: string;
+  /** Names the header's close button; a `bare` lightbox has none. */
+  closeLabel?: string;
   anchor: RefObject<Element | null>;
   actions?: ReactNode;
   children: ReactNode;
@@ -32,6 +41,8 @@ export function Lightbox({
   copy?: () => void;
   /** Shows the previous (-1) or next (1) of a series, on the Left and Right arrow keys. */
   step?: (by: -1 | 1) => void;
+  /** No frame or header. What it shows closes it on a click beside that. */
+  bare?: boolean;
   close(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -43,7 +54,7 @@ export function Lightbox({
     const element = dialog.current!;
     const scope = anchor.current?.closest('[data-lightbox-scope]');
     if (!scope) return;
-    element.dataset.bounded = '';
+    if (!bare) element.dataset.bounded = '';
     // The pane can move without resizing (mirrored layout, swapped split) or
     // be hidden, so follow its box every frame while the lightbox is open.
     let shown = '';
@@ -54,6 +65,10 @@ export function Lightbox({
         // The pane was hidden: a modal with nothing to show would only
         // block the window.
         closeRef.current();
+        return;
+      }
+      if (bare) {
+        frame = requestAnimationFrame(place);
         return;
       }
       const next = [
@@ -77,7 +92,7 @@ export function Lightbox({
     };
     place();
     return () => cancelAnimationFrame(frame);
-  }, [anchor]);
+  }, [anchor, bare]);
   useEffect(() => {
     const element = dialog.current!;
     const previous = document.activeElement;
@@ -109,7 +124,8 @@ export function Lightbox({
         step &&
         !e.defaultPrevented &&
         (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
-        !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || imeKey(e))
+        !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || imeKey(e)) &&
+        !inMenu(e.target)
       ) {
         e.preventDefault();
         step(e.key === 'ArrowLeft' ? -1 : 1);
@@ -125,27 +141,30 @@ export function Lightbox({
       aria-label={label}
       // A lightbox opened from inside this one stays inside it.
       data-lightbox-scope=""
+      data-bare={bare ? '' : undefined}
       onCancel={(event) => {
         event.preventDefault();
         close();
       }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) close();
+        if (!bare && event.target === event.currentTarget) close();
       }}
     >
-      <header>
-        <span>{label}</span>
-        {actions}
-        <button
-          type="button"
-          aria-label={closeLabel}
-          onClick={() => {
-            close();
-          }}
-        >
-          ✕
-        </button>
-      </header>
+      {!bare && (
+        <header>
+          <span>{label}</span>
+          {actions}
+          <button
+            type="button"
+            aria-label={closeLabel}
+            onClick={() => {
+              close();
+            }}
+          >
+            ✕
+          </button>
+        </header>
+      )}
       {children}
     </dialog>,
     document.body,

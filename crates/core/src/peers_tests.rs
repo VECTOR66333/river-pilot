@@ -7459,6 +7459,111 @@ while IFS= read -r next; do :; done
     Ok(())
 }
 
+/// A warp made from the sidebar of a linked host's thread is made on that
+/// host, with the thread in it, in one step: the hub's answer is the
+/// owner's warp, and the hub takes it in as it replicates. Nothing waits on
+/// the hub's own warp reaching the owner first.
+#[tokio::test]
+async fn a_warp_of_a_linked_hosts_thread_is_made_on_that_host() -> Result<()> {
+    let pair = linked(&[SNAPSHOT_SINCE])?;
+    let remote = thread(&pair.owner, "Remote")?;
+    link_up(&pair).await?;
+
+    let made = crate::action::dispatch(
+        &pair.hub,
+        Actor::User,
+        crate::action::Action::CreateWarp {
+            name: "Runtime Alignment".into(),
+            threads: vec![remote.clone()],
+            color: Some(11),
+        },
+    )
+    .await?;
+    let warp: crate::warps::Warp = serde_json::from_value(made)?;
+    assert_eq!((warp.name.as_str(), warp.color), ("Runtime Alignment", 11));
+    {
+        let owner = pair.owner.state.store.lock();
+        assert_eq!(owner.warp(&warp.id)?, warp);
+        assert_eq!(
+            owner.thread(&remote)?.warp.as_deref(),
+            Some(warp.id.as_str())
+        );
+    }
+    assert!(
+        pair.hub.state.store.lock().warps()?.is_empty(),
+        "the hub writes no warp of its own"
+    );
+
+    link_up(&pair).await?;
+    let hub = pair.hub.state.store.lock();
+    assert_eq!(hub.warp(&warp.id)?, warp);
+    assert_eq!(hub.thread(&remote)?.warp.as_deref(), Some(warp.id.as_str()));
+    Ok(())
+}
+
+/// A warp of the hub's own thread is made on the hub with the thread in it.
+/// One of threads on more than one host, or of a linked host's thread while
+/// that host is offline, is refused, and no host is left an empty warp.
+#[tokio::test]
+async fn a_warp_that_no_one_host_can_make_is_refused_and_nothing_is_written() -> Result<()> {
+    let pair = linked(&[SNAPSHOT_SINCE])?;
+    let remote = thread(&pair.owner, "Remote")?;
+    let local = thread(&pair.hub, "Local")?;
+    link_up(&pair).await?;
+
+    let error = crate::action::dispatch(
+        &pair.hub,
+        Actor::User,
+        crate::action::Action::CreateWarp {
+            name: "Mixed".into(),
+            threads: vec![local.clone(), remote.clone()],
+            color: None,
+        },
+    )
+    .await
+    .expect_err("threads on two hosts make no warp");
+    assert!(
+        format!("{error:#}").contains("different hosts"),
+        "{error:#}"
+    );
+
+    pair.link.offline.store(true, Ordering::Relaxed);
+    crate::action::dispatch(
+        &pair.hub,
+        Actor::User,
+        crate::action::Action::CreateWarp {
+            name: "Offline".into(),
+            threads: vec![remote.clone()],
+            color: None,
+        },
+    )
+    .await
+    .expect_err("an offline owner makes no warp");
+
+    for core in [&pair.hub, &pair.owner] {
+        let store = core.state.store.lock();
+        assert!(store.warps()?.is_empty(), "no warp was left behind");
+        assert_eq!(store.thread(&remote)?.warp, None);
+    }
+    assert_eq!(pair.hub.state.store.lock().thread(&local)?.warp, None);
+
+    let made = crate::action::dispatch(
+        &pair.hub,
+        Actor::User,
+        crate::action::Action::CreateWarp {
+            name: "Local".into(),
+            threads: vec![local.clone()],
+            color: None,
+        },
+    )
+    .await?;
+    let warp: crate::warps::Warp = serde_json::from_value(made)?;
+    let hub = pair.hub.state.store.lock();
+    assert_eq!(hub.warp(&warp.id)?, warp);
+    assert_eq!(hub.thread(&local)?.warp.as_deref(), Some(warp.id.as_str()));
+    Ok(())
+}
+
 /// Moving a shared daemon's thread into a personal warp is refused before
 /// anything is asked of that daemon: no `AssignWarp` reaches it, though the
 /// store would refuse the move after it too.

@@ -310,6 +310,10 @@
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   backdrop-filter: blur(28px) saturate(180%);
 }
+/* Over a picture of any colour, a menu and a toast are solid: they must stay readable. */
+:root[data-glass] .lightbox[data-bare] :is(.context-menu, .toast) {
+  background: var(--surface);
+}
 :root[data-glass] .modal {
   border-color: color-mix(in srgb, var(--text) 14%, transparent);
   background: color-mix(in srgb, var(--surface) 84%, transparent);

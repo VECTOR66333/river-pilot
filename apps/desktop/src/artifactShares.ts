@@ -28,7 +28,24 @@ export interface SharesChangedPayload {
   host: string;
   threadId?: string | null;
   shareId?: string;
+  providerId?: string;
 }
+
+export interface ByoHttpProviderConfig {
+  id: string;
+  label: string;
+  url: string;
+  authHeader?: string;
+  authScheme?: string;
+  authGated?: boolean;
+  audienceLabel?: string | null;
+}
+
+export type ByoHttpProviderView = Required<ByoHttpProviderConfig> & {
+  kind: 'http';
+  effectiveAudienceLabel: string;
+  hasSecret: boolean;
+};
 
 export interface ListArtifactSharesInput {
   threadId?: string;
@@ -125,6 +142,7 @@ const MAX_CACHE_ENTRIES = 500;
 
 let storeVersion = 0;
 const listeners = new Set<() => void>();
+const byoProviderListeners = new Set<(providerId?: string) => void>();
 
 const providersByHost = new Map<string, ProviderCacheEntry>();
 const providerFetchSeq = new Map<string, number>();
@@ -146,20 +164,25 @@ let activeAllSharesCount = 0;
 
 let unlisteners: Promise<UnlistenFn>[] | null = null;
 let eventEpoch = 0;
+let providerEventSeq = 0;
 
 function bump() {
   storeVersion += 1;
   for (const listener of listeners) listener();
 }
 
-function subscribeStore(listener: () => void) {
-  listeners.add(listener);
-  if (listeners.size === 1) attachEvents();
+function subscribeSet<T>(set: Set<T>, fn: T) {
+  set.add(fn);
+  if (listeners.size + byoProviderListeners.size === 1) attachEvents();
   return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0) detachEvents();
+    set.delete(fn);
+    if (listeners.size + byoProviderListeners.size === 0) detachEvents();
   };
 }
+const subscribeStore = (listener: () => void) => subscribeSet(listeners, listener);
+/** Subscribes to cross-window BYO provider changes without activating share-provider polling. */
+export const subscribeShareProviderChanges = (onChange: (providerId?: string) => void) =>
+  subscribeSet(byoProviderListeners, onChange);
 
 function getVersion(): number {
   return storeVersion;
@@ -276,27 +299,12 @@ function attachEvents() {
     }
   };
   unlisteners = [
-    safeListen<SharesChangedPayload>(SHARES_CHANGED_EVENT, (payload) => {
-      handleSharesChangedEvent(payload);
-    }),
-    safeListen<unknown>('river-pilot-sign-in', () => {
-      for (const [hostKey, entry] of activeProviderHosts) {
-        if (entry.count > 0) {
-          void refreshShareProviders(hostKey || undefined, entry.threadId).catch((error) =>
-            reportUnscoped(error),
-          );
-        }
-      }
-    }),
+    safeListen<SharesChangedPayload>(SHARES_CHANGED_EVENT, handleSharesChangedEvent),
+    safeListen<unknown>('river-pilot-sign-in', () => refreshActiveProviders(false)),
     safeListen<unknown>('river-pilot-resync', () => {
-      for (const [hostKey, entry] of activeProviderHosts) {
-        if (entry.count > 0) {
-          void refreshShareProviders(hostKey || undefined, entry.threadId).catch((error) =>
-            reportUnscoped(error),
-          );
-        }
-      }
+      refreshActiveProviders(false);
       refreshAllActiveShareQueries();
+      for (const cb of byoProviderListeners) cb(undefined);
     }),
   ];
 }
@@ -317,7 +325,23 @@ function detachEvents() {
   }
 }
 
+function refreshActiveProviders(localOnly: boolean, changedHost?: string, forceDefault = false) {
+  let hitDefault = false;
+  for (const [hostKey, entry] of activeProviderHosts) {
+    if (entry.count <= 0) continue;
+    if (localOnly && hostKey && hostKey !== changedHost && !isLocalShareHost(hostKey)) continue;
+    if (!hostKey) hitDefault = true;
+    void refreshShareProviders(hostKey || undefined, entry.threadId).catch(reportUnscoped);
+  }
+  if (forceDefault && !hitDefault) void refreshShareProviders(undefined, '').catch(reportUnscoped);
+}
+
 function handleSharesChangedEvent(payload: SharesChangedPayload | undefined) {
+  if (payload?.providerId) {
+    providerEventSeq += 1;
+    if (activeProviderHosts.size > 0) refreshActiveProviders(true, payload.host, true);
+    for (const cb of byoProviderListeners) cb(payload.providerId);
+  }
   if (activeAllSharesCount > 0 && isLocalShareHost(payload?.host)) {
     void refreshAllArtifactShares().catch((error) => reportUnscoped(error));
   }
@@ -468,6 +492,34 @@ function enqueueShareMutation<T>(id: string, work: () => Promise<T>): Promise<T>
   });
   return result;
 }
+
+type ByoResp = { provider?: ByoHttpProviderView; providers?: ByoHttpProviderView[] };
+const byo = <T = ByoResp>(input: object) => runWorkflow<T>('', 'share_byo', input);
+const byoMutate = async (input: object) => {
+  const seq = providerEventSeq;
+  const res = await byo(input);
+  if (providerEventSeq === seq && activeProviderHosts.size > 0) refreshActiveProviders(true);
+  return { provider: res.provider, providers: res.providers ?? [] };
+};
+export const listByoShareProviders = async () => (await byo({ action: 'list' })).providers ?? [];
+export async function saveByoShareProvider(
+  config: ByoHttpProviderConfig,
+  secret?: string | null,
+  createOnly?: boolean,
+) {
+  const res = await byoMutate({
+    action: createOnly ? 'create' : 'save',
+    config,
+    ...(secret !== undefined && { secret }),
+  });
+  if (!res.provider) throw new Error('Share provider save response omitted provider');
+  return { provider: res.provider, providers: res.providers };
+}
+export const deleteByoShareProvider = async (id: string) =>
+  (await byoMutate({ action: 'delete', id })).providers;
+export const testByoShareProvider = (
+  input: { id: string } | { config: ByoHttpProviderConfig; secret?: string | null },
+) => byo<{ ok: true; status: number }>({ action: 'test', ...input });
 
 /** Fetches available sharing providers from the daemon for `threadId` (or the local host). */
 export async function listShareProviders(threadId = ''): Promise<ShareProviderInfo[]> {
@@ -973,6 +1025,7 @@ export function useAllArtifactShares(enabled: boolean): {
 export function resetArtifactSharesForTest() {
   detachEvents();
   listeners.clear();
+  byoProviderListeners.clear();
   providersByHost.clear();
   providerFetchSeq.clear();
   sharesById.clear();
@@ -988,4 +1041,5 @@ export function resetArtifactSharesForTest() {
   activeTargetQueries.clear();
   activeAllSharesCount = 0;
   storeVersion = 0;
+  providerEventSeq = 0;
 }

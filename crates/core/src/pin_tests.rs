@@ -333,18 +333,20 @@ async fn a_warp_of_a_linked_hosts_pinned_thread_is_never_made() -> Result<()> {
     };
     let core = core(root.path())?;
     let warps = core.state.store.lock().warps()?.len();
-    assert_pinned(
-        dispatch(
-            &core,
-            Actor::User,
-            Action::CreateWarp {
-                name: "New".into(),
-                color: None,
-                threads: vec![ordinary.clone(), replica.clone()],
-            },
-        )
-        .await,
-        "making a warp of a linked host's pinned thread",
+    let error = dispatch(
+        &core,
+        Actor::User,
+        Action::CreateWarp {
+            name: "New".into(),
+            color: None,
+            threads: vec![ordinary.clone(), replica.clone()],
+        },
+    )
+    .await
+    .expect_err("making a warp of a linked host's pinned thread");
+    assert!(
+        format!("{error:#}").contains("different hosts"),
+        "{error:#}"
     );
     assert_eq!(core.state.store.lock().warps()?.len(), warps);
     assert_eq!(core.state.store.lock().thread(&ordinary)?.warp, None);

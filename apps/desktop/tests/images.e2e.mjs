@@ -154,7 +154,7 @@ async function nativeLinuxInput(view, viewUntil) {
     );
   };
 
-  await $('.image-lightbox [aria-label="Actual size"]').click();
+  await browser.keys('1');
   const actual = await viewUntil((shown) => shown.percent === 100 && !shown.fitted);
   const middle = await point(1 / 2);
   const notch = await turn({ dy: 1, smooth: false, ctrl: false, ...middle });
@@ -414,20 +414,18 @@ describe('Image previews', () => {
       const dialog = document.querySelector('.image-lightbox');
       const inline = document.querySelector('#message-png-preview .image-thumbnail img');
       const image = dialog.querySelector('img');
-      const pane = inline.closest('.thread-pane').getBoundingClientRect();
-      const box = dialog.getBoundingClientRect();
+      const box = image.getBoundingClientRect();
+      const centered = (start, end, size) => Math.abs((start + end) / 2 - size / 2) <= 1;
       return {
         modal: dialog.matches(':modal'),
         focused: dialog.contains(document.activeElement),
         larger: image.clientHeight > inline.clientHeight,
-        insidePane:
-          box.left >= pane.left &&
-          box.right <= pane.right &&
-          box.top >= pane.top &&
-          box.bottom <= pane.bottom,
+        centeredInWindow:
+          centered(box.left, box.right, window.innerWidth) &&
+          centered(box.top, box.bottom, window.innerHeight),
       };
     });
-    assert.deepEqual(modal, { modal: true, focused: true, larger: true, insidePane: true });
+    assert.deepEqual(modal, { modal: true, focused: true, larger: true, centeredInWindow: true });
     // It opens fitted, then zooms around the pointer and pans, laid out at the scale it reads.
     const view = () =>
       browser.execute(() => {
@@ -436,8 +434,8 @@ describe('Image previews', () => {
         const image = viewer.querySelector('img');
         return {
           placed: image.hasAttribute('data-placed'),
-          percent: Number.parseInt(dialog.querySelector('.zoom-percent').textContent, 10),
-          fitted: dialog.querySelector('[title^="Fit"]').getAttribute('aria-pressed') === 'true',
+          percent: Math.round((parseFloat(image.style.width) / image.naturalWidth) * 100),
+          fitted: viewer.hasAttribute('data-fitted'),
           viewer: viewer.getBoundingClientRect().toJSON(),
           image: image.getBoundingClientRect().toJSON(),
           naturalWidth: image.naturalWidth,
@@ -461,7 +459,7 @@ describe('Image previews', () => {
     assert.ok(fitted.image.width <= fitted.viewer.width + 1);
     assert.ok(fitted.image.height <= fitted.viewer.height + 1);
     assert.ok(fitted.percent < 100, 'the 1254 px image was expected to be larger than its pane');
-    await $('.image-lightbox [aria-label="Actual size"]').click();
+    await browser.keys('1');
     const actual = await viewUntil((shown) => shown.percent === 100 && !shown.fitted);
     // The WebKit driver sends no wheel, so the events are made here, as WKWebView
     // reports them: a turn of a mouse wheel is a fraction of a 40 px line, a
@@ -516,7 +514,7 @@ describe('Image previews', () => {
       'Ctrl and the wheel did not zoom around the pointer',
     );
     if (process.platform === 'linux') await nativeLinuxInput(view, viewUntil);
-    await $('.image-lightbox [title^="Fit"]').click();
+    await browser.keys('0');
     const again = await viewUntil((shown) => shown.fitted);
     assert.equal(again.percent, fitted.percent);
     assert.ok(actual.image.width > again.image.width);
@@ -524,7 +522,33 @@ describe('Image previews', () => {
     // Copy draws the shown image at its own size; Save writes the file's own bytes.
     // Under test both stay in memory: no clipboard or dialog is touched.
     const { size } = await stat(join(cwd, 'screenshots', 'preview.png'));
-    await $('.image-lightbox').$('button=Copy').click();
+    // What can be done with it is in its right-click menu.
+    const openMenu = async () => {
+      // The WebKit driver's secondary click opens no context menu, so the event is made here.
+      await browser.execute(() => {
+        const viewer = document.querySelector('.image-lightbox .zoom-viewer');
+        const box = viewer.getBoundingClientRect();
+        viewer.dispatchEvent(
+          new window.MouseEvent('contextmenu', {
+            bubbles: true,
+            cancelable: true,
+            button: 2,
+            clientX: box.left + box.width / 2,
+            clientY: box.top + box.height / 2,
+          }),
+        );
+      });
+      await $('.image-lightbox [role="menu"]').waitForDisplayed();
+    };
+    const choose = async (label) => {
+      await openMenu();
+      const menu = $('.image-lightbox [role="menu"]');
+      if (label === 'Copy image') await screenshot('test-results/images-menu.png');
+      await menu.$(`[role="menuitem"]*=${label}`).click();
+      await $('.image-lightbox [role="menu"]').waitForExist({ reverse: true });
+    };
+    assert.equal(await $('.image-lightbox button:not([role="menuitem"])').isExisting(), false);
+    await choose('Copy image');
     await browser.waitUntil(() => browser.execute(() => !!window.__riverPilotClipboardImage), {
       timeoutMsg: 'the image was never copied',
     });
@@ -532,7 +556,7 @@ describe('Image previews', () => {
       width: 1254,
       height: 1254,
     });
-    await $('.image-lightbox').$('button=Save…').click();
+    await choose('Save image');
     await browser.waitUntil(() => browser.execute(() => !!window.__riverPilotSaved?.length), {
       timeoutMsg: 'the image was never saved',
     });
@@ -557,7 +581,7 @@ describe('Image previews', () => {
         return original(input, options);
       };
     });
-    await $('.image-lightbox').$('button=Open file').click();
+    await choose('Open in default app');
     await browser.waitUntil(
       async () => (await browser.execute(() => window.openedImageFiles)).length === 1,
     );
@@ -572,7 +596,14 @@ describe('Image previews', () => {
     assert.equal(await thumbnail.getAttribute('type'), 'button');
     await thumbnail.click();
     await $('.image-lightbox[open]').waitForDisplayed();
-    await $('[aria-label="Close image preview"]').click();
+    await decoded('.image-lightbox img');
+    // A press on the dimmed window puts an open menu away first, then the picture.
+    await openMenu();
+    await browser.action('pointer').move({ x: 4, y: 4 }).down().up().perform();
+    await $('.image-lightbox [role="menu"]').waitForExist({ reverse: true });
+    assert.equal(await $('.image-lightbox[open]').isDisplayed(), true);
+    await browser.action('pointer').move({ x: 4, y: 4 }).down().up().perform();
+    await $('.image-lightbox').waitForExist({ reverse: true });
     const chip = $('#message-png-preview a.file-reference');
     assert.equal(await chip.$('svg').isExisting(), true);
     await chip.click();
@@ -792,23 +823,20 @@ describe('Image previews', () => {
     const shown = () =>
       browser.execute(() => {
         const dialog = document.querySelector('.image-lightbox[open]');
-        return [
-          dialog?.getAttribute('aria-label'),
-          dialog?.querySelector('.lightbox-steps output')?.textContent,
-        ];
+        return dialog?.getAttribute('aria-label');
       });
     const expectShown = (expected) =>
-      browser.waitUntil(async () => JSON.stringify(await shown()) === JSON.stringify(expected), {
-        timeoutMsg: `the lightbox never showed ${expected.join(', ')}`,
+      browser.waitUntil(async () => (await shown()) === expected, {
+        timeoutMsg: `the lightbox never showed ${expected}`,
       });
-    await expectShown(['Chart', '1 of 7']);
+    await expectShown('Chart');
     for (const expected of [
-      ['Wide sheet', '2 of 7'],
-      ['Status strip of the nightly build', '3 of 7'],
-      ['Wide sheet again', '4 of 7'],
-      ['Status strip of the nightly build again', '5 of 7'],
-      ['Second PNG', '6 of 7'],
-      ['Second JPEG', '7 of 7'],
+      'Wide sheet',
+      'Status strip of the nightly build',
+      'Wide sheet again',
+      'Status strip of the nightly build again',
+      'Second PNG',
+      'Second JPEG',
     ]) {
       await browser.keys('ArrowRight');
       await expectShown(expected);
@@ -816,9 +844,9 @@ describe('Image previews', () => {
     }
     await screenshot('test-results/images-stepped.png');
     await browser.keys('ArrowRight');
-    await expectShown(['Second JPEG', '7 of 7']);
+    await expectShown('Second JPEG');
     await browser.keys('ArrowLeft');
-    await expectShown(['Second PNG', '6 of 7']);
+    await expectShown('Second PNG');
     assert.equal(await $('.image-lightbox[data-first-opened]').isExisting(), true);
     await browser.keys('Escape');
     await $('.image-lightbox').waitForExist({ reverse: true });
@@ -848,14 +876,14 @@ describe('Image previews', () => {
     await decoded(`${planPanel} .image-thumbnail img[alt="Plan chart"]`);
     await $(`${planPanel} .image-thumbnail img[alt="Plan PNG"]`).click();
     await $('.image-lightbox[open]').waitForDisplayed();
-    await expectShown(['Plan PNG', '1 of 2']);
+    await expectShown('Plan PNG');
     await browser.keys('ArrowRight');
-    await expectShown(['Plan chart', '2 of 2']);
+    await expectShown('Plan chart');
     await decoded('.image-lightbox img');
     await browser.keys('ArrowRight');
-    await expectShown(['Plan chart', '2 of 2']);
+    await expectShown('Plan chart');
     await browser.keys('ArrowLeft');
-    await expectShown(['Plan PNG', '1 of 2']);
+    await expectShown('Plan PNG');
     await browser.keys('Escape');
     await $('.image-lightbox').waitForExist({ reverse: true });
   });

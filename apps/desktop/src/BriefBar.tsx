@@ -1,6 +1,5 @@
-import { useContext, type CSSProperties } from 'react';
+import type { CSSProperties } from 'react';
 import { briefArchived, useBriefState } from './briefState';
-import { KeyConfig, label as keyLabel } from './keys';
 import { ShareTrigger } from './SharePopover';
 import { Timestamp } from './Timestamp';
 import type { Artifact, PlanSummary, Thread, Warp } from './types';
@@ -121,7 +120,6 @@ export interface BriefBarProps {
   onStep?(target: PlanSummary): void;
   onOpenOwner?(): void;
   onOpenWarpCaptain?(): void;
-  onFind?(): void;
   onReference?(): void;
   onToggleArchive?(archived: boolean): void;
   /** Shown when reading in-place inside the Briefs tab to move the brief into its own tab. */
@@ -150,15 +148,12 @@ export function BriefBar({
   onStep,
   onOpenOwner,
   onOpenWarpCaptain,
-  onFind,
   onReference,
   onToggleArchive,
   onMoveToNewTab,
   viewSlot,
 }: BriefBarProps) {
   useBriefState();
-  const keys = useContext(KeyConfig);
-  const findShortcut = keyLabel(keys, 'find_in_chat');
   const archived = brief ? briefArchived(brief) : false;
   const hasMeta = Boolean(warp || (owner && onOpenOwner) || brief?.at);
   return (
@@ -302,26 +297,6 @@ export function BriefBar({
       )}
       <div className="brief-bar-actions">
         <div className="brief-bar-view" ref={viewSlot} />
-        {onFind && (
-          <button
-            type="button"
-            className="brief-bar-icon"
-            aria-label="Find in brief"
-            title={findShortcut ? `Find in brief (${findShortcut})` : 'Find in brief'}
-            onClick={onFind}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-              <circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" strokeWidth="1.4" />
-              <path
-                d="m10.3 10.3 3.2 3.2"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-        )}
         {onReference && (
           <button
             type="button"

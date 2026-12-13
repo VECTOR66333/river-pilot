@@ -370,25 +370,23 @@ it('keeps image-preview portal keys out of question submission and choice shortc
   const choices = container.querySelectorAll<HTMLButtonElement>('.question-option');
   await act(async () => choices[0].click());
   await act(async () => container.querySelector<HTMLButtonElement>('.image-thumbnail')!.click());
-  const close = document.querySelector<HTMLButtonElement>(
-    'dialog [aria-label="Close image preview"]',
-  )!;
-  expect(close).not.toBeNull();
-  expect(container.contains(close)).toBe(false);
+  const viewer = document.querySelector<HTMLElement>('dialog .zoom-viewer')!;
+  expect(viewer).not.toBeNull();
+  expect(container.contains(viewer)).toBe(false);
   const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
   await act(async () => {
-    close.dispatchEvent(enter);
+    viewer.dispatchEvent(enter);
   });
   expect(enter.defaultPrevented).toBe(false);
   expect(workflow).not.toHaveBeenCalled();
   const letter = new KeyboardEvent('keydown', { key: 'b', bubbles: true, cancelable: true });
   await act(async () => {
-    close.dispatchEvent(letter);
+    viewer.dispatchEvent(letter);
   });
   expect(letter.defaultPrevented).toBe(false);
   expect(choices[0].getAttribute('aria-pressed')).toBe('true');
   expect(choices[1].getAttribute('aria-pressed')).toBe('false');
-  await act(async () => close.click());
+  await act(async () => viewer.closest('dialog')!.click());
   expect(document.querySelector('dialog')).toBeNull();
 });
 

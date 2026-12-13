@@ -39,6 +39,7 @@ import { SharedWithProviders } from './ProviderSharing';
 import { deleteLocalHistory } from './DeleteHistoryDialog';
 import { HostsSettings } from './HostsSettings';
 import { ActiveSharesSettings } from './SharePopover';
+import { ByoShareSettings } from './ByoShareSettings';
 import { MemoryUsageSettings } from './MemoryUsageSettings';
 import { EditorFontSetting } from './EditorFontSetting';
 import { FullScreenSetting } from './FullScreenSetting';
@@ -1179,6 +1180,14 @@ export function Settings({
                 >
                   <ActiveSharesSettings fail={fail} />
                 </SettingsGroup>
+                {!isSharedClient && (
+                  <SettingsGroup
+                    title="Custom Share Destinations"
+                    data-search-also="custom share destination http byo"
+                  >
+                    <ByoShareSettings />
+                  </SettingsGroup>
+                )}
               </SettingsPage>
             )}
             {shown('privacy') && (

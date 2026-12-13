@@ -188,7 +188,7 @@ it('expands a table outside any pane to the whole window', async () => {
   expect(geometry(dialog)).toEqual({ left: '', top: '', width: '', height: '' });
 });
 
-it('enlarges an image over its pane, and inside the expanded table that holds it', async () => {
+it('enlarges an image over the whole window, from its pane and from an expanded table', async () => {
   const image = 'data:image/png;base64,AAAA';
   await act(async () =>
     root.render(
@@ -200,10 +200,13 @@ it('enlarges an image over its pane, and inside the expanded table that holds it
   stubBox(container.querySelector('section')!, { left: 300, top: 40, width: 900, height: 700 });
   await act(async () => container.querySelector<HTMLButtonElement>('.image-thumbnail')!.click());
   const alone = document.querySelector<HTMLDialogElement>('dialog.image-lightbox')!;
-  expect(geometry(alone)).toEqual({ left: '312px', top: '52px', width: '876px', height: '676px' });
-  await act(async () =>
-    alone.querySelector<HTMLButtonElement>('[aria-label="Close image preview"]')!.click(),
-  );
+  // Its size is the stylesheet's, centered in the window, not its pane's.
+  const unplaced = { left: '', top: '', width: '', height: '' };
+  expect(geometry(alone)).toEqual(unplaced);
+  expect(alone.hasAttribute('data-bounded')).toBe(false);
+  // A click on the dimmed window around the picture puts it away.
+  await act(async () => alone.click());
+  expect(document.querySelector('dialog.image-lightbox')).toBeNull();
 
   widths = { scroll: 900, client: 400 };
   await act(async () => resize());
@@ -212,5 +215,5 @@ it('enlarges an image over its pane, and inside the expanded table that holds it
   stubBox(expanded, { left: 312, top: 52, width: 876, height: 676 });
   await act(async () => expanded.querySelector<HTMLButtonElement>('.image-thumbnail')!.click());
   const nested = document.querySelector<HTMLDialogElement>('dialog.image-lightbox')!;
-  expect(geometry(nested)).toEqual({ left: '324px', top: '64px', width: '852px', height: '652px' });
+  expect(geometry(nested)).toEqual(unplaced);
 });

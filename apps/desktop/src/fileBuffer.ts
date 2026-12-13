@@ -14,6 +14,17 @@ export type FilePreview =
   | { kind: 'text'; document: FileDocument }
   | { kind: 'image' | 'binary' | 'too_large'; path: string };
 
+/** The most UTF-8 bytes of a file the editor takes and the host saves. */
+export const MAX_EDITED_BYTES = 2 * 1024 * 1024;
+
+/** Whether `text` is past what the editor takes; only an HTML page that long is read at all. */
+export function tooLargeToEdit(text: string): boolean {
+  // A UTF-16 unit is one to three UTF-8 bytes, so most files are settled by their length.
+  if (text.length > MAX_EDITED_BYTES) return true;
+  if (text.length * 3 <= MAX_EDITED_BYTES) return false;
+  return new TextEncoder().encode(text).length > MAX_EDITED_BYTES;
+}
+
 export interface FileBuffer {
   text: string;
   retainText?: boolean;

@@ -238,6 +238,8 @@ const WEB_ICON =
   'M10 3a7 7 0 1 0 0 14a7 7 0 1 0 0-14 M3 10h14 M10 3c2.6 2.4 2.6 11.6 0 14 M10 3c-2.6 2.4-2.6 11.6 0 14';
 /** Fallback icons for document tabs in Search tabs. */
 const FILE_ICON = 'M5 2h7l4 4v12H5z M12 2v4h4';
+const FILE_SEARCH_ICON =
+  'M9.5 17H4.5a.5.5 0 0 1-.5-.5V3.5a.5.5 0 0 1 .5-.5h6.5l4 4v2 M11 3v4h4 M14 11a3 3 0 1 0 0 6a3 3 0 1 0 0-6 M16.2 16.2l2 2';
 const IMAGE_ICON = 'M3 4h14v12H3z M6 13l3-3 2 2 3-3 2 2 M7.5 8a1 1 0 1 0 0 .01';
 const PLAN_ICON = 'M7 4h10 M7 10h10 M7 16h10 M2 4l1 1 2-2 M2 10l1 1 2-2 M2 16l1 1 2-2';
 const BRIEF_ICON = 'M5 2h7l3 3v13H5z M8 8h4 M8 11h4 M8 14h2';
@@ -2607,7 +2609,7 @@ export function RecordPane({
       : []),
     {
       label: 'Quick Open',
-      icon: FILE_ICON,
+      icon: FILE_SEARCH_ICON,
       shortcut: searchShortcut,
       unavailable: thread ? undefined : 'Open a thread to search workspace files',
       run: () => {
@@ -2629,9 +2631,17 @@ export function RecordPane({
       }}
     >
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-        <circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" strokeWidth="1.3" />
         <path
-          d="m10.25 10.25 3.25 3.25"
+          d="M7.5 13.5H3.5a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5h5l3 3v1.5 M8.5 2.5v3h3"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="11" cy="11" r="2.25" fill="none" stroke="currentColor" strokeWidth="1.3" />
+        <path
+          d="m12.65 12.65 1.6 1.6"
           stroke="currentColor"
           strokeWidth="1.3"
           strokeLinecap="round"
@@ -3378,7 +3388,6 @@ export function RecordPane({
                               ? () => openBriefOwner(ownerWarpCaptain.id, tab)
                               : undefined
                           }
-                          onFind={openActiveFind}
                           onReference={
                             referenceBrief && briefMeta?.kind === 'brief'
                               ? () => referenceBrief(briefMeta)
@@ -3554,7 +3563,6 @@ export function RecordPane({
                             ? () => openBriefOwner(ownerWarpCaptain.id, tab)
                             : undefined
                         }
-                        onFind={openActiveFind}
                         onReference={
                           referenceBrief && briefMeta?.kind === 'brief'
                             ? () => referenceBrief(briefMeta)
@@ -3691,7 +3699,9 @@ export function RecordPane({
                     <p>
                       {tab.reason === 'binary'
                         ? 'This file isn’t a text document.'
-                        : 'This file is too large for the editor (2 MiB limit).'}
+                        : /\.html?$/i.test(tab.path)
+                          ? 'This page is too large to show here.'
+                          : 'This file is too large for the editor (2 MiB limit).'}
                     </p>
                     <p className="muted">{tab.path}</p>
                     <div className="actions">

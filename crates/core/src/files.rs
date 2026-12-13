@@ -25,6 +25,9 @@ use uuid::Uuid;
 use crate::app::Platform;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+/// The largest HTML page read. A page that carries its own images or code is
+/// often past what the editor takes; a window shows it, and does not edit it.
+const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Default)]
@@ -789,7 +792,7 @@ impl Files {
 
     fn renamed_resolved(&self, path: &Path, destination: &Path) -> Result<Document> {
         let guard = self.io.lock();
-        read_nofollow(path)?;
+        renames_within_limit(&read_nofollow(path)?, destination)?;
         let meta = fs_err::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
             bail!("Refusing to follow symbolic link: {}", path.display());
@@ -834,11 +837,11 @@ impl Files {
         }
         let guard = self.io.lock();
         let path = resolve(path, cwd)?;
-        read(&path)?;
+        let destination = path.with_file_name(name);
+        renames_within_limit(&read(&path)?, &destination)?;
         if fs_err::metadata(&path)?.permissions().readonly() {
             bail!("Document is read-only: {}", path.display());
         }
-        let destination = path.with_file_name(name);
         // macOS permits same-path renames even with RENAME_EXCL.
         match fs_err::symlink_metadata(&destination) {
             Ok(_) => bail!(
@@ -1518,8 +1521,32 @@ fn read_nofollow(path: &Path) -> Result<Document> {
         Preview::Text { document } => Ok(document),
         Preview::Image { path } => bail!("Document is an image, not editable text: {path}"),
         Preview::Binary { path } => bail!("Document is not UTF-8 text: {path}"),
-        Preview::TooLarge { path } => bail!("Document exceeds the 2 MiB limit: {path}"),
+        Preview::TooLarge { path } => bail!(
+            "Document exceeds the {} MiB limit: {path}",
+            max_bytes(Path::new(&path)) / (1024 * 1024)
+        ),
     }
+}
+
+/// The most bytes of the document at `path` that are read as text.
+fn max_bytes(path: &Path) -> usize {
+    let page = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+    });
+    if page { MAX_PAGE_BYTES } else { MAX_BYTES }
+}
+
+/// Refuses to rename `document` to a name under which it is too large to read.
+fn renames_within_limit(document: &Document, destination: &Path) -> Result<()> {
+    let limit = max_bytes(destination);
+    if document.content.len() > limit {
+        bail!(
+            "Document exceeds the {} MiB limit: {}",
+            limit / (1024 * 1024),
+            destination.display()
+        );
+    }
+    Ok(())
 }
 
 fn preview_from_open_file(
@@ -1539,13 +1566,14 @@ fn preview_from_open_file(
     if image_mime(&bytes).is_some() {
         return Ok(Preview::Image { path: resolved });
     }
-    if metadata.len() > MAX_BYTES as u64 {
+    let limit = max_bytes(path);
+    if metadata.len() > limit as u64 {
         return Ok(Preview::TooLarge { path: resolved });
     }
-    file.take((MAX_BYTES + 1 - bytes.len()) as u64)
+    file.take((limit + 1 - bytes.len()) as u64)
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading document {}", path.display()))?;
-    if bytes.len() > MAX_BYTES {
+    if bytes.len() > limit {
         return Ok(Preview::TooLarge { path: resolved });
     }
     if bytes.contains(&0) {
@@ -1569,7 +1597,10 @@ fn read(path: &Path) -> Result<Document> {
         Preview::Text { document } => Ok(document),
         Preview::Image { path } => bail!("Document is an image, not editable text: {path}"),
         Preview::Binary { path } => bail!("Document is not UTF-8 text: {path}"),
-        Preview::TooLarge { path } => bail!("Document exceeds the 2 MiB limit: {path}"),
+        Preview::TooLarge { path } => bail!(
+            "Document exceeds the {} MiB limit: {path}",
+            max_bytes(Path::new(&path)) / (1024 * 1024)
+        ),
     }
 }
 

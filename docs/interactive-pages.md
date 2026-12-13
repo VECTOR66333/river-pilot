@@ -14,9 +14,9 @@ sharing River Pilot's origin, storage, network, or IPC.
 - **No external network**: `river-pilot-page:` serves unmodified HTML bytes with a
   strict `Content-Security-Policy` header (`default-src 'none'`; inline scripts
   and styles allowed; `img-src` limited to the preview's own session plus
-  `data:` and `blob:`; `connect-src` limited to the single exact-path
-  `/__riverPilot_state__` endpoint when persistent `localStorage` is enabled,
-  and omitted otherwise). Relative workspace images render visually while keeping
+  `data:` and `blob:`; `connect-src` limited to `data:` and `blob:`, which hold
+  only what the page already has, plus the single exact-path
+  `/__riverPilot_state__` endpoint when persistent `localStorage` is enabled). Relative workspace images render visually while keeping
   `<canvas>` tainted and workspace `fetch()` blocked.
 - **Zero HTML rewriting**: River Pilot serves the file bytes as written. Trusted
   `<a href>` clicks and `⌘E` / `Ctrl+E` quote selection are observed from an
@@ -211,12 +211,13 @@ ignored.
    `open_regular_nofollow` + `GetFinalPathNameByHandleW` on Windows). Persistence
    is gated on the serving daemon advertising `canonical_document_paths` and on
    the preview belonging to a thread; unverified legacy daemons, unthreaded
-   previews, and scriptless briefs omit `connect-src`, return `404` on
+   previews, and scriptless briefs omit the endpoint from `connect-src`, return `404` on
    `/__riverPilot_state__`, and never read or write disk state. Two different
    files, two different threads opening the same file, or two different hosts
    never share `localStorage`.
-3. **Exact-path `connect-src` confinement**: verified previews add only
-   `connect-src <session-origin>/__riverPilot_state__` to their response CSP.
+3. **Exact-path `connect-src` confinement**: interactive previews allow
+   `connect-src data: blob:`, so a self-contained page can read its own embedded
+   data, and verified previews add only `<session-origin>/__riverPilot_state__`.
    Every other `fetch()` or `XMLHttpRequest` — including workspace images under
    `/__doc__/...` and all external or loopback hosts — remains blocked by
    `default-src 'none'`.

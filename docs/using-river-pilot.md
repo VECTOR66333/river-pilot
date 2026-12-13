@@ -112,7 +112,9 @@ thread are refused.
 
 On the Messages API, an image more than 2,000 pixels on a side is scaled down
 to that, and it or any image larger than 5 MB is sent as a JPEG, or as a PNG
-when part of it is see-through. The stored file is not changed.
+when part of it is see-through. OpenAI's APIs get an image as it is unless it
+has more than 30,000 squares of 32 by 32 pixels, about 30 megapixels, which they
+refuse; that one is scaled down the same way. The stored file is not changed.
 
 Above the message box, each PNG, JPEG, GIF, WebP or SVG image shows as a
 thumbnail and every other file as a card with its name and type. A file still

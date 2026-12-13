@@ -420,7 +420,7 @@ afterEach(async () => {
 });
 
 describe('side-pane search across Briefs, Rich HTML, Markdown, Changes, and iframes', () => {
-  it('focuses BriefList search on Cmd+F, supports BriefBar Find button with match wrap-around and Aa case toggle on Markdown briefs', async () => {
+  it('focuses BriefList search on Cmd+F, uses header Find button without duplicating Find in BriefBar, and supports wrap-around and Aa case toggle on Markdown briefs', async () => {
     const briefsTab = { id: 'briefs', kind: 'briefs' };
     await mountApp({ tabs: [briefsTab], active: briefsTab.id });
 
@@ -454,12 +454,21 @@ describe('side-pane search across Briefs, Rich HTML, Markdown, Changes, and ifra
       );
     });
 
-    // Click the BriefBar Find button -> opens in-brief find bar.
-    const briefFindBtn = container.querySelector<HTMLButtonElement>(
-      '.brief-bar button[aria-label="Find in brief"]',
+    // BriefBar does not duplicate Find; the tab-strip Find button opens in-brief find.
+    expect(container.querySelector('.brief-bar button[aria-label="Find in brief"]')).toBeNull();
+    const headerFindBtn = container.querySelector<HTMLButtonElement>(
+      '.strip-tools button[aria-label="Find in pane"]',
     )!;
-    expect(briefFindBtn).not.toBeNull();
-    await act(async () => briefFindBtn.click());
+    const quickOpenBtn = container.querySelector<HTMLButtonElement>(
+      '.strip-tools button[aria-label="Quick Open"]',
+    )!;
+    expect(headerFindBtn).not.toBeNull();
+    expect(quickOpenBtn).not.toBeNull();
+    expect(headerFindBtn.querySelectorAll('svg > path')).toHaveLength(1);
+    expect(headerFindBtn.querySelectorAll('svg > circle')).toHaveLength(1);
+    expect(quickOpenBtn.querySelectorAll('svg > path')).toHaveLength(2);
+    expect(quickOpenBtn.querySelectorAll('svg > circle')).toHaveLength(1);
+    await act(async () => headerFindBtn.click());
     await settle();
 
     const findInput = container.querySelector<HTMLInputElement>(

@@ -10281,6 +10281,25 @@ time.local-time {
 .lightbox::backdrop {
   background: #000a;
 }
+/* The content alone over the dimmed window, with no frame around it. */
+.lightbox[data-bare] {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+.lightbox[data-bare] .zoom-viewer {
+  outline: none;
+}
+.lightbox[data-bare] .zoom-viewer[data-fitted] {
+  cursor: default;
+}
+/* Its own ground, so a transparent picture reads as it does in the transcript. */
+.lightbox[data-bare] .zoom-viewer img {
+  border-radius: 8px;
+  background: var(--canvas);
+}
 .lightbox header {
   display: flex;
   /* In a pane too narrow for one row, the controls take a second: none is pushed out of reach. */
@@ -10296,17 +10315,10 @@ time.local-time {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.zoom-controls,
-.lightbox-steps {
+.zoom-controls {
   display: flex;
   align-items: center;
   gap: 4px;
-}
-.lightbox-steps output {
-  color: var(--muted);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 .zoom-controls .zoom-percent {
   min-width: 5ch;

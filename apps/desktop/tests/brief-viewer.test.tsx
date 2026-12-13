@@ -238,8 +238,9 @@ it('opens briefs in-place inside the Briefs tab (Gmail-style), supports icon act
   expect(
     [...briefActions.querySelectorAll('.brief-bar-view button')].map((b) => b.textContent),
   ).toEqual(['Editor']);
+  expect(briefActions.querySelector('[aria-label="Find in brief"]')).toBeNull();
   expect(
-    briefActions.querySelector('.brief-bar-view + [aria-label="Find in brief"]'),
+    briefActions.querySelector('.brief-bar-view + [aria-label="Link to chat"]'),
   ).not.toBeNull();
 
   // Opening an unread brief automatically marks it read.

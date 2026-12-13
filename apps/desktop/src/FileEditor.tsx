@@ -5,6 +5,7 @@ import {
   useEffectEvent,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -33,6 +34,7 @@ import {
   indentation,
   receiveDocument,
   savedDocument,
+  tooLargeToEdit,
   type FileBuffer,
   type FileDocument,
 } from './fileBuffer';
@@ -163,7 +165,6 @@ export default function FileEditor({
     ...doc,
     canonicalVerified: verified,
   });
-  const showSource = !preview || mode !== 'preview';
   const directory = documentDirectory(path, cwd);
   const openRelative = (href: string) => {
     const ref = fileReference(href);
@@ -188,6 +189,14 @@ export default function FileEditor({
     return { buffer: undefined, revalidated: true };
   });
   const [buffer, setBuffer] = useState<FileBuffer | undefined>(initial.buffer);
+  const onDisk = buffer?.base.content;
+  const edited = !!buffer && buffer.text !== onDisk;
+  // A page too large to edit or save shows only as a page. One being edited stays in the editor.
+  const previewOnly = useMemo(
+    () => preview === 'html' && !edited && onDisk !== undefined && tooLargeToEdit(onDisk),
+    [preview, edited, onDisk],
+  );
+  const showSource = !previewOnly && (!preview || mode !== 'preview');
   const [revalidated, setRevalidated] = useState(initial.revalidated);
   const [sourceMounted, setSourceMounted] = useState(showSource);
   if (showSource && !sourceMounted) setSourceMounted(true);
@@ -207,7 +216,7 @@ export default function FileEditor({
   const navigated = useRef<number>(undefined);
   useEffect(() => {
     if (!active || !loaded) return;
-    if (location && location.request !== navigated.current) {
+    if (location && location.request !== navigated.current && !previewOnly) {
       if (!showSource) {
         setMode('editor');
         return;
@@ -230,7 +239,7 @@ export default function FileEditor({
         editor.current.focus();
       }
     }
-  }, [active, location, loaded, revalidated, showSource, setMode]);
+  }, [active, location, loaded, revalidated, showSource, previewOnly, setMode]);
   const notifyDirty = useEffectEvent(dirtyChanged);
   useEffect(() => notifyDirty(dirty), [dirty]);
   const notifyError = useEffectEvent((failed: boolean) => errorChanged?.(failed));
@@ -507,7 +516,7 @@ export default function FileEditor({
       );
     },
     actions: [
-      ...(preview ? documentViewActions(mode, setMode) : []),
+      ...(preview && !previewOnly ? documentViewActions(mode, setMode) : []),
       {
         label: 'Revert file',
         disabled: !dirty || saving,
@@ -528,7 +537,7 @@ export default function FileEditor({
       }}
     >
       {viewActions &&
-        (preview || (alternateHost && onOpenAlternate)) &&
+        ((preview && !previewOnly) || (alternateHost && onOpenAlternate)) &&
         createPortal(
           <>
             {alternateHost && onOpenAlternate && (
@@ -547,7 +556,7 @@ export default function FileEditor({
                 <span>{hostName({ host: alternateHost.host ?? undefined }) || 'Local'}</span>
               </button>
             )}
-            {preview && <DocumentViewToggle mode={mode} onChange={setMode} />}
+            {preview && !previewOnly && <DocumentViewToggle mode={mode} onChange={setMode} />}
           </>,
           viewActions,
         )}
@@ -589,7 +598,7 @@ export default function FileEditor({
       )}
       {buffer ? (
         <>
-          {sourceMounted && (
+          {sourceMounted && !previewOnly && (
             <CodeEditor
               path={path}
               text={buffer.text}
