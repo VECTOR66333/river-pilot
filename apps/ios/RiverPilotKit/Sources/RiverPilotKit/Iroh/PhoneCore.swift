@@ -527,6 +527,13 @@ public enum AnyPairingLink: Sendable, Equatable {
         case .v2(let link): link.code
         }
     }
+
+    public var host: String {
+        switch self {
+        case .v1(let link): link.host
+        case .v2(let link): link.host
+        }
+    }
 }
 
 /// The library's entry points the app uses besides a client, as values a

@@ -4,6 +4,12 @@ import { useEscape } from './hooks';
 import { NETWORKS, REPORTED, connectionKind, day, deviceType, lastActive } from './phoneText';
 import type { PairedPhone } from './types';
 
+const DIRECT_PAIR_NOTE =
+  'This only unpairs from this computer. To remove it completely, also unpair it on each linked computer it is paired with.';
+
+export const DIRECT_PAIR_NOTE_ALL =
+  'This only unpairs from this computer. To remove them completely, also unpair them on each linked computer they are paired with.';
+
 /**
  * The phones paired with this host, most recently active first (the
  * daemon's order), each with what it is, how and from where it last
@@ -62,6 +68,7 @@ export function PhoneList({
             allow here.
           </p>
           <p>No key changes, and your other phones stay connected.</p>
+          <p>{DIRECT_PAIR_NOTE}</p>
         </PhoneConfirm>
       )}
       {unpairing && (
@@ -79,6 +86,7 @@ export function PhoneList({
             here.
           </p>
           <p>This computer’s connection key stays the same.</p>
+          <p>{DIRECT_PAIR_NOTE_ALL}</p>
         </PhoneConfirm>
       )}
     </>
@@ -222,7 +230,14 @@ function PhoneRow({ phone, onRevoke }: { phone: PairedPhone; onRevoke(): void })
         <dt>Last active</dt>
         <dd>{lastActive(phone)}</dd>
         <dt>Paired</dt>
-        <dd>{day(phone.pairedAt)}</dd>
+        <dd>
+          {day(phone.pairedAt)}
+          {phone.pairedVia && (
+            <span className="muted">
+              {' · '}Paired via <bdi>{phone.pairedVia}</bdi>
+            </span>
+          )}
+        </dd>
       </dl>
     </li>
   );

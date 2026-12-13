@@ -157,6 +157,9 @@ pub const LOCAL: &[&str] = &[
     // The phones paired with this daemon (`crate::phone_pairing`): each
     // pairs with one daemon, never with its peers.
     "paired_phones",
+    // Durable computer-side revocations blocking silent direct re-pairing via
+    // linked peers until manual interactive QR Allow (`crate::phone_pairing`).
+    "phone_direct_revocations",
     "replica_complete",
     "replica_deferred",
     "replica_inbox",

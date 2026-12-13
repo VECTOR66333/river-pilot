@@ -28,6 +28,10 @@ export function transcriptMotion(
   // Set by the jump to the latest message, which glides there instead of cutting.
   let jumping = false;
   let preserveAnchor = false;
+  // Set by a reflow that holds the reader's place, the only thing that pads the floor past
+  // the content. A scroll releases it once no padding remains.
+  let holding = false;
+  let padded = false;
   let frame = 0;
   let deadline = 0;
   let reflowTimer = 0;
@@ -102,6 +106,7 @@ export function transcriptMotion(
   function write(top: number) {
     viewport.scrollTop = top;
     position = scrollPosition();
+    if (!following && position < top - 1) following = atBottom();
     changed(position, following);
   }
 
@@ -111,9 +116,14 @@ export function transcriptMotion(
     cancel();
     position = top;
     anchorRemainder = 0;
-    following = viewport.scrollHeight - viewport.clientHeight - position < 2;
+    if (!padded) holding = false;
+    following = atBottom();
     changed(position, following);
     return true;
+  }
+
+  function atBottom() {
+    return !padded && viewport.scrollHeight - viewport.clientHeight - position < 2;
   }
 
   function move(top: number, animate: boolean, duration = HEIGHT_MS) {
@@ -202,6 +212,7 @@ export function transcriptMotion(
     const readingShift = !first && !resized && !reset && !following ? (anchorShift ?? 0) : 0;
     const reflowing =
       reset || width !== viewport.clientWidth || contentWidth !== content.clientWidth;
+    const hold = preserveAnchor || (holding && !reflowing);
     const style = getComputedStyle(viewport);
     if (first || width !== viewport.clientWidth) {
       const innerWidth = Math.max(
@@ -216,7 +227,7 @@ export function transcriptMotion(
     const contentHeight = contentBounds.height;
     extent = Math.max(
       contentHeight,
-      first || following || (reflowing && !preserveAnchor)
+      first || following || !hold
         ? 0
         : Math.min(
             position + readingShift + shift + viewport.clientHeight - padding,
@@ -227,10 +238,15 @@ export function transcriptMotion(
           ),
     );
     floor.style.minHeight = `${Math.ceil(extent)}px`;
+    const natural = Array.from(floor.children).reduce(
+      (sum, child) => sum + child.getBoundingClientRect().height,
+      0,
+    );
+    padded = Math.ceil(extent) > Math.ceil(natural);
     if (first) {
       viewport.scrollTop = initialScroll;
       position = scrollPosition();
-      following = initialFollowing || viewport.scrollHeight - viewport.clientHeight - position < 2;
+      following = initialFollowing || atBottom();
       changed(position, following);
     } else if (resized && !reflowing && viewport.scrollTop < position) {
       write(position);
@@ -245,9 +261,9 @@ export function transcriptMotion(
       const bottom = viewport.scrollHeight - viewport.clientHeight;
       if (jumping) move(bottom, !first && !resized, JUMP_MS);
       else move(bottom, !first && !resized && !reset);
-    } else if (resized || reset) {
+    } else if (resized || reset || Math.abs(scrollPosition() - position) >= 1) {
       position = scrollPosition();
-      following = viewport.scrollHeight - viewport.clientHeight - position < 2;
+      following = atBottom();
       changed(position, following);
     }
     first = false;
@@ -294,6 +310,7 @@ export function transcriptMotion(
       cancel();
       if (holdPosition) following = false;
       preserveAnchor = holdPosition;
+      holding = holdPosition;
       reset = true;
       clearTimeout(reflowTimer);
       reflowTimer = window.setTimeout(update, 0);

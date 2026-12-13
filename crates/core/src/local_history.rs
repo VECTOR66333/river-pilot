@@ -217,7 +217,12 @@ fn legacy_history_entry(name: &str) -> bool {
 
 /// The old database's tables that are kept: phone pairings and the store's
 /// own settings. None of them is replicated (`log::LOCAL`).
-const KEPT: &[&str] = &["paired_phones", "search_settings", "welcome"];
+const KEPT: &[&str] = &[
+    "paired_phones",
+    "phone_direct_revocations",
+    "search_settings",
+    "welcome",
+];
 
 /// Whether `name`, in the data directory, is what a full reset removes
 /// besides history: one of [`RESET_FILES`], or the temporary a write of one

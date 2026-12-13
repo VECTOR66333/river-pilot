@@ -234,6 +234,7 @@ public actor MultiRelay: RelayTransport {
     private var started = false
     private var stopped = false
     private var pauseDrain: Task<Void, Never>?
+    private var proxyRouteWaiters: [String: [UUID: CheckedContinuation<Void, any Error>]] = [:]
     /// Test hooks awaited inside `promoteSlot` / `removePairing` / `pause`.
     private var beforePromoteDrain: (@Sendable (String) async -> Void)?
     private var beforeRemovePairing: (@Sendable (String) async -> Void)?
@@ -350,6 +351,11 @@ public actor MultiRelay: RelayTransport {
     /// How many updates sit buffered awaiting the consumer, for tests.
     nonisolated var bufferedUpdateCount: Int { channel.bufferedCount }
 
+    /// How many calls await an answer on `hostId`'s slot, for tests.
+    func pendingCallCount(for hostId: String) async -> Int {
+        await slots[hostId]?.client.pendingCallCount ?? 0
+    }
+
     // MARK: - Lifecycle
 
     public func start() async {
@@ -364,6 +370,7 @@ public actor MultiRelay: RelayTransport {
 
     public func close() async {
         stopped = true
+        notifyProxyRouteWaiters()
         let activePause = pauseDrain
         pauseDrain = nil
         activePause?.cancel()
@@ -669,6 +676,66 @@ public actor MultiRelay: RelayTransport {
         return try await target.client.call(host: host, name, args: args)
     }
 
+    private func openProxyHub(for host: String) -> Slot? {
+        guard !stopped, slots[host] == nil,
+            let hub = hostRoute[host], hub.hostId != host, slots[hub.hostId] === hub, hub.state == .open
+        else { return nil }
+        return hub
+    }
+
+    /// Invokes `direct_pair` (`args: {}`) strictly through the open hub slot proxying `host`.
+    /// When `waitForRoute` is true (e.g. after awaiting an in-flight background pause drain),
+    /// waits until an open proxying hub advertises `host` before sending the call.
+    public func requestDirectPair(host: String, waitForRoute: Bool = false) async throws -> JSONValue {
+        if waitForRoute {
+            await pauseDrain?.value
+            if openProxyHub(for: host) == nil {
+                try await waitForProxyRoute(host: host)
+            }
+        }
+        guard let hub = openProxyHub(for: host) else {
+            throw RelayError.notConnected(call: "direct_pair", host: host)
+        }
+        return try await hub.client.call(host: host, "direct_pair", args: [:])
+    }
+
+    private func waitForProxyRoute(host: String) async throws {
+        try Task.checkCancellation()
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if openProxyHub(for: host) != nil {
+                    continuation.resume()
+                } else if stopped || slots[host] != nil {
+                    continuation.resume(throwing: RelayError.notConnected(call: "direct_pair", host: host))
+                } else {
+                    proxyRouteWaiters[host, default: [:]][id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelProxyRouteWaiter(host: host, id: id) }
+        }
+    }
+
+    private func cancelProxyRouteWaiter(host: String, id: UUID) {
+        guard let continuation = proxyRouteWaiters[host]?.removeValue(forKey: id) else { return }
+        if proxyRouteWaiters[host]?.isEmpty == true { proxyRouteWaiters.removeValue(forKey: host) }
+        continuation.resume(throwing: CancellationError())
+    }
+
+    private func notifyProxyRouteWaiters() {
+        for host in Array(proxyRouteWaiters.keys) {
+            let ready = openProxyHub(for: host) != nil
+            guard ready || stopped || slots[host] != nil else { continue }
+            for continuation in (proxyRouteWaiters.removeValue(forKey: host) ?? [:]).values {
+                if ready { continuation.resume() }
+                else { continuation.resume(throwing: RelayError.notConnected(call: "direct_pair", host: host)) }
+            }
+        }
+    }
+
     // MARK: - Internal multiplexing
 
     private func attachCollector(_ slot: Slot) {
@@ -796,6 +863,7 @@ public actor MultiRelay: RelayTransport {
                 self.hostRoute = nextRoute
                 self.hostRouteOpenGeneration = nextOpen
             }
+            self.notifyProxyRouteWaiters()
         }
     }
 

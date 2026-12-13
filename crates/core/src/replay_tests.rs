@@ -406,6 +406,9 @@ fn requests() -> Vec<Request> {
                 account: "a".into(),
             }),
         },
+        Request::PhonePairOffer {
+            public_key: "key".into(),
+        },
         Request::Ping {
             sent_at: "now".into(),
         },

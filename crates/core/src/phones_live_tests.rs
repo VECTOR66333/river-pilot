@@ -38,6 +38,25 @@ fn core(root: &std::path::Path) -> Result<Core> {
     Ok(core)
 }
 
+/// Creates a test `Core` with a locked store (for `stop_all_tests::reopen_with`
+/// daemon-restart tests) and marks it as owned by the active phone test.
+fn core_locked_with(root: &std::path::Path, events: Arc<dyn crate::app::Events>) -> Result<Core> {
+    let state = crate::app::State::new(
+        crate::app::Install {
+            root: root.to_path_buf(),
+            resource_dir: root.to_path_buf(),
+            system_config_dir: root.to_path_buf(),
+            version: "test".into(),
+        },
+        crate::stop_all_tests::locked_store(root)?,
+        crate::config::Config::default(),
+        None,
+    )?;
+    let core = Core::new(Arc::new(state), events, Arc::new(crate::app::NoopPlatform));
+    crate::phones::own_core_for_test(&core);
+    Ok(core)
+}
+
 /// Creates a test `Core` with custom events and marks it as owned by the
 /// active phone test.
 fn core_with(root: &std::path::Path, events: Arc<dyn crate::app::Events>) -> Result<Core> {
@@ -3793,6 +3812,870 @@ async fn startup_does_not_retry_non_retryable_failure() -> Result<()> {
         1,
         "a non-retryable startup failure must fail straight away without retrying"
     );
+    supervise.abort();
+    Ok(())
+}
+
+/// End-to-end direct pairing over real Iroh: hub calls `direct_pair` for a
+/// paired phone -> personal peer issues a key-bound `v=2` link -> wrong key
+/// permanently leaks an offer -> matching phone redeems immediately with
+/// `Welcome` (no `AwaitingApproval`), rollback `fallback` populated, `phones::changed`
+/// emitted with `pairedVia`, older generation hung up, and hub revocation leaves
+/// the peer's direct pairing independent until revoked on the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pair_end_to_end_over_iroh_pairs_immediately_with_fallback_and_independent_revocation()
+-> Result<()> {
+    struct PeerLink {
+        target: Core,
+        caller: String,
+    }
+    impl crate::peers::Session for PeerLink {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let target = self.target.clone();
+            let caller = self.caller.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &target,
+                    crate::action::Actor::Peer(caller),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"shared": false, "capabilities": [crate::link::PHONE_PAIR_OFFER]},
+            })
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let peer_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let statuses = Arc::new(Statuses::default());
+    let peer_core = core_locked_with(peer_root.path(), statuses.clone())?;
+    let hub_core = crate::projector_tests::core(hub_root.path())?;
+
+    // Start peer P with "Allow phones to connect" on loopback (so provide_fallback runs!).
+    crate::config::patch(&peer_core, json!({"connections": direct_only(0)})).await?;
+    let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
+    wait_until(|| crate::phone_endpoint::ready_for_pairing().is_some()).await?;
+
+    // Link H <-> P mutually as personal peers.
+    hub_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: peer_core.clone(),
+                caller: hub_core.state.host.clone(),
+            }),
+        )))?;
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+            }),
+        )))?;
+
+    let phone = Arc::new(Phone::new()?);
+    let thief = Arc::new(Phone::new()?);
+    hub_core.state.store.lock().pair_phone(&PairedPhone {
+        id: phone.id(),
+        name: "My Phone".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(phone.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        ..PairedPhone::default()
+    })?;
+
+    // 1. Key mismatch over real Iroh leaks and permanently closes the offer.
+    let leaked_res = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+    let river_pilot_phone_client::PairingLink::V2 {
+        daemon: leaked_daemon,
+        code: leaked_code,
+        ..
+    } = river_pilot_phone_client::parse_pairing_link(
+        leaked_res["link"].as_str().context("leaked link")?,
+    )?
+    else {
+        bail!("expected v=2 pairing link");
+    };
+    let thief_app = app(&thief)?;
+    let thief_dial = thief_app.connect(
+        leaked_daemon.clone(),
+        Some(river_pilot_phone_client::PairingClaim {
+            code: leaked_code.clone(),
+            name: "Thief".into(),
+        }),
+    );
+    match timeout(WAIT, thief_dial.next())
+        .await
+        .context("step 1a: thief dial")?
+    {
+        Err(PhoneError::Closed { code, reason }) => {
+            assert_eq!((code, reason.as_str()), (4005, "leaked"));
+        }
+        Err(other) => bail!("wrong device key got unexpected error {other:?}"),
+        Ok(_) => bail!("wrong device key must never be admitted"),
+    }
+    // Even the rightful phone cannot use the leaked code afterwards.
+    let phone_app = app(&phone)?;
+    let after_leak = phone_app.connect(
+        leaked_daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code: leaked_code,
+            name: "My Phone".into(),
+        }),
+    );
+    match timeout(WAIT, after_leak.next())
+        .await
+        .context("step 1b: after_leak dial")?
+    {
+        Err(PhoneError::Closed { code, reason }) => {
+            assert_eq!((code, reason.as_str()), (4005, "leaked"));
+        }
+        Err(other) => bail!("leaked code got unexpected error {other:?}"),
+        Ok(_) => bail!("leaked code must stay closed for rightful key too"),
+    }
+    assert!(
+        peer_core
+            .state
+            .store
+            .lock()
+            .paired_phone(&phone.id())?
+            .is_none()
+    );
+
+    // 2. Happy path: hub mints a fresh key-bound v=2 offer -> phone pairs immediately with Welcome!
+    let offer_res = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({"publicKey": "ignored", "host": "ignored"}),
+    )
+    .await?;
+    assert_eq!(offer_res["host"], json!(peer_core.state.host));
+    assert!(offer_res["expiresAt"].as_u64().is_some_and(|t| t > 0));
+    let river_pilot_phone_client::PairingLink::V2 { daemon, code, .. } =
+        river_pilot_phone_client::parse_pairing_link(
+            offer_res["link"].as_str().context("offer link")?,
+        )?
+    else {
+        bail!("expected v=2 pairing link");
+    };
+
+    let dial = phone_app.connect(
+        daemon.clone(),
+        Some(river_pilot_phone_client::PairingClaim {
+            code: code.clone(),
+            name: "My Phone".into(),
+        }),
+    );
+    let DialEvent::Welcomed { session, welcome } = timeout(WAIT, dial.next())
+        .await
+        .context("step 2: rightful dial")??
+    else {
+        bail!("key-bound offer must welcome immediately without AwaitingApproval");
+    };
+    assert!(
+        welcome.fallback.is_some(),
+        "provide_fallback must populate rollback fallback before Welcome"
+    );
+    let row = peer_core
+        .state
+        .store
+        .lock()
+        .paired_phone(&phone.id())?
+        .context("paired on peer")?;
+    assert_eq!(
+        row.paired_via_host.as_deref(),
+        Some(hub_core.state.host.as_str())
+    );
+    assert_eq!(row.paired_via_name.as_deref(), Some("Laptop"));
+    assert!(
+        row.transport_id
+            .as_deref()
+            .is_some_and(crate::phones::knows_transport),
+        "transport key must be registered on peer"
+    );
+    // Peer emitted `river-pilot-phones` with the newly paired phone.
+    wait_until(|| {
+        statuses.0.borrow().iter().any(|ev| {
+            ev["phones"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["id"] == phone.id() && p["pairedVia"] == "Laptop")
+        })
+    })
+    .await?;
+    // Direct session immediately answers calls on P.
+    let direct_call = json!({
+        "type": "call",
+        "host": peer_core.state.host,
+        "id": 1,
+        "call": "snapshot",
+        "args": {"retired": false},
+    });
+    let answer = answered_on_iroh(&session, direct_call).await?;
+    assert_eq!(answer["type"], "result", "{answer}");
+
+    // 3. P2 #2: already-paired phone is refused on direct_pair, and a raced key-bound offer
+    //    preserves the existing row (name, pairedAt, generation) and keeps the live session open.
+    crate::phones::backend(
+        &peer_core,
+        "phone_rename",
+        &json!({"id": phone.id(), "name": "Renamed Phone"}),
+    )
+    .await?;
+    let before_race = peer_core
+        .state
+        .store
+        .lock()
+        .paired_phone(&phone.id())?
+        .context("paired before race")?;
+    let dup_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{dup_err:#}").contains("already paired"),
+        "already-paired direct_pair must be refused cleanly: {dup_err:#}"
+    );
+    // Simulate a raced offer minted right before pairing completed and redeemed over real Iroh.
+    let raced_offer = crate::phones::offers().open_for_device(
+        &hub_core.state.host,
+        "Other Hub".into(),
+        crate::phone_pairing::ValidatedP256Key::from_bytes(phone.public_key().to_vec()).unwrap(),
+    )?;
+    let phone_app2 = app(&phone)?;
+    let dial2 = phone_app2.connect(
+        daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code: raced_offer.code,
+            name: "Overwrite Attempt".into(),
+        }),
+    );
+    let DialEvent::Welcomed {
+        session: session2, ..
+    } = timeout(WAIT, dial2.next())
+        .await
+        .context("step 3: raced offer dial")??
+    else {
+        bail!("expected idempotent Welcome on raced offer");
+    };
+    let after_race = peer_core
+        .state
+        .store
+        .lock()
+        .paired_phone(&phone.id())?
+        .context("still paired after race")?;
+    assert_eq!(after_race.name, "Renamed Phone");
+    assert_eq!(after_race.paired_at, before_race.paired_at);
+    assert_eq!(after_race.generation(), before_race.generation());
+    assert_eq!(after_race.paired_via_name.as_deref(), Some("Laptop"));
+    // Original live session was NOT kicked with 4001 revoked!
+    let still_live = answered_on_iroh(
+        &session,
+        json!({
+            "type": "call",
+            "host": peer_core.state.host,
+            "id": 2,
+            "call": "snapshot",
+            "args": {"retired": false},
+        }),
+    )
+    .await?;
+    assert_eq!(
+        still_live["type"], "result",
+        "existing session must stay alive"
+    );
+
+    // 4. Condition 1a + P1 revocation:
+    //    - Revoking on P closes P's sessions and blocks silent direct_pair from H while still paired on H.
+    assert!(crate::phones::revoke(&peer_core, &phone.id())?);
+    assert!(
+        peer_core
+            .state
+            .store
+            .lock()
+            .paired_phone(&phone.id())?
+            .is_none()
+    );
+    match ended(&session2)
+        .await
+        .context("step 4a: revoked session close")?
+    {
+        PhoneError::Closed { code, reason } => {
+            assert_eq!((code, reason.as_str()), (4001, "revoked"));
+        }
+        other => bail!("revoked session ended unexpectedly: {other:?}"),
+    }
+    let blocked_after_p_revoke = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{blocked_after_p_revoke:#}").contains("This phone was revoked on "),
+        "P-side revoke must block silent re-pair via H: {blocked_after_p_revoke:#}"
+    );
+    //    - Restarting peer P (new Core opening the same SQLite store via reopen_with) still refuses direct_pair!
+    let peer_host = peer_core.state.host.clone();
+    supervise.abort();
+    if let Some(old) = hub_core.state.peers.get(&peer_host) {
+        hub_core.state.peers.unregister(&peer_host, &old.session);
+    }
+    let restarted_peer = crate::stop_all_tests::reopen_with(peer_core, || {
+        core_locked_with(peer_root.path(), statuses.clone())
+    })
+    .await?;
+    restarted_peer
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: restarted_peer.state.host.clone(),
+            }),
+        )))?;
+    hub_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            peer_host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: restarted_peer.clone(),
+                caller: hub_core.state.host.clone(),
+            }),
+        )))?;
+    let blocked_after_restart = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{blocked_after_restart:#}").contains("This phone was revoked on "),
+        "P-side revoke must still block silent re-pair via H after daemon restart: {blocked_after_restart:#}"
+    );
+    //    - Revoking on hub H also refuses direct_pair on H immediately.
+    assert!(hub_core.state.store.lock().revoke_phone(&phone.id())?);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub_core,
+            &hub_core.state.host,
+            &peer_host,
+            &phone.id(),
+            "direct_pair",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+
+    Ok(())
+}
+
+/// Reset connection key must still delete every row and rotate the daemon's
+/// Iroh identity even when `paired_phones` contains an unreadable future or
+/// corrupt JSON body.
+#[tokio::test(flavor = "multi_thread")]
+async fn phone_reset_rotates_key_even_with_corrupt_paired_phone_row() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let before_key = crate::iroh_key::load_or_create(root.path(), &core.state.host)?
+        .bytes()
+        .to_vec();
+    core.state.store.lock().conn.execute(
+        "INSERT INTO paired_phones (id, body) VALUES (?1, ?2)",
+        rusqlite::params!["future-phone-id", "{not valid json"],
+    )?;
+    assert!(core.state.store.lock().paired_phones().is_err());
+
+    crate::phones::backend(&core, "phone_reset", &json!({})).await?;
+
+    let after_key = crate::iroh_key::load_or_create(root.path(), &core.state.host)?
+        .bytes()
+        .to_vec();
+    assert_ne!(
+        after_key, before_key,
+        "phone_reset must rotate the connection key even when a paired_phones body is corrupt"
+    );
+    assert!(core.state.store.lock().paired_phones()?.is_empty());
+    Ok(())
+}
+
+/// Minting a direct-pair offer on a personal peer, then enabling
+/// `sharedDaemon` before redemption (both in the mid-transition window before
+/// `phones::configure` runs and via the real `config::patch` transition), must
+/// invalidate and refuse the pending offer over live Iroh with `(4005, "denied")`
+/// without creating a pairing.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pair_offer_refused_after_peer_enters_shared_mode() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    struct PeerLink {
+        target: Core,
+        caller: String,
+    }
+    impl crate::peers::Session for PeerLink {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let target = self.target.clone();
+            let caller = self.caller.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &target,
+                    crate::action::Actor::Peer(caller),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"shared": false, "capabilities": [crate::link::PHONE_PAIR_OFFER]},
+            })
+        }
+    }
+
+    let peer_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let statuses = Arc::new(Statuses::default());
+    let peer_core = core_with(peer_root.path(), statuses.clone())?;
+    let hub_core = crate::projector_tests::core(hub_root.path())?;
+
+    // Use a private per-test config folder for both `connections` and
+    // `sharedDaemon` so `patch_at` preserves `connections.toml` when enabling
+    // shared mode and never touches the process-wide test `config.toml`.
+    let cfg_dir = tempfile::tempdir()?;
+    let cfg_file = cfg_dir.path().join("config.toml");
+    crate::config::patch_at(
+        &peer_core,
+        &cfg_file,
+        json!({"connections": direct_only(0)}),
+    )?;
+    let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
+    wait_until(|| crate::phone_endpoint::ready_for_pairing().is_some()).await?;
+
+    let register_pair = |hub: &Core, peer: &Core| -> Result<Arc<dyn crate::peers::Session>> {
+        hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+            peer.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: peer.clone(),
+                caller: hub.state.host.clone(),
+            }),
+        )))?;
+        let hub_session: Arc<dyn crate::peers::Session> = Arc::new(PeerLink {
+            target: hub.clone(),
+            caller: peer.state.host.clone(),
+        });
+        peer.state.peers.register(Arc::new(crate::peers::Peer::new(
+            hub.state.host.clone(),
+            "Laptop".into(),
+            hub_session.clone(),
+        )))?;
+        Ok(hub_session)
+    };
+    let hub_session = register_pair(&hub_core, &peer_core)?;
+
+    let phone = Arc::new(Phone::new()?);
+    hub_core.state.store.lock().pair_phone(&PairedPhone {
+        id: phone.id(),
+        name: "My Phone".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(phone.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        ..PairedPhone::default()
+    })?;
+    let phone_app = app(&phone)?;
+
+    // 0. Unlinking the requesting peer invalidates its pending 120s offer at redemption.
+    let offer_unlinked = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+    let river_pilot_phone_client::PairingLink::V2 {
+        daemon: unlinked_daemon,
+        code: unlinked_code,
+        ..
+    } = river_pilot_phone_client::parse_pairing_link(
+        offer_unlinked["link"].as_str().context("unlinked link")?,
+    )?
+    else {
+        bail!("expected v=2 link");
+    };
+    peer_core
+        .state
+        .peers
+        .unregister(&hub_core.state.host, &hub_session);
+    let dial_unlinked = phone_app.connect(
+        unlinked_daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code: unlinked_code,
+            name: "My Phone".into(),
+        }),
+    );
+    match timeout(WAIT, dial_unlinked.next())
+        .await
+        .context("post-unlink dial")?
+    {
+        Err(PhoneError::Closed { code, reason }) => {
+            assert_eq!((code, reason.as_str()), (4005, "denied"));
+        }
+        Err(other) => bail!("expected 4005 denied after host unlink, got {other:?}"),
+        Ok(_) => bail!("unlinked host's pending offer must never admit"),
+    }
+    assert!(peer_core.state.store.lock().paired_phones()?.is_empty());
+    // Re-link the hub on peer_core for the shared-mode transition checks below.
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+            }),
+        )))?;
+
+    // 1. Mid-transition race: mint offer while personal, flip `shared_daemon.enabled = true`
+    //    WITHOUT calling `phones::configure` yet -> live Iroh redemption refuses with 4005 denied.
+    let offer_mid = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+    let river_pilot_phone_client::PairingLink::V2 {
+        daemon: mid_daemon,
+        code: mid_code,
+        ..
+    } = river_pilot_phone_client::parse_pairing_link(
+        offer_mid["link"].as_str().context("offer_mid link")?,
+    )?
+    else {
+        bail!("expected v=2 link");
+    };
+    peer_core.state.config.lock().shared_daemon.enabled = true;
+    let dial_mid = phone_app.connect(
+        mid_daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code: mid_code,
+            name: "My Phone".into(),
+        }),
+    );
+    match timeout(WAIT, dial_mid.next())
+        .await
+        .context("mid-transition dial")?
+    {
+        Err(PhoneError::Closed { code, reason }) => {
+            assert_eq!((code, reason.as_str()), (4005, "denied"));
+        }
+        Err(other) => bail!("expected 4005 denied on mid-transition shared mode, got {other:?}"),
+        Ok(_) => bail!("mid-transition shared mode must never admit pending direct offer"),
+    }
+    assert!(peer_core.state.store.lock().paired_phones()?.is_empty());
+
+    // 2. Full production transition via `config::patch`: return to personal, mint offer B,
+    //    then enable `sharedDaemon` via `config::patch` (runs `set_shared_mode` + `phones::configure`).
+    //    Offer B is invalidated immediately and live redemption fails with 4005 denied.
+    peer_core.state.config.lock().shared_daemon.enabled = false;
+    crate::phones::configure(&peer_core);
+    let offer_cfg = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+    let river_pilot_phone_client::PairingLink::V2 {
+        daemon: cfg_daemon,
+        code: cfg_code,
+        ..
+    } = river_pilot_phone_client::parse_pairing_link(
+        offer_cfg["link"].as_str().context("offer_cfg link")?,
+    )?
+    else {
+        bail!("expected v=2 link");
+    };
+    crate::config::patch_at(
+        &peer_core,
+        &cfg_file,
+        json!({"sharedDaemon": {"enabled": true}}),
+    )?;
+    let dial_cfg = phone_app.connect(
+        cfg_daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code: cfg_code,
+            name: "My Phone".into(),
+        }),
+    );
+    match timeout(WAIT, dial_cfg.next())
+        .await
+        .context("post-config::patch shared dial")?
+    {
+        Err(PhoneError::Closed { code, reason }) => {
+            assert_eq!((code, reason.as_str()), (4005, "denied"));
+        }
+        Err(other) => bail!("expected 4005 denied after sharedDaemon config patch, got {other:?}"),
+        Ok(_) => bail!("sharedDaemon config patch must never admit pending direct offer"),
+    }
+    assert!(peer_core.state.store.lock().paired_phones()?.is_empty());
+
+    supervise.abort();
+    Ok(())
+}
+
+/// An idempotent pairing retry arriving while the first redemption is still
+/// provisioning the initial WSS rollback fallback must wait on `FALLBACK_LOCK`
+/// so its `Welcome` includes the fallback URL and pin.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pair_retry_waits_for_initial_fallback_provisioning() -> Result<()> {
+    struct PeerLink {
+        target: Core,
+        caller: String,
+    }
+    impl crate::peers::Session for PeerLink {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let target = self.target.clone();
+            let caller = self.caller.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &target,
+                    crate::action::Actor::Peer(caller),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"shared": false, "capabilities": [crate::link::PHONE_PAIR_OFFER]},
+            })
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let peer_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let statuses = Arc::new(Statuses::default());
+    let peer_core = core_with(peer_root.path(), statuses)?;
+    let hub_core = crate::projector_tests::core(hub_root.path())?;
+
+    crate::config::patch(&peer_core, json!({"connections": direct_only(0)})).await?;
+    let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
+    wait_until(|| crate::phone_endpoint::ready_for_pairing().is_some()).await?;
+    // Ensure fallback starts unprovisioned (as on a brand-new peer before its first pairing).
+    crate::phone_endpoint::set_fallback(None);
+
+    hub_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: peer_core.clone(),
+                caller: hub_core.state.host.clone(),
+            }),
+        )))?;
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+            }),
+        )))?;
+
+    let phone = Arc::new(Phone::new()?);
+    hub_core.state.store.lock().pair_phone(&PairedPhone {
+        id: phone.id(),
+        name: "My Phone".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(phone.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        ..PairedPhone::default()
+    })?;
+
+    let offer_res = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+    let river_pilot_phone_client::PairingLink::V2 { daemon, code, .. } =
+        river_pilot_phone_client::parse_pairing_link(
+            offer_res["link"].as_str().context("offer link")?,
+        )?
+    else {
+        bail!("expected v=2 link");
+    };
+
+    // Pause fallback provisioning so attempt 1 persists the pairing row and waits on FALLBACK_LOCK.
+    let held_fallback = crate::phones::lock_fallback_for_test().await;
+    let phone_app1 = app(&phone)?;
+    let phone_app2 = app(&phone)?;
+    let dial1 = phone_app1.connect(
+        daemon.clone(),
+        Some(river_pilot_phone_client::PairingClaim {
+            code: code.clone(),
+            name: "My Phone".into(),
+        }),
+    );
+    let task1 = tokio::spawn(async move { dial1.next().await });
+    wait_until(|| {
+        peer_core
+            .state
+            .store
+            .lock()
+            .paired_phone(&phone.id())
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await?;
+
+    // Retry arrives with the same code while fallback provisioning is still paused,
+    // and provisioning stays paused past STEP_DEADLINE (10s) to prove neither initial
+    // redemption nor retry is closed with 4003 "no hello in time".
+    let dial2 = phone_app2.connect(
+        daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code,
+            name: "My Phone".into(),
+        }),
+    );
+    let mut task2 = tokio::spawn(async move { dial2.next().await });
+    assert!(
+        timeout(
+            river_pilot_net::endpoint::STEP_DEADLINE + Duration::from_millis(500),
+            &mut task2,
+        )
+        .await
+        .is_err(),
+        "retry must wait for fallback provisioning past STEP_DEADLINE without 4003 timeout or premature Welcome"
+    );
+
+    // Releasing fallback provisioning lets both initial redemption and retry welcome with fallback URL + pin.
+    drop(held_fallback);
+    let ev1 = timeout(WAIT, task1)
+        .await
+        .context("initial welcome after fallback ready")??
+        .context("initial dial event")?;
+    let river_pilot_phone_client::DialEvent::Welcomed {
+        welcome: welcome1, ..
+    } = ev1
+    else {
+        bail!("expected Welcomed on initial redemption");
+    };
+    assert!(
+        welcome1.fallback.is_some(),
+        "initial Welcome must include rollback fallback URL and pin"
+    );
+    let ev2 = timeout(WAIT, task2)
+        .await
+        .context("retry welcome after fallback ready")??
+        .context("retry dial event")?;
+    let river_pilot_phone_client::DialEvent::Welcomed {
+        welcome: welcome2, ..
+    } = ev2
+    else {
+        bail!("expected Welcomed on retry");
+    };
+    assert!(
+        welcome2.fallback.is_some(),
+        "retry Welcome must include rollback fallback URL and pin"
+    );
+
     supervise.abort();
     Ok(())
 }

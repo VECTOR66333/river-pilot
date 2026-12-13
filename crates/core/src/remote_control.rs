@@ -447,15 +447,22 @@ fn phone_capabilities() -> Value {
     json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true})
 }
 
+fn is_shared_hub(core: &Core) -> bool {
+    core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled
+}
+
 /// Capabilities advertised for a linked personal peer reached through this
 /// hub's phone proxy fallback. Derived from the peer's advertised link
-/// capabilities where relevant, with `steers`, `models`/`modelSettings`,
-/// `sidebarOrder`, `sync`/`turns`/`items`, `dashboard`, `documents`, and
-/// `newThreads` disabled on the proxy route.
-fn proxied_phone_capabilities(peer: &Peer) -> Value {
+/// capabilities where relevant, with `models`/`modelSettings`, `sidebarOrder`,
+/// `sync`/`turns`/`items`, `dashboard`, `documents`, and `newThreads` disabled
+/// on the proxy route.
+fn proxied_phone_capabilities(core: &Core, peer: &Peer) -> Value {
+    let direct_pair =
+        !is_shared_hub(core) && !peer.is_shared() && peer.runs(crate::link::PHONE_PAIR_OFFER);
     json!({
         "questionBatches": true,
         "questionDismiss": peer.runs(crate::link::DISMISS_QUESTION),
+        "directPair": direct_pair,
         "models": false,
         "sidebarOrder": false,
         "dashboard": false,
@@ -470,7 +477,7 @@ fn proxied_phone_capabilities(peer: &Peer) -> Value {
         "modelSettings": false,
         "needs": true,
         "attachments": peer.runs(crate::link::ANSWER_ATTACHMENTS),
-        "steers": false,
+        "steers": peer.runs(crate::link::RIVER_PILOT_EVENTS),
         "documents": false,
     })
 }
@@ -871,13 +878,14 @@ pub(crate) async fn answer_for_host(
     core: &Core,
     own: &str,
     host: &str,
+    device: &str,
     call: &str,
     args: Value,
 ) -> Result<Value> {
     if host == own {
         return answer(core, call, args).await;
     }
-    if core.state.peers.is_shared() {
+    if is_shared_hub(core) {
         bail!("This River Pilot is {own}; it does not serve host {host}");
     }
     let Some(peer) = core.state.peers.get(host) else {
@@ -889,17 +897,16 @@ pub(crate) async fn answer_for_host(
     if !peer.session.connected() {
         bail!("Linked host {host} is not connected");
     }
-    answer_peer(core, &peer, call, args).await
+    answer_peer(core, &peer, device, call, args).await
 }
 
 /// Authorizes a proxied phone action as `Actor::RemoteControl`, rejects any
 /// thread locally known to belong to another host, rejects warp-targeted
 /// actions (`UpdateWarp`, `MoveWarp`) unless the hub's own store confirms the
 /// warp is a personal warp (`sharedHost == null`) so `H -> P -> S` cannot
-/// bypass shared-host exclusion, and unconditionally downgrades
-/// `Delivery::Steer` to `Delivery::Queue` because the remote peer executes
-/// proxied calls as `Actor::Peer` (where `action::run` does not apply the
-/// `Actor::RemoteControl` Stop-pause guard atomically).
+/// bypass shared-host exclusion, and downgrades `Delivery::Steer` to
+/// `Delivery::Queue` for legacy peers without `RIVER_PILOT_EVENTS` (whose
+/// older queue logic auto-skipped unanswered pending questions on Steer).
 fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Result<()> {
     crate::action::authorize(&Actor::RemoteControl, action)?;
     if let Some(thread_id) = action.thread_id() {
@@ -933,7 +940,10 @@ fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Resu
                 bail!("Thread {before_id} does not belong to host {}", peer.host);
             }
         }
-        Action::Send { delivery, .. } if *delivery == crate::queue::Delivery::Steer => {
+        Action::Send { delivery, .. }
+            if !peer.runs(crate::link::RIVER_PILOT_EVENTS)
+                && *delivery == crate::queue::Delivery::Steer =>
+        {
             *delivery = crate::queue::Delivery::Queue;
         }
         _ => {}
@@ -961,7 +971,13 @@ fn filter_proxied_action_reply(peer_host: &str, action: &Action, mut reply: Valu
     reply
 }
 
-async fn answer_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Result<Value> {
+async fn answer_peer(
+    core: &Core,
+    peer: &Peer,
+    device: &str,
+    call: &str,
+    args: Value,
+) -> Result<Value> {
     match call {
         "snapshot" => {
             let args = serde_json::from_value::<Option<SnapshotArgs>>(args)?.unwrap_or_default();
@@ -969,9 +985,56 @@ async fn answer_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Resul
             Ok(phone_snapshot_from_peer(
                 snapshot,
                 &peer.host,
-                proxied_phone_capabilities(peer),
+                proxied_phone_capabilities(core, peer),
                 args,
             ))
+        }
+        "direct_pair" => {
+            anyhow::ensure!(
+                !is_shared_hub(core) && !peer.is_shared(),
+                "Direct phone pairing is not available for shared hosts"
+            );
+            anyhow::ensure!(
+                peer.runs(crate::link::PHONE_PAIR_OFFER),
+                "Linked host {} does not support direct phone pairing yet; update River Pilot there",
+                peer.name
+            );
+            let core_cl = core.clone();
+            let dev = device.to_owned();
+            let phone =
+                tokio::task::spawn_blocking(move || core_cl.state.store.lock().paired_phone(&dev))
+                    .await
+                    .context("checking paired phone")??
+                    .context("This phone is not paired with this River Pilot, or was removed")?;
+            let key = crate::phone_pairing::ValidatedP256Key::decode(&phone.public_key)
+                .map_err(|r| anyhow::anyhow!("Paired phone public key is invalid: {r}"))?;
+            anyhow::ensure!(
+                key.device_id() == device,
+                "Paired phone key does not match authenticated device"
+            );
+            let reply = peer
+                .call(Request::PhonePairOffer {
+                    public_key: phone.public_key,
+                })
+                .await?;
+            let offer: crate::phones::DevicePairOffer =
+                serde_json::from_value(reply).context("reading direct pairing offer")?;
+            anyhow::ensure!(
+                offer
+                    .link
+                    .starts_with(river_pilot_relay_protocol::direct::LINK_PREFIX)
+                    && offer.host == peer.host,
+                "Linked host {} returned an invalid direct pairing offer",
+                peer.name
+            );
+            let name = if offer.name.is_empty() {
+                peer.name.clone()
+            } else {
+                offer.name
+            };
+            Ok(
+                json!({ "link": offer.link, "host": peer.host, "name": name, "expiresAt": offer.expires_at }),
+            )
         }
         "transcript_page" => {
             let TranscriptArgs { thread_id, before } = serde_json::from_value(args)?;
@@ -997,6 +1060,13 @@ async fn answer_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Resul
         "act" => {
             let ActArgs { mut action } = serde_json::from_value(args)?;
             prepare_proxied_action(core, peer, &mut action)?;
+            // Bare `act` carries no command receipt, so match `#31617` by
+            // steering phone sends for peers that preserve unanswered questions
+            // on Steer (`RIVER_PILOT_EVENTS`). Legacy peers without it stay on
+            // `Queue` (already downgraded in `prepare_proxied_action`).
+            if peer.runs(crate::link::RIVER_PILOT_EVENTS) {
+                crate::action::steer_from_phone(&Actor::RemoteControl, &mut action);
+            }
             // Older peers that advertise `COMMAND_SET_PLACEMENT` can still
             // forward bare `Request::Act` transitively, whereas
             // `Request::Command` refuses non-owning hosts on every build.
@@ -1021,6 +1091,11 @@ async fn answer_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Resul
             } = serde_json::from_value(args)?;
             prepare_proxied_action(core, peer, &mut action)?;
             command.fresh()?;
+            // For River Pilot peers (`RIVER_PILOT_EVENTS`), preserve the phone's
+            // `delivery` on `command` so receipts owned by an older pre-#31617
+            // exact-digest peer keep their digest across route changes and
+            // retries (legacy peers without `RIVER_PILOT_EVENTS` were downgraded
+            // to `Queue` in `prepare_proxied_action` above).
             let reply = peer
                 .call(
                     Request::Act {

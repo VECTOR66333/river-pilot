@@ -26,6 +26,7 @@ import ai.river.pilot.kit.PairingLinkProblem
 import ai.river.pilot.kit.PendingRemovals
 import ai.river.pilot.kit.PinnedRoute
 import ai.river.pilot.kit.QuestionDrafts
+import ai.river.pilot.kit.RelayError
 import ai.river.pilot.kit.RelayRequest
 import ai.river.pilot.kit.RelayTiming
 import ai.river.pilot.kit.RelayTransport
@@ -66,12 +67,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import uniffi.river_pilot_mobile_ffi.DeviceInfo
 import uniffi.river_pilot_mobile_ffi.EndpointConfig
 import uniffi.river_pilot_mobile_ffi.PhoneClient
@@ -93,6 +98,11 @@ data class PairingTarget(
     val hostId: String,
     val hostName: String?,
 )
+
+/** Decoded `direct_pair` reply from a proxying hub; redacts `link` from `toString()`. */
+internal class DirectPairOffer(val link: String, val host: String) {
+    override fun toString(): String = "DirectPairOffer(host=$host, link=<redacted>)"
+}
 
 /**
  * The one object the screens share: the store, the multi-computer relay pool, and the lifecycle
@@ -277,6 +287,14 @@ class AppModel(
     val pairingConnection: StateFlow<ConnectionState?> =
         multiRelay?.pairingConnection ?: EMPTY_PAIRING_CONNECTION
 
+    var directPairingHost by mutableStateOf<String?>(null)
+        private set
+    val directPairErrors = mutableStateMapOf<String, String>()
+    private var directPairHubId: String? = null
+    private var directPairAttemptId: Long? = null
+    private var directPairJob: Job? = null
+    private var directPairSeq = 0L
+
     /** How this build reaches a River Pilot at `address`; a `quiet` connection's path is not shown in Settings. */
     private fun route(
         address: RiverPilotAddress,
@@ -399,6 +417,7 @@ class AppModel(
     }
 
     private var started = false
+    private var backgrounded = false
     private var pauseJob: Job? = null
     private var stopAllJob: Job? = null
 
@@ -560,6 +579,76 @@ class AppModel(
 
     fun pairingFor(hostId: String): DirectPairing? = pairings.firstOrNull { it.hostId == hostId }
 
+    fun canConnectDirectly(host: HostState): Boolean =
+        !isDirectlyPaired(host.id) && host.online && multiRelay?.proxyHubFor(host.id) != null && host.snapshot?.capabilities?.directPair == true
+
+    /** Requests a key-bound `v=2` link from the proxying hub and feeds it into the existing pairing flow. */
+    fun connectDirectly(targetHostId: String) {
+        if (isDirectlyPaired(targetHostId)) { directPairErrors.remove(targetHostId); return }
+        if (backgrounded || directPairingHost != null || pairingState is PairingState.Pairing) return
+        val relay = multiRelay
+        val hubId = relay?.proxyHubFor(targetHostId) ?: return run { directPairErrors[targetHostId] = "Not connected through a paired computer." }
+        val seq = ++directPairSeq
+        directPairErrors.remove(targetHostId)
+        directPairingHost = targetHostId
+        directPairHubId = hubId
+        directPairJob = scope.launch {
+            val parsed = try {
+                val obj = withTimeout(timing.connectTimeout) { relay.callVia(hubId, targetHostId, "direct_pair", JsonObject(emptyMap())) } as? JsonObject
+                fun field(key: String) = (obj?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.ifEmpty { null }
+                val offer = DirectPairOffer(field("link") ?: error("Couldn’t read the direct pairing reply."), field("host") ?: error("Couldn’t read the direct pairing reply."))
+                check(offer.host == targetHostId) { "Direct pairing reply was for another computer." }
+                val decoded = try { parseLink(offer.link) } catch (p: PairingLinkProblem) { throw p } catch (_: Exception) { error("Invalid pairing link.") }
+                val irohAddress = decoded.address as? RiverPilotAddress.Iroh
+                check(irohAddress != null) { "Direct pairing requires an Iroh link." }
+                check(decoded.host == targetHostId) { "Pairing link was for another computer." }
+                check(pairings.none { it.hostId != targetHostId && it.iroh?.endpointId == irohAddress.endpointId }) { "Pairing link matches another paired computer." }
+                decoded
+            } catch (error: Exception) {
+                if (error is CancellationException && error !is TimeoutCancellationException) {
+                    if (directPairSeq == seq) clearDirectPairState()
+                    throw error
+                }
+                val reason = when (error) {
+                    is TimeoutCancellationException -> "Timed out connecting directly."
+                    is RelayError.HostError -> error.hostMessage.ifBlank { "Couldn’t connect directly." }
+                    is RelayError -> "Lost connection to the paired computer."
+                    is PairingLinkProblem -> error.message?.ifBlank { null } ?: "Invalid pairing link."
+                    is IllegalStateException -> error.message ?: "Couldn’t connect directly."
+                    else -> "Couldn’t connect directly."
+                }
+                if (directPairSeq != seq) return@launch
+                clearDirectPairState()
+                directPairErrors[targetHostId] = reason
+                return@launch
+            }
+            if (directPairSeq != seq) return@launch
+            if (backgrounded || pairingState is PairingState.Pairing) { clearDirectPairState(); return@launch }
+            if (isDirectlyPaired(targetHostId)) { clearDirectPairState(); return@launch }
+            if (relay.proxyHubFor(targetHostId) != hubId) { clearDirectPairState(); directPairErrors[targetHostId] = "Lost connection to the paired computer."; return@launch }
+            pair(parsed, directTargetHostId = targetHostId)
+        }
+    }
+
+    private fun clearDirectPairState() { directPairingHost = null; directPairHubId = null; directPairAttemptId = null }
+
+    private fun cancelDirectPair() {
+        directPairSeq += 1
+        directPairJob?.cancel()
+        directPairJob = null
+        val hadDirectAttempt = directPairAttemptId != null && directPairAttemptId == pairingAttempt
+        clearDirectPairState()
+        if (hadDirectAttempt) {
+            val previousEndpoint = pendingPairingEndpoint
+            pendingPairingEndpoint = null
+            pairingAttempt += 1
+            scope.launch {
+                multiRelay?.cancelPairing()
+                finishPairingEndpoint(previousEndpoint)
+            }
+        }
+    }
+
     /**
      * A link another app opened River Pilot with: it pairs only once the user confirms it. Another app's
      * link arriving while a confirmation prompt is already showing is ignored, so a later intent
@@ -599,24 +688,34 @@ class AppModel(
      * Pairs with an additional (or re-paired) River Pilot computer without interrupting any
      * computers already connected.
      */
-    internal fun pair(link: PairingLink) {
-        pauseJob?.cancel()
-        pauseJob = null
-        // Each attempt shows only its own outcome: what an earlier notice said goes.
-        notice = null
+    internal fun pair(link: PairingLink, directTargetHostId: String? = null) {
+        if (directTargetHostId == null) {
+            pauseJob?.cancel()
+            pauseJob = null
+            directPairSeq += 1
+            directPairJob?.cancel()
+            directPairJob = null
+            clearDirectPairState()
+            // Each attempt shows only its own outcome: what an earlier notice said goes.
+            notice = null
+        } else if (backgrounded || pairingState is PairingState.Pairing) {
+            clearDirectPairState()
+            return
+        }
         val previousEndpoint = pendingPairingEndpoint
         val nextEndpoint = (link.address as? RiverPilotAddress.Iroh)?.endpointId
         pendingPairingEndpoint = nextEndpoint
         if (previousEndpoint != null && previousEndpoint != nextEndpoint) {
             finishPairingEndpoint(previousEndpoint)
         }
-        pairingState = PairingState.Pairing(link.displayName("River Pilot"))
         val attempt = ++pairingAttempt
+        if (directTargetHostId != null) directPairAttemptId = attempt
+        else pairingState = PairingState.Pairing(link.displayName("River Pilot"))
         scope.launch {
             // Pairing a River Pilot this phone is still removing itself from: the new pairing wins.
             removals.clear { it.sameRiverPilotAs(link) }
             if (attempt != pairingAttempt) return@launch
-            multiRelay?.startPairing(attempt, link, deviceName())
+            multiRelay?.startPairing(attempt, link, deviceName(), expectedHostId = directTargetHostId)
         }
     }
 
@@ -636,6 +735,10 @@ class AppModel(
 
     /** Stops pairing from a link without affecting already-paired computers. */
     fun cancelPairing() {
+        directPairSeq += 1
+        directPairJob?.cancel()
+        directPairJob = null
+        clearDirectPairState()
         val previousEndpoint = pendingPairingEndpoint
         pendingPairingEndpoint = null
         pairingAttempt += 1
@@ -658,12 +761,15 @@ class AppModel(
      */
     fun forget(hostId: String) {
         val target = pairings.firstOrNull { it.hostId == hostId } ?: return
+        directPairErrors.remove(hostId)
+        if (hostId == directPairHubId || hostId == directPairingHost) cancelDirectPair()
         // Saved first: a phone that dies now still tells the River Pilot on its next launch.
         removals.mark(target)
         val remaining = pairings.filterNot { it.hostId == hostId }
         pairingsStore.saveAll(remaining)
         pairings = remaining
         if (remaining.isEmpty()) {
+            directPairErrors.clear()
             showSettings = false
             closeAddComputer()
         }
@@ -706,16 +812,17 @@ class AppModel(
             val promotedLive = multiRelay?.currentSlotToken(event.pairing.hostId) == slotToken
             if (!promotedLive && attemptId != pairingAttempt) return
             val isCurrentAttempt = attemptId == pairingAttempt
+            val isDirectPair = attemptId == directPairAttemptId
             val welcomedEndpoint = event.pairing.iroh?.endpointId
             if (welcomedEndpoint != null) deferredForgottenEndpoints.remove(welcomedEndpoint)
-            upsertPairing(event.pairing, switchOrdering = isCurrentAttempt)
+            directPairErrors.remove(event.pairing.hostId)
+            upsertPairing(event.pairing, switchOrdering = isCurrentAttempt && !isDirectPair)
             if (isCurrentAttempt) {
                 val previousEndpoint = pendingPairingEndpoint
                 pendingPairingEndpoint = null
                 if (previousEndpoint != welcomedEndpoint) finishPairingEndpoint(previousEndpoint)
-                pairingCompletions += 1
-                pairingState = PairingState.Idle
-                notice = null
+                if (isDirectPair) clearDirectPairState()
+                else { pairingCompletions += 1; pairingState = PairingState.Idle; notice = null }
             }
             return
         }
@@ -729,7 +836,10 @@ class AppModel(
             is DirectLink.Event.PairingFailed -> {
                 val previousEndpoint = pendingPairingEndpoint
                 pendingPairingEndpoint = null
-                pairingState = PairingState.Failed(event.reason)
+                if (attemptId == directPairAttemptId) {
+                    directPairingHost?.let { directPairErrors[it] = event.reason }
+                    clearDirectPairState()
+                } else pairingState = PairingState.Failed(event.reason)
                 scope.launch {
                     multiRelay?.cancelPairing()
                     finishPairingEndpoint(previousEndpoint)
@@ -762,10 +872,13 @@ class AppModel(
             is DirectLink.Event.Removed -> {
                 val existing = pairings.firstOrNull { it.hostId == hostId } ?: return
                 if (existing.device != event.pairing.device) return
+                directPairErrors.remove(hostId)
+                if (hostId == directPairHubId || hostId == directPairingHost) cancelDirectPair()
                 val remaining = pairings.filterNot { it.hostId == hostId }
                 pairingsStore.saveAll(remaining)
                 pairings = remaining
                 if (remaining.isEmpty()) {
+                    directPairErrors.clear()
                     showSettings = false
                     closeAddComputer()
                 }
@@ -833,7 +946,7 @@ class AppModel(
             }
         }
         if (switchOrdering) {
-            val keepExplicitFilter = !isUnifiedSidebar && previousSize > 1 && next.any { it.hostId == orderingHost }
+            val keepExplicitFilter = !isUnifiedSidebar && (previousSize > 1 || orderingHost == welcomed.hostId) && next.any { it.hostId == orderingHost }
             if (replaced == null && next.size > 1) {
                 if (!keepExplicitFilter) chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
             } else if ((!isUnifiedSidebar || next.size == 1) && orderingHost != welcomed.hostId) {
@@ -888,6 +1001,8 @@ class AppModel(
         if (endpointId == null) return
         if (deferredForgottenEndpoints.remove(endpointId)) {
             forgetOrDeferTransportKey(endpointId)
+        } else if (!endpointInUseByPairing(endpointId)) {
+            iroh.release(endpointId)
         }
     }
 
@@ -928,6 +1043,7 @@ class AppModel(
                 val allSuspended =
                     pairings.isNotEmpty() &&
                         pairingState !is PairingState.Pairing &&
+                        directPairingHost == null &&
                         pairings.all { pairingStatuses.value[it.hostId]?.suspended == true }
                 networkChanges.changed(change, allSuspended)
             }
@@ -940,6 +1056,8 @@ class AppModel(
      * `APP_BACKGROUND` firewall. Active pairing attempts awaiting confirmation are left running.
      */
     internal fun backgrounded() {
+        backgrounded = true
+        cancelDirectPair()
         freshness.backgrounded(SystemClock.elapsedRealtime())
         updates.onBackgrounded()
         val relay = multiRelay ?: return
@@ -960,6 +1078,7 @@ class AppModel(
      * probes and resyncs.
      */
     internal fun foregrounded() {
+        backgrounded = false
         pauseJob?.cancel()
         pauseJob = null
         networkChanges.foregrounded()
@@ -1087,6 +1206,10 @@ class AppModel(
 
     /** Tears down background coroutines and relay slots cleanly (for test cleanup). */
     internal suspend fun close() {
+        directPairSeq += 1
+        directPairJob?.cancel()
+        directPairJob = null
+        clearDirectPairState()
         pauseJob?.cancel()
         pauseJob = null
         stopAllJob?.cancel()

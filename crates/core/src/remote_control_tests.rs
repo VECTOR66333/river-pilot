@@ -1836,7 +1836,10 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
             caller_host: hub.state.host.clone(),
             shared: false,
             state_shared: false,
-            capabilities: vec![crate::link::DISMISS_QUESTION.into()],
+            capabilities: vec![
+                crate::link::DISMISS_QUESTION.into(),
+                crate::link::RIVER_PILOT_EVENTS.into(),
+            ],
             connected: personal_connected.clone(),
             calls: personal_calls.clone(),
             seen_deliveries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -1910,6 +1913,7 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
             &hub,
             &hub.state.host,
             host,
+            "test-device",
             "snapshot",
             json!({"retired": false}),
         )
@@ -1932,6 +1936,7 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
         &hub,
         &hub.state.host,
         &personal_core.state.host,
+        "test-device",
         "snapshot",
         json!({"retired": false}),
     )
@@ -1964,7 +1969,7 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
     );
     assert_eq!(snap["capabilities"]["sync"], json!(false));
     assert_eq!(snap["capabilities"]["turns"], json!(false));
-    assert_eq!(snap["capabilities"]["steers"], json!(false));
+    assert_eq!(snap["capabilities"]["steers"], json!(true));
     assert_eq!(snap["capabilities"]["models"], json!(false));
     assert_eq!(snap["capabilities"]["modelSettings"], json!(false));
     assert_eq!(snap["capabilities"]["sidebarOrder"], json!(false));
@@ -1984,6 +1989,7 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
             &hub,
             &hub.state.host,
             &personal_core.state.host,
+            "test-device",
             "snapshot",
             json!({}),
         )
@@ -2002,6 +2008,7 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
             &hub,
             &hub.state.host,
             &personal_core.state.host,
+            "test-device",
             "snapshot",
             json!({}),
         )
@@ -2049,6 +2056,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
             capabilities: vec![
                 crate::link::DISMISS_QUESTION.into(),
                 crate::link::ANSWER_ATTACHMENTS.into(),
+                crate::link::RIVER_PILOT_EVENTS.into(),
             ],
             connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             calls: peer_calls.clone(),
@@ -2084,6 +2092,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "snapshot",
         json!({"retired": false}),
     )
@@ -2101,6 +2110,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "transcript_page",
         json!({"threadId": public_tid}),
     )
@@ -2111,6 +2121,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
             &hub,
             &hub.state.host,
             &peer_core.state.host,
+            "test-device",
             "transcript_page",
             json!({"threadId": private_tid}),
         )
@@ -2124,6 +2135,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "act",
         json!({"action": {"action": "set_unread", "id": public_tid, "unread": true}}),
     )
@@ -2134,6 +2146,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
             &hub,
             &hub.state.host,
             &peer_core.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "set_unread", "id": private_tid, "unread": true}}),
         )
@@ -2148,6 +2161,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
             &hub,
             &hub.state.host,
             &peer_core.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "delete_thread", "id": public_tid}}),
         )
@@ -2176,6 +2190,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
                 &hub,
                 &hub.state.host,
                 &peer_core.state.host,
+                "test-device",
                 blocked,
                 json!({}),
             )
@@ -2189,31 +2204,42 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         before_calls
     );
 
-    // Proxied Steer via both `act` and `command` is unconditionally downgraded to Queue
-    // so a proxied phone can never bypass a Stop-paused queue on the remote peer.
-    let _ = crate::remote_control::answer_for_host(
-        &hub,
-        &hub.state.host,
-        &peer_core.state.host,
-        "act",
-        json!({"action": {"action": "send", "id": public_tid, "prompt": "queued via act", "skills": [], "attachments": [], "delivery": "steer"}}),
-    )
-    .await;
-    let _ = crate::remote_control::answer_for_host(
-        &hub,
-        &hub.state.host,
-        &peer_core.state.host,
-        "command",
-        json!({
-            "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
-            "action": {"action": "send", "id": public_tid, "prompt": "queued via command", "skills": [], "attachments": [], "delivery": "steer"}
-        }),
-    )
-    .await;
+    // Proxied bare `act` phone sends always steer (`steer_from_phone`) for
+    // River Pilot peers (`RIVER_PILOT_EVENTS`), while `command` preserves the
+    // phone's delivery (forwarding `steer` without downgrading and keeping
+    // legacy `queue` retries intact for exact-digest peers).
+    for delivery in ["queue", "steer"] {
+        let _ = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "test-device",
+            "act",
+            json!({"action": {"action": "send", "id": public_tid, "prompt": format!("act {delivery}"), "skills": [], "attachments": [], "delivery": delivery}}),
+        )
+        .await;
+        let _ = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "test-device",
+            "command",
+            json!({
+                "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "send", "id": public_tid, "prompt": format!("command {delivery}"), "skills": [], "attachments": [], "delivery": delivery}
+            }),
+        )
+        .await;
+    }
     assert_eq!(
         *seen_deliveries.lock(),
-        vec![crate::queue::Delivery::Queue, crate::queue::Delivery::Queue],
-        "proxied Steer must always downgrade to Queue before reaching peer"
+        vec![
+            crate::queue::Delivery::Steer,
+            crate::queue::Delivery::Queue,
+            crate::queue::Delivery::Steer,
+            crate::queue::Delivery::Steer,
+        ],
+        "proxied act must steer and proxied command must preserve delivery for receipt identity"
     );
 
     // Proxied save_attachment & read_image forward cleanly over the host link.
@@ -2221,6 +2247,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "save_attachment",
         json!({"name": "note.txt", "mediaType": "text/plain", "bytesBase64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"proxied")}),
     )
@@ -2240,6 +2267,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "read_image",
         json!({"path": "tiny.png", "cwd": img_dir}),
     )
@@ -2256,6 +2284,7 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "needs",
         json!({}),
     )
@@ -2453,6 +2482,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "snapshot",
         json!({"retired": false}),
     )
@@ -2476,6 +2506,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
             &hub,
             &hub.state.host,
             &peer_core.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "update_warp", "warp": shared_id, "name": "Hijacked"}}),
         )
@@ -2489,6 +2520,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
             &hub,
             &hub.state.host,
             &peer_core.state.host,
+            "test-device",
             "command",
             json!({
                 "command": {"id": format!("cmd-{shared_id}"), "at": chrono::Utc::now().timestamp_millis()},
@@ -2505,6 +2537,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
             &hub,
             &hub.state.host,
             &peer_core.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "move_warp", "warp": shared_id, "placement": "active"}}),
         )
@@ -2526,6 +2559,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "act",
         json!({"action": {"action": "update_warp", "warp": w_personal.id, "name": "Personal Renamed"}}),
     )
@@ -2538,6 +2572,7 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "act",
         json!({"action": {"action": "move_warp", "warp": w_personal.id, "placement": "active"}}),
     )
@@ -3042,6 +3077,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
         &hub,
         &hub.state.host,
         &old_peer.state.host,
+        "test-device",
         "snapshot",
         json!({"retired": false}),
     )
@@ -3053,6 +3089,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
             &hub,
             &hub.state.host,
             &old_peer.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "set_placement", "id": old_peer_tid, "placement": "backlog"}}),
         )
@@ -3070,6 +3107,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
         &hub,
         &hub.state.host,
         &new_peer.state.host,
+        "test-device",
         "snapshot",
         json!({"retired": false}),
     )
@@ -3082,6 +3120,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
         &hub,
         &hub.state.host,
         &new_peer.state.host,
+        "test-device",
         "act",
         json!({"action": {"action": "set_placement", "id": peer_tid, "placement": "backlog"}}),
     )
@@ -3109,6 +3148,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
         &hub,
         &hub.state.host,
         &new_peer.state.host,
+        "test-device",
         "command",
         retire_cmd.clone(),
     )
@@ -3128,6 +3168,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
         &hub,
         &hub.state.host,
         &new_peer.state.host,
+        "test-device",
         "command",
         retire_cmd,
     )
@@ -3140,6 +3181,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
             &hub,
             &hub.state.host,
             &new_peer.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "set_placement", "id": isolated_tid, "placement": "backlog"}}),
         )
@@ -3154,6 +3196,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
             &hub,
             &hub.state.host,
             &new_peer.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "set_placement", "id": hub_tid, "placement": "backlog"}}),
         )
@@ -3165,6 +3208,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
             &hub,
             &hub.state.host,
             &new_peer.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "set_placement", "id": shared_on_both_tid, "placement": "retired"}}),
         )
@@ -3181,6 +3225,7 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
             &hub,
             &hub.state.host,
             &new_peer.state.host,
+            "test-device",
             "act",
             json!({"action": {"action": "set_placement", "id": shared_only_p_tid, "placement": "retired"}}),
         )
@@ -3333,6 +3378,7 @@ async fn hub_proxy_set_placement_wraps_act_as_command_to_block_transitive_forwar
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "act",
         json!({"action": {"action": "set_placement", "id": third_tid, "placement": "retired"}}),
     )
@@ -3355,6 +3401,7 @@ async fn hub_proxy_set_placement_wraps_act_as_command_to_block_transitive_forwar
         &hub,
         &hub.state.host,
         &peer_core.state.host,
+        "test-device",
         "act",
         json!({"action": {"action": "set_placement", "id": own_tid, "placement": "backlog"}}),
     )
@@ -3366,5 +3413,1249 @@ async fn hub_proxy_set_placement_wraps_act_as_command_to_block_transitive_forwar
         crate::model::Placement::Backlog
     );
     assert_eq!(seen_requests.lock().as_slice(), &["command", "command"]);
+    Ok(())
+}
+
+fn register_paired_phone(
+    core: &crate::app::Core,
+    phone: &crate::phone_pairing_tests::Phone,
+) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    core.state
+        .store
+        .lock()
+        .pair_phone(&crate::phone_pairing::PairedPhone {
+            id: phone.id(),
+            name: "Work Phone".into(),
+            platform: river_pilot_relay_protocol::direct::Platform::Ios,
+            public_key: URL_SAFE_NO_PAD.encode(phone.public_key()),
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            ..Default::default()
+        })
+}
+
+fn stub_peer(
+    name: &str,
+    peer_core: crate::app::Core,
+    caller_host: String,
+    shared: bool,
+    state_shared: bool,
+    capabilities: Vec<String>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> std::sync::Arc<crate::peers::Peer> {
+    let host = peer_core.state.host.clone();
+    std::sync::Arc::new(crate::peers::Peer::new(
+        host,
+        name.into(),
+        std::sync::Arc::new(TestPeerSession {
+            peer_core,
+            caller_host,
+            shared,
+            state_shared,
+            capabilities,
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            calls,
+            seen_deliveries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ))
+}
+
+#[tokio::test]
+async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // Layer 1: PHONE_PAIR_OFFER is in DIAL_CAPABILITIES and PEER_ONLY_CAPABILITIES
+    // (so shared daemon links strip it automatically on both hello and client).
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::PHONE_PAIR_OFFER));
+    assert!(crate::link::PEER_ONLY_CAPABILITIES.contains(&crate::link::PHONE_PAIR_OFFER));
+
+    let hub_root = tempfile::tempdir()?;
+    let new_peer_root = tempfile::tempdir()?;
+    let old_peer_root = tempfile::tempdir()?;
+    let shared_peer_root = tempfile::tempdir()?;
+    let state_shared_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let new_peer_core = crate::projector_tests::core(new_peer_root.path())?;
+    let old_peer_core = crate::projector_tests::core(old_peer_root.path())?;
+    let shared_peer_core = crate::projector_tests::core(shared_peer_root.path())?;
+    let state_shared_core = crate::projector_tests::core(state_shared_root.path())?;
+
+    let phone = crate::phone_pairing_tests::Phone::new()?;
+    let pub_key_b64 = URL_SAFE_NO_PAD.encode(phone.public_key());
+    register_paired_phone(&hub, &phone)?;
+
+    let new_calls = Arc::new(AtomicUsize::new(0));
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    let shared_calls = Arc::new(AtomicUsize::new(0));
+    let state_shared_calls = Arc::new(AtomicUsize::new(0));
+
+    hub.state.peers.register(stub_peer(
+        "new-vm",
+        new_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        vec![
+            crate::link::DISMISS_QUESTION.into(),
+            crate::link::PHONE_PAIR_OFFER.into(),
+        ],
+        new_calls.clone(),
+    ))?;
+    hub.state.peers.register(stub_peer(
+        "old-vm",
+        old_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        vec![crate::link::DISMISS_QUESTION.into()],
+        old_calls.clone(),
+    ))?;
+    hub.state.peers.register(stub_peer(
+        "team-box",
+        shared_peer_core.clone(),
+        hub.state.host.clone(),
+        true,
+        false,
+        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        shared_calls.clone(),
+    ))?;
+    hub.state.peers.register(stub_peer(
+        "hello-shared",
+        state_shared_core.clone(),
+        hub.state.host.clone(),
+        false,
+        true,
+        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        state_shared_calls.clone(),
+    ))?;
+
+    // Capability matrix:
+    // 1. New hub + new peer -> directPair: true (and old-phone known keys stay intact).
+    let new_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(new_snap["capabilities"]["directPair"], json!(true));
+    assert_eq!(new_snap["capabilities"]["questionBatches"], json!(true));
+    assert_eq!(new_snap["capabilities"]["commands"], json!(true));
+    // 2. New hub + old peer -> directPair: false and direct_pair refused cleanly without calling peer.
+    let old_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &old_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(old_snap["capabilities"]["directPair"], json!(false));
+    let before_old = old_calls.load(Ordering::SeqCst);
+    let old_err = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &old_peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{old_err:#}").contains("does not support direct phone pairing"),
+        "expected clean old-peer refusal: {old_err:#}"
+    );
+    assert_eq!(old_calls.load(Ordering::SeqCst), before_old);
+    // 3. New phone + old hub: own snapshot (or legacy proxied snapshot) has no directPair key.
+    let own_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &hub.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert!(own_snap["capabilities"].get("directPair").is_none());
+    // 4. Old hub + new peer: normal QR offer still transitions to AwaitingApproval.
+    let qr_offers = crate::phone_pairing::Offers::default();
+    let qr = qr_offers.open()?;
+    let qr_claimed = qr_offers
+        .claim(
+            &new_peer_core.state.store.lock(),
+            &qr.code,
+            crate::phone_approval::AttemptInfo {
+                device: phone.id(),
+                public_key: phone.public_key().to_vec(),
+                name: "Work Phone".into(),
+                platform: river_pilot_relay_protocol::direct::Platform::Ios,
+                info: Default::default(),
+                digits: "123456".into(),
+                transport: "t-qr".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        qr_claimed,
+        crate::phone_approval::Claimed::Waiting { .. }
+    ));
+
+    // Layer 2 (Hub): shared peers (trait OR hello daemon.shared) are refused without calling peer.
+    for (host, calls) in [
+        (&shared_peer_core.state.host, &shared_calls),
+        (&state_shared_core.state.host, &state_shared_calls),
+    ] {
+        assert!(
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                host,
+                &phone.id(),
+                "direct_pair",
+                json!({}),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // Layer 2 (Hub): shared hub (`config.shared_daemon.enabled` tested FIRST while peer is still
+    // registered in `by_host`, then `peers.set_shared(true)` which also clears peers) refuses
+    // without calling peer.
+    let before_new = new_calls.load(Ordering::SeqCst);
+    hub.state.config.lock().shared_daemon.enabled = true;
+    let cfg_shared_err = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{cfg_shared_err:#}").contains("does not serve host"),
+        "expected shared-hub refusal, got {cfg_shared_err:#}"
+    );
+    assert_eq!(new_calls.load(Ordering::SeqCst), before_new);
+    // Snapshot on config-shared hub is also refused without touching peer.
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer_core.state.host,
+            &phone.id(),
+            "snapshot",
+            json!({"retired": false}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(new_calls.load(Ordering::SeqCst), before_new);
+    hub.state.config.lock().shared_daemon.enabled = false;
+
+    hub.state.peers.set_shared(true);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer_core.state.host,
+            &phone.id(),
+            "direct_pair",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(new_calls.load(Ordering::SeqCst), before_new);
+    hub.state.peers.set_shared(false);
+
+    // Layer 3 (Peer P): prepare P with phones enabled and ready reach, then test every rejection.
+    new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: true,
+        ..Default::default()
+    });
+    let fake_ready = || {
+        Some((
+            "node-id-test".to_owned(),
+            crate::phone_iroh::Reach {
+                relays: Vec::new(),
+                lookup: "none".into(),
+                addrs: vec!["127.0.0.1:41234".into()],
+                wss: None,
+                fallback: None,
+            },
+        ))
+    };
+    let offers = crate::phone_pairing::Offers::default();
+
+    // Missing caller in P.state.peers -> refused.
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &new_peer_core,
+            &offers,
+            fake_ready(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+
+    // Caller registered as shared on P -> refused.
+    let shared_caller_root = tempfile::tempdir()?;
+    let shared_caller_core = crate::projector_tests::core(shared_caller_root.path())?;
+    new_peer_core.state.peers.register(stub_peer(
+        "shared-hub",
+        shared_caller_core.clone(),
+        new_peer_core.state.host.clone(),
+        true,
+        false,
+        Vec::new(),
+        Arc::new(AtomicUsize::new(0)),
+    ))?;
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &new_peer_core,
+            &offers,
+            fake_ready(),
+            &shared_caller_core.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+
+    // Register personal hub on P -> now succeeds when P is personal, fails when P is shared.
+    new_peer_core.state.peers.register(stub_peer(
+        "Laptop",
+        hub.clone(),
+        new_peer_core.state.host.clone(),
+        false,
+        false,
+        Vec::new(),
+        Arc::new(AtomicUsize::new(0)),
+    ))?;
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &new_peer_core,
+            &offers,
+            fake_ready(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_ok()
+    );
+
+    // P marked shared via config.shared_daemon.enabled (tested FIRST while hub is still in peers) -> refused.
+    new_peer_core.state.config.lock().shared_daemon.enabled = true;
+    let p_cfg_err = crate::phones::pair_for_peer_with(
+        &new_peer_core,
+        &offers,
+        fake_ready(),
+        &hub.state.host,
+        &pub_key_b64,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{p_cfg_err:#}").contains("Shared daemons"),
+        "expected Layer 3 shared-daemon refusal, got {p_cfg_err:#}"
+    );
+    new_peer_core.state.config.lock().shared_daemon.enabled = false;
+
+    // P marked shared via peers.set_shared(true) -> refused.
+    new_peer_core.state.peers.set_shared(true);
+    let p_flag_err = crate::phones::pair_for_peer_with(
+        &new_peer_core,
+        &offers,
+        fake_ready(),
+        &hub.state.host,
+        &pub_key_b64,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{p_flag_err:#}").contains("Shared daemons"),
+        "expected Layer 3 shared-daemon refusal, got {p_flag_err:#}"
+    );
+    new_peer_core.state.peers.set_shared(false);
+
+    // Session policy: shared_client refuses Request::PhonePairOffer, and non-Peer actors are refused.
+    let req = crate::session::Request::PhonePairOffer {
+        public_key: pub_key_b64.clone(),
+    };
+    let shared_client_err = crate::session::handle_in_with_session_policy(
+        &new_peer_core,
+        Actor::Peer(hub.state.host.clone()),
+        req.clone(),
+        None,
+        crate::session::CallPolicy::default(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{shared_client_err:#}").contains("shared-daemon client"));
+    for actor in [Actor::User, Actor::RemoteControl, Actor::Agent("t1".into())] {
+        let err = crate::session::handle_in(&new_peer_core, actor, req.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("directly linked personal peer"),
+            "non-peer actor must be refused: {err:#}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redaction() -> Result<()>
+{
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let p1_root = tempfile::tempdir()?;
+    let p2_root = tempfile::tempdir()?;
+    let s_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let p1 = crate::projector_tests::core(p1_root.path())?;
+    let p2 = crate::projector_tests::core(p2_root.path())?;
+    let s = crate::projector_tests::core(s_root.path())?;
+
+    let phone = crate::phone_pairing_tests::Phone::new()?;
+    let attacker = crate::phone_pairing_tests::Phone::new()?;
+    let pub_key_b64 = URL_SAFE_NO_PAD.encode(phone.public_key());
+    let attacker_key_b64 = URL_SAFE_NO_PAD.encode(attacker.public_key());
+    register_paired_phone(&hub, &phone)?;
+
+    let p1_calls = Arc::new(AtomicUsize::new(0));
+    let p2_calls = Arc::new(AtomicUsize::new(0));
+    let s_calls = Arc::new(AtomicUsize::new(0));
+
+    // Topology: H <-> P1, P1 -> P2 (personal) and P1 -> S (shared). H is NOT linked to P2 or S.
+    let seen_key = Arc::new(parking_lot::Mutex::new(None::<String>));
+    struct CapturingPeer {
+        p1: crate::app::Core,
+        seen_key: Arc<parking_lot::Mutex<Option<String>>>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::peers::Session for CapturingPeer {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let crate::session::Request::PhonePairOffer { public_key } = request {
+                *self.seen_key.lock() = Some(public_key);
+                let host = self.p1.state.host.clone();
+                return Box::pin(async move {
+                    Ok(json!({
+                        "link": format!("{}v=2&node=n1&code=secret-code&host={host}&name=p1", river_pilot_relay_protocol::direct::LINK_PREFIX),
+                        "host": host,
+                        "name": "p1",
+                        "expiresAt": 1234567890u64,
+                    }))
+                });
+            }
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> serde_json::Value {
+            json!({
+                "state": "connected",
+                "daemon": {"shared": false, "capabilities": [crate::link::PHONE_PAIR_OFFER]},
+            })
+        }
+    }
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        p1.state.host.clone(),
+        "p1".into(),
+        Arc::new(CapturingPeer {
+            p1: p1.clone(),
+            seen_key: seen_key.clone(),
+            calls: p1_calls.clone(),
+        }),
+    )))?;
+    p1.state.peers.register(stub_peer(
+        "Laptop",
+        hub.clone(),
+        p1.state.host.clone(),
+        false,
+        false,
+        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        Arc::new(AtomicUsize::new(0)),
+    ))?;
+    p1.state.peers.register(stub_peer(
+        "p2",
+        p2.clone(),
+        p1.state.host.clone(),
+        false,
+        false,
+        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        p2_calls.clone(),
+    ))?;
+    p1.state.peers.register(stub_peer(
+        "shared-s",
+        s.clone(),
+        p1.state.host.clone(),
+        true,
+        false,
+        Vec::new(),
+        s_calls.clone(),
+    ))?;
+
+    // Strict 1-hop bound: Request::PhonePairOffer properties (routed_to itself stays private to
+    // session.rs and is directly tested in session::phone_pair_offer_tests).
+    let req = crate::session::Request::PhonePairOffer {
+        public_key: pub_key_b64.clone(),
+    };
+    assert_eq!(req.requires(), Some(crate::link::PHONE_PAIR_OFFER));
+    assert!(!req.replay_safe());
+    assert!(req.only_while_connected());
+
+    // Transitive H -> P1 -> P2 and H -> P1 -> S cannot be reached via H.
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &p2.state.host,
+            &phone.id(),
+            "direct_pair",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(p2_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(s_calls.load(Ordering::SeqCst), 0);
+
+    // Hub ignores any attacker-supplied key or host in phone args and uses ONLY authenticated device's stored key.
+    let res = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &p1.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({"publicKey": attacker_key_b64, "host": p2.state.host}),
+    )
+    .await?;
+    assert_eq!(res["host"], json!(p1.state.host));
+    assert_eq!(seen_key.lock().as_deref(), Some(pub_key_b64.as_str()));
+    assert_eq!(p2_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(s_calls.load(Ordering::SeqCst), 0);
+
+    // DevicePairOffer Debug redacts link & code.
+    let parsed: crate::phones::DevicePairOffer = serde_json::from_value(res)?;
+    let dbg = format!("{parsed:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("secret-code"));
+    assert!(!dbg.contains(&parsed.link));
+
+    // Live paired phone check on hub: unknown device refused without calling peer.
+    let before = p1_calls.load(Ordering::SeqCst);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &p1.state.host,
+            "unknown-device-id",
+            "direct_pair",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(p1_calls.load(Ordering::SeqCst), before);
+
+    // Condition 1a: revoking phone on hub immediately refuses future direct_pair without calling peer.
+    assert!(hub.state.store.lock().revoke_phone(&phone.id())?);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &p1.state.host,
+            &phone.id(),
+            "direct_pair",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(p1_calls.load(Ordering::SeqCst), before);
+
+    // Consent on P1: with connections = None or phones = false, P1 refuses without mutating config.
+    let offers = crate::phone_pairing::Offers::default();
+    let ready_stub = || {
+        Some((
+            "node-id-p1".to_owned(),
+            crate::phone_iroh::Reach {
+                relays: Vec::new(),
+                lookup: "none".into(),
+                addrs: vec!["127.0.0.1:41235".into()],
+                wss: None,
+                fallback: None,
+            },
+        ))
+    };
+    assert!(p1.state.config.lock().connections.is_none());
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    assert!(
+        p1.state.config.lock().connections.is_none(),
+        "refused PhonePairOffer must never enable connections.phones"
+    );
+    p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: false,
+        ..Default::default()
+    });
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    assert!(
+        !p1.state.config.lock().connections.as_ref().unwrap().phones,
+        "connections.phones must remain false"
+    );
+    // With phones = true but endpoint not ready -> refused cleanly.
+    p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: true,
+        ..Default::default()
+    });
+    assert!(
+        crate::phones::pair_for_peer_with(&p1, &offers, None, &hub.state.host, &pub_key_b64)
+            .is_err()
+    );
+    // Malformed / off-curve public_key -> rejected before touching the offer pool.
+    for bad in [
+        "not!base64",
+        &URL_SAFE_NO_PAD.encode([4u8; 32]),
+        &URL_SAFE_NO_PAD.encode([2u8; 65]),
+        &URL_SAFE_NO_PAD.encode([4u8; 65]),
+    ] {
+        assert!(
+            crate::phones::pair_for_peer_with(&p1, &offers, ready_stub(), &hub.state.host, bad)
+                .is_err(),
+            "malformed key {bad} must be rejected"
+        );
+    }
+    assert!(offers.inner.lock().device_open.is_empty());
+
+    // P2 #2: pair_for_peer_with refuses cleanly if the phone is already paired on P1,
+    // without touching the offer pool or overwriting P1's existing paired_phones row.
+    register_paired_phone(&p1, &phone)?;
+    assert!(
+        p1.state
+            .store
+            .lock()
+            .rename_phone(&phone.id(), "Renamed on P1")?
+    );
+    let already_err = crate::phones::pair_for_peer_with(
+        &p1,
+        &offers,
+        ready_stub(),
+        &hub.state.host,
+        &pub_key_b64,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{already_err:#}").contains("already paired"),
+        "expected already-paired refusal: {already_err:#}"
+    );
+    assert!(offers.inner.lock().device_open.is_empty());
+    assert_eq!(
+        p1.state
+            .store
+            .lock()
+            .paired_phone(&phone.id())?
+            .unwrap()
+            .name,
+        "Renamed on P1"
+    );
+
+    // P1: revoking phone on P1 blocks future direct_pair offers on P1 until manual QR Allow.
+    let transports = crate::phone_approval::Transports::default();
+    assert!(crate::phone_approval::revoke(
+        &p1.state.store.lock(),
+        &offers,
+        &transports,
+        &phone.id(),
+    )?);
+    let revoked_err = crate::phones::pair_for_peer_with(
+        &p1,
+        &offers,
+        ready_stub(),
+        &hub.state.host,
+        &pub_key_b64,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{revoked_err:#}").contains("This phone was revoked on "),
+        "expected P-side revocation block: {revoked_err:#}"
+    );
+    assert!(offers.inner.lock().device_open.is_empty());
+
+    // Condition 1a: phones::phones resolves pairedVia to the live peer name, falling back to stored name.
+    p1.state
+        .store
+        .lock()
+        .pair_phone(&crate::phone_pairing::PairedPhone {
+            id: attacker.id(),
+            name: "Phone 2".into(),
+            platform: river_pilot_relay_protocol::direct::Platform::Ios,
+            public_key: attacker_key_b64,
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            paired_via_host: Some(hub.state.host.clone()),
+            paired_via_name: Some("Old Hub Name".into()),
+            ..Default::default()
+        })?;
+    let listed = crate::phones::phones(&p1)?;
+    let entry = listed.iter().find(|p| p.id == attacker.id()).unwrap();
+    assert_eq!(
+        entry.paired_via.as_deref(),
+        Some("Laptop"),
+        "live peer name overrides stored fallback"
+    );
+    let hub_peer = p1.state.peers.get(&hub.state.host).unwrap();
+    p1.state
+        .peers
+        .unregister(&hub.state.host, &hub_peer.session);
+    let listed_offline = crate::phones::phones(&p1)?;
+    let entry_offline = listed_offline
+        .iter()
+        .find(|p| p.id == attacker.id())
+        .unwrap();
+    assert_eq!(
+        entry_offline.paired_via.as_deref(),
+        Some("Old Hub Name"),
+        "falls back to stored hub name when peer is absent"
+    );
+
+    assert_eq!(p2_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(s_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// Proves a hub-proxied phone `act` send (whether `"steer"`, `"queue"`, or no
+/// delivery, including on a Stop-paused thread) and a proxied `"steer"`
+/// `command` steer a busy personal peer thread instead of queuing, that
+/// `"queue"` / omitted `command` sends preserve `Delivery::Queue` for
+/// receipt-digest compatibility (covering Android's outbox and iOS legacy
+/// retries), and that repeated proxied commands match receipts on both
+/// post-#31617 and exact-digest pre-#31617 peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxied_phone_send_to_busy_peer_thread_steers_instead_of_queuing() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let mut store = Store::open(peer_root.path())?;
+    let id = crate::stop_all_tests::create(&mut store, "Busy peer thread, proxied steer")?;
+    drop(store);
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::stop_all_tests::core_with_model(peer_root.path(), &model.url)?;
+    let peer_host = peer_core.state.host.clone();
+
+    let peer = std::sync::Arc::new(crate::peers::Peer::new(
+        peer_host.clone(),
+        "remote-box".into(),
+        std::sync::Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: vec![crate::link::RIVER_PILOT_EVENTS.into()],
+            connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            seen_deliveries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ));
+    hub.state.peers.register(peer)?;
+
+    // Start a real running turn on the peer thread so the peer is busy.
+    let (_, started) = crate::queue::submit(
+        &peer_core,
+        &id,
+        "Work".into(),
+        Vec::new(),
+        Vec::new(),
+        Delivery::Now,
+        RequestOrigin::Send {
+            request: None,
+            from: None,
+        },
+        peer_core.state.agent.epochs(&id),
+    )?;
+    tokio::time::timeout(Duration::from_secs(10), started).await???;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while requests.load(Ordering::SeqCst) < 1 {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the peer turn started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Hold delivery on the peer so each message stays inspectable in SQLite before handover.
+    let guard = peer_core.state.agent.lock_delivery(&id).await?;
+    let send = |delivery: Option<&str>| {
+        let request = Uuid::new_v4().to_string();
+        let mut action = json!({
+            "action": "send", "id": id, "request": request, "prompt": "From proxied phone",
+            "skills": [], "attachments": [],
+        });
+        if let Some(delivery) = delivery {
+            action["delivery"] = json!(delivery);
+        }
+        (request, action)
+    };
+    let command =
+        || json!({"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()});
+    let mut cases = Vec::new();
+    for (label, delivery) in [
+        ("steer", Some("steer")),
+        ("queue", Some("queue")),
+        ("no delivery", None),
+    ] {
+        let (request, action) = send(delivery);
+        cases.push((
+            format!("proxied act, {label}"),
+            false,
+            true,
+            request,
+            "act",
+            json!({"action": action}),
+        ));
+    }
+    // Proxied `command` preserves the phone's delivery so receipts owned by an
+    // older pre-#31617 exact-digest peer keep their digest on retry: `"steer"`
+    // (new iOS commands) steers the busy peer thread, while `"queue"` / omitted
+    // (Android's outbox and iOS legacy retries) queue cleanly.
+    let (request, action) = send(Some("steer"));
+    cases.push((
+        "proxied command, steer".into(),
+        false,
+        true,
+        request,
+        "command",
+        json!({"command": command(), "action": action}),
+    ));
+    for (label, delivery) in [("queue", Some("queue")), ("no delivery", None)] {
+        let (request, action) = send(delivery);
+        cases.push((
+            format!("proxied command, {label}"),
+            false,
+            false,
+            request,
+            "command",
+            json!({"command": command(), "action": action}),
+        ));
+    }
+    let (request, action) = send(Some("steer"));
+    cases.push((
+        "proxied act, steer, queue paused".into(),
+        true,
+        true,
+        request,
+        "act",
+        json!({"action": action}),
+    ));
+    for (label, paused, expect_steer, request, call, args) in cases {
+        if paused {
+            peer_core.state.store.lock().pause_queue(&id)?;
+        }
+        let task = tokio::spawn({
+            let (hub, peer_host, call) = (hub.clone(), peer_host.clone(), call.to_owned());
+            async move {
+                crate::remote_control::answer_for_host(
+                    &hub,
+                    &hub.state.host,
+                    &peer_host,
+                    "dev-test",
+                    &call,
+                    args,
+                )
+                .await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let message = loop {
+            if let Ok(message) = peer_core.state.store.lock().queued_message(&id, &request) {
+                break message;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: the peer took the proxied message"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            message.steer, expect_steer,
+            "{label}: unexpected steer flag on busy peer thread"
+        );
+        task.abort();
+    }
+
+    // Command receipt idempotency across delivery shapes on a post-#31617 peer.
+    let cmd_req = Uuid::new_v4().to_string();
+    let cmd_id = command();
+    let cmd_args = |delivery: &str| {
+        json!({
+            "command": cmd_id,
+            "action": {
+                "action": "send", "id": id, "request": cmd_req, "prompt": "Outbox retry",
+                "skills": [], "attachments": [], "delivery": delivery,
+            }
+        })
+    };
+    let first = tokio::spawn({
+        let (hub, peer_host, args) = (hub.clone(), peer_host.clone(), cmd_args("steer"));
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &peer_host,
+                "dev-test",
+                "command",
+                args,
+            )
+            .await
+        }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let cmd_message = loop {
+        if let Ok(message) = peer_core.state.store.lock().queued_message(&id, &cmd_req) {
+            break message;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "peer took proxied command"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(cmd_message.steer, "proxied command message must steer");
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(10), first).await???;
+    for delivery in ["steer", "queue"] {
+        let again = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_host,
+            "dev-test",
+            "command",
+            cmd_args(delivery),
+        )
+        .await
+        .with_context(|| format!("proxied command repeated as {delivery}"))?;
+        assert_eq!(
+            again[crate::receipts::REPEATED],
+            true,
+            "{delivery}: {again}"
+        );
+    }
+
+    // Backwards compatibility: an older pre-#31617 exact-digest peer holding an
+    // existing `Queue` receipt must accept a retried legacy `Queue` command
+    // through this upgraded hub without a digest mismatch.
+    use serde_json::Value;
+    use std::sync::Arc;
+    struct ExactDigestLegacyPeer {
+        recorded: parking_lot::Mutex<std::collections::HashMap<String, String>>,
+    }
+    impl crate::peers::Session for ExactDigestLegacyPeer {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let res = (|| -> Result<Value> {
+                let crate::session::Request::Command { command, run } = request else {
+                    anyhow::bail!("expected Request::Command");
+                };
+                let digest = serde_json::to_string(&*run)?;
+                let mut map = self.recorded.lock();
+                if let Some(prev) = map.get(&command.id) {
+                    if prev != &digest {
+                        anyhow::bail!("command {} already named another request", command.id);
+                    }
+                    return Ok(json!({crate::receipts::REPEATED: true}));
+                }
+                map.insert(command.id, digest);
+                Ok(json!({"queued": true}))
+            })();
+            Box::pin(async move { res })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "shared": false,
+                    "capabilities": [crate::link::RIVER_PILOT_EVENTS],
+                }
+            })
+        }
+    }
+    let legacy_host = "pre-31617-peer";
+    let legacy_cmd_id = Uuid::new_v4().to_string();
+    let legacy_req = Uuid::new_v4().to_string();
+    let legacy_action: crate::action::Action = serde_json::from_value(json!({
+        "action": "send", "id": id, "request": legacy_req, "prompt": "Legacy outbox entry",
+        "skills": [], "attachments": [], "delivery": "queue",
+    }))?;
+    let recorded_digest = serde_json::to_string(&crate::session::Request::Act {
+        action: legacy_action,
+    })?;
+    let mut initial_receipts = std::collections::HashMap::new();
+    initial_receipts.insert(legacy_cmd_id.clone(), recorded_digest);
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        legacy_host.into(),
+        "Legacy VM".into(),
+        Arc::new(ExactDigestLegacyPeer {
+            recorded: parking_lot::Mutex::new(initial_receipts),
+        }),
+    )))?;
+    let legacy_retry = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        legacy_host,
+        "dev-test",
+        "command",
+        json!({
+            "command": {"id": legacy_cmd_id, "at": chrono::Utc::now().timestamp_millis()},
+            "action": {
+                "action": "send", "id": id, "request": legacy_req, "prompt": "Legacy outbox entry",
+                "skills": [], "attachments": [], "delivery": "queue",
+            }
+        }),
+    )
+    .await
+    .context("legacy queue retry on exact-digest pre-#31617 peer must succeed")?;
+    assert_eq!(legacy_retry[crate::receipts::REPEATED], true);
+
+    peer_core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Compatibility guard for legacy pre-River-Pilot peers (without
+/// `RIVER_PILOT_EVENTS`) whose older queue logic auto-skipped unanswered
+/// pending questions on `Delivery::Steer`: the hub advertises `steers: false`
+/// and downgrades both bare `act` and `command` sends to `Delivery::Queue`
+/// without returning an error, while River Pilot peers (advertising
+/// `RIVER_PILOT_EVENTS`) advertise `steers: true` and receive `Steer`.
+#[tokio::test]
+async fn legacy_peer_without_river_pilot_events_downgrades_proxied_steers_to_queue() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let hub_root = tempfile::tempdir()?;
+    let legacy_root = tempfile::tempdir()?;
+    let modern_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let legacy_core = crate::projector_tests::core(legacy_root.path())?;
+    let modern_core = crate::projector_tests::core(modern_root.path())?;
+
+    let legacy_tid = {
+        let mut store = legacy_core.state.store.lock();
+        crate::stop_all_tests::create(&mut store, "Legacy peer thread")?
+    };
+    let modern_tid = {
+        let mut store = modern_core.state.store.lock();
+        crate::stop_all_tests::create(&mut store, "River Pilot peer thread")?
+    };
+
+    let legacy_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let modern_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        legacy_core.state.host.clone(),
+        "Legacy Daemon".into(),
+        Arc::new(TestPeerSession {
+            peer_core: legacy_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: vec!["hosts".into(), crate::link::DISMISS_QUESTION.into()],
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: legacy_seen.clone(),
+        }),
+    )))?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        modern_core.state.host.clone(),
+        "River Pilot VM".into(),
+        Arc::new(TestPeerSession {
+            peer_core: modern_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: vec!["hosts".into(), crate::link::RIVER_PILOT_EVENTS.into()],
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: modern_seen.clone(),
+        }),
+    )))?;
+
+    let legacy_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &legacy_core.state.host,
+        "dev-test",
+        "snapshot",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(
+        legacy_snap["capabilities"]["steers"],
+        json!(false),
+        "legacy peer without RIVER_PILOT_EVENTS must advertise steers: false"
+    );
+
+    let modern_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &modern_core.state.host,
+        "dev-test",
+        "snapshot",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(
+        modern_snap["capabilities"]["steers"],
+        json!(true),
+        "River Pilot peer with RIVER_PILOT_EVENTS must advertise steers: true"
+    );
+
+    // Every proxied send shape (act steer/queue/omitted + command steer/queue)
+    // to a legacy peer must succeed with zero error and downgrade to Queue.
+    for (op, args) in [
+        (
+            "act",
+            json!({"action": {"action": "send", "id": legacy_tid, "prompt": "legacy act steer", "skills": [], "attachments": [], "delivery": "steer"}}),
+        ),
+        (
+            "act",
+            json!({"action": {"action": "send", "id": legacy_tid, "prompt": "legacy act queue", "skills": [], "attachments": [], "delivery": "queue"}}),
+        ),
+        (
+            "act",
+            json!({"action": {"action": "send", "id": legacy_tid, "prompt": "legacy act default", "skills": [], "attachments": []}}),
+        ),
+        (
+            "command",
+            json!({
+                "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "send", "id": legacy_tid, "prompt": "legacy cmd steer", "skills": [], "attachments": [], "delivery": "steer"}
+            }),
+        ),
+        (
+            "command",
+            json!({
+                "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "send", "id": legacy_tid, "prompt": "legacy cmd queue", "skills": [], "attachments": [], "delivery": "queue"}
+            }),
+        ),
+    ] {
+        let reply = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &legacy_core.state.host,
+            "dev-test",
+            op,
+            args,
+        )
+        .await
+        .with_context(|| format!("legacy peer {op} send must queue without error"))?;
+        assert!(reply.is_object());
+    }
+    assert_eq!(
+        *legacy_seen.lock(),
+        vec![
+            crate::queue::Delivery::Queue,
+            crate::queue::Delivery::Queue,
+            crate::queue::Delivery::Queue,
+            crate::queue::Delivery::Queue,
+            crate::queue::Delivery::Queue,
+        ],
+        "legacy peer without RIVER_PILOT_EVENTS must receive only Queue"
+    );
+
+    // A River Pilot peer with RIVER_PILOT_EVENTS still receives Steer on bare
+    // act (queue or steer) and preserves Steer/Queue on command.
+    for (op, args) in [
+        (
+            "act",
+            json!({"action": {"action": "send", "id": modern_tid, "prompt": "modern act queue", "skills": [], "attachments": [], "delivery": "queue"}}),
+        ),
+        (
+            "act",
+            json!({"action": {"action": "send", "id": modern_tid, "prompt": "modern act steer", "skills": [], "attachments": [], "delivery": "steer"}}),
+        ),
+        (
+            "command",
+            json!({
+                "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "send", "id": modern_tid, "prompt": "modern cmd steer", "skills": [], "attachments": [], "delivery": "steer"}
+            }),
+        ),
+        (
+            "command",
+            json!({
+                "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "send", "id": modern_tid, "prompt": "modern cmd queue", "skills": [], "attachments": [], "delivery": "queue"}
+            }),
+        ),
+    ] {
+        let reply = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &modern_core.state.host,
+            "dev-test",
+            op,
+            args,
+        )
+        .await
+        .with_context(|| format!("modern peer {op} send must succeed"))?;
+        assert!(reply.is_object());
+    }
+    assert_eq!(
+        *modern_seen.lock(),
+        vec![
+            crate::queue::Delivery::Steer,
+            crate::queue::Delivery::Steer,
+            crate::queue::Delivery::Steer,
+            crate::queue::Delivery::Queue,
+        ],
+        "River Pilot peer with RIVER_PILOT_EVENTS must steer act and preserve command delivery"
+    );
+
     Ok(())
 }

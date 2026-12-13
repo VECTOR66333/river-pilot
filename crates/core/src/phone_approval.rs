@@ -44,7 +44,9 @@ use tokio::sync::oneshot;
 use tracing::warn;
 
 use crate::{
-    phone_pairing::{OfferState, Offers, PairedPhone, Refusal, clean_name, clean_text, sha256},
+    phone_pairing::{
+        OfferState, Offers, PairedPhone, Refusal, clean_name, clean_text, ct_eq, sha256,
+    },
     store::Store,
 };
 
@@ -156,10 +158,72 @@ fn now_text() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+fn build_paired_phone(info: &AttemptInfo, paired_via: Option<(String, String)>) -> PairedPhone {
+    let at = now_text();
+    let non_empty = |text: &str| {
+        let text = clean_text(text);
+        (!text.is_empty()).then_some(text)
+    };
+    let (paired_via_host, paired_via_name) = match paired_via {
+        Some((host, name)) => (non_empty(&host), non_empty(&name)),
+        None => (None, None),
+    };
+    PairedPhone {
+        id: info.device.clone(),
+        name: clean_name(&info.name, info.platform),
+        platform: info.platform,
+        public_key: URL_SAFE_NO_PAD.encode(&info.public_key),
+        paired_at: at.clone(),
+        last_seen_at: Some(at.clone()),
+        transport_id: Some(info.transport.clone()),
+        model: non_empty(&info.info.model),
+        os: non_empty(&info.info.os),
+        app_version: non_empty(&info.info.app_version),
+        reported_ip: info.info.reported_ip,
+        paired_via_host,
+        paired_via_name,
+        last_active_at: Some(at),
+        pairing: Some(uuid::Uuid::new_v4().to_string()),
+        ..PairedPhone::default()
+    }
+}
+
 impl Offers {
     /// Presents `code` for the phone `info` describes. The caller checked
     /// the hello's signature, and holds the store lock.
+    #[cfg(test)]
     pub fn claim(&self, store: &Store, code: &str, info: AttemptInfo) -> Result<Claimed, Refusal> {
+        self.claim_for_iroh(store, None, code, info)
+            .map(|(claimed, _)| claimed)
+    }
+
+    /// Presents `code` over Iroh, also registering `info.transport` in
+    /// `transports` when a device-key-bound offer pairs immediately. Returns
+    /// `(claimed, newly_paired)` where `newly_paired` is true only when a
+    /// key-bound offer just created a new pairing.
+    #[cfg(test)]
+    pub(crate) fn claim_for_iroh(
+        &self,
+        store: &Store,
+        transports: Option<&Transports>,
+        code: &str,
+        info: AttemptInfo,
+    ) -> Result<(Claimed, bool), Refusal> {
+        self.claim_for_iroh_with_policy(store, transports, code, info, |_| true)
+    }
+
+    /// Like [`Self::claim_for_iroh`], evaluating `direct_allowed(from_host)`
+    /// while holding the offers lock so transitioning to shared-daemon mode or
+    /// unlinking `from_host` invalidates and refuses any pending
+    /// device-key-bound offer even before `configure` runs.
+    pub(crate) fn claim_for_iroh_with_policy(
+        &self,
+        store: &Store,
+        transports: Option<&Transports>,
+        code: &str,
+        info: AttemptInfo,
+        direct_allowed: impl FnOnce(&str) -> bool,
+    ) -> Result<(Claimed, bool), Refusal> {
         let Some(code) = URL_SAFE_NO_PAD
             .decode(code.trim_end_matches('='))
             .ok()
@@ -168,9 +232,7 @@ impl Offers {
             return Err(refused_code(UNKNOWN));
         };
         let hash = sha256(&code);
-        let same = |other: &[u8; 32]| {
-            aws_lc_rs::constant_time::verify_slices_are_equal(other, &hash).is_ok()
-        };
+        let same = |other: &[u8; 32]| ct_eq(other, &hash);
         let now = Instant::now();
         let mut inner = self.inner.lock();
         inner.prune(now);
@@ -199,12 +261,77 @@ impl Offers {
                         debug_assert!(waiting.is_some());
                         previous.refuse(replaced());
                     }
-                    return Ok(Claimed::Waiting {
-                        attempt: id,
-                        decision,
-                    });
+                    return Ok((
+                        Claimed::Waiting {
+                            attempt: id,
+                            decision,
+                        },
+                        false,
+                    ));
                 }
             }
+        }
+        if let Some(index) = inner.device_open.iter().position(|offer| same(&offer.hash)) {
+            let offer = inner.device_open.remove(index);
+            if inner.direct_offers_disabled || !direct_allowed(&offer.from_host) {
+                inner.record_closed(offer.hash, DENIED, now);
+                return Err(denied());
+            }
+            if !ct_eq(offer.expected_public_key.as_bytes(), &info.public_key) {
+                // Wrong device key: permanently close as leaked so even the
+                // rightful key cannot redeem a leaked code.
+                inner.record_closed(offer.hash, LEAKED, now);
+                return Err(leaked());
+            }
+            let revoked_on_host = store
+                .is_direct_pair_revoked(&info.device)
+                .map_err(|error| {
+                    warn!(error = %format!("{error:#}"), "checking direct-pair revocation");
+                    Refusal::new(crate::phone_pairing::CLOSE_INTERNAL, "retry")
+                })?;
+            if revoked_on_host {
+                inner.record_closed(offer.hash, DENIED, now);
+                return Err(revoked());
+            }
+            let existing = store.paired_phone(&info.device).map_err(|error| {
+                warn!(error = %format!("{error:#}"), "checking existing phone pairing");
+                Refusal::new(crate::phone_pairing::CLOSE_INTERNAL, "retry")
+            })?;
+            if let Some(existing) = existing {
+                let same_key = URL_SAFE_NO_PAD
+                    .decode(&existing.public_key)
+                    .is_ok_and(|stored| ct_eq(&stored, &info.public_key));
+                if !same_key {
+                    inner.record_closed(offer.hash, UNKNOWN, now);
+                    return Err(Refusal::new(
+                        river_pilot_relay_protocol::direct::CLOSE_BAD_HELLO,
+                        "another phone is paired under this key's id",
+                    ));
+                }
+                // Already paired with the same key: preserve existing row
+                // (name, pairedAt, pairedVia, generation) and live sessions.
+                inner.allowed.push(Allowed {
+                    hash: offer.hash,
+                    device: existing.id.clone(),
+                    expires: offer.expires,
+                });
+                return Ok((Claimed::Paired(Box::new(existing)), false));
+            }
+            let phone = build_paired_phone(&info, Some((offer.from_host, offer.via_name)));
+            if let Err(error) = store.pair_phone(&phone) {
+                inner.record_closed(offer.hash, UNKNOWN, now);
+                warn!(error = %format!("{error:#}"), "pairing a phone from a key-bound offer");
+                return Err(Refusal::new(crate::phone_pairing::CLOSE_INTERNAL, "retry"));
+            }
+            if let Some(transports) = transports {
+                transports.register(&phone.id, &info.transport);
+            }
+            inner.allowed.push(Allowed {
+                hash: offer.hash,
+                device: phone.id.clone(),
+                expires: offer.expires,
+            });
+            return Ok((Claimed::Paired(Box::new(phone)), true));
         }
         if let Some(allowed) = inner.allowed.iter().find(|allowed| same(&allowed.hash)) {
             if allowed.device != info.device {
@@ -219,9 +346,9 @@ impl Offers {
                 .filter(|phone| {
                     URL_SAFE_NO_PAD
                         .decode(&phone.public_key)
-                        .is_ok_and(|key| key == info.public_key)
+                        .is_ok_and(|key| ct_eq(&key, &info.public_key))
                 })
-                .map(|phone| Claimed::Paired(Box::new(phone)))
+                .map(|phone| (Claimed::Paired(Box::new(phone)), false))
                 .ok_or_else(|| refused_code(USED));
         }
         let token = inner
@@ -270,31 +397,11 @@ impl Offers {
         let Some(waiting) = offer.waiting else {
             return Err(AllowError::Stale);
         };
-        let at = now_text();
         let info = &waiting.info;
-        let non_empty = |text: &str| {
-            let text = clean_text(text);
-            (!text.is_empty()).then_some(text)
-        };
-        let phone = PairedPhone {
-            id: info.device.clone(),
-            name: clean_name(&info.name, info.platform),
-            platform: info.platform,
-            public_key: URL_SAFE_NO_PAD.encode(&info.public_key),
-            paired_at: at.clone(),
-            last_seen_at: Some(at.clone()),
-            transport_id: Some(info.transport.clone()),
-            model: non_empty(&info.info.model),
-            os: non_empty(&info.info.os),
-            app_version: non_empty(&info.info.app_version),
-            reported_ip: info.info.reported_ip,
-            last_active_at: Some(at),
-            pairing: Some(uuid::Uuid::new_v4().to_string()),
-            ..PairedPhone::default()
-        };
-        if let Err(error) = store.pair_phone(&phone) {
+        let phone = build_paired_phone(info, None);
+        if let Err(error) = store.pair_phone_manual(&phone) {
             inner.settled.insert(offer.id, (OfferState::Closed, now));
-            inner.closed.push((offer.hash, UNKNOWN, now));
+            inner.record_closed(offer.hash, UNKNOWN, now);
             waiting.refuse(Refusal::new(crate::phone_pairing::CLOSE_INTERNAL, "retry"));
             return Err(AllowError::Failed(error));
         }
@@ -394,6 +501,17 @@ impl Offers {
                 Some(refusal.clone()),
                 now,
             );
+        }
+        let mut closed_device = Vec::new();
+        inner.device_open.retain(|offer| {
+            let drop_it = offer.expected_public_key.device_id() == device;
+            if drop_it {
+                closed_device.push(offer.hash);
+            }
+            !drop_it
+        });
+        for hash in closed_device {
+            inner.record_closed(hash, DENIED, now);
         }
         inner.allowed.retain(|allowed| allowed.device != device);
     }

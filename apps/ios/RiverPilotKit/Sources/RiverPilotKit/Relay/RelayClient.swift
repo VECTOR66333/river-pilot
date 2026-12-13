@@ -249,6 +249,9 @@ public actor RelayClient: RelayTransport {
     /// How many calls wait for a swap, for tests.
     var callsWaitingForTheSwap: Int { swapWaiters.count }
 
+    /// How many calls await an answer, for tests.
+    var pendingCallCount: Int { pending.count }
+
     /// The swap to generation `next` is served, or ended without it: the
     /// calls that waited for it go on, onto its connection if it is open.
     private func swapEnded(_ next: Int?) {
@@ -445,12 +448,14 @@ public actor RelayClient: RelayTransport {
     }
 
     public func call(host: String, _ name: String, args: JSONValue = [:]) async throws -> JSONValue {
+        try Task.checkCancellation()
         // Moving onto a connection already admitted (the move from
         // `wss://`, a resume's winner): the call waits for it, with no
         // clock, and is turned away only if the swap ends without it.
         while swapping != nil, socket == nil || state != .open {
             await withCheckedContinuation { swapWaiters.append($0) }
         }
+        try Task.checkCancellation()
         guard let socket, state == .open else {
             throw RelayError.notConnected(call: name, host: host)
         }
@@ -458,19 +463,27 @@ public actor RelayClient: RelayTransport {
         nextId += 1
         let frame = ClientCall(host: host, id: id, call: name, args: args)
         let text = String(decoding: try JSONCoding.encoder.encode(frame), as: UTF8.self)
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = Pending(host: host, call: name, continuation: continuation)
-            Task {
-                do {
-                    try await socket.send(text)
-                } catch {
-                    await self.expire(id, error: .connectionLost(call: name, host: host))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pending[id] = Pending(host: host, call: name, continuation: continuation)
+                Task {
+                    do {
+                        try await socket.send(text)
+                    } catch {
+                        await self.expire(id, error: RelayError.connectionLost(call: name, host: host))
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.expire(id, error: CancellationError()) }
         }
     }
 
-    private func expire(_ id: UInt64, error: RelayError) {
+    private func expire(_ id: UInt64, error: any Error) {
         guard let entry = pending.removeValue(forKey: id) else { return }
         entry.continuation.resume(throwing: error)
         adoptIfIdle()

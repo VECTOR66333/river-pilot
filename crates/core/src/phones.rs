@@ -257,6 +257,9 @@ pub fn configure(core: &Core) {
     let ssh_inbound = !iroh_hosts.allow.is_empty();
     let ssh_outbound =
         !shared_daemon && (!iroh_hosts.dial.is_empty() || crate::phone_endpoint::has_probe_lease());
+    CONTROL
+        .offers
+        .set_direct_offers_enabled(!shared_daemon && !core.state.peers.is_shared());
     if listen.is_none() && !phones_on {
         CONTROL.offers.clear_with(&Refusal::new(CLOSE_OFF, "off"));
     }
@@ -1214,10 +1217,13 @@ pub struct Phone {
     /// RFC 3339: when it was last admitted, by any version of the daemon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
+    /// The linked host that requested this phone's direct pairing offer, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_via: Option<String>,
 }
 
 impl Phone {
-    fn of(row: PairedPhone, connected: bool) -> Self {
+    fn of(row: PairedPhone, connected: bool, paired_via: Option<String>) -> Self {
         let path = row.last_path.clone();
         let (ip, relay) = match path.as_deref() {
             Some(PATH_RELAYED) => (None, row.last_ip.clone()),
@@ -1244,6 +1250,7 @@ impl Phone {
             reported_ip: row.reported_ip.map(|reported| reported.to_string()),
             last_active_at: row.last_active_at,
             last_seen_at: row.last_seen_at,
+            paired_via,
         }
     }
 
@@ -1268,7 +1275,15 @@ pub fn phones(core: &Core) -> Result<Vec<Phone>> {
         .into_iter()
         .map(|row| {
             let live = connected.contains(&row.id);
-            Phone::of(row, live)
+            let via = row
+                .paired_via_host
+                .as_deref()
+                .and_then(|host| core.state.peers.get(host))
+                .map(|peer| crate::phone_pairing::clean_text(&peer.name))
+                .filter(|name| !name.is_empty())
+                .or_else(|| row.paired_via_name.clone())
+                .or_else(|| row.paired_via_host.clone());
+            Phone::of(row, live, via)
         })
         .collect();
     phones.sort_by(|a, b| {
@@ -1326,11 +1341,7 @@ pub fn revoke(core: &Core, device: &str) -> Result<bool> {
     Ok(removed)
 }
 
-/// Closes `device`'s connections on both paths with 4001 and `token`.
-fn hang_up(device: &str, why: &'static str) {
-    CONTROL
-        .lines
-        .hang_up(device, &Close::new(CloseCode::NOT_PAIRED, why));
+fn hang_up_wss(device: &str) {
     CONTROL.sockets.hang_up(
         Some(device),
         &Hangup {
@@ -1338,6 +1349,14 @@ fn hang_up(device: &str, why: &'static str) {
             reason: REMOVED.into(),
         },
     );
+}
+
+/// Closes `device`'s connections on both paths with 4001 and `token`.
+fn hang_up(device: &str, why: &'static str) {
+    CONTROL
+        .lines
+        .hang_up(device, &Close::new(CloseCode::NOT_PAIRED, why));
+    hang_up_wss(device);
 }
 
 /// Unpairs a phone at its own request (`unpair`), only while its row is
@@ -1410,13 +1429,7 @@ fn allow(core: &Core, attempt: &str) -> Result<Value> {
         phone.generation(),
         &Close::new(CloseCode::NOT_PAIRED, token::REVOKED),
     );
-    CONTROL.sockets.hang_up(
-        Some(&phone.id),
-        &Hangup {
-            code: CLOSE_NOT_PAIRED,
-            reason: REMOVED.into(),
-        },
-    );
+    hang_up_wss(&phone.id);
     changed(core);
     info!(device = %phone.id, "a phone was allowed and paired");
     Ok(json!({"device": phone.id, "name": phone.name}))
@@ -1549,6 +1562,134 @@ fn refuse_while_closed(core: &Core) -> Result<()> {
         bail!("{}", crate::config::CLOSED_REFUSAL);
     }
     Ok(())
+}
+
+/// Short-lived, device-key-bound `v=2` offer (`Request::PhonePairOffer`).
+/// Redacts `link` in `Debug` so the single-use pairing code never leaks.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePairOffer {
+    pub link: String,
+    pub host: String,
+    pub name: String,
+    pub expires_at: u64,
+}
+
+impl std::fmt::Debug for DevicePairOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevicePairOffer")
+            .field("link", &"<redacted>")
+            .field("host", &self.host)
+            .field("name", &self.name)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+pub(crate) async fn ensure_fallback_for_pairing(core: &Core) {
+    #[cfg(test)]
+    if !phone_test_owns(core) {
+        return;
+    }
+    provide_fallback(core.clone(), Provide::Pairing).await;
+}
+
+pub(crate) async fn on_direct_paired(core: &Core, device: &str) {
+    #[cfg(test)]
+    if !phone_test_owns(core) {
+        return;
+    }
+    provide_fallback(core.clone(), Provide::Pairing).await;
+    hang_up_wss(device);
+    changed(core);
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_fallback_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+    FALLBACK_LOCK.lock().await
+}
+
+pub(crate) fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> Result<Value> {
+    let ready = crate::phone_endpoint::ready_for_pairing();
+    pair_for_peer_with(core, &CONTROL.offers, ready, from, public_key)
+}
+
+pub(crate) fn pair_for_peer_with(
+    core: &Core,
+    offers: &Offers,
+    ready: Option<(String, crate::phone_iroh::Reach)>,
+    from: &str,
+    public_key: &str,
+) -> Result<Value> {
+    let (shared, phones_on) = {
+        let cfg = core.state.config.lock();
+        (
+            cfg.shared_daemon.enabled,
+            cfg.connections.as_ref().is_some_and(|c| c.phones),
+        )
+    };
+    anyhow::ensure!(
+        !core.state.peers.is_shared() && !shared,
+        "Shared daemons do not issue direct phone pairing offers"
+    );
+    let caller = core
+        .state
+        .peers
+        .get(from)
+        .with_context(|| format!("Host {from} is not a linked personal peer"))?;
+    anyhow::ensure!(
+        !caller.is_shared(),
+        "Shared host {from} may not request direct phone pairing offers"
+    );
+    let key = crate::phone_pairing::ValidatedP256Key::decode(public_key)
+        .map_err(|r| anyhow::anyhow!("Invalid phone public key: {r}"))?;
+    let device = key.device_id();
+    let name = crate::remote_control::computer_name();
+    {
+        let store = core.state.store.lock();
+        anyhow::ensure!(
+            !store.is_direct_pair_revoked(&device)?,
+            "This phone was revoked on {name}; pair it again from its Settings → Phones"
+        );
+        if let Some(existing) = store.paired_phone(&device)? {
+            let same = base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                &existing.public_key,
+            )
+            .is_ok_and(|stored| crate::phone_pairing::ct_eq(&stored, key.as_bytes()));
+            if same {
+                bail!("This phone is already paired directly with {name}");
+            }
+            bail!("Another phone is already paired on {name} under this key's id");
+        }
+    }
+    anyhow::ensure!(
+        phones_on,
+        "Turn on \"Allow phones to connect\" on {name} before direct pairing"
+    );
+    let (id, reach) = ready.with_context(|| {
+        format!("Phones cannot connect to {name} yet; wait until its connection is ready")
+    })?;
+    let via = crate::phone_pairing::clean_text(&caller.name);
+    let via = if via.is_empty() { from.into() } else { via };
+    let offer = offers.open_for_device_if(from, via, key, || {
+        !(core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled)
+    })?;
+    let link = link_v2(
+        &id,
+        &reach.relays,
+        &reach.lookup,
+        &reach.addrs,
+        &offer.code,
+        &core.state.host,
+        &name,
+    );
+    Ok(serde_json::to_value(&DevicePairOffer {
+        link,
+        host: core.state.host.clone(),
+        name,
+        expires_at: offer.expires_at,
+    })?)
 }
 
 /// Opens a pairing code and the link a phone scans, with its QR code as SVG

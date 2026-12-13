@@ -9,7 +9,8 @@ hand or ask an agent to.
 Settings live in `~/.config/river-pilot/` (`$XDG_CONFIG_HOME/river-pilot` when that is
 set, `$RIVER_PILOT_CONFIG_DIR` to put them elsewhere). The main file is
 `config.toml`; River Pilot reloads it when it changes. The folder, or any file in
-it, may be a link, as a dotfile manager makes one: River Pilot watches where it
+it, may be a link, as a dotfile manager makes one (except `share-providers.toml`,
+which must be a regular file with mode 0600): River Pilot watches where it
 leads, and follows it when it is repointed. A desktop attached to a
 daemon uses that daemon's files, not its own. Newer settings live in files of
 their own beside `config.toml`, so that an older build, which rejects keys it
@@ -25,6 +26,7 @@ after a rollback.
 | `keybindings.toml` | Your keyboard shortcuts ([Keyboard shortcuts](keyboard-shortcuts.md)) |
 | `worktree.toml`, `worktree-cleanup.toml` | Worktree setup timeout and merged-worktree cleanup ([Folders and worktrees](workspaces.md)) |
 | `web-search-mode.toml`, `web-search.toml` | Web search mode and Serper limits ([Web search](web-search.md)) |
+| `share-providers.toml` | Bring-your-own HTTP share destinations ([Custom HTTP share destinations](byo-http-sharing.md)) |
 | `phones.toml` | Whether phones may connect, and where ([Phones](phones.md)) |
 | `updates.toml` | Automatic update checks ([Privacy](privacy.md)) |
 | `send-after-turn.toml` | Send after the turn ([Using River Pilot](using-river-pilot.md#send-after-the-turn)) |

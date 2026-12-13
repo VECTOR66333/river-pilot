@@ -26,6 +26,9 @@
 - [Web search](web-search.md)
 - [Interactive HTML previews](interactive-pages.md): sandboxed HTML preview
   isolation and opt-in page-to-thread replies
+- [Custom HTTP share destinations](byo-http-sharing.md): endpoint contract,
+  auth headers, status codes, timeouts, and revoke behavior for self-hosted
+  artifact sharing
 
 ## Your machines
 

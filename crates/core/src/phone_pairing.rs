@@ -12,7 +12,7 @@
 
 use std::{
     collections::HashMap,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -43,6 +43,14 @@ pub const OFFER_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// Kept under the no-artificial-limits rule (confirmed by the maintainer,
 /// 2026-11-24): only a few unused codes can pair a phone at once.
 pub const OPEN_OFFERS: usize = 4;
+
+/// TTL, global cap, and per-calling-peer cap for key-bound direct pairing offers
+/// (`Request::PhonePairOffer`), isolated from interactive QR [`OPEN_OFFERS`].
+pub const DEVICE_OFFER_LIFETIME: Duration = Duration::from_secs(120);
+pub const DEVICE_OPEN_OFFERS: usize = 16;
+pub const DEVICE_OFFERS_PER_PEER: usize = 4;
+/// Maximum closed-code hashes kept for post-close reason tokens.
+const CLOSED_CAP: usize = 256;
 
 /// How long the outcome of a spent or expired code stays readable, for a
 /// dialog or a CLI that waits on it.
@@ -116,6 +124,12 @@ pub struct PairedPhone {
         skip_serializing_if = "Option::is_none"
     )]
     pub reported_ip: Option<river_pilot_relay_protocol::phone::ReportedIp>,
+    /// Host id and fallback display name of the linked computer that requested
+    /// this phone's direct pairing offer (`Request::PhonePairOffer`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_via_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_via_name: Option<String>,
 }
 
 impl PairedPhone {
@@ -142,6 +156,42 @@ pub const PATH_WSS: &str = "wss";
 /// hex.
 pub fn device_id(public_key: &[u8]) -> String {
     hex::encode(&digest::digest(&digest::SHA256, public_key).as_ref()[..16])
+}
+
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
+/// A validated 65-byte uncompressed NIST P-256 public key on the curve.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ValidatedP256Key(Vec<u8>);
+
+impl ValidatedP256Key {
+    /// Decodes base64url and validates an uncompressed NIST P-256 point.
+    pub fn decode(public_key: &str) -> Result<Self, &'static str> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(public_key.trim_end_matches('='))
+            .map_err(|_| "public key is not base64url")?;
+        Self::from_bytes(bytes)
+    }
+
+    /// Validates raw 65-byte uncompressed NIST P-256 point bytes on the curve.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, &'static str> {
+        if bytes.len() != PUBLIC_KEY_BYTES || bytes[0] != 4 {
+            return Err("public key is not an uncompressed P-256 point");
+        }
+        aws_lc_rs::signature::ParsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &bytes)
+            .map_err(|_| "public key is not a valid P-256 point")?;
+        Ok(Self(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn device_id(&self) -> String {
+        device_id(&self.0)
+    }
 }
 
 /// A code the desktop shows to pair one phone. Its `Debug` leaves the code
@@ -224,11 +274,22 @@ pub(crate) struct Offer {
     pub(crate) waiting: Option<crate::phone_approval::Attempt>,
 }
 
+/// A short-lived, device-key-bound offer issued for a directly linked personal
+/// peer (`Request::PhonePairOffer`). Holds only the SHA-256 of the code.
+pub(crate) struct DeviceOffer {
+    pub(crate) hash: [u8; 32],
+    pub(crate) expires: Instant,
+    pub(crate) from_host: String,
+    pub(crate) via_name: String,
+    pub(crate) expected_public_key: ValidatedP256Key,
+}
+
 /// The pairing codes open now, in memory only: a daemon restart closes
 /// them all.
 pub struct Offers {
     pub(crate) inner: Mutex<OffersInner>,
     lifetime: Duration,
+    device_lifetime: Duration,
 }
 
 impl Default for Offers {
@@ -240,6 +301,8 @@ impl Default for Offers {
 #[derive(Default)]
 pub(crate) struct OffersInner {
     pub(crate) open: Vec<Offer>,
+    /// Key-bound offers for linked personal peers, isolated from `open`.
+    pub(crate) device_open: Vec<DeviceOffer>,
     pub(crate) settled: HashMap<String, (OfferState, Instant)>,
     /// Codes allowed over Iroh, until they would have expired: the phone
     /// that was allowed may present its code again after a dropped
@@ -248,9 +311,19 @@ pub(crate) struct OffersInner {
     /// Codes closed lately, by hash, with the reason token a phone that
     /// presents one again is told, for as long as outcomes stay readable.
     pub(crate) closed: Vec<([u8; 32], &'static str, Instant)>,
+    /// True while the daemon is in shared-daemon mode; blocks issuance and
+    /// redemption of device-key-bound offers.
+    pub(crate) direct_offers_disabled: bool,
 }
 
 impl OffersInner {
+    pub(crate) fn record_closed(&mut self, hash: [u8; 32], token: &'static str, now: Instant) {
+        if self.closed.len() >= CLOSED_CAP {
+            self.closed.remove(0);
+        }
+        self.closed.push((hash, token, now));
+    }
+
     /// Drops what expired: open codes nobody presented, allowed codes, and
     /// old outcomes. A code with a pairing waiting for Allow stays, with no
     /// timer of its own; its expiry is checked when Allow is clicked.
@@ -262,8 +335,18 @@ impl OffersInner {
         self.open = live;
         for offer in expired {
             self.settled.insert(offer.id, (OfferState::Expired, now));
-            self.closed
-                .push((offer.hash, river_pilot_net::close::token::EXPIRED, now));
+            self.record_closed(offer.hash, river_pilot_net::close::token::EXPIRED, now);
+        }
+        let mut expired_device = Vec::new();
+        self.device_open.retain(|offer| {
+            let live = offer.expires > now;
+            if !live {
+                expired_device.push(offer.hash);
+            }
+            live
+        });
+        for hash in expired_device {
+            self.record_closed(hash, river_pilot_net::close::token::EXPIRED, now);
         }
         self.allowed.retain(|allowed| allowed.expires > now);
         self.settled
@@ -284,11 +367,27 @@ impl OffersInner {
         now: Instant,
     ) {
         self.settled.insert(offer.id, (state, now));
-        self.closed.push((offer.hash, token, now));
+        self.record_closed(offer.hash, token, now);
         if let (Some(attempt), Some(refusal)) = (offer.waiting, refusal) {
             attempt.refuse(refusal);
         }
     }
+}
+
+fn draw_offer(lifetime: Duration) -> Result<(NewOffer, [u8; 32], Instant)> {
+    let mut code = [0u8; CODE_BYTES];
+    aws_lc_rs::rand::fill(&mut code).context("drawing a pairing code")?;
+    let now = Instant::now();
+    let expires_at = SystemTime::now()
+        .checked_add(lifetime)
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX));
+    let new = NewOffer {
+        id: uuid::Uuid::new_v4().to_string(),
+        code: URL_SAFE_NO_PAD.encode(code),
+        expires_at,
+    };
+    Ok((new, sha256(&code), now))
 }
 
 impl Offers {
@@ -297,29 +396,105 @@ impl Offers {
         Self {
             inner: Mutex::default(),
             lifetime,
+            device_lifetime: lifetime.min(DEVICE_OFFER_LIFETIME),
         }
+    }
+
+    /// Updates whether device-key-bound direct-pair offers are allowed on this
+    /// daemon (disabled in shared-daemon mode). Disabling immediately drains
+    /// every pending `device_open` offer and records each as `DENIED` under the
+    /// same lock as issuance and redemption.
+    pub fn set_direct_offers_enabled(&self, enabled: bool) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        inner.direct_offers_disabled = !enabled;
+        if !enabled {
+            let drained: Vec<_> = inner.device_open.drain(..).collect();
+            for offer in drained {
+                inner.record_closed(offer.hash, river_pilot_net::close::token::DENIED, now);
+            }
+        }
+    }
+
+    /// Opens a short-lived, device-key-bound code for personal linked peer
+    /// `from_host` in a dedicated pool, replacing any unexpired offer for the
+    /// same `(from_host, expected_public_key)` so retries never exhaust caps.
+    #[cfg(test)]
+    pub fn open_for_device(
+        &self,
+        from_host: &str,
+        via_name: String,
+        expected_public_key: ValidatedP256Key,
+    ) -> Result<NewOffer> {
+        self.open_for_device_if(from_host, via_name, expected_public_key, || true)
+    }
+
+    /// Same as [`Self::open_for_device`], also evaluating `direct_allowed`
+    /// while holding the offers lock so concurrent shared-daemon transitions
+    /// cannot mint an offer after `shared_daemon.enabled` is saved.
+    pub fn open_for_device_if(
+        &self,
+        from_host: &str,
+        via_name: String,
+        expected_public_key: ValidatedP256Key,
+        direct_allowed: impl FnOnce() -> bool,
+    ) -> Result<NewOffer> {
+        anyhow::ensure!(!from_host.is_empty(), "linked host id is required");
+        let (new, hash, now) = draw_offer(self.device_lifetime)?;
+        let mut inner = self.inner.lock();
+        inner.prune(now);
+        anyhow::ensure!(
+            !inner.direct_offers_disabled && direct_allowed(),
+            "Shared daemons do not issue direct phone pairing offers"
+        );
+        let mut replaced_hashes = Vec::new();
+        inner.device_open.retain(|o| {
+            let dup = o.from_host == from_host
+                && ct_eq(
+                    o.expected_public_key.as_bytes(),
+                    expected_public_key.as_bytes(),
+                );
+            if dup {
+                replaced_hashes.push(o.hash);
+            }
+            !dup
+        });
+        for old_hash in replaced_hashes {
+            // Match QR `OfferState::Replaced` wire behavior (`DENIED` / 4005).
+            inner.record_closed(old_hash, river_pilot_net::close::token::DENIED, now);
+        }
+        let peer_count = inner
+            .device_open
+            .iter()
+            .filter(|o| o.from_host == from_host)
+            .count();
+        anyhow::ensure!(
+            peer_count < DEVICE_OFFERS_PER_PEER,
+            "Too many pending direct pairing offers from linked host"
+        );
+        anyhow::ensure!(
+            inner.device_open.len() < DEVICE_OPEN_OFFERS,
+            "Too many pending direct pairing offers; try again shortly"
+        );
+        inner.device_open.push(DeviceOffer {
+            hash,
+            expires: now + self.device_lifetime,
+            from_host: from_host.to_owned(),
+            via_name,
+            expected_public_key,
+        });
+        Ok(new)
     }
 
     /// Opens a code good for this set's lifetime ([`OFFER_LIFETIME`]).
     pub fn open(&self) -> Result<NewOffer> {
-        let mut code = [0u8; CODE_BYTES];
-        aws_lc_rs::rand::fill(&mut code).context("drawing a pairing code")?;
-        let now = Instant::now();
-        let expires_at = SystemTime::now()
-            .checked_add(self.lifetime)
-            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map_or(0, |at| u64::try_from(at.as_millis()).unwrap_or(u64::MAX));
+        let (new, hash, now) = draw_offer(self.lifetime)?;
         let offer = Offer {
-            id: uuid::Uuid::new_v4().to_string(),
-            hash: sha256(&code),
+            id: new.id.clone(),
+            hash,
             expires: now + self.lifetime,
-            expires_at,
+            expires_at: new.expires_at,
             waiting: None,
-        };
-        let new = NewOffer {
-            id: offer.id.clone(),
-            code: URL_SAFE_NO_PAD.encode(code),
-            expires_at,
         };
         let mut inner = self.inner.lock();
         inner.prune(now);
@@ -377,6 +552,7 @@ impl Offers {
                 now,
             );
         }
+        inner.device_open.clear();
         inner.allowed.clear();
     }
 
@@ -423,10 +599,10 @@ impl Offers {
         let now = Instant::now();
         let mut inner = self.inner.lock();
         inner.prune(now);
-        let index = inner.open.iter().position(|offer| {
-            offer.waiting.is_none()
-                && aws_lc_rs::constant_time::verify_slices_are_equal(&offer.hash, &hash).is_ok()
-        })?;
+        let index = inner
+            .open
+            .iter()
+            .position(|offer| offer.waiting.is_none() && ct_eq(&offer.hash, &hash))?;
         let id = inner.open.remove(index).id;
         inner.settled.insert(id.clone(), (OfferState::Pairing, now));
         Some(id)
@@ -592,7 +768,7 @@ pub fn admit(
         last_seen_at: Some(now),
         ..PairedPhone::default()
     };
-    if let Err(error) = store.pair_phone(&phone) {
+    if let Err(error) = store.pair_phone_manual(&phone) {
         offers.settle(offer, OfferState::Closed);
         return Err(internal(error));
     }
@@ -699,8 +875,7 @@ impl Store {
             .transpose()
     }
 
-    /// Pairs `phone`, replacing an earlier pairing of the same key.
-    pub fn pair_phone(&self, phone: &PairedPhone) -> Result<()> {
+    fn pair_phone_inner(&self, phone: &PairedPhone, clear_revocation: bool) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO paired_phones(id, body) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
@@ -709,8 +884,39 @@ impl Store {
         if let Some(transport) = &phone.transport_id {
             release_transport(&tx, &phone.id, transport)?;
         }
+        if clear_revocation {
+            tx.execute(
+                "DELETE FROM phone_direct_revocations WHERE device=?1",
+                [&phone.id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Pairs `phone`, replacing an earlier pairing of the same key.
+    pub fn pair_phone(&self, phone: &PairedPhone) -> Result<()> {
+        self.pair_phone_inner(phone, false)
+    }
+
+    /// Pairs `phone` from a manual interactive QR pairing and atomically
+    /// clears any durable direct-pair revocation for its device ID.
+    pub(crate) fn pair_phone_manual(&self, phone: &PairedPhone) -> Result<()> {
+        self.pair_phone_inner(phone, true)
+    }
+
+    /// Whether `device` has a durable revocation on this computer blocking
+    /// silent direct re-pairing until manually allowed via interactive QR.
+    pub fn is_direct_pair_revoked(&self, device: &str) -> Result<bool> {
+        match self.conn.query_row(
+            "SELECT 1 FROM phone_direct_revocations WHERE device=?1",
+            [device],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(_) => Ok(true),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn phone_seen(&self, id: &str, at: &str) -> Result<()> {
@@ -844,27 +1050,82 @@ impl Store {
         Ok(())
     }
 
-    /// Unpairs a phone. False when no phone has that id.
+    /// Unpairs a phone and records a durable direct-pair revocation in the
+    /// same transaction. False when no phone has that id.
     pub fn revoke_phone(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM paired_phones WHERE id=?1", [id])?
-            > 0)
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let tx = self.conn.unchecked_transaction()?;
+        let removed = tx.execute("DELETE FROM paired_phones WHERE id=?1", [id])? > 0;
+        if removed {
+            tx.execute(
+                "INSERT INTO phone_direct_revocations(device, revoked_at) VALUES(?1, ?2) \
+                 ON CONFLICT(device) DO UPDATE SET revoked_at=excluded.revoked_at",
+                rusqlite::params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Deletes a paired phone's row only while it is still `generation`
     /// ([`PairedPhone::generation`]). False when it is gone or was paired
-    /// again.
+    /// again. Phone-initiated `unpair` stays non-revoking on this build by
+    /// removing the `AFTER DELETE` trigger row in the same transaction when
+    /// the device was not already revoked.
     pub(crate) fn revoke_pairing(&self, id: &str, generation: &str) -> Result<bool> {
-        Ok(self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let was_revoked = match tx.query_row(
+            "SELECT 1 FROM phone_direct_revocations WHERE device=?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(_) => true,
+            Err(rusqlite::Error::QueryReturnedNoRows) => false,
+            Err(err) => return Err(err.into()),
+        };
+        let removed = tx.execute(
             "DELETE FROM paired_phones WHERE id=?1 AND COALESCE(json_extract(body,'$.pairing'),json_extract(body,'$.pairedAt'))=?2",
             rusqlite::params![id, generation],
-        )? > 0)
+        )? > 0;
+        if removed && !was_revoked {
+            tx.execute("DELETE FROM phone_direct_revocations WHERE device=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
-    /// Deletes every paired phone in one statement, and says how many there
-    /// were.
+    /// Deletes every paired phone and records durable direct-pair revocations
+    /// for every deleted device ID in one transaction, without parsing stored
+    /// JSON bodies so a corrupt or future-version row can never block
+    /// unpair-all or key rotation.
     pub(crate) fn revoke_every_phone(&self) -> Result<usize> {
-        Ok(self.conn.execute("DELETE FROM paired_phones", [])?)
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let tx = self.conn.unchecked_transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare("DELETE FROM paired_phones RETURNING id")?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row.get(0)?);
+            }
+            out
+        };
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO phone_direct_revocations(device, revoked_at) VALUES(?1, ?2) \
+                 ON CONFLICT(device) DO UPDATE SET revoked_at=excluded.revoked_at",
+            )?;
+            for id in &ids {
+                ins.execute(rusqlite::params![id, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(ids.len())
     }
 }

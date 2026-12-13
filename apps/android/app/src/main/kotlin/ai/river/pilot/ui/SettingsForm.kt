@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -205,6 +207,32 @@ private fun ComputersSection(
                         ) {
                             Text("Forget", color = MaterialTheme.colorScheme.error)
                         }
+                    }
+                }
+                val connecting = model.directPairingHost == host.id
+                val offerDirect = model.canConnectDirectly(host) || connecting
+                val directError = model.directPairErrors[host.id]?.takeIf { !direct }
+                if (offerDirect || directError != null) {
+                    Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 16.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (offerDirect) {
+                            Text("Pairs this phone directly with this computer so it works even when your desktop is off.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val busy = model.directPairingHost != null || model.pairingState is AppModel.PairingState.Pairing
+                            TextButton(
+                                onClick = { model.connectDirectly(host.id) },
+                                enabled = !connecting && !busy,
+                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("connect-directly-${host.id}"),
+                            ) {
+                                if (connecting) {
+                                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.size(8.dp))
+                                    Text("Connecting…")
+                                } else {
+                                    Text("Connect directly")
+                                }
+                            }
+                        }
+                        directError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("connect-directly-error-${host.id}")) }
                     }
                 }
             }

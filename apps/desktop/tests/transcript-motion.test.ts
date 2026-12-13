@@ -26,7 +26,7 @@ afterEach(() => {
 function setup(initialScroll = 0, reduced = false, zoom?: number) {
   const preference = { matches: reduced, addEventListener: vi.fn(), removeEventListener: vi.fn() };
   vi.stubGlobal('matchMedia', () => preference);
-  const floor = { style: { minHeight: '0' } };
+  const floor = { style: { minHeight: '0' }, children: [] as unknown[] };
   const state = { natural: 1000, height: 400, top: 0, resizing: false, geometryNoise: 0 };
   const body = { classList: { contains: () => state.resizing } };
   vi.stubGlobal('document', { body });
@@ -67,6 +67,7 @@ function setup(initialScroll = 0, reduced = false, zoom?: number) {
     children: [row()],
     getBoundingClientRect: () => ({ top: -state.top, height: state.natural }),
   };
+  floor.children = [content];
   const viewport = {
     style: { overflowX: '' },
     addEventListener: vi.fn(),
@@ -295,10 +296,10 @@ describe('transcript motion', () => {
     const { state, viewport, content, motion } = setup();
     viewport.scrollTop = 32;
     motion.scrolled();
+    motion.reflow(true);
     state.natural = 100;
     content.children[0].height = 100;
     motion.update();
-    motion.reflow(true);
     vi.runAllTimers();
     expect(viewport.scrollTop).toBe(32);
     state.natural = 800;
@@ -309,16 +310,73 @@ describe('transcript motion', () => {
   });
 
   it.each([100, 600])(
-    'keeps shortened %ipx transcripts visible while reading history',
+    'leaves no blank space below a transcript shortened to %ipx while reading history',
     (height) => {
-      const { state, viewport, content, motion } = setup(500);
+      const { state, viewport, content, floor, motion, changed } = setup(500);
       state.natural = height;
       content.children[0].height = height;
       motion.update();
-      expect(height - viewport.scrollTop).toBe(Math.min(height, viewport.clientHeight) / 2);
+      const bottom = Math.max(0, height + 28 - viewport.clientHeight);
+      expect(floor.style.minHeight).toBe(`${height}px`);
+      expect(viewport.scrollTop).toBe(bottom);
+      expect(changed).toHaveBeenLastCalledWith(bottom, true);
       motion.dispose();
     },
   );
+
+  it('lands at the content bottom when rows below a restored reading position measure shorter', () => {
+    const { state, viewport, content, floor, motion, changed } = setup(560);
+    expect(changed).toHaveBeenLastCalledWith(560, false);
+    state.natural = 700;
+    content.children[0].height = 700;
+    motion.update();
+    expect(floor.style.minHeight).toBe('700px');
+    expect(viewport.scrollTop).toBe(328);
+    expect(changed).toHaveBeenLastCalledWith(328, true);
+    state.natural = 760;
+    content.children[0].height = 760;
+    motion.update();
+    vi.advanceTimersByTime(200);
+    expect(viewport.scrollTop).toBe(388);
+    motion.dispose();
+  });
+
+  it('holds a collapsing disclosure through every frame of its animation', () => {
+    const { state, viewport, content, motion } = setup(500);
+    motion.reflow(true);
+    for (const height of [980, 900, 800, 760]) {
+      state.natural = height;
+      content.children[0].height = height;
+      motion.update();
+      vi.runAllTimers();
+      expect(viewport.scrollTop).toBe(500);
+    }
+    motion.dispose();
+  });
+
+  it('follows once an anchor correction lands at the content bottom', () => {
+    const { state, viewport, content, motion, changed, row } = setup(560);
+    const work = content.children[0];
+    work.height = 500;
+    const reply = row();
+    reply.top = 500;
+    reply.height = 500;
+    content.children.push(reply);
+    motion.update();
+    work.height = 480;
+    reply.top = 480;
+    reply.height = 220;
+    state.natural = 700;
+    motion.update();
+    expect(viewport.scrollTop).toBe(328);
+    expect(changed).toHaveBeenLastCalledWith(328, true);
+    state.natural = 760;
+    reply.height = 280;
+    motion.update();
+    vi.advanceTimersByTime(200);
+    expect(viewport.scrollTop).toBe(388);
+    motion.dispose();
+  });
 
   it.each([1.1, 1.2, 1.3])(
     'does not turn zoomed scrolling into layout corrections at %s',

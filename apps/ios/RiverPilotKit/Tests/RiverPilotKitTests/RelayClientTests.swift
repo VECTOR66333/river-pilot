@@ -629,6 +629,79 @@ struct RelayClientTests {
         while let update = await updates.next() { trailing.append(update) }
         #expect(!trailing.contains(.hosts(staleHosts)), "superseded connection must not publish stale hosts")
     }
+
+    @Test func cancellingACallClearsPendingAndAllowsAdoptWithoutDisconnecting() async throws {
+        let opener = ScriptedOpener()
+        let old = ScriptedSocket()
+        opener.enqueue(old)
+        let relay = makeRelay(opener)
+        await relay.start()
+        var updates = relay.updates.makeAsyncIterator()
+        #expect(await updates.next() == .state(.open))
+
+        // 1. Cancel a hung call with no late reply: pending clears, connection stays open.
+        let hung = Task { try await relay.call(host: "h", "direct_pair") }
+        await old.waitForSent(1)
+        let cancelledId = try #require(old.sentFrames.first?["id"])
+        #expect(await relay.pendingCallCount == 1)
+
+        hung.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await hung.value
+        }
+        #expect(await relay.pendingCallCount == 0, "cancellation must clean up pending without waiting for a late reply")
+        #expect(await relay.state == .open)
+        #expect(!old.isClosed, "per-call cancellation must never disconnect the shared connection")
+
+        // A late reply for the cancelled id is ignored safely, and subsequent calls still succeed on old.
+        old.deliver(["type": "result", "host": "h", "id": cancelledId, "result": ["late": true]])
+        old.responder = { frame in
+            guard frame["type"]?.stringValue == "call", let id = frame["id"], let host = frame["host"] else { return nil }
+            if frame["call"]?.stringValue == "ping" {
+                return ["type": "result", "host": host, "id": id, "result": ["ok": true]]
+            }
+            return nil
+        }
+        let ok = try await relay.call(host: "h", "ping")
+        #expect(ok["ok"]?.boolValue == true)
+        #expect(await relay.pendingCallCount == 0)
+
+        // 2. Cancelling a hung call unblocks a standby connection waiting on adoptIfIdle() without any late reply.
+        let blocking = Task { try await relay.call(host: "h", "direct_pair") }
+        await old.waitForSent(3)
+        #expect(await relay.pendingCallCount == 1)
+
+        let fresh = ScriptedSocket(liveness: .transport)
+        async let adopting = relay.adopt(fresh)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await !relay.hasStandby && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await relay.hasStandby)
+        #expect(!old.isClosed)
+
+        blocking.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await blocking.value
+        }
+        #expect(await relay.pendingCallCount == 0)
+        #expect(await adopting == .adopted, "clearing pending on cancellation must unblock adoptIfIdle()")
+        #expect(old.isClosed)
+        #expect(await updates.next() == .state(.connecting))
+        #expect(await updates.next() == .state(.open))
+
+        // 3. A pre-cancelled task never registers pending or sends a frame.
+        let precancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await relay.call(host: "h", "ping")
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await precancelled.value
+        }
+        #expect(fresh.sentFrames.isEmpty)
+        #expect(await relay.pendingCallCount == 0)
+        await relay.close()
+    }
 }
 
 private final class Signal: @unchecked Sendable {

@@ -2411,7 +2411,7 @@ fn call(
                 Err(error) => Err(error),
             }
         } else {
-            crate::remote_control::answer_for_host(&core, &own, &host, &call, args).await
+            crate::remote_control::answer_for_host(&core, &own, &host, &device, &call, args).await
         };
         let frame = match answered {
             Ok(result) => RelayToClient::Result { host, id, result },

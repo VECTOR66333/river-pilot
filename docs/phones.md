@@ -96,9 +96,11 @@ every pairing link; it is not a secret.
 A phone accepts only the endpoint id it paired with, and the QUIC handshake
 proves that key on every connection. **Reset connection key** (Settings →
 Phones → Advanced, `phone_reset`) makes a new key, and a new `wss://`
-certificate key, and unpairs every phone. Use it only if this computer's key
-file may have been copied. A lost phone never needs it: revoke that phone
-instead (below).
+certificate key, unpairs every phone, and records each removed device id in
+`phone_direct_revocations` (so direct re-pairing via linked computers requires
+a new interactive QR Allow, and existing direct pairings on linked computers
+must still be removed there). Use it only if this computer's key file may have
+been copied. A lost phone never needs it: revoke that phone instead (below).
 
 If a relay reports that another endpoint connected with this computer's id
 (a copied data directory, a cloned VM, or a stolen key), Settings and
@@ -254,13 +256,50 @@ No key changes: nothing is shared between phones, or between a phone and the
 computer. Each phone's key is its own, in its own chip; other phones hold
 only this computer's public id. Every other phone stays connected.
 
-**Re-pairing** needs a new code and Allow. Each row carries a pairing
-generation, and a connection remembers the one it was welcomed under:
-`unpair` and a transport key change act only on that generation's row, and
-pairing again closes that phone's connections from before with 4001. A late
-`unpair` from a forgotten pairing never removes a new one.
+**Re-pairing** after a phone was revoked here needs a new interactive QR code
+and Allow. Each row carries a pairing generation, and a connection remembers
+the one it was welcomed under: `unpair` and a transport key change act only on
+that generation's row, and pairing again closes that phone's connections from
+before with 4001. A late `unpair` from a forgotten pairing never removes a new
+one.
 
-**Unpair every phone…** (`phone_unpair_all`) deletes every row and closes
+**Direct pairing via a linked personal computer** (`direct_pair` on the hub,
+`Request::PhonePairOffer` on the peer, capability `phone_pair_offer`): a phone
+already paired with a personal hub can request a short-lived (120 s),
+single-use, device-key-bound `v=2` offer from a directly linked personal peer
+that has `"Allow phones to connect"` turned on. The hub looks up the caller's
+live `paired_phones` row and sends only that validated P-256 public key (never
+trusting phone-supplied keys or hosts); the peer keeps key-bound offers in a
+dedicated pool (16 global, 4 per calling peer, deduplicated per `(peer, key)`)
+isolated from the 4-slot interactive QR pool. Redemption compares the phone's
+device public key against the bound key in constant time, verifies its live
+TLS-exporter P-256 signature, and welcomes immediately without clicking Allow,
+recording `pairedVia` (resolved to the peer's current name in Settings →
+Phones). Any key mismatch permanently closes the offer as `leaked`. If the phone
+is already paired with the peer, `direct_pair` refuses cleanly and a raced
+redemption preserves the existing row and live session untouched. Shared daemons
+are excluded at all three layers (`phone_pair_offer` is in
+`PEER_ONLY_CAPABILITIES`, hubs refuse shared hubs and shared targets, and peers
+refuse shared self or shared callers), and offers are strictly single-hop (never
+routed or forwarded).
+
+**Independent revocation across computers:** each computer owns its own
+`paired_phones` row so direct connections work while other computers are
+offline. Unpairing a phone on one computer does not automatically remove its
+direct pairing on linked computers — remove it in each computer's Phones
+settings too. Revoking a phone (`phone_revoke`, `phone_unpair_all`, or
+`phone_reset`) on a computer durably records its device id in the local-only
+`phone_direct_revocations` table (`log::LOCAL`; kept across local-history
+resets, cleared on full reset) in the same SQLite transaction, blocking silent
+direct re-pairing across daemon restarts and updates with no count cap until
+manually allowed again via interactive QR pairing. An `AFTER DELETE ON
+paired_phones` trigger ensures revocations performed by an older rolled-back
+binary are recorded too; on the current build, phone-initiated `unpair` stays
+non-revoking, while an older binary running `unpair` during a rollback records a
+revocation fail-safe (manual QR re-pairing still works).
+
+**Unpair every phone…** (`phone_unpair_all`) deletes every row and records every
+removed device id in `phone_direct_revocations` in one transaction, and closes
 every phone with 4001; it changes no key.
 
 ## Moving from wss://
@@ -347,12 +386,13 @@ Iroh there pairs again after a rollback. Confirmed by the maintainer, Nov
 | --- | --- |
 | A stranger reaching the daemon | Over a relay it needs the endpoint id. Anyone who reaches the UDP port directly learns the id from the handshake, gets a capped stranger place, 10 s and a refusal; direct sources also meet the per-source limit and strikes. With relays off, many addresses that reach the port can keep paired phones out while they keep it up, as with the older listener; `listen` keeps the port off networks you don't want it on. |
 | A stolen QR code or link | Single use, 10 minutes, held only as a hash, compared in constant time, never logged. And someone must click Allow on the computer for an attempt showing matching digits. A code two phones used is closed and reported. |
+| A stolen direct-pairing link | Single use, 120 s TTL, dedicated bounded pool (16 global, 4 per peer, isolated from QR offers), held only as a SHA-256 hash, never logged, and bound to the paired phone's P-256 key (verified in constant time after TLS-exporter signature check). Any key mismatch permanently closes the offer as `leaked`. Shared daemons are excluded at all three layers (`PEER_ONLY_CAPABILITIES`, hub, and peer) and offers are strictly 1-hop. |
 | A replayed hello | The signature covers this connection's TLS exporter, so it fails on any other. |
 | A malicious relay or network | TLS 1.3 to both endpoint keys: it can drop or delay traffic, and see addresses and timing, never content. |
 | A tampered relay hint in a link | The endpoint id is still proved in the handshake, and the phone takes relay settings only from the welcome. |
 | A stolen phone transport key | At most 4 unwelcomed places and no access: every connection also needs the device-key signature from that phone's chip. |
 | A stolen `iroh.key` | Others can pose as this computer to its phones. Mode 0600, kept out of backups and snapshots, the duplicate-key warning, and Reset connection key. |
-| A revoked phone | Its row is gone: refused on both paths, its live connections closed at once. |
+| A revoked phone | Its row is gone: refused on both paths, its live connections closed at once, and computer-side revocation durably records the device id in local `phone_direct_revocations` (uncapped, surviving restarts and updates) to block silent direct re-pairing via linked computers until manual QR Allow. Remove it from linked computers too to stop proxied access through those hubs. |
 | A stolen, unlocked phone | Not stopped: it is the user, within what a phone may do. Revoke it. |
 
 The daemon's log never holds codes, keys, exporter values or signatures. It

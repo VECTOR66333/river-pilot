@@ -1,6 +1,7 @@
 package ai.river.pilot.kit
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -743,6 +744,8 @@ class DirectLink(
          * spent it, its welcome lost on the way.
          */
         val unanswered: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+        /** When set, runs one-shot approval-free direct pairing requiring `welcome.hostId == expectedHostId`. */
+        val expectedHostId: String? = null,
     )
 
     /** Every change of `target` holds it, and `events` is called under it. */
@@ -844,6 +847,7 @@ class DirectLink(
     fun pair(
         link: PairingLink,
         deviceName: String,
+        expectedHostId: String? = null,
     ) {
         synchronized(lock) {
             val settled = target?.let { if (it.claim.get() != null) it.previous else it }
@@ -854,6 +858,7 @@ class DirectLink(
                     null,
                     java.util.concurrent.atomic.AtomicReference(PairingClaim(link.code, deviceName)),
                     settled,
+                    expectedHostId = expectedHostId,
                 ),
             )
         }
@@ -914,11 +919,14 @@ class DirectLink(
         address: RiverPilotAddress,
         request: RelayRequest,
     ): WebSocketConnection {
-        val route = routes(address)
-        return if (route.hasConnectDeadline) {
-            withTimeout(request.timeoutMillis) { open(chosen, route, request) }
-        } else {
-            open(chosen, route, request)
+        val route = try { routes(address) } catch (refusal: DirectRefusal) { throw refused(chosen, chosen.claim.get(), refusal) }
+        val directPair = chosen.expectedHostId != null
+        return try {
+            if (route.hasConnectDeadline || directPair) withTimeout(request.timeoutMillis) { open(chosen, route, request) }
+            else open(chosen, route, request)
+        } catch (timedOut: TimeoutCancellationException) {
+            if (!directPair) throw timedOut
+            throw refused(chosen, chosen.claim.get(), DirectRefusal(Direct.CLOSE_BAD_HELLO, "Connecting directly timed out."))
         }
     }
 
@@ -928,6 +936,7 @@ class DirectLink(
         request: RelayRequest,
     ): WebSocketConnection {
         val claim = chosen.claim.get()
+        val directPair = chosen.expectedHostId != null
         try {
             return attempt(chosen, route, claim, claim, request)
         } catch (refusal: DirectRefusal) {
@@ -935,7 +944,7 @@ class DirectLink(
             // code, its welcome lost on the way: the River Pilot then knows this
             // phone's key, and admits it by the key alone. A code refused
             // with no such attempt before is a refusal.
-            if (claim == null || refusal.code != Direct.CLOSE_CODE_REFUSED || !chosen.unanswered.get()) {
+            if (directPair || claim == null || refusal.code != Direct.CLOSE_CODE_REFUSED || !chosen.unanswered.get()) {
                 throw refused(chosen, claim, refusal)
             }
             try {
@@ -943,6 +952,9 @@ class DirectLink(
             } catch (byKey: DirectRefusal) {
                 throw refused(chosen, claim, if (byKey.code == Direct.CLOSE_NOT_PAIRED) refusal else byKey)
             }
+        } catch (error: Exception) {
+            if (!directPair || error is CancellationException) throw error
+            throw refused(chosen, claim, DirectRefusal(Direct.CLOSE_BAD_HELLO, error.message?.ifBlank { null } ?: "Couldn’t connect directly."))
         }
     }
 
@@ -992,6 +1004,11 @@ class DirectLink(
     ): Boolean =
         synchronized(lock) {
             if (claim == null || target !== chosen || chosen.claim.get() !== claim) return false
+            if (chosen.expectedHostId != null && digits != null) {
+                change(chosen.previous)
+                events(Event.PairingFailed("This computer requires manual pairing.", chosen.previous != null))
+                return false
+            }
             events(Event.Confirm(digits))
             true
         }
@@ -1009,6 +1026,9 @@ class DirectLink(
     ): Target? =
         synchronized(lock) {
             if (target !== chosen) return null
+            if (claim != null && chosen.expectedHostId != null && pairing.hostId != chosen.expectedHostId) {
+                throw DirectRefusal(Direct.CLOSE_BAD_HELLO, "Another computer answered instead of ${chosen.name.ifEmpty { "this computer" }}.")
+            }
             if (claim == null) {
                 val saved = chosen.pairing
                 if (saved != null && !saved.sameIdentityAs(pairing)) {

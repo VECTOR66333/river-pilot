@@ -385,6 +385,13 @@ pub enum Request {
     LinkedSignIn {
         op: Box<crate::linked_sign_in::Op>,
     },
+    /// Requests a short-lived, device-key-bound `v=2` phone pairing offer for a
+    /// phone already paired with the calling personal peer. Strictly 1-hop
+    /// (`Actor::Peer`), never forwarded, and refused on or from shared daemons.
+    /// Needs `link::PHONE_PAIR_OFFER`.
+    PhonePairOffer {
+        public_key: String,
+    },
     /// A liveness probe from an attached client; answered with `{"sentAt",
     /// "host", "version"}` so the client measures the round trip and knows
     /// the daemon it talks to.
@@ -781,6 +788,7 @@ impl Request {
                 Some(crate::link::wire::NEXT_MESSAGE_PREFETCH)
             }
             Request::PeerAnswer { .. } => Some(crate::link::PEER_ANSWER),
+            Request::PhonePairOffer { .. } => Some(crate::link::PHONE_PAIR_OFFER),
             // A daemon that hashes paths reads `~` as its home as well.
             Request::PathHash { .. } | Request::CancelPathHash { .. } => {
                 Some(crate::link::PATH_HASH)
@@ -923,6 +931,7 @@ impl Request {
             // down boots its device itself, quits without waiting, and drops
             // its short-lived local probe file.
             Request::SimulatorConsent { .. } | Request::SimulatorLifecycle { .. } => true,
+            Request::PhonePairOffer { .. } => true,
             _ => false,
         }
     }
@@ -971,6 +980,7 @@ impl Request {
             | Request::HandoffOffer { .. }
             | Request::ScriptEvent { .. }
             | Request::HostRun { .. }
+            | Request::PhonePairOffer { .. }
             // A boot, shutdown, or consent update is never run twice for one ask.
             | Request::SimulatorConsent { .. }
             | Request::SimulatorLifecycle { .. }
@@ -1049,6 +1059,7 @@ impl Request {
             Request::HostRun { .. } => "host_run",
             Request::HostRunStop { .. } => "host_run_stop",
             Request::LinkedSignIn { .. } => "linked_sign_in",
+            Request::PhonePairOffer { .. } => "phone_pair_offer",
         }
     }
 
@@ -2759,6 +2770,7 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
         | Request::PeerEvent { .. }
         | Request::Warp { .. }
         | Request::PeerAnswer { .. }
+        | Request::PhonePairOffer { .. }
         | Request::ImportThread { .. }
         | Request::HandoffOffer { .. }
         | Request::UsageEvents { .. }
@@ -3878,6 +3890,17 @@ pub(crate) async fn handle_in_with_session_policy(
                 bail!("Only a linked daemon signs this one in");
             };
             crate::linked_sign_in::answer(core, host, *op).await
+        }
+        Request::PhonePairOffer { public_key } => {
+            let Actor::Peer(from) = actor else {
+                bail!("phone_pair_offer is only for a directly linked personal peer");
+            };
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::phones::pair_for_peer(&core, &from, &public_key)
+            })
+            .await
+            .context("phone_pair_offer task ended")?
         }
         Request::Backend { method, params } => {
             let flag_seq_before = crate::store::current_flag_enable_seq();
@@ -7333,4 +7356,46 @@ pub async fn answer_call(
 ) -> Result<()> {
     let reply = eval_call(core, line, actor, watches).await?;
     out.send(reply).await.context("the session writer is gone")
+}
+
+#[cfg(test)]
+mod phone_pair_offer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn routed_to_never_forwards_phone_pair_offer() -> Result<()> {
+        struct StubPeer;
+        impl crate::peers::Session for StubPeer {
+            fn request(
+                &self,
+                _: Request,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+            {
+                Box::pin(async { Ok(Value::Null) })
+            }
+            fn connected(&self) -> bool {
+                true
+            }
+            fn state(&self) -> Value {
+                json!({"state": "connected"})
+            }
+        }
+        let root = tempfile::tempdir()?;
+        let core = crate::projector_tests::core(root.path())?;
+        core.state
+            .peers
+            .register(std::sync::Arc::new(crate::peers::Peer::new(
+                "peer-1".into(),
+                "dev-vm".into(),
+                std::sync::Arc::new(StubPeer),
+            )))?;
+        let req = Request::PhonePairOffer {
+            public_key: "key".into(),
+        };
+        assert_eq!(req.requires(), Some(crate::link::PHONE_PAIR_OFFER));
+        assert!(!req.replay_safe());
+        assert!(req.only_while_connected());
+        assert!(routed_to(&core, req)?.is_none());
+        Ok(())
+    }
 }

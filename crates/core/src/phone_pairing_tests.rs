@@ -657,6 +657,8 @@ fn with_device_fields(phone: &Phone) -> PairedPhone {
         reported_ip: Some(river_pilot_relay_protocol::phone::ReportedIp(
             "203.0.113.9".parse().unwrap(),
         )),
+        paired_via_host: Some("hub-1".into()),
+        paired_via_name: Some("Laptop".into()),
     }
 }
 

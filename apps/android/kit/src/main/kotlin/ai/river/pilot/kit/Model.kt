@@ -445,6 +445,8 @@ data class Capabilities(
      * that host no steer.
      */
     val steers: Boolean? = null,
+    /** The paired hub proxying this computer can issue a device-key-bound `direct_pair` link for it. */
+    val directPair: Boolean? = null,
 )
 
 /** One model of the `models` result, with the choices the desktop's picker offers for it. */

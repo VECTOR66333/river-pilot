@@ -319,6 +319,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var newThreads: Bool?
     /// The host serves `plans`, `plan` and `read_brief`.
     public var documents: Bool?
+    /// The host accepts `direct_pair` through a paired hub to issue a key-bound `v=2` link.
+    public var directPair: Bool?
 }
 
 /// The `snapshot` result: everything the thread list needs, plus the control

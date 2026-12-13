@@ -45,6 +45,10 @@ final class AppModel {
     private(set) var stopAllBusy = false
     /// Completion summary from Stop All / Resume, held on `AppModel` across navigation.
     private(set) var stopAllNotice: String?
+    /// Proxied computer currently running a manual "Connect directly" upgrade, if any.
+    private(set) var directPairingHostId: String?
+    /// Inline error message per proxied computer when manual "Connect directly" fails.
+    private(set) var directPairErrors: [String: String] = [:]
 
     /// The unpaired computer an Add a computer flow was opened for.
     struct PairingTarget: Equatable, Sendable {
@@ -92,6 +96,10 @@ final class AppModel {
 
     func isDirectlyPaired(_ hostId: String) -> Bool {
         pairings.contains { $0.hostId == hostId }
+    }
+
+    func canDirectPair(_ host: HostState) -> Bool {
+        !isDirectlyPaired(host.id) && host.online && host.snapshot?.capabilities?.directPair == true
     }
 
     /// Host IDs currently reached over an open direct pairing (not a hub proxy); `nil` when unpaired.
@@ -262,6 +270,7 @@ final class AppModel {
 
     /// The task spending a pairing code, until its River Pilot welcomes it.
     private var pairingTask: Task<Void, Never>?
+    private var directPairTimeout: Task<Void, Never>?
     /// The endpoint of a pairing over Iroh under way, with its new transport key; adopted into
     /// `irohEndpoints` once the River Pilot welcomes it.
     private var pairingClient: (any IrohClient)?
@@ -988,7 +997,7 @@ final class AppModel {
                     self.onBackgroundCleanupEnded?()
                 }
             }
-            guard let self, self.backgroundEpoch == epoch, !self.pairingState.isPairing else { return }
+            guard let self, self.backgroundEpoch == epoch, !self.pairingState.isPairing, self.directPairingHostId == nil else { return }
             if await self.multiRelay.pause() {
                 // Wait for ThreadStore to apply every drained update (e.g. threadDeleted) and
                 // finish writing updated sidebars to disk before ending the iOS background task.
@@ -1123,10 +1132,92 @@ final class AppModel {
         }
     }
 
-    private func pair(link: AnyPairingLink) {
-        _ = cancelPendingPauseAndReturnActiveCleanup()
+    private struct DirectPairReply: Decodable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+        let link: String
+        let host: String
+        var description: String { "DirectPairReply(host: \(host), link: <redacted>)" }
+        var debugDescription: String { description }
+        var customMirror: Mirror { Mirror(self, children: ["host": host, "link": "<redacted>"], displayStyle: .struct) }
+    }
+
+    /// Requests a key-bound `v=2` pairing link for proxied `hostId` from its hub and feeds it
+    /// into the existing Iroh pairing flow (single attempt, no retries or backoff).
+    func connectDirectly(hostId: String) {
+        guard !isDirectlyPaired(hostId), directPairingHostId == nil, !pairingState.isPairing,
+            store.host(hostId)?.snapshot?.capabilities?.directPair == true
+        else { return }
+        if pauseTask != nil { _ = cancelPendingPauseAndReturnActiveCleanup() }
+        let pendingCleanup = activePauseCleanup
         endPairingAttempt()
-        notice = nil
+        directPairErrors[hostId] = nil
+        directPairingHostId = hostId
+        attempt += 1
+        let attempt = self.attempt
+        startDirectPairTimeout(hostId: hostId, attempt: attempt)
+        let relay = multiRelay
+        pairingTask = Task { @MainActor [weak self] in
+            do {
+                if let pendingCleanup {
+                    await pendingCleanup.value
+                    guard !Task.isCancelled, let self, self.attempt == attempt else { return }
+                }
+                let raw = try await relay.requestDirectPair(host: hostId, waitForRoute: pendingCleanup != nil)
+                guard !Task.isCancelled, let self, self.attempt == attempt else { return }
+                guard let reply = try? raw.decode(DirectPairReply.self), reply.host == hostId else {
+                    self.failPairing("This computer returned an invalid pairing offer.", attempt: attempt, expectedHostId: hostId)
+                    return
+                }
+                guard let parsed = try? self.core.parseLink(reply.link), case .v2(let v2) = parsed,
+                    parsed.host == hostId, !self.pairings.contains(where: { $0.iroh?.endpointId == v2.daemon.endpointId })
+                else {
+                    self.failPairing("The pairing link did not match this computer.", attempt: attempt, expectedHostId: hostId)
+                    return
+                }
+                self.pairingTask = nil
+                self.pair(link: parsed, expectedHostId: hostId)
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.failPairing(ThreadStore.hostFailureReason(error), attempt: attempt, expectedHostId: hostId)
+            }
+        }
+    }
+
+    private func startDirectPairTimeout(hostId: String, attempt: Int) {
+        directPairTimeout?.cancel()
+        let (sleep, limit) = (self.sleep, pairingTiming.connectTimeout)
+        directPairTimeout = Task { @MainActor [weak self] in
+            do { try await sleep(limit) } catch { return }
+            self?.failPairing("Connecting directly timed out.", attempt: attempt, expectedHostId: hostId)
+        }
+    }
+
+    private func failPairing(_ message: String, attempt: Int, expectedHostId: String?) {
+        guard attempt == self.attempt else { return }
+        if expectedHostId != nil { self.attempt += 1 }
+        let previousEndpoint = pendingPairingEndpoint
+        pendingPairingEndpoint = nil
+        multiRelay.setPairingAttemptEndpoint(nil)
+        endPairingAttempt()
+        finishPairingEndpoint(previousEndpoint)
+        if let expectedHostId {
+            if directPairingHostId == expectedHostId { directPairingHostId = nil }
+            directPairErrors[expectedHostId] = message
+        } else {
+            pairingState = .failed(message)
+        }
+    }
+
+    private func pair(link: AnyPairingLink, expectedHostId: String? = nil) {
+        if pauseTask != nil { _ = cancelPendingPauseAndReturnActiveCleanup() }
+        endPairingAttempt()
+        if expectedHostId == nil {
+            if let superseded = directPairingHostId {
+                directPairingHostId = nil
+                directPairErrors[superseded] = "Direct connection cancelled."
+            }
+            notice = nil
+        }
         let previousEndpoint = pendingPairingEndpoint
         let nextEndpoint: String? =
             switch link {
@@ -1146,10 +1237,7 @@ final class AppModel {
         do {
             key = try keys.loadOrCreate()
         } catch {
-            pendingPairingEndpoint = nil
-            multiRelay.setPairingAttemptEndpoint(nil)
-            finishPairingEndpoint(nextEndpoint)
-            pairingState = .failed(error.localizedDescription)
+            failPairing(error.localizedDescription, attempt: attempt, expectedHostId: expectedHostId)
             return
         }
         switch link {
@@ -1158,7 +1246,7 @@ final class AppModel {
             pairOverWss(link, name: name, key: key, attempt: attempt, after: superseded)
         case .v2(let link):
             let superseded = supersedeRemovals(hostId: link.host, endpointId: link.daemon.endpointId, pin: nil)
-            pairOverIroh(link, name: name, key: key, attempt: attempt, after: superseded)
+            pairOverIroh(link, name: name, key: key, attempt: attempt, after: superseded, expectedHostId: expectedHostId)
         }
     }
 
@@ -1209,22 +1297,21 @@ final class AppModel {
     }
 
     private func pairOverIroh(
-        _ link: IrohPairingLink, name: String, key: any DeviceKey, attempt: Int, after superseded: [Task<Void, Never>]
+        _ link: IrohPairingLink, name: String, key: any DeviceKey, attempt: Int, after superseded: [Task<Void, Never>],
+        expectedHostId: String? = nil
     ) {
         let secret = core.newTransportSecret()
         let client: any IrohClient
         do {
             client = try core.makeClient(secret, key, device)
         } catch {
-            pendingPairingEndpoint = nil
-            multiRelay.setPairingAttemptEndpoint(nil)
-            finishPairingEndpoint(link.daemon.endpointId)
-            pairingState = .failed(error.localizedDescription)
+            failPairing(error.localizedDescription, attempt: attempt, expectedHostId: expectedHostId)
             return
         }
         pairingClient = client
         irohEndpoints.setPairingClient(client)
-        pairingState = .pairing(name: name)
+        if let expectedHostId { startDirectPairTimeout(hostId: expectedHostId, attempt: attempt) }
+        else { pairingState = .pairing(name: name) }
         let claim = IrohClaim(code: link.code, name: claimName)
         let (timing, sleep) = (pairingTiming, sleep)
         pairingTask = Task { [weak self] in
@@ -1243,6 +1330,11 @@ final class AppModel {
                         }
                         switch event {
                         case .awaitingApproval(let digits):
+                            if let expectedHostId {
+                                dial.cancel()
+                                self?.failPairing("This computer requires pairing with a QR code in Settings → Phones.", attempt: attempt, expectedHostId: expectedHostId)
+                                return
+                            }
                             guard self?.awaitingApproval(digits, name: name, attempt: attempt) == true else {
                                 dial.cancel()
                                 return
@@ -1250,7 +1342,8 @@ final class AppModel {
                         case .welcomed(let session, let welcome):
                             // The slot dials again with the key alone, as after a `wss://` pairing.
                             session.shutdown()
-                            self?.paired(welcome, link: link, secret: secret, client: client, attempt: attempt)
+                            if let self { self.paired(welcome, link: link, secret: secret, client: client, attempt: attempt, expectedHostId: expectedHostId) }
+                            else { client.shutdown() }
                             return
                         }
                     }
@@ -1259,15 +1352,20 @@ final class AppModel {
                     case is CancellationError:
                         return
                     case let refusal as DirectRefusal:
-                        if claim != nil, failures > 0, refusal.code == Direct.closeCodeRefused {
+                        if expectedHostId == nil, claim != nil, failures > 0, refusal.code == Direct.closeCodeRefused {
                             claim = nil
                             codeRefused = refusal
                             continue
                         }
                         let shown = refusal.code == Direct.closeNotPaired ? codeRefused ?? refusal : refusal
-                        self?.pairingRefused(shown, name: name, attempt: attempt)
+                        self?.pairingRefused(shown, name: name, attempt: attempt, expectedHostId: expectedHostId)
                         return
                     case let other:
+                        if let expectedHostId {
+                            let reason = (other as? RelayError)?.errorDescription ?? other.localizedDescription
+                            self?.failPairing(reason, attempt: attempt, expectedHostId: expectedHostId)
+                            return
+                        }
                         guard self?.pairingOffline(other, name: name, attempt: attempt) == true else { return }
                         failures += 1
                         let exponent = min(failures - 1, 10)
@@ -1289,6 +1387,7 @@ final class AppModel {
     }
 
     private func endPairingAttempt() {
+        directPairTimeout?.cancel(); directPairTimeout = nil
         pairingTask?.cancel()
         pairingTask = nil
         pairingClient?.shutdown()
@@ -1329,6 +1428,7 @@ final class AppModel {
         multiRelay.setPairingAttemptEndpoint(nil)
         endPairingAttempt()
         attempt += 1
+        directPairingHostId = nil
         pairingState = .idle
         finishPairingEndpoint(previousEndpoint)
     }
@@ -1338,18 +1438,11 @@ final class AppModel {
         if case .failed = pairingState { pairingState = .idle }
     }
 
-    private func pairingRefused(_ refusal: DirectRefusal, name: String, attempt: Int) {
-        guard attempt == self.attempt else { return }
-        let previousEndpoint = pendingPairingEndpoint
-        pendingPairingEndpoint = nil
-        multiRelay.setPairingAttemptEndpoint(nil)
-        endPairingAttempt()
-        finishPairingEndpoint(previousEndpoint)
-        if refusal.code == Direct.closeDenied, refusal.reason == Direct.Reason.denied {
-            pairingState = .failed("Refused on \(name).")
-        } else {
-            pairingState = .failed(refusal.errorDescription ?? "\(name) refused the code.")
-        }
+    private func pairingRefused(_ refusal: DirectRefusal, name: String, attempt: Int, expectedHostId: String? = nil) {
+        let message = refusal.code == Direct.closeDenied && refusal.reason == Direct.Reason.denied
+            ? "Refused on \(name)."
+            : refusal.errorDescription ?? "\(name) refused the code."
+        failPairing(message, attempt: attempt, expectedHostId: expectedHostId)
     }
 
     private func pairingOffline(_ error: any Error, name: String, attempt: Int) -> Bool {
@@ -1377,12 +1470,20 @@ final class AppModel {
     /// A `v=2` (Iroh) pairing succeeded: saves its per-endpoint transport key, adopts its
     /// `IrohClient`, and adds or replaces that computer's slot without disrupting other computers.
     private func paired(
-        _ welcome: IrohWelcome, link: IrohPairingLink, secret: Data, client: any IrohClient, attempt: Int
+        _ welcome: IrohWelcome, link: IrohPairingLink, secret: Data, client: any IrohClient, attempt: Int,
+        expectedHostId: String? = nil
     ) {
         guard attempt == self.attempt else {
             client.shutdown()
             return
         }
+        if let expectedHostId, welcome.hostId != expectedHostId {
+            client.shutdown()
+            failPairing("The computer that answered did not match this computer.", attempt: attempt, expectedHostId: expectedHostId)
+            return
+        }
+        directPairTimeout?.cancel(); directPairTimeout = nil
+        if let expectedHostId, directPairingHostId == expectedHostId { directPairingHostId = nil }
         let previousPending = pendingPairingEndpoint
         pendingPairingEndpoint = nil
         multiRelay.setPairingAttemptEndpoint(nil)
@@ -1398,7 +1499,9 @@ final class AppModel {
             device: welcome.device)
         paired.fallback = welcome.fallback.flatMap { $0.isPinnedWss ? $0 : nil }
         _ = supersedeRemovals(hostId: paired.hostId, endpointId: link.daemon.endpointId, pin: welcome.wss?.pin)
-        promotePairedComputer(paired, adoptedClient: client, secret: secret, previousPendingEndpoint: previousPending)
+        promotePairedComputer(
+            paired, adoptedClient: client, secret: secret,
+            previousPendingEndpoint: previousPending, isDirectUpgrade: expectedHostId != nil)
     }
 
     /// Shared non-disruptive promotion for both `v=1` and `v=2` pairings:
@@ -1409,7 +1512,8 @@ final class AppModel {
         _ paired: DirectPairing,
         adoptedClient: (any IrohClient)?,
         secret: Data?,
-        previousPendingEndpoint: String?
+        previousPendingEndpoint: String?,
+        isDirectUpgrade: Bool = false
     ) {
         let welcomedEndpoint = paired.iroh?.endpointId
         let token = multiRelay.reserveSlotToken(for: paired.hostId, endpointId: welcomedEndpoint)
@@ -1463,16 +1567,26 @@ final class AppModel {
             multiRelay.abandonReservation(for: paired.hostId, token: token)
             Task { await multiRelay.removePairing(hostId: paired.hostId, expectedToken: token) }
             if let ep = welcomedEndpoint { flushDeferredTransportKeyIfUnused(ep) }
-            pairingCompletions += 1
-            pairingState = .idle
-            notice = nil
+            if !isDirectUpgrade {
+                pairingCompletions += 1
+                pairingState = .idle
+                notice = nil
+            }
             return
         }
 
-        pairingCompletions += 1
-        pairingState = .idle
-        notice = nil
-        let keepExplicitFilter = previousCount > 1 && isDirectlyPaired(orderingHost)
+        if !isDirectUpgrade {
+            pairingCompletions += 1
+            pairingState = .idle
+            notice = nil
+        }
+        directPairErrors.removeValue(forKey: paired.hostId)
+        let upgradingKnownHost = isDirectUpgrade || store.host(paired.hostId) != nil
+        let keepExplicitFilter = !isUnifiedSidebar && (
+            orderingHost == paired.hostId
+                || ((previousCount > 1 || upgradingKnownHost)
+                    && (isDirectlyPaired(orderingHost) || store.host(orderingHost) != nil))
+        )
         if replacedPairing == nil, pairings.count > 1 {
             if !keepExplicitFilter {
                 orderingHost = ThreadGrouping.allHosts

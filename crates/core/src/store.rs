@@ -1244,6 +1244,14 @@ impl Store {
             DROP TABLE IF EXISTS push_devices;
             DROP TABLE IF EXISTS fcm_devices;
             CREATE TABLE IF NOT EXISTS paired_phones(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS phone_direct_revocations(device TEXT PRIMARY KEY, revoked_at INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS phone_direct_revocations_on_delete
+            AFTER DELETE ON paired_phones
+            BEGIN
+                INSERT INTO phone_direct_revocations(device, revoked_at)
+                VALUES(OLD.id, CAST(strftime('%s','now') AS INTEGER))
+                ON CONFLICT(device) DO NOTHING;
+            END;
             CREATE TABLE IF NOT EXISTS team_conversations(agent TEXT NOT NULL, conversation TEXT NOT NULL, thread_id TEXT NOT NULL REFERENCES threads(id), PRIMARY KEY(agent, conversation));
             -- The removed intentions board's record of posting threads. A build from
             -- before the removal recreates it empty.

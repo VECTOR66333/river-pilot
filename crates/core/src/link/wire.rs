@@ -504,10 +504,20 @@ pub const ANSWER_ATTACHMENTS: &str = "answer_attachments";
 /// shared-host links one-way (no upward frames, no inbound calls, no openers).
 pub const ONE_WAY_SHARED_HOST: &str = "one_way_shared_host";
 
+/// A daemon capability: a directly linked personal peer can request a
+/// short-lived, device-key-bound `v=2` phone pairing offer
+/// (`Request::PhonePairOffer`). Withheld from shared-daemon links.
+pub const PHONE_PAIR_OFFER: &str = "phone_pair_offer";
+
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 4] =
-    [HOST_RUN, THREAD_HANDOFF, PEER_ANSWER, PEER_AGENT_READS];
+pub const PEER_ONLY_CAPABILITIES: [&str; 5] = [
+    HOST_RUN,
+    THREAD_HANDOFF,
+    PEER_ANSWER,
+    PEER_AGENT_READS,
+    PHONE_PAIR_OFFER,
+];
 
 /// A client capability: this window was launched in isolated shared-client
 /// mode (`RIVER_PILOT_CLIENT_ONLY=1`), so a shared daemon may still route browser

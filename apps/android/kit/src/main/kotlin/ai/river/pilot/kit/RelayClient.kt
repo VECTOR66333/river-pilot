@@ -484,18 +484,30 @@ class RelayClient(
     ): JsonElement {
         while (true) {
             var swap: CompletableDeferred<RelayUpdate.State?>? = null
-            val result =
-                withContext(dispatcher) {
-                    val open = socket
-                    if (open == null || state != ConnectionState.Open || (on != null && on !== openUpdate)) {
-                        // The phone is swapping to a ready replacement: a call bound to no
-                        // connection waits for it to open instead of being turned away.
-                        swap = swapped?.takeIf { on == null } ?: throw RelayError.NotConnected(name, host)
-                        return@withContext null
+            var sentId = 0L
+            try {
+                val result =
+                    withContext(dispatcher) {
+                        val open = socket
+                        if (open == null || state != ConnectionState.Open || (on != null && on !== openUpdate)) {
+                            // The phone is swapping to a ready replacement: a call bound to no
+                            // connection waits for it to open instead of being turned away.
+                            swap = swapped?.takeIf { on == null } ?: throw RelayError.NotConnected(name, host)
+                            return@withContext null
+                        }
+                        val (id, deferred) = send(open, host, name, args)
+                        sentId = id
+                        deferred
                     }
-                    send(open, host, name, args)
+                if (result != null) return result.await()
+            } catch (cancelled: CancellationException) {
+                if (sentId != 0L) {
+                    withContext(NonCancellable + dispatcher) {
+                        if (pending.remove(sentId) != null) swapIfIdle()
+                    }
                 }
-            if (result != null) return result.await()
+                throw cancelled
+            }
             swap?.await() ?: throw RelayError.NotConnected(name, host)
         }
     }
@@ -506,12 +518,13 @@ class RelayClient(
         host: String,
         name: String,
         args: JsonElement,
-    ): CompletableDeferred<JsonElement> {
+    ): Pair<Long, CompletableDeferred<JsonElement>> {
         val id = nextId++
         val text = ClientCall(host, id, name, args).json.toString()
         val result = CompletableDeferred<JsonElement>()
         pending[id] = Pending(host, name, result)
         scope.launch {
+            if (pending[id]?.result !== result) return@launch
             try {
                 open.send(text)
             } catch (error: CancellationException) {
@@ -520,7 +533,7 @@ class RelayClient(
                 expire(id, RelayError.ConnectionLost(name, host))
             }
         }
-        return result
+        return id to result
     }
 
     private fun expire(

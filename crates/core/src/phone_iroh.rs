@@ -457,6 +457,7 @@ impl PhoneProtocol {
             Err(refusal) => return connection.refuse(refusal),
         };
         let device_info = device.clone();
+        let had_pairing = pairing.is_some();
         let hello = Hello {
             public_key,
             device,
@@ -468,7 +469,22 @@ impl PhoneProtocol {
             let this = self.clone();
             tokio::task::spawn_blocking(move || {
                 let store = this.core.state.store.lock();
-                admit(&store, &this.offers, &hello)
+                admit(
+                    &store,
+                    &this.offers,
+                    &this.transports,
+                    &hello,
+                    |from_host| {
+                        !(this.core.state.peers.is_shared()
+                            || this.core.state.config.lock().shared_daemon.enabled)
+                            && this
+                                .core
+                                .state
+                                .peers
+                                .get(from_host)
+                                .is_some_and(|peer| !peer.is_shared())
+                    },
+                )
             })
             .await
         };
@@ -486,7 +502,26 @@ impl PhoneProtocol {
             Admission::Welcome {
                 phone,
                 transport_known,
-            } => (send, *phone, transport_known),
+                newly_paired,
+            } => {
+                if newly_paired {
+                    connection.heard();
+                    self.lines.hang_up_other_pairings(
+                        &phone.id,
+                        phone.generation(),
+                        &close(&revoked()),
+                    );
+                    crate::phones::on_direct_paired(&self.core, &phone.id).await;
+                    info!(device = %phone.id, "a phone paired directly via linked host");
+                } else if had_pairing {
+                    // An idempotent retry while the first redemption is still
+                    // provisioning the initial WSS fallback must wait for
+                    // fallback readiness so its Welcome carries URL + pin.
+                    connection.heard();
+                    crate::phones::ensure_fallback_for_pairing(&self.core).await;
+                }
+                (send, *phone, transport_known)
+            }
             Admission::Waiting {
                 attempt,
                 mut decision,
@@ -862,6 +897,7 @@ enum Admission {
     Welcome {
         phone: Box<PairedPhone>,
         transport_known: bool,
+        newly_paired: bool,
     },
     Waiting {
         attempt: String,
@@ -897,7 +933,13 @@ pub fn verify_hello(
 
 /// Lets a phone whose hello verified in, makes it wait for Allow, or says
 /// why not. Under the store lock, which a revocation also takes.
-fn admit(store: &Store, offers: &Offers, hello: &Hello) -> std::result::Result<Admission, Refusal> {
+fn admit(
+    store: &Store,
+    offers: &Offers,
+    transports: &Transports,
+    hello: &Hello,
+    direct_allowed: impl FnOnce(&str) -> bool,
+) -> std::result::Result<Admission, Refusal> {
     let internal = |error: anyhow::Error| {
         warn!(error = %format!("{error:#}"), "checking a phone's hello");
         Refusal::new(CLOSE_INTERNAL, "retry")
@@ -921,6 +963,7 @@ fn admit(store: &Store, offers: &Offers, hello: &Hello) -> std::result::Result<A
         return Ok(Admission::Welcome {
             phone: Box::new(phone),
             transport_known,
+            newly_paired: false,
         });
     };
     // Two keys whose ids collide never share a row: the second is refused
@@ -940,13 +983,20 @@ fn admit(store: &Store, offers: &Offers, hello: &Hello) -> std::result::Result<A
         digits: hello.digits.clone(),
         transport: hello.transport.clone(),
     };
-    match offers.claim(store, code, attempt)? {
-        Claimed::Waiting { attempt, decision } => Ok(Admission::Waiting { attempt, decision }),
-        Claimed::Paired(phone) => {
+    match offers.claim_for_iroh_with_policy(
+        store,
+        Some(transports),
+        code,
+        attempt,
+        direct_allowed,
+    )? {
+        (Claimed::Waiting { attempt, decision }, _) => Ok(Admission::Waiting { attempt, decision }),
+        (Claimed::Paired(phone), newly_paired) => {
             let transport_known = phone.transport_id.as_deref() == Some(hello.transport.as_str());
             Ok(Admission::Welcome {
                 phone,
                 transport_known,
+                newly_paired,
             })
         }
     }

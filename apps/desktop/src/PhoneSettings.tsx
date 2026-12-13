@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { backend } from './api';
 import { PairPhone } from './PhonePairing';
-import { PhoneConfirm, PhoneList } from './PhoneList';
+import { DIRECT_PAIR_NOTE_ALL, PhoneConfirm, PhoneList } from './PhoneList';
 import { PhoneSettingsV1 } from './PhoneSettingsV1';
 import {
   DEFAULT_PORT_MAPPING,
@@ -357,6 +357,7 @@ function PhoneControls({
             You never need this for a lost or stolen phone: revoke that phone instead. Nothing else
             changes, and your other phones stay connected.
           </p>
+          <p>{DIRECT_PAIR_NOTE_ALL}</p>
         </PhoneConfirm>
       )}
     </>

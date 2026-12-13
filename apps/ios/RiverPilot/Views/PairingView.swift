@@ -69,7 +69,7 @@ struct PairingView: View {
         .navigationTitle(adding ? "Add a computer" : "")
     }
 
-    private var pairing: Bool { model.pairingState.isPairing }
+    private var pairing: Bool { model.pairingState.isPairing || model.directPairingHostId != nil }
 
     /// The live pairing status, 6-digit Allow confirmation, or failure section.
     /// Kept above the setup instructions so every row sits above the fold, with

@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 /** Live connection status of one directly paired computer. */
 data class PairingConnectionStatus(
@@ -84,6 +85,8 @@ class MultiRelay(
     private val settledHostIdsFlow = MutableStateFlow<Set<String>?>(null)
     val settledHostIds: StateFlow<Set<String>?> = settledHostIdsFlow
 
+    @Volatile private var proxyHubs: Map<String, String> = emptyMap()
+
     private val nextToken = AtomicLong(0L)
     private val activeSlotTokens = ConcurrentHashMap<String, Long>()
     private val promotingEndpoints = LinkedHashSet<String>()
@@ -147,6 +150,9 @@ class MultiRelay(
 
     /** Returns the monotonic token of the slot currently owning `hostId`, or null if absent. */
     fun currentSlotToken(hostId: String): Long? = activeSlotTokens[hostId]
+
+    /** Returns the directly paired hub ID currently proxying `hostId`, or null if not proxied. */
+    fun proxyHubFor(hostId: String): String? = proxyHubs[hostId]?.takeIf { it != hostId }
 
     /**
      * Returns true if `endpointId` is currently owned by any settled slot, in-flight pairing
@@ -272,6 +278,11 @@ class MultiRelay(
             connections.putIfAbsent(id, slot.state)
         }
         hostConnectionsFlow.value = connections
+
+        proxyHubs =
+            hostRoute.entries
+                .filter { (id, s) -> id !in slots && s.id != id && s.state == ConnectionState.Open }
+                .associate { (id, s) -> id to s.id }
 
         settledHostIdsFlow.value =
             if (
@@ -541,8 +552,15 @@ class MultiRelay(
 
     /**
      * Starts a non-disruptive pairing attempt on its own temporary [DirectLink] and [RelayClient].
+     * When `expectedHostId` is set, runs a single-attempt approval-free direct pairing that rejects
+     * any welcome whose host ID differs.
      */
-    suspend fun startPairing(attemptId: Long, link: PairingLink, deviceName: String) =
+    suspend fun startPairing(
+        attemptId: Long,
+        link: PairingLink,
+        deviceName: String,
+        expectedHostId: String? = null,
+    ) =
         withContext(dispatcher) {
             if (stopped) return@withContext
             cancelPairingLocked()
@@ -602,7 +620,7 @@ class MultiRelay(
                         }
                     },
                 )
-            directLink.pair(link, deviceName)
+            directLink.pair(link, deviceName, expectedHostId)
             val client = RelayClient(url, directLink, dispatcher, timing)
             val endpointId = (link.address as? RiverPilotAddress.Iroh)?.endpointId
             val attempt = PairingSlot(token, attemptId, endpointId, directLink, client)
@@ -762,6 +780,27 @@ class MultiRelay(
 
     override suspend fun call(host: String, name: String, args: JsonElement): JsonElement =
         callOn(host, name, args, on = null)
+
+    /** Invokes `name` for `host` strictly on the open hub slot `hubId` currently proxying it. */
+    suspend fun callVia(
+        hubId: String,
+        host: String,
+        name: String,
+        args: JsonElement = JsonObject(emptyMap()),
+    ): JsonElement {
+        if (hubId == host) throw RelayError.NotConnected(name, host)
+        val hubSlot =
+            withContext(dispatcher) {
+                slots[hubId]?.takeIf {
+                    !stopped &&
+                        it.state == ConnectionState.Open &&
+                        hubId != host &&
+                        host !in slots &&
+                        hostRoute[host] === it
+                } ?: throw RelayError.NotConnected(name, host)
+            }
+        return hubSlot.client.callOn(host, name, args, on = null)
+    }
 
     override suspend fun callOn(
         host: String,

@@ -1703,6 +1703,8 @@ export interface PairedPhone {
   reportedIp?: string;
   lastActiveAt?: string;
   lastSeenAt?: string;
+  /** Display name of the linked computer that requested this phone's direct pairing, if any. */
+  pairedVia?: string;
 }
 
 /** What Settings → Phones shows, as `phones` and `river-pilot-phones` report it. */

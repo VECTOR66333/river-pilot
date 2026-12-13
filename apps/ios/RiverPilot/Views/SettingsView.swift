@@ -34,38 +34,63 @@ struct SettingsView: View {
                     ForEach(entries) { host in
                         let direct = model.isDirectlyPaired(host.id)
                         let status = model.pairingStatuses[host.id]
-                        HStack(spacing: 10) {
-                            Button {
-                                model.chooseOrderingHost(host.id)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Circle()
-                                        .fill(dotColor(host: host, direct: direct, status: status))
-                                        .frame(width: 8, height: 8)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(host.name).foregroundStyle(.primary)
-                                        Text(hostDetail(host: host, direct: direct, status: status))
-                                            .font(.footnote)
-                                            .foregroundStyle(.secondary)
+                        let canDirect = model.canDirectPair(host)
+                        let connecting = model.directPairingHostId == host.id
+                        let directError = direct ? nil : model.directPairErrors[host.id]
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                Button {
+                                    model.chooseOrderingHost(host.id)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Circle()
+                                            .fill(dotColor(host: host, direct: direct, status: status))
+                                            .frame(width: 8, height: 8)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(host.name).foregroundStyle(.primary)
+                                            Text(hostDetail(host: host, direct: direct, status: status))
+                                                .font(.footnote)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if host.id == shownHostId, entries.count > 1 {
+                                            Image(systemName: "checkmark")
+                                                .font(.footnote.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                        }
                                     }
-                                    Spacer()
-                                    if host.id == shownHostId, entries.count > 1 {
-                                        Image(systemName: "checkmark")
-                                            .font(.footnote.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(host.id == shownHostId ? .isSelected : [])
+                                if direct {
+                                    Button("Forget", role: .destructive) {
+                                        forgetting = (id: host.id, name: host.name)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.footnote.weight(.medium))
+                                    .accessibilityIdentifier("forget-computer-\(host.id)")
+                                } else if connecting {
+                                    HStack(spacing: 6) {
+                                        ProgressView().controlSize(.small)
+                                        Text("Connecting…").font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                    .accessibilityIdentifier("connect-directly-progress-\(host.id)")
+                                } else if canDirect {
+                                    Button("Connect directly") { model.connectDirectly(hostId: host.id) }
+                                        .buttonStyle(.borderless)
+                                        .font(.footnote.weight(.medium))
+                                        .disabled(model.directPairingHostId != nil || model.pairingState.isPairing)
+                                        .accessibilityIdentifier("connect-directly-\(host.id)")
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(host.id == shownHostId ? .isSelected : [])
-                            if direct {
-                                Button("Forget", role: .destructive) {
-                                    forgetting = (id: host.id, name: host.name)
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.footnote.weight(.medium))
-                                .accessibilityIdentifier("forget-computer-\(host.id)")
+                            if canDirect || connecting {
+                                Text("Pairs this phone directly with this computer so it works even when your desktop is off.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            if let directError {
+                                Text(directError).font(.caption).foregroundStyle(Theme.Palette.error)
+                                    .accessibilityIdentifier("connect-directly-error-\(host.id)")
                             }
                         }
                     }

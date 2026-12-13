@@ -913,6 +913,9 @@ it('revokes one phone only after saying only it goes and no key changes', async 
   expect(confirm.textContent).toContain('Revoke Pixel 10?');
   expect(confirm.textContent).toContain('Only this phone is removed.');
   expect(confirm.textContent).toContain('No key changes, and your other phones stay connected.');
+  expect(confirm.textContent).toContain(
+    'This only unpairs from this computer. To remove it completely, also unpair it on each linked computer it is paired with.',
+  );
   await act(async () => button('Cancel', confirm)!.click());
   expect(dialog()).toBeNull();
   expect(calls('phone_revoke')).toEqual([]);
@@ -968,6 +971,9 @@ it('unpairs every phone after a confirm that says the key stays', async () => {
   await render();
   await act(async () => button('Unpair every phone…')!.click());
   expect(dialog()!.textContent).toContain('This computer’s connection key stays the same.');
+  expect(dialog()!.textContent).toContain(
+    'This only unpairs from this computer. To remove them completely, also unpair them on each linked computer they are paired with.',
+  );
   expect(calls('phone_unpair_all')).toEqual([]);
   await act(async () => button('Unpair every phone', dialog()!)!.click());
   expect(calls('phone_unpair_all')).toEqual([['phone_unpair_all', {}]]);
@@ -979,6 +985,9 @@ it('resets the connection key only after saying what it is for, and not for a lo
   await act(async () => button('Reset connection key…')!.click());
   const text = dialog()!.textContent;
   expect(text).toContain('Only for a suspected theft of this computer’s key file.');
+  expect(text).toContain(
+    'This only unpairs from this computer. To remove them completely, also unpair them on each linked computer they are paired with.',
+  );
   expect(text).toContain('unpairs every phone');
   expect(text).toContain(
     'You never need this for a lost or stolen phone: revoke that phone instead.',
@@ -986,6 +995,15 @@ it('resets the connection key only after saying what it is for, and not for a lo
   expect(calls('phone_reset')).toEqual([]);
   await act(async () => button('Reset connection key', dialog()!)!.click());
   expect(calls('phone_reset')).toEqual([['phone_reset', {}]]);
+});
+
+it('shows Paired via when a phone paired directly through a linked computer', async () => {
+  status = { ...status, phones: [direct, { ...relayed, pairedVia: 'Work Laptop' }] };
+  await render();
+  expect(container.querySelector('[data-phone="d1"]')?.textContent).not.toContain('Paired via');
+  expect(container.querySelector('[data-phone="d2"]')?.textContent).toContain(
+    'Paired via Work Laptop',
+  );
 });
 
 it('clamps untrusted phone strings in the Allow prompt so Deny and Allow stay reachable', async () => {

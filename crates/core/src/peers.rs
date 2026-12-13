@@ -1941,6 +1941,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::CANONICAL_DOCUMENT_PATHS,
     link::RICH_HTML_BRIEFS,
     link::PEER_ANSWER,
+    link::PHONE_PAIR_OFFER,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).
     link::ONE_WAY_SHARED_HOST,

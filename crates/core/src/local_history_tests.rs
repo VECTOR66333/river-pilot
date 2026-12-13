@@ -2277,3 +2277,53 @@ fn full_reset_never_follows_symlinked_config_or_api_keys() -> Result<()> {
     assert!(names(&resolved_settings).is_empty());
     Ok(())
 }
+
+#[test]
+fn a_history_reset_keeps_and_full_reset_clears_direct_pair_revocations() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = tempfile::tempdir()?;
+    let settings = tempfile::tempdir()?;
+
+    // Pair and revoke a phone, recording its device id in `phone_direct_revocations`.
+    {
+        let store = Store::open(root.path())?;
+        store.pair_phone(&crate::phone_pairing::PairedPhone {
+            id: "dev-full-reset".into(),
+            name: "Phone".into(),
+            platform: river_pilot_relay_protocol::direct::Platform::Ios,
+            public_key: "key".into(),
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            ..Default::default()
+        })?;
+        assert!(store.revoke_phone("dev-full-reset")?);
+        assert!(store.is_direct_pair_revoked("dev-full-reset")?);
+    }
+
+    // 1. History-only reset (`Scope::History`) preserves `phone_direct_revocations`.
+    let hist_id = Uuid::new_v4().to_string();
+    local_history::ask(root.path(), &hist_id)?;
+    let pending_hist = prepare(root.path(), archive.path(), None)?.expect("history reset");
+    let mut after_hist = Store::open(root.path())?;
+    assert!(!Pending::finish(pending_hist, &mut after_hist)?);
+    assert!(after_hist.is_direct_pair_revoked("dev-full-reset")?);
+    drop(after_hist);
+
+    // 2. Full reset (`Scope::Everything`) clears `phone_direct_revocations` across restart.
+    let reset_id = Uuid::new_v4().to_string();
+    local_history::ask_reset(root.path(), &reset_id, settings.path())?;
+    let pending_reset = prepare(root.path(), archive.path(), None)?.expect("full reset");
+    let mut after_reset = Store::open(root.path())?;
+    assert!(Pending::finish(pending_reset, &mut after_reset)?);
+    assert!(
+        !after_reset.is_direct_pair_revoked("dev-full-reset")?,
+        "full reset must clear phone_direct_revocations"
+    );
+    drop(after_reset);
+
+    let reopened = Store::open(root.path())?;
+    assert!(
+        !reopened.is_direct_pair_revoked("dev-full-reset")?,
+        "restart after full reset must stay empty"
+    );
+    Ok(())
+}
