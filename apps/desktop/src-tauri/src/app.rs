@@ -983,6 +983,7 @@ where
             list_workspace_files,
             read_document,
             read_image,
+            read_attachment_preview,
             preview_document,
             classify_path,
             file_remote_url,
@@ -2584,6 +2585,26 @@ async fn read_image(
     handle(
         &hub,
         Request::ReadImage {
+            path,
+            cwd,
+            host,
+            known,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn read_attachment_preview(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    known: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::ReadAttachmentPreview {
             path,
             cwd,
             host,

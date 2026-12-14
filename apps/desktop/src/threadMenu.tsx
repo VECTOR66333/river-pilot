@@ -5,6 +5,7 @@ import { workflow } from './api';
 import { confirmedLatest } from './provisional';
 import { workspaceChangeBlocked } from './ChangeWorkspace';
 import { copyText } from './clipboard';
+import { offersClose } from './closeThread';
 import { ContextMenu } from './ContextMenu';
 import { ContextWindowMenu } from './ContextWindowMenu';
 import { deletable } from './DeleteDialog';
@@ -338,7 +339,7 @@ export const THREAD_MENU: ThreadMenuItem[] = [
     group: 'organise',
     label: 'Close unused thread',
     title: 'Delete this thread; it has no saved content',
-    shown: ({ thread, closable }) => closable.has(thread.id),
+    shown: ({ thread, closable }) => offersClose(thread, closable),
     run: ({ thread, closeThread }) => closeThread(thread.id),
   },
   {

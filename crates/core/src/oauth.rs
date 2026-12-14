@@ -36,7 +36,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use parking_lot::Mutex;
 use reqwest::{Client, Url};
-use river_pilot_harness::{SessionAuth, SessionCredentials};
+use river_pilot_harness::{CredentialError, SessionAuth, SessionCredentials};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing::warn;
@@ -682,7 +682,7 @@ enum TokenError {
     /// The server refused the grant: the session is over.
     Refused,
     /// No answer, or one that says nothing about the grant: try later.
-    Transient(String),
+    Transient(CredentialError),
 }
 
 impl Session {
@@ -913,25 +913,30 @@ impl Session {
             return Ok(metadata.clone());
         }
         let url = metadata_url(&issuer)?;
-        let unreachable = || {
-            anyhow!(
-                "Could not reach {} to sign in. Check your connection and try again.",
-                self.label()
-            )
-        };
-        let response = self
-            .0
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| unreachable())?;
-        ensure!(
-            response.status().is_success(),
-            "{} is not taking sign-ins right now (HTTP {}). Try again later.",
-            self.label(),
-            response.status().as_u16()
-        );
+        let response =
+            self.0
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| CredentialError::Unreachable {
+                    message: format!(
+                        "Could not reach {} to sign in. Check your connection and try again.",
+                        self.label()
+                    ),
+                    url: origin(&issuer),
+                })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(CredentialError::Unavailable {
+                message: format!(
+                    "{} is not taking sign-ins right now (HTTP {}). Try again later.",
+                    self.label(),
+                    status.as_u16()
+                ),
+            }
+            .into());
+        }
         let metadata: Metadata = response
             .json()
             .await
@@ -1121,7 +1126,7 @@ impl Session {
                         TokenError::Refused => {
                             anyhow!("{} did not accept the sign-in. Try again.", session.label())
                         }
-                        TokenError::Transient(message) => anyhow!(message),
+                        TokenError::Transient(error) => error.into(),
                     })?;
                 session.stored(&config.issuer, &config.client_id, tokens, None)
             };
@@ -1922,10 +1927,13 @@ impl Session {
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, TokenError> {
         let unreachable = || {
-            TokenError::Transient(format!(
-                "Could not reach {}. Check your connection and try again.",
-                self.label()
-            ))
+            TokenError::Transient(CredentialError::Unreachable {
+                message: format!(
+                    "Could not reach {}. Check your connection and try again.",
+                    self.label()
+                ),
+                url: origin(endpoint),
+            })
         };
         let response = self
             .0
@@ -1938,7 +1946,9 @@ impl Session {
         let status = response.status();
         if status.is_success() {
             return response.json().await.map_err(|_| {
-                TokenError::Transient(format!("{} sent an invalid token response", self.label()))
+                TokenError::Transient(CredentialError::Unavailable {
+                    message: format!("{} sent an invalid token response", self.label()),
+                })
             });
         }
         let error = response
@@ -1954,11 +1964,13 @@ impl Session {
         {
             return Err(TokenError::Refused);
         }
-        Err(TokenError::Transient(format!(
-            "{} could not issue a token right now (HTTP {}). Try again later.",
-            self.label(),
-            status.as_u16()
-        )))
+        Err(TokenError::Transient(CredentialError::Unavailable {
+            message: format!(
+                "{} could not issue a token right now (HTTP {}). Try again later.",
+                self.label(),
+                status.as_u16()
+            ),
+        }))
     }
 
     /// The session a token response makes, keeping `previous`'s refresh
@@ -2095,6 +2107,15 @@ impl Session {
         }
     }
 
+    /// A refresh another request began has not ended in `refresh_wait`:
+    /// the sign-in server is not answering it.
+    fn refresh_stalled(&self) -> CredentialError {
+        CredentialError::Unreachable {
+            message: format!("Timed out waiting for the {} refresh", self.what()),
+            url: origin(&self.0.config.lock().issuer),
+        }
+    }
+
     /// A current access token, refreshed first when it is about to expire
     /// or is the one a provider just `rejected`.
     async fn current(&self, rejected: Option<&str>) -> Result<SessionCredentials> {
@@ -2151,7 +2172,7 @@ impl Session {
                 self.require_reauth(epoch, current).await;
                 bail!(self.reauth());
             }
-            Err(TokenError::Transient(message)) => bail!(message),
+            Err(TokenError::Transient(error)) => return Err(error.into()),
         };
         let request = stored.for_request();
         // Unsaved, the rotated token is asked for again on the next call,
@@ -2176,6 +2197,12 @@ impl Session {
         }
         self.changed();
     }
+}
+
+/// The server a sign-in URL is on, so every failure to reach it names one
+/// place to probe, whichever of its URLs the request was for.
+fn origin(url: &str) -> String {
+    Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.origin().ascii_serialization())
 }
 
 /// What a save of the credentials is (`Session::save`).
@@ -2267,7 +2294,7 @@ impl SessionAuth for Session {
                 Arc::clone(&session.0.refresh).lock_owned(),
             )
             .await
-            .with_context(|| format!("Timed out waiting for the {} refresh", session.what()))?;
+            .map_err(|_| session.refresh_stalled())?;
             // On its own task, so a caller that gives up does not abandon a
             // rotation half done.
             tokio::spawn(async move {
@@ -2375,7 +2402,7 @@ impl SessionAuth for PinnedAuth {
                 Arc::clone(&session.0.refresh).lock_owned(),
             )
             .await
-            .with_context(|| format!("Timed out waiting for the {} refresh", session.what()))?;
+            .map_err(|_| session.refresh_stalled())?;
             // On its own task, so a caller that gives up does not abandon a
             // rotation half done.
             tokio::spawn(async move {

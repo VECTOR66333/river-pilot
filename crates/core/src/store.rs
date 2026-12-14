@@ -3828,11 +3828,11 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes retired thread `id` for good: checks, in one savepoint with
-    /// the write, that it is retired, owned here, idle, not published or
-    /// shared, not being set up or copied, and has no live subthread, then
-    /// marks it deleted. Its other
-    /// rows are left for `crate::purge`.
+    /// Deletes thread `id` for good, from any placement: checks, in one
+    /// savepoint with the write, that it is owned here, idle, not being set
+    /// up or copied (`setting_up`), not published, and has no live
+    /// subthread, then marks it deleted. Its other rows are left for
+    /// `crate::purge`.
     pub fn delete_thread(&mut self, id: &str) -> Result<Thread> {
         // Commit under `PRAGMA synchronous = FULL` (+ macOS `fullfsync = ON`)
         // so SQLite flushes `-wal` before updating `-shm` visibility; no
@@ -3842,22 +3842,15 @@ impl Store {
             store.atomically("delete_thread", |store| {
                 let thread = store.thread(id)?;
                 store.writable(id)?;
-                if thread.placement != Placement::Retired {
-                    bail!("Retire thread {id} before deleting it");
-                }
                 store.require_lease(&thread)?;
                 if thread.status.busy() || thread.active_turn {
-                    bail!("Thread {id} is running; stop it and retire it before deleting it");
+                    bail!("Thread {id} is running; stop it before deleting it");
                 }
                 if thread.publication.is_some() {
                     bail!("Thread {id} is published; unpublish it before deleting it");
                 }
-                // A thread worktree cleanup left dormant runs nothing.
-                if (thread.setup.is_some()
-                    && crate::worktree_cleanup::dormant_note(&thread).is_none())
-                    || crate::fork::copying(&thread)
-                {
-                    bail!("Thread {id} is still being set up; wait for it to finish before deleting it");
+                if setting_up(&thread) {
+                    bail!("Workspace setup is still running for thread {id}; delete again in a moment");
                 }
                 let children: i64 = store.conn.query_row(
                     &format!(
@@ -4299,8 +4292,12 @@ impl Store {
 
     /// The threads among `threads` whose deletion loses nothing: idle, with
     /// no settings or text, and no history or references. Their title, model,
-    /// placement, warp, workspace binding, and the watch digests announcing
-    /// them are bookkeeping, not saved content.
+    /// placement, warp, workspace binding, the Git branch and head a
+    /// workspace refresh records, and the watch digests announcing them are
+    /// bookkeeping, not saved content.
+    ///
+    /// A hub decides this for a replica without the owner's journal, so the
+    /// owner may still refuse a close the hub's window offered.
     pub fn closable_ids(&self, threads: &[Thread]) -> Result<HashSet<String>> {
         let candidates: Vec<&str> = threads
             .iter()
@@ -4954,7 +4951,14 @@ impl Store {
                     if let Some(task) = held.as_deref().filter(|_| self.nudge_after_secs > 0) {
                         self.post_open_task_blockers(&before, task)?;
                     }
-                    self.complete(id, completion, None, callers)?;
+                    let outage = completion == Status::Failed
+                        && event.get("failedOn").is_some_and(|on| !on.is_null())
+                        && before.hold.is_empty();
+                    if outage {
+                        self.complete_outage(id, callers)?;
+                    } else {
+                        self.complete(id, completion, None, callers)?;
+                    }
                 }
                 open_task = self.open_task(id, &signals)?;
             }
@@ -6668,6 +6672,15 @@ impl Indexed {
     }
 }
 
+/// Whether `thread`'s workspace setup or history copy is running, which
+/// refuses a delete until it finishes.
+pub(crate) fn setting_up(thread: &Thread) -> bool {
+    thread
+        .setup
+        .as_ref()
+        .is_some_and(|setup| setup.state == SetupState::Preparing)
+}
+
 /// Of `closable_ids`' candidates, those no row makes used: no transcript or
 /// history, no record, no request or message to or from them, no child.
 /// Every table it reads is in `CLOSABLE_TABLES`, and a test keeps the two
@@ -6676,7 +6689,7 @@ pub(crate) const CLOSABLE_QUERY: &str = "WITH c(id) AS (SELECT value FROM json_e
             SELECT json_quote(id) FROM c
             WHERE NOT EXISTS(SELECT 1 FROM items WHERE thread_id=c.id)
                 AND NOT EXISTS(SELECT 1 FROM events INDEXED BY events_kind_thread WHERE json_extract(body,'$.kind') IN ('modelItem','compaction','edit','command') AND thread_id=c.id)
-                AND NOT EXISTS(SELECT 1 FROM journal WHERE thread_id=c.id AND kind NOT IN ('created','settings','workspace','warp'))
+                AND NOT EXISTS(SELECT 1 FROM journal WHERE thread_id=c.id AND kind NOT IN ('created','settings','workspace','warp','git'))
                 AND NOT EXISTS(SELECT 1 FROM human_decisions WHERE thread_id=c.id)
                 AND NOT EXISTS(SELECT 1 FROM watches WHERE subscriber=c.id)
                 AND NOT EXISTS(SELECT 1 FROM requests WHERE thread_id=c.id)

@@ -51,11 +51,25 @@ export function attachmentMediaType(file: Pick<File, 'name' | 'type'>): string {
     : raw || 'application/octet-stream';
 }
 
+const MEDIA_KIND_LABELS: Record<string, string> = {
+  'image/png': 'PNG',
+  'image/jpeg': 'JPEG',
+  'image/gif': 'GIF',
+  'image/webp': 'WEBP',
+  'image/svg+xml': 'SVG',
+  'application/pdf': 'PDF',
+  'application/json': 'JSON',
+  'text/csv': 'CSV',
+  'text/tab-separated-values': 'TSV',
+  'text/markdown': 'MD',
+};
+
 /** What kind of file an attachment is, in a few letters for its card: its extension, if it has one. */
 export function fileKind({ name, mediaType }: Pick<Attachment, 'name' | 'mediaType'>): string {
   const extension = /\.([\p{L}\p{N}]{1,6})$/u.exec(name)?.[1];
   if (extension) return extension.toUpperCase();
-  return mediaType.toLowerCase().startsWith('text/') ? 'TEXT' : 'FILE';
+  const normalized = mediaType.trim().toLowerCase().split(';')[0] ?? '';
+  return MEDIA_KIND_LABELS[normalized] ?? (normalized.startsWith('text/') ? 'TEXT' : 'FILE');
 }
 
 /** A path as a URI reference, the form an image preview's source takes. */

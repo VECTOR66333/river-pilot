@@ -13,6 +13,7 @@ import {
   pullRequestUrl,
 } from '../src/prPreviews';
 import { THREAD_TOOLTIP_DELAY_MS } from '../src/ThreadTooltip';
+import { OPEN_THREAD_PR } from '../src/workspace';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
@@ -376,6 +377,55 @@ it('opens the PR on click and leaves PR links outside the chat or on an older da
   await hover(link('#143'));
   expect(card()).toBeNull();
   expect(reads()).toEqual([]);
+});
+
+it("shows the PR in its thread's PRs tab on click, and GitHub only when asked or nothing takes it", async () => {
+  answer((url) => record(Number(url.split('/').pop())));
+  const asked: unknown[] = [];
+  let takes = true;
+  const listen = (event: Event) => {
+    asked.push((event as CustomEvent).detail);
+    if (takes) event.preventDefault();
+  };
+  window.addEventListener(OPEN_THREAD_PR, listen);
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pr_preview']}>
+          <ChatMarkdown value>
+            <Markdown
+              text={`Opened [#151](${repoUrl}/pull/151) after [a comment](${repoUrl}/pull/151#discussion_r1).`}
+              threadId="t1"
+            />
+          </ChatMarkdown>
+        </DaemonCapabilities>,
+      ),
+    );
+    await act(async () => link('#151').click());
+    expect(asked).toEqual([{ url: `${repoUrl}/pull/151`, threadId: 't1' }]);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    // The default browser, asked for by the modifier.
+    await act(async () =>
+      link('#151').dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }),
+      ),
+    );
+    expect(asked).toHaveLength(1);
+    expect(openUrl).toHaveBeenLastCalledWith(`${repoUrl}/pull/151`);
+
+    // Only GitHub shows one comment.
+    await act(async () => link('a comment').click());
+    expect(asked).toHaveLength(1);
+    expect(openUrl).toHaveBeenLastCalledWith(`${repoUrl}/pull/151#discussion_r1`);
+
+    takes = false;
+    await act(async () => link('#151').click());
+    expect(asked).toHaveLength(2);
+    expect(openUrl).toHaveBeenCalledTimes(3);
+  } finally {
+    window.removeEventListener(OPEN_THREAD_PR, listen);
+  }
 });
 
 it('names the repository of a link whose text does not in its label and card, not after it', async () => {

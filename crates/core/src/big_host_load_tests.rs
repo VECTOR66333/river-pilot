@@ -463,7 +463,7 @@ fn big_host_lock_load() -> Result<()> {
         let sweeps = tokio::task::spawn_blocking(move || {
             let mut sweeps = 0;
             while Instant::now() < until {
-                crate::records::archive_changed_shared(&archiver.state.archive, &|| {
+                crate::records::archive_changed_shared(&archiver.state.archiver, &|| {
                     Instant::now() >= until
                 })
                 .expect("archive sweep");

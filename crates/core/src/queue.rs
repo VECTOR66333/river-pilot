@@ -1307,8 +1307,15 @@ impl Store {
                 .persistent
                 .as_ref()
                 .is_some_and(|persistent| persistent.retry_after.is_some());
-        let known_interrupted_at = if thread.status == Status::Failed && thread.failed_on.is_none()
+        let known_interrupted_at = if let Some(crate::model::FailedOn::Gateway { since, .. }) =
+            thread
+                .failed_on
+                .as_ref()
+                .filter(|_| thread.status == Status::Failed)
         {
+            // An outage's resume is recorded under its start, below.
+            Some(since.clone())
+        } else if thread.status == Status::Failed {
             thread
                 .persistent
                 .as_ref()

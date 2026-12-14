@@ -159,6 +159,49 @@ pub struct SessionCredentials {
     pub headers: Vec<(String, String)>,
 }
 
+/// Why a signed-in account has no token to give now though its session still
+/// stands, so the request waiting for it is retried as one its own endpoint
+/// failed would be. `SessionAuth::credentials` returns it inside its error;
+/// any other error is final.
+#[derive(Clone, Debug)]
+pub enum CredentialError {
+    /// The sign-in server at `url` never answered.
+    Unreachable { message: String, url: String },
+    /// The sign-in server answered without renewing the token.
+    Unavailable { message: String },
+}
+
+impl std::fmt::Display for CredentialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable { message, .. } | Self::Unavailable { message } => {
+                write!(f, "{message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CredentialError {}
+
+/// A credential that could not be had, as the failure of the request it was
+/// for. An outage names the sign-in server, so recovery waits for that
+/// server and not for an endpoint that may be answering all along. Nothing
+/// reached the provider, so waiting out the outage repeats no request.
+fn without_credential(error: anyhow::Error) -> RequestError {
+    let message = format!("{error:#}");
+    match error.downcast_ref::<CredentialError>() {
+        Some(CredentialError::Unreachable { url, .. }) => RequestError::Unreachable {
+            message,
+            base_url: url.clone(),
+        },
+        Some(CredentialError::Unavailable { .. }) => RequestError::Retryable {
+            message,
+            after: None,
+        },
+        None => RequestError::Terminal(message),
+    }
+}
+
 /// A signed-in account that hands out access tokens.
 pub trait SessionAuth: Send + Sync {
     /// A current access token. `rejected` is one a provider just refused:
@@ -336,8 +379,7 @@ impl Authorizer {
         describe: impl Fn(&reqwest::Error) -> String,
         resends: Option<&AtomicU32>,
     ) -> Result<SentResponse, RequestError> {
-        let terminal = |error: anyhow::Error| RequestError::Terminal(format!("{error:#}"));
-        let mut secret = self.secret(None).await.map_err(terminal)?;
+        let mut secret = self.secret(None).await.map_err(without_credential)?;
         let mut refreshed = false;
         loop {
             if let Some(preflight) = &self.preflight {
@@ -355,10 +397,9 @@ impl Authorizer {
                 && session.rejected(response.status(), response.headers())
             {
                 let rejected = current.access_token.clone();
-                secret = self
-                    .secret(Some(&rejected))
-                    .await
-                    .map_err(|error| terminal(error.context("refreshing a rejected sign-in")))?;
+                secret = self.secret(Some(&rejected)).await.map_err(|error| {
+                    without_credential(error.context("refreshing a rejected sign-in"))
+                })?;
                 refreshed = true;
                 if let Some(resends) = resends {
                     resends.fetch_add(1, Ordering::Relaxed);
@@ -379,10 +420,7 @@ impl Authorizer {
         what: &str,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<SentResponse, RequestError> {
-        let secret = self
-            .secret(None)
-            .await
-            .map_err(|error| RequestError::Terminal(format!("{error:#}")))?;
+        let secret = self.secret(None).await.map_err(without_credential)?;
         if let Some(preflight) = &self.preflight {
             preflight()?;
         }

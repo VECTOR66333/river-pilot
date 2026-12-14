@@ -247,6 +247,32 @@ fn a_persistent_thread_tick_and_the_gateway_resume_never_both_queue() -> Result<
     Ok(())
 }
 
+/// Retry pressed twice, or beside the probe's own recovery, while a drain
+/// holds the first one: one outage, one resume, whatever interrupted the
+/// thread before it.
+#[test]
+fn one_outage_queues_one_resume_however_often_it_is_asked_for() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, "Retried twice")?;
+    accept(&mut store, &id, Caller::User)?;
+    store.event(&json!({"kind":"status","threadId":id,"status":"disconnected"}))?;
+    store.event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
+    fail(&mut store, &id, Some(gateway_failure()))?;
+
+    let resume = |store: &mut Store| store.enqueue_resume(&id, Uuid::new_v4().to_string());
+    let (first, _) = resume(&mut store)?;
+    assert_eq!(first.interrupted_at.as_deref(), Some(SINCE));
+    assert_eq!(resume(&mut store)?.0.id, first.id);
+    assert_eq!(store.queued(Some(&id))?.len(), 1);
+
+    // Being sent, it is still that resume.
+    store.claim_queued(&id, Some(&first.id))?;
+    assert_eq!(resume(&mut store)?.0.id, first.id);
+    assert_eq!(store.queued(Some(&id))?.len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn stop_after_restart_cancels_gateway_recovery_durably() -> Result<()> {
     for queued in [false, true] {
@@ -379,14 +405,293 @@ async fn gateway_recovery_after_restart_makes_one_request_deliverable() -> Resul
     Ok(())
 }
 
-fn restarted_failure(root: &Path, queued: bool) -> Result<(Core, String)> {
-    struct Silent;
-    impl Events for Silent {
-        fn emit(&self, _: &str, _: serde_json::Value) -> Result<()> {
-            Ok(())
-        }
-    }
+/// What River Pilot told `id` as it resumed it.
+fn resume_notes(store: &Store, id: &str) -> Result<Vec<String>> {
+    Ok(crate::store::rows(
+        &store.conn,
+        "SELECT body FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.from')=?2 ORDER BY seq",
+        rusqlite::params![id, crate::errors::SENDER],
+    )?
+    .into_iter()
+    .filter_map(|event| event["text"].as_str().map(str::to_owned))
+    .collect())
+}
 
+/// Starts `id`'s turn the way a worker's report wakes its captain.
+fn wake_by_peer(store: &mut Store, id: &str, from: &str) -> Result<()> {
+    store.post_peer(id, from, None, PeerKind::Message, "The first part is done")?;
+    crate::agent::mark_peer_wake(store, id)?;
+    assert!(store.thread(id)?.peer_only);
+    Ok(())
+}
+
+/// A captain the outage cut off while it read a worker's report answers no
+/// request, so there is none to queue again: it is resumed with a note, once,
+/// by the probe or by Retry.
+#[tokio::test]
+async fn an_outage_in_a_turn_a_peer_began_is_resumed_once() -> Result<()> {
+    for retried in [false, true] {
+        let root = tempfile::tempdir()?;
+        let captain = {
+            let mut store = Store::open(root.path())?;
+            let captain = create(&mut store, "Captain")?;
+            let worker = create(&mut store, "Worker")?;
+            wake_by_peer(&mut store, &captain, &worker)?;
+            fail(&mut store, &captain, Some(gateway_failure()))?;
+            captain
+        };
+        let core = core_at(root.path())?;
+        // Holds the turn, so what would start it stays to be read.
+        let drain = crate::agent::drain(&core);
+        let retry = || {
+            crate::action::dispatch(
+                &core,
+                Actor::User,
+                Action::Resume {
+                    id: captain.clone(),
+                    request: Uuid::new_v4().to_string(),
+                },
+            )
+        };
+        if retried {
+            retry().await?;
+            crate::gateway::resume(&core, GATEWAY).await;
+        } else {
+            crate::gateway::resume(&core, GATEWAY).await;
+            crate::gateway::resume(&core, GATEWAY).await;
+        }
+        {
+            let store = core.state.store.lock();
+            let thread = store.thread(&captain)?;
+            assert_eq!(thread.status, Status::Idle);
+            assert!(thread.failed_on.is_none());
+            assert!(!thread.queue_paused);
+            let notes = resume_notes(&store, &captain)?;
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].starts_with("Model gateway was unreachable"),
+                "{notes:?}"
+            );
+            assert!(crate::agent::decide_peer_wake(&store, &captain)?.is_some());
+        }
+        drop(drain);
+        core.state.agent.request_stop(&captain);
+    }
+    Ok(())
+}
+
+/// Stop after the outage holds a captain's turn too.
+#[tokio::test]
+async fn stop_holds_an_outage_in_a_turn_a_peer_began() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let captain = {
+        let mut store = Store::open(root.path())?;
+        let captain = create(&mut store, "Captain")?;
+        let worker = create(&mut store, "Worker")?;
+        wake_by_peer(&mut store, &captain, &worker)?;
+        fail(&mut store, &captain, Some(gateway_failure()))?;
+        captain
+    };
+    let core = core_at(root.path())?;
+    let before = core.state.agent.epochs(&captain);
+    core.state.agent.request_stop(&captain);
+    assert!(crate::action::release_peer_only(&core, &captain, before)?.is_none());
+    crate::action::dispatch(
+        &core,
+        Actor::User,
+        Action::Stop {
+            id: captain.clone(),
+        },
+    )
+    .await?;
+    crate::gateway::resume(&core, GATEWAY).await;
+    let store = core.state.store.lock();
+    assert!(resume_notes(&store, &captain)?.is_empty());
+    assert!(store.thread(&captain)?.queue_paused);
+    Ok(())
+}
+
+/// Retry on a captain brings back the workers that failed with it, each once
+/// its own server answers, not a probe interval later.
+#[tokio::test]
+async fn retry_on_a_captain_resumes_the_workers_that_failed_with_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let answering = format!("http://{}/v1", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut request = [0; 4096];
+            if stream.read(&mut request).await.is_ok() {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .ok();
+            }
+        }
+    });
+    let failed = |base_url: &str| {
+        Some(FailedOn::Gateway {
+            base_url: base_url.into(),
+            since: SINCE.into(),
+            attempts: 16,
+        })
+    };
+    let (captain, worker, unreachable) = {
+        let mut store = Store::open(root.path())?;
+        let captain = create(&mut store, "Captain")?;
+        let worker = create(&mut store, "Worker")?;
+        let unreachable = create(&mut store, "Worker on a server still down")?;
+        accept(&mut store, &captain, Caller::User)?;
+        for (id, base_url) in [
+            (&worker, answering.as_str()),
+            (&unreachable, "http://127.0.0.1:1/v1"),
+        ] {
+            let caller = Caller::Thread {
+                thread: captain.clone(),
+            };
+            accept(&mut store, id, caller)?;
+            fail(&mut store, id, failed(base_url))?;
+        }
+        fail(&mut store, &captain, Some(gateway_failure()))?;
+        (captain, worker, unreachable)
+    };
+    let core = core_at(root.path())?;
+    let drain = crate::agent::drain(&core);
+    crate::gateway::start(&core);
+    assert_eq!(
+        core.state.store.lock().thread(&worker)?.status,
+        Status::Failed
+    );
+    crate::action::dispatch(
+        &core,
+        Actor::User,
+        Action::Resume {
+            id: captain.clone(),
+            request: Uuid::new_v4().to_string(),
+        },
+    )
+    .await?;
+    // Well inside the minute a probe first waits.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while core.state.store.lock().queued(Some(&worker))?.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("The worker was not resumed with its captain")??;
+    {
+        let store = core.state.store.lock();
+        let queued = store.queued(Some(&worker))?;
+        assert_eq!(queued.len(), 1);
+        let requests = store.requests(&worker, RequestState::Queued)?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].caller,
+            Caller::Thread {
+                thread: captain.clone()
+            },
+            "the worker still answers its captain"
+        );
+        assert_eq!(store.queued(Some(&captain))?.len(), 1);
+        assert!(store.queued(Some(&unreachable))?.is_empty());
+        assert_eq!(store.thread(&unreachable)?.status, Status::Failed);
+    }
+    server.abort();
+    for id in [&captain, &worker, &unreachable] {
+        core.state.agent.request_stop(id);
+    }
+    drop(drain);
+    Ok(())
+}
+
+/// A captain told that its worker failed hears that River Pilot brings the
+/// worker back, so it does not redo or reassign the work; a failure of any
+/// other kind stays the captain's to handle.
+#[test]
+fn a_workers_outage_tells_its_captain_that_it_resumes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let captain = create(&mut store, "Captain")?;
+    let cut_off = create(&mut store, "Cut off")?;
+    let broken = create(&mut store, "Broken")?;
+    for (worker, failed_on) in [(&cut_off, Some(gateway_failure())), (&broken, None)] {
+        let resumes = failed_on.is_some();
+        let caller = Caller::Thread {
+            thread: captain.clone(),
+        };
+        accept(&mut store, worker, caller)?;
+        fail(&mut store, worker, failed_on)?;
+        let failures = crate::store::rows(
+            &store.conn,
+            "SELECT body FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.from')=?2",
+            [&captain, worker],
+        )?;
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["kind"], "failure");
+        let text = failures[0]["text"].as_str().context("No text")?;
+        assert!(text.contains("error sending request"), "{text}");
+        assert_eq!(text.contains(crate::delegation::OUTAGE_NOTE), resumes);
+    }
+    Ok(())
+}
+
+/// A request that gets through after an outage says the network is back, so
+/// the threads that gave up on it are asked for at once.
+#[tokio::test]
+async fn a_call_that_gets_through_after_an_outage_asks_for_the_rest() -> Result<()> {
+    use river_pilot_harness::{Event, responses::Retry};
+    for cut_off in [false, true] {
+        let (_root, core) = crate::session_tests::core()?;
+        let id = create(&mut core.state.store.lock(), "Cut off")?;
+        let asked = core.state.gateway_ask.subscribe();
+        let (session, events) = tokio::sync::mpsc::channel(8);
+        let forwarder = tokio::spawn(crate::agent::forward(
+            core.clone(),
+            id.clone(),
+            1,
+            core.state.agent.kill_epoch(&id),
+            1_000,
+            900,
+            events,
+        ));
+        session
+            .send(Event::Status(river_pilot_harness::Status::Running))
+            .await?;
+        if cut_off {
+            let retry = Retry {
+                attempt: 1,
+                max_attempts: 0,
+                delay: Duration::from_secs(1),
+                reason: "connection refused".into(),
+                unreachable_since: Some(std::time::SystemTime::now()),
+                rate_limited_since: None,
+                provider: None,
+                busy_scope: None,
+            };
+            session
+                .send(Event::Retry {
+                    retry: Some(retry),
+                    discard: false,
+                })
+                .await?;
+        }
+        let answered = Event::Answered(crate::agent_tests::gateway_routing());
+        session.send(answered).await?;
+        session
+            .send(Event::Status(river_pilot_harness::Status::Idle))
+            .await?;
+        drop(session);
+        forwarder.await?;
+        assert_eq!(asked.has_changed()?, cut_off);
+    }
+    Ok(())
+}
+
+fn restarted_failure(root: &Path, queued: bool) -> Result<(Core, String)> {
     let mut store = Store::open(root)?;
     let id = create(&mut store, "Restarted worker")?;
     accept(&mut store, &id, Caller::User)?;
@@ -395,6 +700,19 @@ fn restarted_failure(root: &Path, queued: bool) -> Result<(Core, String)> {
     }
     fail(&mut store, &id, Some(gateway_failure()))?;
     drop(store);
+    let core = core_at(root)?;
+    assert_eq!(core.state.store.lock().thread(&id)?.status, Status::Failed);
+    Ok((core, id))
+}
+
+/// River Pilot started on the store at `root`.
+fn core_at(root: &Path) -> Result<Core> {
+    struct Silent;
+    impl Events for Silent {
+        fn emit(&self, _: &str, _: serde_json::Value) -> Result<()> {
+            Ok(())
+        }
+    }
 
     let config = crate::config::Config {
         providers: vec![crate::provider::Provider::new(
@@ -416,9 +734,11 @@ fn restarted_failure(root: &Path, queued: bool) -> Result<(Core, String)> {
         config,
         None,
     )?;
-    let core = Core::new(Arc::new(state), Arc::new(Silent), Arc::new(NoopPlatform));
-    assert_eq!(core.state.store.lock().thread(&id)?.status, Status::Failed);
-    Ok((core, id))
+    Ok(Core::new(
+        Arc::new(state),
+        Arc::new(Silent),
+        Arc::new(NoopPlatform),
+    ))
 }
 
 async fn drain_tasks(core: &Core) -> Result<()> {

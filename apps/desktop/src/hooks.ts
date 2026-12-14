@@ -1,5 +1,10 @@
 import { type RefObject, createContext, useEffect, useState } from 'react';
 import * as api from './api';
+import {
+  type AttachmentFilePreview,
+  heldAttachmentPreview,
+  readAttachmentPreview,
+} from './filePreviews';
 import { heldImage, readImage } from './imageReads';
 import { launchCommitted } from './compose';
 import { submit, submitAnswer } from './outbox';
@@ -47,8 +52,26 @@ export interface FileAccess {
     cwd: string,
     host: string | null,
   ): { url: string; path?: string } | undefined;
+  /** Bounded preview of a non-picture attachment (rendered PDF page, text snippet, or binary size). */
+  readAttachmentPreview?(
+    path: string,
+    cwd: string,
+    host: string | null,
+  ): Promise<AttachmentFilePreview>;
+  /** The attachment preview last read from `path`, if still held in memory. */
+  heldAttachmentPreview?(
+    path: string,
+    cwd: string,
+    host: string | null,
+  ): AttachmentFilePreview | undefined;
 }
-export const localFiles: FileAccess = { local: true, readImage, heldImage };
+export const localFiles: FileAccess = {
+  local: true,
+  readImage,
+  heldImage,
+  readAttachmentPreview,
+  heldAttachmentPreview,
+};
 /** The host the files around the current surface are on; `null` is this machine. */
 export const FileHost = createContext<string | null>(null);
 /** The thread the files around the current surface are its: a file link there that cannot

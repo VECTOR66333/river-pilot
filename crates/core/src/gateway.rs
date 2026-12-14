@@ -26,8 +26,10 @@ pub fn watch(core: &Core, base_url: String) {
         return;
     }
     let core = core.clone();
+    // Before the probe runs, so an `ask_now` from here on reaches it.
+    let asked = core.state.gateway_ask.subscribe();
     core.clone().runtime().spawn(async move {
-        probe(&core, &base_url).await;
+        probe(&core, &base_url, asked).await;
         core.state.gateway_probes.lock().remove(&base_url);
     });
 }
@@ -46,17 +48,34 @@ pub fn start(core: &Core) {
     }
 }
 
-async fn probe(core: &Core, base_url: &str) {
+/// Makes every probe ask its server now: the user pressed Retry, or a thread
+/// cut off by an outage got through, so the network is likely back for the
+/// rest (a captain and its workers fail together, often on different
+/// servers). Each probe still resumes its threads only once its own answers.
+pub(crate) fn ask_now(core: &Core) {
+    core.state.gateway_ask.send_replace(());
+}
+
+async fn probe(core: &Core, base_url: &str, mut asked: tokio::sync::watch::Receiver<()>) {
     let mut announced = HashSet::new();
     let mut wait = FIRST_PROBE;
+    let mut due = tokio::time::Instant::now() + wait;
     loop {
-        tokio::time::sleep(wait).await;
-        announce(core, base_url, &mut announced);
+        let on_time = tokio::select! {
+            () = tokio::time::sleep_until(due) => true,
+            _ = asked.changed() => false,
+        };
+        if on_time {
+            announce(core, base_url, &mut announced);
+        }
         if river_pilot_harness::responses::reachable(base_url).await {
             break;
         }
         info!(base_url, ?wait, "model gateway still unreachable");
-        wait = (wait * 2).min(MAX_PROBE);
+        if on_time {
+            wait = (wait * 2).min(MAX_PROBE);
+            due = tokio::time::Instant::now() + wait;
+        }
     }
     resume(core, base_url).await;
 }
@@ -107,7 +126,28 @@ pub(crate) async fn resume(core: &Core, base_url: &str) {
             {
                 continue;
             }
-            let outcome = if core.state.store.lock().gateway_resume_needed(id)? {
+            let mut woken = None;
+            let (needed, peer_only) = {
+                let store = core.state.store.lock();
+                (
+                    store.gateway_resume_needed(id)?,
+                    store.peer_only_interruption(&thread)?,
+                )
+            };
+            let outcome = if needed && peer_only {
+                // A turn other threads' messages began (a captain reading its
+                // workers' reports) answers no request: it starts again as it
+                // began.
+                match crate::action::release_peer_only(core, id, epochs) {
+                    // Stopped since: nothing was resumed.
+                    Ok(None) => continue,
+                    Ok(event) => {
+                        woken = event;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            } else if needed {
                 crate::queue::submit(
                     core,
                     id,
@@ -132,6 +172,10 @@ pub(crate) async fn resume(core: &Core, base_url: &str) {
                 Ok(())
             };
             drop(guard);
+            let outcome = outcome.and_then(|()| match &woken {
+                Some(event) => crate::action::wake_peer_only(core, id, event),
+                None => Ok(()),
+            });
             match outcome {
                 Ok(()) => resumed.push(thread),
                 Err(error) => {

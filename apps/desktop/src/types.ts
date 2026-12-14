@@ -44,6 +44,8 @@ export interface Thread {
   scroll: number;
   scrollAnchor?: { id: string; offset: number } | null;
   status: Status;
+  /** The server the last turn could not reach: River Pilot resumes the thread once it answers. */
+  failedOn?: { kind: 'gateway'; baseUrl: string; since: string; attempts: number } | null;
   unread: boolean;
   setup?: {
     state: 'preparing' | 'failed';

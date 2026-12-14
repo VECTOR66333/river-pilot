@@ -48,7 +48,9 @@ pub mod tool_parent;
 pub mod tool_parent;
 pub mod tools;
 
-pub use auth::{AuthScheme, Credential, Endpoint, SessionAuth, SessionCredentials};
+pub use auth::{
+    AuthScheme, Credential, CredentialError, Endpoint, SessionAuth, SessionCredentials,
+};
 pub use backoff::{BusyScope, SharedBackoff};
 pub use chat::ChatClient;
 pub use coordinator::{

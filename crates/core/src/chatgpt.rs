@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use parking_lot::Mutex;
 use reqwest::{Client, Url};
-use river_pilot_harness::{SessionAuth, SessionCredentials};
+use river_pilot_harness::{CredentialError, SessionAuth, SessionCredentials};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -563,17 +563,18 @@ impl Session {
             .send()
             .await
             .map_err(|_| {
-                RefreshError::Transient(
-                    "Could not reach ChatGPT to refresh your session. Check your connection and try again."
+                RefreshError::Transient(CredentialError::Unreachable {
+                    message: "Could not reach ChatGPT to refresh your session. Check your connection and try again."
                         .into(),
-                )
+                    url: self.issuer.clone(),
+                })
             })?;
         let status = response.status();
         if status.is_success() {
             return response.json().await.map_err(|_| {
-                RefreshError::Transient(
-                    "ChatGPT returned an invalid token response. Try again.".into(),
-                )
+                RefreshError::Transient(CredentialError::Unavailable {
+                    message: "ChatGPT returned an invalid token response. Try again.".into(),
+                })
             });
         }
         // Read only the error code, never free-text descriptions that may echo tokens.
@@ -605,10 +606,21 @@ impl Session {
                 code,
             });
         }
-        Err(RefreshError::Transient(format!(
-            "ChatGPT could not refresh your session right now (HTTP {}). Try again later.",
-            status.as_u16()
-        )))
+        Err(RefreshError::Transient(CredentialError::Unavailable {
+            message: format!(
+                "ChatGPT could not refresh your session right now (HTTP {}). Try again later.",
+                status.as_u16()
+            ),
+        }))
+    }
+
+    /// A refresh another request began has not ended in `refresh_wait`: the
+    /// sign-in server is not answering it.
+    fn refresh_stalled(&self) -> CredentialError {
+        CredentialError::Unreachable {
+            message: "Timed out waiting for the ChatGPT session refresh".into(),
+            url: self.issuer.clone(),
+        }
     }
 
     async fn refresh_with_retry(
@@ -754,7 +766,8 @@ impl Session {
                 }
                 return Ok(false);
             }
-            Err(RefreshError::Transient(message)) => {
+            Err(RefreshError::Transient(error)) => {
+                let message = error.to_string();
                 warn!(
                     reason = %message,
                     "ChatGPT recovery refresh failed transiently"
@@ -828,12 +841,12 @@ impl Session {
                 self.require_reauth(generation, current, REAUTH).await?;
                 bail!(REAUTH);
             }
-            Err(RefreshError::Transient(message)) => {
+            Err(RefreshError::Transient(error)) => {
                 warn!(
-                    reason = %message,
+                    reason = %error,
                     "ChatGPT session refresh failed transiently; keeping saved session"
                 );
-                bail!(message);
+                return Err(error.into());
             }
         };
         let credentials = match tokens.into_stored(Some(&current)) {
@@ -893,7 +906,7 @@ enum RefreshError {
     Refused { status: u16, code: Option<String> },
     /// Transport error, timeout, `429`/`5xx`, or unreadable response: keep the
     /// saved session and try again later.
-    Transient(String),
+    Transient(CredentialError),
 }
 
 /// A ChatGPT session pinned to the sign-in it was taken from: its generation
@@ -922,7 +935,7 @@ impl SessionAuth for PinnedAuth {
                 Arc::clone(&session.refresh).lock_owned(),
             )
             .await
-            .context("Timed out waiting for the ChatGPT session refresh")?;
+            .map_err(|_| session.refresh_stalled())?;
             tokio::spawn(async move {
                 let result = async {
                     ensure!(
@@ -975,7 +988,7 @@ impl SessionAuth for Session {
                 Arc::clone(&session.refresh).lock_owned(),
             )
             .await
-            .context("Timed out waiting for the ChatGPT session refresh")?;
+            .map_err(|_| session.refresh_stalled())?;
             tokio::spawn(async move {
                 let result = session.current_credentials(rejected.as_deref()).await;
                 drop(refresh);

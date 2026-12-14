@@ -83,9 +83,11 @@ import {
   OPEN_WORKSPACE_VIEW,
   OPEN_WORKSPACE_DOCUMENT,
   OPEN_WORKSPACE_BROWSER,
+  OPEN_THREAD_PR,
   FILE_ALTERNATE_HOST,
   type WorkspaceDocumentRequest,
   type WorkspaceBrowserRequest,
+  type ThreadPrRequest,
   type FileAlternateHostUpdate,
   OPEN_MACHINE_FILE,
   type MachineFileRequest,
@@ -626,6 +628,11 @@ export function RecordPane({
     return () => observer.disconnect();
   }, [stripOverflowAt]);
   const latestWorkspace = useRef(workspace);
+  /** The PR a chat link last asked the PRs tab for. */
+  const [prRequest, setPrRequest] = useState<{ url: string; id: number }>();
+  // A PRs tab opened again after it was closed starts afresh, not at that link's PR.
+  if (prRequest && !workspace.tabs.some((tab) => tab.kind === 'thread-prs'))
+    setPrRequest(undefined);
   useLayoutEffect(() => {
     latestWorkspace.current = workspace;
   }, [workspace]);
@@ -1950,6 +1957,14 @@ export function RecordPane({
     const existing = workspace.tabs.find((item) => item.kind === 'browser' && item.url === url);
     openWorkspaceTab(existing ?? browserTab(url));
   });
+  /** Shows a chat link's PR in this thread's PRs tab; whether this pane can. */
+  const openPr = useEffectEvent(({ url, threadId }: ThreadPrRequest) => {
+    if (threadId !== thread?.id || !capabilities.includes('thread_prs')) return false;
+    setPrRequest((last) => ({ url, id: (last?.id ?? 0) + 1 }));
+    reveal();
+    openWorkspaceTab({ id: 'thread-prs', kind: 'thread-prs' });
+    return true;
+  });
   const updateAlternateHost = useEffectEvent(
     ({ host: targetHost, path: targetPath, alternateHost }: FileAlternateHostUpdate) => {
       const state = latestWorkspace.current;
@@ -2004,6 +2019,10 @@ export function RecordPane({
       openMachineFile((event as CustomEvent<MachineFileRequest>).detail);
     const openBrowser = (event: Event) =>
       openBrowserUrl((event as CustomEvent<WorkspaceBrowserRequest>).detail);
+    // Taking the request tells the link not to open GitHub (`openThreadPr`).
+    const openThreadPr = (event: Event) => {
+      if (openPr((event as CustomEvent<ThreadPrRequest>).detail)) event.preventDefault();
+    };
     const onAlternate = (event: Event) =>
       updateAlternateHost((event as CustomEvent<FileAlternateHostUpdate>).detail);
     const openReader = (event: Event) =>
@@ -2011,12 +2030,14 @@ export function RecordPane({
     window.addEventListener(OPEN_WORKSPACE_DOCUMENT, open);
     window.addEventListener(OPEN_MACHINE_FILE, openOnMachine);
     window.addEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
+    window.addEventListener(OPEN_THREAD_PR, openThreadPr);
     window.addEventListener(FILE_ALTERNATE_HOST, onAlternate);
     window.addEventListener(OPEN_READER_DOCUMENT, openReader);
     return () => {
       window.removeEventListener(OPEN_WORKSPACE_DOCUMENT, open);
       window.removeEventListener(OPEN_MACHINE_FILE, openOnMachine);
       window.removeEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
+      window.removeEventListener(OPEN_THREAD_PR, openThreadPr);
       window.removeEventListener(FILE_ALTERNATE_HOST, onAlternate);
       window.removeEventListener(OPEN_READER_DOCUMENT, openReader);
     };
@@ -3335,6 +3356,7 @@ export function RecordPane({
                     thread={thread}
                     details={details}
                     active={visible && workspace.active === tab.id}
+                    request={prRequest}
                     onJumpToMention={(targetThreadId, itemId) => {
                       openNeed(targetThreadId, itemId);
                       if (takeover) showChat?.();

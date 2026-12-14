@@ -264,6 +264,11 @@ pub const PR_INDEX_PAGED: &str = "pr_index_paged";
 /// show a PR's status and preview on a chat link to it.
 pub const PR_PREVIEW: &str = "pr_preview";
 
+/// A daemon capability: `resume` continues a thread an outage failed
+/// (`failedOn`) once however often it is asked, a turn its peer events alone
+/// began included, so a window may offer Retry on it.
+pub const RESUME_OUTAGE: &str = "resume_outage";
+
 /// Can generate a tool-less preview on the thread's owning host.
 pub const SUGGEST_NEXT_MESSAGE: &str = "suggest_next_message";
 
@@ -312,6 +317,11 @@ pub const PATH_HASH: &str = "path_hash";
 /// forge page (such as GitHub) for a path lazily on demand instead of running
 /// git during `classify_path`. Came after `HOME_PATHS`, so it expands `~` too.
 pub const FILE_REMOTE_URL: &str = "file_remote_url";
+
+/// A daemon capability: it serves `Request::ReadAttachmentPreview`, returning a
+/// bounded text snippet, rendered first-page PDF thumbnail, or binary size for
+/// a saved attachment or confined workspace file. Came after `HOME_PATHS`.
+pub const ATTACHMENT_PREVIEW: &str = "attachment_preview";
 
 /// A daemon capability: its `models` workflow takes `refresh: true` and
 /// lists every provider again instead of answering from its cache.

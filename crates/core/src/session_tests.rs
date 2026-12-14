@@ -5826,6 +5826,109 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
         );
     }
 
+    // 3b. `ReadAttachmentPreview` permits `<root>/attachments`, while strictly denying
+    // `captures/` and managed `$TMPDIR` for both peers and shared clients without leaking
+    // capture or scratch text.
+    let attachment_note = attachments_dir.join("notes.txt");
+    fs_err::write(&attachment_note, "allowed attachment snippet\n")?;
+    let tmpdir_secret = thread_tmpdir.join("scratch.txt");
+    fs_err::write(&tmpdir_secret, "TMPDIR_SCRATCH_SECRET_MARKER\n")?;
+    let peer_attachment_preview = handle(
+        &core,
+        peer.clone(),
+        Request::ReadAttachmentPreview {
+            path: attachment_note.display().to_string(),
+            cwd: String::new(),
+            host: None,
+            known: None,
+        },
+    )
+    .await?;
+    assert_eq!(peer_attachment_preview["kind"], "text");
+    assert_eq!(
+        peer_attachment_preview["text"],
+        "allowed attachment snippet"
+    );
+    let shared_attachment_preview = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::ReadAttachmentPreview {
+            path: attachment_note.display().to_string(),
+            cwd: String::new(),
+            host: None,
+            known: None,
+        },
+        None,
+        shared_policy.clone(),
+        true,
+    )
+    .await?;
+    assert_eq!(shared_attachment_preview["kind"], "text");
+
+    for (label, denied_preview_path, marker) in [
+        (
+            "captures text",
+            &capture_txt,
+            Some("SENSITIVE_CAPTURE_TEXT_MARKER"),
+        ),
+        (
+            "captures fake png",
+            &capture_fake_png,
+            Some("NOT_A_PNG_SECRET_MARKER"),
+        ),
+        ("captures real png", &captures_dir.join("sample.png"), None),
+        (
+            "managed tmpdir text",
+            &tmpdir_secret,
+            Some("TMPDIR_SCRATCH_SECRET_MARKER"),
+        ),
+        (
+            "managed tmpdir png",
+            &thread_tmpdir.join("sample.png"),
+            None,
+        ),
+    ] {
+        let req = Request::ReadAttachmentPreview {
+            path: denied_preview_path.display().to_string(),
+            cwd: ws_cwd.clone(),
+            host: None,
+            known: None,
+        };
+        let peer_err = handle(&core, peer.clone(), req.clone()).await.unwrap_err();
+        let peer_msg = format!("{peer_err:#}");
+        assert!(
+            peer_msg.contains("denied"),
+            "peer ReadAttachmentPreview on {label} must be denied, got: {peer_msg}"
+        );
+        if let Some(secret) = marker {
+            assert!(
+                !peer_msg.contains(secret),
+                "peer ReadAttachmentPreview error on {label} must not leak {secret}: {peer_msg}"
+            );
+        }
+        let shared_err = crate::session::handle_in_with_session_policy(
+            &core,
+            Actor::User,
+            req,
+            None,
+            shared_policy.clone(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        let shared_msg = format!("{shared_err:#}");
+        assert!(
+            shared_msg.contains("denied"),
+            "shared_client ReadAttachmentPreview on {label} must be denied, got: {shared_msg}"
+        );
+        if let Some(secret) = marker {
+            assert!(
+                !shared_msg.contains(secret),
+                "shared_client ReadAttachmentPreview error on {label} must not leak {secret}: {shared_msg}"
+            );
+        }
+    }
+
     // 4. All write, rename, and non-image read RPCs into `captures/`, `attachments/`, and
     // managed `$TMPDIR` remain strictly denied for both peers and shared clients.
     for (label, target) in [

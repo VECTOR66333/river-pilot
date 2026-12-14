@@ -1175,6 +1175,11 @@
   background: none;
   box-shadow: none;
 }
+:root[data-palette='sortie'] .sortie-asked .message.user > .message-attachments,
+:root[data-palette='sortie'] .sortie-asked .message.peer .peer-row > .message-attachments {
+  max-width: none;
+  justify-content: flex-start;
+}
 :root[data-palette='sortie'] .sortie-asked .user-text,
 :root[data-palette='sortie'] .sortie-asked .user-text :is(p, li, strong, em, a, code) {
   color: var(--sortie-asked);

@@ -76,6 +76,8 @@ import {
   shownUnread,
   isLocalAction,
   loadDeferred,
+  newlyUnconfirmed,
+  pendingNote,
   refusalNote,
   receiveAnswer,
   receiveRow,
@@ -88,6 +90,7 @@ import {
   saveDeferred,
   pendingThreadFlags,
   settleWithoutHubRev,
+  unansweredThreads,
   unconfirmedThreads,
 } from './state';
 import {
@@ -190,7 +193,9 @@ import {
   applyDerivedOverlay,
   branchContains,
   createdPosition,
+  dropThreads,
   familyDropPosition,
+  orderedWhileClosing,
   keepCreated,
   lastUsedModel,
   retiredThreadGroups,
@@ -256,6 +261,7 @@ import {
   createLeaves,
   discardsOnLeave,
   KeptThread,
+  offersClose,
   refuseUnsavedClose,
 } from './closeThread';
 import { ThreadIndicator, threadIndicatorState, workingLabel } from './ThreadIndicator';
@@ -516,6 +522,15 @@ function PaneIcon({ side }: { side: 'left' | 'right' }) {
 const HOLD_AFTER_LEAVE_MS = 10_000;
 /** How long a sent edit waits for its host before its row says it is not confirmed yet. */
 const UNCONFIRMED_MS = 30_000;
+
+/** Where a toast about thread `threadId` points: its sidebar row, else the status bar. */
+function rowAnchor(threadId: string): HTMLElement | null {
+  return (
+    [...document.querySelectorAll<HTMLElement>('.thread-row[data-thread]')].find(
+      (row) => row.dataset.thread === threadId,
+    ) ?? document.querySelector<HTMLElement>('.status-bar')
+  );
+}
 const EMPTY_QUEUED: QueuedMessage[] = [];
 const EMPTY_REQUESTS: OutstandingRequest[] = [];
 
@@ -1375,19 +1390,36 @@ export function App() {
   );
   /** Threads with an edit sent `UNCONFIRMED_MS` ago or more that has not settled. */
   const [unconfirmed, setUnconfirmed] = useState<ReadonlySet<string>>(() => new Set());
+  /** Of `unconfirmed`, the threads with an edit their host has not answered at all. */
+  const [unanswered, setUnanswered] = useState<ReadonlySet<string>>(() => new Set());
   /** Created threads whose create answer a dropped link lost (`uncertainCreates`), for the Discard item. */
   const [lostCreates, setLostCreates] = useState<ReadonlySet<string>>(() => new Set());
   /** Flags optimistically enabled on each thread while `set_flag` still waits for daemon confirmation. */
   const [pendingFlags, setPendingFlags] = useState<ReadonlyMap<string, ReadonlySet<string>>>(
     () => new Map(),
   );
+  /** Edits whose wait past `UNCONFIRMED_MS` the window has already shown in a toast. */
+  const announcedIntents = useRef<Set<string>>(new Set());
   const markUnconfirmed = useRef(() => {
     const lost = new Set(uncertainCreates.current.keys());
-    const ids = unconfirmedThreads(pendingIntents.current.values(), Date.now() - UNCONFIRMED_MS);
+    const due = Date.now() - UNCONFIRMED_MS;
+    const ids = unconfirmedThreads(pendingIntents.current.values(), due);
+    for (const id of announcedIntents.current)
+      if (!pendingIntents.current.has(id)) announcedIntents.current.delete(id);
+    for (const intent of newlyUnconfirmed(
+      pendingIntents.current.values(),
+      due,
+      announcedIntents.current,
+    )) {
+      announcedIntents.current.add(intent.id);
+      const thread = stateRef.current.threads.find((entry) => entry.id === intent.threadId);
+      showToast(pendingNote(intent.action, hostName(thread)), rowAnchor(intent.threadId));
+    }
     for (const id of lost) ids.add(id);
     const unchanged = (next: Set<string>) => (current: ReadonlySet<string>) =>
       current.size === next.size && [...next].every((id) => current.has(id)) ? current : next;
     setUnconfirmed(unchanged(ids));
+    setUnanswered(unchanged(unansweredThreads(pendingIntents.current.values(), due)));
     setLostCreates(unchanged(lost));
     const nextFlags = pendingThreadFlags(pendingIntents.current.values());
     setPendingFlags((current) => {
@@ -1544,12 +1576,7 @@ export function App() {
               refuse(current, hostThreads.current, pendingIntents.current, intent),
             );
             markUnconfirmed.current();
-            showToast(
-              refusalNote(intent.action, error),
-              document.querySelector<HTMLElement>(
-                `.thread-row[data-thread="${CSS.escape(intent.threadId)}"]`,
-              ) ?? document.querySelector<HTMLElement>('.status-bar'),
-            );
+            showToast(refusalNote(intent.action, error), rowAnchor(intent.threadId));
           },
         );
         if (stop) return;
@@ -2168,7 +2195,7 @@ export function App() {
       try {
         refuseUnsavedClose(id);
       } catch (error) {
-        if (!quiet) fail(error);
+        if (!quiet) showToast(errorText(error), rowAnchor(id));
         return;
       }
       closeRequested.current.add(id);
@@ -2195,7 +2222,14 @@ export function App() {
                   (a, b) => a.position - b.position || a.id.localeCompare(b.id),
                 ),
               }));
-            if (!quiet || !(error instanceof KeptThread)) fail(error);
+            if (!quiet)
+              showToast(
+                error instanceof KeptThread
+                  ? errorText(error)
+                  : refusalNote({ action: 'close_thread', id }, errorText(error)),
+                rowAnchor(id),
+              );
+            else if (!(error instanceof KeptThread)) fail(error);
           },
         },
         Promise.allSettled([creations.current.get(id)]),
@@ -3705,6 +3739,15 @@ export function App() {
     forgetCreated,
     selectCreated,
   ]);
+  /** `shown` with the threads hidden while they close, which the host still orders. */
+  const dropShown = useCallback(
+    (shown: Thread[]) =>
+      dropThreads(
+        shown,
+        orderedWhileClosing(closing.current, closedThreads.current, hostThreads.current, isLocal),
+      ),
+    [],
+  );
   const move = useCallback(
     (id: string, position: number, warp: string | null) => {
       const family = roots.find((branch) => branch.thread.id === id);
@@ -3712,11 +3755,11 @@ export function App() {
       const siblings = roots.filter(
         (branch) => branch.thread.placement === family.thread.placement,
       );
-      const physical = familyDropPosition(state.threads, family, siblings, position);
+      const physical = familyDropPosition(dropShown(state.threads), family, siblings, position);
       commit({ action: 'move_thread', id, position: physical, warp });
       return Promise.resolve();
     },
-    [roots, state.threads, commit],
+    [roots, state.threads, commit, dropShown],
   );
   const rootsRef = useRef(roots);
   useLayoutEffect(() => {
@@ -3736,11 +3779,16 @@ export function App() {
       commit({
         action: 'move_thread',
         id,
-        position: familyDropPosition(stateRef.current.threads, family, siblings, position),
+        position: familyDropPosition(
+          dropShown(stateRef.current.threads),
+          family,
+          siblings,
+          position,
+        ),
         warp,
       });
     },
-    [commit],
+    [commit, dropShown],
   );
   /** Moves root thread `id` to where it was dropped: after `after`, else before `ahead`. */
   const moveNear = useCallback(
@@ -3755,7 +3803,7 @@ export function App() {
         action: 'move_thread',
         id,
         position: familyDropPosition(
-          stateRef.current.threads,
+          dropShown(stateRef.current.threads),
           family,
           siblings,
           dropPosition(others, after, ahead),
@@ -3764,7 +3812,7 @@ export function App() {
       });
       return Promise.resolve();
     },
-    [commit],
+    [commit, dropShown],
   );
   const titles = useMemo(
     () =>
@@ -4746,27 +4794,28 @@ export function App() {
     );
   }
   function threadActions(t: Thread) {
+    const closes = offersClose(t, closable);
     return (
       <div className="thread-actions">
         {movable(t) &&
           PLACEMENTS.filter((entry) => entry.placement !== t.placement).map((entry) => (
             <button
               key={entry.placement}
-              aria-label={`${entry.placement === 'retired' && closable.has(t.id) ? 'Close' : entry.verb} ${t.title}`}
+              aria-label={`${entry.placement === 'retired' && closes ? 'Close' : entry.verb} ${t.title}`}
               title={
-                entry.placement === 'retired' && closable.has(t.id)
+                entry.placement === 'retired' && closes
                   ? 'Close unused thread without saving it'
                   : t.parent
                     ? `${entry.verb}, as a thread independent of its parent`
                     : entry.verb
               }
               onClick={(event) => {
-                if (entry.placement === 'retired' && closable.has(t.id)) closeThread(t.id);
+                if (entry.placement === 'retired' && closes) closeThread(t.id);
                 else void place(t, entry.placement, event.currentTarget).catch(fail);
               }}
             >
               <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
-                {entry.placement === 'retired' && closable.has(t.id) ? (
+                {entry.placement === 'retired' && closes ? (
                   <path d="m3 3 8 8M11 3l-8 8" stroke="currentColor" />
                 ) : (
                   entry.icon
@@ -4996,13 +5045,27 @@ export function App() {
                           .filter(Boolean)
                           .join(' · ')}
                         edits={edits}
-                        details={unconfirmed.has(t.id) ? ['Not confirmed yet'] : undefined}
+                        details={
+                          unconfirmed.has(t.id)
+                            ? [
+                                unanswered.has(t.id) || lostCreates.has(t.id)
+                                  ? `Not confirmed yet: ${hostName(t)} has not answered`
+                                  : `Not confirmed yet: ${hostName(t)} accepted it; waiting for its updated row`,
+                              ]
+                            : undefined
+                        }
                       />
-                      {!compact && (
-                        <ThreadMeta
-                          thread={t}
-                          onClick={renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)}
-                        />
+                      {unconfirmed.has(t.id) ? (
+                        <span className="thread-meta thread-pending">Pending</span>
+                      ) : (
+                        !compact && (
+                          <ThreadMeta
+                            thread={t}
+                            onClick={
+                              renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)
+                            }
+                          />
+                        )
                       )}
                       {needs > 0 && (
                         <button

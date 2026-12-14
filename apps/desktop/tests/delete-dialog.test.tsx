@@ -38,30 +38,26 @@ const thread = {
   lastUsedAt: '2026-11-01T10:00:00.000Z',
 };
 
-it('offers Delete only on a retired top-level thread whose owner runs delete_thread', () => {
-  expect(deletable({ placement: 'retired' }, true)).toBe(true);
-  expect(deletable({ placement: 'active' }, true)).toBe(false);
-  expect(deletable({ placement: 'backlog' }, true)).toBe(false);
-  expect(deletable({ placement: 'retired', parent: 'p' }, true)).toBe(false);
-  expect(deletable({ placement: 'retired', deleted: true }, true)).toBe(false);
-  expect(deletable({ placement: 'retired' }, false)).toBe(false);
+it('offers Delete on a top-level thread in any placement whose owner runs delete_thread', () => {
+  expect(deletable({}, true)).toBe(true);
+  expect(deletable({ parent: 'p' }, true)).toBe(false);
+  expect(deletable({ deleted: true }, true)).toBe(false);
+  expect(deletable({}, false)).toBe(false);
 });
 
-it('the menu item shows for a retired thread and asks for the dialog', () => {
+it('the menu item shows where the owner runs delete_thread and asks for the dialog', () => {
   const request = vi.fn();
-  const render = (placement: 'active' | 'retired', capabilities: string[]) =>
+  const render = (capabilities: string[]) =>
     act(() =>
       root.render(
         <DaemonCapabilities value={capabilities}>
-          <DeleteMenuItem thread={{ id: thread.id, placement }} request={request} />
+          <DeleteMenuItem thread={{ id: thread.id }} request={request} />
         </DaemonCapabilities>,
       ),
     );
-  render('active', ['delete_thread']);
+  render([]);
   expect(container.textContent).toBe('');
-  render('retired', []);
-  expect(container.textContent).toBe('');
-  render('retired', ['delete_thread']);
+  render(['delete_thread']);
   act(() => button('Delete…').click());
   expect(request).toHaveBeenCalledExactlyOnceWith(thread.id);
 });

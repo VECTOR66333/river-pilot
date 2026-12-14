@@ -41,6 +41,7 @@ fn replay_safe_before(request: &Request) -> bool {
         | Request::PreviewDocument { .. }
         | Request::ReadDocument { .. }
         | Request::ReadImage { .. }
+        | Request::ReadAttachmentPreview { .. }
         | Request::Focus { .. }
         | Request::Ping { .. }
         | Request::HostRunStop { .. }
@@ -290,6 +291,12 @@ fn requests() -> Vec<Request> {
             host: host.clone(),
         },
         Request::ReadImage {
+            known: None,
+            path: p.clone(),
+            cwd: cwd.clone(),
+            host: host.clone(),
+        },
+        Request::ReadAttachmentPreview {
             known: None,
             path: p.clone(),
             cwd: cwd.clone(),

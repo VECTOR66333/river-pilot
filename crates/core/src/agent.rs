@@ -3355,6 +3355,8 @@ struct Live {
     publish_at: Option<Instant>,
     /// The outage the next `Status::Failed` is due to.
     outage: Option<FailedOn>,
+    /// The call under way could not reach its server, and has had no answer since.
+    cut_off: bool,
     /// When each recorded tool call without recorded output started: a
     /// picture its command names counts as made by it only if written since.
     started: HashMap<String, SystemTime>,
@@ -3496,6 +3498,7 @@ async fn forward_events(
         streamed: Vec::new(),
         publish_at: None,
         outage: None,
+        cut_off: false,
         started: HashMap::new(),
     };
     loop {
@@ -3540,6 +3543,9 @@ async fn forward_events(
                     live.attempt_items.clear();
                     Vec::new()
                 };
+                live.cut_off |= retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.unreachable_since.is_some());
                 let retry = retry.map(|retry| crate::model::ThreadRetry {
                     attempt: retry.attempt,
                     max_attempts: retry.max_attempts,
@@ -3962,7 +3968,12 @@ async fn forward_events(
                     ItemState::Complete,
                 );
             }
-            Event::Answered(_) | Event::Raw(_) => {}
+            Event::Answered(_) => {
+                if std::mem::take(&mut live.cut_off) {
+                    crate::gateway::ask_now(&core);
+                }
+            }
+            Event::Raw(_) => {}
         }
         if let Some(pictures) = pictures {
             // Off this loop: the thread's next events never wait on the disk.

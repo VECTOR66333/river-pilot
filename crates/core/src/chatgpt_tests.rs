@@ -1068,6 +1068,22 @@ async fn scripted_server(responses: Vec<(u16, Value)>) -> Server {
 }
 
 #[tokio::test]
+async fn a_sign_in_server_out_of_reach_is_an_outage_of_that_server() {
+    let root = TempDir::new().unwrap();
+    let session = open_session(&root, "http://127.0.0.1:1");
+    seed(&session, 0).await;
+    let error = session.credentials(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<CredentialError>(),
+            Some(CredentialError::Unreachable { url, .. }) if url == "http://127.0.0.1:1"
+        ),
+        "{error:#}"
+    );
+    assert!(session.status().ready, "an outage keeps the session");
+}
+
+#[tokio::test]
 async fn transient_refresh_failure_retries_once_and_never_marks_requires_reauth() {
     let root = TempDir::new().unwrap();
     // First two requests return 503 (initial + 1 retry), third returns 200.

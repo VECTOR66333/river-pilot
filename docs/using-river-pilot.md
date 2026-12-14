@@ -291,7 +291,11 @@ fades when the status may be out of date: the latest read failed or returned
 an older observation, or none has succeeded for a minute past its refresh
 interval, as while the daemon is unreachable. Hovering or focusing the link shows the PR's
 repository and number, title, status, what blocks its merge, and its
-branches. Only links on screen are read, through the shared PR poll of the
+branches. Clicking the link shows the PR in the thread's **PRs** tab, also when
+that tab does not list it. Cmd-click (Ctrl-click off macOS) opens it on GitHub
+in the default browser. A link to a part of a PR, such as a review comment,
+opens GitHub, and so does any PR link where no **PRs** tab can show it, as in a
+thread's own window. Only links on screen are read, through the shared PR poll of the
 window's own daemon (the `pr_preview` workflow operation), which records
 nothing; an open PR's link is read again each minute while it stays on
 screen, a merged or closed one every fifteen minutes. A daemon from before

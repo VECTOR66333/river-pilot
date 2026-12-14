@@ -57,6 +57,15 @@ export function pullRequestUrl(href: string | undefined): string | undefined {
   return `https://github.com/${match[1]}/${match[2]}/pull/${match[3]}`;
 }
 
+/**
+ * The pull request a link opens in River Pilot, as its canonical URL: one to the PR itself. A link
+ * to a part of it, such as a review comment or its files, has only GitHub to show that part.
+ */
+export function wholePullRequestUrl(href: string): string | undefined {
+  const url = pullRequestUrl(href);
+  return url && /^\/?$/.test(href.slice(url.length)) ? url : undefined;
+}
+
 /** Drops the oldest previews no link shows until at most `budget` remain; shown ones stay. */
 function prune(budget: number) {
   for (const [key, old] of entries) {
@@ -180,10 +189,11 @@ export function watchPrPreview(url: string, element: Element): () => void {
   };
 }
 
-/** `url`'s latest preview; empty until its first read finishes. */
-export function usePrPreview(url: string): PrPreview {
+/** `url`'s latest preview; empty until its first read finishes, and without a `url`. */
+export function usePrPreview(url: string | undefined): PrPreview {
   const subscribe = useCallback(
     (notify: () => void) => {
+      if (!url) return () => {};
       const target = entry(url);
       target.listeners.add(notify);
       return () => {
@@ -195,7 +205,7 @@ export function usePrPreview(url: string): PrPreview {
   );
   return useSyncExternalStore(
     subscribe,
-    () => entries.get(url.toLowerCase())?.preview ?? EMPTY,
+    () => (url && entries.get(url.toLowerCase())?.preview) || EMPTY,
     () => EMPTY,
   );
 }

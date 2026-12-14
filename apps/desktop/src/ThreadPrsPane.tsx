@@ -22,8 +22,10 @@ import {
   pickDefaultSelectedPr,
   PR_LIMIT_STEP,
   prVisualState,
+  refreshLinkedPr,
   refreshThreadPrs,
   unavailablePrEntries,
+  useLinkedPr,
   useThreadPrs,
   type MentionedPullRequest,
   type PrStateFilter,
@@ -32,6 +34,7 @@ import {
 } from './mentionedPrs';
 import { openLink } from './openLink';
 import { prMergeTokens } from './prMergeTokens';
+import { pullRequestUrl, usePrPreview } from './prPreviews';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
 import { showToast } from './Toast';
 import type { Thread, ThreadDetails } from './types';
@@ -230,6 +233,25 @@ function stateSummary(pr: MentionedPullRequest, nowMs: number): string {
   return pr.isDraft ? 'Draft' : 'Open';
 }
 
+function sameUrl(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+/** A linked PR the thread's list does not hold. */
+function unlistedEntry(url: string): ThreadPrEntry {
+  const [owner, repo, , number] = new URL(pullRequestUrl(url) ?? url).pathname.slice(1).split('/');
+  return {
+    url,
+    owner,
+    repo,
+    number: Number(number),
+    owned: false,
+    mentionCount: 0,
+    mentions: [],
+    needsRefresh: false,
+  };
+}
+
 /**
  * Thread PRs side panel: displays all PRs owned by (`attach_pr`) and recently mentioned in
  * the active thread, with inline inspection, multi-mention jump, viewport-scoped lazy
@@ -239,12 +261,15 @@ export function ThreadPrsPane({
   thread,
   details,
   active,
+  request,
   onJumpToMention,
   fail,
 }: {
   thread: Thread;
   details?: ThreadDetails;
   active: boolean;
+  /** The PR a link in the chat asked for; each click has its own `id`. */
+  request?: { url: string; id: number };
   onJumpToMention?(threadId: string, itemId: string): void;
   fail(error: unknown): void;
 }) {
@@ -263,6 +288,14 @@ export function ThreadPrsPane({
   });
   const [detachingUrl, setDetachingUrl] = useState<string>();
   const [showUnavailable, setShowUnavailable] = useState(false);
+  // A link's PR is the one shown, whatever was filtered or selected, until another is picked.
+  const [shownRequest, setShownRequest] = useState<number>();
+  if (request && request.id !== shownRequest) {
+    setShownRequest(request.id);
+    setFilter('all');
+    setSelectedUrl(request.url);
+    setFocusedUrl(request.url);
+  }
   const paneRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -300,9 +333,44 @@ export function ThreadPrsPane({
     [data],
   );
 
+  // The list may not hold a link's PR yet, or at all: it is still loading, the PR's row has not
+  // been read, or it is older than the mentions listed. It is read by itself then, through
+  // the thread's host, shows from the link's own preview until that answers, and never as another PR.
+  const requestedUrl = request && selectedUrl === request.url ? request.url : undefined;
+  const listed = requestedUrl
+    ? [...(data?.owned ?? []), ...(data?.mentioned ?? [])].find((entry) =>
+        sameUrl(entry.url, requestedUrl),
+      )
+    : undefined;
+  const unlistedUrl = listed?.pr ? undefined : requestedUrl;
+  const read = useLinkedPr(thread.id, unlistedUrl);
+  const preview = usePrPreview(unlistedUrl);
+  const linkedPr = read.pr ?? preview.pr;
+  const linkedNote = read.pr ? read.note : preview.note;
+  useEffect(() => {
+    if (active && canHydrate && unlistedUrl) refreshLinkedPr(thread.id, unlistedUrl);
+  }, [active, canHydrate, thread.id, unlistedUrl, nowMs]);
+  const linked = useMemo(
+    () =>
+      unlistedUrl
+        ? {
+            ...(listed ?? unlistedEntry(unlistedUrl)),
+            owned: !!listed?.owned || !!details?.prs.some((pr) => sameUrl(pr.url, unlistedUrl)),
+            pr: linkedPr,
+            cachedAt: linkedPr?.lastCheckedAt ?? undefined,
+            note: linkedNote,
+          }
+        : undefined,
+    [unlistedUrl, listed, details?.prs, linkedPr, linkedNote],
+  );
+  // The card is at the top of the pane, which may be scrolled down its list.
+  useEffect(() => {
+    if (request) paneRef.current?.scrollTo?.({ top: 0 });
+  }, [request]);
+
   const selected = useMemo(
-    () => pickDefaultSelectedPr(allVisible, selectedUrl),
-    [allVisible, selectedUrl],
+    () => linked ?? pickDefaultSelectedPr(allVisible, selectedUrl),
+    [linked, allVisible, selectedUrl],
   );
   // Active keyboard row in the listbox: tracks focused row across both verified and pending
   // entries so Arrow/Enter/j always act on the focused row and the listbox stays reachable
@@ -388,6 +456,7 @@ export function ThreadPrsPane({
   };
 
   const handleRefresh = () => {
+    if (canHydrate && unlistedUrl) refreshLinkedPr(thread.id, unlistedUrl, true);
     if ((data?.totalOwned ?? data?.owned.length ?? 0) > 0) {
       void workflow(thread.id, 'refresh_prs', {})
         .then(() => refreshDetailsNow(thread.id))
@@ -459,7 +528,7 @@ export function ThreadPrsPane({
     el?.focus();
   };
 
-  if (state.loading && !data) {
+  if (state.loading && !data && !linked) {
     return (
       <div className="thread-prs-pane">
         <p className="muted" role="status">
@@ -469,7 +538,7 @@ export function ThreadPrsPane({
     );
   }
 
-  if (state.failed && !data) {
+  if (state.failed && !data && !linked) {
     return (
       <div className="thread-prs-pane">
         <p className="muted" role="status">
@@ -484,7 +553,7 @@ export function ThreadPrsPane({
 
   const totalCount = (data?.owned.length ?? 0) + (data?.mentioned.length ?? 0);
   const hasMoreAny = Boolean(data?.hasMore || data?.hasMoreOwned);
-  if (totalCount === 0 && !hasMoreAny) {
+  if (totalCount === 0 && !hasMoreAny && !linked) {
     return (
       <div className="thread-prs-pane">
         <div className="thread-prs-toolbar">
@@ -614,13 +683,14 @@ export function ThreadPrsPane({
 
   return (
     <div ref={paneRef} className="thread-prs-pane" aria-label="Thread pull requests">
-      {selected && selectedPr && (
+      {selected && (selectedPr || linked) && (
         <section className="thread-prs-inspector" aria-label="Selected pull request">
           <div className="thread-prs-eyebrow">
             {selected.owned ? (
               <span className="thread-prs-owned-badge">Owned by this thread</span>
             ) : (
-              <span>Mentioned in thread · not owned</span>
+              // Until the list is read, a PR this thread owns may not be known as one.
+              <span>{data ? 'Mentioned in thread · not owned' : 'Mentioned in thread'}</span>
             )}
             {selected.cachedAt && <span>checked {formatShortAge(selected.cachedAt, nowMs)}</span>}
           </div>
@@ -641,32 +711,42 @@ export function ThreadPrsPane({
                       ? `${selected.owner}/${selected.repo}#${selected.number}`
                       : `#${selected.number}`}
                   </span>
-                  {selectedPr.title || 'Pull request'}
+                  {selectedPr?.title || 'Pull request'}
                 </a>
               ) : (
                 <>
                   <span className="thread-prs-insp-num">#{selected.number}</span>
-                  {selectedPr.title || 'Pull request'}
+                  {selectedPr?.title || 'Pull request'}
                 </>
               )}
             </h2>
           </div>
 
-          <dl className="thread-prs-dl">
-            {selectedPr.headRefName && (
-              <>
-                <dt>Branch</dt>
-                <dd className="thread-prs-branch">
-                  <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
-                  <span>→ {selectedPr.baseRefName}</span>
-                </dd>
-              </>
-            )}
-            <dt>State</dt>
-            <dd>{stateSummary(selectedPr, nowMs)}</dd>
-          </dl>
+          {!selectedPr && (
+            <p className="thread-prs-note" role="status">
+              {read.unavailable || !canHydrate
+                ? 'Its status is unavailable right now.'
+                : 'Checking status…'}
+            </p>
+          )}
 
-          {showSelectedChecks && (
+          {selectedPr && (
+            <dl className="thread-prs-dl">
+              {selectedPr.headRefName && (
+                <>
+                  <dt>Branch</dt>
+                  <dd className="thread-prs-branch">
+                    <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
+                    <span>→ {selectedPr.baseRefName}</span>
+                  </dd>
+                </>
+              )}
+              <dt>State</dt>
+              <dd>{stateSummary(selectedPr, nowMs)}</dd>
+            </dl>
+          )}
+
+          {selectedPr && showSelectedChecks && (
             <div className="thread-prs-checks" aria-label="Checks">
               <div className="thread-prs-checks-head">
                 <span>Checks</span>
@@ -888,7 +968,13 @@ export function ThreadPrsPane({
             </div>
           )}
         </div>
-      ) : unavailable.length === 0 ? (
+      ) : !data ? (
+        <p className="muted" role="status">
+          {state.failed
+            ? 'Pull requests for this thread could not be loaded.'
+            : 'Loading pull requests…'}
+        </p>
+      ) : unavailable.length === 0 && !linked ? (
         <p className="muted" role="status">
           {filter === 'all'
             ? hasMoreAny

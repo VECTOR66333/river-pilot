@@ -6,6 +6,7 @@ import { ThreadChat } from '../src/ThreadChat';
 import { invoke } from '@tauri-apps/api/core';
 import { act as dispatch } from '../src/api';
 import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
+import { DaemonCapabilities } from '../src/hooks';
 import { defaultConfig, type Item, type Thread } from '../src/types';
 
 vi.mock('../src/compose', () => ({
@@ -15,7 +16,10 @@ vi.mock('../src/compose', () => ({
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => true) }));
 vi.mock('../src/ThreadHeader', () => ({ ThreadHeader: () => null }));
-vi.mock('../src/SessionRestore', () => ({ ResumeThread: () => null }));
+vi.mock('../src/SessionRestore', async (original) => ({
+  ...(await original<typeof import('../src/SessionRestore')>()),
+  ResumeThread: () => null,
+}));
 vi.mock('../src/api', () => ({
   act: vi.fn(async () => ({})),
   backend: vi.fn(async () => ({ docs: [], skills: [], invalidSkills: [] })),
@@ -109,21 +113,24 @@ function render(
   thread: Thread,
   transcripts: ReturnType<typeof createTranscriptCache>,
   controlItems: Item[] = [],
+  capabilities: string[] = [],
 ) {
   return act(async () =>
     root.render(
-      <ThreadChat
-        key={thread.id}
-        thread={thread}
-        transcripts={transcripts}
-        controlItems={controlItems}
-        queued={[]}
-        detailsError=""
-        save={save}
-        fail={fail}
-        config={defaultConfig}
-        openPalette={openPalette}
-      />,
+      <DaemonCapabilities value={capabilities}>
+        <ThreadChat
+          key={thread.id}
+          thread={thread}
+          transcripts={transcripts}
+          controlItems={controlItems}
+          queued={[]}
+          detailsError=""
+          save={save}
+          fail={fail}
+          config={defaultConfig}
+          openPalette={openPalette}
+        />
+      </DaemonCapabilities>,
     ),
   );
 }
@@ -730,4 +737,51 @@ it('does not drain short pages on mount or completion and accepts upward input a
   );
   expect(fetch).toHaveBeenCalledTimes(3);
   expect(transcripts.get(thread.id).items).toHaveLength(3);
+});
+
+it('retries a turn that could not reach its server from its own error', async () => {
+  const thread: Thread = {
+    ...makeThread(),
+    status: 'failed',
+    failedOn: {
+      kind: 'gateway',
+      baseUrl: 'https://auth.example',
+      since: '2026-10-05T12:00:00Z',
+      attempts: 16,
+    },
+  };
+  const error = (seq: number): Item => ({
+    ...message(thread.id, seq),
+    kind: 'error',
+    text: 'Could not reach Acme. Check your connection and try again.',
+  });
+  const ask = (seq: number): Item => ({ ...message(thread.id, seq), kind: 'user' });
+  const transcripts = createTranscriptCache(async () => ({
+    threadId: thread.id,
+    items: [ask(1), error(2), ask(3), error(4)],
+    before: null,
+  }));
+  let answer!: () => void;
+  vi.mocked(dispatch).mockImplementationOnce(
+    () => new Promise((resolve) => (answer = () => resolve({}))),
+  );
+  const retries = () => [...container.querySelectorAll<HTMLButtonElement>('.retry-turn')];
+  // A daemon from before `resume_outage` could run the turn again for each press.
+  await render(thread, transcripts);
+  expect(container.querySelector('[data-item-id="item-4"]')).not.toBeNull();
+  expect(retries()).toHaveLength(0);
+  const capabilities = ['resume_outage'];
+  await render(thread, transcripts, [], capabilities);
+  expect(retries()).toHaveLength(1);
+  expect(retries()[0].closest('[data-item-id]')?.getAttribute('data-item-id')).toBe('item-4');
+  await act(async () => retries()[0].click());
+  expect(dispatch).toHaveBeenCalledWith(
+    expect.objectContaining({ action: 'resume', id: thread.id }),
+  );
+  // Acknowledged before the daemon answers, and not sent twice.
+  expect(retries()[0].textContent).toBe('Retrying…');
+  expect(retries()[0].disabled).toBe(true);
+  await act(async () => answer());
+  await render({ ...thread, status: 'running', failedOn: null }, transcripts, [], capabilities);
+  expect(retries()).toHaveLength(0);
 });

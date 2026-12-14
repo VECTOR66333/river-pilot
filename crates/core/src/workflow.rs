@@ -2631,7 +2631,7 @@ async fn execute_inner(
         "export" => {
             let core = core.clone();
             let id = id.to_owned();
-            tokio::task::spawn_blocking(move || core.state.archive.lock().export_thread(&id))
+            tokio::task::spawn_blocking(move || core.state.archiver.lock().export_thread(&id))
                 .await
                 .context("Exporting thread archive")??
         }
@@ -3639,78 +3639,14 @@ async fn execute_inner(
             discovered
         }
         "refresh_prs" => {
-            if !state.refreshing_prs.lock().insert(id.to_owned()) {
-                return details_for_workflow(&state.reader, id, peer_policy, snapshot_withheld);
-            }
-            let _refresh = PrRefresh { state, id };
-            let prs = {
-                let reader = state.reader.lock();
-                let withheld = match peer_policy {
-                    Some((pa, pp)) => crate::session::peer_withheld_threads(&reader, pa, pp)?.0,
-                    None => std::collections::HashSet::new(),
-                };
-                reader
-                    .prs(id)?
-                    .into_iter()
-                    .filter(|pr| {
-                        withheld.is_empty()
-                            || (pr["threadId"]
-                                .as_str()
-                                .is_none_or(|tid| !withheld.contains(tid))
-                                && pr["via"].as_str().is_none_or(|tid| !withheld.contains(tid)))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let now = crate::store::utc_now();
-            let (_, cwd) = gh_place(core, id).await?;
             let automatic = input["automatic"].as_bool().unwrap_or(false);
-            let max_age = if automatic {
-                PR_REFRESH_MAX_AGE
-            } else {
-                PR_STATUS_MAX_AGE
-            };
-            let mut due = Vec::new();
-            for pr in &prs {
-                let interval = crate::needs_human::refresh_interval(pr);
-                if automatic {
-                    let recent = pr["lastCheckedAt"]
-                        .as_str()
-                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                        .is_some_and(|at| chrono::Utc::now().signed_duration_since(at) < interval);
-                    if pr["state"] != "OPEN"
-                        || recent
-                        || pr["retryAt"].as_str().is_some_and(|at| at > now.as_str())
-                    {
-                        continue;
-                    }
-                }
-                let max_age = if interval < crate::needs_human::REFRESH_INTERVAL {
-                    PR_STATUS_MAX_AGE
-                } else {
-                    max_age
-                };
-                due.push((required(pr, "id")?, required(pr, "url")?, max_age));
+            let refreshed = refresh_thread_prs(core, id, automatic, peer_policy).await?;
+            let details = details_for_workflow(&state.reader, id, peer_policy, snapshot_withheld);
+            if refreshed.is_none() {
+                // Another refresh of the thread is under way and announces what it reads.
+                return details;
             }
-            let results =
-                futures_util::future::join_all(due.into_iter().map(|(pr_id, url, max_age)| {
-                    let cwd = &cwd;
-                    async move {
-                        match read_pr(cwd, url, max_age).await {
-                            Ok(value) => record_pr(core, id, value),
-                            Err(error) => {
-                                state
-                                    .store
-                                    .lock()
-                                    .pr_error(id, pr_id, &format!("{error:#}"))
-                            }
-                        }
-                    }
-                }))
-                .await;
-            for result in results {
-                result?;
-            }
-            details_for_workflow(&state.reader, id, peer_policy, snapshot_withheld)?
+            details?
         }
         "share_providers"
         | "share_list"
@@ -3772,20 +3708,26 @@ async fn execute_inner(
     ]
     .contains(&operation)
     {
-        core.emit("river-pilot-changed", id)?;
-        crate::needs_human::emit(core)?;
-        if matches!(
-            operation,
-            "create" | "switch_workspace" | "bind" | "workspace"
-        ) {
-            crate::repo_urls::schedule(core, id);
-        }
-        let thread = state.store.lock().thread(id).ok();
-        if let Some(thread) = thread {
-            crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
-        }
+        announce_change(core, id, operation)?;
     }
     Ok(result)
+}
+
+/// Tells windows and peers that `operation` may have changed thread `id`.
+fn announce_change(core: &Core, id: &str, operation: &str) -> Result<()> {
+    core.emit("river-pilot-changed", id)?;
+    crate::needs_human::emit(core)?;
+    if matches!(
+        operation,
+        "create" | "switch_workspace" | "bind" | "workspace"
+    ) {
+        crate::repo_urls::schedule(core, id);
+    }
+    let thread = core.state.store.lock().thread(id).ok();
+    if let Some(thread) = thread {
+        crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+    }
+    Ok(())
 }
 
 fn workflow_markdown_texts(operation: &str, input: &Value) -> Vec<String> {
@@ -6075,6 +6017,104 @@ pub(crate) fn record_pr(core: &Core, caller: &str, pr: Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads thread `id`'s attached PRs from GitHub and records them: every
+/// one, or with `automatic` only the open ones due a read
+/// (`needs_human::refresh_interval`). Returns how many it read, or `None`
+/// when a refresh of the thread is already under way.
+async fn refresh_thread_prs(
+    core: &Core,
+    id: &str,
+    automatic: bool,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+) -> Result<Option<usize>> {
+    let state = &core.state;
+    if !state.refreshing_prs.lock().insert(id.to_owned()) {
+        return Ok(None);
+    }
+    let _refresh = PrRefresh { state, id };
+    let prs = {
+        let reader = state.reader.lock();
+        let withheld = match peer_policy {
+            Some((pa, pp)) => crate::session::peer_withheld_threads(&reader, pa, pp)?.0,
+            None => std::collections::HashSet::new(),
+        };
+        reader
+            .prs(id)?
+            .into_iter()
+            .filter(|pr| {
+                withheld.is_empty()
+                    || (pr["threadId"]
+                        .as_str()
+                        .is_none_or(|tid| !withheld.contains(tid))
+                        && pr["via"].as_str().is_none_or(|tid| !withheld.contains(tid)))
+            })
+            .collect::<Vec<_>>()
+    };
+    let now = crate::store::utc_now();
+    let (_, cwd) = gh_place(core, id).await?;
+    let max_age = if automatic {
+        PR_REFRESH_MAX_AGE
+    } else {
+        PR_STATUS_MAX_AGE
+    };
+    let mut due = Vec::new();
+    for pr in &prs {
+        let interval = crate::needs_human::refresh_interval(pr);
+        if automatic {
+            let recent = pr["lastCheckedAt"]
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| chrono::Utc::now().signed_duration_since(at) < interval);
+            if pr["state"] != "OPEN"
+                || recent
+                || pr["retryAt"].as_str().is_some_and(|at| at > now.as_str())
+            {
+                continue;
+            }
+        }
+        let max_age = if interval < crate::needs_human::REFRESH_INTERVAL {
+            PR_STATUS_MAX_AGE
+        } else {
+            max_age
+        };
+        due.push((required(pr, "id")?, required(pr, "url")?, max_age));
+    }
+    let results = futures_util::future::join_all(due.into_iter().map(|(pr_id, url, max_age)| {
+        let cwd = &cwd;
+        async move {
+            match read_pr(cwd, url, max_age).await {
+                Ok(value) => record_pr(core, id, value),
+                Err(error) => state
+                    .store
+                    .lock()
+                    .pr_error(id, pr_id, &format!("{error:#}")),
+            }
+        }
+    }))
+    .await;
+    let read = results.len();
+    for result in results {
+        result?;
+    }
+    Ok(Some(read))
+}
+
+/// The daemon's own periodic refresh of thread `id`'s open PRs. Unlike the
+/// `refresh_prs` operation it answers no one, so it builds no `details`:
+/// that reads every record of the thread on a shared reader, seconds for a
+/// thread with years of requests and peer events, and the loop asks it of
+/// every thread with an open PR every minute. A thread none of whose PRs
+/// was due is left as it was, so it announces no change either.
+pub(crate) async fn refresh_prs_in_background(core: &Core, id: &str) -> Result<()> {
+    if refresh_thread_prs(core, id, true, None)
+        .await?
+        .is_none_or(|read| read == 0)
+    {
+        return Ok(());
+    }
+    announce_change(core, id, "refresh_prs")
 }
 
 struct PrRefresh<'a> {

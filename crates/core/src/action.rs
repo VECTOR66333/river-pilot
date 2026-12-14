@@ -1092,30 +1092,7 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             }
             json!(thread)
         }
-        Action::DeleteThread { id } => {
-            let behind = crate::peers::lacking(core, crate::link::DELETE_THREAD);
-            if !behind.is_empty() {
-                bail!(
-                    "Cannot delete thread {id}: linked host {} has not said it runs delete_thread (an older River Pilot, or offline). A host without it keeps the thread's copy and would undo the delete; update or unlink it first",
-                    behind.join(", ")
-                );
-            }
-            let thread = {
-                let mut store = state.store.lock();
-                let thread = store.delete_thread(&id)?;
-                state.agent.forget_wake_failure(&id);
-                thread
-            };
-            if let Err(error) = crate::artifact_shares::revoke_thread_shares(core, &id) {
-                tracing::warn!(thread = %id, error = %format!("{error:#}"), "revoking artifact shares for deleted thread");
-            }
-            crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
-            crate::needs_human::emit(core)?;
-            crate::purge::spawn(core);
-            // A simulator only it owned is shut down, as for a thread that retires.
-            crate::simulator::lifecycle::threads_retired(core);
-            json!(thread)
-        }
+        Action::DeleteThread { id } => delete_thread(core, &id).await?,
         Action::CloseThread { id, if_untitled } => {
             // A host on an older build may show this thread in a window that
             // cannot offer back unsaved editor text, so an automatic close
@@ -1514,7 +1491,7 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             let epochs = pressed.context("the counts as the user acted")?;
             #[cfg(test)]
             action_pause::at(&id, "sampled").await;
-            let (stopped_by_all, peer_only_quota) = {
+            let (stopped_by_all, peer_only, outage) = {
                 let store = state.store.lock();
                 let thread = store.thread(&id)?;
                 let quota = thread.status == Status::Failed
@@ -1522,17 +1499,20 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                         .persistent
                         .as_ref()
                         .is_some_and(|persistent| persistent.retry_after.is_some());
-                let peer_only_quota = quota && store.peer_only_interruption(&thread)?;
-                (thread.stopped_by_all, peer_only_quota)
+                let outage = thread.status == Status::Failed && thread.failed_on.is_some();
+                let peer_only = (quota || outage) && store.peer_only_interruption(&thread)?;
+                (thread.stopped_by_all, peer_only, outage)
             };
-            if stopped_by_all {
+            let resumed = if stopped_by_all {
                 // A Resume its checks reject changed nothing (`resume_stopped`),
                 // so there is nothing to put back.
                 let thread = state.store.lock().thread(&id)?;
                 resume_stopped(core, &thread, epochs, actor.for_user())?;
                 json!({"resumed": id})
-            } else if peer_only_quota {
-                resume_peer_only_quota(core, &id, epochs)?;
+            } else if peer_only {
+                if let Some(event) = release_peer_only(core, &id, epochs)? {
+                    wake_peer_only(core, &id, &event)?;
+                }
                 json!({"resumed": id})
             } else {
                 let (request, _) = queue::submit_as(
@@ -1547,7 +1527,12 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                     epochs,
                 )?;
                 json!({"request": request})
+            };
+            if outage {
+                // The threads that failed with it, its workers among them.
+                crate::gateway::ask_now(core);
             }
+            resumed
         }
         Action::EditQueued {
             id,
@@ -1949,6 +1934,110 @@ async fn end_wait(core: &Core, id: &str) -> Result<()> {
     end_turn(core, id).await
 }
 
+/// Deletes thread `id` from any placement. A published thread, or one whose
+/// workspace setup or history copy runs, is refused before anything of it
+/// is changed. Otherwise its live subthreads are made independent on the
+/// hosts that own them, then it is stopped as Kill does, and, in one hold of
+/// the store's lock, its callers hear that their requests end, as when it
+/// retires, and it is marked deleted.
+async fn delete_thread(core: &Core, id: &str) -> Result<Value> {
+    let state = &core.state;
+    let behind = crate::peers::lacking(core, crate::link::DELETE_THREAD);
+    if !behind.is_empty() {
+        bail!(
+            "Cannot delete thread {id}: update {} to delete threads it shares, or unlink it in Settings → Hosts. A host on an older River Pilot keeps its copy of the thread and would undo the delete",
+            behind.join(", ")
+        );
+    }
+    let children = {
+        let store = state.store.lock();
+        let thread = store.thread(id)?;
+        store.writable(id)?;
+        store.require_lease(&thread)?;
+        if crate::store::setting_up(&thread) {
+            bail!("Workspace setup is still running for this thread; delete again in a moment");
+        }
+        if thread.publication.is_some() {
+            bail!("Thread {id} is published; unpublish it before deleting it");
+        }
+        store
+            .threads()?
+            .into_iter()
+            .filter(|child| child.parent.as_deref() == Some(id) && !child.deleted)
+            .map(|child| {
+                let owned = store.owns(&child);
+                (child.id, owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (child, owned) in &children {
+        let child = if *owned {
+            state.store.lock().make_independent(child)?
+        } else {
+            let answer = crate::peers::forward_to_owner(
+                core,
+                child,
+                Action::MakeIndependent { id: child.clone() },
+            )
+            .await
+            .with_context(|| {
+                format!("Cannot delete thread {id}: its subthread {child} could not be made independent on its host")
+            })?;
+            let detached: Thread = serde_json::from_value(answer)
+                .with_context(|| format!("Decoding subthread {child} as its host detached it"))?;
+            let mut store = state.store.lock();
+            store.replica_put_thread(&detached)?;
+            store.thread(child)?
+        };
+        crate::warps::emit_threads(core, std::slice::from_ref(&child))?;
+    }
+    kill_thread(core, id, true, None).await?;
+    let (thread, queues) = {
+        let mut store = state.store.lock();
+        let current = store.thread(id)?;
+        if current.status.busy() || current.active_turn {
+            bail!("Thread {id} started a turn while it was being deleted; delete it again");
+        }
+        // A delivery that claimed a message after the kill has not started:
+        // stopped, it never does, and its message is settled below.
+        state.agent.request_stop(id);
+        state.agent.fence(id);
+        store.release_sending(id)?;
+        let queues = if current.placement == Placement::Retired {
+            Vec::new()
+        } else {
+            let mut queues = store.queued_recipients(id)?;
+            queues.push(id.to_owned());
+            if store
+                .skip_pending_question(id, None, crate::questions::SKIPPED_BY_RETIREMENT.into())?
+                .is_some()
+            {
+                store.complete_requests(id, Status::Killed, None)?;
+            }
+            store.settle_retired_requests(id)?;
+            queues
+        };
+        let thread = store.delete_thread(id)?;
+        state.agent.forget_wake_failure(id);
+        (thread, queues)
+    };
+    if !queues.is_empty() {
+        for thread_id in &queues {
+            queue::emit(core, thread_id)?;
+        }
+        state.agent.wake_recipients(core, id)?;
+    }
+    if let Err(error) = crate::artifact_shares::revoke_thread_shares(core, id) {
+        tracing::warn!(thread = %id, error = %format!("{error:#}"), "revoking artifact shares for deleted thread");
+    }
+    crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+    crate::needs_human::emit(core)?;
+    crate::purge::spawn(core);
+    // A simulator only it owned is shut down, as for a thread that retires.
+    crate::simulator::lifecycle::threads_retired(core);
+    Ok(json!(thread))
+}
+
 /// Kills thread `id`: Stop, the Stop shortcut, and Kill all end here.
 /// One store-locked step takes the thread: it moves the kill epoch, pauses
 /// the queue, marks the stop, and saves `killed` when Stop cut an active
@@ -2293,7 +2382,7 @@ fn patch_thread_with(
 }
 
 /// Announces a deleted thread, then removes its archive folder in the
-/// background: the archive lock waits out a sweep or a full `events` scan,
+/// background: the archiver lock waits out a sweep's rewrite of an archive,
 /// and a caller holds `ANNOUNCE`, which every status emit takes.
 fn emit_thread_deleted(core: &Core, id: &str, recipients: &[String]) -> Result<()> {
     // A simulator only it booted or used is shut down, as for a thread that retires: an empty
@@ -2302,7 +2391,7 @@ fn emit_thread_deleted(core: &Core, id: &str, recipients: &[String]) -> Result<(
     let remover = core.clone();
     let thread = id.to_owned();
     core.runtime().spawn_blocking(move || {
-        let archive = remover.state.archive.lock().forget_thread_archive(&thread);
+        let archive = remover.state.archiver.lock().forget_thread_archive(&thread);
         if archive.exists()
             && let Err(error) = fs_err::remove_dir_all(&archive)
         {
@@ -2667,17 +2756,38 @@ pub(crate) const STOP_ALL_RESUMED: &str = "Stop All Threads cut your last turn s
 /// quota exhaustion when Resume clears the cooldown.
 const QUOTA_RESUMED: &str = "Quota cooldown was cleared by Resume. What you were working on is above: continue where you left off.";
 
-fn resume_peer_only_quota(core: &Core, id: &str, epochs: crate::agent::Epochs) -> Result<()> {
+/// Releases thread `id`, whose turn its peer events alone began and quota
+/// exhaustion or an outage ended, and posts the note that starts that turn
+/// again as it began. `wake_peer_only` then starts it, outside any hold of
+/// the thread's delivery lock. `None` when a Stop since `epochs` holds it.
+pub(crate) fn release_peer_only(
+    core: &Core,
+    id: &str,
+    epochs: crate::agent::Epochs,
+) -> Result<Option<crate::delegation::PeerEvent>> {
     let state = &core.state;
-    let resumed_peer = {
+    {
         let mut store = state.store.lock();
         let current = store.thread(id)?;
-        let quota = current.status == Status::Failed
-            && current
-                .persistent
-                .as_ref()
-                .is_some_and(|persistent| persistent.retry_after.is_some());
-        if !quota || !store.peer_only_interruption(&current)? {
+        if current.status != Status::Failed {
+            // Resumed, or stopped, since the caller read it.
+            return Ok(None);
+        }
+        let outage = current
+            .failed_on
+            .as_ref()
+            .map(|crate::model::FailedOn::Gateway { since, .. }| {
+                anyhow::Ok(format!(
+                    "{} What you were working on is above: continue where you left off.",
+                    crate::gateway::resume_prompt(since, &store.now()?)?
+                ))
+            })
+            .transpose()?;
+        let quota = current
+            .persistent
+            .as_ref()
+            .is_some_and(|persistent| persistent.retry_after.is_some());
+        if !(quota || outage.is_some()) || !store.peer_only_interruption(&current)? {
             bail!(
                 "Thread {id} was not interrupted (it is {:?}); there is nothing to resume",
                 current.status
@@ -2686,7 +2796,7 @@ fn resume_peer_only_quota(core: &Core, id: &str, epochs: crate::agent::Epochs) -
         let checked = store.check_resume(&current, true)?;
         store.check_peer_resume(&current)?;
         if !state.agent.release_queue(&mut store, checked, epochs)? {
-            return Ok(());
+            return Ok(None);
         }
         let mut current = store.thread(id)?;
         if let Some(persistent) = &mut current.persistent {
@@ -2703,12 +2813,21 @@ fn resume_peer_only_quota(core: &Core, id: &str, epochs: crate::agent::Epochs) -
             crate::errors::SENDER,
             None,
             crate::delegation::PeerKind::Message,
-            QUOTA_RESUMED,
+            outage.as_deref().unwrap_or(QUOTA_RESUMED),
         )?;
         store.event(&json!({"threadId": id, "kind": "status", "status": "idle"}))?;
-        event
-    };
-    crate::delegation::emit_peers(core, id, std::slice::from_ref(&resumed_peer));
+        Ok(Some(event))
+    }
+}
+
+/// Starts the turn `release_peer_only` released, with the note it posted.
+pub(crate) fn wake_peer_only(
+    core: &Core,
+    id: &str,
+    event: &crate::delegation::PeerEvent,
+) -> Result<()> {
+    let state = &core.state;
+    crate::delegation::emit_peers(core, id, std::slice::from_ref(event));
     if let Err(error) = state.agent.wake_peer(core, id) {
         crate::errors::internal(core, Some(id), "Waking the resumed thread", &error);
     }

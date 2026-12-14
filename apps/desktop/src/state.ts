@@ -388,6 +388,15 @@ export function settleWithoutHubRev(pending: Map<string, Intent>): Set<string> {
 }
 
 /** The threads with an edit sent at or before `due` that has not settled. */
+/** The threads of `unconfirmedThreads` with an edit their host has not answered at all. */
+export function unansweredThreads(pending: Iterable<Intent>, due: number): Set<string> {
+  const threads = new Set<string>();
+  for (const intent of pending)
+    if (intent.sentAt !== undefined && intent.sentAt <= due && intent.rev === undefined)
+      threads.add(intent.threadId);
+  return threads;
+}
+
 export function unconfirmedThreads(pending: Iterable<Intent>, due: number): Set<string> {
   const threads = new Set<string>();
   for (const intent of pending)
@@ -777,7 +786,39 @@ export function saveDeferred(storage: Storage, host: string | undefined, intents
 
 /** A readable one-line reason for an inline refusal note. */
 export function refusalNote(action: Action, error: unknown): string {
+  return `Host refused the ${editName(action)}: ${String(error)}`;
+}
+
+/**
+ * What a row says when `action`, sent to the host named `host`, has waited
+ * `UNCONFIRMED_MS` without an answer: it stays pending and goes again.
+ */
+export function pendingNote(action: Action, host: string): string {
+  return `${host} has not confirmed the ${editName(action)}; it stays pending and is sent again when ${host} answers.`;
+}
+
+/**
+ * The intents of `pending` sent at `due` or before that their host has not
+ * answered (`receiveAnswer` sets `rev` on one it answered that waits for its
+ * row) and that `announced` does not hold yet.
+ */
+export function newlyUnconfirmed(
+  pending: Iterable<Intent>,
+  due: number,
+  announced: ReadonlySet<string>,
+): Intent[] {
+  return [...pending].filter(
+    (intent) =>
+      intent.sentAt !== undefined &&
+      intent.sentAt <= due &&
+      intent.rev === undefined &&
+      !announced.has(intent.id),
+  );
+}
+
+function editName(action: Action): string {
   const what: Record<string, string> = {
+    close_thread: 'close',
     set_title: 'rename',
     set_placement: 'move',
     set_hold: 'hold change',
@@ -794,7 +835,7 @@ export function refusalNote(action: Action, error: unknown): string {
     dismiss_error: 'dismissal',
     make_independent: 'move out of its parent thread',
   };
-  return `Host refused the ${what[action.action] ?? action.action}: ${String(error)}`;
+  return what[action.action] ?? action.action;
 }
 
 /** `state` without the threads in `closing`, which the window shows closed ahead of their host. */

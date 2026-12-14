@@ -135,11 +135,17 @@ pub(crate) enum Callers {
     Delegating,
 }
 
+/// What a thread caller reads under the failure of a turn an outage ended.
+pub(crate) const OUTAGE_NOTE: &str = "River Pilot resumes this thread by itself once the server answers, and its reply then comes to you. There is no need to send the work again.";
+
 /// How `settle_requests` reports to thread callers.
 #[derive(Clone, Copy, PartialEq)]
 enum Settlement {
     /// One result or failure event per request.
     Deliver,
+    /// One failure event per request, saying River Pilot resumes the thread:
+    /// its turn only lost its server (`gateway.rs`).
+    Outage,
     /// No event; the caller posts one coalesced failure (`post_restart_failures`).
     Withhold,
     /// One event per request, marked as settled because the thread retired.
@@ -1255,6 +1261,14 @@ impl Store {
             .collect())
     }
 
+    /// `complete` for a turn an outage ended, which River Pilot resumes by
+    /// itself: a thread caller hears that with the failure, so a captain
+    /// waits for its worker rather than redoing or reassigning the work.
+    pub(crate) fn complete_outage(&mut self, id: &str, callers: Callers) -> Result<()> {
+        self.settle_requests(id, Status::Failed, None, Settlement::Outage, callers)?;
+        Ok(())
+    }
+
     /// Completes `id`'s active requests the way a restart does, withholding
     /// the per-request failure event from thread callers; returns the
     /// `(caller, request id)` pairs so the restart can post one coalesced
@@ -1353,6 +1367,10 @@ impl Store {
             (Settlement::Retired, None) => {
                 format!("{RETIRED_NOTE}: the thread retired without a final reply.")
             }
+            (Settlement::Outage, reply) => format!(
+                "{}\n\n{OUTAGE_NOTE}",
+                reply.unwrap_or("The server this thread needs could not be reached.")
+            ),
             (_, Some(reply)) => reply.to_owned(),
             (_, None) => format!("Request ended with status {status:?}."),
         };

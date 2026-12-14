@@ -305,12 +305,12 @@ async fn the_archive_sweep_never_rewrites_a_deleted_thread_and_the_purge_removes
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     let id = thread(&core)?;
-    let directory = core.state.archive.lock().archive_dir(&id);
-    assert!(core.state.archive.lock().archive_changed()?.contains(&id));
+    let directory = core.state.archiver.lock().archive_dir(&id);
+    assert!(core.state.archiver.lock().archive_changed()?.contains(&id));
     assert!(directory.exists());
     core.state.store.lock().mark_deleted(&id)?;
     assert!(
-        !core.state.archive.lock().archive_changed()?.contains(&id),
+        !core.state.archiver.lock().archive_changed()?.contains(&id),
         "a deleted thread is not archived"
     );
     let exported = core.state.store.lock().export_thread(&id);
@@ -320,7 +320,7 @@ async fn the_archive_sweep_never_rewrites_a_deleted_thread_and_the_purge_removes
     );
     assert!(purge(&core, &id, usize::MAX)?);
     assert!(!directory.exists());
-    core.state.archive.lock().archive_changed()?;
+    core.state.archiver.lock().archive_changed()?;
     assert!(
         !directory.exists(),
         "a sweep after the purge leaves no archive"

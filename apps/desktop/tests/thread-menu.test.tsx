@@ -89,7 +89,7 @@ function host(patch: Partial<ThreadMenuHost> = {}): ThreadMenuHost {
 const target = (
   subject: Thread,
   patch: Partial<ThreadMenuHost> = {},
-  canDelete = true,
+  canDelete = false,
 ): ThreadMenuTarget => ({ ...host(patch), thread: subject, canDelete });
 
 /** What shows for `subject`: the enabled ids and the disabled ids, each sorted. */
@@ -165,8 +165,40 @@ const table: {
   },
   {
     name: 'a retired thread whose owner can delete it',
-    subject: target(thread('old', { placement: 'retired' })),
+    subject: target(thread('old', { placement: 'retired' }), {}, true),
     enabled: [...always, 'create_warp', 'move_active', 'move_backlog', 'delete'],
+    disabled: ['kill'],
+  },
+  {
+    name: 'an active running thread whose owner can delete it',
+    subject: target(thread('busy', { status: 'running' }), {}, true),
+    enabled: [
+      ...always.filter((id) => id !== 'change_workspace'),
+      'side_by_side',
+      'delegate',
+      'persist',
+      'kill',
+      'create_warp',
+      'move_backlog',
+      'delete',
+    ],
+    disabled: ['change_workspace', 'sleep', 'retire'],
+  },
+  {
+    name: "an unused thread another host owns, which its replica's daemon calls closable",
+    subject: target(thread('remote', { host: 'linked-host', untitled: true }), {
+      closable: new Set(['remote']),
+    }),
+    enabled: [
+      ...always,
+      'side_by_side',
+      'delegate',
+      'sleep',
+      'persist',
+      'create_warp',
+      'move_backlog',
+      'retire',
+    ],
     disabled: ['kill'],
   },
   {
@@ -201,14 +233,7 @@ const table: {
   {
     name: 'a subthread whose result is ready',
     subject: target(thread('child', { parent: 'home', delegation: 'result_ready' })),
-    enabled: [
-      ...always,
-      'side_by_side',
-      'sleep',
-      'persist',
-      'make_independent',
-      'mark_finished',
-    ],
+    enabled: [...always, 'side_by_side', 'sleep', 'persist', 'make_independent', 'mark_finished'],
     disabled: ['delegate', 'kill'],
   },
   {
@@ -319,7 +344,7 @@ const table: {
   },
   {
     name: 'a thread retired while it acted for the user, before it was pinned',
-    subject: target(thread('chief', { delegate: true, placement: 'retired' })),
+    subject: target(thread('chief', { delegate: true, placement: 'retired' }), {}, true),
     enabled: [
       ...always.filter((id) => id !== 'fork'),
       'delegate',

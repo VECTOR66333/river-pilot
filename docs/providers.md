@@ -373,10 +373,12 @@ to 60 s, with jitter) for a wall-clock window, `harness.connectRetryMinutes`
 seconds). The thread stays running and the transcript shows one live line,
 "Model gateway unreachable since 23:16:04 · retrying · attempt 7 · in 40s", in
 place of an error per attempt. Stop ends the wait at once. An HTTP 408 counts
-as unreachable. A request whose connection was made but that got no response
-headers, a read timeout or a reset, may have reached the provider: it is
-retried as an answered failure, within the four attempts, and its message says
-the provider's acceptance is unknown.
+as unreachable. So does a sign-in server that cannot be reached when a
+signed-in provider's token has to be renewed before the request goes out. A
+request whose connection was made but that got no response headers, a read
+timeout or a reset, may have reached the provider: it is retried as an answered
+failure, within the four attempts, and its message says the provider's
+acceptance is unknown.
 
 A request with images can also be too large to send in time. River Pilot sends such
 a request in pieces and knows how much of it has gone out. On the Messages
@@ -413,7 +415,23 @@ its original caller, with the prompt "Model gateway was unreachable
 they are. A persistent thread's backoff tick still re-arms as a fallback; a
 request already queued (the tick, a message sent while it was failed) starts
 its turn instead of a second resume. On launch River Pilot resumes probing for any
-thread left failed on a gateway.
+thread left failed on a gateway. When it was the sign-in server that could not be
+reached, that server is the one probed.
+
+A turn that messages from other threads began, such as a captain reading its
+workers' reports, answers no request, so there is none to re-queue: River Pilot
+posts the thread that same prompt, and its turn starts again as it began.
+
+Until then the error in the transcript has a **Retry** button, which resumes
+the thread at once, on a daemon that lists the `resume_outage` capability.
+Retry also makes every probe ask its server right away, and so does any
+request that gets through after an outage, so a captain's workers come back
+with it rather than at their next probe. Each still waits for its own server
+to answer.
+
+A thread whose request failed this way tells the thread that sent it that
+River Pilot will resume it and that its reply will follow, so a captain does not
+send the work again.
 
 Watchers hear about these failures from the probe, not one at a time: each
 probe interval, every subscriber watching any thread that failed on the

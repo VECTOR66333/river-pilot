@@ -4525,10 +4525,11 @@ fn archivable(thread: &crate::model::Thread) -> bool {
     !thread.deleted && !thread.status.busy() && !crate::fork::copying(thread)
 }
 
-/// `Store::archive_changed` on the connection the daemon shares for long
-/// reads, taken for one thread at a time: a search, an export, or the
-/// window's edit totals wait for at most one thread's archive, not a
-/// sweep of every thread.
+/// `Store::archive_changed` on the archive sweep's own connection
+/// (`State::archiver`), taken for one thread at a time: removing a deleted
+/// thread's archive waits for at most one thread's rewrite, not a sweep of
+/// every thread. No read waits for it: a large thread's rewrite holds the
+/// connection for tens of seconds.
 ///
 /// After each rewritten archive it sleeps, outside the lock, long enough
 /// that the sweep writes at most `ARCHIVE_SWEEP_BYTES_PER_SECOND` on

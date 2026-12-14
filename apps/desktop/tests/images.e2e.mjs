@@ -893,4 +893,216 @@ describe('Image previews', () => {
     await browser.keys('Escape');
     await $('.image-lightbox').waitForExist({ reverse: true });
   });
+
+  it('sizes wide thumbnails in .turn-images and .message-attachments to the full row height without right-side gaps', async () => {
+    const cwd = process.env.RIVER_PILOT_TEST_WORKSPACE;
+    await mkdir(join(cwd, 'wide-check'), { recursive: true });
+    const [widePng, squarePng] = await browser.execute(async () => {
+      const renderPng = async (w, h, colorA, colorB) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        const grad = ctx.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, colorA);
+        grad.addColorStop(1, colorB);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(24, 24, w - 48, h - 48);
+        ctx.fillStyle = colorA;
+        ctx.fillRect(48, 48, Math.min(220, w - 96), Math.max(24, h - 140));
+        const url = canvas.toDataURL('image/png');
+        return url.slice(url.indexOf(',') + 1);
+      };
+      return Promise.all([
+        renderPng(1426, 460, '#1d4ed8', '#38bdf8'),
+        renderPng(460, 400, '#0f766e', '#2dd4bf'),
+      ]);
+    });
+    const widePath = join(cwd, 'wide-check', 'wide-banner.png');
+    const squarePath = join(cwd, 'wide-check', 'square-card.png');
+    await writeFile(widePath, Buffer.from(widePng, 'base64'));
+    await writeFile(squarePath, Buffer.from(squarePng, 'base64'));
+
+    const threadId = randomUUID();
+    await invoke('workflow', {
+      threadId,
+      operation: 'create',
+      input: { title: 'Wide thumbnails', cwd },
+    });
+    await seedThreadOnReload(threadId);
+    await browser.refresh();
+    await $(`.thread-row[data-thread="${threadId}"].selected`).waitForDisplayed();
+    await $('.composer').waitForDisplayed();
+
+    let seq = 2e12;
+    const put = (id, body) => {
+      seq += 1;
+      return invoke('plugin:event|emit', {
+        event: 'river-pilot-rows',
+        payload: {
+          entries: [
+            {
+              seq,
+              tbl: 'items',
+              key: JSON.stringify([threadId, id]),
+              thread: threadId,
+              row: {
+                thread_id: threadId,
+                id,
+                seq,
+                body: { id, threadId, state: 'complete', at: new Date().toISOString(), ...body },
+              },
+            },
+          ],
+          through: seq,
+        },
+      });
+    };
+
+    const attachments = [
+      { path: widePath, name: 'wide-banner.png', mediaType: 'image/png' },
+      { path: squarePath, name: 'square-card.png', mediaType: 'image/png' },
+      { path: `${widePath}?second`, name: 'wide-banner-2.png', mediaType: 'image/png' },
+    ];
+    const widePath2 = join(cwd, 'wide-check', 'wide-banner-2.png');
+    await writeFile(widePath2, Buffer.from(widePng, 'base64'));
+    attachments[2].path = widePath2;
+
+    await put('wide-tool', {
+      kind: 'tool',
+      text: '',
+      tool: { name: 'bash', arguments: { command: 'render' }, output: 'done' },
+      attachments,
+    });
+    await put('wide-assistant', { kind: 'assistant', text: 'Rendered wide and square captures.' });
+    await put('wide-user', { kind: 'user', text: 'Attached wide and square images', attachments });
+
+    const turnRow = '.work-block[data-scroll-items="wide-tool"] + .turn-images';
+    await $(turnRow).waitForDisplayed();
+    await decoded(`${turnRow} .image-thumbnail img[alt="wide-banner.png"]`);
+    await decoded(`${turnRow} .image-thumbnail img[alt="square-card.png"]`);
+    await decoded(`${turnRow} .image-thumbnail img[alt="wide-banner-2.png"]`);
+
+    const measureRow = (selector) =>
+      browser.execute((selector) => {
+        const buttons = [...document.querySelectorAll(`${selector} .image-thumbnail`)];
+        return buttons.map((button, index) => {
+          const img = button.querySelector('img');
+          const b = button.getBoundingClientRect();
+          const i = img.getBoundingClientRect();
+          const prev = index > 0 ? buttons[index - 1].getBoundingClientRect() : null;
+          return {
+            alt: img.getAttribute('alt'),
+            buttonWidth: Math.round(b.width),
+            buttonHeight: Math.round(b.height),
+            imgWidth: Math.round(i.width),
+            imgHeight: Math.round(i.height),
+            rightGap: Math.round(b.right - i.right),
+            gapFromPrev:
+              prev && Math.abs(b.top - prev.top) < 2 ? Math.round(b.left - prev.right) : null,
+          };
+        });
+      }, selector);
+
+    const withoutRowGap = ({ alt, buttonWidth, buttonHeight, imgWidth, imgHeight, rightGap }) => ({
+      alt,
+      buttonWidth,
+      buttonHeight,
+      imgWidth,
+      imgHeight,
+      rightGap,
+    });
+
+    const turnRowMetrics = await measureRow(turnRow);
+    assert.deepEqual(turnRowMetrics.map(withoutRowGap), [
+      {
+        alt: 'wide-banner.png',
+        buttonWidth: 240,
+        buttonHeight: 96,
+        imgWidth: 238,
+        imgHeight: 94,
+        rightGap: 1,
+      },
+      {
+        alt: 'square-card.png',
+        buttonWidth: 110,
+        buttonHeight: 96,
+        imgWidth: 108,
+        imgHeight: 94,
+        rightGap: 1,
+      },
+      {
+        alt: 'wide-banner-2.png',
+        buttonWidth: 240,
+        buttonHeight: 96,
+        imgWidth: 238,
+        imgHeight: 94,
+        rightGap: 1,
+      },
+    ]);
+    assert.equal(turnRowMetrics[1].gapFromPrev, 6);
+    if (turnRowMetrics[2].gapFromPrev !== null) {
+      assert.equal(turnRowMetrics[2].gapFromPrev, 6);
+    }
+
+    const userRow = '.messages .message.user > .message-attachments';
+    await $(userRow).waitForDisplayed();
+    await decoded(`${userRow} .image-thumbnail img[alt="wide-banner.png"]`);
+    await decoded(`${userRow} .image-thumbnail img[alt="square-card.png"]`);
+    await decoded(`${userRow} .image-thumbnail img[alt="wide-banner-2.png"]`);
+
+    const userPlacement = await browser.execute(() => {
+      const message = document.querySelector('.messages .message.user');
+      const bubble = message.querySelector('.bubble');
+      const row = message.querySelector(':scope > .message-attachments');
+      const bubbleRect = bubble.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      return {
+        outsideBubble: !bubble.contains(row),
+        belowBubble: Math.round(rowRect.top) >= Math.round(bubbleRect.bottom),
+        hasFooter: !!row.querySelector('.attachment-file-footer'),
+      };
+    });
+    assert.equal(userPlacement.outsideBubble, true);
+    assert.equal(userPlacement.belowBubble, true);
+    assert.equal(userPlacement.hasFooter, false);
+
+    const userRowMetrics = await measureRow(userRow);
+    assert.deepEqual(userRowMetrics.map(withoutRowGap), [
+      {
+        alt: 'wide-banner.png',
+        buttonWidth: 300,
+        buttonHeight: 120,
+        imgWidth: 298,
+        imgHeight: 118,
+        rightGap: 1,
+      },
+      {
+        alt: 'square-card.png',
+        buttonWidth: 138,
+        buttonHeight: 120,
+        imgWidth: 136,
+        imgHeight: 118,
+        rightGap: 1,
+      },
+      {
+        alt: 'wide-banner-2.png',
+        buttonWidth: 300,
+        buttonHeight: 120,
+        imgWidth: 298,
+        imgHeight: 118,
+        rightGap: 1,
+      },
+    ]);
+    if (userRowMetrics[1].gapFromPrev !== null) {
+      assert.equal(userRowMetrics[1].gapFromPrev, 6);
+    }
+    if (userRowMetrics[2].gapFromPrev !== null) {
+      assert.equal(userRowMetrics[2].gapFromPrev, 6);
+    }
+
+    await screenshot('test-results/turn-images-wide-fixed.png');
+  });
 });

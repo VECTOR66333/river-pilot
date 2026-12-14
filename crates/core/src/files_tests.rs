@@ -1642,3 +1642,241 @@ async fn a_cancel_at_the_hub_follows_its_forwarded_hash_to_the_host() -> Result<
     assert_eq!(crate::files::hashes_of(window.id()), 0, "nothing kept");
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+fn minimal_top_band_pdf() -> Vec<u8> {
+    let stream = b"0 0 0 rg\n0 594 612 198 re\nf\n";
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    let push_obj = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
+        offsets.push(pdf.len());
+        let id = offsets.len();
+        pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+    push_obj(&mut pdf, &mut offsets, b"<< /Type /Catalog /Pages 2 0 R >>");
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+    );
+    let mut content_obj = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+    content_obj.extend_from_slice(stream);
+    content_obj.extend_from_slice(b"endstream");
+    push_obj(&mut pdf, &mut offsets, &content_obj);
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+#[tokio::test]
+async fn attachment_previews_extract_bounded_text_detect_binaries_and_support_etags() -> Result<()>
+{
+    let (_root, core) = crate::session_tests::core()?;
+    let attachments_dir = core.state.root.join("attachments");
+    fs_err::create_dir_all(&attachments_dir)?;
+
+    // Multi-byte UTF-8 character ('🦀', 4 bytes) straddling byte 8192 is trimmed cleanly, not rejected as binary.
+    let mut boundary = vec![b'a'; 8190];
+    boundary.extend_from_slice("🦀\nafter".as_bytes());
+    let md_path = attachments_dir.join("hello.md");
+    fs_err::write(
+        &md_path,
+        "\n\n# Summary of Today\n\n\n## Details\n\t- Item one\n",
+    )?;
+    let boundary_path = attachments_dir.join("boundary.txt");
+    fs_err::write(&boundary_path, &boundary)?;
+    let bin_path = attachments_dir.join("archive.zip");
+    fs_err::write(&bin_path, b"PK\x03\x04\x00\x00binary")?;
+
+    let md_preview = crate::files::read_attachment_preview(
+        md_path.to_str().context("md path")?.into(),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(
+        md_preview,
+        crate::files::AttachmentPreview::Text {
+            path: fs_err::canonicalize(&md_path)?
+                .to_str()
+                .context("canon md")?
+                .into(),
+            text: "# Summary of Today\n\n## Details\n\t- Item one".into(),
+            size: Some(46),
+        }
+    );
+
+    let tsv_path = attachments_dir.join("metrics.tsv");
+    fs_err::write(&tsv_path, "Name\tValue\nalpha\t1\n")?;
+    let tsv_preview = crate::files::read_attachment_preview(
+        tsv_path.to_str().context("tsv path")?.into(),
+        String::new(),
+    )
+    .await?;
+    assert_eq!(
+        tsv_preview,
+        crate::files::AttachmentPreview::Text {
+            path: fs_err::canonicalize(&tsv_path)?
+                .to_str()
+                .context("canon tsv")?
+                .into(),
+            text: "Name\tValue\nalpha\t1".into(),
+            size: Some(19),
+        }
+    );
+
+    let mut bom_boundary = vec![0xef, 0xbb, 0xbf];
+    bom_boundary.extend(std::iter::repeat_n(b'x', 8186));
+    bom_boundary.extend_from_slice("🦀\nafter".as_bytes());
+    let bom_path = attachments_dir.join("bom-boundary.txt");
+    fs_err::write(&bom_path, &bom_boundary)?;
+    let bom_preview = crate::files::read_attachment_preview(
+        bom_path.to_str().context("bom path")?.into(),
+        String::new(),
+    )
+    .await?;
+    assert!(
+        matches!(bom_preview, crate::files::AttachmentPreview::Text { ref text, .. } if text.len() == 120),
+        "{bom_preview:?}"
+    );
+
+    let boundary_preview = crate::files::read_attachment_preview(
+        boundary_path.to_str().context("boundary path")?.into(),
+        String::new(),
+    )
+    .await?;
+    assert!(
+        matches!(boundary_preview, crate::files::AttachmentPreview::Text { ref text, .. } if text.len() == 120),
+        "{boundary_preview:?}"
+    );
+
+    let bin_preview = crate::files::read_attachment_preview(
+        bin_path.to_str().context("bin path")?.into(),
+        String::new(),
+    )
+    .await?;
+    assert!(matches!(
+        bin_preview,
+        crate::files::AttachmentPreview::Binary { size: 12, .. }
+    ));
+
+    // Peer session confinement permits `<root>/attachments` and honors `known` etags,
+    // while denying `<root>/threads.sqlite`.
+    let peer_actor = crate::action::Actor::Peer("peer-1".into());
+    let reply = crate::session::handle_in(
+        &core,
+        peer_actor.clone(),
+        crate::session::Request::ReadAttachmentPreview {
+            path: md_path.to_str().context("md path")?.into(),
+            cwd: String::new(),
+            host: None,
+            known: None,
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(reply["kind"], "text");
+    let etag = reply["etag"].as_str().context("etag")?.to_owned();
+    let unchanged = crate::session::handle_in(
+        &core,
+        peer_actor.clone(),
+        crate::session::Request::ReadAttachmentPreview {
+            path: md_path.to_str().context("md path")?.into(),
+            cwd: String::new(),
+            host: None,
+            known: Some(etag.clone()),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(unchanged["unchanged"], true);
+    assert_eq!(unchanged["etag"], etag);
+
+    let denied = crate::session::handle_in(
+        &core,
+        peer_actor,
+        crate::session::Request::ReadAttachmentPreview {
+            path: core
+                .state
+                .root
+                .join("threads.sqlite")
+                .to_str()
+                .context("db path")?
+                .into(),
+            cwd: String::new(),
+            host: None,
+            known: None,
+        },
+        None,
+    )
+    .await;
+    assert!(denied.is_err(), "database file must stay denied to peers");
+
+    // Replacing an intermediate workspace directory with a symlink between confinement
+    // resolution and opening must be rejected rather than reading outside the workspace.
+    #[cfg(unix)]
+    {
+        let ws_root = tempfile::tempdir()?;
+        let outside_root = tempfile::tempdir()?;
+        let sub_dir = ws_root.path().join("sub");
+        fs_err::create_dir_all(&sub_dir)?;
+        let ws_file = sub_dir.join("note.txt");
+        fs_err::write(&ws_file, "workspace note\n")?;
+        let resolved_ws_file = fs_err::canonicalize(&ws_file)?;
+
+        let outside_secret = outside_root.path().join("note.txt");
+        fs_err::write(&outside_secret, "ANCESTOR_SWAP_SECRET_MARKER\n")?;
+        let moved_sub = ws_root.path().join("sub-orig");
+        fs_err::rename(&sub_dir, &moved_sub)?;
+        std::os::unix::fs::symlink(outside_root.path(), &sub_dir)?;
+
+        let swap_err = crate::files::read_attachment_preview_resolved(resolved_ws_file)
+            .await
+            .unwrap_err();
+        let swap_msg = format!("{swap_err:#}");
+        assert!(
+            !swap_msg.contains("ANCESTOR_SWAP_SECRET_MARKER"),
+            "ancestor symlink swap error must not leak outside file contents: {swap_msg}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pdf_path = attachments_dir.join("invoice.pdf");
+        fs_err::write(&pdf_path, minimal_top_band_pdf())?;
+        let pdf_preview = crate::files::read_attachment_preview(
+            pdf_path.to_str().context("pdf path")?.into(),
+            String::new(),
+        )
+        .await?;
+        let crate::files::AttachmentPreview::Image { url, .. } = pdf_preview else {
+            anyhow::bail!("expected rendered PDF image preview on macOS, got {pdf_preview:?}");
+        };
+        let encoded = url
+            .strip_prefix("data:image/png;base64,")
+            .context("PNG data URL")?;
+        let decoded = image::load_from_memory(&STANDARD.decode(encoded)?)?.to_rgb8();
+        assert_eq!(decoded.dimensions(), (320, 414));
+        // Top band (drawn at PDF y = 594..792) must land at the top of the PNG, not upside-down.
+        assert_eq!(decoded.get_pixel(160, 20).0, [0, 0, 0]);
+        assert_eq!(decoded.get_pixel(160, 390).0, [255, 255, 255]);
+    }
+
+    Ok(())
+}

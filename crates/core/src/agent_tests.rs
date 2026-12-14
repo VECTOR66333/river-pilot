@@ -721,7 +721,7 @@ fn call_lifecycle_usage_persists_across_store_reopen() -> Result<()> {
     Ok(())
 }
 
-fn gateway_routing() -> river_pilot_harness::Routing {
+pub(crate) fn gateway_routing() -> river_pilot_harness::Routing {
     river_pilot_harness::Routing {
         base_url: "https://gateway.example/chatgpt/backend-api/codex".into(),
         model: Some("gpt-test".into()),

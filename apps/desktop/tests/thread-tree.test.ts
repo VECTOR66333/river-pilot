@@ -9,7 +9,9 @@ import {
   branchContains,
   createdPosition,
   delegatedCounts,
+  dropThreads,
   familyDropPosition,
+  orderedWhileClosing,
   keepCreated,
   lastUsedModel,
   retiredThreadGroups,
@@ -556,6 +558,32 @@ describe('delegated thread sidebar', () => {
     expect(familyDropPosition(threads, roots[0], roots, 1)).toBe(2);
     expect(familyDropPosition(threads, roots[2], roots, 0)).toBe(0);
     expect(familyDropPosition(threads, roots[0], roots, 2)).toBe(3);
+  });
+  it('stops counting a local close its host answered, but not a replica the owner closed', () => {
+    const local = thread('local', { position: 1, warp: null });
+    const replica = thread('replica', { position: 2, warp: null, host: 'linked-host' });
+    const pending = thread('pending', { position: 3, warp: null });
+    const held = new Map([local, replica, pending].map((each) => [each.id, each]));
+    const ordered = orderedWhileClosing(
+      ['local', 'replica', 'pending'],
+      new Set(['local', 'replica']),
+      held,
+      (each) => !each.host,
+    );
+    expect(ordered.map((each) => each.id)).toEqual(['replica', 'pending']);
+  });
+  it('counts a thread hidden while its close is on the way, which the host still orders', () => {
+    const host = [
+      thread('a', { position: 0, warp: null }),
+      thread('b', { position: 1, warp: null }),
+      thread('closing', { position: 2, warp: null, host: 'vm', untitled: true }),
+      thread('c', { position: 3, warp: null }),
+    ];
+    const shown = host.filter((each) => each.id !== 'closing');
+    const roots = threadTree(shown);
+    const last = roots.length - 1;
+    // Dropped after `c`: the host inserts at this index among its other threads, `closing` included.
+    expect(familyDropPosition(dropThreads(shown, [host[2]]), roots[0], roots, last)).toBe(3);
   });
 });
 

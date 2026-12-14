@@ -643,6 +643,76 @@ async fn record_reads_run_on_a_reader_and_leave_the_write_connection_free() -> R
     Ok(())
 }
 
+/// The daemon refreshes the PRs of every thread with an open PR every
+/// minute, and nothing reads the answer, so it builds no `details`: for a
+/// thread with a long history that held a shared reader for seconds each
+/// time. A thread none of whose PRs was due a read is left as it was and
+/// announces no change, while the `refresh_prs` operation still answers
+/// with the thread's details.
+#[tokio::test]
+async fn the_background_pr_refresh_builds_no_details_and_announces_nothing_it_did_not_read()
+-> Result<()> {
+    #[derive(Default)]
+    struct Recorded(Mutex<Vec<String>>);
+    impl Events for Recorded {
+        fn emit(&self, name: &str, _: Value) -> Result<()> {
+            self.0.lock().push(name.to_owned());
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let events = Arc::new(Recorded::default());
+    let core = crate::projector_tests::core_with(root.path(), events.clone())?;
+    let id = {
+        let mut store = core.state.store.lock();
+        let id = crate::store_tests::create(&mut store, root.path())?;
+        store.conn.execute(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20000)
+            INSERT INTO peer_inbox(recipient,body,consumed) SELECT ?1,json_object('id','event-'||x,'kind','message','text','x'),1 FROM n",
+            [&id],
+        )?;
+        id
+    };
+    let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    core.state.reader.each(|reader| {
+        let counted = steps.clone();
+        reader.conn.progress_handler(
+            100,
+            Some(move || {
+                counted.fetch_add(100, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )?;
+        Ok(())
+    })?;
+    events.0.lock().clear();
+
+    crate::workflow::refresh_prs_in_background(&core, &id).await?;
+    let background = steps.swap(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        events.0.lock().is_empty(),
+        "a refresh that read no PR announced {:?}",
+        events.0.lock()
+    );
+
+    let details =
+        crate::workflow::execute(&core, &id, "refresh_prs", json!({"automatic": true}), false)
+            .await?;
+    assert_eq!(details["thread"]["id"], json!(id));
+    assert_eq!(details["peerInbox"].as_array().map(Vec::len), Some(20_000));
+    let answered = steps.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        answered > 20_000 && background * 10 < answered,
+        "the background refresh ran {background} VM steps on readers over 20,000 peer events, the operation {answered}"
+    );
+    core.state.reader.each(|reader| {
+        reader.conn.progress_handler(0, None::<fn() -> bool>)?;
+        Ok(())
+    })?;
+    core.state.agent.shutdown();
+    Ok(())
+}
+
 /// The `details` a chat reads carry the PRs its references resolve against
 /// (`referencePrs`): every PR the thread attached, a delegated child's held
 /// by its top-level ancestor, also after Make independent. A replica's,
@@ -765,7 +835,7 @@ async fn a_thread_read_settles_its_needs_before_it_reads() -> Result<()> {
 }
 
 #[tokio::test]
-async fn the_first_workspace_observation_of_a_new_thread_keeps_it_closable() -> Result<()> {
+async fn workspace_observations_of_a_new_thread_keep_it_closable() -> Result<()> {
     struct Quiet;
     impl Events for Quiet {
         fn emit(&self, _: &str, _: Value) -> Result<()> {
@@ -815,7 +885,16 @@ async fn the_first_workspace_observation_of_a_new_thread_keeps_it_closable() -> 
     git(workspace.path(), &["checkout", "-b", "topic"])?;
     crate::workflow::execute(&core, &id, "workspace", json!({}), false).await?;
     let store = core.state.store.lock();
-    assert!(!store.closable(&store.thread(&id)?)?);
+    let journaled: i64 = store.conn.query_row(
+        "SELECT count(*) FROM journal WHERE thread_id=?1 AND kind='git'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(journaled, 1, "the branch change is recorded");
+    assert!(
+        store.closable(&store.thread(&id)?)?,
+        "a checkout someone else switched is not this thread's work"
+    );
     drop(store);
     core.state.agent.shutdown();
     Ok(())

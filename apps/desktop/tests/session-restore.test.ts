@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from '../src/api';
+import { canRetry } from '../src/RetryTurn';
 import { canRestore, restoreThreads, resumeThread, ResumeThread } from '../src/SessionRestore';
 import type { Thread } from '../src/types';
 
@@ -91,6 +92,30 @@ describe('session restore', () => {
     expect(render(thread('old', { status: 'running' }))).toBe('');
     expect(render(thread('old', { hold: 'Wait' }))).toBe('');
     expect(act).not.toHaveBeenCalled();
+  });
+
+  it('offers Retry only for a turn whose server could not be reached', () => {
+    const failed: Partial<Thread> = {
+      status: 'failed',
+      failedOn: {
+        kind: 'gateway',
+        baseUrl: 'https://auth.example',
+        since: '2030-01-01T05:00:00Z',
+        attempts: 16,
+      },
+    };
+    const sleep = { until: '2030-01-01T05:00:00Z', reminder: 'tick', pending: false };
+    expect(canRetry(thread('offline', failed))).toBe(true);
+    expect(canRetry(thread('tick', { ...failed, sleep: { ...sleep, tick: true } }))).toBe(true);
+    for (const patch of [
+      { failedOn: null },
+      { status: 'running' },
+      { placement: 'retired' },
+      { hold: 'Wait' },
+      { sleep },
+      { delegation: 'finished' },
+    ] satisfies Partial<Thread>[])
+      expect(canRetry(thread('skip', { ...failed, ...patch }))).toBe(false);
   });
 
   it('shares an in-flight request between bulk restore and individual resume', async () => {

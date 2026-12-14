@@ -216,8 +216,8 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
     remove_captures(core, id)?;
     crate::agent::sweep_tmpdirs(core);
     {
-        let mut archive = core.state.archive.lock();
-        let directory = archive.forget_thread_archive(id);
+        let mut archiver = core.state.archiver.lock();
+        let directory = archiver.forget_thread_archive(id);
         remove_dir(&directory)?;
     }
     crate::modules::on_thread_purged(&core.state.root, id)?;
@@ -228,8 +228,7 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
         crate::store::atomically_conn(&store.conn, "purge_mark", |conn| {
             conn.execute(
                 "DELETE FROM peer_outbox
-                 WHERE json_extract(body,'$.event.from')=?1
-                    OR json_extract(body,'$.recipient')=?1
+                 WHERE json_extract(body,'$.recipient')=?1
                     OR json_extract(body,'$.subscriber')=?1",
                 [id],
             )?;

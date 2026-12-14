@@ -180,23 +180,25 @@ export const PeerMessage = memo(function PeerMessage({
           <span className="tool-subject">{peerExcerpt(peerText(row.shown))}</span>
         </summary>
         {expanded && (
-          <div className="bubble expanded">
-            <div className="user-text markdown">
-              <PeerText row={row} cwd={cwd} openDocument={openDocument} breaks />
+          <>
+            <div className="bubble expanded">
+              <div className="user-text markdown">
+                <PeerText row={row} cwd={cwd} openDocument={openDocument} breaks />
+              </div>
+              {prStatus && <PrStatus text={prStatus} />}
+              {row.items.length > 1 && (
+                <ul className="peer-arrivals">
+                  {row.items.map((item) => (
+                    <li key={item.id}>
+                      {item.peer ? peerKindLabel[item.peer.kind] : 'message'}
+                      {item.peer?.requestId ? ` · request ${item.peer.requestId}` : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
-            {prStatus && <PrStatus text={prStatus} />}
             <MessageAttachments attachments={row.shown.attachments ?? []} fail={fail} />
-            {row.items.length > 1 && (
-              <ul className="peer-arrivals">
-                {row.items.map((item) => (
-                  <li key={item.id}>
-                    {item.peer ? peerKindLabel[item.peer.kind] : 'message'}
-                    {item.peer?.requestId ? ` · request ${item.peer.requestId}` : ''}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+          </>
         )}
       </details>
       {expanded && <MessageMeta item={row.shown} fail={fail} fork={fork} />}

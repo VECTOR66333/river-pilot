@@ -198,6 +198,23 @@ describe('Thread PRs side panel', () => {
     assert.ok(inspectorText.includes('infra/soak-pvc'), inspectorText);
     assert.equal(inspectorText.includes('Detach'), false);
 
+    // A PR link in the chat shows its PR here, opening no browser tab, also once the tab is closed.
+    const chatLink = $('.message.user a.pr-reference[href="https://github.com/acme/app/pull/405"]');
+    const shows405 = async () =>
+      (await $('.thread-prs-inspector').isExisting()) &&
+      (await $('.thread-prs-inspector').getText()).includes(
+        'Superseded async checkpoint prototype',
+      );
+    await chatLink.click();
+    await browser.waitUntil(shows405, { timeoutMsg: 'the PR link did not select #405' });
+    await openView('Changes');
+    await browser.waitUntil(async () => !(await $('.thread-prs-inspector').isDisplayed()));
+    await chatLink.click();
+    await $('.thread-prs-inspector').waitForDisplayed();
+    assert.ok(await shows405(), 'the PR link did not return to #405');
+    assert.equal(await $('.browser-page').isExisting(), false);
+    await infraRow.click();
+
     // Filter to Closed -> shows only #405.
     const findSeg = async (prefix) => {
       for (const btn of await $$('.thread-prs-seg')) {

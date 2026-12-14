@@ -18,6 +18,7 @@ import { openLink } from '../src/openLink';
 import { RecordPane } from '../src/RecordPane';
 import { ThreadPrsPane } from '../src/ThreadPrsPane';
 import { defaultConfig, type Thread } from '../src/types';
+import { openThreadPr } from '../src/workspace';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => ({})) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }));
@@ -676,6 +677,103 @@ describe('ThreadPrsPane', () => {
     ).toBe(true);
   });
 
+  it("shows a chat link's PR over any filter or selection, also while the list loads or never holds it", async () => {
+    let list: (reply: ThreadPrsReply) => void = () => {};
+    const previews = new Map<string, (reply: unknown) => void>();
+    mockedWorkflow.mockImplementation((_tid, operation, input) => {
+      if (operation === 'thread_prs') return new Promise((resolve) => (list = resolve as never));
+      if (operation === 'pr_preview')
+        return new Promise((resolve) => previews.set((input as { url: string }).url, resolve));
+      return Promise.resolve({});
+    });
+    const show = (request?: { url: string; id: number }) =>
+      act(async () =>
+        root.render(
+          <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+            <ThreadPrsPane thread={baseThread} active request={request} fail={vi.fn()} />
+          </DaemonCapabilities>,
+        ),
+      );
+    const card = () => container.querySelector('.thread-prs-inspector')?.textContent;
+    const old = 'https://github.com/acme/app/pull/77';
+
+    // At once, before either read answers.
+    await show({ url: old, id: 1 });
+    expect(card()).toContain('#77');
+    expect(card()).toContain('Checking status…');
+
+    // The list answers without it: still that PR, not the first listed.
+    await act(async () => list(sampleReply()));
+    expect(card()).toContain('#77');
+    await act(async () =>
+      previews.get(old)!({
+        pr: { ...sampleReply().owned[0].pr, url: old, number: 77, title: 'Older than the list' },
+      }),
+    );
+    expect(card()).toContain('Older than the list');
+    expect(card()).toContain('Mentioned in thread · not owned');
+
+    // A listed PR, hidden by the filter the user chose.
+    const filter = [...container.querySelectorAll<HTMLButtonElement>('.thread-prs-seg')];
+    await act(async () => filter.find((el) => el.textContent?.startsWith('Open'))!.click());
+    await show({ url: 'https://github.com/acme/app/pull/412', id: 2 });
+    expect(card()).toContain('#412');
+    const selected = container.querySelector('[role="option"][aria-selected="true"]');
+    expect(selected?.getAttribute('data-pr-url')).toBe('https://github.com/acme/app/pull/412');
+
+    // Another row picked, then the same link again.
+    await act(async () =>
+      container
+        .querySelector<HTMLElement>(
+          '[role="option"][data-pr-url="https://github.com/acme/app/pull/418"]',
+        )!
+        .click(),
+    );
+    expect(card()).toContain('#418');
+    await show({ url: 'https://github.com/acme/app/pull/412', id: 3 });
+    expect(card()).toContain('#412');
+  });
+
+  it("reads a linked PR its list does not hold through the thread's host, and again on Refresh", async () => {
+    const old = 'https://github.com/acme/private/pull/77';
+    let state = 'CLOSED';
+    // Only the host that owns the thread can read the repository.
+    mockedWorkflow.mockImplementation(async (threadId, operation, input) => {
+      if (operation === 'thread_prs') return sampleReply();
+      if (operation !== 'pr_preview' || (input as { url: string }).url !== old) return {};
+      if (threadId !== 't-storage') throw new Error('not found');
+      return {
+        pr: { ...sampleReply().owned[0].pr, url: old, number: 77, title: 'On the host', state },
+        checkedAt: new Date().toISOString(),
+      };
+    });
+    const reads = () =>
+      mockedWorkflow.mock.calls.filter(
+        ([, op, input]) => op === 'pr_preview' && (input as { url: string }).url === old,
+      );
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active request={{ url: old, id: 1 }} fail={vi.fn()} />
+        </DaemonCapabilities>,
+      ),
+    );
+    const card = () => container.querySelector('.thread-prs-inspector')?.textContent;
+    expect(card()).toContain('On the host');
+    expect(card()).toContain('Closed');
+    expect(reads().map(([threadId]) => threadId)).toEqual(['t-storage']);
+
+    state = 'OPEN';
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="Refresh pull request statuses"]')!
+        .click(),
+    );
+    expect(reads()).toHaveLength(2);
+    expect(reads()[1][2]).toMatchObject({ force: true });
+    expect(card()).not.toContain('Closed');
+  });
+
   it('offers PRs in RecordPane Views menu only when daemon advertises thread_prs capability', async () => {
     mockedWorkflow.mockResolvedValue({
       owned: [],
@@ -712,6 +810,9 @@ describe('ThreadPrsPane', () => {
     };
 
     await renderWithCaps([]);
+    // No PRs view to show a chat link's PR in, so the link opens as any other.
+    const pr = { url: 'https://github.com/acme/app/pull/418', threadId: 't-storage' };
+    expect(openThreadPr(pr)).toBe(false);
     expect(
       [...document.querySelectorAll('[role="menuitem"]')].some((el) =>
         el.textContent?.includes('PRs'),
@@ -727,6 +828,38 @@ describe('ThreadPrsPane', () => {
       (el) => el.textContent?.includes('PRs'),
     );
     expect(prsItem).toBeDefined();
+
+    // A chat link's PR opens in the PRs view of its own thread, and of no other.
+    mockedWorkflow.mockImplementation(async (_tid, operation) =>
+      operation === 'thread_prs' ? sampleReply() : {},
+    );
+    await act(async () => {
+      expect(openThreadPr({ ...pr, threadId: 'another' })).toBe(false);
+    });
+    expect(container.querySelector('.thread-prs-pane')).toBeNull();
+    await act(async () => {
+      expect(openThreadPr(pr)).toBe(true);
+    });
+    expect(container.querySelector('.thread-prs-inspector')?.textContent).toContain('#418');
+
+    // Closed and opened again from the menu, the tab no longer shows the link's PR.
+    await act(async () => {
+      openThreadPr({ ...pr, url: 'https://github.com/acme/app/pull/412' });
+    });
+    expect(container.querySelector('.thread-prs-inspector')?.textContent).toContain('#412');
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Close PRs"]')!.click(),
+    );
+    expect(container.querySelector('.thread-prs-pane')).toBeNull();
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Views"]')!.click(),
+    );
+    await act(async () =>
+      [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+        .find((el) => el.textContent?.includes('PRs'))!
+        .click(),
+    );
+    expect(container.querySelector('.thread-prs-inspector')?.textContent).toContain('#418');
   });
 
   it('keeps filter counts consistent, never auto-selects unavailable mentions as hero card, and collapses unavailable rows quietly', async () => {

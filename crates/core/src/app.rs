@@ -39,10 +39,19 @@ pub struct State {
     /// The repository URLs `river-pilot-repo-urls` last sent; the same map is not
     /// resent.
     pub repo_urls_published: Mutex<Option<std::collections::HashMap<String, String>>>,
-    /// The connection the archive sweep, exports, search and pruning read
-    /// on. A read on it ends once the process starts shutting down
-    /// (`end_reads_at_shutdown`).
+    /// The connection search, pruning, edit totals, backfills and replica
+    /// catch-up read on. A read on it ends once the process starts shutting
+    /// down (`end_reads_at_shutdown`).
     pub archive: crate::store_lock::TimedMutex<Store>,
+    /// The connection every archive is written on: the archive sweep
+    /// (`records::archive_changed_shared`) and an export. Rewriting one large
+    /// thread's archive holds it for tens of seconds, which on `archive`
+    /// stalled every read queued behind it, such as a peer's transcript
+    /// read. Writers of a thread's archive, and its removal, take it in
+    /// turn, so no archive is written while it is removed and none is
+    /// published out of order. A read on it ends once the process starts
+    /// shutting down.
+    pub archiver: crate::store_lock::TimedMutex<Store>,
     pub agent: Arc<Agent>,
     pub view: Mutex<View>,
     pub allow_stale_threads: Mutex<HashSet<String>>,
@@ -83,6 +92,8 @@ pub struct State {
     pub refreshing_prs: Mutex<HashSet<String>>,
     /// Model endpoint base URLs a gateway probe is watching (`gateway.rs`).
     pub gateway_probes: Mutex<HashSet<String>>,
+    /// Sent to make every gateway probe ask its server now (`gateway::ask_now`).
+    pub gateway_ask: tokio::sync::watch::Sender<()>,
     pub launch_project: Mutex<Option<Project>>,
     pub launch_threads: Mutex<Option<Vec<String>>>,
     pub startup_error: Mutex<Option<String>>,
@@ -162,6 +173,8 @@ impl State {
         ));
         let mut archive = store.archive_reader()?;
         end_reads_at_shutdown(&mut archive, &agent)?;
+        let mut archiver = store.archive_reader()?;
+        end_reads_at_shutdown(&mut archiver, &agent)?;
         let reader = crate::store_lock::Readers::open(&store, 4)?;
         let accounts = crate::providers::Accounts::default();
         #[cfg(river_pilot_chatgpt_sign_in)]
@@ -211,6 +224,7 @@ impl State {
             needs_published: Mutex::new(None),
             repo_urls_published: Mutex::new(None),
             archive: crate::store_lock::TimedMutex::forbidding_spawns(archive),
+            archiver: crate::store_lock::TimedMutex::forbidding_spawns(archiver),
             agent,
             worktree_timeout: config.worktree_timeout,
             view: Mutex::new(View {
@@ -230,6 +244,7 @@ impl State {
             version: install.version,
             refreshing_prs: Mutex::new(HashSet::new()),
             gateway_probes: Mutex::new(HashSet::new()),
+            gateway_ask: tokio::sync::watch::Sender::new(()),
             launch_project: Mutex::new(None),
             launch_threads: Mutex::new(None),
             startup_error: Mutex::new(startup_error),
@@ -286,7 +301,7 @@ const SHUTDOWN_CHECK_STEPS: std::ffi::c_int = 1_000;
 /// `agent` is shutting down, whether it was under way then or starts later;
 /// a read too short to reach a check finishes. A daemon's stop waits
 /// for its blocking work, and the archive sweep reads a whole thread on
-/// this connection: on a large multi-gigabyte store with a cold page cache,
+/// its connection: on a large multi-gigabyte store with a cold page cache,
 /// one thread's read can take tens of seconds, and the stop would wait for all of
 /// it. The connection only reads, so an interrupted read loses nothing: the
 /// next start's first sweep archives what this one did not.
@@ -854,7 +869,7 @@ pub fn start(core: &Core) {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let core = archiver.clone();
             let written = tokio::task::spawn_blocking(move || {
-                crate::records::archive_changed_shared(&core.state.archive, &|| {
+                crate::records::archive_changed_shared(&core.state.archiver, &|| {
                     core.state.agent.shutting_down()
                 })
             })
@@ -940,20 +955,14 @@ pub fn start(core: &Core) {
             let refresh_threads = async {
                 match ids {
                     Ok(ids) => {
-                        let results = futures_util::future::join_all(ids.into_iter().map(|id| {
-                            let handle = &handle;
-                            async move {
-                                crate::workflow::execute(
-                                    handle,
-                                    &id,
-                                    "refresh_prs",
-                                    json!({"automatic":true}),
-                                    false,
-                                )
-                                .await
-                            }
-                        }))
-                        .await;
+                        let results =
+                            futures_util::future::join_all(ids.into_iter().map(|id| {
+                                let handle = &handle;
+                                async move {
+                                    crate::workflow::refresh_prs_in_background(handle, &id).await
+                                }
+                            }))
+                            .await;
                         for result in results {
                             if let Err(error) = result {
                                 error!(%error, "refreshing background PR status");

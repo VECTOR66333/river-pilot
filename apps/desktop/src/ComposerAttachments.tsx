@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useContext } from 'react';
 import { isPicture, localPreview, pathReference } from './attachmentPreviews';
+import type { AttachmentFilePreview } from './filePreviews';
 import { FileHost, Files } from './hooks';
 import { ImagePreview } from './ImagePreview';
 import { FileCard } from './MessageAttachments';
@@ -13,6 +14,8 @@ export interface Upload {
   mediaType: string;
   /** The picture as a data: URL, once it has been read. */
   preview?: string;
+  /** Bounded preview of a non-picture file while uploading. */
+  filePreview?: AttachmentFilePreview;
 }
 
 /**
@@ -103,7 +106,10 @@ export function ComposerAttachments({
               {upload.preview && <img src={upload.preview} alt={upload.name} />}
             </span>
           ) : (
-            <FileCard attachment={{ path: '', name: upload.name, mediaType: upload.mediaType }} />
+            <FileCard
+              attachment={{ path: '', name: upload.name, mediaType: upload.mediaType }}
+              previewOverride={upload.filePreview}
+            />
           )}
           <span className="attachment-progress" aria-hidden="true" />
         </li>

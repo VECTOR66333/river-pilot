@@ -3800,6 +3800,24 @@ fn the_closable_verdict_matches_what_closing_does() -> Result<()> {
 }
 
 #[test]
+fn a_new_thread_whose_workspace_refresh_saw_another_branch_still_closes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    store.patch(json!({"id":id,"title":"New thread","untitled":true}))?;
+    store.journal(
+        &id,
+        "git",
+        "Git: feature at 0123abc",
+        json!({"branch":"feature","head":"0123abc"}),
+    )?;
+    assert!(store.view(&store.thread(&id)?)?.closable);
+    assert!(store.delete_empty_thread(&id)?.is_some());
+    assert!(store.thread(&id).is_err());
+    Ok(())
+}
+
+#[test]
 fn the_closable_verdict_reads_only_the_candidates_references() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;

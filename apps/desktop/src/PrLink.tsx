@@ -21,10 +21,17 @@ import { ExternalBrowserIcon } from './LinkHoverBar';
 import { placeAbove } from './placement';
 import { report } from './report';
 import { prMergeTokens } from './prMergeTokens';
-import { refreshPrPreview, usePrPreview, watchPrPreview, type PrPreview } from './prPreviews';
+import {
+  refreshPrPreview,
+  usePrPreview,
+  watchPrPreview,
+  wholePullRequestUrl,
+  type PrPreview,
+} from './prPreviews';
 import { pullRequestStatus } from './ThreadPullRequests';
 import { THREAD_TOOLTIP_DELAY_MS } from './ThreadTooltip';
 import type { PullRequest } from './types';
+import { openThreadPr } from './workspace';
 
 /**
  * A link to a pull request. A dot after its text shows the PR's status in the colors of the
@@ -145,7 +152,11 @@ export function PrLink({
             void copyLinkUrl(url, anchor.current).catch((err) => void report(err, threadId));
             return;
           }
-          open(href, { externalBrowser: isExternalBrowserClick(event.nativeEvent) });
+          const externalBrowser = isExternalBrowserClick(event.nativeEvent);
+          const whole = wholePullRequestUrl(href);
+          if (!externalBrowser && whole && threadId && openThreadPr({ url: whole, threadId }))
+            return;
+          open(href, { externalBrowser });
         }}
         onContextMenu={(event) => {
           if (isContextMenuOnSpanningLinkSelection(event.currentTarget, event)) return;

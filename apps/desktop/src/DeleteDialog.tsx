@@ -4,12 +4,16 @@ import { useOwnerSupports } from './HostChip';
 import { useEscape } from './hooks';
 import type { Thread } from './types';
 
-/** Whether the user may be offered Delete on `thread`: a retired top-level thread whose owner runs `delete_thread`. */
+/**
+ * Whether the user may be offered Delete on `thread`: a top-level thread, in
+ * any placement, whose owner runs `delete_thread`. The owner stops a running
+ * thread before deleting it.
+ */
 export function deletable(
-  thread: Pick<Thread, 'placement' | 'parent' | 'deleted'>,
+  thread: Pick<Thread, 'parent' | 'deleted'>,
   ownerSupports: boolean,
 ): boolean {
-  return ownerSupports && thread.placement === 'retired' && !thread.parent && !thread.deleted;
+  return ownerSupports && !thread.parent && !thread.deleted;
 }
 
 /** The "Delete…" menu item, shown only where `deletable` allows it. */
@@ -17,7 +21,7 @@ export function DeleteMenuItem({
   thread,
   request,
 }: {
-  thread: Pick<Thread, 'id' | 'host' | 'placement' | 'parent' | 'deleted'>;
+  thread: Pick<Thread, 'id' | 'host' | 'parent' | 'deleted'>;
   request(id: string): void;
 }) {
   const supported = useOwnerSupports(thread.host, 'delete_thread');

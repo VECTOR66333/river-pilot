@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { URL } from 'node:url';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
@@ -78,5 +79,47 @@ describe('Model gateway outage', () => {
     );
     assert.ok(attempts.length >= 2);
     assert.ok(attempts.every((retry) => retry.unreachableSince === attempts[0].unreachableSince));
+  });
+
+  it('retries a turn whose retry window ran out, at once, from its error', async () => {
+    // A window of about a second, so the turn fails while the outage goes on.
+    await invoke('act', {
+      action: { action: 'set_config', patch: { harness: { connectRetryMinutes: 0.02 } } },
+    });
+    const id = randomUUID();
+    await invoke('workflow', {
+      threadId: id,
+      operation: 'create',
+      input: { title: 'Retry after an outage', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+    });
+    await $(`[data-thread="${id}"] .thread-select`).click();
+    const model = process.env.RIVER_PILOT_TEST_MODEL_URL;
+    await fetch(new URL('/test/outage?seconds=8', model), {
+      method: 'POST',
+      signal: globalThis.AbortSignal.timeout(3000),
+    });
+    await $('[aria-label="Message"]').setValue('gateway outage fixture');
+    await $('[aria-label="Send"]').click();
+    const retry = $('.message.error .retry-turn');
+    await retry.waitForDisplayed({ timeout: 20_000 });
+    assert.equal((await thread(id)).failedOn.kind, 'gateway');
+    await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, 'retry-turn.png'));
+    await browser.waitUntil(
+      () =>
+        fetch(new URL('/test/next-message', model)).then(
+          () => true,
+          () => false,
+        ),
+      { timeout: 20_000, timeoutMsg: 'The model gateway did not come back' },
+    );
+    // River Pilot's own probe first asks a minute after the failure.
+    await retry.click();
+    await browser.waitUntil(async () => (await thread(id)).status === 'idle', { timeout: 30_000 });
+    await retry.waitForExist({ reverse: true });
+    assert.ok(
+      (await readTranscript(invoke, id)).some(
+        (item) => item.kind === 'assistant' && item.text.includes('Agent completed'),
+      ),
+    );
   });
 });

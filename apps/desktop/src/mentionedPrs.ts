@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { isLinkError, workflow } from './api';
+import { PR_PREVIEW_REFRESH_MS, SETTLED_PR_PREVIEW_REFRESH_MS } from './prPreviews';
 import { errorText, report } from './report';
 import { watchRows } from './rows';
 import type { PullRequest } from './types';
@@ -381,6 +382,83 @@ interface PreviewResponse {
   checkedAt?: string;
 }
 
+/** What a thread's own host last read of a PR a link asked for that the thread's list does not hold. */
+export interface LinkedPr {
+  pr?: MentionedPullRequest;
+  /** Why the read returned an older observation, such as a low GitHub quota. */
+  note?: string;
+  /** The latest read could not show the PR; details stay in debug logs. */
+  unavailable?: boolean;
+}
+
+interface LinkedRead {
+  shown: LinkedPr;
+  /** When the latest read finished; 0 before the first. */
+  readAt: number;
+  /** The read under way, whose answer alone counts; a forced one replaces an ordinary one. */
+  reading?: symbol;
+}
+
+const NO_LINKED_PR: LinkedPr = {};
+const KEPT_LINKED_PRS = 50;
+/** Per `(threadId, url)`, as `knownNotPr`: hosts differ in which repositories they can read. */
+const linkedPrs = new Map<string, LinkedRead>();
+
+/**
+ * Reads `url` for `threadId` through the host that owns the thread, as its list's rows are, unless
+ * the last read is current. `force`, the user's own refresh, reads it whatever was read before.
+ */
+export function refreshLinkedPr(threadId: string, url: string, force = false) {
+  const key = threadUrlKey(threadId, url);
+  const last = linkedPrs.get(key);
+  if (!force && last) {
+    const state = last.shown.unavailable ? undefined : last.shown.pr?.state;
+    const interval =
+      state && state !== 'OPEN' ? SETTLED_PR_PREVIEW_REFRESH_MS : PR_PREVIEW_REFRESH_MS;
+    if (last.reading || (last.readAt && Date.now() - last.readAt < interval)) return;
+  }
+  const reading = Symbol();
+  const put = (next: LinkedRead) => {
+    linkedPrs.delete(key);
+    linkedPrs.set(key, next);
+    for (const oldest of [...linkedPrs.keys()].slice(0, linkedPrs.size - KEPT_LINKED_PRS))
+      linkedPrs.delete(oldest);
+    notify();
+  };
+  put({ shown: last?.shown ?? NO_LINKED_PR, readAt: last?.readAt ?? 0, reading });
+  const settle = (shown: LinkedPr, readAt: number) => {
+    if (linkedPrs.get(key)?.reading === reading) put({ shown, readAt });
+  };
+  workflow<PreviewResponse>(threadId, 'pr_preview', { url, force, classifyNotPr: true }).then(
+    (reply) => {
+      if (!reply.pr) return settle({ unavailable: true }, Date.now());
+      const lastCheckedAt = reply.checkedAt ?? new Date().toISOString();
+      settle(
+        {
+          pr: { ...reply.pr, threadId: '', lastCheckedAt, error: null },
+          note: reply.note ?? undefined,
+        },
+        Date.now(),
+      );
+    },
+    (error: unknown) => {
+      const shown = linkedPrs.get(key)?.shown ?? NO_LINKED_PR;
+      // A dead link to the daemon is the host chip's to show; the next refresh tries again.
+      if (isLinkError(error)) return settle(shown, 0);
+      console.debug('[thread-prs] pr_preview failed for', url, errorText(error));
+      settle({ ...shown, unavailable: true }, Date.now());
+    },
+  );
+}
+
+/** What `refreshLinkedPr` last read of `url` for `threadId`; empty without a `url`. */
+export function useLinkedPr(threadId: string, url: string | undefined): LinkedPr {
+  return useSyncExternalStore(
+    subscribe,
+    () => (url && linkedPrs.get(threadUrlKey(threadId, url))?.shown) || NO_LINKED_PR,
+  );
+}
+
 /**
  * Lazily hydrates the given mentioned PR URLs (typically the rows currently visible on screen)
  * with bounded concurrency. Skips already-merged PRs on forced refresh since merged PRs are immutable.
@@ -676,6 +754,7 @@ export function clearThreadPrsForTest() {
   pendingReads.clear();
   hydratingUrls.clear();
   knownNotPr.clear();
+  linkedPrs.clear();
   lastAutoRefill.clear();
   lastListed.clear();
 }

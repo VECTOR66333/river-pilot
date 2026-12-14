@@ -52,6 +52,35 @@ pub struct ImageDocument {
     pub url: String,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttachmentPreview {
+    Image {
+        path: String,
+        url: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+    },
+    Text {
+        path: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+    },
+    Binary {
+        path: String,
+        size: u64,
+    },
+}
+
+impl AttachmentPreview {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Image { path, .. } | Self::Text { path, .. } | Self::Binary { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Preview {
@@ -519,6 +548,396 @@ fn image(path: &Path) -> Result<ImageDocument> {
         path: path.to_str().context("Image path is not UTF-8")?.to_owned(),
         url: format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
     })
+}
+
+const ATTACHMENT_PREVIEW_HEAD: usize = 8192;
+const ATTACHMENT_PREVIEW_MAX_LINES: usize = 20;
+const ATTACHMENT_PREVIEW_MAX_LINE_CHARS: usize = 120;
+
+pub async fn read_attachment_preview(path: String, cwd: String) -> Result<AttachmentPreview> {
+    let requested = format!("attachment preview {path:?} from {cwd:?}");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            attachment_preview_local(&resolve_attachment_or_path(&path, &cwd)?)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("Attachment preview task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+pub async fn read_attachment_preview_resolved(path: PathBuf) -> Result<AttachmentPreview> {
+    let requested = format!("attachment preview {}", path.display());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || attachment_preview_nofollow(&path)),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("Attachment preview task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+pub async fn read_attachment_preview_anchored(
+    root_dir: std::fs::File,
+    relative: PathBuf,
+    resolved: PathBuf,
+) -> Result<AttachmentPreview> {
+    let requested = format!("attachment preview {}", resolved.display());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            attachment_preview_anchored(&root_dir, &relative, &resolved)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("Attachment preview task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+fn resolve_attachment_or_path(path: &str, cwd: &str) -> Result<PathBuf> {
+    let mapped = crate::snapshot::current_attachment_path(path);
+    let mapped_path = Path::new(&mapped);
+    if mapped != path && mapped_path.exists() {
+        return canonicalize_document(mapped_path);
+    }
+    resolve(path, cwd)
+}
+
+fn attachment_preview_local(path: &Path) -> Result<AttachmentPreview> {
+    let metadata = fs_err::metadata(path)?;
+    if !metadata.is_file() {
+        bail!("Attachment is not a regular file: {}", path.display());
+    }
+    let file = fs_err::File::open(path)?;
+    attachment_preview_from_open_file(file.into(), metadata, path)
+}
+
+fn attachment_preview_nofollow(path: &Path) -> Result<AttachmentPreview> {
+    let (file, metadata) = open_canonical_regular(path, "Attachment")?;
+    attachment_preview_from_open_file(file, metadata, path)
+}
+
+fn attachment_preview_anchored(
+    root_dir: &std::fs::File,
+    relative: &Path,
+    display_path: &Path,
+) -> Result<AttachmentPreview> {
+    let (file, metadata) = open_regular_anchored(root_dir, relative, display_path, "Attachment")?;
+    attachment_preview_from_open_file(file, metadata, display_path)
+}
+
+fn attachment_preview_from_open_file(
+    file: std::fs::File,
+    metadata: std::fs::Metadata,
+    path: &Path,
+) -> Result<AttachmentPreview> {
+    let size = metadata.len();
+    let path_str = path
+        .to_str()
+        .context("Attachment path is not UTF-8")?
+        .to_owned();
+    let head_cap = ATTACHMENT_PREVIEW_HEAD.min(size as usize);
+    let mut head = Vec::with_capacity(head_cap);
+    (&file)
+        .take(ATTACHMENT_PREVIEW_HEAD as u64)
+        .read_to_end(&mut head)
+        .with_context(|| format!("reading attachment preview {}", path.display()))?;
+
+    if head.starts_with(b"%PDF-") {
+        #[cfg(target_os = "macos")]
+        if size <= MAX_IMAGE_BYTES as u64 {
+            let mut bytes = head;
+            if bytes.len() < size as usize {
+                let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
+                (&file)
+                    .take(remaining)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("reading PDF {}", path.display()))?;
+            }
+            if bytes.len() <= MAX_IMAGE_BYTES
+                && let Some(png) = macos_pdf::render_first_page_png(&bytes)
+            {
+                return Ok(AttachmentPreview::Image {
+                    path: path_str,
+                    url: format!("data:image/png;base64,{}", STANDARD.encode(&png)),
+                    size: Some(size),
+                });
+            }
+        }
+        return Ok(AttachmentPreview::Binary {
+            path: path_str,
+            size,
+        });
+    }
+
+    if let Some(snippet) = extract_text_snippet(&head) {
+        return Ok(AttachmentPreview::Text {
+            path: path_str,
+            text: snippet,
+            size: Some(size),
+        });
+    }
+
+    Ok(AttachmentPreview::Binary {
+        path: path_str,
+        size,
+    })
+}
+
+fn extract_text_snippet(head: &[u8]) -> Option<String> {
+    if head.contains(&0) {
+        return None;
+    }
+    let trimmed = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let text = match std::str::from_utf8(trimmed) {
+        Ok(valid) => valid,
+        Err(err) if err.error_len().is_none() && head.len() == ATTACHMENT_PREVIEW_HEAD => {
+            std::str::from_utf8(&trimmed[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let mut total_chars = 0usize;
+    let mut control_chars = 0usize;
+    for ch in text.chars() {
+        total_chars += 1;
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\x0c') {
+            control_chars += 1;
+        }
+    }
+    if total_chars > 0 && control_chars * 50 > total_chars {
+        return None;
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::with_capacity(ATTACHMENT_PREVIEW_MAX_LINES);
+    let mut started = false;
+    let mut prev_blank = false;
+    for raw_line in normalized.lines() {
+        let blank = raw_line.trim().is_empty();
+        if !started && blank {
+            continue;
+        }
+        started = true;
+        if blank && prev_blank {
+            continue;
+        }
+        prev_blank = blank;
+        let truncated: String = raw_line
+            .chars()
+            .take(ATTACHMENT_PREVIEW_MAX_LINE_CHARS)
+            .collect();
+        out.push(truncated);
+        if out.len() == ATTACHMENT_PREVIEW_MAX_LINES {
+            break;
+        }
+    }
+    while out.last().is_some_and(|line| line.trim().is_empty()) {
+        out.pop();
+    }
+    Some(out.join("\n"))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_pdf {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use image::ImageEncoder as _;
+    use image::codecs::png::PngEncoder;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGAffineTransform {
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        tx: f64,
+        ty: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>,
+        ) -> *mut c_void;
+        fn CGDataProviderRelease(provider: *mut c_void);
+        fn CGPDFDocumentCreateWithProvider(provider: *mut c_void) -> *mut c_void;
+        fn CGPDFDocumentRelease(document: *mut c_void);
+        fn CGPDFDocumentIsUnlocked(document: *mut c_void) -> bool;
+        fn CGPDFDocumentGetNumberOfPages(document: *mut c_void) -> usize;
+        fn CGPDFDocumentGetPage(document: *mut c_void, page_number: usize) -> *mut c_void;
+        fn CGPDFPageGetBoxRect(page: *mut c_void, box_type: i32) -> CGRect;
+        fn CGPDFPageGetRotationAngle(page: *mut c_void) -> i32;
+        fn CGPDFPageGetDrawingTransform(
+            page: *mut c_void,
+            box_type: i32,
+            rect: CGRect,
+            rotate: i32,
+            preserve_aspect_ratio: bool,
+        ) -> CGAffineTransform;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextRelease(c: *mut c_void);
+        fn CGContextSetInterpolationQuality(c: *mut c_void, quality: i32);
+        fn CGContextConcatCTM(c: *mut c_void, transform: CGAffineTransform);
+        fn CGContextDrawPDFPage(c: *mut c_void, page: *mut c_void);
+    }
+
+    const MEDIA_BOX: i32 = 0;
+    const CROP_BOX: i32 = 1;
+    const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const INTERPOLATION_HIGH: i32 = 3;
+    const TARGET_WIDTH: usize = 320;
+    const MAX_HEIGHT: usize = 460;
+
+    pub(super) fn render_first_page_png(bytes: &[u8]) -> Option<Vec<u8>> {
+        if bytes.is_empty() {
+            return None;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `bytes` outlives `provider` and `document`, both of which
+            // are released before this closure returns.
+            unsafe {
+                let provider = CGDataProviderCreateWithData(
+                    ptr::null_mut(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    None,
+                );
+                if provider.is_null() {
+                    return None;
+                }
+                let document = CGPDFDocumentCreateWithProvider(provider);
+                CGDataProviderRelease(provider);
+                if document.is_null() {
+                    return None;
+                }
+                let rendered = render_document_page_one(document);
+                CGPDFDocumentRelease(document);
+                rendered
+            }
+        })
+    }
+
+    unsafe fn render_document_page_one(document: *mut c_void) -> Option<Vec<u8>> {
+        // SAFETY: `document` is a valid `CGPDFDocumentRef` owned by the caller.
+        unsafe {
+            if !CGPDFDocumentIsUnlocked(document) || CGPDFDocumentGetNumberOfPages(document) == 0 {
+                return None;
+            }
+            let page = CGPDFDocumentGetPage(document, 1);
+            if page.is_null() {
+                return None;
+            }
+            let crop = CGPDFPageGetBoxRect(page, CROP_BOX);
+            let (box_type, rect) = if crop.size.width > 1.0 && crop.size.height > 1.0 {
+                (CROP_BOX, crop)
+            } else {
+                (MEDIA_BOX, CGPDFPageGetBoxRect(page, MEDIA_BOX))
+            };
+            if !rect.size.width.is_finite()
+                || !rect.size.height.is_finite()
+                || rect.size.width <= 1.0
+                || rect.size.height <= 1.0
+            {
+                return None;
+            }
+            let rotation = CGPDFPageGetRotationAngle(page).rem_euclid(360);
+            let (page_w, page_h) = if rotation == 90 || rotation == 270 {
+                (rect.size.height, rect.size.width)
+            } else {
+                (rect.size.width, rect.size.height)
+            };
+            let width = TARGET_WIDTH;
+            let full_h = (width as f64 * page_h / page_w).round().max(1.0);
+            let height = (full_h.min(MAX_HEIGHT as f64) as usize).max(1);
+            let mut rgba = vec![255u8; width * height * 4];
+            let space = CGColorSpaceCreateDeviceRGB();
+            if space.is_null() {
+                return None;
+            }
+            let context = CGBitmapContextCreate(
+                rgba.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width * 4,
+                space,
+                ALPHA_PREMULTIPLIED_LAST,
+            );
+            CGColorSpaceRelease(space);
+            if context.is_null() {
+                return None;
+            }
+            CGContextSetInterpolationQuality(context, INTERPOLATION_HIGH);
+            let draw_rect = CGRect {
+                origin: CGPoint {
+                    x: 0.0,
+                    y: (height as f64) - full_h,
+                },
+                size: CGSize {
+                    width: width as f64,
+                    height: full_h,
+                },
+            };
+            let transform = CGPDFPageGetDrawingTransform(page, box_type, draw_rect, 0, true);
+            CGContextConcatCTM(context, transform);
+            CGContextDrawPDFPage(context, page);
+            CGContextRelease(context);
+
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for pixel in rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&pixel[..3]);
+            }
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(
+                    &rgb,
+                    width as u32,
+                    height as u32,
+                    image::ExtendedColorType::Rgb8,
+                )
+                .ok()?;
+            Some(png)
+        }
+    }
 }
 
 /// The type of the image `bytes` begins, if it is one a preview shows. Raster

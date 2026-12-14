@@ -1297,11 +1297,14 @@ where
             }
             RequestError::Unreachable { message, base_url } => {
                 let outage = unreachable.get_or_insert_with(|| Unreachable {
-                    base_url,
+                    base_url: String::new(),
                     since: SystemTime::now(),
                     started: Instant::now(),
                     attempts: 0,
                 });
+                // The sign-in server and the model endpoint share one window;
+                // recovery waits for whichever is down as it ends.
+                outage.base_url = base_url;
                 outage.attempts += 1;
                 let elapsed = outage.started.elapsed();
                 if elapsed >= policy.unreachable_window {
@@ -3348,6 +3351,251 @@ mod tests {
             assert_eq!(retry.unreachable_since, Some(since));
             assert!(retry.delay <= MAX_BACKOFF);
         }
+    }
+
+    /// A signed-in account whose sign-in server fails its first `fails`
+    /// renewals with `error`.
+    struct FailingSignIn {
+        fails: usize,
+        asked: AtomicUsize,
+        error: fn() -> anyhow::Error,
+    }
+
+    impl SessionAuth for FailingSignIn {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> crate::tools::BoxFuture<'a, Result<crate::SessionCredentials>> {
+            let failed = self.asked.fetch_add(1, Ordering::SeqCst) < self.fails;
+            Box::pin(async move {
+                if failed {
+                    return Err((self.error)());
+                }
+                Ok(crate::SessionCredentials {
+                    access_token: "renewed".into(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+
+    fn sign_in_out_of_reach() -> anyhow::Error {
+        crate::CredentialError::Unreachable {
+            message: "Could not reach Acme.".into(),
+            url: "https://auth.acme.test".into(),
+        }
+        .into()
+    }
+
+    /// A turn whose sign-in fails `fails` times, against a model endpoint
+    /// that answers all along: its result, its retries, how often the
+    /// sign-in was asked, and how many requests the endpoint got.
+    async fn run_signed_in(
+        fails: usize,
+        error: fn() -> anyhow::Error,
+        window: Duration,
+    ) -> (Result<Completion>, Vec<Retry>, usize, usize) {
+        let (mut endpoint, served, outage) = outage_server(Duration::ZERO).await;
+        // A session goes only to a loopback server or over HTTPS.
+        endpoint.base_url = endpoint.base_url.replace("outage.test", "localhost");
+        endpoint.credential = Credential::Session("acme".into());
+        let session = Arc::new(FailingSignIn {
+            fails,
+            asked: AtomicUsize::new(0),
+            error,
+        });
+        let client = outage
+            .client(
+                endpoint,
+                RetryPolicy {
+                    base_delay: Duration::from_millis(20),
+                    unreachable_window: window,
+                    ..RetryPolicy::default()
+                },
+            )
+            .with_session(Some(session.clone()));
+        let (result, retries) = run(&client, &request()).await;
+        let asked = session.asked.load(Ordering::SeqCst);
+        (result, retries, asked, served.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_server_out_of_reach_is_waited_out_like_the_endpoint() {
+        // More failures than the attempts an answered failure gets.
+        let (result, retries, asked, served) =
+            run_signed_in(5, sign_in_out_of_reach, Duration::from_secs(30)).await;
+        result.unwrap();
+        assert_eq!((retries.len(), asked, served), (5, 6, 1));
+        assert!(
+            retries
+                .iter()
+                .all(|retry| retry.unreachable_since.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_outage_names_the_sign_in_server_after_the_window() {
+        let (result, _, _, served) =
+            run_signed_in(usize::MAX, sign_in_out_of_reach, Duration::from_millis(200)).await;
+        let error = result.unwrap_err();
+        let Some(RequestError::Exhausted {
+            outage: Some(outage),
+            ..
+        }) = error.downcast_ref::<RequestError>()
+        else {
+            panic!("{error:#}");
+        };
+        assert_eq!(outage.base_url, "https://auth.acme.test");
+        assert_eq!(served, 0);
+    }
+
+    #[tokio::test]
+    async fn an_outage_names_the_server_that_is_down_as_the_window_ends() {
+        let (mut endpoint, served, outage) = outage_server(Duration::from_secs(30)).await;
+        endpoint.base_url = endpoint.base_url.replace("outage.test", "localhost");
+        endpoint.credential = Credential::Session("acme".into());
+        let model = endpoint.base_url.clone();
+        let client = outage
+            .client(
+                endpoint,
+                RetryPolicy {
+                    base_delay: Duration::from_millis(20),
+                    unreachable_window: Duration::from_millis(600),
+                    ..RetryPolicy::default()
+                },
+            )
+            .with_session(Some(Arc::new(FailingSignIn {
+                fails: 2,
+                asked: AtomicUsize::new(0),
+                error: sign_in_out_of_reach,
+            })));
+        let started = Instant::now();
+        let (result, retries) = run(&client, &request()).await;
+        let error = result.unwrap_err();
+        let Some(RequestError::Exhausted {
+            outage: Some(outage),
+            ..
+        }) = error.downcast_ref::<RequestError>()
+        else {
+            panic!("{error:#}");
+        };
+        assert_eq!(outage.base_url, model);
+        // One window and one start, whichever server was down.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            retries
+                .iter()
+                .all(|retry| retry.unreachable_since == Some(outage.since))
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_server_that_answers_without_a_token_spends_the_answered_attempts() {
+        let (result, retries, asked, served) = run_signed_in(
+            usize::MAX,
+            || {
+                crate::CredentialError::Unavailable {
+                    message: "Acme could not issue a token right now (HTTP 503).".into(),
+                }
+                .into()
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<RequestError>(),
+                Some(RequestError::Exhausted { outage: None, .. })
+            ),
+            "{error:#}"
+        );
+        assert_eq!((retries.len(), asked, served), (3, 4, 0));
+    }
+
+    /// The renewal after the endpoint rejects a token is waited out too.
+    #[tokio::test]
+    async fn an_outage_while_renewing_a_rejected_token_is_waited_out() {
+        struct Rejected(AtomicUsize);
+        impl SessionAuth for Rejected {
+            fn credentials<'a>(
+                &'a self,
+                rejected: Option<&'a str>,
+            ) -> crate::tools::BoxFuture<'a, Result<crate::SessionCredentials>> {
+                Box::pin(async move {
+                    let token = match rejected {
+                        None => "stale",
+                        Some(_) if self.0.fetch_add(1, Ordering::SeqCst) == 0 => {
+                            return Err(sign_in_out_of_reach());
+                        }
+                        Some(_) => "fresh",
+                    };
+                    Ok(crate::SessionCredentials {
+                        access_token: token.into(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let response = if String::from_utf8_lossy(&request).contains("Bearer fresh") {
+                    let body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":1}}}\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}/v1"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Session("acme".into()),
+            },
+            RetryPolicy {
+                base_delay: Duration::from_millis(20),
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap()
+        .with_session(Some(Arc::new(Rejected(AtomicUsize::new(0)))));
+        let (result, retries) = run(&client, &request()).await;
+        result.unwrap();
+        assert_eq!(retries.len(), 1);
+        assert!(retries[0].unreachable_since.is_some());
+        assert!(retries[0].reason.contains("Could not reach Acme."));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_ended_fails_at_once() {
+        let (result, retries, asked, _) = run_signed_in(
+            usize::MAX,
+            || anyhow::anyhow!("Sign in to Acme again."),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "Sign in to Acme again.");
+        assert_eq!((retries.len(), asked), (0, 1));
     }
 
     #[tokio::test]

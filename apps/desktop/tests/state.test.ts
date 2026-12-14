@@ -12,6 +12,7 @@ import {
   isRepeated,
   isLocalAction,
   loadDeferred,
+  newlyUnconfirmed,
   reapplyPending,
   receiveAnswer,
   receiveRow,
@@ -25,6 +26,7 @@ import {
   sendsCommand,
   settleWithoutHubRev,
   showingHost,
+  unansweredThreads,
   unconfirmedThreads,
   writtenRev,
 } from '../src/state';
@@ -706,6 +708,25 @@ describe('local-first intents', () => {
     const queued: Intent = { ...renaming('queued', 1, 'C'), threadId: 'b' };
     expect(unconfirmedThreads([sent, queued], 31_000)).toEqual(new Set(['a']));
     expect(unconfirmedThreads([sent, queued], 999), 'sent under 30 s ago').toEqual(new Set());
+  });
+
+  it('announces only an edit its host has not answered, and each once', () => {
+    const unanswered: Intent = { ...renaming('unanswered', 0, 'B'), sentAt: 1_000 };
+    const answered: Intent = { ...renaming('answered', 1, 'C'), sentAt: 1_000, rev: 7 };
+    expect(newlyUnconfirmed([unanswered, answered], 31_000, new Set())).toEqual([unanswered]);
+    expect(newlyUnconfirmed([unanswered], 31_000, new Set(['unanswered']))).toEqual([]);
+  });
+
+  it('tells an unanswered edit from one answered and waiting for its row', () => {
+    const unanswered: Intent = { ...renaming('unanswered', 0, 'B'), sentAt: 1_000 };
+    const answered: Intent = {
+      ...renaming('answered', 1, 'C'),
+      threadId: 'b',
+      sentAt: 1_000,
+      rev: 7,
+    };
+    expect(unconfirmedThreads([unanswered, answered], 31_000)).toEqual(new Set(['a', 'b']));
+    expect(unansweredThreads([unanswered, answered], 31_000)).toEqual(new Set(['a']));
   });
 
   it('sends a value edit again after a refused repeat, never a move or persistence', () => {

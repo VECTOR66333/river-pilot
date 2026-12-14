@@ -305,6 +305,42 @@ export function delegatedCounts(branch: ThreadBranch): {
   return { working, ready, blocked };
 }
 
+/**
+ * The threads a drop position counts among, as the host holds them: those
+ * `shown`, and those the window hides while their close is on the way
+ * (`hideClosing`), which the host still orders until it deletes them.
+ */
+export function dropThreads(
+  shown: readonly Thread[],
+  hidden: Iterable<Thread | undefined>,
+): Thread[] {
+  const ids = new Set(shown.map((thread) => thread.id));
+  const extra = [...hidden].filter(
+    (thread): thread is Thread => thread !== undefined && !ids.has(thread.id),
+  );
+  if (!extra.length) return [...shown];
+  return [...shown, ...extra].sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+}
+
+/**
+ * The threads of `closing` its host still orders: each whose close has not
+ * been answered yet (`closed` lacks it), and each that another host owns,
+ * whose replica this host keeps until that host's delete replicates.
+ */
+export function orderedWhileClosing(
+  closing: Iterable<string>,
+  closed: ReadonlySet<string>,
+  held: ReadonlyMap<string, Thread>,
+  local: (thread: Thread) => boolean,
+): Thread[] {
+  return [...closing]
+    .map((id) => held.get(id))
+    .filter(
+      (thread): thread is Thread =>
+        thread !== undefined && !(closed.has(thread.id) && local(thread)),
+    );
+}
+
 export function familyDropPosition(
   threads: Thread[],
   moving: ThreadBranch,

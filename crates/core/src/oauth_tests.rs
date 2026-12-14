@@ -571,6 +571,56 @@ async fn a_refused_refresh_ends_the_session_and_an_outage_does_not() {
     assert!(session.status().ready);
 }
 
+/// Offline, the turn waiting on a renewal is retried until the sign-in
+/// server answers (`CredentialError`), whichever of its URLs was asked.
+#[tokio::test]
+async fn a_sign_in_server_out_of_reach_is_an_outage_of_that_server() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = signed_in(&server, &root).await;
+    let gone = "http://127.0.0.1:1";
+    let reason = |error: anyhow::Error| error.downcast::<CredentialError>().unwrap();
+
+    // The token endpoint, from metadata read while the server answered.
+    session
+        .0
+        .metadata
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .2
+        .token_endpoint = format!("{gone}/token");
+    let error = reason(session.credentials(Some("access-1")).await.unwrap_err());
+    assert!(
+        matches!(&error, CredentialError::Unreachable { url, .. } if url == gone),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Could not reach Test Service. Check your connection and try again."
+    );
+
+    // The metadata itself.
+    *session.0.metadata.lock().await = None;
+    session.0.inner.lock().credentials.as_mut().unwrap().issuer = format!("{gone}/tenant");
+    let error = reason(session.credentials(Some("access-1")).await.unwrap_err());
+    assert!(
+        matches!(&error, CredentialError::Unreachable { url, .. } if url == gone),
+        "{error:?}"
+    );
+    assert!(session.status().ready, "an outage keeps the session");
+
+    // An answer that renews nothing is no outage.
+    session.0.inner.lock().credentials.as_mut().unwrap().issuer = server.issuer.clone();
+    server.mock.lock().unavailable = 2;
+    let error = reason(session.credentials(Some("access-1")).await.unwrap_err());
+    assert!(
+        matches!(error, CredentialError::Unavailable { .. }),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn sign_out_removes_the_session_and_revokes_its_refresh_token() {
     let server = server().await;

@@ -204,6 +204,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known: Option<String>,
     },
+    /// Bounded preview of an attached or confined file (`files::read_attachment_preview`).
+    /// Needs `link::ATTACHMENT_PREVIEW`.
+    ReadAttachmentPreview {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// The `etag` of the preview the caller holds: when it still holds, the
+        /// reply is `{path, etag, unchanged: true}` without the payload.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<String>,
+    },
     WriteDocument {
         path: String,
         cwd: String,
@@ -549,6 +562,7 @@ impl Request {
             | Request::PreviewDocument { .. }
             | Request::ReadDocument { .. }
             | Request::ReadImage { .. }
+            | Request::ReadAttachmentPreview { .. }
             | Request::WriteDocument { .. }
             | Request::RenameDocument { .. }
             | Request::WatchDocument { .. }
@@ -794,6 +808,7 @@ impl Request {
                 Some(crate::link::PATH_HASH)
             }
             Request::FileRemoteUrl { .. } => Some(crate::link::FILE_REMOTE_URL),
+            Request::ReadAttachmentPreview { .. } => Some(crate::link::ATTACHMENT_PREVIEW),
             Request::Act {
                 action: crate::action::Action::Memory { .. },
             } => Some(crate::link::MEMORY),
@@ -959,6 +974,7 @@ impl Request {
             | Request::PreviewDocument { .. }
             | Request::ReadDocument { .. }
             | Request::ReadImage { .. }
+            | Request::ReadAttachmentPreview { .. }
             | Request::Focus { .. }
             | Request::Ping { .. }
             | Request::HostRunStop { .. }
@@ -1037,6 +1053,7 @@ impl Request {
             Request::PreviewDocument { .. } => "preview_document",
             Request::ReadDocument { .. } => "read_document",
             Request::ReadImage { .. } => "read_image",
+            Request::ReadAttachmentPreview { .. } => "read_attachment_preview",
             Request::WriteDocument { .. } => "write_document",
             Request::RenameDocument { .. } => "rename_document",
             Request::WatchDocument { .. } => "watch_document",
@@ -1093,6 +1110,7 @@ impl Request {
             | Request::PreviewDocument { host, .. }
             | Request::ReadDocument { host, .. }
             | Request::ReadImage { host, .. }
+            | Request::ReadAttachmentPreview { host, .. }
             | Request::WriteDocument { host, .. }
             | Request::RenameDocument { host, .. }
             | Request::WatchDocument { host, .. } => *host = None,
@@ -1110,6 +1128,7 @@ impl Request {
             | Request::PreviewDocument { cwd, .. }
             | Request::ReadDocument { cwd, .. }
             | Request::ReadImage { cwd, .. }
+            | Request::ReadAttachmentPreview { cwd, .. }
             | Request::WriteDocument { cwd, .. }
             | Request::RenameDocument { cwd, .. }
             | Request::WatchDocument { cwd, .. } => Some(cwd),
@@ -4083,6 +4102,40 @@ pub(crate) async fn handle_in_with_session_policy(
             }
             Ok(json!({"path": image.path, "url": image.url, "etag": etag}))
         }
+        Request::ReadAttachmentPreview {
+            path, cwd, known, ..
+        } => {
+            let effective_path = crate::snapshot::current_attachment_path(&path);
+            let preview = match confine_peer_attachment_preview_path(
+                core,
+                &actor,
+                shared_client,
+                &effective_path,
+                &cwd,
+            )
+            .await?
+            {
+                Some(ConfinedImageTarget::Anchored {
+                    root_dir,
+                    relative,
+                    resolved,
+                }) => files::read_attachment_preview_anchored(root_dir, relative, resolved).await?,
+                Some(ConfinedImageTarget::Workspace(resolved)) => {
+                    files::read_attachment_preview_resolved(resolved).await?
+                }
+                None => files::read_attachment_preview(path, cwd).await?,
+            };
+            let serialized = serde_json::to_vec(&preview)?;
+            let etag = etag_of(&serialized);
+            if known.as_deref() == Some(etag.as_str()) {
+                return Ok(json!({"path": preview.path(), "etag": etag, "unchanged": true}));
+            }
+            let mut value = serde_json::to_value(preview)?;
+            if let Some(map) = value.as_object_mut() {
+                map.insert("etag".to_owned(), Value::String(etag));
+            }
+            Ok(value)
+        }
         Request::WriteDocument {
             path,
             cwd,
@@ -4707,6 +4760,9 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
             host: Some(host), ..
         }
         | Request::ReadImage {
+            host: Some(host), ..
+        }
+        | Request::ReadAttachmentPreview {
             host: Some(host), ..
         }
         | Request::WriteDocument {
@@ -6963,6 +7019,24 @@ pub(crate) fn river_pilot_verified_image_roots(
     allowed
 }
 
+/// Returns `<root>/attachments` under this daemon's resolved data directory
+/// (opened without following symlinks on Unix, or verified by handle on Windows).
+/// Unlike [`river_pilot_verified_image_roots`], `captures/` and the managed
+/// private `TMPDIR` are excluded so `ReadAttachmentPreview` never exposes
+/// tool-output capture text or scratch files.
+pub(crate) fn river_pilot_verified_attachment_roots(root: &Path) -> Vec<VerifiedImageRoot> {
+    let mut allowed = Vec::new();
+    if let Ok(canon_root) = resolve_for_confinement(root)
+        && let Some(dir) = open_verified_subdir(&canon_root, std::ffi::OsStr::new("attachments"))
+    {
+        allowed.push(VerifiedImageRoot {
+            path: canon_root.join("attachments"),
+            dir,
+        });
+    }
+    allowed
+}
+
 /// Checks whether `target` (after symlink and `..` resolution) may be read via
 /// read-only `Request::ReadImage`. Permits either a path strictly beneath one
 /// of `allowed_image_roots` (provided no protected directory equal to or inside
@@ -7281,6 +7355,41 @@ async fn confine_peer_image_path(
     })
     .await
     .context("Joining peer image confinement check")??;
+    Ok(Some(confined))
+}
+
+async fn confine_peer_attachment_preview_path(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    path: &str,
+    cwd: &str,
+) -> Result<Option<ConfinedImageTarget>> {
+    match actor {
+        Actor::User if !shared_client => return Ok(None),
+        Actor::User | Actor::Peer(_) => {}
+        other => bail!(
+            "{} may not access workspace documents on this host",
+            other.describe()
+        ),
+    }
+    let target = join_document_path(path, cwd);
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let root = core.state.root.clone();
+    let confined = tokio::task::spawn_blocking(move || -> Result<ConfinedImageTarget> {
+        let workspaces = resolve_owned_workspaces(raw_workspaces);
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let allowed_attachment_roots = river_pilot_verified_attachment_roots(&root);
+        check_peer_image_path_confinement(
+            &target,
+            &workspaces,
+            &strict_denied,
+            &data_denied,
+            allowed_attachment_roots,
+        )
+    })
+    .await
+    .context("Joining peer attachment preview confinement check")??;
     Ok(Some(confined))
 }
 

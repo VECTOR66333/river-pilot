@@ -781,10 +781,14 @@ fn delete_refuses_a_live_child_and_takes_a_child_then_its_parent() -> Result<()>
 }
 
 #[test]
-fn delete_refuses_a_thread_that_is_not_retired_idle_owned_and_set_up() -> Result<()> {
+fn delete_refuses_a_thread_that_is_not_idle_owned_set_up_and_unpublished() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
     let active = thread(&mut store)?;
+    assert!(
+        store.delete_thread(&active)?.deleted,
+        "an idle active thread deletes without being retired first"
+    );
     let refused = |store: &mut Store, id: &str, why: &str| {
         let result = store.delete_thread(id);
         assert!(result.is_err(), "{why}: {result:?}");
@@ -793,7 +797,6 @@ fn delete_refuses_a_thread_that_is_not_retired_idle_owned_and_set_up() -> Result
             "{why}: nothing was written"
         );
     };
-    refused(&mut store, &active, "an active thread");
 
     let running = thread(&mut store)?;
     store.conn.execute(
@@ -1412,5 +1415,526 @@ async fn a_senders_pending_peer_events_are_found_without_reading_consumed_ones()
         "waking and deleting the sender ran {steps} VM steps over its 20,000 consumed peer events"
     );
     core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Marks thread `id` mid-turn, as the agent loop does when a turn starts.
+fn mid_turn(store: &Store, id: &str) -> Result<()> {
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.status','running','$.activeTurn',json('true')) WHERE id=?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_stops_an_active_thread_mid_turn_frees_its_subthreads_and_deletes_it() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (id, child) = {
+        let mut store = core.state.store.lock();
+        let id = thread(&mut store)?;
+        let child = thread(&mut store)?;
+        let warp = store.create_warp("Family")?;
+        store.assign_warp(&id, Some(&warp.id))?;
+        store.assign_warp(&child, Some(&warp.id))?;
+        store.delegate(&child, &id)?;
+        mid_turn(&store, &id)?;
+        (id, child)
+    };
+    let answer = crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: id.clone() },
+    )
+    .await?;
+    assert_eq!(answer["deleted"], true);
+    let store = core.state.store.lock();
+    let deleted = store.thread(&id)?;
+    assert!(deleted.deleted && !deleted.active_turn && !deleted.status.busy());
+    let child = store.thread(&child)?;
+    assert!(!child.deleted, "a subthread is kept");
+    assert!(child.parent.is_none(), "and made independent");
+    drop(store);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// `from`'s link to `to`, which answers each call as it answers a linked daemon.
+struct Wire {
+    to: Core,
+    from: String,
+}
+
+impl crate::peers::Session for Wire {
+    fn request(
+        &self,
+        request: Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async move {
+            let request: Request = serde_json::from_value(serde_json::to_value(&request)?)?;
+            handle_in(&self.to, Actor::Peer(self.from.clone()), request, None).await
+        })
+    }
+
+    fn connected(&self) -> bool {
+        true
+    }
+
+    fn state(&self) -> Value {
+        json!({"state": "connected", "daemon": {"capabilities": crate::peers::DIAL_CAPABILITIES}})
+    }
+}
+
+/// A hub linked to `owner`, holding a replica of each of `threads`.
+fn hub_of(root: &Path, owner: &Core, threads: &[&str]) -> Result<Core> {
+    let hub = core(root)?;
+    for id in threads {
+        let row = owner.state.store.lock().thread(id)?;
+        hub.state.store.lock().replica_put_thread(&row)?;
+    }
+    hub.state.peers.register(Arc::new(Peer::new(
+        owner.state.host.clone(),
+        "vm".into(),
+        Arc::new(Wire {
+            to: owner.clone(),
+            from: hub.state.host.clone(),
+        }),
+    )))?;
+    Ok(hub)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_deletes_a_linked_hosts_thread_mid_turn_on_its_owner() -> Result<()> {
+    let owner_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let owner = core(owner_root.path())?;
+    let id = {
+        let mut store = owner.state.store.lock();
+        let id = thread(&mut store)?;
+        mid_turn(&store, &id)?;
+        id
+    };
+    let hub = hub_of(hub_root.path(), &owner, &[&id])?;
+    let answer = handle_in(
+        &hub,
+        Actor::User,
+        Request::Act {
+            action: crate::action::Action::DeleteThread { id: id.clone() },
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(answer["deleted"], true, "{answer}");
+    assert!(
+        owner.state.store.lock().thread(&id)?.deleted,
+        "the owner's row, which the hub replicates, is the tombstone"
+    );
+    hub.state.agent.shutdown();
+    owner.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_detaches_a_subthread_on_the_host_that_owns_it_first() -> Result<()> {
+    let parent_root = tempfile::tempdir()?;
+    let child_root = tempfile::tempdir()?;
+    let child_host = core(child_root.path())?;
+    let (child, parent) = {
+        let mut store = child_host.state.store.lock();
+        let child = thread(&mut store)?;
+        let parent = Uuid::new_v4().to_string();
+        store.conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.parent',?2,'$.delegation','working') WHERE id=?1",
+            [&child, &parent],
+        )?;
+        (child, parent)
+    };
+    let parent_host = hub_of(parent_root.path(), &child_host, &[&child])?;
+    parent_host
+        .state
+        .store
+        .lock()
+        .create(&parent, "Lead", workspace("/tmp"))?;
+
+    let answer = crate::action::dispatch(
+        &parent_host,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: parent.clone() },
+    )
+    .await?;
+    assert_eq!(answer["deleted"], true, "{answer}");
+    let owned = child_host.state.store.lock().thread(&child)?;
+    assert!(
+        owned.parent.is_none() && owned.delegation.is_none(),
+        "the child's own host detached it"
+    );
+    let replica = parent_host.state.store.lock().thread(&child)?;
+    assert!(replica.parent.is_none(), "and the parent's host holds that");
+    parent_host.state.agent.shutdown();
+    child_host.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delete_made_during_setup_is_refused_at_once_and_changes_nothing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let id = {
+        let mut store = core.state.store.lock();
+        let id = thread(&mut store)?;
+        store.set_setup(
+            &id,
+            Some(crate::model::Setup {
+                state: crate::model::SetupState::Preparing,
+                detail: "Creating the worktree".into(),
+                reason: None,
+            }),
+        )?;
+        id
+    };
+    let refused = crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: id.clone() },
+    )
+    .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("delete again in a moment")),
+        "{refused:?}"
+    );
+    let thread = core.state.store.lock().thread(&id)?;
+    assert!(
+        !thread.deleted && !thread.stopped_by_user,
+        "nothing was stopped or written"
+    );
+    core.state.store.lock().set_setup(&id, None)?;
+    crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: id.clone() },
+    )
+    .await?;
+    assert!(core.state.store.lock().deleted(&id)?);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_an_active_thread_tells_its_callers_their_queued_requests_end() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (caller, worker) = {
+        let mut store = core.state.store.lock();
+        let caller = thread(&mut store)?;
+        let worker = thread(&mut store)?;
+        store.enqueue_request(
+            &worker,
+            "Work".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::Thread {
+                thread: caller.clone(),
+            },
+            None,
+        )?;
+        (caller, worker)
+    };
+    crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: worker.clone() },
+    )
+    .await?;
+    let store = core.state.store.lock();
+    assert!(store.deleted(&worker)?);
+    let open: i64 = store.conn.query_row(
+        "SELECT count(*) FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')!='completed'",
+        [&worker],
+        |row| row.get(0),
+    )?;
+    assert_eq!(open, 0, "no request to the deleted thread stays open");
+    let heard: i64 = store.conn.query_row(
+        "SELECT count(*) FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.from')=?2",
+        [&caller, &worker],
+        |row| row.get(0),
+    )?;
+    assert!(heard > 0, "the caller hears its request ended");
+    drop(store);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_a_published_thread_is_refused_before_anything_is_stopped_or_changed() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (published, child, caller) = {
+        let mut store = core.state.store.lock();
+        let published = thread(&mut store)?;
+        let child = thread(&mut store)?;
+        let caller = thread(&mut store)?;
+        let warp = store.create_warp("Family")?;
+        store.assign_warp(&published, Some(&warp.id))?;
+        store.assign_warp(&child, Some(&warp.id))?;
+        store.delegate(&child, &published)?;
+        store.enqueue_request(
+            &published,
+            "Work".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::Thread {
+                thread: caller.clone(),
+            },
+            None,
+        )?;
+        store.conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.publication',json(?2)) WHERE id=?1",
+            [
+                &published,
+                &json!({"name":"helper","description":"Helps"}).to_string(),
+            ],
+        )?;
+        mid_turn(&store, &published)?;
+        (published, child, caller)
+    };
+    let refused = crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread {
+            id: published.clone(),
+        },
+    )
+    .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("unpublish")),
+        "{refused:?}"
+    );
+    let store = core.state.store.lock();
+    let thread = store.thread(&published)?;
+    assert!(!thread.deleted && thread.active_turn && !thread.stopped_by_user);
+    assert_eq!(
+        store.thread(&child)?.parent.as_deref(),
+        Some(published.as_str())
+    );
+    let open: i64 = store.conn.query_row(
+        "SELECT count(*) FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')!='completed'",
+        [&published],
+        |row| row.get(0),
+    )?;
+    assert_eq!(open, 1, "the caller's request stays open");
+    let heard: i64 = store.conn.query_row(
+        "SELECT count(*) FROM peer_inbox WHERE recipient=?1",
+        [&caller],
+        |row| row.get(0),
+    )?;
+    assert_eq!(heard, 0);
+    drop(store);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_ends_a_real_running_turn_before_it_writes_the_tombstone() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let id = {
+        let mut store = Store::open(root.path())?;
+        crate::stop_all_tests::create(&mut store, "Running when deleted")?
+    };
+    let core = crate::stop_all_tests::core_with_model(root.path(), &model.url)?;
+    let (_, delivered) = crate::queue::submit(
+        &core,
+        &id,
+        "Do work".into(),
+        Vec::new(),
+        Vec::new(),
+        crate::queue::Delivery::Now,
+        crate::queue::RequestOrigin::Send {
+            request: None,
+            from: None,
+        },
+        core.state.agent.epochs(&id),
+    )?;
+    delivered.await??;
+    crate::stop_all_tests::until("the turn to reach the model", || {
+        Ok(requests.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && core.state.store.lock().thread(&id)?.status == crate::model::Status::Running)
+    })
+    .await?;
+    assert!(core.state.agent.has_session(&id));
+
+    let answer = crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: id.clone() },
+    )
+    .await?;
+    assert_eq!(answer["deleted"], true, "{answer}");
+    assert!(
+        !core.state.agent.has_session(&id),
+        "the turn's session ended before the tombstone was written"
+    );
+    assert!(core.state.store.lock().deleted(&id)?);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_caller_hears_its_request_ended_even_when_the_purge_runs_first() -> Result<()> {
+    let caller_root = tempfile::tempdir()?;
+    let owner_root = tempfile::tempdir()?;
+    let caller_host = core(caller_root.path())?;
+    let caller = {
+        let mut store = caller_host.state.store.lock();
+        let caller = thread(&mut store)?;
+        store.pause_queue(&caller)?;
+        caller
+    };
+    let owner = hub_of(owner_root.path(), &caller_host, &[&caller])?;
+    let worker = {
+        let mut store = owner.state.store.lock();
+        let worker = thread(&mut store)?;
+        store.enqueue_request(
+            &worker,
+            "Work".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::Thread {
+                thread: caller.clone(),
+            },
+            None,
+        )?;
+        worker
+    };
+    crate::action::dispatch(
+        &owner,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: worker.clone() },
+    )
+    .await?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let purged: bool = owner.state.store.lock().conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM purged_threads WHERE thread_id=?1)",
+            [&worker],
+            |row| row.get(0),
+        )?;
+        if purged {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "the purge never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let caller_host_id = caller_host.state.host.clone();
+    crate::peers::deliver_outbox(&owner, &caller_host_id).await?;
+    let heard = rows(
+        &caller_host.state.store.lock().conn,
+        "SELECT body FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.from')=?2",
+        [&caller, &worker],
+    )?;
+    assert_eq!(
+        heard.len(),
+        1,
+        "the caller hears its request ended: {heard:?}"
+    );
+    owner.state.agent.shutdown();
+    caller_host.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_claimed_after_the_kill_is_settled_for_its_caller() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (caller, worker) = {
+        let mut store = core.state.store.lock();
+        let caller = thread(&mut store)?;
+        let worker = thread(&mut store)?;
+        store.pause_queue(&worker)?;
+        let (message, _) = store.enqueue_request(
+            &worker,
+            "Work".into(),
+            Vec::new(),
+            Vec::new(),
+            Caller::Thread {
+                thread: caller.clone(),
+            },
+            None,
+        )?;
+        let claim = (core.clone(), worker.clone(), message.id);
+        crate::action::BEFORE_REAP.with(|hook| {
+            hook.borrow_mut().replace(Box::new(move || {
+                let (core, worker, message) = claim;
+                core.state
+                    .store
+                    .lock()
+                    .claim_queued(&worker, Some(&message))?;
+                Ok(())
+            }));
+        });
+        (caller, worker)
+    };
+    crate::action::dispatch(
+        &core,
+        Actor::User,
+        crate::action::Action::DeleteThread { id: worker.clone() },
+    )
+    .await?;
+    let store = core.state.store.lock();
+    assert!(store.deleted(&worker)?);
+    let heard: i64 = store.conn.query_row(
+        "SELECT count(*) FROM peer_inbox WHERE recipient=?1 AND json_extract(body,'$.from')=?2",
+        [&caller, &worker],
+        |row| row.get(0),
+    )?;
+    assert!(heard > 0, "the caller hears its claimed request ended");
+    drop(store);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_closes_a_new_thread_whose_owner_recorded_a_git_refresh() -> Result<()> {
+    let owner_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let owner = core(owner_root.path())?;
+    let id = {
+        let mut store = owner.state.store.lock();
+        let id = thread(&mut store)?;
+        store.patch(json!({"id":id,"title":"New thread","untitled":true}))?;
+        store.journal(
+            &id,
+            "git",
+            "Git: feature at 0123abc",
+            json!({"branch":"feature","head":"0123abc"}),
+        )?;
+        id
+    };
+    let hub = hub_of(hub_root.path(), &owner, &[&id])?;
+    handle_in(
+        &hub,
+        Actor::User,
+        Request::Act {
+            action: crate::action::Action::CloseThread {
+                id: id.clone(),
+                if_untitled: false,
+            },
+        },
+        None,
+    )
+    .await?;
+    assert!(owner.state.store.lock().find_thread(&id)?.is_none());
+    hub.state.agent.shutdown();
+    owner.state.agent.shutdown();
     Ok(())
 }

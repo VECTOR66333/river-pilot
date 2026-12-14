@@ -2524,6 +2524,14 @@ async fn shutdown_ends_the_archive_sweeps_read_under_way() -> Result<()> {
         core.state.archive.lock().manifest(&id).is_ok(),
         "a read before the shutdown finishes"
     );
+    // A sweep under way when the stop comes has listed its threads.
+    assert!(
+        core.state
+            .archiver
+            .lock()
+            .archive_candidates()?
+            .contains(&id)
+    );
 
     core.state.agent.shutdown();
     let error = core
@@ -2544,7 +2552,7 @@ async fn shutdown_ends_the_archive_sweeps_read_under_way() -> Result<()> {
     // under way when the stop comes does, and its read is cut short.
     let checks = std::cell::Cell::new(0);
     let swept = crate::records::archive_changed_paced(
-        &core.state.archive,
+        &core.state.archiver,
         std::time::Duration::ZERO,
         publish,
         &|| {
@@ -2564,6 +2572,87 @@ async fn shutdown_ends_the_archive_sweeps_read_under_way() -> Result<()> {
             .exists(),
         "an interrupted sweep wrote no archive"
     );
+    Ok(())
+}
+
+/// The background sweep rewrites archives on a connection of its own
+/// (`State::archiver`): a large thread's rewrite took tens of seconds, and
+/// on the shared `archive` connection every read queued behind it, such as
+/// a peer's transcript read or a search. While a rewrite is under way, a
+/// read on `archive` goes ahead, while an export of the thread and removing
+/// its archive wait for the rewrite to finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_on_the_archive_connection_never_wait_for_the_archive_sweep() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(data.path())?;
+    let id = {
+        let mut store = core.state.store.lock();
+        let id = create(&mut store, data.path())?;
+        exchange(&mut store, &id, 1)?;
+        id
+    };
+    let (writing, rewrite_started) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let sweeper = core.clone();
+    let sweep = std::thread::spawn(move || {
+        let writing = std::sync::Mutex::new(Some(writing));
+        crate::records::archive_changed_paced(
+            &sweeper.state.archiver,
+            std::time::Duration::ZERO,
+            |path, content| {
+                if let Some(writing) = writing.lock().unwrap().take() {
+                    writing.send(()).unwrap();
+                    finished.recv().ok();
+                }
+                publish(path, content)
+            },
+            &|| false,
+            |_| {},
+        )
+    });
+    rewrite_started.recv()?;
+
+    let reader = core.clone();
+    let read_id = id.clone();
+    let read = tokio::task::spawn_blocking(move || reader.state.archive.lock().manifest(&read_id));
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("a read on the archive connection waited for the sweep's rewrite")??;
+    assert_eq!(read["transcript"].as_array().map(Vec::len), Some(1));
+
+    let exporter = core.clone();
+    let exported_id = id.clone();
+    let export = tokio::spawn(async move {
+        crate::workflow::execute(&exporter, &exported_id, "export", json!({}), false).await
+    });
+    let remover = core.clone();
+    let removed_id = id.clone();
+    let (removed, removing) = std::sync::mpsc::channel();
+    let remove = std::thread::spawn(move || {
+        let directory = remover
+            .state
+            .archiver
+            .lock()
+            .forget_thread_archive(&removed_id);
+        removed.send(()).unwrap();
+        directory
+    });
+    assert!(
+        removing
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "removing the archive waits for the rewrite under way"
+    );
+    assert!(
+        !export.is_finished(),
+        "an export waits for the rewrite under way"
+    );
+    finish.send(())?;
+    assert_eq!(sweep.join().expect("sweep")?, vec![id.clone()]);
+    let directory = remove.join().expect("remove");
+    assert!(directory.join("manifest.json").exists());
+    export.await??;
+    core.state.agent.shutdown();
     Ok(())
 }
 

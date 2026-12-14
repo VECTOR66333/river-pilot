@@ -2,6 +2,7 @@ import { act } from './api';
 import { cachedComposerDraft, flushDrafts } from './composerDrafts';
 import { EDITOR_NOUNS, editorDraftKey, newPlanDraftKey } from './editorDrafts';
 import { holdsUnsent, uploading } from './outbox';
+import { isLocal } from './hosts';
 import { flushPlanDraft } from './planDrafts';
 import type { Thread } from './types';
 
@@ -31,6 +32,19 @@ function unsavedWork(id: string): boolean {
     hasEditorDraft ||
     localStorage.getItem(planKey) !== null,
   );
+}
+
+/**
+ * Whether the window offers Close in place of Retire on `thread`: its own
+ * daemon, which owns it, lists it in `closable`. A daemon decides a
+ * replica's closability without the owner's history, so the owner may
+ * refuse that close; a thread another host owns is retired instead.
+ */
+export function offersClose(
+  thread: Pick<Thread, 'id' | 'host'>,
+  closable: ReadonlySet<string>,
+): boolean {
+  return closable.has(thread.id) && isLocal(thread);
 }
 
 /** A close this window refused because the thread holds something to keep. */

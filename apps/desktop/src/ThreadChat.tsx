@@ -73,6 +73,13 @@ import {
   keepPreview,
   readPreview,
 } from './attachmentPreviews';
+import {
+  type AttachmentFilePreview,
+  dropAttachmentPreview,
+  keepAttachmentPreview,
+  primeHeldAttachmentPreview,
+  readBlobAttachmentPreview,
+} from './filePreviews';
 import { saveAttachment } from './attachments';
 import { findLinkedFile, mediaTypeOf } from './linkedFiles';
 import {
@@ -156,6 +163,7 @@ import { ChatFind } from './ChatFind';
 import { FIND_REVEAL } from './findInChat';
 import { ChatScrollbar } from './ChatScrollbar';
 import { RetryStatus } from './RetryStatus';
+import { canRetry, RESUME_OUTAGE, RetryTurn } from './RetryTurn';
 import { ResumeThread } from './SessionRestore';
 import { CreatedPlan } from './CreatedPlan';
 import { CREATED_DOCUMENTS } from './transcriptView';
@@ -452,8 +460,12 @@ export function ThreadChat({
         shelf(thread.id),
         true,
       );
-      for (const file of current.attachments)
-        if (!attachments.includes(file)) dropPreview(file.path);
+      for (const file of current.attachments) {
+        if (!attachments.includes(file)) {
+          dropPreview(file.path);
+          dropAttachmentPreview(file.path, fileHost(thread) ?? null);
+        }
+      }
       wanted = newlyLinked(attachments, current.text, text);
       before = current.text;
       return { text, attachments };
@@ -551,6 +563,7 @@ export function ThreadChat({
   // Asked of the host that runs the thread: a linked host's providers are
   // its own, not this computer's.
   const modelHost = fileHost(thread, hosts);
+  const resumesOutage = useOwnerSupports(thread.host, RESUME_OUTAGE);
   const askAvailability = useOwnerSupports(thread.host, 'model_availability');
   const availability = useModelAvailability(
     config,
@@ -864,9 +877,10 @@ export function ThreadChat({
         // Decide preview eligibility from the resolved file so extensionless images
         // whose MIME type was sniffed from bytes and Windows files with legacy or
         // missing `File.type` both get a pending preview.
-        const preview = loaded.then(
-          (real) => {
-            if (!real) return undefined;
+        type PendingLocalPreview = { url?: string; filePreview?: AttachmentFilePreview };
+        const preview: Promise<PendingLocalPreview> = loaded.then(
+          (real): Promise<PendingLocalPreview> | PendingLocalPreview => {
+            if (!real) return {};
             const resolvedType = attachmentMediaType(real);
             if (resolvedType && resolvedType !== initialType) {
               setUploading((current) =>
@@ -875,21 +889,33 @@ export function ThreadChat({
                 ),
               );
             }
-            if (!isPicture(resolvedType)) return undefined;
+            if (!isPicture(resolvedType)) {
+              return readBlobAttachmentPreview(real).then(
+                (filePreview): PendingLocalPreview => {
+                  if (filePreview) {
+                    setUploading((current) =>
+                      current.map((entry) => (entry.id === id ? { ...entry, filePreview } : entry)),
+                    );
+                  }
+                  return { filePreview };
+                },
+                (): PendingLocalPreview => ({}),
+              );
+            }
             return readPreview(real, resolvedType).then(
-              (url) => {
+              (url): PendingLocalPreview => {
                 setUploading((current) =>
                   current.map((entry) => (entry.id === id ? { ...entry, preview: url } : entry)),
                 );
-                return url;
+                return { url };
               },
-              (error: unknown) => {
+              (error: unknown): PendingLocalPreview => {
                 fail(error);
-                return undefined;
+                return {};
               },
             );
           },
-          () => undefined,
+          (): PendingLocalPreview => ({}),
         );
         const turn = before;
         const upload = loaded
@@ -902,10 +928,15 @@ export function ThreadChat({
                 land(id);
                 return;
               }
-              const url = await preview;
+              const { url, filePreview } = await preview;
               // Kept under the path the message keeps, before the tile renders.
               const kept = land(id, saved);
               if (url && kept) keepPreview(kept, url);
+              if (filePreview && kept) {
+                const targetHost = fileHost(thread) ?? null;
+                keepAttachmentPreview(kept, targetHost, filePreview);
+                primeHeldAttachmentPreview(kept, targetHost, filePreview);
+              }
             },
             (error: unknown) => {
               land(id);
@@ -1586,7 +1617,12 @@ export function ThreadChat({
     clearSent(thread.id, { text: current.text, attachments: files }, clearedRev);
     // The message reads its pictures from the host; the composer's copies go unless it still holds them.
     const kept = new Set(composerDraft(thread).attachments.map((attachment) => attachment.path));
-    for (const file of files) if (!kept.has(file.path)) dropPreview(file.path);
+    for (const file of files) {
+      if (!kept.has(file.path)) {
+        dropPreview(file.path);
+        dropAttachmentPreview(file.path, fileHost(thread) ?? null);
+      }
+    }
   }
 
   const runningWork = useMemo(
@@ -1718,6 +1754,7 @@ export function ThreadChat({
                           threadId={thread.id}
                           threadHost={fileHost(thread, hosts)}
                           status={thread.status}
+                          retryable={resumesOutage && canRetry(thread)}
                           walletOverflow={walletOverflow}
                           openDocument={openDocument}
                           openInReader={openReplyInReader}
@@ -2044,6 +2081,7 @@ export function ThreadChat({
                 ),
               }));
               dropPreview(attachment.path);
+              dropAttachmentPreview(attachment.path, fileHost(thread) ?? null);
             }}
             fail={fail}
           />
@@ -2402,6 +2440,7 @@ export const Transcript = memo(function Transcript({
   threadId,
   threadHost,
   status,
+  retryable = false,
   walletOverflow,
   openDocument,
   openInReader,
@@ -2420,6 +2459,8 @@ export const Transcript = memo(function Transcript({
   /** The host the thread runs on, as `fileHost` gives it: `undefined` for this computer. */
   threadHost?: string;
   status: Thread['status'];
+  /** The latest turn's error offers Retry (`canRetry`). */
+  retryable?: boolean;
   /** Present when this local thread runs on a session provider so quota errors check preset overflow eligibility. */
   walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
   openDocument(document: string): void;
@@ -2554,6 +2595,7 @@ export const Transcript = memo(function Transcript({
         cwd={cwd}
         openDocument={openDocument}
         dismiss={entry.kind === 'error' && status === 'failed' && entry.id === latestError}
+        retry={retryable && entry.kind === 'error' && entry.id === latestError}
         walletOverflow={
           entry.kind === 'error' &&
           status === 'failed' &&
@@ -3076,6 +3118,7 @@ const NoticeMessage = memo(function NoticeMessage({
   cwd,
   openDocument,
   dismiss,
+  retry = false,
   walletOverflow,
   fail,
   fork,
@@ -3084,6 +3127,7 @@ const NoticeMessage = memo(function NoticeMessage({
   cwd: string;
   openDocument(document: string): void;
   dismiss: boolean;
+  retry?: boolean;
   walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
   fail: ThreadProps['fail'];
   fork: ThreadProps['fork'];
@@ -3113,6 +3157,7 @@ const NoticeMessage = memo(function NoticeMessage({
               Set up a provider
             </button>
           )}
+          {retry && <RetryTurn threadId={item.threadId} fail={fail} />}
           {dismiss && <DismissAlert item={item} fail={fail} />}
         </summary>
         {expanded && (
@@ -3346,6 +3391,15 @@ export const UserMessage = memo(function UserMessage({
     for (const child of element.children) observer.observe(child);
     return () => observer.disconnect();
   }, [body, expanded]);
+  const textBody = planBuild ? planBuild.body : body;
+  const showBubble =
+    Boolean(textBody.trim()) ||
+    Boolean(answers?.length) ||
+    Boolean(planBuild?.tasks.length) ||
+    Boolean(pageReply) ||
+    Boolean(isAnswer && !standalone) ||
+    Boolean(answeredBy) ||
+    !item.attachments?.length;
   return (
     <article
       className={`message ${item.from ? 'peer' : 'user'}${answers?.length ? ' answer' : ''}${sendState ? ' pending-submission' : ''}`}
@@ -3362,113 +3416,113 @@ export const UserMessage = memo(function UserMessage({
           From <ThreadReference id={item.from} />
         </div>
       )}
-      <div className={`bubble ${expanded ? 'expanded' : ''} ${hiddenLines > 0 ? 'clipped' : ''}`}>
-        {isAnswer && !standalone && (
-          <button
-            type="button"
-            className="message-reference question-reference"
-            title={question?.text}
-            disabled={!question}
-            onClick={() =>
-              showAnsweredQuestion(() => {
-                const target = document.getElementById(`message-${question?.id}`);
-                target?.scrollIntoView({ block: 'center' });
-                target?.focus({ preventScroll: true });
-              })
-            }
-          >
-            <span aria-hidden="true">↩</span> Reply to question
-          </button>
-        )}
-        {pageReply && (
-          <button
-            type="button"
-            className="message-reference page-reply-reference"
-            title={
-              briefReplyId
-                ? `Brief reply (${pageReply.sha256.slice(0, 12)})`
-                : `${pageReply.path} (${pageReply.sha256.slice(0, 12)})`
-            }
-            disabled={!pageReply.host && !openDocument}
-            onClick={() => {
-              openPageSource(pageReply);
-            }}
-          >
-            From{' '}
-            {briefReplyId ? <BriefReplyLabel id={briefReplyId} fallback="brief" /> : pageReplyName}
-          </button>
-        )}
-        {answers?.length ? (
-          <div className="user-text answer-chip" ref={text} data-find-reveal="">
-            {answers.map((entry) => (
-              <div key={entry.id} className="answer-row">
-                <div className="answer-question markdown">
-                  <Markdown
-                    text={entry.question}
-                    at={item.at}
-                    cwd={cwd}
-                    {...references}
-                    openDocument={openDocument}
-                  />
+      {showBubble && (
+        <div className={`bubble ${expanded ? 'expanded' : ''} ${hiddenLines > 0 ? 'clipped' : ''}`}>
+          {isAnswer && !standalone && (
+            <button
+              type="button"
+              className="message-reference question-reference"
+              title={question?.text}
+              disabled={!question}
+              onClick={() =>
+                showAnsweredQuestion(() => {
+                  const target = document.getElementById(`message-${question?.id}`);
+                  target?.scrollIntoView({ block: 'center' });
+                  target?.focus({ preventScroll: true });
+                })
+              }
+            >
+              <span aria-hidden="true">↩</span> Reply to question
+            </button>
+          )}
+          {pageReply && (
+            <button
+              type="button"
+              className="message-reference page-reply-reference"
+              title={
+                briefReplyId
+                  ? `Brief reply (${pageReply.sha256.slice(0, 12)})`
+                  : `${pageReply.path} (${pageReply.sha256.slice(0, 12)})`
+              }
+              disabled={!pageReply.host && !openDocument}
+              onClick={() => {
+                openPageSource(pageReply);
+              }}
+            >
+              From{' '}
+              {briefReplyId ? (
+                <BriefReplyLabel id={briefReplyId} fallback="brief" />
+              ) : (
+                pageReplyName
+              )}
+            </button>
+          )}
+          {answers?.length ? (
+            <div className="user-text answer-chip" ref={text} data-find-reveal="">
+              {answers.map((entry) => (
+                <div key={entry.id} className="answer-row">
+                  <div className="answer-question markdown">
+                    <Markdown
+                      text={entry.question}
+                      at={item.at}
+                      cwd={cwd}
+                      {...references}
+                      openDocument={openDocument}
+                    />
+                  </div>
+                  <span className="answer-value">
+                    {entry.answer?.skipped
+                      ? 'Skipped'
+                      : [...(entry.answer?.selected ?? []), entry.answer?.text ?? '']
+                          .filter((part) => part.trim())
+                          .join(' · ')}
+                  </span>
                 </div>
-                <span className="answer-value">
-                  {entry.answer?.skipped
-                    ? 'Skipped'
-                    : [...(entry.answer?.selected ?? []), entry.answer?.text ?? '']
-                        .filter((part) => part.trim())
-                        .join(' · ')}
-                </span>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="user-text markdown" ref={text} data-find-reveal="">
-            <Markdown
-              text={planBuild ? planBuild.body : body}
-              at={item.at}
-              breaks
-              cwd={cwd}
-              openDocument={openDocument}
-            />
-            {planBuild && <PlanTasks tasks={planBuild.tasks} />}
-          </div>
-        )}
-        {pageReply?.data !== undefined && (
-          <details className="page-reply-data">
-            <summary>Structured data</summary>
-            <pre>{JSON.stringify(pageReply.data, null, 2)}</pre>
-          </details>
-        )}
-        <MessageAttachments attachments={item.attachments ?? []} fail={fail} />
-        {(hiddenLines > 0 || expanded) && (
-          <button
-            type="button"
-            className="show-more"
-            aria-expanded={expanded}
-            onClick={() => {
-              setExpanded((open) => !open);
-            }}
-          >
-            {expanded
-              ? 'Show less'
-              : `Show more · ${hiddenLines} hidden ${hiddenLines === 1 ? 'line' : 'lines'}`}{' '}
-            <Chevron />
-          </button>
-        )}
-        {answeredBy && (
-          <button
-            type="button"
-            className="answered-link"
-            onClick={(event) => {
-              show(event.currentTarget, answeredBy.id);
-            }}
-          >
-            <span aria-hidden="true">↳</span> Answered
-            {answeredBy.at && <> · {localTimestamp(answeredBy.at, 'time')}</>}{' '}
-            <span aria-hidden="true">↓</span>
-          </button>
-        )}
-      </div>
+              ))}
+            </div>
+          ) : (
+            <div className="user-text markdown" ref={text} data-find-reveal="">
+              <Markdown text={textBody} at={item.at} breaks cwd={cwd} openDocument={openDocument} />
+              {planBuild && <PlanTasks tasks={planBuild.tasks} />}
+            </div>
+          )}
+          {pageReply?.data !== undefined && (
+            <details className="page-reply-data">
+              <summary>Structured data</summary>
+              <pre>{JSON.stringify(pageReply.data, null, 2)}</pre>
+            </details>
+          )}
+          {(hiddenLines > 0 || expanded) && (
+            <button
+              type="button"
+              className="show-more"
+              aria-expanded={expanded}
+              onClick={() => {
+                setExpanded((open) => !open);
+              }}
+            >
+              {expanded
+                ? 'Show less'
+                : `Show more · ${hiddenLines} hidden ${hiddenLines === 1 ? 'line' : 'lines'}`}{' '}
+              <Chevron />
+            </button>
+          )}
+          {answeredBy && (
+            <button
+              type="button"
+              className="answered-link"
+              onClick={(event) => {
+                show(event.currentTarget, answeredBy.id);
+              }}
+            >
+              <span aria-hidden="true">↳</span> Answered
+              {answeredBy.at && <> · {localTimestamp(answeredBy.at, 'time')}</>}{' '}
+              <span aria-hidden="true">↓</span>
+            </button>
+          )}
+        </div>
+      )}
+      <MessageAttachments attachments={item.attachments ?? []} fail={fail} />
       <MessageMeta
         item={item}
         text={body}

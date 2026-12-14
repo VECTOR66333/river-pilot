@@ -7,6 +7,7 @@ import type { Artifact, Thread } from './types';
 export const OPEN_WORKSPACE_VIEW = 'river-pilot-open-workspace-view';
 export const OPEN_WORKSPACE_DOCUMENT = 'river-pilot-open-workspace-document';
 export const OPEN_WORKSPACE_BROWSER = 'river-pilot-open-workspace-browser';
+export const OPEN_THREAD_PR = 'river-pilot-open-thread-pr';
 export const OPEN_FILE_FINDER = 'river-pilot-open-file-finder';
 export const FILE_ALTERNATE_HOST = 'river-pilot-file-alternate-host';
 
@@ -69,6 +70,24 @@ export type WorkspaceBrowserRequest = {
   url: string;
   threadId?: string;
 };
+
+/** An `OPEN_THREAD_PR` request: show `url`, a pull request's canonical URL, in `threadId`'s PRs tab. */
+export type ThreadPrRequest = {
+  url: string;
+  threadId: string;
+};
+
+/**
+ * Shows a pull request in its thread's PRs tab; whether the workspace pane took it. It does not
+ * where no pane shows that thread (a thread's own window) or its daemon lists no PRs, and the
+ * caller then opens the link as any other.
+ */
+export function openThreadPr(request: ThreadPrRequest): boolean {
+  if (typeof window === 'undefined') return false;
+  return !window.dispatchEvent(
+    new CustomEvent(OPEN_THREAD_PR, { detail: request, cancelable: true }),
+  );
+}
 
 /** Opens River Pilot's file finder pre-seeded with `query` (e.g. from a missing-file popover). */
 export type FileFinderRequest = {
