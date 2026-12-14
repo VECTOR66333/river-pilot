@@ -49,6 +49,11 @@ pub enum Content {
         /// replay sends the same bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_cache_breakpoint: Option<Value>,
+        /// Verified staged video attachment path set only when `coordinator`
+        /// stages an actual video `Attachment`, so Gemini Interactions can
+        /// attach native video bytes without matching prompt text prefixes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attached_video: Option<std::path::PathBuf>,
     },
     InputImage {
         image_url: String,
@@ -77,6 +82,15 @@ impl Content {
         Self::InputText {
             text: text.into(),
             prompt_cache_breakpoint: None,
+            attached_video: None,
+        }
+    }
+
+    pub fn attached_video_text(text: impl Into<String>, path: std::path::PathBuf) -> Self {
+        Self::InputText {
+            text: text.into(),
+            prompt_cache_breakpoint: None,
+            attached_video: Some(path),
         }
     }
 }
@@ -300,6 +314,7 @@ impl Item {
             content: vec![Content::InputText {
                 text: text.into(),
                 prompt_cache_breakpoint: Some(serde_json::json!({"mode": "explicit"})),
+                attached_video: None,
             }],
             phase: None,
             native_step: None,

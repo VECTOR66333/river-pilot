@@ -138,14 +138,18 @@ fun UserBubble(
     note: String? = null,
     attachments: List<Attachment> = emptyList(),
 ) {
-    Column(Modifier.fillMaxWidth().padding(start = 40.dp), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        AttachmentsRow(attachments)
+    Column(
+        Modifier.fillMaxWidth().padding(start = 40.dp),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(if (attachments.isNotEmpty()) 6.dp else 2.dp),
+    ) {
         // A message may be its files alone.
         if (text.isNotBlank() || attachments.isEmpty()) {
             Box(Modifier.clip(RoundedCornerShape(20.dp)).background(ConversationColors.bubble).padding(horizontal = 14.dp, vertical = 10.dp)) {
                 SelectionContainer { MarkdownView(text, bodyStyle = MaterialTheme.typography.bodyLarge) }
             }
         }
+        AttachmentsRow(attachments)
         if (note != null) Note(note)
     }
 }

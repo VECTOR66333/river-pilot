@@ -7,8 +7,8 @@
 #   <out>/linux/...   (scripts/build-linux-assets.sh)
 #
 # Usage: scripts/build-macos-app.sh [--linux-assets <dir>] <out-dir>
-# Needs Xcode 26 or newer, Rust (rust-toolchain.toml), Node with
-# corepack or npx, cargo-zigbuild and Zig (docs/building.md). Reads
+# Needs Xcode 26 or newer, Rust (rust-toolchain.toml), Node with npx,
+# cargo-zigbuild and Zig (docs/building.md). Reads
 # RIVER_PILOT_BUILD_ID, RIVER_PILOT_VERSION and RIVER_PILOT_BUNDLE_VERSION
 # (scripts/build-metadata.py), or computes them for HEAD. With
 # --linux-assets <dir>, reuses the Linux daemons and notices already built

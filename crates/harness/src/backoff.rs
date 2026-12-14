@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Notify, time::Instant};
 
-use crate::responses::{MAX_BACKOFF, jitter, spread};
+use crate::responses::{MAX_BACKOFF, backoff_step, jitter, spread};
 
 /// Default cooldown during which sibling callers fail fast after a service
 /// reports inference is paused (`service_paused`).
@@ -268,12 +268,11 @@ impl SharedBackoff {
         let since = *state.busy_since.get_or_insert_with(SystemTime::now);
         state.last_busy_at = Some(now);
         let streak = state.busy_streak.max(1);
+        let exp_step = backoff_step(base_delay, streak);
+        let exp_floor = exp_step.mul_f64(0.5);
         let floor = match after {
-            Some(after) => after.max(self.probe_pace),
-            None => base_delay
-                .saturating_mul(1 << (streak - 1).min(16))
-                .min(MAX_BACKOFF)
-                .mul_f64(0.5),
+            Some(after) => exp_floor.max(after).max(self.probe_pace),
+            None => exp_floor,
         };
         let target = now + floor;
         state.busy_until = Some(
@@ -289,6 +288,7 @@ impl SharedBackoff {
             .busy_until
             .expect("busy_until just set")
             .saturating_duration_since(now);
+        let exp_wait = shared_remaining.max(exp_step.mul_f64(jitter()));
         let wait = match after {
             Some(after) => {
                 let base = shared_remaining.max(after);
@@ -298,14 +298,9 @@ impl SharedBackoff {
                 } else {
                     spread_cap.max(Duration::from_secs(1).min(base))
                 };
-                base + jitter_span.mul_f64(spread())
+                exp_wait.max(base + jitter_span.mul_f64(spread()))
             }
-            None => {
-                let step = base_delay
-                    .saturating_mul(1 << (streak - 1).min(16))
-                    .min(MAX_BACKOFF);
-                shared_remaining.max(step.mul_f64(jitter()))
-            }
+            None => exp_wait,
         };
         RateLimitRecord::Wait { delay: wait, since }
     }
@@ -415,5 +410,140 @@ impl SharedBackoff {
             () = notified => {}
             () = tokio::time::sleep(wait) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn record_rate_limit_enforces_exponential_floor_with_short_retry_after() {
+        let shared = SharedBackoff::new();
+        let base_delay = Duration::from_millis(500);
+        let mut delays = Vec::new();
+        let mut sibling_waits = Vec::new();
+
+        for _ in 0..8 {
+            let Gate::Proceed { generation } = shared.before_attempt() else {
+                panic!("expected Proceed after advancing past previous window");
+            };
+            let RateLimitRecord::Wait { delay, .. } = shared.record_rate_limit(
+                generation,
+                Some(Duration::from_secs(1)),
+                base_delay,
+                BusyScope::Service,
+                "HTTP 429".into(),
+            ) else {
+                panic!("expected Wait");
+            };
+            let Gate::Wait {
+                delay: sibling_delay,
+                ..
+            } = shared.before_attempt()
+            else {
+                panic!("expected sibling Wait while backoff window is active");
+            };
+            delays.push(delay);
+            sibling_waits.push(sibling_delay);
+            // Advance just past the caller's wait (which is strictly > busy_until)
+            // without hitting MAX_BACKOFF idle decay.
+            tokio::time::advance(delay + Duration::from_millis(1)).await;
+        }
+
+        assert!(
+            delays[0] > Duration::from_secs(1) && delays[0] <= Duration::from_secs(2),
+            "wave 1 stays crisp: {delays:?}"
+        );
+        assert!(
+            delays[3] > Duration::from_secs(2) && delays[3] <= Duration::from_secs(4),
+            "wave 4 ramps past Retry-After: 1: {delays:?}"
+        );
+        assert!(
+            sibling_waits[3] > Duration::from_secs(2),
+            "shared busy_until enforces exponential floor for sibling callers: {sibling_waits:?}"
+        );
+        assert!(
+            delays[7] > Duration::from_secs(30) && delays[7] <= MAX_BACKOFF,
+            "wave 8 reaches MAX_BACKOFF band without exceeding cap: {delays:?}"
+        );
+        assert!(
+            sibling_waits[7] > Duration::from_secs(30),
+            "wave 8 shared floor reaches 30s for siblings: {sibling_waits:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn record_rate_limit_honours_larger_retry_after_and_none_fallback() {
+        let base_delay = Duration::from_millis(500);
+
+        // Retry-After: 30 is respected with positive jitter and shared floor >= 30s.
+        let shared = SharedBackoff::new();
+        let RateLimitRecord::Wait { delay, .. } = shared.record_rate_limit(
+            0,
+            Some(Duration::from_secs(30)),
+            base_delay,
+            BusyScope::Account,
+            "HTTP 429".into(),
+        ) else {
+            panic!("expected Wait");
+        };
+        assert!(
+            delay > Duration::from_secs(30) && delay <= Duration::from_millis(37_500),
+            "{delay:?}"
+        );
+        let Gate::Wait {
+            delay: sibling_delay,
+            ..
+        } = shared.before_attempt()
+        else {
+            panic!("expected sibling Wait");
+        };
+        assert!(sibling_delay > Duration::from_secs(30), "{sibling_delay:?}");
+
+        // Retry-After: 90 (> MAX_BACKOFF) is still honoured without capping at MAX_BACKOFF.
+        let shared_long = SharedBackoff::new();
+        let RateLimitRecord::Wait { delay: long, .. } = shared_long.record_rate_limit(
+            0,
+            Some(Duration::from_secs(90)),
+            base_delay,
+            BusyScope::Account,
+            "HTTP 429".into(),
+        ) else {
+            panic!("expected Wait");
+        };
+        assert!(
+            long > Duration::from_secs(90) && long <= Duration::from_millis(112_500),
+            "{long:?}"
+        );
+
+        // Missing Retry-After uses plain exponential backoff capped at MAX_BACKOFF.
+        let shared_none = SharedBackoff::new();
+        let mut none_delays = Vec::new();
+        for _ in 0..8 {
+            let Gate::Proceed { generation } = shared_none.before_attempt() else {
+                panic!("expected Proceed");
+            };
+            let RateLimitRecord::Wait { delay, .. } = shared_none.record_rate_limit(
+                generation,
+                None,
+                base_delay,
+                BusyScope::Account,
+                "HTTP 429".into(),
+            ) else {
+                panic!("expected Wait");
+            };
+            none_delays.push(delay);
+            tokio::time::advance(delay + Duration::from_millis(1)).await;
+        }
+        assert!(
+            none_delays[0] > Duration::from_millis(250)
+                && none_delays[0] <= Duration::from_millis(500),
+            "{none_delays:?}"
+        );
+        assert!(
+            none_delays[7] > Duration::from_secs(30) && none_delays[7] <= MAX_BACKOFF,
+            "{none_delays:?}"
+        );
     }
 }

@@ -255,6 +255,13 @@ data class Attachment(
 ) {
     /** A picture the phone can draw; an SVG is not one. */
     val isImage: Boolean get() = mediaType.startsWith("image/") && mediaType != "image/svg+xml"
+
+    /** A supported MP4, QuickTime MOV, or WebM video attachment. */
+    val isVideo: Boolean
+        get() {
+            val clean = mediaType.substringBefore(';').trim().lowercase()
+            return clean in setOf("video/mp4", "video/x-m4v", "video/quicktime", "video/webm")
+        }
 }
 
 /** How a message reaches a thread that is working (`Delivery` in `core/src/queue.rs`). */
@@ -437,6 +444,10 @@ data class Capabilities(
     val needs: Boolean? = null,
     /** The host serves `save_attachment`. */
     val attachments: Boolean? = null,
+    /** The host serves `read_attachment_preview`. */
+    val attachmentPreviews: Boolean? = null,
+    /** The host serves `read_media_slice` for streaming video playback. */
+    val mediaSlices: Boolean? = null,
     /**
      * The host takes a steer from a phone safely. One that reaches a thread a Stop is still
      * ending waits for the turn there and leaves that Stop's pause alone, and one that reaches a

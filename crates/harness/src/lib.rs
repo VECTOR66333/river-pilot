@@ -47,6 +47,7 @@ pub mod tool_parent;
 #[path = "tool_parent_windows.rs"]
 pub mod tool_parent;
 pub mod tools;
+pub mod video;
 
 pub use auth::{
     AuthScheme, Credential, CredentialError, Endpoint, SessionAuth, SessionCredentials,

@@ -31,7 +31,9 @@ import { csvTable, markdownTable, tableCells, tsvTable } from './tableExport';
 import { ChatMarkdown, DaemonCapabilities, FileHost, FileThread, Files, useDismiss } from './hooks';
 import { CutText } from './transcriptView';
 import { ImagePreview } from './ImagePreview';
+import { isVideoSource } from './attachmentPreviews';
 import { Lightbox } from './Lightbox';
+import { VideoPreview } from './VideoPreview';
 import { copyRichSelection } from './richCopy';
 import { ChatFontSize } from './chatTypography';
 import { MermaidDiagram } from './MermaidDiagram';
@@ -1159,9 +1161,21 @@ function LocalTime({ className, children }: ComponentProps<'time'>) {
 function MarkdownImage({ src, alt }: ComponentProps<'img'>) {
   const { cwd, host, open, streaming } = useContext(MarkdownContext);
   const linkHref = useContext(ImageLinkHref);
+  const rawSrc = typeof src === 'string' ? src : '';
+  if (!linkHref && isVideoSource(rawSrc)) {
+    return (
+      <VideoPreview
+        src={rawSrc}
+        alt={alt ?? ''}
+        cwd={cwd}
+        host={host}
+        streaming={streaming}
+      />
+    );
+  }
   return (
     <ImagePreview
-      src={typeof src === 'string' ? src : ''}
+      src={rawSrc}
       alt={alt ?? ''}
       cwd={cwd}
       host={host}

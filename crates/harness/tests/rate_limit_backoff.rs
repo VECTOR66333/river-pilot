@@ -1298,3 +1298,155 @@ async fn generic_fallbacks_for_unknown_429_5xx_and_403_refusals() {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{api}: never retried");
     }
 }
+
+/// Consecutive `429` responses carrying a short `Retry-After: 1` (or malformed
+/// `Retry-After`) escalate exponentially across all 4 wire adapters — both with
+/// and without [`SharedBackoff`] — rather than staying pinned at 1-2s.
+#[tokio::test]
+async fn short_and_malformed_retry_after_escalate_exponentially_across_all_clients() {
+    let short_tasks = ["responses", "messages", "interactions", "chat"]
+        .into_iter()
+        .flat_map(|api| [(api, false), (api, true)])
+        .map(|(api, with_shared)| async move {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let api_owned = api.to_owned();
+            let app = Router::new().fallback({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    let api = api_owned.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) < 3 {
+                            return Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::RETRY_AFTER, "1")
+                                .body(Body::from(
+                                    json!({
+                                        "error": {
+                                            "code": "capacity_busy",
+                                            "message": "Capacity is busy; retry shortly.",
+                                            "retryable": true,
+                                            "retry_after_seconds": 1
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(completed_sse(&api)))
+                            .unwrap()
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let shared = with_shared.then(|| Arc::new(SharedBackoff::new()));
+            let policy = RetryPolicy {
+                base_delay: Duration::from_secs(1),
+                rate_limit_window: Duration::from_secs(30),
+                ..RetryPolicy::default()
+            };
+            let client = build_client(api, base_url, policy, shared, Some("Example"));
+            let (result, events) = run_stream(client.as_ref()).await;
+            let completion =
+                result.unwrap_or_else(|error| panic!("{api} shared={with_shared}: {error:#}"));
+            assert_eq!(
+                completion.items[0].assistant_text().as_deref(),
+                Some("done"),
+                "{api} shared={with_shared}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 4, "{api} shared={with_shared}");
+            let retries = retries_of(&events);
+            assert_eq!(retries.len(), 3, "{api} shared={with_shared}: {retries:?}");
+            assert!(
+                retries[0].delay > Duration::from_secs(1)
+                    && retries[0].delay <= Duration::from_secs(2),
+                "{api} shared={with_shared}: first retry honours Retry-After: 1: {retries:?}"
+            );
+            // Attempt 3 has exp_step = 4s -> (2s, 4s], strictly above Retry-After: 1 (+1s jitter).
+            assert!(
+                retries[2].delay > Duration::from_secs(2)
+                    && retries[2].delay <= Duration::from_secs(4),
+                "{api} shared={with_shared}: 3rd retry must escalate past Retry-After: 1: {retries:?}"
+            );
+        });
+
+    let malformed_tasks = ["responses", "messages", "interactions", "chat"]
+        .into_iter()
+        .map(|api| async move {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let api_owned = api.to_owned();
+            let app = Router::new().fallback({
+                let calls = calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    let api = api_owned.clone();
+                    async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) < 4 {
+                            return Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::RETRY_AFTER, "not-a-delay")
+                                .body(Body::from(
+                                    json!({
+                                        "error": {
+                                            "message": "rate limited"
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(completed_sse(&api)))
+                            .unwrap()
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let shared = Some(Arc::new(SharedBackoff::with_timings(
+                Duration::from_secs(30),
+                Duration::from_millis(5),
+            )));
+            let policy = RetryPolicy {
+                base_delay: Duration::from_millis(40),
+                rate_limit_window: Duration::from_secs(30),
+                ..RetryPolicy::default()
+            };
+            let client = build_client(api, base_url, policy, shared, Some("Example"));
+            let (result, events) = run_stream(client.as_ref()).await;
+            let completion = result.unwrap_or_else(|error| panic!("{api}: {error:#}"));
+            assert_eq!(
+                completion.items[0].assistant_text().as_deref(),
+                Some("done"),
+                "{api}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 5, "{api}");
+            let retries = retries_of(&events);
+            assert_eq!(retries.len(), 4, "{api}: {retries:?}");
+            assert!(
+                retries[0].delay > Duration::from_millis(20)
+                    && retries[0].delay <= Duration::from_millis(40),
+                "{api}: malformed Retry-After falls back to plain backoff: {retries:?}"
+            );
+            assert!(
+                retries[3].delay > Duration::from_millis(160)
+                    && retries[3].delay <= Duration::from_millis(320),
+                "{api}: malformed Retry-After escalates exponentially: {retries:?}"
+            );
+        });
+
+    futures_util::future::join_all(short_tasks).await;
+    futures_util::future::join_all(malformed_tasks).await;
+}

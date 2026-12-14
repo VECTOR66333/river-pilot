@@ -207,7 +207,9 @@ internal fun rememberAttacher(
                     for (uri in uris) {
                         try {
                             val file = withContext(Dispatchers.IO) { PickedFile.read(resolver, uri) }
-                            attached(store.saveAttachment(host, file.name, file.mediaType, file.bytes))
+                            val saved = store.saveAttachment(host, file.name, file.mediaType, file.bytes)
+                            withContext(Dispatchers.Default) { primePickedAttachment(host, saved, file.bytes) }
+                            attached(saved)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {

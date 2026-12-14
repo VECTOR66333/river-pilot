@@ -1,11 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useContext } from 'react';
-import { isPicture, localPreview, pathReference } from './attachmentPreviews';
+import { isPicture, isVideo, localPreview, pathReference } from './attachmentPreviews';
 import type { AttachmentFilePreview } from './filePreviews';
 import { FileHost, Files } from './hooks';
 import { ImagePreview } from './ImagePreview';
 import { FileCard } from './MessageAttachments';
 import type { Attachment } from './types';
+import { VideoPlayBadge, VideoPreview } from './VideoPreview';
 
 /** A file on its way to the thread's host, shown from the moment it lands in the composer. */
 export interface Upload {
@@ -68,6 +69,15 @@ export function ComposerAttachments({
               variant="attachment"
               fallback={card(attachment)}
             />
+          ) : isVideo(attachment.mediaType) ? (
+            <VideoPreview
+              src={pathReference(attachment.path)}
+              alt={attachment.name}
+              name={attachment.name}
+              host={host}
+              variant="attachment"
+              fallback={card(attachment)}
+            />
           ) : (
             card(attachment)
           )}
@@ -104,6 +114,11 @@ export function ComposerAttachments({
             // A plain picture: it enlarges once it has landed and stays put.
             <span className="attachment-upload-thumb">
               {upload.preview && <img src={upload.preview} alt={upload.name} />}
+            </span>
+          ) : isVideo(upload.mediaType) ? (
+            <span className="attachment-upload-thumb video-upload-thumb">
+              <span className="video-poster-placeholder" aria-hidden="true" />
+              <VideoPlayBadge />
             </span>
           ) : (
             <FileCard

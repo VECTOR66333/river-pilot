@@ -118,6 +118,30 @@ fn content(part: &Content) -> Result<Value> {
     })
 }
 
+fn user_content_with_native_video(parts: &[Content], omit_images: bool) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    for part in parts.iter().filter(replayed) {
+        if let Content::InputText {
+            text,
+            attached_video: Some(staged_path),
+            ..
+        } = part
+            && !omit_images
+            && let Some(native_video) = crate::video::try_load_gemini_video_part(staged_path)
+        {
+            out.push(json!({"type": "text", "text": text}));
+            out.push(native_video);
+            continue;
+        }
+        if omit_images && matches!(part, Content::InputImage { .. }) {
+            out.push(json!({"type": "text", "text": IMAGE_LEFT_OUT}));
+        } else {
+            out.push(content(part)?);
+        }
+    }
+    Ok(out)
+}
+
 fn flush_calls(
     pending: &mut Vec<(String, String)>,
     deferred: &mut Vec<Value>,
@@ -202,27 +226,42 @@ fn input_steps(
                 if user_text || message.role == Role::Assistant {
                     after_tool_step = false;
                 }
+                let has_attached_video = message.role == Role::User
+                    && message.content.iter().any(|part| {
+                        matches!(
+                            part,
+                            Content::InputText {
+                                attached_video: Some(_),
+                                ..
+                            }
+                        )
+                    });
                 let omit_images = index < omit_images_through
-                    && message
-                        .content
-                        .iter()
-                        .any(|part| matches!(part, Content::InputImage { .. }));
+                    && (has_attached_video
+                        || message
+                            .content
+                            .iter()
+                            .any(|part| matches!(part, Content::InputImage { .. })));
                 if !omit_images && let Some(step) = native_step(message) {
                     steps.push(step.clone());
                     continue;
                 }
-                let mut content = message
-                    .content
-                    .iter()
-                    .filter(replayed)
-                    .map(|part| {
-                        if omit_images && matches!(part, Content::InputImage { .. }) {
-                            Ok(json!({"type":"text","text":IMAGE_LEFT_OUT}))
-                        } else {
-                            content(part)
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut content = if message.role == Role::User {
+                    user_content_with_native_video(&message.content, omit_images)?
+                } else {
+                    message
+                        .content
+                        .iter()
+                        .filter(replayed)
+                        .map(|part| {
+                            if omit_images && matches!(part, Content::InputImage { .. }) {
+                                Ok(json!({"type":"text","text":IMAGE_LEFT_OUT}))
+                            } else {
+                                content(part)
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
                 if course_correction {
                     content.push(json!({"type":"text","text":COURSE_CORRECTION_NOTE}));
                 }
@@ -413,7 +452,9 @@ fn image_parts(body: &Value) -> usize {
         .flatten()
         .filter_map(|step| step["content"].as_array())
         .flatten()
-        .filter(|part| part["type"] == "image" && part["data"].is_string())
+        .filter(|part| {
+            matches!(part["type"].as_str(), Some("image" | "video")) && part["data"].is_string()
+        })
         .count()
 }
 

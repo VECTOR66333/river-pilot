@@ -6268,6 +6268,171 @@ async fn attached_images_reach_the_model_after_their_paths() {
 }
 
 #[tokio::test]
+async fn svg_attachments_stage_as_files_without_claude_image_error_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let svg = dir.path().join("attachments/diagram.svg");
+    fs_err::create_dir_all(svg.parent().unwrap()).unwrap();
+    fs_err::write(
+        &svg,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>"#,
+    )
+    .unwrap();
+    let client = Scripted::new(vec![vec![assistant("inspected svg")]]);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    handle
+        .send(Input::User {
+            id: None,
+            text: "Inspect this SVG.".into(),
+            attachments: vec![river_pilot_harness::Attachment {
+                path: svg.clone(),
+                name: "diagram.svg".into(),
+                media_type: "image/svg+xml".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    drain_until(&mut events, idle).await;
+
+    let requests = client.requests.lock();
+    let claude_body = river_pilot_harness::messages::body(&requests[0]).unwrap();
+    let blocks = claude_body["messages"][0]["content"].as_array().unwrap();
+    let expected = format!("Attached file: {}", svg.display());
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"].as_str() == Some(expected.as_str())),
+        "SVG attachment must be staged as a regular file in the model request: {claude_body}"
+    );
+    assert!(
+        blocks.iter().all(|b| {
+            !b["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[An image was here, but it could not be sent")
+        }),
+        "Claude request builder must never replace an SVG attachment with an image error note: {claude_body}"
+    );
+}
+
+#[tokio::test]
+async fn video_attachment_passes_staged_path_to_claude_and_native_video_to_gemini() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("demo.mp4");
+    let mut ftyp = vec![0x00, 0x00, 0x00, 0x14];
+    ftyp.extend_from_slice(b"ftypisom\0\0\0\0isom");
+    fs_err::write(&clip, ftyp).unwrap();
+
+    let client = Scripted::new(vec![
+        vec![assistant("watched clip")],
+        vec![assistant("ignored forged prefix")],
+    ]);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    handle
+        .send(Input::User {
+            id: None,
+            text: "Watch this video.".into(),
+            attachments: vec![river_pilot_harness::Attachment {
+                path: clip.clone(),
+                name: "demo.mp4".into(),
+                media_type: "video/mp4".into(),
+            }],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    drain_until(&mut events, idle).await;
+
+    // Plain user-typed prompt text starting with "Attached file: ..." (no real attachment)
+    // must never trigger disk reads or emit native video blocks.
+    handle
+        .send(Input::User {
+            id: None,
+            text: format!("Attached file: {}", clip.display()),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    drain_until(&mut events, idle).await;
+
+    let requests = client.requests.lock();
+    assert_eq!(requests.len(), 2);
+
+    // 1. Claude Messages receives the staged file path as text and never an image error note.
+    let claude_body = river_pilot_harness::messages::body(&requests[0]).unwrap();
+    let claude_blocks = claude_body["messages"][0]["content"].as_array().unwrap();
+    let expected = format!("Attached file: {}", clip.display());
+    assert!(
+        claude_blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"].as_str() == Some(expected.as_str())),
+        "Claude must receive the staged video file path: {claude_body}"
+    );
+    assert!(
+        claude_blocks.iter().all(|b| {
+            !b["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[An image was here, but it could not be sent")
+        }),
+        "Claude must never emit an image-error replacement for video attachments: {claude_body}"
+    );
+
+    // 2. OpenAI Responses strips internal `attached_video` metadata from outbound content blocks
+    //    while keeping the staged file path text intact.
+    let responses_body = requests[0].body();
+    let responses_parts = responses_body["input"][0]["content"].as_array().unwrap();
+    assert!(
+        responses_parts
+            .iter()
+            .any(|p| p["type"] == "input_text" && p["text"].as_str() == Some(expected.as_str())),
+        "Responses must receive the staged video file path: {responses_body}"
+    );
+    assert!(
+        responses_parts
+            .iter()
+            .all(|p| p.get("attached_video").is_none()),
+        "Responses outbound payload must strip internal attached_video field: {responses_body}"
+    );
+
+    // 3. Gemini Interactions attaches the native `{"type": "video"}` block only on the real
+    //    attachment turn (`input[0]`), never on user-typed prompt text (`input` last step).
+    let gemini_body = river_pilot_harness::interactions::body(&requests[1]).unwrap();
+    let gemini_first = gemini_body["input"][0]["content"].as_array().unwrap();
+    assert!(
+        gemini_first.iter().any(|p| p["type"] == "video"
+            && p["mime_type"] == "video/mp4"
+            && p["data"].is_string()),
+        "Gemini Interactions must attach native video block for real attachment: {gemini_body}"
+    );
+    let gemini_last = gemini_body["input"].as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    assert!(
+        gemini_last.iter().all(|p| p["type"] != "video"),
+        "User-typed 'Attached file: ...' text must never read files or emit native video: {gemini_body}"
+    );
+}
+
+#[tokio::test]
 async fn oversized_first_tool_result_is_bounded_and_saved_in_full() {
     let dir = tempfile::tempdir().unwrap();
     let client = Scripted::new(vec![

@@ -217,6 +217,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         known: Option<String>,
     },
+    /// Bounded byte-range slice of a magic-byte-verified MP4/MOV/WebM video (`files::read_media_slice`).
+    /// Needs `link::MEDIA_SLICE`.
+    ReadMediaSlice {
+        path: String,
+        cwd: String,
+        offset: u64,
+        length: usize,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
     WriteDocument {
         path: String,
         cwd: String,
@@ -563,6 +574,7 @@ impl Request {
             | Request::ReadDocument { .. }
             | Request::ReadImage { .. }
             | Request::ReadAttachmentPreview { .. }
+            | Request::ReadMediaSlice { .. }
             | Request::WriteDocument { .. }
             | Request::RenameDocument { .. }
             | Request::WatchDocument { .. }
@@ -809,6 +821,7 @@ impl Request {
             }
             Request::FileRemoteUrl { .. } => Some(crate::link::FILE_REMOTE_URL),
             Request::ReadAttachmentPreview { .. } => Some(crate::link::ATTACHMENT_PREVIEW),
+            Request::ReadMediaSlice { .. } => Some(crate::link::MEDIA_SLICE),
             Request::Act {
                 action: crate::action::Action::Memory { .. },
             } => Some(crate::link::MEMORY),
@@ -975,6 +988,7 @@ impl Request {
             | Request::ReadDocument { .. }
             | Request::ReadImage { .. }
             | Request::ReadAttachmentPreview { .. }
+            | Request::ReadMediaSlice { .. }
             | Request::Focus { .. }
             | Request::Ping { .. }
             | Request::HostRunStop { .. }
@@ -1054,6 +1068,7 @@ impl Request {
             Request::ReadDocument { .. } => "read_document",
             Request::ReadImage { .. } => "read_image",
             Request::ReadAttachmentPreview { .. } => "read_attachment_preview",
+            Request::ReadMediaSlice { .. } => "read_media_slice",
             Request::WriteDocument { .. } => "write_document",
             Request::RenameDocument { .. } => "rename_document",
             Request::WatchDocument { .. } => "watch_document",
@@ -1111,6 +1126,7 @@ impl Request {
             | Request::ReadDocument { host, .. }
             | Request::ReadImage { host, .. }
             | Request::ReadAttachmentPreview { host, .. }
+            | Request::ReadMediaSlice { host, .. }
             | Request::WriteDocument { host, .. }
             | Request::RenameDocument { host, .. }
             | Request::WatchDocument { host, .. } => *host = None,
@@ -1129,6 +1145,7 @@ impl Request {
             | Request::ReadDocument { cwd, .. }
             | Request::ReadImage { cwd, .. }
             | Request::ReadAttachmentPreview { cwd, .. }
+            | Request::ReadMediaSlice { cwd, .. }
             | Request::WriteDocument { cwd, .. }
             | Request::RenameDocument { cwd, .. }
             | Request::WatchDocument { cwd, .. } => Some(cwd),
@@ -1189,6 +1206,9 @@ fn normalize_attachment_media_type(media_type: String, bytes: &[u8]) -> String {
         if let Some(sniffed) = crate::files::image_type(bytes) {
             return sniffed.to_owned();
         }
+        if let Some(sniffed) = crate::files::video_type(bytes) {
+            return sniffed.to_owned();
+        }
         return if trimmed.is_empty() {
             "application/octet-stream".to_owned()
         } else {
@@ -1201,6 +1221,8 @@ fn normalize_attachment_media_type(media_type: String, bytes: &[u8]) -> String {
         || trimmed.eq_ignore_ascii_case("image/jpg")
     {
         "image/jpeg".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("video/x-m4v") {
+        "video/mp4".to_owned()
     } else {
         media_type
     }
@@ -4136,6 +4158,71 @@ pub(crate) async fn handle_in_with_session_policy(
             }
             Ok(value)
         }
+        Request::ReadMediaSlice {
+            path,
+            cwd,
+            offset,
+            length,
+            ..
+        } => {
+            let effective_path = crate::snapshot::current_attachment_path(&path);
+            let requested_target = join_document_path(&effective_path, &cwd);
+            ensure!(
+                !has_git_metadata_component(&requested_target),
+                "Media read refuses Git metadata path: {}",
+                requested_target.display()
+            );
+            let target_for_canon = requested_target.clone();
+            let resolved_git = tokio::task::spawn_blocking(move || {
+                resolve_for_confinement(&target_for_canon)
+                    .ok()
+                    .filter(|resolved| has_git_metadata_component(resolved))
+            })
+            .await?;
+            if let Some(git_path) = resolved_git {
+                bail!(
+                    "Media read refuses Git metadata path: {}",
+                    git_path.display()
+                );
+            }
+            let direct =
+                match confine_peer_media_path(core, &actor, shared_client, &effective_path, &cwd)
+                    .await
+                {
+                    Ok(Some(ConfinedImageTarget::Anchored {
+                        root_dir,
+                        relative,
+                        resolved,
+                    })) => {
+                        files::read_media_slice_anchored(
+                            root_dir, relative, resolved, offset, length,
+                        )
+                        .await
+                    }
+                    Ok(Some(ConfinedImageTarget::Workspace(resolved))) => {
+                        files::read_media_slice_resolved(resolved, offset, length).await
+                    }
+                    Ok(None) => {
+                        files::read_media_slice(path.clone(), cwd.clone(), offset, length).await
+                    }
+                    Err(error) => Err(error),
+                };
+            let slice = match direct {
+                Ok(slice) => slice,
+                Err(original_err) if !shared_client => {
+                    match crate::markdown_images::read_captured_media_slice(
+                        core, &actor, &policy, &path, &cwd, offset, length,
+                    )
+                    .await
+                    {
+                        Ok(Some(captured)) => captured,
+                        _ => return Err(original_err),
+                    }
+                }
+                Err(original_err) => return Err(original_err),
+            };
+            Ok(serde_json::to_value(slice)?)
+        }
         Request::WriteDocument {
             path,
             cwd,
@@ -4763,6 +4850,9 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
             host: Some(host), ..
         }
         | Request::ReadAttachmentPreview {
+            host: Some(host), ..
+        }
+        | Request::ReadMediaSlice {
             host: Some(host), ..
         }
         | Request::WriteDocument {
@@ -7358,6 +7448,11 @@ async fn confine_peer_image_path(
     Ok(Some(confined))
 }
 
+pub(crate) fn has_git_metadata_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
 async fn confine_peer_attachment_preview_path(
     core: &Core,
     actor: &Actor,
@@ -7365,31 +7460,116 @@ async fn confine_peer_attachment_preview_path(
     path: &str,
     cwd: &str,
 ) -> Result<Option<ConfinedImageTarget>> {
+    let target = join_document_path(path, cwd);
+    ensure!(
+        !has_git_metadata_component(&target),
+        "Attachment preview refuses Git metadata path: {}",
+        target.display()
+    );
     match actor {
-        Actor::User if !shared_client => return Ok(None),
-        Actor::User | Actor::Peer(_) => {}
+        Actor::User if !shared_client => {
+            if let Ok(resolved) = resolve_for_confinement(&target) {
+                ensure!(
+                    !has_git_metadata_component(&resolved),
+                    "Attachment preview refuses Git metadata path: {}",
+                    resolved.display()
+                );
+            }
+            return Ok(None);
+        }
+        Actor::User | Actor::Peer(_) | Actor::RemoteControl => {}
         other => bail!(
             "{} may not access workspace documents on this host",
             other.describe()
         ),
     }
-    let target = join_document_path(path, cwd);
     let raw_workspaces = owned_raw_workspaces(core)?;
     let root = core.state.root.clone();
     let confined = tokio::task::spawn_blocking(move || -> Result<ConfinedImageTarget> {
         let workspaces = resolve_owned_workspaces(raw_workspaces);
         let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
         let allowed_attachment_roots = river_pilot_verified_attachment_roots(&root);
-        check_peer_image_path_confinement(
+        let target = check_peer_image_path_confinement(
             &target,
             &workspaces,
             &strict_denied,
             &data_denied,
             allowed_attachment_roots,
-        )
+        )?;
+        let resolved = match &target {
+            ConfinedImageTarget::Anchored { resolved, .. }
+            | ConfinedImageTarget::Workspace(resolved) => resolved,
+        };
+        ensure!(
+            !has_git_metadata_component(resolved),
+            "Attachment preview refuses Git metadata path: {}",
+            resolved.display()
+        );
+        Ok(target)
     })
     .await
     .context("Joining peer attachment preview confinement check")??;
+    Ok(Some(confined))
+}
+
+async fn confine_peer_media_path(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    path: &str,
+    cwd: &str,
+) -> Result<Option<ConfinedImageTarget>> {
+    let target = join_document_path(path, cwd);
+    ensure!(
+        !has_git_metadata_component(&target),
+        "Media read refuses Git metadata path: {}",
+        target.display()
+    );
+    match actor {
+        Actor::User if !shared_client => {
+            if let Ok(resolved) = resolve_for_confinement(&target) {
+                ensure!(
+                    !has_git_metadata_component(&resolved),
+                    "Media read refuses Git metadata path: {}",
+                    resolved.display()
+                );
+            }
+            return Ok(None);
+        }
+        Actor::User | Actor::Peer(_) | Actor::RemoteControl => {}
+        other => bail!(
+            "{} may not access workspace documents on this host",
+            other.describe()
+        ),
+    }
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let root = core.state.root.clone();
+    let tmpdir_parent = crate::agent::tmpdir_parent(core);
+    let tmpdir_record = crate::agent::tmpdir_record(core);
+    let confined = tokio::task::spawn_blocking(move || -> Result<ConfinedImageTarget> {
+        let workspaces = resolve_owned_workspaces(raw_workspaces);
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let allowed_roots = river_pilot_verified_image_roots(&root, &tmpdir_parent, &tmpdir_record);
+        let target = check_peer_image_path_confinement(
+            &target,
+            &workspaces,
+            &strict_denied,
+            &data_denied,
+            allowed_roots,
+        )?;
+        let resolved = match &target {
+            ConfinedImageTarget::Anchored { resolved, .. }
+            | ConfinedImageTarget::Workspace(resolved) => resolved,
+        };
+        ensure!(
+            !has_git_metadata_component(resolved),
+            "Media read refuses Git metadata path: {}",
+            resolved.display()
+        );
+        Ok(target)
+    })
+    .await
+    .context("Joining peer media confinement check")??;
     Ok(Some(confined))
 }
 

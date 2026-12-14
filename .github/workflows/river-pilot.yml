@@ -115,6 +115,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: (startsWith(matrix.part, 'frontend-') || matrix.part == 'notices')
+        with:
+          node-version-file: .nvmrc
+
       - name: Install the Tauri system packages
         if: (matrix.part == 'rust' || matrix.part == 'clippy' || matrix.part == 'no-signin')
         run: |
@@ -626,6 +631,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
       - name: Install WebKitGTK
         run: |
           sudo apt-get update
@@ -725,6 +734,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
 
       - name: Keep only the pinned Rust toolchain
         shell: pwsh
@@ -838,6 +851,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
 
       - name: Verify release eligibility
         shell: pwsh
@@ -985,6 +1002,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
       - name: Resolve build identity
         run: |
           python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" > "$RUNNER_TEMP/river-pilot-build.json"
@@ -1123,6 +1144,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
 
       # Signing reads the release secrets; the revision it signs must
       # already be on main.

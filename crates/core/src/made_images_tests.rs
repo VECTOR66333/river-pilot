@@ -37,7 +37,19 @@ fn the_bytes_say_what_a_picture_is() {
     assert_eq!(sniff(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
     assert_eq!(sniff(b"GIF89a..."), Some("image/gif"));
     assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+    assert_eq!(sniff(b"\0\0\0\x14ftypisom\0\0\0\0isom"), Some("video/mp4"));
+    assert_eq!(
+        sniff(b"\0\0\0\x14ftypqt  \0\0\0\0qt  "),
+        Some("video/quicktime")
+    );
     assert_eq!(sniff(b"<svg></svg>"), None);
+    assert_eq!(
+        named_images("ffmpeg -i in.avi out/demo.mp4 && cp a.MOV b.webm", ""),
+        ["out/demo.mp4", "a.MOV", "b.webm"]
+    );
+    assert!(copy_name("c1", 0, "video/mp4").ends_with(".mp4"));
+    assert!(copy_name("c1", 1, "video/quicktime").ends_with(".mov"));
+    assert!(copy_name("c1", 2, "video/webm").ends_with(".webm"));
 }
 
 #[test]

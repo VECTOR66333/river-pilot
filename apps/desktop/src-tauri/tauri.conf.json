@@ -27,8 +27,8 @@
     ],
     "security": {
       "dangerousDisableAssetCspModification": ["style-src"],
-      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420; frame-src river-pilot-page: http://*.localhost",
-      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; script-src 'self'; frame-src river-pilot-page: http://*.localhost"
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' river-pilot-media: http://*.localhost data:; connect-src ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420; frame-src river-pilot-page: http://*.localhost",
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data:; media-src 'self' river-pilot-media: http://*.localhost data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; script-src 'self'; frame-src river-pilot-page: http://*.localhost"
     }
   },
   "bundle": {

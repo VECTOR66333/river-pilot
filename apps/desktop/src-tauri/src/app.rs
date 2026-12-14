@@ -668,9 +668,14 @@ where
     let builder = tauri::Builder::default()
         .manage(crate::browser::Pages::default())
         .manage(crate::page_preview::PagePreviews::default())
+        .manage(crate::media_protocol::MediaStreams::default())
         .register_asynchronous_uri_scheme_protocol(
             crate::page_preview::scheme(),
             crate::page_preview::protocol,
+        )
+        .register_asynchronous_uri_scheme_protocol(
+            crate::media_protocol::scheme(),
+            crate::media_protocol::protocol,
         );
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!river_pilot_core::agent::hands_off());
@@ -1027,6 +1032,9 @@ where
             crate::page_preview::page_preview_open,
             crate::page_preview::page_preview_close,
             crate::page_preview::page_preview_delete_thread,
+            crate::media_protocol::open_media_stream,
+            open_media_file,
+            save_media_as,
             crate::themes::user_themes,
             crate::themes::open_themes_folder,
             crate::dock_icon::set_dock_icon,
@@ -2837,6 +2845,106 @@ async fn save_attachment_as(
         return Ok(None);
     };
     tokio::fs::copy(source, &destination)
+        .await
+        .map_err(|error| format!("Saving {}: {error}", destination.display()))?;
+    Ok(Some(destination.display().to_string()))
+}
+
+/// Opens a local video (`attachments/`, `captures/`, workspace `cwd`, or retained Markdown
+/// capture) in the system's default player after verifying confinement, extension, and video
+/// container magic bytes via `Request::ReadMediaSlice`.
+#[tauri::command]
+async fn open_media_file(
+    hub: tauri::State<'_, Hub>,
+    path: String,
+    cwd: String,
+) -> Result<(), String> {
+    let checked = handle(
+        &hub,
+        Request::ReadMediaSlice {
+            path,
+            cwd,
+            offset: 0,
+            length: 96,
+            host: None,
+        },
+    )
+    .await?;
+    let resolved = checked["path"].as_str().ok_or("Video path missing")?;
+    let ext_ok = std::path::Path::new(resolved)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ["mp4", "m4v", "mov", "webm"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        });
+    if !ext_ok {
+        return Err(format!(
+            "{resolved} is not named as an MP4, MOV, or WebM video"
+        ));
+    }
+    tauri_plugin_opener::open_path(resolved, None::<&str>)
+        .context("Opening video file")
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Saves a copy of any authorized video (`attachments/`, workspace `cwd`, `captures/`, or remote
+/// peer `host`) where the user chooses via `Request::ReadMediaSlice`.
+#[tauri::command]
+async fn save_media_as(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Hub>,
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    name: String,
+) -> Result<Option<String>, String> {
+    use base64::Engine as _;
+    let first = handle(
+        &hub,
+        Request::ReadMediaSlice {
+            path: path.clone(),
+            cwd: cwd.clone(),
+            offset: 0,
+            length: river_pilot_core::files::MAX_MEDIA_SLICE_BYTES,
+            host: host.clone(),
+        },
+    )
+    .await?;
+    let Some(destination) = save_destination(&app, &name).await? else {
+        return Ok(None);
+    };
+    let max_bytes: usize = 20 * 1024 * 1024;
+    let mut assembled = base64::engine::general_purpose::STANDARD
+        .decode(first["bytesBase64"].as_str().unwrap_or(""))
+        .map_err(|err| format!("Decoding video slice: {err}"))?;
+    let mut eof = first["eof"].as_bool().unwrap_or(false);
+    while !eof {
+        let next = handle(
+            &hub,
+            Request::ReadMediaSlice {
+                path: path.clone(),
+                cwd: cwd.clone(),
+                offset: assembled.len() as u64,
+                length: river_pilot_core::files::MAX_MEDIA_SLICE_BYTES,
+                host: host.clone(),
+            },
+        )
+        .await?;
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(next["bytesBase64"].as_str().unwrap_or(""))
+            .map_err(|err| format!("Decoding video slice: {err}"))?;
+        if chunk.is_empty() {
+            break;
+        }
+        if assembled.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("Video exceeds the 20 MiB limit".to_owned());
+        }
+        assembled.extend_from_slice(&chunk);
+        eof = next["eof"].as_bool().unwrap_or(false);
+    }
+    tokio::fs::write(&destination, &assembled)
         .await
         .map_err(|error| format!("Saving {}: {error}", destination.display()))?;
     Ok(Some(destination.display().to_string()))

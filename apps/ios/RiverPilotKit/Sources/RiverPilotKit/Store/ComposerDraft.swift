@@ -9,12 +9,14 @@ import Foundation
 /// dictation buffer — is ignored instead of restoring the sent message.
 public struct ComposerDraft: Equatable, Hashable, Sendable {
     public var text: String
+    public var attachments: [Attachment]
     /// Monotonic token identifying the active `TextField` editing session.
     /// Increments only on programmatic clear or restore, never during typing.
     public private(set) var generation: Int
 
-    public init(text: String = "", generation: Int = 0) {
+    public init(text: String = "", attachments: [Attachment] = [], generation: Int = 0) {
         self.text = text
+        self.attachments = attachments
         self.generation = generation
     }
 
@@ -23,7 +25,11 @@ public struct ComposerDraft: Equatable, Hashable, Sendable {
     }
 
     public var isEmpty: Bool {
-        text.isEmpty
+        text.isEmpty && attachments.isEmpty
+    }
+
+    public var hasSendableContent: Bool {
+        !trimmedText.isEmpty || !attachments.isEmpty
     }
 
     /// The text visible to a `TextField` bound to `session`. A dismantled
@@ -51,25 +57,37 @@ public struct ComposerDraft: Equatable, Hashable, Sendable {
         return prompt
     }
 
+    /// Consumes both text and attached files for sending, permitting attachment-only messages.
+    public mutating func takeSubmission() -> (prompt: String, attachments: [Attachment])? {
+        let prompt = trimmedText
+        let attached = attachments
+        guard !prompt.isEmpty || !attached.isEmpty else { return nil }
+        clear()
+        return (prompt, attached)
+    }
+
     /// Clears the draft and advances `generation` to reset the backing text view.
     public mutating func clear() {
         text = ""
+        attachments = []
         generation &+= 1
     }
 
-    /// Clears the draft only when its trimmed text still equals `submitted`,
-    /// preserving anything typed while an asynchronous question answer was in
-    /// flight. Returns `true` when cleared.
+    /// Clears the draft text only when its trimmed text still equals `submitted`,
+    /// preserving unsent `attachments` and anything typed while an asynchronous
+    /// question answer was in flight. Returns `true` when cleared.
     @discardableResult
     public mutating func clearIfUnchanged(matchingTrimmed submitted: String) -> Bool {
         guard trimmedText == submitted else { return false }
-        clear()
+        text = ""
+        generation &+= 1
         return true
     }
 
-    /// Restores failed message text into a fresh editing session.
-    public mutating func restore(_ restored: String) {
+    /// Restores failed message text and attachments into a fresh editing session.
+    public mutating func restore(_ restored: String, attachments: [Attachment] = []) {
         text = restored
+        self.attachments = attachments
         generation &+= 1
     }
 }

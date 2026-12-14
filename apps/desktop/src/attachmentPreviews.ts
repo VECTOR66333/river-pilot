@@ -3,10 +3,14 @@ import type { Attachment } from './types';
 /** The media types an attachment shows as a picture: those the host's `read_image` reads. */
 const PICTURES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml']);
 
+/** The media types an attachment shows as a playable video with poster thumbnail. */
+const VIDEOS = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+
 const LEGACY_IMAGE_TYPES = new Map<string, string>([
   ['image/x-png', 'image/png'],
   ['image/pjpeg', 'image/jpeg'],
   ['image/jpg', 'image/jpeg'],
+  ['video/x-m4v', 'video/mp4'],
 ]);
 
 const EXTENSION_TYPES = new Map<string, string>([
@@ -16,6 +20,10 @@ const EXTENSION_TYPES = new Map<string, string>([
   ['gif', 'image/gif'],
   ['webp', 'image/webp'],
   ['svg', 'image/svg+xml'],
+  ['mp4', 'video/mp4'],
+  ['m4v', 'video/mp4'],
+  ['mov', 'video/quicktime'],
+  ['webm', 'video/webm'],
   ['pdf', 'application/pdf'],
   ['json', 'application/json'],
   ['csv', 'text/csv'],
@@ -25,7 +33,21 @@ const EXTENSION_TYPES = new Map<string, string>([
 ]);
 
 export function isPicture(mediaType: string): boolean {
-  return PICTURES.has(mediaType.toLowerCase());
+  const clean = mediaType.trim().toLowerCase().split(';')[0] ?? '';
+  return PICTURES.has(clean);
+}
+
+export function isVideo(mediaType: string): boolean {
+  const clean = mediaType.trim().toLowerCase().split(';')[0] ?? '';
+  return VIDEOS.has(clean);
+}
+
+export function isVideoSource(src: string): boolean {
+  const trimmed = src.trim();
+  if (!trimmed || /^https?:/i.test(trimmed) || /^data:(?!video\/)/i.test(trimmed)) return false;
+  if (/^data:video\//i.test(trimmed)) return true;
+  const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? trimmed;
+  return /\.(?:mp4|m4v|mov|webm)$/i.test(withoutQuery);
 }
 
 /** The media type a file path's extension says it holds. */
@@ -57,6 +79,10 @@ const MEDIA_KIND_LABELS: Record<string, string> = {
   'image/gif': 'GIF',
   'image/webp': 'WEBP',
   'image/svg+xml': 'SVG',
+  'application/svg+xml': 'SVG',
+  'video/mp4': 'MP4',
+  'video/quicktime': 'MOV',
+  'video/webm': 'WEBM',
   'application/pdf': 'PDF',
   'application/json': 'JSON',
   'text/csv': 'CSV',

@@ -224,12 +224,13 @@ public struct Item: Codable, Hashable, Sendable, Identifiable {
     /// start, as a cached turn row cuts a long text short; nil when `text`
     /// is whole.
     public var textBytes: Int?
+    public var attachments: [Attachment]?
 
     public init(
         id: String, seq: Int? = nil, threadId: String, kind: ItemKind, text: String, state: ItemState,
         from: String? = nil, answerTo: String? = nil, message: ItemMessage? = nil, request: ItemRequest? = nil, tool: ToolCall? = nil,
         at: String? = nil, doneAt: String? = nil, notification: Bool? = nil, scheduled: Bool? = nil, display: String? = nil,
-        textBytes: Int? = nil
+        textBytes: Int? = nil, attachments: [Attachment]? = nil
     ) {
         self.id = id
         self.seq = seq
@@ -248,6 +249,7 @@ public struct Item: Codable, Hashable, Sendable, Identifiable {
         self.scheduled = scheduled
         self.display = display
         self.textBytes = textBytes
+        self.attachments = attachments
     }
 
     public var isOwnPrompt: Bool { kind == .user && from == nil && scheduled != true }
@@ -283,6 +285,7 @@ public struct QueuedMessage: Codable, Hashable, Sendable, Identifiable {
     /// The user steered this message: the running turn takes it at its next
     /// model call rather than waiting for the turn to end.
     public var steer: Bool?
+    public var attachments: [Attachment]?
 
     public var isOwnPrompt: Bool { from == nil && scheduled != true }
     /// The host is already handing it to the thread.
@@ -317,6 +320,12 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var warpEdits: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
+    /// The host serves `save_attachment`.
+    public var attachments: Bool?
+    /// The host serves `read_attachment_preview`.
+    public var attachmentPreviews: Bool?
+    /// The host serves `read_media_slice` for streaming video playback.
+    public var mediaSlices: Bool?
     /// The host serves `plans`, `plan` and `read_brief`.
     public var documents: Bool?
     /// The host accepts `direct_pair` through a paired hub to issue a key-bound `v=2` link.
@@ -450,7 +459,7 @@ public struct ResumedAll: Codable, Hashable, Sendable {
 public enum Action: Sendable, Equatable {
     /// Always a steer: it joins the running turn at its next model call, and on an
     /// idle thread it starts one. The app has no other delivery.
-    case send(threadId: String, request: String, prompt: String)
+    case send(threadId: String, request: String, prompt: String, attachments: [Attachment] = [])
     case stop(threadId: String)
     case stopAll
     case resumeAll
@@ -464,19 +473,24 @@ public enum Action: Sendable, Equatable {
 
     /// An outbox command an earlier build sent as `queue`, sent again as it
     /// went then (`PendingSend.sentAsQueue`). No new send is ever built this way.
-    static func legacyQueuedSend(threadId: String, request: String, prompt: String) -> JSONValue {
+    static func legacyQueuedSend(
+        threadId: String,
+        request: String,
+        prompt: String,
+        attachments: [Attachment] = []
+    ) -> JSONValue {
         [
             "action": "send", "id": .string(threadId), "request": .string(request), "prompt": .string(prompt),
-            "skills": [], "attachments": [], "delivery": "queue",
+            "skills": [], "attachments": (try? JSONValue(encoding: attachments)) ?? [], "delivery": "queue",
         ]
     }
 
     public var json: JSONValue {
         switch self {
-        case .send(let threadId, let request, let prompt):
+        case .send(let threadId, let request, let prompt, let attachments):
             return [
                 "action": "send", "id": .string(threadId), "request": .string(request), "prompt": .string(prompt),
-                "skills": [], "attachments": [], "delivery": "steer",
+                "skills": [], "attachments": (try? JSONValue(encoding: attachments)) ?? [], "delivery": "steer",
             ]
         case .stop(let threadId):
             return ["action": "stop", "id": .string(threadId)]

@@ -1263,6 +1263,106 @@ class ThreadStore(
         return withContext(work) { result.decode<ImageDocument>().image() }
     }
 
+    /** Bounded preview of a non-image attachment on `host`'s disk (`read_attachment_preview`). */
+    suspend fun readAttachmentPreview(
+        host: String,
+        path: String,
+        cwd: String,
+        known: String? = null,
+    ): AttachmentFilePreview? {
+        if (host(host)?.snapshot?.capabilities?.attachmentPreviews != true) return null
+        val result =
+            relay.call(
+                host,
+                "read_attachment_preview",
+                buildJsonObject {
+                    put("path", path)
+                    put("cwd", cwd)
+                    if (known != null) put("known", known)
+                },
+            )
+        return withContext(work) { result.decode<AttachmentPreviewReply>().toPreview() }
+    }
+
+    /** Reads one bounded byte slice (`<= 2 MiB`) of a verified video file (`read_media_slice`). */
+    suspend fun readMediaSlice(
+        host: String,
+        path: String,
+        cwd: String,
+        offset: Long,
+        length: Int = 512 * 1024,
+    ): MediaSliceReply {
+        val result =
+            relay.call(
+                host,
+                "read_media_slice",
+                buildJsonObject {
+                    put("path", path)
+                    put("cwd", cwd)
+                    put("offset", offset)
+                    put("length", length)
+                },
+            )
+        return withContext(work) { result.decode<MediaSliceReply>() }
+    }
+
+    /** Downloads a video via `read_media_slice` into `<cacheRoot>/river-pilot-media/` for scrubbing playback. */
+    suspend fun downloadVideoToCache(
+        host: String,
+        path: String,
+        cwd: String,
+        cacheRoot: java.io.File,
+    ): java.io.File {
+        val dir = java.io.File(cacheRoot, "river-pilot-media")
+        withContext(work) { dir.mkdirs() }
+        val digest =
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest("$host\u0000$cwd\u0000$path".encodeToByteArray())
+                .joinToString("") { "%02x".format(it) }
+        val ext = path.substringAfterLast('.', "").lowercase()
+        val safeExt = if (ext in setOf("mp4", "m4v", "mov", "webm")) ext else "mp4"
+        val dest = java.io.File(dir, "$digest.$safeExt")
+        if (withContext(work) { dest.exists() && dest.length() > 0L }) return dest
+
+        val part = java.io.File(dir, ".${java.util.UUID.randomUUID()}.part")
+        var offset = 0L
+        val maxBytes = 20L * 1024L * 1024L
+        val outHolder = java.util.concurrent.atomic.AtomicReference<java.io.FileOutputStream?>(null)
+        try {
+            val stream =
+                withContext(work) {
+                    val opened = java.io.FileOutputStream(part)
+                    outHolder.set(opened)
+                    opened
+                }
+            while (true) {
+                val slice = readMediaSlice(host, path, cwd, offset)
+                val chunk =
+                    withContext(work) { java.util.Base64.getDecoder().decode(slice.bytesBase64) }
+                offset += chunk.size
+                if (offset > maxBytes) throw StoreError.AttachmentTooLarge(path)
+                if (chunk.isNotEmpty()) {
+                    withContext(work) { stream.write(chunk) }
+                }
+                if (slice.eof || chunk.isEmpty()) break
+            }
+            withContext(kotlinx.coroutines.NonCancellable + work) {
+                runCatching { outHolder.getAndSet(null)?.close() }
+                if (dest.exists()) dest.delete()
+                if (!part.renameTo(dest)) {
+                    part.copyTo(dest, overwrite = true)
+                    part.delete()
+                }
+            }
+            return dest
+        } finally {
+            withContext(kotlinx.coroutines.NonCancellable + work) {
+                runCatching { outHolder.getAndSet(null)?.close() }
+                if (part.exists()) part.delete()
+            }
+        }
+    }
+
     /** Stops every running turn and pauses every persistent thread on `host` and the hosts linked to it. */
     suspend fun stopAll(
         host: String,

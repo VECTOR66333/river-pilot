@@ -1,0 +1,578 @@
+package ai.river.pilot.ui
+
+import ai.river.pilot.kit.Attachment
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Color
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
+class AttachmentCardsTest {
+    @get:Rule val compose = createComposeRule()
+
+    @After
+    fun tearDown() {
+        clearPictureCache()
+    }
+
+    private fun samplePngBytes(): ByteArray {
+        val bmp = Bitmap.createBitmap(160, 120, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.rgb(24, 64, 128))
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun sentAttachmentsRenderBelowChatBubbleWithPureImageAnd128x120FileCards() {
+        val img = Attachment("/att/shot.png", "Image 1", "image/png")
+        val md = Attachment("/att/hello.md", "hello.md", "text/markdown")
+        val csv = Attachment("/att/metrics.csv", "metrics.csv", "text/csv")
+        val zip = Attachment("/att/bundle.zip", "bundle.zip", "application/zip")
+
+        primePickedAttachment("mac", img, samplePngBytes())
+        primePickedAttachment("mac", md, "# Summary\n\n- Mobile cards".encodeToByteArray())
+        primePickedAttachment("mac", csv, "Service,RPS\ngateway,1420\n".encodeToByteArray())
+        primePickedAttachment("mac", zip, byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00))
+
+        val scope =
+            kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+            )
+        val relay =
+            ai.river.pilot.kit.RelayClient(
+                "wss://pic.invalid/client",
+                { error("offline") },
+                kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1),
+            )
+        val store =
+            ai.river.pilot.kit.ThreadStore(relay, scope, kotlinx.coroutines.Dispatchers.Default)
+        val links = MarkdownLinks(pictures = PictureSource(store, "mac", "/repo"))
+        try {
+
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        UserBubble(
+                            text = "Here are the project files:",
+                            attachments = listOf(img, md, csv, zip),
+                        )
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            val bubbleBounds =
+                compose.onNodeWithText("Here are the project files:").getUnclippedBoundsInRoot()
+            val attachmentsBounds = compose.onNodeWithTag("attachments").getUnclippedBoundsInRoot()
+            assertTrue(
+                "attachments (${attachmentsBounds.top}) must sit below bubble (${bubbleBounds.bottom})",
+                attachmentsBounds.top >= bubbleBounds.bottom,
+            )
+
+            // Sent image is pure 120dp-high preview with no filename footer text.
+            val pictureBounds =
+                compose.onNodeWithTag("picture").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertEquals(120f, pictureBounds.height.value, 1f)
+            compose.onAllNodesWithTag("attachment-card").assertCountEquals(3)
+
+            val cardBounds =
+                compose.onAllNodesWithTag("attachment-card")[0].getUnclippedBoundsInRoot()
+            assertEquals(128f, cardBounds.width.value, 1f)
+            assertEquals(120f, cardBounds.height.value, 1f)
+
+            compose.onNodeWithText("hello.md").assertIsDisplayed()
+            compose.onNodeWithText("MD").assertIsDisplayed()
+            compose.onNodeWithText("metrics.csv").assertIsDisplayed()
+            compose.onNodeWithText("CSV").assertIsDisplayed()
+            compose.onNodeWithText("bundle.zip").assertIsDisplayed()
+            compose.onAllNodesWithText("ZIP").onFirst().assertIsDisplayed()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun composerAttachmentsRender56dpCompactTilesAndInvokeRemove() {
+        val md = Attachment("/att/hello.md", "hello.md", "text/markdown")
+        primePickedAttachment("mac", md, "# Draft".encodeToByteArray())
+        val removed = mutableListOf<Attachment>()
+
+        compose.setContent {
+            RiverPilotTheme {
+                AttachmentsRow(attachments = listOf(md), onRemove = { removed += it })
+            }
+        }
+        compose.waitForIdle()
+
+        val cardBounds =
+            compose.onNodeWithTag("attachment-card").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals(116f, cardBounds.width.value, 1f)
+        assertEquals(56f, cardBounds.height.value, 1f)
+
+        compose.onNodeWithTag("remove-attachment").performClick()
+        assertEquals(listOf(md), removed)
+    }
+
+    @Test
+    fun attachmentsLoadLightweightPreviewsOnMountAndDownloadFullFilesOnlyWhenPressed() {
+        val frames =
+            kotlinx.coroutines.channels.Channel<String>(
+                kotlinx.coroutines.channels.Channel.UNLIMITED
+            )
+        val fullImageCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val previewCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val sliceCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val pngBase64 = java.util.Base64.getEncoder().encodeToString(samplePngBytes())
+        val socket =
+            object : ai.river.pilot.kit.WebSocketConnection {
+                override suspend fun send(text: String) {
+                    val frame = ai.river.pilot.kit.RiverPilotJson.parseToJsonElement(text)
+                    val obj = frame as? kotlinx.serialization.json.JsonObject ?: return
+                    val id = obj["id"] ?: return
+                    val call =
+                        (obj["call"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                            ?: return
+                    val args = obj["args"] as? kotlinx.serialization.json.JsonObject
+                    val path =
+                        (args?.get("path") as? kotlinx.serialization.json.JsonPrimitive)
+                            ?.content
+                            .orEmpty()
+                    when (call) {
+                        "snapshot" -> {
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"mac","result":{"threads":[],"items":[],"queued":[],"alerts":{},"capabilities":{"attachmentPreviews":true,"mediaSlices":true}}}"""
+                            )
+                        }
+                        "read_image" -> {
+                            fullImageCalls.incrementAndGet()
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"mac","result":{"path":"$path","url":"data:image/png;base64,$pngBase64"}}"""
+                            )
+                        }
+                        "read_attachment_preview" -> {
+                            previewCalls.incrementAndGet()
+                            val reply =
+                                when {
+                                    path.endsWith(".md") ->
+                                        """{"kind":"text","path":"$path","text":"# Lightweight Preview\nBody","etag":"e-md"}"""
+                                    else ->
+                                        """{"kind":"image","path":"$path","url":"data:image/png;base64,$pngBase64","size":2048,"etag":"e-img"}"""
+                                }
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"mac","result":$reply}"""
+                            )
+                        }
+                        "read_media_slice" -> {
+                            sliceCalls.incrementAndGet()
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"mac","result":{"path":"$path","mediaType":"video/mp4","totalBytes":16,"offset":0,"bytesBase64":"AAAAFGZ0eXBpc29t","eof":true}}"""
+                            )
+                        }
+                    }
+                }
+
+                override suspend fun receive(): String = frames.receive()
+
+                override suspend fun ping() = Unit
+
+                override fun close() {
+                    frames.close()
+                }
+            }
+
+        val scope =
+            kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+            )
+        val relay =
+            ai.river.pilot.kit.RelayClient(
+                "wss://pic.invalid/client",
+                { socket },
+                kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1),
+            )
+        val store =
+            ai.river.pilot.kit.ThreadStore(relay, scope, kotlinx.coroutines.Dispatchers.Default)
+        val links = MarkdownLinks(pictures = PictureSource(store, "mac", "/repo"))
+        val remoteImg = Attachment("/att/remote.png", "remote.png", "image/png")
+        val md = Attachment("/att/upgrade.md", "upgrade.md", "text/markdown")
+        val vid = Attachment("/att/clip.mp4", "clip.mp4", "video/mp4")
+
+        try {
+            compose.runOnUiThread { store.start() }
+            frames.trySend(
+                """{"type":"hosts","hosts":[{"id":"mac","name":"Mac","protocol":1,"version":"1.0"}]}"""
+            )
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                store.host("mac")?.snapshot != null
+            }
+
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        UserBubble(
+                            text = "Remote attachments:",
+                            attachments = listOf(remoteImg, md, vid),
+                        )
+                    }
+                }
+            }
+
+            // 1. All 3 cards fetch lightweight previews (`read_attachment_preview`), with ZERO
+            //    full-file `read_image` or `read_media_slice` downloads!
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                previewCalls.get() == 3
+            }
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                runCatching { compose.onNodeWithText("Lightweight Preview").assertIsDisplayed() }
+                    .isSuccess
+            }
+            assertEquals(0, fullImageCalls.get())
+            assertEquals(0, sliceCalls.get())
+
+            // 2. Pressing the image preview fetches full-resolution `read_image` on demand.
+            compose.onNodeWithTag("picture").performClick()
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                fullImageCalls.get() == 1
+            }
+            compose.onNodeWithTag("picture-whole").performClick()
+            compose.waitForIdle()
+
+            // 3. Pressing the video poster fetches `read_media_slice` on demand.
+            compose.onNodeWithTag("sent-video").performClick()
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                sliceCalls.get() >= 1
+            }
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun sentAndComposerVideoAttachmentsRenderPure120dpAnd56dpPosterPreviewsWithDuration() {
+        val video = Attachment("/att/demo.mp4", "demo.mp4", "video/mp4")
+        val poster =
+            android.graphics.Bitmap.createBitmap(320, 180, android.graphics.Bitmap.Config.ARGB_8888)
+        primeVideoPreview(
+            host = "mac",
+            attachment = video,
+            posterBitmap = poster,
+            durationMs = 14_200L,
+            width = 1920,
+            height = 1080,
+            size = 20L,
+        )
+
+        val scope =
+            kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+            )
+        val relay =
+            ai.river.pilot.kit.RelayClient(
+                "wss://pic.invalid/client",
+                { throw AssertionError("unexpected connect") },
+                kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1),
+            )
+        val store =
+            ai.river.pilot.kit.ThreadStore(relay, scope, kotlinx.coroutines.Dispatchers.Default)
+        val links = MarkdownLinks(pictures = PictureSource(store, "mac", "/repo"))
+
+        try {
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        androidx.compose.foundation.layout.Column {
+                            UserBubble(text = "Check this clip:", attachments = listOf(video))
+                            AttachmentsRow(attachments = listOf(video), onRemove = {})
+                        }
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            val sentBounds =
+                compose.onNodeWithTag("sent-video").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertEquals(120f, sentBounds.height.value, 1f)
+
+            val composerBounds =
+                compose
+                    .onNodeWithTag("composer-video")
+                    .assertIsDisplayed()
+                    .getUnclippedBoundsInRoot()
+            assertEquals(56f, composerBounds.width.value, 1f)
+            assertEquals(56f, composerBounds.height.value, 1f)
+
+            compose.onAllNodesWithText("0:14").onFirst().assertIsDisplayed()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun imagesRemainOpenableViaReadImageOnHostsWithoutPreviewCapability() {
+        val frames =
+            kotlinx.coroutines.channels.Channel<String>(
+                kotlinx.coroutines.channels.Channel.UNLIMITED
+            )
+        val fullImageCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val previewCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val pngBase64 = java.util.Base64.getEncoder().encodeToString(samplePngBytes())
+        val socket =
+            object : ai.river.pilot.kit.WebSocketConnection {
+                override suspend fun send(text: String) {
+                    val obj =
+                        ai.river.pilot.kit.RiverPilotJson.parseToJsonElement(text)
+                            as? kotlinx.serialization.json.JsonObject ?: return
+                    val id = obj["id"] ?: return
+                    val call =
+                        (obj["call"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                            ?: return
+                    when (call) {
+                        "snapshot" ->
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"old-mac","result":{"threads":[],"items":[],"queued":[],"alerts":{},"capabilities":{}}}"""
+                            )
+                        "read_image" -> {
+                            fullImageCalls.incrementAndGet()
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"old-mac","result":{"path":"/att/legacy.png","url":"data:image/png;base64,$pngBase64"}}"""
+                            )
+                        }
+                        "read_attachment_preview" -> previewCalls.incrementAndGet()
+                    }
+                }
+
+                override suspend fun receive(): String = frames.receive()
+
+                override suspend fun ping() = Unit
+
+                override fun close() {
+                    frames.close()
+                }
+            }
+
+        val scope =
+            kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+            )
+        val relay =
+            ai.river.pilot.kit.RelayClient(
+                "wss://pic.invalid/client",
+                { socket },
+                kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1),
+            )
+        val store =
+            ai.river.pilot.kit.ThreadStore(relay, scope, kotlinx.coroutines.Dispatchers.Default)
+        val links = MarkdownLinks(pictures = PictureSource(store, "old-mac", "/repo"))
+        val legacyImg = Attachment("/att/legacy.png", "legacy.png", "image/png")
+
+        try {
+            compose.runOnUiThread { store.start() }
+            frames.trySend(
+                """{"type":"hosts","hosts":[{"id":"old-mac","name":"Old Mac","protocol":1,"version":"1.0"}]}"""
+            )
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                store.host("old-mac")?.snapshot != null
+            }
+
+            compose.setContent {
+                RiverPilotTheme {
+                    CompositionLocalProvider(LocalMarkdownLinks provides links) {
+                        UserBubble(text = "From older host:", attachments = listOf(legacyImg))
+                    }
+                }
+            }
+            compose.waitForIdle()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            // Mount performs zero downloads on older hosts and renders a tappable fallback card.
+            assertEquals(0, fullImageCalls.get())
+            assertEquals(0, previewCalls.get())
+            compose.onNodeWithTag("attachment-card").assertIsDisplayed().performClick()
+
+            // Pressing the fallback card fetches the image via `read_image`, keeps the full-screen
+            // image open until dismissed, and promotes the inline thumbnail underneath.
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                fullImageCalls.get() == 1 &&
+                    runCatching { compose.onNodeWithTag("picture-whole").assertIsDisplayed() }
+                        .isSuccess
+            }
+            compose.onNodeWithTag("picture-whole").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("picture").assertIsDisplayed()
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun cancelingMultiSliceVideoDownloadDeletesPartialTempFile() {
+        val frames =
+            kotlinx.coroutines.channels.Channel<String>(
+                kotlinx.coroutines.channels.Channel.UNLIMITED
+            )
+        val sliceCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val socket =
+            object : ai.river.pilot.kit.WebSocketConnection {
+                override suspend fun send(text: String) {
+                    val obj =
+                        ai.river.pilot.kit.RiverPilotJson.parseToJsonElement(text)
+                            as? kotlinx.serialization.json.JsonObject ?: return
+                    val id = obj["id"] ?: return
+                    val call =
+                        (obj["call"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                            ?: return
+                    when (call) {
+                        "snapshot" ->
+                            frames.trySend(
+                                """{"type":"result","id":$id,"host":"mac","result":{"threads":[],"items":[],"queued":[],"alerts":{},"capabilities":{"mediaSlices":true}}}"""
+                            )
+                        "read_media_slice" -> {
+                            if (sliceCalls.incrementAndGet() == 1) {
+                                // First slice succeeds (`eof = false`); second slice hangs until
+                                // the download coroutine is canceled.
+                                frames.trySend(
+                                    """{"type":"result","id":$id,"host":"mac","result":{"path":"/att/big.mp4","mediaType":"video/mp4","totalBytes":2048,"offset":0,"bytesBase64":"AAAAFGZ0eXBpc29t","eof":false}}"""
+                                )
+                            }
+                        }
+                    }
+                }
+
+                override suspend fun receive(): String = frames.receive()
+
+                override suspend fun ping() = Unit
+
+                override fun close() {
+                    frames.close()
+                }
+            }
+
+        val scope =
+            kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
+            )
+        val relay =
+            ai.river.pilot.kit.RelayClient(
+                "wss://pic.invalid/client",
+                { socket },
+                kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1),
+            )
+        val store =
+            ai.river.pilot.kit.ThreadStore(relay, scope, kotlinx.coroutines.Dispatchers.Default)
+        val cacheRoot = java.nio.file.Files.createTempDirectory("rp-cancel-vid-").toFile()
+        try {
+            store.start()
+            frames.trySend(
+                """{"type":"hosts","hosts":[{"id":"mac","name":"Mac","protocol":1,"version":"1.0"}]}"""
+            )
+            compose.waitUntil(5_000) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                store.host("mac")?.snapshot != null
+            }
+
+            val downloadJob =
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    store.downloadVideoToCache("mac", "/att/big.mp4", "/repo", cacheRoot)
+                }
+            compose.waitUntil(5_000) { sliceCalls.get() >= 2 }
+            kotlinx.coroutines.runBlocking { downloadJob.cancelAndJoin() }
+
+            val mediaDir = java.io.File(cacheRoot, "river-pilot-media")
+            val leftovers = mediaDir.listFiles().orEmpty().filter { it.name.endsWith(".part") }
+            assertEquals(
+                "canceled download must delete partial .part files",
+                emptyList<java.io.File>(),
+                leftovers,
+            )
+
+            // Also cover cancellation during the `FileOutputStream(part)` worker acquisition step
+            // right after the file handle opens on `work`, before `withContext(work)` resumes the
+            // caller coroutine.
+            var cancelTarget: kotlinx.coroutines.Job? = null
+            var workBlocks = 0
+            val gatingWork =
+                object : kotlinx.coroutines.CoroutineDispatcher() {
+                    override fun dispatch(
+                        context: kotlin.coroutines.CoroutineContext,
+                        block: Runnable,
+                    ) {
+                        kotlinx.coroutines.Dispatchers.IO.dispatch(
+                            context,
+                            Runnable {
+                                val step = synchronized(this) { ++workBlocks }
+                                block.run()
+                                // Step 1 = mkdirs(), step 2 = dest.exists(), step 3 =
+                                // FileOutputStream(part)
+                                if (step == 3) {
+                                    cancelTarget?.cancel()
+                                }
+                            },
+                        )
+                    }
+                }
+            val raceStore = ai.river.pilot.kit.ThreadStore(relay, scope, gatingWork)
+            val raceCacheRoot = java.nio.file.Files.createTempDirectory("rp-race-vid-").toFile()
+            try {
+                val raceJob =
+                    kotlinx.coroutines
+                        .CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+                        .launch {
+                            raceStore.downloadVideoToCache(
+                                "mac",
+                                "/att/race.mp4",
+                                "/repo",
+                                raceCacheRoot,
+                            )
+                        }
+                cancelTarget = raceJob
+                kotlinx.coroutines.runBlocking { raceJob.join() }
+
+                val raceMediaDir = java.io.File(raceCacheRoot, "river-pilot-media")
+                val raceLeftovers =
+                    raceMediaDir.listFiles().orEmpty().filter { it.name.endsWith(".part") }
+                assertEquals(
+                    "acquisition-race cancellation must close stream and delete .part file",
+                    emptyList<java.io.File>(),
+                    raceLeftovers,
+                )
+            } finally {
+                raceCacheRoot.deleteRecursively()
+            }
+        } finally {
+            cacheRoot.deleteRecursively()
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+}

@@ -323,6 +323,16 @@ pub const FILE_REMOTE_URL: &str = "file_remote_url";
 /// a saved attachment or confined workspace file. Came after `HOME_PATHS`.
 pub const ATTACHMENT_PREVIEW: &str = "attachment_preview";
 
+/// A daemon capability: its `Request::ReadAttachmentPreview` confinement also
+/// excludes `.git` metadata paths (both raw and symlink-resolved), making it
+/// safe for a hub to proxy phone `read_attachment_preview` calls to this peer.
+pub const PHONE_ATTACHMENT_PREVIEW: &str = "phone_attachment_preview";
+
+/// A daemon capability: it serves `Request::ReadMediaSlice`, returning bounded
+/// magic-byte-verified MP4/MOV/WebM slices (`<= 2 MiB` per slice, `<= 20 MiB`
+/// total) for streaming video playback across local, peer, and phone sessions.
+pub const MEDIA_SLICE: &str = "media_slice";
+
 /// A daemon capability: its `models` workflow takes `refresh: true` and
 /// lists every provider again instead of answering from its cache.
 pub const REFRESH_MODELS: &str = "refresh_models";

@@ -11394,6 +11394,149 @@ time.local-time {
   border-radius: 8px;
   background: var(--hover);
 }
+.video-thumbnail,
+.video-upload-thumb {
+  position: relative;
+}
+.video-thumbnail-frame {
+  display: block;
+  min-width: 56px;
+  width: auto;
+  height: 100%;
+  max-width: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  background: #000000;
+}
+.tray .video-thumbnail-frame {
+  width: 100%;
+  min-width: 0;
+}
+.video-poster-placeholder {
+  display: block;
+  min-width: 56px;
+  height: 100%;
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--text) 14%, var(--surface)) 0%,
+    color-mix(in srgb, var(--text) 6%, var(--canvas)) 100%
+  );
+}
+.tray .video-poster-placeholder {
+  width: 100%;
+  min-width: 0;
+}
+.video-play-badge {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: rgba(15, 17, 21, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(6px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  pointer-events: none;
+  transition: transform 120ms ease, background 120ms ease;
+}
+.video-thumbnail:hover .video-play-badge {
+  transform: scale(1.06);
+  background: rgba(15, 17, 21, 0.86);
+}
+.video-play-badge svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+  transform: translateX(1px);
+}
+.tray .video-play-badge {
+  width: 22px;
+  height: 22px;
+}
+.tray .video-play-badge svg {
+  width: 11px;
+  height: 11px;
+}
+.video-duration-pill {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(15, 17, 21, 0.78);
+  color: #f4f4f5;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  pointer-events: none;
+}
+.tray .video-duration-pill {
+  right: 3px;
+  bottom: 3px;
+  padding: 0 4px;
+  font-size: 9.5px;
+}
+dialog.video-lightbox {
+  border: none;
+  padding: 24px;
+  background: transparent;
+  max-width: 94vw;
+  max-height: 92vh;
+}
+dialog.video-lightbox::backdrop {
+  background: rgba(9, 10, 13, 0.82);
+  backdrop-filter: blur(8px);
+}
+.video-lightbox-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.video-lightbox-player {
+  display: block;
+  max-width: min(88vw, 1280px);
+  max-height: 84vh;
+  border-radius: 10px;
+  background: #000000;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+.video-lightbox-close {
+  position: absolute;
+  top: -12px;
+  right: -12px;
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(24, 24, 27, 0.88);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.video-lightbox-close svg {
+  width: 13px;
+  height: 13px;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  fill: none;
+}
+.video-lightbox-loading,
+.video-lightbox-error {
+  padding: 28px 36px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
 .attachment-file {
   --card-height: calc(120 * var(--chat-unit, 1px));
   display: inline-flex;

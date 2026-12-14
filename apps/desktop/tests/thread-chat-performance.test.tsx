@@ -811,7 +811,7 @@ it('caps automatic saved-anchor paging on long histories while keeping explicit 
       />,
     ),
   );
-  // Stops once MAX_ANCHOR_RESTORE_ITEMS (500) are loaded instead of paging all 1000 items.
+  // Stops once MAX_AUTO_LOAD_ITEMS (500) are loaded instead of paging all 1000 items.
   expect(fetchSaved).toHaveBeenCalledTimes(5);
   expect(savedCache.get(savedThread.id).items).toHaveLength(500);
   // Flushing while capped does not overwrite the unresolved saved bookmark with null.

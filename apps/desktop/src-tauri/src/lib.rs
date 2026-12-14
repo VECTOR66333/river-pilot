@@ -35,6 +35,7 @@ mod links;
 #[cfg(any(target_os = "linux", test))]
 mod linux_resize;
 mod lookup;
+mod media_protocol;
 #[cfg(feature = "desktop-test")]
 mod notification_fixture;
 #[cfg(target_os = "macos")]

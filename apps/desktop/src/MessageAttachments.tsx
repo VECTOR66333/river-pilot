@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useContext, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { ActionMenu, atPointer, type MenuPlace } from './ActionMenu';
-import { fileKind, isPicture, pathReference } from './attachmentPreviews';
+import { fileKind, isPicture, isVideo, pathReference } from './attachmentPreviews';
 import {
   type AttachmentFilePreview,
   type FileVisualCategory,
@@ -18,6 +18,7 @@ import { report } from './report';
 import { saveAttachmentAs } from './saveFile';
 import { showToast } from './Toast';
 import type { Attachment } from './types';
+import { VideoPreview } from './VideoPreview';
 
 const nearCallbacks = new Map<Element, () => void>();
 let nearObserver: IntersectionObserver | undefined;
@@ -94,6 +95,16 @@ export function MessageAttachments({
             host={host}
             variant="attachment"
             // A picture that cannot be shown is still a file to open or save.
+            fallback={card(attachment)}
+          />
+        ) : isVideo(attachment.mediaType) ? (
+          <VideoPreview
+            key={attachment.path}
+            src={pathReference(attachment.path)}
+            alt={attachment.name}
+            name={attachment.name}
+            host={host}
+            variant="attachment"
             fallback={card(attachment)}
           />
         ) : (

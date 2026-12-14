@@ -210,6 +210,22 @@ struct ImageArgs {
     cwd: String,
 }
 
+#[derive(Deserialize)]
+struct AttachmentPreviewArgs {
+    path: String,
+    cwd: String,
+    #[serde(default)]
+    known: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MediaSliceArgs {
+    path: String,
+    cwd: String,
+    offset: u64,
+    length: usize,
+}
+
 /// A file a phone attaches to its next message, as base64.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -444,7 +460,7 @@ fn with_own_host_name(
 }
 
 fn phone_capabilities() -> Value {
-    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true})
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "documents": true})
 }
 
 fn is_shared_hub(core: &Core) -> bool {
@@ -477,6 +493,8 @@ fn proxied_phone_capabilities(core: &Core, peer: &Peer) -> Value {
         "modelSettings": false,
         "needs": true,
         "attachments": peer.runs(crate::link::ANSWER_ATTACHMENTS),
+        "attachmentPreviews": peer.runs(crate::link::ATTACHMENT_PREVIEW) && peer.runs(crate::link::PHONE_ATTACHMENT_PREVIEW),
+        "mediaSlices": peer.runs(crate::link::MEDIA_SLICE),
         "steers": peer.runs(crate::link::RIVER_PILOT_EVENTS),
         "documents": false,
     })
@@ -1170,6 +1188,53 @@ async fn answer_peer(
             })
             .await
         }
+        "read_attachment_preview" => {
+            anyhow::ensure!(
+                peer.runs(crate::link::ATTACHMENT_PREVIEW)
+                    && peer.runs(crate::link::PHONE_ATTACHMENT_PREVIEW),
+                "Linked host {} does not support phone attachment previews yet; update River Pilot there",
+                peer.name
+            );
+            let AttachmentPreviewArgs { path, cwd, known } = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                !crate::session::has_git_metadata_component(std::path::Path::new(&path))
+                    && !crate::session::has_git_metadata_component(std::path::Path::new(&cwd)),
+                "Attachment preview refuses Git metadata path: {path}"
+            );
+            peer.call(Request::ReadAttachmentPreview {
+                path,
+                cwd,
+                host: None,
+                known,
+            })
+            .await
+        }
+        "read_media_slice" => {
+            anyhow::ensure!(
+                peer.runs(crate::link::MEDIA_SLICE),
+                "Linked host {} does not support video streaming slices yet; update River Pilot there",
+                peer.name
+            );
+            let MediaSliceArgs {
+                path,
+                cwd,
+                offset,
+                length,
+            } = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                !crate::session::has_git_metadata_component(std::path::Path::new(&path))
+                    && !crate::session::has_git_metadata_component(std::path::Path::new(&cwd)),
+                "Media read refuses Git metadata path: {path}"
+            );
+            peer.call(Request::ReadMediaSlice {
+                path,
+                cwd,
+                offset,
+                length,
+                host: None,
+            })
+            .await
+        }
         "save_attachment" => {
             let AttachmentArgs {
                 name,
@@ -1379,6 +1444,42 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
                 }
             };
             Ok(serde_json::to_value(image)?)
+        }
+        "read_attachment_preview" => {
+            let AttachmentPreviewArgs { path, cwd, known } = serde_json::from_value(args)?;
+            crate::session::handle_in(
+                core,
+                Actor::RemoteControl,
+                Request::ReadAttachmentPreview {
+                    path,
+                    cwd,
+                    host: None,
+                    known,
+                },
+                None,
+            )
+            .await
+        }
+        "read_media_slice" => {
+            let MediaSliceArgs {
+                path,
+                cwd,
+                offset,
+                length,
+            } = serde_json::from_value(args)?;
+            crate::session::handle_in(
+                core,
+                Actor::RemoteControl,
+                Request::ReadMediaSlice {
+                    path,
+                    cwd,
+                    offset,
+                    length,
+                    host: None,
+                },
+                None,
+            )
+            .await
         }
         "needs" => {
             let core = core.clone();

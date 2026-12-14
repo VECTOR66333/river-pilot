@@ -284,8 +284,8 @@ import type {
 const CONTEXT_RETRY_MS = 1_000;
 const CONTEXT_RETRY_MAX_MS = 30_000;
 const CONTEXT_RETRIES = 6;
-/** Maximum items loaded automatically when restoring a passive saved scroll anchor. */
-const MAX_ANCHOR_RESTORE_ITEMS = 500;
+/** Maximum items loaded automatically, to restore a passive saved scroll anchor or to fill the viewport. */
+const MAX_AUTO_LOAD_ITEMS = 500;
 
 const noContext: ThreadContext = { docs: [], skills: [], invalidSkills: [] };
 
@@ -414,14 +414,14 @@ export function ThreadChat({
     history.before !== null &&
     !history.items.some((item) => item.id === activeSavedAnchor.id);
   const anchorCapped =
-    anchorMissing && !continueAnchor && history.items.length >= MAX_ANCHOR_RESTORE_ITEMS;
+    anchorMissing && !continueAnchor && history.items.length >= MAX_AUTO_LOAD_ITEMS;
   const restoring =
     history.loaded &&
     history.before !== null &&
     ((revealLatest && !reveal && history.latestReplyId !== null) ||
       (anchor != null &&
         !history.items.some((item) => item.id === anchor.id) &&
-        (!!reveal || continueAnchor || history.items.length < MAX_ANCHOR_RESTORE_ITEMS)));
+        (!!reveal || continueAnchor || history.items.length < MAX_AUTO_LOAD_ITEMS)));
   useEffect(() => {
     if (restoring && !history.loading && !history.error) void history.load();
   }, [restoring, history]);
@@ -1377,6 +1377,10 @@ export function ThreadChat({
       // item loads, even one asked for while this page was loading; keeping
       // the old position would scroll it away again.
       if (restoringNow.current || !list.current || !content.current) return;
+      if (motion.current?.following()) {
+        motion.current.reflow();
+        return;
+      }
       motion.current?.reflow(true);
       restoreAnchor.current = captureTranscriptAnchor(list.current, content.current);
     });
@@ -1384,16 +1388,19 @@ export function ThreadChat({
   function approachHistory() {
     const viewport = list.current;
     if (
-      viewport &&
-      viewport.scrollTop <= Math.min(600, viewport.clientHeight) &&
-      history.loaded &&
-      history.before !== null &&
-      !history.loading &&
-      !history.error &&
-      !restoring
+      !viewport ||
+      viewport.scrollTop > Math.min(600, viewport.clientHeight) ||
+      !history.loaded ||
+      history.before === null ||
+      history.loading ||
+      history.error ||
+      restoring
     )
-      loadEarlier();
+      return false;
+    loadEarlier();
+    return true;
   }
+  const filledFrom = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (restoreAnchor.current) {
       restoreAnchor.current();
@@ -1402,6 +1409,20 @@ export function ThreadChat({
     }
     motion.current?.update();
   }, [items, busy, queuedIds, outbox, history.before]);
+  useEffect(() => {
+    if (history.before !== filledFrom.current) filledFrom.current = null;
+    const viewport = list.current;
+    if (
+      viewport &&
+      viewport.clientHeight > 0 &&
+      viewport.scrollHeight <= viewport.clientHeight &&
+      history.items.length < MAX_AUTO_LOAD_ITEMS &&
+      filledFrom.current === null &&
+      approachHistory()
+    )
+      filledFrom.current = history.before;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, history.loaded, history.loading, history.before, history.error, restoring]);
   const submissionToReveal = pending.find((message) => message.state !== 'failed')?.item.id;
   useLayoutEffect(() => {
     if (!submissionToReveal) return;

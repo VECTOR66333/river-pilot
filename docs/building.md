@@ -22,7 +22,7 @@ River Pilot](releasing.md)).
 | For | You need |
 | --- | --- |
 | Every Rust crate | rustup |
-| The desktop frontend | Node 22 or newer; pnpm comes from `apps/desktop/package.json` (`packageManager`) through `npx` or corepack |
+| The desktop frontend | Node 22 or newer (CI uses the version in `.nvmrc`); pnpm comes from `apps/desktop/package.json` (`packageManager`) through `npx` |
 | The desktop app on Linux | WebKitGTK 4.1 and the other Tauri prerequisites: `sudo apt-get install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev build-essential file` |
 | The desktop app on macOS | Xcode's command line tools, on Apple silicon |
 | Linux daemons from any host | [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) and Zig on `PATH`, or [uv](https://docs.astral.sh/uv/), through which `scripts/build-linux-assets.sh` runs pinned versions of both |

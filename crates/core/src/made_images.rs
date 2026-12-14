@@ -55,9 +55,11 @@ pub fn named_images(command: &str, output: &str) -> Vec<String> {
 
 fn is_image_name(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
-    let stem = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-        .iter()
-        .find_map(|extension| lower.strip_suffix(extension));
+    let stem = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov", ".webm",
+    ]
+    .iter()
+    .find_map(|extension| lower.strip_suffix(extension));
     stem.is_some_and(|stem| !stem.is_empty() && !stem.ends_with('/'))
         && !word.contains("://")
         && !word.contains(['*', '?', '$'])
@@ -130,12 +132,19 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
         Some("image/png")
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
+    } else if bytes.starts_with(b"GIF7a")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+    {
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some("image/gif")
+        } else {
+            None
+        }
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         Some("image/webp")
     } else {
-        None
+        crate::files::video_type(bytes)
     }
 }
 
@@ -147,6 +156,9 @@ pub fn copy_name(call_id: &str, index: usize, media_type: &str) -> String {
         "image/jpeg" => "jpeg",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
         _ => "png",
     };
     let digest = sha2::Sha256::digest(format!("{call_id}\0{index}").as_bytes());

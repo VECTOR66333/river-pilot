@@ -476,6 +476,9 @@ fn mime_extension(mime: &str) -> &'static str {
         "image/gif" => "gif",
         "image/webp" => "webp",
         "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
         _ => "png",
     }
 }
@@ -757,7 +760,7 @@ fn read_valid_image_bytes(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
-    let mime = files::image_type(&bytes)?;
+    let mime = files::image_type(&bytes).or_else(|| files::video_type(&bytes))?;
     Some((bytes, mime))
 }
 
@@ -843,7 +846,7 @@ fn reuse_existing_capture(
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             continue;
         }
-        if let Some(mime) = files::image_type(&bytes) {
+        if let Some(mime) = files::image_type(&bytes).or_else(|| files::video_type(&bytes)) {
             return Some((bytes, mime));
         }
     }
@@ -937,6 +940,128 @@ pub(crate) async fn read_captured_image(
         .await;
     }
 
+    Ok(None)
+}
+
+/// Serves a byte slice of a previously captured Markdown video from
+/// `<root>/captures/<thread_id>/` using an `O_NOFOLLOW`-anchored handle when
+/// the original path has been moved or swept (e.g. from `$TMPDIR`), preserving
+/// thread-visibility and withheld-flag checks.
+pub(crate) async fn read_captured_media_slice(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    path: &str,
+    cwd: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Option<files::MediaSlice>> {
+    let joined = join_document_path(path, cwd);
+    if crate::session::has_git_metadata_component(&joined) {
+        return Ok(None);
+    }
+    let root = core.state.root.clone();
+    let joined_for_check = joined.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let canon_root = resolve_for_confinement(&root).ok()?;
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let canonical = resolve_for_confinement(&joined_for_check).ok()?;
+        if crate::session::has_git_metadata_component(&canonical) {
+            return None;
+        }
+        let allowed = !matches!(
+            classify_protected(&canonical, Some(&canon_root), &strict_denied, &data_denied),
+            ProtectedClass::Denied
+        );
+        allowed.then_some((canon_root, canonical))
+    })
+    .await?;
+
+    let Some((canon_root, canonical)) = checked else {
+        return Ok(None);
+    };
+
+    let joined_str = joined.to_string_lossy().into_owned();
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let flag_seq_before = crate::store::current_flag_enable_seq();
+    let core_query = core.clone();
+    let actor_query = actor.clone();
+    let policy_query = policy.clone();
+    let path_owned = path.to_owned();
+    let cwd_owned = cwd.to_owned();
+
+    let matches: Vec<(String, String)> = tokio::task::spawn_blocking(move || -> Result<_> {
+        let reader = core_query.state.reader.lock();
+        let (withheld, _) = peer_withheld_threads(&reader, &actor_query, &policy_query)?;
+        let mut stmt = reader.conn.prepare(
+            "SELECT ic.thread_id, ic.capture_name, ic.canonical_path \
+             FROM image_captures ic \
+             CROSS JOIN threads t ON t.id = ic.thread_id \
+             WHERE json_extract(t.body, '$.host') = ?1 \
+               AND coalesce(json_extract(t.body, '$.deleted'), 0) = 0 \
+               AND ((ic.ref_path = ?2 AND (ic.cwd = ?3 OR ?3 = '')) \
+                    OR ic.canonical_path IN (?4, ?5)) \
+             ORDER BY ic.captured_at DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                core_query.state.host,
+                path_owned,
+                cwd_owned,
+                canonical_str,
+                joined_str
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (tid, name, recorded_canonical) = row?;
+            if crate::session::has_git_metadata_component(Path::new(&recorded_canonical)) {
+                continue;
+            }
+            if !withheld.contains(&tid) {
+                out.push((tid, name));
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await??;
+
+    for (cap_thread_id, capture_name) in matches {
+        if !is_single_normal_component(&cap_thread_id) || !is_single_normal_component(&capture_name)
+        {
+            continue;
+        }
+        let canon_root_owned = canon_root.clone();
+        let Some(captures_dir) = tokio::task::spawn_blocking(move || {
+            open_verified_subdir(&canon_root_owned, std::ffi::OsStr::new("captures"))
+        })
+        .await?
+        else {
+            return Ok(None);
+        };
+        let relative = PathBuf::from(&cap_thread_id).join(&capture_name);
+        let resolved = canon_root.join("captures").join(&relative);
+        if let Ok(slice) =
+            files::read_media_slice_anchored(captures_dir, relative, resolved, offset, length).await
+        {
+            if !thread_still_visible_to_actor(core, actor, policy, &cap_thread_id, flag_seq_before)
+                .await?
+            {
+                continue;
+            }
+            return Ok(Some(slice));
+        }
+    }
     Ok(None)
 }
 

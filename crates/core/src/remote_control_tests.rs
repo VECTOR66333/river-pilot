@@ -4659,3 +4659,262 @@ async fn legacy_peer_without_river_pilot_events_downgrades_proxied_steers_to_que
 
     Ok(())
 }
+
+#[tokio::test]
+async fn phone_attachment_preview_confinement_etag_and_peer_proxy() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hub_root = tempfile::tempdir()?;
+    let new_peer_root = tempfile::tempdir()?;
+    let old_peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let new_peer_core = crate::projector_tests::core(new_peer_root.path())?;
+    let old_peer_core = crate::projector_tests::core(old_peer_root.path())?;
+
+    // Local phone capabilities advertise attachmentPreviews: true.
+    let local_snap =
+        crate::remote_control::answer(&hub, "snapshot", json!({"retired": false})).await?;
+    assert_eq!(
+        local_snap["capabilities"]["attachmentPreviews"],
+        json!(true)
+    );
+
+    // Seed an attachment, a capture file, and an outside secret file on hub.
+    let hub_att_dir = hub_root.path().join("attachments");
+    fs_err::create_dir_all(&hub_att_dir)?;
+    let hub_md = hub_att_dir.join("notes.md");
+    fs_err::write(&hub_md, "# Heading\n\nBody text\n")?;
+    let hub_captures = hub_root.path().join("captures/t1");
+    fs_err::create_dir_all(&hub_captures)?;
+    let secret_capture = hub_captures.join("output.txt");
+    fs_err::write(&secret_capture, "tool capture secret")?;
+    let outside_dir = tempfile::tempdir()?;
+    let outside_secret = outside_dir.path().join("id_ed25519");
+    fs_err::write(&outside_secret, "PRIVATE KEY")?;
+
+    // Phone reads `<root>/attachments/notes.md` and gets ETag short-circuit on repeat.
+    let preview = crate::remote_control::answer(
+        &hub,
+        "read_attachment_preview",
+        json!({"path": hub_md, "cwd": ""}),
+    )
+    .await?;
+    assert_eq!(preview["kind"], json!("text"));
+    assert_eq!(preview["text"], json!("# Heading\n\nBody text"));
+    let etag = preview["etag"].as_str().context("preview etag")?.to_owned();
+    let unchanged = crate::remote_control::answer(
+        &hub,
+        "read_attachment_preview",
+        json!({"path": hub_md, "cwd": "", "known": etag}),
+    )
+    .await?;
+    assert_eq!(unchanged["unchanged"], json!(true));
+
+    // Phone is strictly refused on captures/, threads.sqlite, outside paths, and bound-workspace .git metadata.
+    let hub_ws = tempfile::tempdir()?;
+    fs_err::create_dir_all(hub_ws.path().join(".git"))?;
+    let hub_git_config = hub_ws.path().join(".git/config");
+    fs_err::write(
+        &hub_git_config,
+        "[remote \"origin\"]\n\turl = https://secret@example.com/repo.git\n",
+    )?;
+    let hub_readme = hub_ws.path().join("README.md");
+    fs_err::write(&hub_readme, "# Workspace Readme\n")?;
+    crate::workflow::execute(
+        &hub,
+        &Uuid::new_v4().to_string(),
+        "create",
+        json!({"title": "Hub Workspace", "cwd": hub_ws.path()}),
+        false,
+    )
+    .await?;
+
+    let ws_ok = crate::remote_control::answer(
+        &hub,
+        "read_attachment_preview",
+        json!({"path": "README.md", "cwd": hub_ws.path()}),
+    )
+    .await?;
+    assert_eq!(ws_ok["kind"], json!("text"));
+
+    for denied in [
+        secret_capture.as_path(),
+        &hub_root.path().join("threads.sqlite"),
+        outside_secret.as_path(),
+        hub_git_config.as_path(),
+    ] {
+        assert!(
+            crate::remote_control::answer(
+                &hub,
+                "read_attachment_preview",
+                json!({"path": denied, "cwd": hub_ws.path()}),
+            )
+            .await
+            .is_err(),
+            "phone read_attachment_preview must refuse {}",
+            denied.display()
+        );
+    }
+    assert!(
+        crate::remote_control::answer(
+            &hub,
+            "read_attachment_preview",
+            json!({"path": ".git/config", "cwd": hub_ws.path()}),
+        )
+        .await
+        .is_err(),
+        "phone read_attachment_preview must refuse relative .git/config"
+    );
+
+    // Proxied personal peer: capability gated on ATTACHMENT_PREVIEW, and .git metadata refused there too.
+    let peer_ws = tempfile::tempdir()?;
+    fs_err::create_dir_all(peer_ws.path().join(".git"))?;
+    let peer_git_config = peer_ws.path().join(".git/config");
+    fs_err::write(&peer_git_config, "[core]\n\trepositoryformatversion = 0\n")?;
+    crate::workflow::execute(
+        &new_peer_core,
+        &Uuid::new_v4().to_string(),
+        "create",
+        json!({"title": "Peer Workspace", "cwd": peer_ws.path()}),
+        false,
+    )
+    .await?;
+    let peer_att_dir = new_peer_root.path().join("attachments");
+    fs_err::create_dir_all(&peer_att_dir)?;
+    let peer_csv = peer_att_dir.join("metrics.csv");
+    fs_err::write(&peer_csv, "Name,Score\nalpha,99\n")?;
+
+    let new_calls = Arc::new(AtomicUsize::new(0));
+    let prefix_peer_root = tempfile::tempdir()?;
+    let prefix_peer_core = crate::projector_tests::core(prefix_peer_root.path())?;
+    let prefix_calls = Arc::new(AtomicUsize::new(0));
+    let old_calls = Arc::new(AtomicUsize::new(0));
+    hub.state.peers.register(stub_peer(
+        "new-vm",
+        new_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        vec![
+            crate::link::ATTACHMENT_PREVIEW.into(),
+            crate::link::PHONE_ATTACHMENT_PREVIEW.into(),
+        ],
+        new_calls.clone(),
+    ))?;
+    // A pre-fix peer advertising `ATTACHMENT_PREVIEW` without `PHONE_ATTACHMENT_PREVIEW`
+    // must NOT be advertised or forwarded phone attachment previews.
+    hub.state.peers.register(stub_peer(
+        "prefix-vm",
+        prefix_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        vec![crate::link::ATTACHMENT_PREVIEW.into()],
+        prefix_calls.clone(),
+    ))?;
+    hub.state.peers.register(stub_peer(
+        "old-vm",
+        old_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        Vec::new(),
+        old_calls.clone(),
+    ))?;
+
+    let prefix_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &prefix_peer_core.state.host,
+        "dev-test",
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(
+        prefix_snap["capabilities"]["attachmentPreviews"],
+        json!(false)
+    );
+    let prefix_before = prefix_calls.load(Ordering::SeqCst);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &prefix_peer_core.state.host,
+            "dev-test",
+            "read_attachment_preview",
+            json!({"path": "/repo/.git/config", "cwd": "/repo"}),
+        )
+        .await
+        .is_err(),
+        "pre-fix peer without PHONE_ATTACHMENT_PREVIEW must be refused on hub"
+    );
+    assert_eq!(prefix_calls.load(Ordering::SeqCst), prefix_before);
+
+    let new_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        "dev-test",
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(new_snap["capabilities"]["attachmentPreviews"], json!(true));
+
+    let proxied = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        "dev-test",
+        "read_attachment_preview",
+        json!({"path": peer_csv, "cwd": ""}),
+    )
+    .await?;
+    assert_eq!(proxied["kind"], json!("text"));
+    assert_eq!(proxied["text"], json!("Name,Score\nalpha,99"));
+    assert!(new_calls.load(Ordering::SeqCst) >= 2);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &new_peer_core.state.host,
+            "dev-test",
+            "read_attachment_preview",
+            json!({"path": peer_git_config, "cwd": peer_ws.path()}),
+        )
+        .await
+        .is_err(),
+        "proxied phone read_attachment_preview must refuse peer .git/config"
+    );
+
+    let old_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &old_peer_core.state.host,
+        "dev-test",
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(old_snap["capabilities"]["attachmentPreviews"], json!(false));
+    let calls_before = old_calls.load(Ordering::SeqCst);
+    let old_err = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &old_peer_core.state.host,
+        "dev-test",
+        "read_attachment_preview",
+        json!({"path": "/tmp/any.txt", "cwd": ""}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{old_err:#}").contains("does not support phone attachment previews"),
+        "expected clean old-peer refusal: {old_err:#}"
+    );
+    assert_eq!(old_calls.load(Ordering::SeqCst), calls_before);
+
+    Ok(())
+}

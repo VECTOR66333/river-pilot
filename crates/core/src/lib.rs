@@ -408,6 +408,8 @@ mod update_setting_tests;
 pub mod user_context;
 #[cfg(all(test, unix))]
 mod user_context_tests;
+#[cfg(test)]
+mod video_tests;
 pub mod warps;
 #[cfg(test)]
 mod warps_tests;

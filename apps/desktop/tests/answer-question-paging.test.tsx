@@ -158,11 +158,12 @@ it('pages through two older pages and focuses the question and answer', async ()
   const thread = { ...makeThread(), status: 'running' as const };
   const question: Item = { ...message(thread.id, 1), kind: 'user', text: 'What happened?' };
   const answer: Item = { ...message(thread.id, 105), notification: true, answers: question.id };
+  const newer = Array.from({ length: 4 }, (_, index) => message(thread.id, 101 + index));
   const fetch = vi.fn(async (threadId: string, before?: number) => ({
     threadId,
     items:
       before === undefined
-        ? [message(threadId, 103), answer]
+        ? [...newer, answer]
         : before === 100
           ? [message(threadId, 50)]
           : [question],

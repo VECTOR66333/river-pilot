@@ -138,31 +138,29 @@ try {
         Push-Location (Join-Path $repoRoot "apps\desktop")
         try {
             $hasCustomFrontend = -not [string]::IsNullOrWhiteSpace($FrontendExtensionRel)
+            # pnpm from PATH, or else the version package.json pins, through
+            # npx: Node 25 and later ship no corepack.
             $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
             if ($null -ne $pnpm) {
-                & $pnpm.Source install --frozen-lockfile
-                if ($LASTEXITCODE -ne 0) { throw "pnpm install --frozen-lockfile failed" }
-                if ($hasCustomFrontend) {
-                    $env:RIVER_PILOT_FRONTEND_EXTENSION = (Join-Path $repoRoot $FrontendExtensionRel)
-                    & $pnpm.Source exec vite build --outDir $FrontendOutDir
-                }
-                else {
-                    & $pnpm.Source run build
-                }
-                if ($LASTEXITCODE -ne 0) { throw "pnpm frontend build failed" }
+                $pnpmCommand = @($pnpm.Source)
             }
             else {
-                corepack pnpm install --frozen-lockfile
-                if ($LASTEXITCODE -ne 0) { throw "corepack pnpm install --frozen-lockfile failed" }
-                if ($hasCustomFrontend) {
-                    $env:RIVER_PILOT_FRONTEND_EXTENSION = (Join-Path $repoRoot $FrontendExtensionRel)
-                    corepack pnpm exec vite build --outDir $FrontendOutDir
-                }
-                else {
-                    corepack pnpm run build
-                }
-                if ($LASTEXITCODE -ne 0) { throw "corepack pnpm frontend build failed" }
+                $pkgMgr = ((node -p '(require("./package.json").packageManager || "pnpm@10").replace(/\+.*/, "")') | Out-String).Trim()
+                if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pkgMgr)) { throw "resolving packageManager failed" }
+                $pnpmCommand = @("npx", "--yes", $pkgMgr)
             }
+            $pnpmExe = $pnpmCommand[0]
+            $pnpmArgs = @($pnpmCommand | Select-Object -Skip 1)
+            & $pnpmExe @pnpmArgs install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) { throw "pnpm install --frozen-lockfile failed" }
+            if ($hasCustomFrontend) {
+                $env:RIVER_PILOT_FRONTEND_EXTENSION = (Join-Path $repoRoot $FrontendExtensionRel)
+                & $pnpmExe @pnpmArgs exec vite build --outDir $FrontendOutDir
+            }
+            else {
+                & $pnpmExe @pnpmArgs run build
+            }
+            if ($LASTEXITCODE -ne 0) { throw "pnpm frontend build failed" }
         }
         finally {
             Remove-Item Env:RIVER_PILOT_FRONTEND_EXTENSION -ErrorAction SilentlyContinue

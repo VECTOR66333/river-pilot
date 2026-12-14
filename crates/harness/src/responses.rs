@@ -281,6 +281,7 @@ pub(crate) fn input_items(items: &[Item], dialect: &Dialect, web_search: bool) -
                 strip_breakpoint(&mut value);
             }
             if matches!(item, Item::Message(_)) {
+                strip_internal_content_fields(&mut value);
                 outgoing_annotations(&mut value, dialect.annotations);
                 if dialect.inline_developer_as_user
                     && matches!(
@@ -417,6 +418,16 @@ fn strip_breakpoint(item: &mut Value) {
         for part in content {
             if let Some(part) = part.as_object_mut() {
                 part.remove(BREAKPOINT);
+            }
+        }
+    }
+}
+
+fn strip_internal_content_fields(item: &mut Value) {
+    if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
+        for part in content {
+            if let Some(part) = part.as_object_mut() {
+                part.remove("attached_video");
             }
         }
     }
@@ -1319,10 +1330,7 @@ where
                         rate_limited_for: None,
                     });
                 }
-                let step = policy
-                    .base_delay
-                    .saturating_mul(1 << (outage.attempts - 1).min(16))
-                    .min(MAX_BACKOFF);
+                let step = backoff_step(policy.base_delay, outage.attempts);
                 let wait = step
                     .mul_f64(jitter())
                     .min(policy.unreachable_window - elapsed);
@@ -1389,19 +1397,10 @@ where
                             });
                         }
                     },
-                    None => {
-                        let local_wait = match after {
-                            Some(after) => {
-                                after + (after / 4).max(Duration::from_secs(1)).mul_f64(spread())
-                            }
-                            None => policy
-                                .base_delay
-                                .saturating_mul(1 << (limit.attempts - 1).min(16))
-                                .min(MAX_BACKOFF)
-                                .mul_f64(jitter()),
-                        };
-                        (local_wait, limit.since)
-                    }
+                    None => (
+                        rate_limit_wait(policy.base_delay, limit.attempts, after),
+                        limit.since,
+                    ),
                 };
                 let wait = wait.min(policy.rate_limit_window - elapsed);
                 let retry = Retry {
@@ -1483,6 +1482,28 @@ async fn sleep_retry(wait: Duration, backoff: Option<&SharedBackoff>) {
     match backoff {
         Some(backoff) => backoff.sleep_or_paused(wait).await,
         None => tokio::time::sleep(wait).await,
+    }
+}
+
+/// Exponential backoff step for 1-based `attempt`, capped at [`MAX_BACKOFF`].
+pub(crate) fn backoff_step(base_delay: Duration, attempt: u32) -> Duration {
+    base_delay
+        .saturating_mul(1 << attempt.saturating_sub(1).min(16))
+        .min(MAX_BACKOFF)
+}
+
+/// Jittered wait for a rate-limit retry: exponential backoff capped at
+/// [`MAX_BACKOFF`], floored by any server `Retry-After` plus positive jitter so
+/// a short `Retry-After` cannot defeat backoff while a longer one is still
+/// honoured.
+fn rate_limit_wait(base_delay: Duration, attempt: u32, after: Option<Duration>) -> Duration {
+    let exp_wait = backoff_step(base_delay, attempt).mul_f64(jitter());
+    match after {
+        Some(after) => {
+            let after_wait = after + (after / 4).max(Duration::from_secs(1)).mul_f64(spread());
+            exp_wait.max(after_wait)
+        }
+        None => exp_wait,
     }
 }
 
@@ -3928,6 +3949,203 @@ mod tests {
             assert!(
                 retry.delay <= Duration::from_millis(10 << index),
                 "{retry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limit_wait_enforces_exponential_backoff_floor() {
+        let base = Duration::from_millis(500);
+        // Short Retry-After: first retry stays crisp (> 1s, <= 2s), then
+        // consecutive attempts ramp exponentially up to MAX_BACKOFF.
+        for _ in 0..32 {
+            let first = rate_limit_wait(base, 1, Some(Duration::from_secs(1)));
+            assert!(
+                first > Duration::from_secs(1) && first <= Duration::from_secs(2),
+                "{first:?}"
+            );
+            let fourth = rate_limit_wait(base, 4, Some(Duration::from_secs(1)));
+            assert!(
+                fourth > Duration::from_secs(2) && fourth <= Duration::from_secs(4),
+                "{fourth:?}"
+            );
+            let fifth = rate_limit_wait(base, 5, Some(Duration::from_secs(1)));
+            assert!(
+                fifth > Duration::from_secs(4) && fifth <= Duration::from_secs(8),
+                "{fifth:?}"
+            );
+            let eighth = rate_limit_wait(base, 8, Some(Duration::from_secs(1)));
+            assert!(
+                eighth > Duration::from_secs(30) && eighth <= MAX_BACKOFF,
+                "{eighth:?}"
+            );
+            let tenth = rate_limit_wait(base, 10, Some(Duration::from_secs(1)));
+            assert!(
+                tenth > Duration::from_secs(30) && tenth <= MAX_BACKOFF,
+                "{tenth:?}"
+            );
+
+            // Retry-After: 0 still ramps exponentially with positive jitter.
+            let zero_first = rate_limit_wait(base, 1, Some(Duration::ZERO));
+            assert!(zero_first > Duration::from_millis(250), "{zero_first:?}");
+            let zero_fourth = rate_limit_wait(base, 4, Some(Duration::ZERO));
+            assert!(
+                zero_fourth > Duration::from_secs(2) && zero_fourth <= Duration::from_secs(4),
+                "{zero_fourth:?}"
+            );
+
+            // Larger Retry-After: 30 is honoured with positive jitter, and
+            // Retry-After: 90 (> MAX_BACKOFF, <= MAX_RETRY_AFTER) is not
+            // truncated to MAX_BACKOFF.
+            let thirty = rate_limit_wait(base, 1, Some(Duration::from_secs(30)));
+            assert!(
+                thirty > Duration::from_secs(30) && thirty <= Duration::from_millis(37_500),
+                "{thirty:?}"
+            );
+            let ninety = rate_limit_wait(base, 8, Some(Duration::from_secs(90)));
+            assert!(
+                ninety > Duration::from_secs(90) && ninety <= Duration::from_millis(112_500),
+                "{ninety:?}"
+            );
+
+            // Missing Retry-After uses plain exponential backoff capped at MAX_BACKOFF.
+            let none_first = rate_limit_wait(base, 1, None);
+            assert!(
+                none_first > Duration::from_millis(250) && none_first <= Duration::from_millis(500),
+                "{none_first:?}"
+            );
+            let none_eighth = rate_limit_wait(base, 8, None);
+            assert!(
+                none_eighth > Duration::from_secs(30) && none_eighth <= MAX_BACKOFF,
+                "{none_eighth:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_retry_after_backs_off_exponentially_across_rate_limit_window() {
+        let policy = RetryPolicy::default();
+        for with_shared in [false, true] {
+            let shared = with_shared.then(SharedBackoff::new);
+            let (sink, mut rx) = mpsc::channel(64);
+            let calls = AtomicUsize::new(0);
+            let (result, retries) = tokio::join!(
+                async {
+                    let sink = sink;
+                    with_retries_with(&policy, Some(&sink), shared.as_ref(), None, |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Err::<(), _>(RequestError::RateLimited {
+                                message: "HTTP 429".into(),
+                                after: Some(Duration::from_secs(1)),
+                                scope: BusyScope::Service,
+                            })
+                        }
+                    })
+                    .await
+                },
+                async move {
+                    let mut collected = Vec::new();
+                    while let Some(event) = rx.recv().await {
+                        if let StreamEvent::Retry {
+                            retry: Some(retry), ..
+                        } = event
+                        {
+                            collected.push(retry);
+                        }
+                    }
+                    collected
+                }
+            );
+            let error = result.unwrap_err();
+            let Some(RequestError::Exhausted {
+                attempts,
+                rate_limited_for: Some(waited),
+                ..
+            }) = error.downcast_ref::<RequestError>()
+            else {
+                panic!("with_shared={with_shared}: {error:#}");
+            };
+            assert!(
+                *waited >= policy.rate_limit_window,
+                "with_shared={with_shared}: {waited:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                *attempts as usize,
+                "with_shared={with_shared}"
+            );
+            // With exponential backoff up to MAX_BACKOFF (60s), a 600s stall
+            // makes ~20 attempts instead of hammering ~250-400 times at 1-2s.
+            assert!(
+                *attempts <= 30,
+                "with_shared={with_shared}: expected bounded attempts, got {attempts}"
+            );
+            assert!(
+                retries[0].delay > Duration::from_secs(1)
+                    && retries[0].delay <= Duration::from_secs(2),
+                "with_shared={with_shared}: first retry should stay crisp: {:?}",
+                retries[0]
+            );
+            assert!(
+                retries[3].delay > Duration::from_secs(2)
+                    && retries[3].delay <= Duration::from_secs(4),
+                "with_shared={with_shared}: 4th retry should escalate past Retry-After: 1: {:?}",
+                retries[3]
+            );
+            assert!(
+                retries[7].delay > Duration::from_secs(30) && retries[7].delay <= MAX_BACKOFF,
+                "with_shared={with_shared}: 8th retry should reach MAX_BACKOFF band: {:?}",
+                retries[7]
+            );
+            assert!(
+                retries.iter().all(|retry| retry.delay <= MAX_BACKOFF),
+                "with_shared={with_shared}: {retries:?}"
+            );
+
+            // Larger Retry-After: 30 is still respected (>= 30s with positive jitter).
+            let shared_large = with_shared.then(SharedBackoff::new);
+            let (sink, mut rx) = mpsc::channel(16);
+            let large_calls = AtomicUsize::new(0);
+            let (large_res, large_retries) = tokio::join!(
+                async {
+                    let sink = sink;
+                    with_retries_with(&policy, Some(&sink), shared_large.as_ref(), None, |_| {
+                        let first = large_calls.fetch_add(1, Ordering::SeqCst) == 0;
+                        async move {
+                            if first {
+                                Err(RequestError::RateLimited {
+                                    message: "HTTP 429".into(),
+                                    after: Some(Duration::from_secs(30)),
+                                    scope: BusyScope::Account,
+                                })
+                            } else {
+                                Ok(())
+                            }
+                        }
+                    })
+                    .await
+                },
+                async move {
+                    let mut collected = Vec::new();
+                    while let Some(event) = rx.recv().await {
+                        if let StreamEvent::Retry {
+                            retry: Some(retry), ..
+                        } = event
+                        {
+                            collected.push(retry);
+                        }
+                    }
+                    collected
+                }
+            );
+            large_res.unwrap();
+            assert_eq!(large_retries.len(), 1);
+            assert!(
+                large_retries[0].delay > Duration::from_secs(30)
+                    && large_retries[0].delay <= Duration::from_millis(37_500),
+                "with_shared={with_shared}: {:?}",
+                large_retries[0]
             );
         }
     }

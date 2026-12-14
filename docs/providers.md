@@ -397,9 +397,10 @@ so does one whose request failed without its images too.
 
 A rate limit or provider overload (HTTP 429 or 529, or an `overloaded_error`,
 `rate_limit_error`, or `rate_limit_exceeded` stream event) is waited out for
-up to 10 minutes. Each wait is the server's `retry-after` plus 0–25% (at
+up to 10 minutes. Each wait is the larger of exponential backoff (0.5 s
+doubling to 60 s, with jitter) and any server `retry-after` plus 0–25% (at
 least 0–1 s) of jitter, so threads that hit the same limit do not retry
-together; without `retry-after` it backs off from 0.5 s doubling to 60 s.
+together and a short `retry-after` never shortens the wait below that backoff.
 The transcript shows "Rate limited since 05:00:15 · retrying · attempt 9 ·
 in 12s", Stop ends the wait at once, and when the window runs out the turn
 fails with how long it was rate limited and the attempt count. Other 5xx

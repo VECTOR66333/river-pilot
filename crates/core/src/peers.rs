@@ -1918,6 +1918,8 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PATH_HASH,
     link::FILE_REMOTE_URL,
     link::ATTACHMENT_PREVIEW,
+    link::PHONE_ATTACHMENT_PREVIEW,
+    link::MEDIA_SLICE,
     link::MEMORY_USAGE,
     link::HUB_REV,
     link::KILL_REQUEST,

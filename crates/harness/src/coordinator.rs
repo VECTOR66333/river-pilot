@@ -1762,7 +1762,9 @@ impl Loop {
         }
         let mut content = vec![Content::input_text(body)];
         for attachment in attachments {
-            if attachment.media_type.starts_with("image/") {
+            let clean_mime = attachment.media_type.split(';').next().unwrap_or("").trim();
+            if clean_mime.starts_with("image/") && !clean_mime.eq_ignore_ascii_case("image/svg+xml")
+            {
                 match fs_err::read(&attachment.path) {
                     // The path ties the image to the message's link to it, and
                     // outlives the pixels when compaction drops them. The name
@@ -1792,10 +1794,16 @@ impl Loop {
                 }
             } else {
                 match self.executor.stage_attachment(&attachment.path).await {
-                    Ok(path) => content.push(Content::input_text(format!(
-                        "Attached file: {}",
-                        path.display()
-                    ))),
+                    Ok(path) => {
+                        let line = format!("Attached file: {}", path.display());
+                        if clean_mime.to_ascii_lowercase().starts_with("video/")
+                            || crate::video::is_supported_video_file(&path)
+                        {
+                            content.push(Content::attached_video_text(line, path));
+                        } else {
+                            content.push(Content::input_text(line));
+                        }
+                    }
                     Err(err) => {
                         self.emit(Event::Error(format!(
                             "staging attachment {}: {err:#}",

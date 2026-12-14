@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { browser, $, $$ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 import { readTranscript } from './transcript.mjs';
@@ -775,6 +778,142 @@ describe('Dropping files into a thread', () => {
     await $('dialog.image-lightbox[open]').waitForDisplayed();
     await browser.keys('Escape');
     await $('dialog.image-lightbox').waitForExist({ reverse: true });
+  });
+
+  it('attaches an MP4 video, renders a 120px poster thumbnail with duration below the bubble, and streams in VideoLightbox', async function () {
+    const scratch = await mkdtemp(join(tmpdir(), 'rp-video-e2e-'));
+    let mp4Base64;
+    try {
+      const mp4Path = join(scratch, 'walkthrough.mp4');
+      try {
+        execFileSync('ffmpeg', [
+          '-y',
+          '-v',
+          'error',
+          '-f',
+          'lavfi',
+          '-i',
+          'testsrc=size=640x360:rate=15:duration=2',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          mp4Path,
+        ]);
+      } catch {
+        this.skip();
+        return;
+      }
+      mp4Base64 = (await readFile(mp4Path)).toString('base64');
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+
+    const id = randomUUID();
+    await invoke('workflow', {
+      threadId: id,
+      operation: 'create',
+      input: { title: 'Send attached video', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+    });
+    await $('.thread-select*=Send attached video').click();
+    await $('.transcript-scroll').waitForDisplayed();
+
+    await browser.execute((b64) => {
+      const bytes = Uint8Array.from(window.atob(b64), (ch) => ch.charCodeAt(0));
+      const file = new window.File([bytes], 'walkthrough.mp4', { type: 'video/mp4' });
+      const input = document.querySelector('.composer input[type="file"]');
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, mp4Base64);
+
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => {
+          const video = document.querySelector('.composer .tray .video-thumbnail video');
+          return (
+            document.querySelectorAll('.composer .tray > li:not([aria-busy])').length === 1 &&
+            !!video &&
+            video.readyState >= 2 &&
+            video.videoWidth > 0
+          );
+        }),
+      { timeoutMsg: 'composer video poster tile never settled' },
+    );
+    await $('.composer').saveScreenshot('test-results/verify-composer-video-tile.png');
+
+    const composerTileHeight = await browser.execute(() =>
+      Math.round(
+        document.querySelector('.composer .tray .video-thumbnail').getBoundingClientRect().height,
+      ),
+    );
+    assert.equal(composerTileHeight, 56);
+
+    const messageInput = $('[aria-label="Message"]');
+    await messageInput.addValue('Review this 2-second walkthrough clip.');
+    await $('button[aria-label="Send"]').click();
+
+    await browser.waitUntil(async () => {
+      const items = await readTranscript(invoke, id);
+      return items.some((item) => item.kind === 'user' && item.attachments?.length === 1);
+    });
+
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => {
+          const thumb = document.querySelector(
+            '.message.user > .message-attachments .video-thumbnail',
+          );
+          const video = thumb?.querySelector('video');
+          const pill = thumb?.querySelector('.video-duration-pill');
+          return !!video && video.readyState >= 2 && video.videoWidth > 0 && !!pill?.textContent;
+        }),
+      { timeoutMsg: 'sent video poster thumbnail and duration pill never settled' },
+    );
+
+    const videoLayout = await browser.execute(() => {
+      const container = document.querySelector('.message.user > .message-attachments');
+      const userMessage = container.closest('.message.user');
+      const bubble = userMessage.querySelector('.bubble');
+      const thumb = container.querySelector('.video-thumbnail');
+      const bubbleRect = bubble.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      const thumbRect = thumb.getBoundingClientRect();
+      return {
+        outsideBubble: !bubble.contains(container),
+        belowBubble: Math.round(containerRect.top) >= Math.round(bubbleRect.bottom),
+        thumbHeight: Math.round(thumbRect.height),
+        hasPlayBadge: !!thumb.querySelector('.video-play-badge'),
+        durationText: thumb.querySelector('.video-duration-pill')?.textContent,
+        hasFooter: !!thumb.querySelector('.attachment-file-footer'),
+      };
+    });
+
+    assert.equal(videoLayout.outsideBubble, true);
+    assert.equal(videoLayout.belowBubble, true);
+    assert.equal(videoLayout.thumbHeight, 120);
+    assert.equal(videoLayout.hasPlayBadge, true);
+    assert.equal(videoLayout.durationText, '0:02');
+    assert.equal(videoLayout.hasFooter, false);
+
+    await browser.saveScreenshot('test-results/verify-sent-video-below-bubble.png');
+
+    await $('.message.user > .message-attachments .video-thumbnail').click();
+    await $('dialog.video-lightbox[open]').waitForDisplayed();
+
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => {
+          const v = document.querySelector('dialog.video-lightbox video');
+          return !!v && v.readyState >= 1 && Number.isFinite(v.duration) && v.duration > 1;
+        }),
+      { timeoutMsg: 'VideoLightbox <video> never loaded metadata from river-pilot-media://' },
+    );
+
+    await browser.saveScreenshot('test-results/verify-video-lightbox-playing.png');
+    await browser.keys('Escape');
+    await $('dialog.video-lightbox').waitForExist({ reverse: true });
   });
 
   it('refuses files dropped outside the thread without navigating away', async () => {

@@ -1,5 +1,7 @@
+import PhotosUI
 import RiverPilotKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ThreadView: View {
     let model: AppModel
@@ -7,6 +9,7 @@ struct ThreadView: View {
     /// Single entry point for pairing an unpaired owning host; defaults to `model.pairHost`.
     var onPairHost: ((String, String?) -> Void)?
     @State private var draft = ComposerDraft()
+    @State private var attacher = ComposerAttacher()
     @State private var stopAction = ActionSubmission()
     @State private var atBottom = true
     @State private var visibleEntryID: String?
@@ -190,6 +193,32 @@ struct ThreadView: View {
             stopAction.reconcile(effectConfirmed: thread?.isRunning != true)
         }
         .onDisappear { store.releaseTranscript(key) }
+        .environment(\.attachmentSource, AttachmentSource(store: store, host: key.host, cwd: thread?.cwd))
+        .photosPicker(
+            isPresented: $attacher.pickingPhotos,
+            selection: $attacher.selectedPhotos,
+            maxSelectionCount: 10,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: attacher.selectedPhotos) { _, picked in
+            guard !picked.isEmpty else { return }
+            attacher.uploadPhotos(picked, host: key.host, store: store) { saved in
+                if !draft.attachments.contains(saved) {
+                    draft.attachments.append(saved)
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $attacher.pickingFiles,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            attacher.uploadFiles(result, host: key.host, store: store) { saved in
+                if !draft.attachments.contains(saved) {
+                    draft.attachments.append(saved)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -285,7 +314,11 @@ struct ThreadView: View {
                         WorkLine(summary: WorkSummary(items: []), live: true).accessibilityIdentifier("working")
                     }
                     ForEach(steering) { message in
-                        UserBubble(text: message.prompt, note: message.isSending ? "Sending…" : "Joining turn")
+                        UserBubble(
+                            text: message.prompt,
+                            note: message.isSending ? "Sending…" : "Joining turn",
+                            attachments: message.attachments ?? []
+                        )
                             .accessibilityHint("Joins this turn")
                             .accessibilityIdentifier("steering-\(message.id)")
                     }
@@ -293,7 +326,11 @@ struct ThreadView: View {
                         pendingRow(send, host: host)
                     }
                     ForEach(afterTurn) { message in
-                        UserBubble(text: message.prompt, note: message.isEditing ? "Being edited" : "Queued")
+                        UserBubble(
+                            text: message.prompt,
+                            note: message.isEditing ? "Being edited" : "Queued",
+                            attachments: message.attachments ?? []
+                        )
                             .accessibilityHint(message.isEditing ? "Being edited on another device" : "Goes after this turn")
                             .accessibilityIdentifier("queued-\(message.id)")
                     }
@@ -494,7 +531,11 @@ struct ThreadView: View {
     private func pendingRow(_ send: PendingSend, host: HostState) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
             let waiting = store.isWaiting(send, in: key)
-            UserBubble(text: send.item.text, note: send.error == nil && !waiting ? "Sending…" : nil)
+            UserBubble(
+                text: send.item.text,
+                note: send.error == nil && !waiting ? "Sending…" : nil,
+                attachments: send.item.attachments ?? []
+            )
                 .help(waiting ? "Waiting to send" : "")
             if send.error != nil {
                 HStack(spacing: 14) {
@@ -504,7 +545,7 @@ struct ThreadView: View {
                         .accessibilityIdentifier("retry-send")
                     if send.command == nil {
                         Button("Restore") {
-                            restoreDraft(send.item.text)
+                            restoreDraft(send.item.text, attachments: send.item.attachments ?? [])
                             store.discardPending(key, id: send.id)
                         }
                         .disabled(!draft.isEmpty)
@@ -518,11 +559,16 @@ struct ThreadView: View {
     }
 
     private func sendMessage() {
-        guard let text = draft.takeForSend() else { return }
+        guard let submission = draft.takeSubmission() else { return }
         composerFocused = false
         atBottom = true
         keeper.cancel()
-        store.send(host: key.host, threadId: key.thread, prompt: text)
+        store.send(
+            host: key.host,
+            threadId: key.thread,
+            prompt: submission.prompt,
+            attachments: submission.attachments
+        )
     }
 
     private func clearDraftIfUnchanged(matchingTrimmed text: String) {
@@ -531,8 +577,8 @@ struct ThreadView: View {
         }
     }
 
-    private func restoreDraft(_ text: String) {
-        draft.restore(text)
+    private func restoreDraft(_ text: String, attachments: [Attachment] = []) {
+        draft.restore(text, attachments: attachments)
         composerFocused = false
     }
 
@@ -544,72 +590,107 @@ struct ThreadView: View {
     private func composer(host: HostState, thread: RiverPilotThread, docked: Item?) -> some View {
         let text = draft.trimmedText
         let question = docked.flatMap { $0.kind == .question && ($0.request?.questions?.count ?? 0) == 1 ? $0.request?.questions?.first : nil }
-        let sendable = !text.isEmpty && !answering && (host.online || store.queuesSends(key))
+        let canAttach = question == nil && host.snapshot?.capabilities?.attachments == true
+        let hasContent = question == nil ? draft.hasSendableContent : !text.isEmpty
+        let sendable = hasContent && !answering && !attacher.isBusy && (host.online || store.queuesSends(key))
         let session = draft.generation
-        HStack(alignment: .bottom, spacing: 4) {
-            TextField(
-                question == nil ? "Message…" : "Or answer in your own words…",
-                text: $draft.text(for: session),
-                axis: .vertical
+        VStack(alignment: .leading, spacing: 6) {
+            ComposerAttachmentsStrip(
+                attachments: draft.attachments,
+                locked: attacher.isBusy || question != nil,
+                onRemove: { target in draft.attachments.removeAll { $0 == target } }
             )
-            .lineLimit(1...6)
-            .padding(.vertical, 8)
-            .padding(.leading, 12)
-            .frame(minHeight: 40)
-            .focused($composerFocused)
-            .accessibilityIdentifier("composer")
-            .id(session)
-            if thread.isRunning {
+            if question == nil, let attachStatus = attacher.error ?? (attacher.isBusy ? "Attaching…" : nil) {
+                Text(attachStatus)
+                    .font(.footnote)
+                    .foregroundStyle(attacher.error != nil ? Theme.Palette.error : Theme.Palette.muted)
+                    .padding(.horizontal, 6)
+                    .accessibilityIdentifier("attach-status")
+            }
+            HStack(alignment: .bottom, spacing: 4) {
+                if canAttach {
+                    Menu {
+                        Button("Photo Library", systemImage: "photo.on.rectangle") {
+                            attacher.pickingPhotos = true
+                        }
+                        Button("Choose Files…", systemImage: "doc") {
+                            attacher.pickingFiles = true
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(host.online && !attacher.isBusy ? Color.primary : Theme.Palette.subtle)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .disabled(!host.online || attacher.isBusy)
+                    .accessibilityLabel("Attach")
+                    .accessibilityIdentifier("attach")
+                }
+                TextField(
+                    question == nil ? "Message…" : "Or answer in your own words…",
+                    text: $draft.text(for: session),
+                    axis: .vertical
+                )
+                .lineLimit(1...6)
+                .padding(.vertical, 8)
+                .padding(.leading, canAttach ? 2 : 12)
+                .frame(minHeight: 40)
+                .focused($composerFocused)
+                .accessibilityIdentifier("composer")
+                .id(session)
+                if thread.isRunning {
+                    Button {
+                        guard let request = stopAction.begin() else { return }
+                        Task {
+                            do {
+                                try await store.performAction(host: key.host, .stop(threadId: key.thread))
+                            } catch {
+                                if stopAction.fail(request, error: error) { store.resync(host: key.host) }
+                            }
+                        }
+                    } label: {
+                        Group {
+                            if stopAction.feedback == .pending || stopAction.feedback == .unknown {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "stop.fill").font(.system(size: 15, weight: .semibold))
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!stopAction.feedback.canSubmit)
+                    .accessibilityLabel(stopAction.feedback.title("Stop", pending: "Stopping"))
+                    .accessibilityHint(stopAction.feedback.help)
+                    .accessibilityIdentifier("stop")
+                }
                 Button {
-                    guard let request = stopAction.begin() else { return }
-                    Task {
-                        do {
-                            try await store.performAction(host: key.host, .stop(threadId: key.thread))
-                        } catch {
-                            if stopAction.fail(request, error: error) { store.resync(host: key.host) }
-                        }
+                    if let docked, let question {
+                        let current = draft.trimmedText
+                        guard !current.isEmpty else { return }
+                        answer(docked, question: question, text: current)
+                        return
                     }
+                    sendMessage()
                 } label: {
-                    Group {
-                        if stopAction.feedback == .pending || stopAction.feedback == .unknown {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "stop.fill").font(.system(size: 15, weight: .semibold))
-                        }
-                    }
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(!hasContent ? Theme.Palette.subtle : Theme.Palette.page)
+                        .frame(width: 40, height: 40)
+                        .background(!hasContent ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!stopAction.feedback.canSubmit)
-                .accessibilityLabel(stopAction.feedback.title("Stop", pending: "Stopping"))
-                .accessibilityHint(stopAction.feedback.help)
-                .accessibilityIdentifier("stop")
+                .disabled(!sendable)
+                .accessibilityIdentifier("send")
+                .accessibilityLabel(question == nil ? "Send" : "Answer")
+                .accessibilityHint(thread.isRunning ? "Joins the running turn" : "")
             }
-            Button {
-                if let docked, let question {
-                    let current = draft.trimmedText
-                    guard !current.isEmpty else { return }
-                    answer(docked, question: question, text: current)
-                    return
-                }
-                sendMessage()
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(text.isEmpty ? Theme.Palette.subtle : Theme.Palette.page)
-                    .frame(width: 40, height: 40)
-                    .background(text.isEmpty ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!sendable)
-            .accessibilityIdentifier("send")
-            .accessibilityLabel(question == nil ? "Send" : "Answer")
-            .accessibilityHint(thread.isRunning ? "Joins the running turn" : "")
+            .padding(5)
+            .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)
         }
-        .padding(5)
-        .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)
     }
 
     /// Answers the docked question with what the box holds, and the option chosen, if any.
@@ -734,14 +815,18 @@ private struct WorkSelection: Identifiable {
 struct UserBubble: View {
     let text: String
     var note: String?
+    var attachments: [Attachment] = []
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            MarkdownView(text: text)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Theme.Palette.userBubble, in: Theme.shape(Theme.Radius.bubble))
+        VStack(alignment: .trailing, spacing: attachments.isEmpty ? 2 : 6) {
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments.isEmpty {
+                MarkdownView(text: text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.Palette.userBubble, in: Theme.shape(Theme.Radius.bubble))
+            }
+            MessageAttachmentsView(attachments: attachments)
             if let note {
                 Text(note).font(.caption).foregroundStyle(Theme.Palette.muted)
             }
@@ -819,9 +904,9 @@ struct MessageView: View {
                     Text("From \(page.fileName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    UserBubble(text: page.text)
+                    UserBubble(text: page.text, attachments: item.attachments ?? [])
                 } else {
-                    UserBubble(text: item.text)
+                    UserBubble(text: item.text, attachments: item.attachments ?? [])
                 }
             }
         case .question:

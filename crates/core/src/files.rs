@@ -4,7 +4,7 @@
 )]
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -29,6 +29,8 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// often past what the editor takes; a window shows it, and does not edit it.
 const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_MEDIA_SLICE_BYTES: usize = 2 * 1024 * 1024;
+pub use river_pilot_harness::video::video_type;
 
 #[derive(Default)]
 pub struct Files {
@@ -71,6 +73,17 @@ pub enum AttachmentPreview {
         path: String,
         size: u64,
     },
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSlice {
+    pub path: String,
+    pub media_type: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub bytes_base64: String,
+    pub eof: bool,
 }
 
 impl AttachmentPreview {
@@ -647,6 +660,61 @@ fn attachment_preview_from_open_file(
         .read_to_end(&mut head)
         .with_context(|| format!("reading attachment preview {}", path.display()))?;
 
+    if matches!(
+        image_type(&head),
+        Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+    ) {
+        if size <= MAX_IMAGE_BYTES as u64 {
+            let mut bytes = head;
+            if bytes.len() < size as usize {
+                let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
+                (&file)
+                    .take(remaining)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("reading image preview {}", path.display()))?;
+            }
+            if bytes.len() <= MAX_IMAGE_BYTES
+                && let Some(url) = render_raster_image_preview_data_url(&bytes)
+            {
+                return Ok(AttachmentPreview::Image {
+                    path: path_str,
+                    url,
+                    size: Some(size),
+                });
+            }
+        }
+        return Ok(AttachmentPreview::Binary {
+            path: path_str,
+            size,
+        });
+    }
+
+    if let Some(mime) = video_type(&head) {
+        if size <= MAX_IMAGE_BYTES as u64 {
+            let mut bytes = head;
+            if bytes.len() < size as usize {
+                let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
+                (&file)
+                    .take(remaining)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("reading video preview {}", path.display()))?;
+            }
+            if bytes.len() <= MAX_IMAGE_BYTES
+                && let Some(jpeg) = render_video_poster_jpeg_from_bytes(&bytes, mime)
+            {
+                return Ok(AttachmentPreview::Image {
+                    path: path_str,
+                    url: format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg)),
+                    size: Some(size),
+                });
+            }
+        }
+        return Ok(AttachmentPreview::Binary {
+            path: path_str,
+            size,
+        });
+    }
+
     if head.starts_with(b"%PDF-") {
         #[cfg(target_os = "macos")]
         if size <= MAX_IMAGE_BYTES as u64 {
@@ -685,6 +753,260 @@ fn attachment_preview_from_open_file(
     Ok(AttachmentPreview::Binary {
         path: path_str,
         size,
+    })
+}
+
+fn decode_bounded_preview_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn render_raster_image_preview_data_url(bytes: &[u8]) -> Option<String> {
+    let img = decode_bounded_preview_image(bytes)?;
+    let (w, h) = (img.width(), img.height());
+    let thumb = if w > 360 || h > 360 {
+        img.resize(360, 360, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let has_alpha =
+        thumb.color().has_alpha() && thumb.to_rgba8().pixels().any(|px| px.0[3] < u8::MAX);
+    if has_alpha {
+        let mut out = Vec::new();
+        thumb
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .ok()?;
+        Some(format!("data:image/png;base64,{}", STANDARD.encode(&out)))
+    } else {
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78);
+        enc.encode_image(&thumb.to_rgb8()).ok()?;
+        Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(&out)))
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "run to completion: bounded 5s video poster child (ffmpeg / qlmanage), killed and reaped on timeout"
+)]
+fn run_poster_helper_with_deadline(program: &str, args: &[&str], deadline: Duration) -> bool {
+    river_pilot_harness::environment::may_spawn();
+    let Ok(mut child) = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if start.elapsed() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn render_video_poster_jpeg_from_bytes(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
+    let dir = tempfile::tempdir().ok()?;
+    let ext = match mime {
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        _ => "mp4",
+    };
+    let input_path = dir.path().join(format!("clip.{ext}"));
+    fs_err::write(&input_path, bytes).ok()?;
+    let input_str = input_path.to_str()?;
+
+    let poster_path = dir.path().join("poster.jpg");
+    if let Some(poster_str) = poster_path.to_str()
+        && run_poster_helper_with_deadline(
+            "ffmpeg",
+            &[
+                "-y",
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                input_str,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(360,iw)':-2",
+                "-f",
+                "image2",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "6",
+                poster_str,
+            ],
+            Duration::from_secs(5),
+        )
+        && let Ok(jpeg) = fs_err::read(&poster_path)
+        && jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+    {
+        return Some(jpeg);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ql_dir = dir.path().join("ql");
+        if fs_err::create_dir_all(&ql_dir).is_ok()
+            && let Some(ql_str) = ql_dir.to_str()
+            && run_poster_helper_with_deadline(
+                "qlmanage",
+                &["-t", "-s", "360", "-o", ql_str, input_str],
+                Duration::from_secs(5),
+            )
+            && let Ok(entries) = fs_err::read_dir(&ql_dir)
+        {
+            for entry in entries.flatten() {
+                if let Ok(raw) = fs_err::read(entry.path())
+                    && let Some(decoded) = decode_bounded_preview_image(&raw)
+                {
+                    let mut jpeg = Vec::new();
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78);
+                    if enc.encode_image(&decoded.to_rgb8()).is_ok() {
+                        return Some(jpeg);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub async fn read_media_slice(
+    path: String,
+    cwd: String,
+    offset: u64,
+    length: usize,
+) -> Result<MediaSlice> {
+    let requested = format!("media slice {path:?} from {cwd:?}");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let resolved = resolve_attachment_or_path(&path, &cwd)?;
+            let metadata = fs_err::metadata(&resolved)?;
+            if !metadata.is_file() {
+                bail!("Video is not a regular file: {}", resolved.display());
+            }
+            let file = fs_err::File::open(&resolved)?;
+            media_slice_from_open_file(file.into(), metadata, &resolved, offset, length)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("Media slice task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+pub async fn read_media_slice_resolved(
+    path: PathBuf,
+    offset: u64,
+    length: usize,
+) -> Result<MediaSlice> {
+    let requested = format!("media slice {}", path.display());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = open_canonical_regular(&path, "Video")?;
+            media_slice_from_open_file(file, metadata, &path, offset, length)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("Media slice task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+pub async fn read_media_slice_anchored(
+    root_dir: std::fs::File,
+    relative: PathBuf,
+    resolved: PathBuf,
+    offset: u64,
+    length: usize,
+) -> Result<MediaSlice> {
+    let requested = format!("media slice {}", resolved.display());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = open_regular_anchored(&root_dir, &relative, &resolved, "Video")?;
+            media_slice_from_open_file(file, metadata, &resolved, offset, length)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("Media slice task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+fn media_slice_from_open_file(
+    mut file: std::fs::File,
+    metadata: std::fs::Metadata,
+    path: &Path,
+    offset: u64,
+    length: usize,
+) -> Result<MediaSlice> {
+    let total_bytes = metadata.len();
+    if total_bytes > MAX_IMAGE_BYTES as u64 {
+        bail!("Video exceeds the 20 MiB limit: {}", path.display());
+    }
+    let mut head = [0u8; 96];
+    let head_read = (&file)
+        .take(96)
+        .read(&mut head)
+        .with_context(|| format!("reading video header {}", path.display()))?;
+    let mime = video_type(&head[..head_read]).with_context(|| {
+        format!(
+            "File is not a supported MP4, MOV, or WebM video: {}",
+            path.display()
+        )
+    })?;
+    let clamped_len = length.clamp(1, MAX_MEDIA_SLICE_BYTES);
+    let safe_offset = offset.min(total_bytes);
+    file.seek(SeekFrom::Start(safe_offset))
+        .with_context(|| format!("seeking video {}", path.display()))?;
+    let to_read = (total_bytes - safe_offset).min(clamped_len as u64) as usize;
+    let mut chunk = Vec::with_capacity(to_read);
+    if to_read > 0 {
+        (&file)
+            .take(to_read as u64)
+            .read_to_end(&mut chunk)
+            .with_context(|| format!("reading video slice {}", path.display()))?;
+    }
+    let eof = safe_offset + (chunk.len() as u64) >= total_bytes;
+    Ok(MediaSlice {
+        path: path.to_str().context("Video path is not UTF-8")?.to_owned(),
+        media_type: mime.to_owned(),
+        total_bytes,
+        offset: safe_offset,
+        bytes_base64: STANDARD.encode(&chunk),
+        eof,
     })
 }
 

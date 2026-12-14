@@ -1,8 +1,9 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { isPicture, pathReference } from './attachmentPreviews';
+import { isPicture, isVideo, pathReference } from './attachmentPreviews';
 import { FileHost } from './hooks';
 import { ImagePreview } from './ImagePreview';
 import type { Attachment, Item } from './types';
+import { VideoPreview } from './VideoPreview';
 
 /** The most pictures one run of work shows; the rest are its earlier ones. */
 export const TURN_IMAGES_SHOWN = 8;
@@ -19,7 +20,8 @@ export function turnImages(items: readonly Item[]): Attachment[] {
   for (const item of items) {
     if (item.kind !== 'tool') continue;
     for (const attachment of item.attachments ?? []) {
-      if (!isPicture(attachment.mediaType) || seen.has(attachment.path)) continue;
+      const supported = isPicture(attachment.mediaType) || isVideo(attachment.mediaType);
+      if (!supported || seen.has(attachment.path)) continue;
       seen.add(attachment.path);
       images.push(attachment);
     }
@@ -46,13 +48,23 @@ export function TurnImages({ items }: { items: readonly Item[] }) {
     >
       {shown.map((image) => (
         <WhenNear key={image.path}>
-          <ImagePreview
-            src={pathReference(image.path)}
-            alt={image.name}
-            name={image.name}
-            host={host}
-            variant="attachment"
-          />
+          {isVideo(image.mediaType) ? (
+            <VideoPreview
+              src={pathReference(image.path)}
+              alt={image.name}
+              name={image.name}
+              host={host}
+              variant="attachment"
+            />
+          ) : (
+            <ImagePreview
+              src={pathReference(image.path)}
+              alt={image.name}
+              name={image.name}
+              host={host}
+              variant="attachment"
+            />
+          )}
         </WhenNear>
       ))}
       {earlier > 0 && (

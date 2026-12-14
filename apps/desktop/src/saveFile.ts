@@ -31,3 +31,17 @@ export async function saveAttachmentAs(path: string, name: string): Promise<stri
   }
   return invoke<string | null>('save_attachment_as', { path, name });
 }
+
+/** Saves a copy of an authorized video (`attachments/`, workspace `cwd`, `captures/`, or peer) where the user chooses. */
+export async function saveMediaAs(
+  path: string,
+  cwd: string,
+  host: string | null,
+  name: string,
+): Promise<string | null> {
+  if (TESTING) {
+    (window.__riverPilotSaved ??= []).push({ name, bytes: 0 });
+    return `/saved/${name}`;
+  }
+  return invoke<string | null>('save_media_as', { path, cwd, host, name });
+}

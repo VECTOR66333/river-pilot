@@ -297,6 +297,7 @@ export function transcriptMotion(
 
   return {
     update,
+    following: () => following,
     scrolled() {
       if (
         height !== viewport.clientHeight ||

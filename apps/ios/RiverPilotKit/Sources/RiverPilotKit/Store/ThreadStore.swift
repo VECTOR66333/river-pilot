@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 import os
@@ -276,8 +277,12 @@ public final class ThreadStore {
         var outbox = outbox
         var loaded: [Outbox.Entry] = []
         var failure: String?
+        var quarantined: [String] = []
         do {
-            loaded = try handover?.entries ?? outbox?.load() ?? []
+            loaded = try handover?.entries ?? outbox?.load(onQuarantined: { quarantined.append($0.description) }) ?? []
+            if !quarantined.isEmpty {
+                failure = quarantined.joined(separator: "\n")
+            }
         } catch let unreadable as OutboxError {
             failure = unreadable.description
         } catch {
@@ -716,6 +721,130 @@ public final class ThreadStore {
         try await relay.call(host: host, name, args: args)
     }
 
+    /// The largest file `saveAttachment` sends: with base64 it stays under the relay socket's 16 MiB send queue.
+    public nonisolated static let attachmentLimit = 8 * 1024 * 1024
+
+    /// Uploads a picked file to `host`'s `attachments/` directory (`save_attachment`).
+    public func saveAttachment(
+        host: String,
+        name: String,
+        mediaType: String,
+        data: Data
+    ) async throws -> Attachment {
+        guard data.count <= Self.attachmentLimit else {
+            throw StoreError.attachmentTooLarge(name)
+        }
+        let args: JSONValue = [
+            "name": .string(name),
+            "mediaType": .string(mediaType),
+            "bytesBase64": .string(data.base64EncodedString()),
+        ]
+        return try await relay.call(host: host, "save_attachment", args: args).decode(Attachment.self)
+    }
+
+    /// Reads an image from `host`'s disk (`read_image`).
+    public func readImage(
+        host: String,
+        path: String,
+        cwd: String
+    ) async throws -> HostImage {
+        let result = try await relay.call(
+            host: host,
+            "read_image",
+            args: ["path": .string(path), "cwd": .string(cwd)]
+        )
+        return try result.decode(ImageDocument.self).image()
+    }
+
+    /// Reads a bounded preview of a non-image attachment on `host`'s disk (`read_attachment_preview`).
+    public func readAttachmentPreview(
+        host: String,
+        path: String,
+        cwd: String,
+        known: String? = nil
+    ) async throws -> AttachmentFilePreview? {
+        guard self.host(host)?.snapshot?.capabilities?.attachmentPreviews == true else {
+            return nil
+        }
+        var args: [String: JSONValue] = ["path": .string(path), "cwd": .string(cwd)]
+        if let known { args["known"] = .string(known) }
+        let result = try await relay.call(host: host, "read_attachment_preview", args: .object(args))
+        return try result.decode(AttachmentPreviewReply.self).toPreview()
+    }
+
+    /// Reads one bounded byte slice (`<= 2 MiB`) of a verified video file (`read_media_slice`).
+    public func readMediaSlice(
+        host: String,
+        path: String,
+        cwd: String,
+        offset: Int64,
+        length: Int = 512 * 1024
+    ) async throws -> MediaSliceReply {
+        let args: JSONValue = [
+            "path": .string(path),
+            "cwd": .string(cwd),
+            "offset": .number(Double(offset)),
+            "length": .number(Double(length)),
+        ]
+        return try await relay.call(host: host, "read_media_slice", args: args)
+            .decode(MediaSliceReply.self)
+    }
+
+    /// Streams a video from `host` via `read_media_slice` into `<Caches>/river-pilot-media/`
+    /// so `AVPlayerViewController` can scrub natively without re-downloading.
+    public func downloadVideoFile(
+        host: String,
+        path: String,
+        cwd: String
+    ) async throws -> URL {
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("river-pilot-media", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        let keyMaterial = Data("\(host)\0\(cwd)\0\(path)".utf8)
+        let digest = SHA256.hash(data: keyMaterial).map { String(format: "%02x", $0) }.joined()
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        let safeExt = ["mp4", "m4v", "mov", "webm"].contains(ext) ? ext : "mp4"
+        let dest = cacheDir.appendingPathComponent("\(digest).\(safeExt)")
+        if FileManager.default.fileExists(atPath: dest.path) {
+            return dest
+        }
+
+        let part = cacheDir.appendingPathComponent(".\(UUID().uuidString).part")
+        FileManager.default.createFile(atPath: part.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: part)
+        defer {
+            try? writer.close()
+            try? FileManager.default.removeItem(at: part)
+        }
+
+        var offset: Int64 = 0
+        let maxBytes: Int64 = 20 * 1024 * 1024
+        while true {
+            try Task.checkCancellation()
+            let slice = try await readMediaSlice(host: host, path: path, cwd: cwd, offset: offset)
+            guard let chunk = Data(base64Encoded: slice.bytesBase64) else {
+                throw CocoaError(.coderReadCorrupt)
+            }
+            offset += Int64(chunk.count)
+            if offset > maxBytes {
+                throw StoreError.attachmentTooLarge(path)
+            }
+            if !chunk.isEmpty {
+                try writer.write(contentsOf: chunk)
+            }
+            if slice.eof || chunk.isEmpty {
+                break
+            }
+        }
+        try writer.close()
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try? FileManager.default.removeItem(at: dest)
+        }
+        try FileManager.default.moveItem(at: part, to: dest)
+        return dest
+    }
+
     /// Whether the host's snapshot has loaded and all buffered events are applied.
     public func isSynced(host id: String) -> Bool {
         syncs[id]?.ready == true
@@ -910,27 +1039,37 @@ public final class ThreadStore {
     /// outbox holds it, in order, until the host takes it.
     @discardableResult
     public func send(
-        host: String, threadId: String, prompt: String, request: String = UUID().uuidString.lowercased()
+        host: String,
+        threadId: String,
+        prompt: String,
+        attachments: [Attachment] = [],
+        request: String = UUID().uuidString.lowercased()
     ) -> Task<Void, Never> {
         let key = ThreadKey(host: host, thread: threadId)
         let item = Item(
             id: request, threadId: threadId, kind: .user, text: prompt, state: .complete,
-            at: ISO8601DateFormatter().string(from: now()))
+            at: ISO8601DateFormatter().string(from: now()),
+            attachments: attachments.isEmpty ? nil : attachments)
         if outbox != nil && (syncs[host]?.ready != true || queuesSends(key)) {
             let command = SendCommand(id: UUID().uuidString.lowercased(), at: now())
             pending[key, default: []].append(PendingSend(item: item, command: command))
             return drainOnceSaved(key, command: command)
         }
         pending[key, default: []].append(PendingSend(item: item))
-        return sendBare(key, request: request, prompt: prompt)
+        return sendBare(key, request: request, prompt: prompt, attachments: attachments)
     }
 
-    private func sendBare(_ key: ThreadKey, request: String, prompt: String) -> Task<Void, Never> {
+    private func sendBare(
+        _ key: ThreadKey,
+        request: String,
+        prompt: String,
+        attachments: [Attachment]
+    ) -> Task<Void, Never> {
         Task {
             do {
                 _ = try await relay.call(
                     host: key.host, "act",
-                    args: ["action": Action.send(threadId: key.thread, request: request, prompt: prompt).json])
+                    args: ["action": Action.send(threadId: key.thread, request: request, prompt: prompt, attachments: attachments).json])
             } catch {
                 guard let index = pending[key]?.firstIndex(where: { $0.item.id == request }) else { return }
                 pending[key]?[index].error = error.localizedDescription
@@ -1007,9 +1146,12 @@ public final class ThreadStore {
         guard delivering[key] == nil, let send = pending[key]?.first(where: { $0.id == id }) else { return Task {} }
         delivering[key] = id
         change(key, id) { $0.error = nil }
+        let attachments = send.item.attachments ?? []
         return Task {
             do {
-                _ = try await relay.call(host: key.host, "act", args: ["action": Action.send(threadId: key.thread, request: id, prompt: send.item.text).json])
+                _ = try await relay.call(
+                    host: key.host, "act",
+                    args: ["action": Action.send(threadId: key.thread, request: id, prompt: send.item.text, attachments: attachments).json])
                 pending[key]?.removeAll { $0.id == id }
                 if pending[key]?.isEmpty == true { pending[key] = nil }
                 saveOutbox()
@@ -1078,9 +1220,10 @@ public final class ThreadStore {
             marked = saveOutbox()
         }
         let generation = host(key.host)?.syncGeneration
+        let attachments = send.item.attachments ?? []
         let action = send.sentAsQueue
-            ? Action.legacyQueuedSend(threadId: key.thread, request: send.id, prompt: send.item.text)
-            : Action.send(threadId: key.thread, request: send.id, prompt: send.item.text).json
+            ? Action.legacyQueuedSend(threadId: key.thread, request: send.id, prompt: send.item.text, attachments: attachments)
+            : Action.send(threadId: key.thread, request: send.id, prompt: send.item.text, attachments: attachments).json
         let args: JSONValue = [
             "command": ["id": .string(command.id), "at": .number((command.at.timeIntervalSince1970 * 1000).rounded())],
             "action": action,
@@ -1597,6 +1740,8 @@ public enum StoreError: Error, LocalizedError, Equatable {
     case invalidTranscriptCursor(Int, Int)
     case visibleHistoryLimit
     case newThreadsUnsupported
+    case attachmentTooLarge(String)
+    case unsupportedImageFormat(String)
 
     public var errorDescription: String? {
         switch self {
@@ -1608,6 +1753,8 @@ public enum StoreError: Error, LocalizedError, Equatable {
         case .invalidTranscriptCursor(let next, let previous): "Transcript cursor \(next) did not advance before \(previous)"
         case .visibleHistoryLimit: "The visible history could not be refreshed within 20 pages or 8 MiB; cached messages were kept."
         case .newThreadsUnsupported: "Update River Pilot on the computer to start threads from the phone."
+        case .attachmentTooLarge(let name): "\(name) is over 8 MB, the most a phone can attach."
+        case .unsupportedImageFormat(let name): "\(name) could not be converted to a supported PNG, JPEG, GIF, or WebP image."
         }
     }
 }
