@@ -12,6 +12,7 @@ export interface FileDocument {
 
 export type FilePreview =
   | { kind: 'text'; document: FileDocument }
+  | { kind: 'pdf'; path: string; revision?: string }
   | { kind: 'image' | 'binary' | 'too_large'; path: string };
 
 /** The most UTF-8 bytes of a file the editor takes and the host saves. */

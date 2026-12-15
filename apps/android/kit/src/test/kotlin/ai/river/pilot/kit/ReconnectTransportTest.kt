@@ -109,7 +109,8 @@ class ReconnectTransportTest {
 
                     // Stall the store and put the deletion beyond the decoded update buffer.
                     val socket = old.opened.await()
-                    val change = FakeHost.event(JsonObject(emptyMap()), event = "river-pilot-changed")
+                    val change =
+                        FakeHost.event(JsonObject(emptyMap()), event = "river-pilot-changed")
                     repeat(24) { assertTrue(socket.send(change.toString())) }
                     assertTrue(socket.send(FakeHost.event(deletion.toJson().jsonObject).toString()))
                     if (fresh) {

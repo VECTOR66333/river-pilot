@@ -878,7 +878,8 @@ class PairingScreensTest {
             settled { model.pairing?.iroh?.addrs == listOf("192.0.2.99:7842") }
             compose.onNodeWithTag("pairing-link").assertTextContains("draft-during-update")
 
-            // Pairing with a different computer auto-dismisses AddComputerScreen and clears the field.
+            // Pairing with a different computer auto-dismisses AddComputerScreen and clears
+            // the field.
             clipboard.setPrimaryClip(ClipData.newPlainText("link", "link-2"))
             compose.onNodeWithTag("pairing-paste").performClick()
             compose.onNodeWithTag("pairing-link").assertTextContains("link-2")

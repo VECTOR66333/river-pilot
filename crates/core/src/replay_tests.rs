@@ -43,6 +43,7 @@ fn replay_safe_before(request: &Request) -> bool {
         | Request::ReadImage { .. }
         | Request::ReadAttachmentPreview { .. }
         | Request::ReadMediaSlice { .. }
+        | Request::ReadPdfSlice { .. }
         | Request::Focus { .. }
         | Request::Ping { .. }
         | Request::HostRunStop { .. }
@@ -304,6 +305,13 @@ fn requests() -> Vec<Request> {
             host: host.clone(),
         },
         Request::ReadMediaSlice {
+            path: p.clone(),
+            cwd: cwd.clone(),
+            offset: 0,
+            length: 4096,
+            host: host.clone(),
+        },
+        Request::ReadPdfSlice {
             path: p.clone(),
             cwd: cwd.clone(),
             offset: 0,

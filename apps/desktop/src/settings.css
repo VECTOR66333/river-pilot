@@ -1439,13 +1439,221 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+/* Pair a phone: a clean modal popup over Settings with a framed QR card. */
+dialog.modal.phone-pairing {
+  width: 420px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  border-radius: 18px;
+  overflow: hidden;
+  color: var(--text);
+  box-shadow:
+    0 22px 60px rgb(0 0 0 / 28%),
+    0 2px 12px rgb(0 0 0 / 12%);
+}
+dialog.modal.phone-pairing.phone-pairing-expanded {
+  width: 468px;
+}
+dialog.modal.phone-pairing::backdrop {
+  background: var(--overlay);
+  backdrop-filter: blur(2px);
+}
+.phone-pairing-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+  overflow-y: auto;
+}
+dialog.modal.phone-pairing .phone-pairing-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+}
+dialog.modal.phone-pairing .phone-pairing-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.phone-pairing-close svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.phone-pairing-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 22px 22px;
+  text-align: center;
+}
+dialog.modal.phone-pairing #phone-pairing-heading {
+  margin: 0 28px 4px;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  text-align: center;
+}
+dialog.modal.phone-pairing #phone-pairing-heading:focus {
+  outline: none;
+}
+dialog.modal.phone-pairing #phone-pairing-heading:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+/* A phone's name is kept as it gave it, however long. */
+dialog.modal.phone-pairing p {
+  max-width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.phone-pairing-qr-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 22px 20px 44px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--panel);
+}
+.phone-pairing-qr-card img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  background: #fff;
+  border-radius: 16px;
+  box-shadow:
+    0 2px 10px rgb(0 0 0 / 10%),
+    0 0 0 1px rgb(0 0 0 / 6%);
+}
+.phone-pairing-qr-tools {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+dialog.modal.phone-pairing .phone-pairing-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+}
+dialog.modal.phone-pairing .phone-pairing-icon-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+dialog.modal.phone-pairing .phone-pairing-icon-btn[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
+}
+.phone-pairing-icon-btn svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.phone-once {
+  font-size: 13px;
+}
+dialog.modal.phone-pairing p.phone-pairing-hint {
+  max-width: 38ch;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.phone-pairing-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+dialog.modal.phone-pairing .phone-pairing-link input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+}
+dialog.modal.phone-pairing .phone-pairing-link button {
+  flex: none;
+  white-space: nowrap;
+}
+.phone-pairing-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 8px 0 0;
+}
+.phone-pairing-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 120px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--panel);
+  color: var(--muted);
+}
+.phone-pairing-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 2px;
+}
+dialog.modal.phone-pairing .phone-pairing-actions button {
+  min-width: 96px;
+}
 .phone-approval {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
   min-width: 0;
   max-width: 100%;
+}
+.phone-approval .phone-pairing-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
 }
 /* Untrusted phone strings: clamp the prompt so long names cannot push Deny and Allow off-screen. */
 .phone-ask,
@@ -1458,9 +1666,10 @@
 /* The digits to compare: first in the prompt, the same size, whatever the name. */
 .phone-digits {
   min-width: 9ch;
-  padding: 6px 14px;
+  padding: 8px 18px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
+  background: var(--panel);
   font-family: var(--mono, monospace);
   font-size: 28px;
   font-variant-numeric: tabular-nums;

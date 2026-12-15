@@ -1030,11 +1030,13 @@ where
             crate::browser::browser_close,
             crate::browser::browser_open_external,
             crate::page_preview::page_preview_open,
+            crate::page_preview::pdf_preview_open,
             crate::page_preview::page_preview_close,
             crate::page_preview::page_preview_delete_thread,
             crate::media_protocol::open_media_stream,
             open_media_file,
             save_media_as,
+            save_pdf_as,
             crate::themes::user_themes,
             crate::themes::open_themes_folder,
             crate::dock_icon::set_dock_icon,
@@ -2944,6 +2946,38 @@ async fn save_media_as(
         assembled.extend_from_slice(&chunk);
         eof = next["eof"].as_bool().unwrap_or(false);
     }
+    tokio::fs::write(&destination, &assembled)
+        .await
+        .map_err(|error| format!("Saving {}: {error}", destination.display()))?;
+    Ok(Some(destination.display().to_string()))
+}
+
+/// Saves a copy of an authorized PDF (`attachments/`, workspace `cwd`, or remote
+/// peer `host`) where the user chooses via `Request::ReadPdfSlice`.
+#[tauri::command]
+async fn save_pdf_as(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Hub>,
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    name: String,
+) -> Result<Option<String>, String> {
+    handle(
+        &hub,
+        Request::ReadPdfSlice {
+            path: path.clone(),
+            cwd: cwd.clone(),
+            offset: 0,
+            length: 1,
+            host: host.clone(),
+        },
+    )
+    .await?;
+    let Some(destination) = save_destination(&app, &name).await? else {
+        return Ok(None);
+    };
+    let assembled = crate::page_preview::read_full_pdf(&hub.0, &path, &cwd, host).await?;
     tokio::fs::write(&destination, &assembled)
         .await
         .map_err(|error| format!("Saving {}: {error}", destination.display()))?;

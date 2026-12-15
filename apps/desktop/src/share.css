@@ -392,6 +392,26 @@ button.share-live-pill:hover {
   flex-direction: column;
   gap: 10px;
 }
+.active-shares-host-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.active-shares-host-heading {
+  margin: 4px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.active-shares-host-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.active-shares-host-error .share-error {
+  flex: 1;
+}
 .active-shares-providers {
   display: flex;
   flex-direction: column;

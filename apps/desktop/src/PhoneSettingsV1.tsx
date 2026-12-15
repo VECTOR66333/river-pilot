@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { backend } from './api';
 import { copyText } from './clipboard';
+import { PhonePairingDialog, PhonePairingQrCard } from './PhonePairing';
 import { usePhoneStatus } from './usePhoneStatus';
 import type {
   PairedPhoneV1 as PairedPhone,
@@ -244,13 +245,14 @@ function PairPhone({
   fail(error: unknown): void;
 }) {
   const [session, setSession] = useState<Session>();
+  const [expanded, setExpanded] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   // The session that may still change what shows, and its open offer, which
   // a close or an unmount cancels. Replies for any other session are stale.
   const current = useRef<{ id: number; offer?: string }>(undefined);
   const sessions = useRef(0);
   const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const restore = useRef(false);
   const report = useRef(fail);
@@ -412,6 +414,7 @@ function PairPhone({
         if (current.current?.id !== id) return;
         current.current = undefined;
         restore.current = true;
+        setExpanded(false);
         setSession(undefined);
         report.current(error);
       });
@@ -421,6 +424,7 @@ function PairPhone({
     current.current = undefined;
     if (open?.offer) cancel(open.offer);
     restore.current = true;
+    setExpanded(false);
     setSession(undefined);
   };
   const copy = () => {
@@ -438,6 +442,8 @@ function PairPhone({
       });
   };
 
+  const showingQr = !!session?.secret && session.outcome === undefined;
+
   return (
     <>
       <p>
@@ -446,23 +452,32 @@ function PairPhone({
           type="button"
           disabled={!ready || session !== undefined}
           title={ready ? undefined : 'Allow phones to connect and choose an address first'}
-          onClick={start}
+          onClick={() => {
+            setExpanded(false);
+            start();
+          }}
         >
           Pair a phone
         </button>
       </p>
       {session && (
-        <div
-          ref={panel}
-          className="phone-pairing"
-          role="group"
-          aria-labelledby="phone-pairing-heading"
+        <PhonePairingDialog
+          dialogRef={panel}
+          headingRef={heading}
+          title="Pair a phone"
+          expanded={showingQr && expanded}
+          onClose={close}
         >
-          <h4 id="phone-pairing-heading" ref={heading} tabIndex={-1}>
-            Pair a phone
-          </h4>
-          <PairingBody session={session} now={now} onCopy={copy} onNew={start} onClose={close} />
-        </div>
+          <PairingBody
+            session={session}
+            now={now}
+            expanded={expanded}
+            onToggleExpand={() => setExpanded((value) => !value)}
+            onCopy={copy}
+            onNew={start}
+            onClose={close}
+          />
+        </PhonePairingDialog>
       )}
     </>
   );
@@ -471,12 +486,16 @@ function PairPhone({
 function PairingBody({
   session,
   now,
+  expanded,
+  onToggleExpand,
   onCopy,
   onNew,
   onClose,
 }: {
   session: Session;
   now: number;
+  expanded: boolean;
+  onToggleExpand(): void;
   onCopy(): void;
   onNew(): void;
   onClose(): void;
@@ -484,75 +503,90 @@ function PairingBody({
   const { outcome, secret } = session;
   if (typeof outcome === 'object')
     return (
-      <>
+      <div className="phone-pairing-state">
         <p role="status">Paired {outcome.paired}.</p>
-        <button type="button" onClick={onClose}>
-          Done
-        </button>
-      </>
+        <div className="phone-pairing-actions">
+          <button type="button" className="primary" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </div>
     );
   if (outcome === 'pairing')
     return (
-      <>
-        <p role="status">A phone is pairing…</p>
-        <button type="button" onClick={onClose}>
-          Close
-        </button>
-      </>
+      <div className="phone-pairing-state">
+        <div className="phone-pairing-loading">
+          <span className="add-provider-spinner" aria-hidden="true" />
+          <p role="status">A phone is pairing…</p>
+        </div>
+        <div className="phone-pairing-actions">
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
     );
   if (outcome === 'expired' || outcome === 'closed')
     return (
-      <>
+      <div className="phone-pairing-state">
         <p role="status">
           {outcome === 'expired'
             ? 'This code expired before a phone used it.'
             : 'This code no longer works.'}
         </p>
-        <button type="button" onClick={onNew}>
-          New code
-        </button>
-        <button type="button" onClick={onClose}>
-          Close
-        </button>
-      </>
+        <div className="phone-pairing-actions">
+          <button type="button" onClick={onNew}>
+            New code
+          </button>
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
     );
   if (!secret)
     return (
-      <>
-        <p role="status">Making a code…</p>
-        <button type="button" onClick={onClose}>
-          Cancel
-        </button>
-      </>
+      <div className="phone-pairing-state">
+        <div className="phone-pairing-loading">
+          <span className="add-provider-spinner" aria-hidden="true" />
+          <p role="status">Making a code…</p>
+        </div>
+        <div className="phone-pairing-actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </div>
     );
   const left = Math.max(0, Math.ceil(((session.expiresAt ?? now) - now) / 1000));
   return (
     <>
-      <img
-        alt="Pairing code: scan it with the River Pilot app"
-        src={`data:image/svg+xml;utf8,${encodeURIComponent(secret.svg)}`}
-        width={264}
-        height={264}
-      />
-      <p>
-        Scan this with your phone’s camera or the River Pilot app, or open the link on the phone. It works
-        once, for {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}. Treat it like a
-        password.
+      <PhonePairingQrCard svg={secret.svg} expanded={expanded} onToggleExpand={onToggleExpand} />
+      <p className="phone-pairing-hint muted">
+        Scan this with your phone’s camera or the River Pilot app, or open the link on the phone. It
+        works once, for {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')}. Treat it like
+        a password.
       </p>
-      <label>
-        <span>Pairing link</span>
-        <input aria-label="Pairing link" readOnly value={secret.link} />
-      </label>
-      <button type="button" disabled={session.copy === 'copying'} onClick={onCopy}>
-        {session.copy === 'copying'
-          ? 'Copying…'
-          : session.copy === 'copied'
-            ? 'Copied'
-            : 'Copy link'}
-      </button>
-      <button type="button" onClick={onClose}>
-        Cancel
-      </button>
+      <div className="phone-pairing-link">
+        <input
+          aria-label="Pairing link"
+          readOnly
+          value={secret.link}
+          onFocus={(event) => event.currentTarget.select()}
+        />
+        <button type="button" disabled={session.copy === 'copying'} onClick={onCopy}>
+          {session.copy === 'copying'
+            ? 'Copying…'
+            : session.copy === 'copied'
+              ? 'Copied'
+              : 'Copy link'}
+        </button>
+      </div>
+      <div className="phone-pairing-actions">
+        <button type="button" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
     </>
   );
 }

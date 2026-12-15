@@ -228,6 +228,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
     },
+    /// Bounded byte-range slice of a magic-byte-verified PDF document (`files::read_pdf_slice`).
+    /// Needs `link::PDF_SLICE`.
+    ReadPdfSlice {
+        path: String,
+        cwd: String,
+        offset: u64,
+        length: usize,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
     WriteDocument {
         path: String,
         cwd: String,
@@ -583,6 +594,7 @@ impl Request {
             | Request::ReadImage { .. }
             | Request::ReadAttachmentPreview { .. }
             | Request::ReadMediaSlice { .. }
+            | Request::ReadPdfSlice { .. }
             | Request::WriteDocument { .. }
             | Request::RenameDocument { .. }
             | Request::WatchDocument { .. }
@@ -842,6 +854,7 @@ impl Request {
             Request::FileRemoteUrl { .. } => Some(crate::link::FILE_REMOTE_URL),
             Request::ReadAttachmentPreview { .. } => Some(crate::link::ATTACHMENT_PREVIEW),
             Request::ReadMediaSlice { .. } => Some(crate::link::MEDIA_SLICE),
+            Request::ReadPdfSlice { .. } => Some(crate::link::PDF_SLICE),
             Request::Act {
                 action: crate::action::Action::Memory { .. },
             } => Some(crate::link::MEMORY),
@@ -1009,6 +1022,7 @@ impl Request {
             | Request::ReadImage { .. }
             | Request::ReadAttachmentPreview { .. }
             | Request::ReadMediaSlice { .. }
+            | Request::ReadPdfSlice { .. }
             | Request::Focus { .. }
             | Request::Ping { .. }
             | Request::HostRunStop { .. }
@@ -1089,6 +1103,7 @@ impl Request {
             Request::ReadImage { .. } => "read_image",
             Request::ReadAttachmentPreview { .. } => "read_attachment_preview",
             Request::ReadMediaSlice { .. } => "read_media_slice",
+            Request::ReadPdfSlice { .. } => "read_pdf_slice",
             Request::WriteDocument { .. } => "write_document",
             Request::RenameDocument { .. } => "rename_document",
             Request::WatchDocument { .. } => "watch_document",
@@ -1147,6 +1162,7 @@ impl Request {
             | Request::ReadImage { host, .. }
             | Request::ReadAttachmentPreview { host, .. }
             | Request::ReadMediaSlice { host, .. }
+            | Request::ReadPdfSlice { host, .. }
             | Request::WriteDocument { host, .. }
             | Request::RenameDocument { host, .. }
             | Request::WatchDocument { host, .. } => *host = None,
@@ -1166,6 +1182,7 @@ impl Request {
             | Request::ReadImage { cwd, .. }
             | Request::ReadAttachmentPreview { cwd, .. }
             | Request::ReadMediaSlice { cwd, .. }
+            | Request::ReadPdfSlice { cwd, .. }
             | Request::WriteDocument { cwd, .. }
             | Request::RenameDocument { cwd, .. }
             | Request::WatchDocument { cwd, .. } => Some(cwd),
@@ -4291,6 +4308,54 @@ pub(crate) async fn handle_in_with_session_policy(
             };
             Ok(serde_json::to_value(slice)?)
         }
+        Request::ReadPdfSlice {
+            path,
+            cwd,
+            offset,
+            length,
+            ..
+        } => {
+            let effective_path = crate::snapshot::current_attachment_path(&path);
+            let requested_target = join_document_path(&effective_path, &cwd);
+            ensure!(
+                !has_git_metadata_component(&requested_target),
+                "PDF read refuses Git metadata path: {}",
+                requested_target.display()
+            );
+            let target_for_canon = requested_target.clone();
+            let resolved_git = tokio::task::spawn_blocking(move || {
+                resolve_for_confinement(&target_for_canon)
+                    .ok()
+                    .filter(|resolved| has_git_metadata_component(resolved))
+            })
+            .await?;
+            if let Some(git_path) = resolved_git {
+                bail!("PDF read refuses Git metadata path: {}", git_path.display());
+            }
+            let slice = match confine_peer_attachment_preview_path(
+                core,
+                &actor,
+                shared_client,
+                &effective_path,
+                &cwd,
+            )
+            .await?
+            {
+                Some(ConfinedImageTarget::Anchored {
+                    root_dir,
+                    relative,
+                    resolved,
+                }) => {
+                    files::read_pdf_slice_anchored(root_dir, relative, resolved, offset, length)
+                        .await?
+                }
+                Some(ConfinedImageTarget::Workspace(resolved)) => {
+                    files::read_pdf_slice_resolved(resolved, offset, length).await?
+                }
+                None => files::read_pdf_slice(path, cwd, offset, length).await?,
+            };
+            Ok(serde_json::to_value(slice)?)
+        }
         Request::WriteDocument {
             path,
             cwd,
@@ -4926,6 +4991,9 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
             host: Some(host), ..
         }
         | Request::ReadMediaSlice {
+            host: Some(host), ..
+        }
+        | Request::ReadPdfSlice {
             host: Some(host), ..
         }
         | Request::WriteDocument {

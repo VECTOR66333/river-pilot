@@ -151,15 +151,11 @@ private fun QuestionContent(
                 ),
             containerColor = RiverPilotPalette.page,
         ) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .imePadding()
-                    .testTag("expanded-question")
-            ) {
+            Column(Modifier.fillMaxWidth().imePadding().testTag("expanded-question")) {
                 Box(
                     Modifier.fillMaxWidth()
                         .heightIn(min = RiverPilotMetrics.touchTarget)
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 8.dp)
                 ) {
                     Text(
                         stringResource(R.string.needs_kind_question),
@@ -170,7 +166,8 @@ private fun QuestionContent(
                     )
                     IconButton(
                         onClick = { reading = false },
-                        modifier = Modifier.align(Alignment.CenterEnd).testTag("close-question-sheet"),
+                        modifier =
+                            Modifier.align(Alignment.CenterEnd).testTag("close-question-sheet"),
                     ) {
                         Icon(Icons.Filled.Close, stringResource(R.string.work_close))
                     }
@@ -188,13 +185,15 @@ private fun QuestionContent(
         Modifier.fillMaxWidth()
             .then(if (docked) Modifier.testTag("docked-question") else Modifier)
             .then(
-                if (sheet) Modifier.padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 8.dp)
-                else Modifier.clip(shape).background(background).border(0.5.dp, RiverPilotPalette.border, shape).padding(if (docked) 14.dp else 14.dp),
+                if (sheet)
+                    Modifier.padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 8.dp)
+                else
+                    Modifier.clip(shape)
+                        .background(background)
+                        .border(0.5.dp, RiverPilotPalette.border, shape)
+                        .padding(if (docked) 14.dp else 14.dp)
             )
-    Column(
-        cardModifier,
-        verticalArrangement = Arrangement.spacedBy(if (docked) 6.dp else 8.dp),
-    ) {
+    Column(cardModifier, verticalArrangement = Arrangement.spacedBy(if (docked) 6.dp else 8.dp)) {
         if (item.state != ItemState.Pending) {
             if (item.from != null) Note(stringResource(R.string.question_answered_for_you))
             if (item.request?.dismissed == true) Note(stringResource(R.string.question_unanswered))
@@ -255,7 +254,10 @@ private fun QuestionContent(
                     Column(if (multiple) Modifier else Modifier.selectableGroup()) {
                         options.forEachIndexed { index, option ->
                             if (index > 0)
-                                HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = RiverPilotPalette.border,
+                                )
                             val selected = option in answer.selected
                             val choose = {
                                 val next =
@@ -325,7 +327,8 @@ private fun QuestionContent(
                                 .semantics { contentDescription = label },
                         decorationBox = { editor ->
                             Row(
-                                Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget),
+                                Modifier.fillMaxWidth()
+                                    .heightIn(min = RiverPilotMetrics.touchTarget),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {

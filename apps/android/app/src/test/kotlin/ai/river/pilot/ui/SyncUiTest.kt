@@ -269,7 +269,8 @@ class SyncUiTest {
             isHostReachable(
                 syncingHost,
                 ConnectionState.Open,
-                pairingStatuses = mapOf(vmId to PairingConnectionStatus(ConnectionState.Offline("down"))),
+                pairingStatuses =
+                    mapOf(vmId to PairingConnectionStatus(ConnectionState.Offline("down"))),
             )
         )
         assertFalse(isHostReachable(syncingHost.copy(online = false), ConnectionState.Open))

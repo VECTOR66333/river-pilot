@@ -27,15 +27,15 @@ interface SecretWrap {
 }
 
 /**
- * This phone's Iroh transport key: 32 random bytes that river-pilot-mobile-ffi makes an Ed25519 key of.
- * It is only a transport key: it gets the phone a slot before the hello, and the hello's signature
- * by the device key still decides. It is kept sealed by [wrap], bound to the device key it serves
- * (`binding`), in one file in `directory` (the app's no-backup storage), and handed out only to
- * start an endpoint; the caller clears the bytes once it has.
+ * This phone's Iroh transport key: 32 random bytes that river-pilot-mobile-ffi makes an Ed25519 key
+ * of. It is only a transport key: it gets the phone a slot before the hello, and the hello's
+ * signature by the device key still decides. It is kept sealed by [wrap], bound to the device key
+ * it serves (`binding`), in one file in `directory` (the app's no-backup storage), and handed out
+ * only to start an endpoint; the caller clears the bytes once it has.
  *
  * A file that is missing, unreadable, or sealed for another device key or by a key the wrap no
- * longer has gives way to a new transport key. The River Pilot then admits the phone by its device key as
- * a stranger, and the phone registers the new key on that connection.
+ * longer has gives way to a new transport key. The River Pilot then admits the phone by its device
+ * key as a stranger, and the phone registers the new key on that connection.
  */
 class TransportKeyFile(
     private val directory: File,

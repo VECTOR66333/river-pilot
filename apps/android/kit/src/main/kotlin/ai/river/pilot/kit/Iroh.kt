@@ -108,7 +108,9 @@ class IrohEndpoints(
         for (endpoint in synchronized(lock) { running.values.toList() }) endpoint.networkChange()
     }
 
-    /** What the running endpoint for `endpointId` reports for diagnostics, or null if not started. */
+    /**
+     * What the running endpoint for `endpointId` reports for diagnostics, or null if not started.
+     */
     fun diagnostics(endpointId: String): IrohDiagnostics? =
         synchronized(lock) { running[endpointId] }?.diagnostics()
 
@@ -211,13 +213,15 @@ class IrohEndpoint(
 
     /** Public endpoint diagnostics for Settings / support, or null if not started. */
     fun diagnostics(): IrohDiagnostics? =
-        synchronized(lock) { client }?.diagnostics()?.let { d ->
-            IrohDiagnostics(
-                transportId = d.transportId,
-                homeRelay = d.homeRelay?.takeIf { it.isNotBlank() },
-                lastError = d.lastError?.takeIf { it.isNotBlank() },
-            )
-        }
+        synchronized(lock) { client }
+            ?.diagnostics()
+            ?.let { d ->
+                IrohDiagnostics(
+                    transportId = d.transportId,
+                    homeRelay = d.homeRelay?.takeIf { it.isNotBlank() },
+                    lastError = d.lastError?.takeIf { it.isNotBlank() },
+                )
+            }
 
     /** Shuts the endpoint down, ending every dial and session; the transport key stays. */
     fun stop() {
@@ -234,12 +238,10 @@ class IrohEndpoint(
     }
 }
 
-/** Public Iroh endpoint diagnostics for Settings and support export (never carries keys or codes). */
-data class IrohDiagnostics(
-    val transportId: String,
-    val homeRelay: String?,
-    val lastError: String?,
-)
+/**
+ * Public Iroh endpoint diagnostics for Settings and support export (never carries keys or codes).
+ */
+data class IrohDiagnostics(val transportId: String, val homeRelay: String?, val lastError: String?)
 
 /** An Iroh connection's path, as Settings shows it. */
 data class IrohPath(
@@ -563,8 +565,8 @@ enum class EndpointFate {
 /**
  * What becomes of the Iroh endpoint `before` used once `next` replaces it as this phone's pairing,
  * or null when it carries on. Rolled back to `wss://`-first, it stops and keeps its transport key,
- * for the move back: only as it rolls back, when nothing dials it. Replaced by another
- * River Pilot's pairing, or forgotten, its transport key goes too, unless that River Pilot is still
+ * for the move back: only as it rolls back, when nothing dials it. Once replaced by a separate
+ * River Pilot pairing, or forgotten, its transport key goes too, unless that River Pilot is still
  * to be told it was forgotten (`removing`), whose removal uses it.
  */
 fun endpointAfter(

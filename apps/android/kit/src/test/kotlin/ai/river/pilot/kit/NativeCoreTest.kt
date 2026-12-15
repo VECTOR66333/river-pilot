@@ -21,10 +21,10 @@ import uniffi.river_pilot_mobile_ffi.newTransportSecret
 import uniffi.river_pilot_mobile_ffi.parsePairingLink
 
 /**
- * river-pilot-mobile-ffi itself, built for this computer, through the generated binding and JNA, as the
- * app reaches it: an endpoint's life, one endpoint per transport key, a cancelled dial, a dial that
- * cannot get through, and the links the kit reads with it. No River Pilot answers here; the waits are the
- * tests' own, generous, against a hang.
+ * river-pilot-mobile-ffi itself, built for this computer, through the generated binding and JNA, as
+ * the app reaches it: an endpoint's life, one endpoint per transport key, a cancelled dial, a dial
+ * that cannot get through, and the links the kit reads with it. No River Pilot answers here; the
+ * waits are the tests' own, generous, against a hang.
  */
 class NativeCoreTest {
     private val device = DeviceInfo(Platform.ANDROID, "Pixel 9", "Android 16", "test")
@@ -134,7 +134,10 @@ class NativeCoreTest {
                 val failure =
                     assertFailsWith<Exception> {
                         withTimeout(WAIT) {
-                            route.admit(RelayRequest("wss://river-pilot.invalid/client", 0), null) {}
+                            route.admit(
+                                RelayRequest("wss://river-pilot.invalid/client", 0),
+                                null,
+                            ) {}
                         }
                     }
                 assertIs<RelayError.NoPath>(
@@ -195,7 +198,9 @@ class NativeCoreTest {
                 computer.shutdown()
                 computer.close()
             }
-            assertFailsWith<PhoneException.InvalidInput> { parsePairingLink("river-pilot://pair?v=9") }
+            assertFailsWith<PhoneException.InvalidInput> {
+                parsePairingLink("river-pilot://pair?v=9")
+            }
         }
 
     private companion object {

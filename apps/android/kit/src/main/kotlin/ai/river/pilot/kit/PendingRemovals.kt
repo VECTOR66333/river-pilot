@@ -19,23 +19,23 @@ interface RemovalMarks {
 }
 
 /**
- * The River Pilot instances this phone forgot but could not tell: each keeps a `removing` mark until the River Pilot
- * hears `unpair` (or already forgot the phone), so the River Pilot's list of phones never keeps one that
- * is gone. The user sees each as gone from the moment they forget it.
+ * The River Pilot instances this phone forgot but could not tell: each keeps a `removing` mark
+ * until the River Pilot hears `unpair` (or already forgot the phone), so the River Pilot's list of
+ * phones never keeps one that is gone. The user sees each as gone from the moment they forget it.
  *
  * It tries on events alone, with no timer or loop of its own: each [attempt] (the app's launch, its
- * coming to the front, a network change, the Forget itself) dials each marked River Pilot once with the
- * phone's key alone and asks it to unpair, one at a time. An event while a try is under way adds
- * nothing. A River Pilot that answers, or that refuses the phone as removed (4001), is done: the mark
- * goes and [removed] deletes the pairing's transport key. Anything else leaves the mark for the
- * next event. The device key is never deleted.
+ * coming to the front, a network change, the Forget itself) dials each marked River Pilot once with
+ * the phone's key alone and asks it to unpair, one at a time. An event while a try is under way
+ * adds nothing. A River Pilot that answers, or that refuses the phone as removed (4001), is done:
+ * the mark goes and [removed] deletes the pairing's transport key. Anything else leaves the mark
+ * for the next event. The device key is never deleted.
  */
 class PendingRemovals(
     private val marks: RemovalMarks,
     private val scope: CoroutineScope,
     /**
-     * One key-only dial to the pairing's River Pilot, then `unpair`: true when it no longer holds this
-     * phone.
+     * One key-only dial to the pairing's River Pilot, then `unpair`: true when it no longer holds
+     * this phone.
      */
     private val unpair: suspend (DirectPairing) -> Boolean,
     /** Called once a pairing's removal is done, to delete its transport key; on no lock. */
@@ -61,10 +61,10 @@ class PendingRemovals(
     }
 
     /**
-     * A new pairing with the same River Pilot as a marked one wins: the mark goes, unsent, and a try on
-     * it under way is cancelled, so it cannot unpair the new pairing. The new pairing keeps the
-     * transport key. A mark for another River Pilot stays. Returns the cancelled try, if any, for [clear]
-     * to wait for.
+     * A new pairing with the same River Pilot as a marked one wins: the mark goes, unsent, and a
+     * try on it under way is cancelled, so it cannot unpair the new pairing. The new pairing keeps
+     * the transport key. A mark for another River Pilot stays. Returns the cancelled try, if any,
+     * for [clear] to wait for.
      */
     fun drop(sameRiverPilotAs: (DirectPairing) -> Boolean): Job? {
         val cancelled =
@@ -115,8 +115,8 @@ class PendingRemovals(
     }
 
     /**
-     * Whether the River Pilot no longer holds this phone; a failure of the try is a no, for the next
-     * event.
+     * Whether the River Pilot no longer holds this phone; a failure of the try is a no, for the
+     * next event.
      */
     private suspend fun tell(pairing: DirectPairing): Boolean =
         try {
@@ -153,17 +153,18 @@ fun DirectPairing.sameRiverPilotAs(other: DirectPairing): Boolean =
 /** Whether `link` pairs with the same River Pilot as this pairing. */
 fun DirectPairing.sameRiverPilotAs(link: PairingLink): Boolean =
     hostId == link.host ||
-        (iroh != null && iroh.endpointId == (link.address as? RiverPilotAddress.Iroh)?.endpointId) ||
+        (iroh != null &&
+            iroh.endpointId == (link.address as? RiverPilotAddress.Iroh)?.endpointId) ||
         samePin(pinned, link.address as? RiverPilotAddress.Pinned)
 
 private fun samePin(a: RiverPilotAddress.Pinned?, b: RiverPilotAddress.Pinned?): Boolean =
     a != null && b != null && a.pin.contentEquals(b.pin)
 
 /**
- * One key-only dial to `pairing`'s River Pilot, through `routes`, then `unpair`. True when the River Pilot
- * answered, or refused this phone as removed (4001): either way it no longer holds it. A failure to
- * connect, any other refusal, or a dropped call is false. The connection ends either way, and is
- * never dialled again: the client is closed at its first answer.
+ * One key-only dial to `pairing`'s River Pilot, through `routes`, then `unpair`. True when the
+ * River Pilot answered, or refused this phone as removed (4001): either way it no longer holds it.
+ * A failure to connect, any other refusal, or a dropped call is false. The connection ends either
+ * way, and is never dialled again: the client is closed at its first answer.
  */
 suspend fun unpairOnce(
     pairing: DirectPairing,
@@ -201,11 +202,12 @@ suspend fun unpairOnce(
             } catch (failure: Exception) {
                 false
             }
-        // The River Pilot closes the connection with 4001 as it removes the phone, perhaps before its
-        // answer.
+        // The River Pilot closes the connection with 4001 as it removes the phone, perhaps
+        // before its answer.
         return answered || forgotten.isCompleted
     } finally {
-        // Also when the try is cancelled, as a new pairing with this River Pilot does: the dial ends.
+        // Also when the try is cancelled, as a new pairing with this River Pilot does: the
+        // dial ends.
         withContext(NonCancellable) { relay.close() }
     }
 }

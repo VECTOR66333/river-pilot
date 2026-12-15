@@ -45,3 +45,17 @@ export async function saveMediaAs(
   }
   return invoke<string | null>('save_media_as', { path, cwd, host, name });
 }
+
+/** Saves a copy of an authorized PDF (`attachments/`, workspace `cwd`, or peer) where the user chooses. */
+export async function savePdfAs(
+  path: string,
+  cwd: string,
+  host: string | null,
+  name: string,
+): Promise<string | null> {
+  if (TESTING) {
+    (window.__riverPilotSaved ??= []).push({ name, bytes: 0 });
+    return `/saved/${name}`;
+  }
+  return invoke<string | null>('save_pdf_as', { path, cwd, host, name });
+}

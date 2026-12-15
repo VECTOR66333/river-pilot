@@ -383,7 +383,7 @@ it('hides a code a phone is using, and hears a slow answer', async () => {
   expect(calls('phone_pair_cancel')).toEqual([]);
 });
 
-it('moves focus into the pairing panel and back to Pair a phone', async () => {
+it('moves focus into the pairing popup and back to Pair a phone', async () => {
   status = { listener: listening, setting: on, phones: [] };
   await render(on);
   const trigger = button('Pair a phone')!;
@@ -391,9 +391,9 @@ it('moves focus into the pairing panel and back to Pair a phone', async () => {
   await act(async () => trigger.click());
   const heading = container.querySelector<HTMLElement>('#phone-pairing-heading')!;
   expect(document.activeElement).toBe(heading);
-  expect(container.querySelector('[role="group"]')?.getAttribute('aria-labelledby')).toBe(
-    'phone-pairing-heading',
-  );
+  expect(
+    container.querySelector('dialog.phone-pairing[open]')?.getAttribute('aria-labelledby'),
+  ).toBe('phone-pairing-heading');
   await act(async () => button('Cancel')!.click());
   expect(document.activeElement).toBe(button('Pair a phone'));
 });

@@ -506,8 +506,14 @@ class AttachmentCardsTest {
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                     store.downloadVideoToCache("mac", "/att/big.mp4", "/repo", cacheRoot)
                 }
-            compose.waitUntil(5_000) { sliceCalls.get() >= 2 }
-            kotlinx.coroutines.runBlocking { downloadJob.cancelAndJoin() }
+            try {
+                compose.waitUntil(5_000) { sliceCalls.get() >= 2 }
+                kotlinx.coroutines.runBlocking {
+                    kotlinx.coroutines.withTimeout(10_000) { downloadJob.cancelAndJoin() }
+                }
+            } finally {
+                downloadJob.cancel()
+            }
 
             val mediaDir = java.io.File(cacheRoot, "river-pilot-media")
             val leftovers = mediaDir.listFiles().orEmpty().filter { it.name.endsWith(".part") }
@@ -519,24 +525,30 @@ class AttachmentCardsTest {
 
             // Also cover cancellation during the `FileOutputStream(part)` worker acquisition step
             // right after the file handle opens on `work`, before `withContext(work)` resumes the
-            // caller coroutine.
-            var cancelTarget: kotlinx.coroutines.Job? = null
-            var workBlocks = 0
+            // caller coroutine. Sharing one single-threaded dispatcher between `raceJob` and
+            // `gatingWork` (while keeping `gatingWork` a distinct CoroutineDispatcher so
+            // `withContext(work)` still dispatches) serializes `block.run()` and resumption so
+            // cancellation deterministically runs before `readMediaSlice`.
+            val slicesBeforeRace = sliceCalls.get()
+            val raceDispatcher = kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1)
+            val cancelTarget =
+                java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+            val workBlocks = java.util.concurrent.atomic.AtomicInteger(0)
             val gatingWork =
                 object : kotlinx.coroutines.CoroutineDispatcher() {
                     override fun dispatch(
                         context: kotlin.coroutines.CoroutineContext,
                         block: Runnable,
                     ) {
-                        kotlinx.coroutines.Dispatchers.IO.dispatch(
+                        raceDispatcher.dispatch(
                             context,
                             Runnable {
-                                val step = synchronized(this) { ++workBlocks }
+                                val step = workBlocks.incrementAndGet()
                                 block.run()
                                 // Step 1 = mkdirs(), step 2 = dest.exists(), step 3 =
                                 // FileOutputStream(part)
                                 if (step == 3) {
-                                    cancelTarget?.cancel()
+                                    cancelTarget.get()?.cancel()
                                 }
                             },
                         )
@@ -544,20 +556,30 @@ class AttachmentCardsTest {
                 }
             val raceStore = ai.river.pilot.kit.ThreadStore(relay, scope, gatingWork)
             val raceCacheRoot = java.nio.file.Files.createTempDirectory("rp-race-vid-").toFile()
+            val raceJob =
+                kotlinx.coroutines.CoroutineScope(raceDispatcher).launch(
+                    start = kotlinx.coroutines.CoroutineStart.LAZY
+                ) {
+                    raceStore.downloadVideoToCache("mac", "/att/race.mp4", "/repo", raceCacheRoot)
+                }
             try {
-                val raceJob =
-                    kotlinx.coroutines
-                        .CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
-                        .launch {
-                            raceStore.downloadVideoToCache(
-                                "mac",
-                                "/att/race.mp4",
-                                "/repo",
-                                raceCacheRoot,
-                            )
-                        }
-                cancelTarget = raceJob
-                kotlinx.coroutines.runBlocking { raceJob.join() }
+                // Publish the Job handle before starting so step 3 can never observe null and
+                // leave `raceJob` suspended forever on an unanswered `read_media_slice` RPC.
+                cancelTarget.set(raceJob)
+                raceJob.start()
+                kotlinx.coroutines.runBlocking {
+                    kotlinx.coroutines.withTimeout(10_000) { raceJob.join() }
+                }
+                assertTrue("acquisition-race job must have been canceled", raceJob.isCancelled)
+                assertEquals(
+                    "acquisition-race cancellation must occur before read_media_slice",
+                    slicesBeforeRace,
+                    sliceCalls.get(),
+                )
+                assertTrue(
+                    "acquisition-race must run open (step 3) and cleanup (step 4)",
+                    workBlocks.get() >= 4,
+                )
 
                 val raceMediaDir = java.io.File(raceCacheRoot, "river-pilot-media")
                 val raceLeftovers =
@@ -568,6 +590,7 @@ class AttachmentCardsTest {
                     raceLeftovers,
                 )
             } finally {
+                raceJob.cancel()
                 raceCacheRoot.deleteRecursively()
             }
         } finally {

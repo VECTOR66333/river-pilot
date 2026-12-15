@@ -47,6 +47,56 @@ async function create() {
   return created.id;
 }
 
+/**
+ * Runs `action` and waits for the refused-close unsaved-work toast, observing the DOM before
+ * acting so a toast that dismisses between WebDriver polls is never missed.
+ */
+async function expectUnsavedToast(action) {
+  await $('.toast').waitForExist({ reverse: true });
+  await browser.execute(() => {
+    window.__observedToasts = [];
+    const visibleToastText = () => {
+      const toast = document.querySelector('.toast[role="status"]');
+      return toast && !toast.hidden ? (toast.textContent ?? '') : '';
+    };
+    const record = () => {
+      const text = visibleToastText();
+      if (text) window.__observedToasts.push(text);
+    };
+    window.__toastObserver?.disconnect();
+    window.__toastObserver = new window.MutationObserver(record);
+    window.__toastObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['hidden'],
+    });
+  });
+  try {
+    const result = await action();
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => {
+          const toast = document.querySelector('.toast[role="status"]');
+          const live = toast && !toast.hidden ? (toast.textContent ?? '') : '';
+          return (
+            live.includes('unsaved work') ||
+            (window.__observedToasts ?? []).some((entry) => entry.includes('unsaved work'))
+          );
+        }),
+      { timeoutMsg: 'refused close did not show the unsaved-work toast' },
+    );
+    return result;
+  } finally {
+    await browser.execute(() => {
+      window.__toastObserver?.disconnect();
+      delete window.__toastObserver;
+      delete window.__observedToasts;
+    });
+  }
+}
+
 /** Clicks the row's Close button, which shows only on hover. */
 async function closeRow(id) {
   const selector = `.thread-row[data-thread="${id}"] [aria-label="Close New thread"]`;
@@ -339,17 +389,7 @@ describe('Close unused threads', () => {
         '',
       );
       const close = $(`.thread-row[data-thread="${id}"] [aria-label="Close New thread"]`);
-      const loggedBefore = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
-      await closeRow(id);
-      await browser.waitUntil(async () =>
-        browser.execute(
-          (from) =>
-            (window.__riverPilotDebugLog ?? [])
-              .slice(from)
-              .some((entry) => entry.includes('unsaved work')),
-          loggedBefore,
-        ),
-      );
+      await expectUnsavedToast(() => closeRow(id));
       assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
       await browser.waitUntil(async () => await close.isEnabled());
       const thread = (await invoke('snapshot')).threads.find((thread) => thread.id === id);
@@ -370,36 +410,28 @@ describe('Close unused threads', () => {
     await openView('Plans');
     await $('[aria-label="New plan"]').click();
     await $('[aria-label="Plan Markdown"]').waitForDisplayed();
-    const loggedBeforeFirst = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
-    const before = await browser.executeAsync(
-      (id, key, text, done) => {
-        const input = document.querySelector('[aria-label="Plan Markdown"]');
-        input.focus();
-        document.execCommand('insertText', false, text);
-        // The editor reads the edit in a mutation-observer microtask; the debounced save is a timer.
-        window.queueMicrotask(() => {
-          const stored = window.localStorage.getItem(key);
-          const persisted = stored && JSON.parse(stored).plan.includes(text);
-          document
-            .querySelector(`.thread-row[data-thread="${id}"] [aria-label="Close New thread"]`)
-            .click();
-          done({ persisted: Boolean(persisted) });
-        });
-      },
-      id,
-      key,
-      text,
-    );
-    assert.equal(before.persisted, false, 'Close must happen before the edited plan is persisted');
-    await browser.waitUntil(async () =>
-      browser.execute(
-        (from) =>
-          (window.__riverPilotDebugLog ?? [])
-            .slice(from)
-            .some((entry) => entry.includes('unsaved work')),
-        loggedBeforeFirst,
+    const before = await expectUnsavedToast(() =>
+      browser.executeAsync(
+        (id, key, text, done) => {
+          const input = document.querySelector('[aria-label="Plan Markdown"]');
+          input.focus();
+          document.execCommand('insertText', false, text);
+          // The editor reads the edit in a mutation-observer microtask; the debounced save is a timer.
+          window.queueMicrotask(() => {
+            const stored = window.localStorage.getItem(key);
+            const persisted = stored && JSON.parse(stored).plan.includes(text);
+            document
+              .querySelector(`.thread-row[data-thread="${id}"] [aria-label="Close New thread"]`)
+              .click();
+            done({ persisted: Boolean(persisted) });
+          });
+        },
+        id,
+        key,
+        text,
       ),
     );
+    assert.equal(before.persisted, false, 'Close must happen before the edited plan is persisted');
     assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
     assert.ok((await invoke('snapshot')).threads.some((thread) => thread.id === id));
     assert.ok((await $('[aria-label="Plan Markdown"]').getText()).includes(text));
@@ -409,18 +441,10 @@ describe('Close unused threads', () => {
       ).plan.includes(text),
     );
     await create();
-    await menu(id);
-    const loggedBeforeSecond = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
-    await $('[role="menuitem"]=Close unused thread').click();
-    await browser.waitUntil(async () =>
-      browser.execute(
-        (from) =>
-          (window.__riverPilotDebugLog ?? [])
-            .slice(from)
-            .some((entry) => entry.includes('unsaved work')),
-        loggedBeforeSecond,
-      ),
-    );
+    await expectUnsavedToast(async () => {
+      await menu(id);
+      await $('[role="menuitem"]=Close unused thread').click();
+    });
     assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
     await $(`.thread-row[data-thread="${id}"] .thread-select`).click();
     await $('[aria-label="Plan Markdown"]').waitForDisplayed();
@@ -430,28 +454,20 @@ describe('Close unused threads', () => {
 
   it('preserves a typed draft when closed before its debounced save', async () => {
     const id = await create();
-    await menu(id);
-    const loggedBefore = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
-    await browser.execute(() => {
-      const input = document.querySelector('[aria-label="Message"]');
-      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(
-        input,
-        'Keep this unsent work',
-      );
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      [...document.querySelectorAll('[role="menuitem"]')]
-        .find((button) => button.textContent === 'Close unused thread')
-        .click();
+    await expectUnsavedToast(async () => {
+      await menu(id);
+      await browser.execute(() => {
+        const input = document.querySelector('[aria-label="Message"]');
+        Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(
+          input,
+          'Keep this unsent work',
+        );
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        [...document.querySelectorAll('[role="menuitem"]')]
+          .find((button) => button.textContent === 'Close unused thread')
+          .click();
+      });
     });
-    await browser.waitUntil(async () =>
-      browser.execute(
-        (from) =>
-          (window.__riverPilotDebugLog ?? [])
-            .slice(from)
-            .some((entry) => entry.includes('unsaved work')),
-        loggedBefore,
-      ),
-    );
     assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
     const thread = (await invoke('snapshot')).threads.find((thread) => thread.id === id);
     assert.equal(thread.placement, 'active');

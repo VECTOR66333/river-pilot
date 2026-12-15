@@ -3,6 +3,7 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PEER_ARTIFACT_SHARES_CAPABILITY,
   requestShareOpen,
   resetArtifactSharesForTest,
   setActiveShareKey,
@@ -187,6 +188,7 @@ function Harness({
   sharedClient = false,
   initialVisible = true,
   initialPalette = false,
+  capabilities = [],
   onReveal,
 }: {
   thread?: Thread;
@@ -195,6 +197,7 @@ function Harness({
   sharedClient?: boolean;
   initialVisible?: boolean;
   initialPalette?: boolean;
+  capabilities?: readonly string[];
   onReveal?(): void;
 }) {
   const [visible, setVisible] = useState(initialVisible);
@@ -205,7 +208,7 @@ function Harness({
   }
   return (
     <KeyConfig value={defaultConfig}>
-      <DaemonCapabilities value={[]}>
+      <DaemonCapabilities value={capabilities}>
         <SharedClient value={sharedClient}>
           <div className="app" data-right={visible ? 'shown' : 'hidden'}>
             <button type="button" data-open-palette="" onClick={() => setPaletteOpen(true)}>
@@ -950,5 +953,125 @@ describe('Share discoverability (⌘K, tab context menu, clearer trigger)', () =
       root.render(<HiddenPaneProbe hidden={false} nonce={2} />);
     });
     expect(document.body.querySelector('.share-popover')).toBeNull();
+  });
+
+  it('enables ⌘K and tab menu Share for supported remote personal computers when both daemons advertise peer_artifact_shares', async () => {
+    setHostsForTest({
+      self: { id: 'host-local', name: 'local-box' },
+      hosts: [
+        {
+          id: 'host-remote',
+          name: 'remote-box',
+          state: 'connected',
+          daemon: { host: 'host-remote', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+        },
+      ],
+      config: { defaultHost: '', hosts: [] },
+    });
+    const remoteOwner = makeThread('remote-owner', { host: 'host-remote' });
+    const remoteBrief = makeArtifact('brief-remote', 'brief', {
+      threadId: 'remote-owner',
+      host: 'host-remote',
+    });
+    installMocks([remoteBrief]);
+
+    await renderHarness({
+      thread: remoteOwner,
+      threads: [remoteOwner],
+      capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY],
+      workspace: {
+        active: 'plan:brief-remote',
+        tabs: [
+          {
+            id: 'plan:brief-remote',
+            kind: 'plan',
+            artifactId: 'brief-remote',
+            threadId: 'remote-owner',
+            artifactKind: 'brief',
+          },
+        ],
+      },
+    });
+
+    await openTabMenu('plan:brief-remote');
+    expect(tabMenuItem('Share')).toBeDefined();
+
+    await openPalette();
+    await typeInPalette('share');
+    expect(paletteCommandOption('Share')).toBeDefined();
+  });
+
+  it('hides ⌘K and tab menu Share when local hub supports peer_artifact_shares but the remote computer is legacy, offline, or shared', async () => {
+    for (const hostEntry of [
+      {
+        id: 'host-remote',
+        name: 'legacy-box',
+        state: 'connected' as const,
+        daemon: { host: 'host-remote', capabilities: [] },
+      },
+      {
+        id: 'host-remote',
+        name: 'offline-box',
+        state: 'reconnecting' as const,
+        daemon: { host: 'host-remote', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+      },
+      {
+        id: 'host-remote',
+        name: 'shared-box',
+        state: 'connected' as const,
+        shared: true,
+        daemon: {
+          host: 'host-remote',
+          shared: true,
+          capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY],
+        },
+      },
+    ]) {
+      await act(async () => {
+        root.render(null);
+      });
+      resetArtifactSharesForTest();
+      localStorage.clear();
+      mocks.workflow.mockClear();
+      setHostsForTest({
+        self: { id: 'host-local', name: 'local-box' },
+        hosts: [hostEntry],
+        config: { defaultHost: '', hosts: [] },
+      });
+      const remoteOwner = makeThread('remote-owner', { host: 'host-remote' });
+      const remoteBrief = makeArtifact('brief-remote', 'brief', {
+        threadId: 'remote-owner',
+        host: 'host-remote',
+      });
+      installMocks([remoteBrief]);
+
+      await renderHarness({
+        thread: remoteOwner,
+        threads: [remoteOwner],
+        capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY],
+        workspace: {
+          active: 'plan:brief-remote',
+          tabs: [
+            {
+              id: 'plan:brief-remote',
+              kind: 'plan',
+              artifactId: 'brief-remote',
+              threadId: 'remote-owner',
+              artifactKind: 'brief',
+            },
+          ],
+        },
+      });
+
+      await openTabMenu('plan:brief-remote');
+      expect(tabMenuItem('Share'), `Share must be hidden for ${hostEntry.name}`).toBeUndefined();
+      await openPalette();
+      await typeInPalette('share');
+      expect(
+        paletteCommandOption('Share'),
+        `⌘K Share must be hidden for ${hostEntry.name}`,
+      ).toBeUndefined();
+      expect(shareRpcCalls()).toHaveLength(0);
+    }
   });
 });

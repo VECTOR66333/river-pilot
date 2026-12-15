@@ -1,10 +1,10 @@
 package ai.river.pilot.kit
 
 /**
- * river-pilot-mobile-ffi's Android hook. Its DNS resolver reads the phone's DNS servers through JNI,
- * which needs the app's `Context`: call [installAndroidContext] from `Application.onCreate`, before
- * any Iroh endpoint is built. The library keeps a global reference to the context for the life of
- * the process, and ignores a second call.
+ * river-pilot-mobile-ffi's Android hook. Its DNS resolver reads the phone's DNS servers through
+ * JNI, which needs the app's `Context`: call [installAndroidContext] from `Application.onCreate`,
+ * before any Iroh endpoint is built. The library keeps a global reference to the context for the
+ * life of the process, and ignores a second call.
  */
 object MobileCore {
     /** The native library's name, as `System.loadLibrary` takes it. */

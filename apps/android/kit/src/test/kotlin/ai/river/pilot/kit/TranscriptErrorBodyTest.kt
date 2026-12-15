@@ -54,7 +54,10 @@ class TranscriptErrorBodyTest {
                             frame,
                             buildJsonObject {
                                 put("threadId", thread.thread)
-                                put("items", JsonArray(listOf(RiverPilotJson.encodeToJsonElement(row))))
+                                put(
+                                    "items",
+                                    JsonArray(listOf(RiverPilotJson.encodeToJsonElement(row))),
+                                )
                             },
                         )
                 },

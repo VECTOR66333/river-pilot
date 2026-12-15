@@ -5,12 +5,14 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * How the app reads version 1 pairing links, through river-pilot-mobile-ffi's reader (the one both apps
- * use): the links a River Pilot writes (`link` in crates/core/src/phones.rs), and hand-made ones. The
- * same links were compared with the kit's own reader before it went.
+ * How the app reads version 1 pairing links, through river-pilot-mobile-ffi's reader (the one both
+ * apps use): the links a River Pilot writes (`link` in crates/core/src/phones.rs), and hand-made
+ * ones. The same links were compared with the kit's own reader before it went.
  */
 class PairingLinkReaderTest {
-    /** What a link reads as: its address, the River Pilot's id and name. Null: the link is refused. */
+    /**
+     * What a link reads as: its address, the River Pilot's id and name. Null: the link is refused.
+     */
     private data class Read(val url: String, val host: String = "h1", val name: String = "Desk")
 
     private val pin = ByteArray(32) { 7 }.base64Url()

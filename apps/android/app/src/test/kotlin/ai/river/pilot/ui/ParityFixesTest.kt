@@ -114,20 +114,19 @@ class ParityFixesTest {
                     val incoming = Channel<String>(Channel.UNLIMITED)
 
                     init {
-                        val hostsFrame =
-                            buildJsonObject {
-                                put("type", "hosts")
-                                putJsonArray("hosts") {
-                                    add(
-                                        buildJsonObject {
-                                            put("id", hostId)
-                                            put("name", hostName)
-                                            put("protocol", 1)
-                                            put("version", "test")
-                                        },
-                                    )
-                                }
+                        val hostsFrame = buildJsonObject {
+                            put("type", "hosts")
+                            putJsonArray("hosts") {
+                                add(
+                                    buildJsonObject {
+                                        put("id", hostId)
+                                        put("name", hostName)
+                                        put("protocol", 1)
+                                        put("version", "test")
+                                    }
+                                )
                             }
+                        }
                         incoming.trySend(hostsFrame.toString())
                     }
 
@@ -137,22 +136,32 @@ class ParityFixesTest {
                         val call = frame["call"]?.jsonPrimitive?.content ?: return
                         val result =
                             when (call) {
-                                "snapshot" -> RiverPilotJson.decodeFromString<JsonObject>(RiverPilotJson.encodeToString(snapshot))
+                                "snapshot" ->
+                                    RiverPilotJson.decodeFromString<JsonObject>(
+                                        RiverPilotJson.encodeToString(snapshot)
+                                    )
                                 "transcript_page" ->
                                     buildJsonObject {
-                                        put("threadId", frame["args"]?.jsonObject?.get("threadId")?.jsonPrimitive?.content.orEmpty())
+                                        put(
+                                            "threadId",
+                                            frame["args"]
+                                                ?.jsonObject
+                                                ?.get("threadId")
+                                                ?.jsonPrimitive
+                                                ?.content
+                                                .orEmpty(),
+                                        )
                                         putJsonArray("items") {}
                                         putJsonArray("related") {}
                                     }
                                 else -> buildJsonObject {}
                             }
-                        val reply =
-                            buildJsonObject {
-                                put("type", "result")
-                                put("host", hostId)
-                                put("id", id)
-                                put("result", result)
-                            }
+                        val reply = buildJsonObject {
+                            put("type", "result")
+                            put("host", hostId)
+                            put("id", id)
+                            put("result", result)
+                        }
                         incoming.trySend(reply.toString())
                     }
 
@@ -232,7 +241,8 @@ class ParityFixesTest {
                 alerts = emptyMap(),
                 capabilities = Capabilities(commands = true),
             )
-        val model = track(AppModel(app, relayClient = relayServing("host-a", "Ada's Mac", snapshot)))
+        val model =
+            track(AppModel(app, relayClient = relayServing("host-a", "Ada's Mac", snapshot)))
         model.store.start()
         waitUntil { model.store.hosts.value.firstOrNull()?.snapshot != null }
         compose.setContent {
@@ -241,7 +251,9 @@ class ParityFixesTest {
             }
         }
         compose.waitForIdle()
-        compose.onNodeWithText("What you send is kept on this phone", substring = true).assertIsDisplayed()
+        compose
+            .onNodeWithText("What you send is kept on this phone", substring = true)
+            .assertIsDisplayed()
     }
 
     @Test
@@ -313,7 +325,8 @@ class ParityFixesTest {
                 alerts = emptyMap(),
                 capabilities = Capabilities(steers = true, commands = true),
             )
-        val model = track(AppModel(app, relayClient = relayServing("host-a", "Ada's Mac", snapshot)))
+        val model =
+            track(AppModel(app, relayClient = relayServing("host-a", "Ada's Mac", snapshot)))
         model.store.start()
         waitUntil { model.store.hosts.value.firstOrNull()?.snapshot != null }
         compose.setContent {
@@ -394,18 +407,19 @@ class ParityFixesTest {
                         init {
                             incoming.trySend(
                                 buildJsonObject {
-                                    put("type", "hosts")
-                                    putJsonArray("hosts") {
-                                        add(
-                                            buildJsonObject {
-                                                put("id", "host-a")
-                                                put("name", "Ada's Mac")
-                                                put("protocol", 1)
-                                                put("version", "test")
-                                            },
-                                        )
+                                        put("type", "hosts")
+                                        putJsonArray("hosts") {
+                                            add(
+                                                buildJsonObject {
+                                                    put("id", "host-a")
+                                                    put("name", "Ada's Mac")
+                                                    put("protocol", 1)
+                                                    put("version", "test")
+                                                }
+                                            )
+                                        }
                                     }
-                                }.toString(),
+                                    .toString()
                             )
                         }
 
@@ -415,7 +429,10 @@ class ParityFixesTest {
                             val call = frame["call"]?.jsonPrimitive?.content ?: return
                             val result =
                                 when (call) {
-                                    "snapshot" -> RiverPilotJson.decodeFromString<JsonObject>(RiverPilotJson.encodeToString(snapshot))
+                                    "snapshot" ->
+                                        RiverPilotJson.decodeFromString<JsonObject>(
+                                            RiverPilotJson.encodeToString(snapshot)
+                                        )
                                     "turns" ->
                                         buildJsonObject {
                                             putJsonArray("entries") {
@@ -427,22 +444,39 @@ class ParityFixesTest {
                                                             put("seq", 1)
                                                             putJsonObject("body") {
                                                                 putJsonArray("entries") {
-                                                                    for (ordinary in survivingSteps) {
-                                                                        add(RiverPilotJson.decodeFromString<JsonObject>(RiverPilotJson.encodeToString(ordinary)))
+                                                                    for (ordinary in
+                                                                        survivingSteps) {
+                                                                        add(
+                                                                            RiverPilotJson
+                                                                                .decodeFromString<
+                                                                                    JsonObject
+                                                                                >(
+                                                                                    RiverPilotJson
+                                                                                        .encodeToString(
+                                                                                            ordinary
+                                                                                        )
+                                                                                )
+                                                                        )
                                                                     }
                                                                     add(
                                                                         buildJsonObject {
                                                                             put("kind", "work")
                                                                             put("id", "sum-1")
                                                                             put("seq", 10)
-                                                                            put("through", rangeThrough)
-                                                                            put("events", rangeThrough - 9)
-                                                                        },
+                                                                            put(
+                                                                                "through",
+                                                                                rangeThrough,
+                                                                            )
+                                                                            put(
+                                                                                "events",
+                                                                                rangeThrough - 9,
+                                                                            )
+                                                                        }
                                                                     )
                                                                 }
                                                             }
                                                         }
-                                                    },
+                                                    }
                                                 )
                                                 add(
                                                     buildJsonObject {
@@ -459,18 +493,28 @@ class ParityFixesTest {
                                                                             put("seq", 30)
                                                                             put("state", "complete")
                                                                             put("text", "Finished.")
-                                                                        },
+                                                                        }
                                                                     )
                                                                 }
                                                             }
                                                         }
-                                                    },
+                                                    }
                                                 )
                                             }
                                         }
                                     "items" -> {
-                                        val from = frame["args"]?.jsonObject?.get("from")?.jsonPrimitive?.long ?: 0L
-                                        val through = frame["args"]?.jsonObject?.get("through")?.jsonPrimitive?.long ?: Long.MAX_VALUE
+                                        val from =
+                                            frame["args"]
+                                                ?.jsonObject
+                                                ?.get("from")
+                                                ?.jsonPrimitive
+                                                ?.long ?: 0L
+                                        val through =
+                                            frame["args"]
+                                                ?.jsonObject
+                                                ?.get("through")
+                                                ?.jsonPrimitive
+                                                ?.long ?: Long.MAX_VALUE
                                         if (blockNextItems && from == 10L) {
                                             blockNextItems = false
                                             holdReloadItems.await()
@@ -481,7 +525,13 @@ class ParityFixesTest {
                                                 for (child in children) {
                                                     val seq = child.seq ?: 0L
                                                     if (seq in from..through) {
-                                                        add(RiverPilotJson.decodeFromString<JsonObject>(RiverPilotJson.encodeToString(child)))
+                                                        add(
+                                                            RiverPilotJson.decodeFromString<
+                                                                JsonObject
+                                                            >(
+                                                                RiverPilotJson.encodeToString(child)
+                                                            )
+                                                        )
                                                     }
                                                 }
                                             }
@@ -491,11 +541,12 @@ class ParityFixesTest {
                                 }
                             incoming.trySend(
                                 buildJsonObject {
-                                    put("type", "result")
-                                    put("host", "host-a")
-                                    put("id", id)
-                                    put("result", result)
-                                }.toString(),
+                                        put("type", "result")
+                                        put("host", "host-a")
+                                        put("id", id)
+                                        put("result", result)
+                                    }
+                                    .toString()
                             )
                         }
 
@@ -524,18 +575,18 @@ class ParityFixesTest {
             )
         var open by mutableStateOf(true)
         compose.setContent {
-            RiverPilotTheme {
-                if (open) WorkSheet(model, key, entry, onDismiss = { open = false })
-            }
+            RiverPilotTheme { if (open) WorkSheet(model, key, entry, onDismiss = { open = false }) }
         }
-        // Wait for async child steps to load into WorkSheet (4 surviving ordinary steps + 12 children).
+        // Wait for async child steps to load into WorkSheet
+        // (4 surviving ordinary steps + 12 children).
         compose.waitUntil(5_000) {
             ShadowLooper.idleMainLooper()
             runCatching {
-                compose.onNodeWithTag("work-details").performScrollToIndex(4)
-                compose.onNodeWithTag("work-detail-step-10").assertExists()
-                true
-            }.getOrDefault(false)
+                    compose.onNodeWithTag("work-details").performScrollToIndex(4)
+                    compose.onNodeWithTag("work-detail-step-10").assertExists()
+                    true
+                }
+                .getOrDefault(false)
         }
         // Scroll to loaded child step #14 (index 8: 4 ordinary steps + step-10..13).
         compose.onNodeWithTag("work-details").performScrollToIndex(8)
@@ -553,9 +604,10 @@ class ParityFixesTest {
         compose.waitUntil(5_000) {
             ShadowLooper.idleMainLooper()
             runCatching {
-                compose.onNodeWithTag("work-detail-step-14").assertIsDisplayed()
-                true
-            }.getOrDefault(false)
+                    compose.onNodeWithTag("work-detail-step-14").assertIsDisplayed()
+                    true
+                }
+                .getOrDefault(false)
         }
 
         // Grow the folded run's range (simulating a refresh after reconnect) while holding the new
@@ -565,13 +617,20 @@ class ParityFixesTest {
         blockNextItems = true
         rangeThrough = 23
         model.store.refresh(key)
-        waitUntil { model.store.transcripts.value[key]?.items?.firstOrNull { it.id == "sum-1" }?.work?.through == 23L }
+        waitUntil {
+            model.store.transcripts.value[key]
+                ?.items
+                ?.firstOrNull { it.id == "sum-1" }
+                ?.work
+                ?.through == 23L
+        }
         compose.waitUntil(5_000) {
             ShadowLooper.idleMainLooper()
             runCatching {
-                compose.onNodeWithTag("work-loading-sum-1").assertExists()
-                true
-            }.getOrDefault(false)
+                    compose.onNodeWithTag("work-loading-sum-1").assertExists()
+                    true
+                }
+                .getOrDefault(false)
         }
         // While clamped onto surviving ordinary steps during reload, step-14 must stay preserved.
         assertEquals("step-14", model.store.workDetailAnchor(key, entry.id))
@@ -579,9 +638,10 @@ class ParityFixesTest {
         compose.waitUntil(5_000) {
             ShadowLooper.idleMainLooper()
             runCatching {
-                compose.onNodeWithTag("work-detail-step-14").assertIsDisplayed()
-                true
-            }.getOrDefault(false)
+                    compose.onNodeWithTag("work-detail-step-14").assertIsDisplayed()
+                    true
+                }
+                .getOrDefault(false)
         }
         assertEquals("step-14", model.store.workDetailAnchor(key, entry.id))
     }

@@ -461,6 +461,79 @@ it('shows a version 2 code that works once, for 10 minutes, counting down by the
   expect(calls('phone_pair_state')).toHaveLength(2);
 });
 
+it('opens pairing in a modal dialog, closes on ×, backdrop click, or Escape without closing Settings, and supports QR zoom', async () => {
+  fakeTimers();
+  await render();
+  const trigger = button('Pair a phone')!;
+  trigger.focus();
+  await act(async () => trigger.click());
+
+  const popup = container.querySelector<HTMLDialogElement>('dialog.modal.phone-pairing[open]')!;
+  expect(popup).toBeTruthy();
+  expect(popup.getAttribute('aria-labelledby')).toBe('phone-pairing-heading');
+  expect(document.activeElement).toBe(popup.querySelector('#phone-pairing-heading'));
+
+  // Clicking inside the card keeps the popup open.
+  await act(async () => popup.querySelector<HTMLElement>('.phone-pairing-qr-card')!.click());
+  expect(sheet()).toBeTruthy();
+
+  // Enlarge / shrink QR toggle updates aria-pressed and dialog class.
+  const zoom = () =>
+    popup.querySelector<HTMLButtonElement>('button[aria-label="Enlarge pairing code"]')!;
+  expect(zoom().getAttribute('aria-pressed')).toBe('false');
+  expect(popup.classList.contains('phone-pairing-expanded')).toBe(false);
+  await act(async () => zoom().click());
+  expect(zoom().getAttribute('aria-pressed')).toBe('true');
+  expect(popup.classList.contains('phone-pairing-expanded')).toBe(true);
+  await act(async () => zoom().click());
+  expect(zoom().getAttribute('aria-pressed')).toBe('false');
+
+  // Pressing Escape closes only the pairing popup, not a bubbling Settings Escape listener.
+  const settingsEscape = vi.fn();
+  const onBubble = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) settingsEscape();
+  };
+  window.addEventListener('keydown', onBubble);
+  try {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    });
+  } finally {
+    window.removeEventListener('keydown', onBubble);
+  }
+  expect(sheet()).toBeNull();
+  expect(settingsEscape).not.toHaveBeenCalled();
+  expect(calls('phone_pair_cancel')).toEqual([['phone_pair_cancel', { offer: 'offer-1' }]]);
+  expect(document.activeElement).toBe(button('Pair a phone'));
+
+  let nextId = 1;
+  answering('phone_pair', async () => ({
+    offer: `offer-${++nextId}`,
+    link,
+    svg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    text: '',
+    expiresAt: Date.now() + 600_000,
+  }));
+
+  // Clicking the top-right Close button closes the popup and cancels the open code.
+  await act(async () => button('Pair a phone')!.click());
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('dialog.phone-pairing button[aria-label="Close"]')!
+      .click(),
+  );
+  expect(sheet()).toBeNull();
+  expect(calls('phone_pair_cancel').at(-1)).toEqual(['phone_pair_cancel', { offer: 'offer-2' }]);
+
+  // Clicking the dimmed backdrop (the dialog element itself) also closes and cancels.
+  await act(async () => button('Pair a phone')!.click());
+  await act(async () =>
+    container.querySelector<HTMLDialogElement>('dialog.phone-pairing')!.click(),
+  );
+  expect(sheet()).toBeNull();
+  expect(calls('phone_pair_cancel').at(-1)).toEqual(['phone_pair_cancel', { offer: 'offer-3' }]);
+});
+
 it('cancels the code when Cancel is clicked with it up, and one that arrives after the sheet closed', async () => {
   fakeTimers();
   await render();

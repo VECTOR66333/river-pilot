@@ -63,8 +63,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -314,7 +314,9 @@ internal fun WorkSheet(
         val currentReloading by rememberUpdatedState(isReloading)
         var needsRestore by remember(entryId) { mutableStateOf(true) }
         val currentNeedsRestore by rememberUpdatedState(needsRestore)
-        val savedAnchor = store.workDetailAnchor(key, entryId) ?: transcript.scrollAnchor?.takeIf { it.entryId == entryId }?.itemId
+        val savedAnchor =
+            store.workDetailAnchor(key, entryId)
+                ?: transcript.scrollAnchor?.takeIf { it.entryId == entryId }?.itemId
         val currentSavedAnchor by rememberUpdatedState(savedAnchor)
         LaunchedEffect(entryId, isReloading) {
             // Re-arm restoration whenever a run's range grows and its steps temporarily reload.
@@ -337,20 +339,23 @@ internal fun WorkSheet(
         }
         LaunchedEffect(entryId, workListState) {
             snapshotFlow {
-                val index = workListState.firstVisibleItemIndex
-                val offset = workListState.firstVisibleItemScrollOffset
-                index to offset
-            }.collect { (index, _) ->
-                // Never overwrite the saved anchor while any run is reloading (clamping onto a
-                // surviving step would replace the restore target) or before a pending restore finishes.
-                if (currentReloading || (currentNeedsRestore && currentSavedAnchor != null)) return@collect
-                val row = currentRows.getOrNull(index) as? WorkRow.Step ?: return@collect
-                val visibleId = row.id
-                store.setWorkDetailAnchor(key, entryId, visibleId)
-                if (visibleId in currentEntry.itemIds) {
-                    store.setTranscriptAnchor(key, entryId, visibleId)
+                    val index = workListState.firstVisibleItemIndex
+                    val offset = workListState.firstVisibleItemScrollOffset
+                    index to offset
                 }
-            }
+                .collect { (index, _) ->
+                    // Never overwrite the saved anchor while any run is reloading (clamping onto
+                    // a surviving step would replace the restore target) or before a pending
+                    // restore finishes.
+                    if (currentReloading || (currentNeedsRestore && currentSavedAnchor != null))
+                        return@collect
+                    val row = currentRows.getOrNull(index) as? WorkRow.Step ?: return@collect
+                    val visibleId = row.id
+                    store.setWorkDetailAnchor(key, entryId, visibleId)
+                    if (visibleId in currentEntry.itemIds) {
+                        store.setTranscriptAnchor(key, entryId, visibleId)
+                    }
+                }
         }
         LazyColumn(
             Modifier.fillMaxSize().testTag("work-details"),

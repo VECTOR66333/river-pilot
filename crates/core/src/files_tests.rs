@@ -1643,7 +1643,6 @@ async fn a_cancel_at_the_hub_follows_its_forwarded_hash_to_the_host() -> Result<
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn minimal_top_band_pdf() -> Vec<u8> {
     let stream = b"0 0 0 rg\n0 594 612 198 re\nf\n";
     let mut pdf = Vec::new();
@@ -1877,6 +1876,153 @@ async fn attachment_previews_extract_bounded_text_detect_binaries_and_support_et
         assert_eq!(decoded.get_pixel(160, 20).0, [0, 0, 0]);
         assert_eq!(decoded.get_pixel(160, 390).0, [255, 255, 255]);
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pdf_preview_and_bounded_slices_handle_large_pdfs_and_confinement() -> Result<()> {
+    let (_root, core) = crate::session_tests::core()?;
+    let ws = tempfile::tempdir()?;
+    let cwd = ws.path().to_str().context("workspace path")?;
+    let files = Files::default();
+
+    // Small PDF (< 2 MiB) classifies as Preview::Pdf and is refused by read().
+    let small_bytes = minimal_top_band_pdf();
+    let small_path = ws.path().join("small.pdf");
+    fs_err::write(&small_path, &small_bytes)?;
+    assert!(matches!(
+        files.preview("small.pdf", cwd)?,
+        Preview::Pdf { .. }
+    ));
+    let read_err = files.read("small.pdf", cwd).unwrap_err();
+    assert!(
+        format!("{read_err:#}").contains("PDF"),
+        "expected PDF refusal from read(), got: {read_err:#}"
+    );
+
+    // PDF larger than the 2 MiB editor limit (e.g. 3 MiB) still classifies as Preview::Pdf.
+    let mut three_mib = small_bytes.clone();
+    three_mib.resize(3 * 1024 * 1024, b' ');
+    let large_path = ws.path().join("design-system.pdf");
+    fs_err::write(&large_path, &three_mib)?;
+    assert!(matches!(
+        files.preview("design-system.pdf", cwd)?,
+        Preview::Pdf { .. }
+    ));
+
+    // PDF exceeding the 64 MiB PDF limit falls back to Preview::TooLarge and read_pdf_slice rejects it.
+    let huge_path = ws.path().join("huge.pdf");
+    {
+        let mut f = fs_err::File::create(&huge_path)?;
+        std::io::Write::write_all(&mut f, b"%PDF-1.7\n")?;
+        f.set_len(crate::files::MAX_PDF_BYTES as u64 + 1)?;
+    }
+    assert!(matches!(
+        files.preview("huge.pdf", cwd)?,
+        Preview::TooLarge { .. }
+    ));
+    assert!(
+        crate::files::read_pdf_slice("huge.pdf".into(), cwd.into(), 0, 1024)
+            .await
+            .is_err()
+    );
+
+    // Non-PDF file named .pdf is refused by read_pdf_slice.
+    let fake_path = ws.path().join("fake.pdf");
+    fs_err::write(&fake_path, b"not a pdf at all")?;
+    assert!(
+        crate::files::read_pdf_slice("fake.pdf".into(), cwd.into(), 0, 1024)
+            .await
+            .is_err()
+    );
+
+    // Multi-slice read reassembles exact PDF bytes with a consistent revision.
+    let first = crate::files::read_pdf_slice("small.pdf".into(), cwd.into(), 0, 128).await?;
+    assert_eq!(first.total_bytes, small_bytes.len() as u64);
+    assert_eq!(first.offset, 0);
+    assert!(!first.eof);
+    assert!(!first.revision.is_empty());
+    let mut assembled = STANDARD.decode(&first.bytes_base64)?;
+    let second =
+        crate::files::read_pdf_slice("small.pdf".into(), cwd.into(), assembled.len() as u64, 4096)
+            .await?;
+    assert!(second.eof);
+    assert_eq!(second.revision, first.revision);
+    assembled.extend_from_slice(&STANDARD.decode(&second.bytes_base64)?);
+    assert_eq!(assembled, small_bytes);
+
+    // Session handling: capability gate, .git exclusion, and peer confinement.
+    let req = crate::session::Request::ReadPdfSlice {
+        path: "small.pdf".into(),
+        cwd: cwd.into(),
+        offset: 0,
+        length: 128,
+        host: None,
+    };
+    assert_eq!(req.requires(), Some(crate::link::PDF_SLICE));
+
+    let git_dir = ws.path().join(".git");
+    fs_err::create_dir_all(&git_dir)?;
+    let git_pdf = git_dir.join("secret.pdf");
+    fs_err::write(&git_pdf, &small_bytes)?;
+    let git_err = crate::session::handle(
+        &core,
+        crate::action::Actor::User,
+        crate::session::Request::ReadPdfSlice {
+            path: ".git/secret.pdf".into(),
+            cwd: cwd.into(),
+            offset: 0,
+            length: 128,
+            host: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{git_err:#}").contains("Git metadata"),
+        "expected .git refusal, got: {git_err:#}"
+    );
+
+    let attachments_dir = core.state.root.join("attachments");
+    fs_err::create_dir_all(&attachments_dir)?;
+    let att_pdf = attachments_dir.join("attached.pdf");
+    fs_err::write(&att_pdf, &small_bytes)?;
+    let peer = crate::action::Actor::Peer("remote-peer".into());
+    let peer_att = crate::session::handle(
+        &core,
+        peer.clone(),
+        crate::session::Request::ReadPdfSlice {
+            path: att_pdf.to_str().context("att path")?.into(),
+            cwd: String::new(),
+            offset: 0,
+            length: 4096,
+            host: None,
+        },
+    )
+    .await?;
+    assert_eq!(peer_att["totalBytes"], small_bytes.len() as u64);
+    assert_eq!(peer_att["eof"], true);
+
+    // Peer cannot read a PDF outside owned workspaces or attachments/.
+    let outside = tempfile::tempdir()?;
+    let outside_pdf = outside.path().join("private.pdf");
+    fs_err::write(&outside_pdf, &small_bytes)?;
+    assert!(
+        crate::session::handle(
+            &core,
+            peer,
+            crate::session::Request::ReadPdfSlice {
+                path: outside_pdf.to_str().context("outside path")?.into(),
+                cwd: String::new(),
+                offset: 0,
+                length: 4096,
+                host: None,
+            },
+        )
+        .await
+        .is_err()
+    );
 
     Ok(())
 }

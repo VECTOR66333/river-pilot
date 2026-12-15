@@ -91,22 +91,102 @@ async function waitForLinks(scope, expected) {
   }
 }
 
-/** Clicks each link in `scope` and returns the URLs the app asked the browser to open. */
-async function clickAll(scope) {
+/**
+ * Clicks each link in `scope` and returns the URLs opened in order. With `prTab` (links in this
+ * thread's own chat), plain-clicking a whole PR link opens it in the thread's PRs tab without
+ * opening a browser, and Cmd/Ctrl-clicking opens it on GitHub.
+ */
+async function clickAll(scope, { prTab = false } = {}) {
   await browser.execute(() => {
     window.openedUrls = [];
   });
-  const count = (await links(scope)).length;
-  for (let index = 0; index < count; index++) {
-    await browser.execute(
-      (scope, index) =>
-        document.querySelectorAll(`${scope} a[href^="https://"]`)[index].scrollIntoView({
-          block: 'center',
-        }),
+  const items = await links(scope);
+  for (let index = 0; index < items.length; index++) {
+    const [, url] = items[index];
+    const isPrLink = await browser.execute(
+      (scope, index) => {
+        const link = document.querySelectorAll(`${scope} a[href^="https://"]`)[index];
+        link.scrollIntoView({ block: 'center' });
+        return link.classList.contains('pr-reference');
+      },
       scope,
       index,
     );
+    const expectPrTab = prTab && /\/pull\/\d+$/.test(url);
+    if (expectPrTab) {
+      assert.equal(isPrLink, true, `expected ${url} in ${scope} to render as a PR reference link`);
+      // If the PRs tab is already showing this PR, close it first so the click proves routing.
+      const alreadyShown = await browser.execute(
+        (expectedUrl) =>
+          document
+            .querySelector('.workspace-panel:not([hidden]) .thread-prs-inspector a[href]')
+            ?.getAttribute('href') === expectedUrl,
+        url,
+      );
+      if (alreadyShown) {
+        await $('button.close-tab[aria-label="Close PRs"]').click();
+        await browser.waitUntil(
+          () =>
+            browser.execute(
+              () =>
+                !document.querySelector('.editor-tab[data-tab="thread-prs"]') &&
+                !document.querySelector('.workspace-panel:not([hidden]) .thread-prs-inspector'),
+            ),
+          { timeoutMsg: 'PRs tab did not close before re-verifying chat PR link' },
+        );
+      }
+    }
+    const before = await browser.execute(() => window.openedUrls.length);
     await (await $$(`${scope} a[href^="https://"]`))[index].click();
+    if (expectPrTab) {
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            (expectedUrl) =>
+              document
+                .querySelector('.workspace-panel:not([hidden]) .thread-prs-inspector a[href]')
+                ?.getAttribute('href') === expectedUrl,
+            url,
+          ),
+        { timeoutMsg: `clicking ${url} in ${scope} did not show it in the thread's PRs tab` },
+      );
+      assert.equal(
+        await browser.execute(() => window.openedUrls.length),
+        before,
+        `plain-clicking chat PR link ${url} must not open an external browser`,
+      );
+      // Cmd-click (macOS) / Ctrl-click (Linux, Windows) still opens the PR on GitHub.
+      await browser.execute(
+        (scope, index) => {
+          const link = document.querySelectorAll(`${scope} a[href^="https://"]`)[index];
+          const mac = (window.navigator?.platform ?? '').toLowerCase().includes('mac');
+          link.dispatchEvent(
+            new window.MouseEvent('click', {
+              bubbles: true,
+              cancelable: true,
+              metaKey: mac,
+              ctrlKey: !mac,
+            }),
+          );
+        },
+        scope,
+        index,
+      );
+      await browser.waitUntil(
+        async () => (await browser.execute(() => window.openedUrls.length)) === before + 1,
+        { timeoutMsg: `modifier-clicking ${url} in ${scope} did not open GitHub` },
+      );
+    } else {
+      await browser.waitUntil(
+        async () => (await browser.execute(() => window.openedUrls.length)) === before + 1,
+        { timeoutMsg: `clicking ${url} in ${scope} did not open it in the browser` },
+      );
+    }
+    assert.equal(
+      await browser.execute(() => window.openedUrls.length),
+      before + 1,
+      `unexpected extra browser open for ${url} in ${scope}`,
+    );
   }
   return browser.execute(() => window.openedUrls);
 }
@@ -126,7 +206,7 @@ async function openCard(card) {
   await browser.waitUntil(() => browser.execute((card) => document.querySelector(card).open, card));
 }
 
-async function expectLinks(scope, expected, screenshot) {
+async function expectLinks(scope, expected, screenshot, options) {
   await waitForLinks(scope, expected);
   if (screenshot) {
     await browser.execute((scope) => {
@@ -136,7 +216,7 @@ async function expectLinks(scope, expected, screenshot) {
     await capture(screenshot);
   }
   assert.deepEqual(
-    await clickAll(scope),
+    await clickAll(scope, options),
     expected.map(([, url]) => url),
   );
 }
@@ -276,6 +356,7 @@ describe('Links to PRs, commits and files', () => {
         ['river-pilot/sdk#53', pull(53, sdk)],
       ],
       'transcript',
+      { prTab: true },
     );
     assert.ok((await $(transcript).getText()).includes(`Merged #41 as ${merged} and opened #42`));
     assert.ok((await $(transcript).getText()).includes('Request 615d93e3 is an id'));
@@ -312,7 +393,7 @@ describe('Links to PRs, commits and files', () => {
     await $(`${dock} .question-option`).click();
     await $(`${dock} button[type="submit"]`).click();
     await $(`${transcript} .answer-chip`).waitForDisplayed();
-    await expectLinks(`${transcript} .answer-chip`, decisionLinks);
+    await expectLinks(`${transcript} .answer-chip`, decisionLinks, undefined, { prTab: true });
 
     // A question the agent asks with ask_question, pending and answered.
     await send(
@@ -347,6 +428,7 @@ describe('Links to PRs, commits and files', () => {
       `${transcript} .answer-chip`,
       [...decisionLinks, ...asked],
       'question-answered',
+      { prTab: true },
     );
 
     // A message from another thread: with #42 attached to the sending thread, bare #42 resolves
@@ -364,6 +446,8 @@ describe('Links to PRs, commits and files', () => {
       return $(message).isDisplayed();
     });
     await $(`${message} summary`).click();
+    // A peer message's PR links belong to the sending thread, whose PRs tab is not open here, so
+    // plain-clicking them opens GitHub directly.
     await expectLinks(
       `${message} .user-text`,
       [

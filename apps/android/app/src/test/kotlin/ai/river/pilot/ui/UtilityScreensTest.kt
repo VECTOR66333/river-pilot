@@ -10,8 +10,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.isRoot
-import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onLast
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -183,7 +183,8 @@ class UtilityScreensTest {
         second.assertTextContains("Design")
         publishTitle("Shared plans")
         first.assertTextContains("Shared plans")
-        // IME Done saves the edited warp in place without closing the sheet; toolbar Done closes it.
+        // IME Done saves the edited warp in place without closing the sheet; toolbar Done
+        // closes it.
         second.performClick().performImeAction()
         compose.runOnIdle { decisions.trySend(true).getOrThrow() }
         compose.waitForIdle()
@@ -333,7 +334,9 @@ class UtilityScreensTest {
                     Placement.Active,
                     "Warp $i",
                     i,
-                    listOf(ThreadRow("studio", "Studio Mac", true, thread, Attention.Idle, "Warp $i")),
+                    listOf(
+                        ThreadRow("studio", "Studio Mac", true, thread, Attention.Idle, "Warp $i")
+                    ),
                 )
             }
         val moves = mutableListOf<Action>()
@@ -352,7 +355,12 @@ class UtilityScreensTest {
                 )
             }
         }
-        val start = compose.onNodeWithContentDescription("Reorder Warp 0").fetchSemanticsNode().boundsInRoot.center
+        val start =
+            compose
+                .onNodeWithContentDescription("Reorder Warp 0")
+                .fetchSemanticsNode()
+                .boundsInRoot
+                .center
         val sheetRoot = compose.onAllNodes(isRoot()).onLast()
         // Drag warp 0 into the bottom edge zone, then hold the pointer stationary so the continuous
         // auto-scroll loop scrolls Warp 0 completely out of composition to the end of the 15-warp

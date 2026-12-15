@@ -1951,6 +1951,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::ATTACHMENT_PREVIEW,
     link::PHONE_ATTACHMENT_PREVIEW,
     link::MEDIA_SLICE,
+    link::PDF_SLICE,
     link::MEMORY_USAGE,
     link::HUB_REV,
     link::KILL_REQUEST,

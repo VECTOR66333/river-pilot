@@ -71,11 +71,17 @@ const DOC_PREFIX: &str = "/__doc__";
 /// Synthetic document filename inside a preview session.
 const INDEX_NAME: &str = "__riverPilot_index__.html";
 
+/// Fixed URL path serving an inline PDF inside a `river-pilot-page:` session.
+const PDF_PATH: &str = "/document.pdf";
+
 /// Exact per-session path serving and persisting `window.localStorage` JSON.
 pub const STATE_PATH: &str = "/__riverPilot_state__";
 
 /// Maximum concurrent preview sessions held in memory.
 const MAX_SESSIONS: usize = 64;
+
+/// Maximum total cached PDF bytes retained across open PDF preview sessions.
+const MAX_CACHED_PDF_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum UTF-8 bytes accepted for a link `href` reported from a preview.
 const MAX_HREF_BYTES: usize = 8 * 1024;
@@ -226,6 +232,7 @@ fn preview_world_script() -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
   if (location.protocol !== '__RIVER_PILOT_PAGE_SCHEME__:') return;
+  if (document.contentType === 'application/pdf') return;
   const session = location.host;
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.riverPilotPreview;
   if (!session || !handler) return;
@@ -961,9 +968,24 @@ pub enum PreviewBridgeEvent {
     },
 }
 
+/// Response returned by `pdf_preview_open`.
+#[derive(Clone, Debug, Serialize)]
+pub struct PdfOpen {
+    pub session: String,
+    pub url: String,
+}
+
 struct SessionStorage {
     key: String,
     thread_id: String,
+}
+
+struct PdfCacheEntry {
+    bytes: Arc<Vec<u8>>,
+    /// Set once the iframe has completed at least one `GET /document.pdf` fetch;
+    /// pending (`served == false`) sessions are retained during cache eviction
+    /// so concurrent tab restores never see a 404 before their initial load.
+    served: bool,
 }
 
 struct PreviewSession {
@@ -971,6 +993,8 @@ struct PreviewSession {
     html: Option<Vec<u8>>,
     /// Exact URL path for the HTML document within this session.
     index_path: String,
+    /// Verified PDF bytes served inline on `PDF_PATH` when this is a PDF session.
+    pdf: Option<PdfCacheEntry>,
     /// Base directory for relative workspace images (`Request::ReadImage.cwd`).
     cwd: Option<String>,
     /// Owning daemon host for workspace images (`None` = local daemon).
@@ -1059,18 +1083,14 @@ impl PagePreviews {
                 })
             });
         let mut store = self.inner.lock();
-        while store.sessions.len() >= MAX_SESSIONS {
-            let Some(oldest) = store.order.pop_front() else {
-                break;
-            };
-            store.sessions.remove(&oldest);
-        }
+        Self::evict_for_capacity(&mut store, 0);
         store.order.push_back(session.clone());
         store.sessions.insert(
             session.clone(),
             PreviewSession {
                 html: Some(html.into_bytes()),
                 index_path,
+                pdf: None,
                 cwd,
                 host,
                 allow_scripts,
@@ -1083,6 +1103,73 @@ impl PagePreviews {
             url,
             sha256,
         }
+    }
+
+    fn evict_for_capacity(store: &mut SessionStore, incoming_pdf_bytes: usize) {
+        let is_pending_pdf = |store: &SessionStore, id: &str| {
+            store
+                .sessions
+                .get(id)
+                .and_then(|s| s.pdf.as_ref())
+                .is_some_and(|p| !p.served)
+        };
+        while store.sessions.len() >= MAX_SESSIONS {
+            let Some(pos) = store.order.iter().position(|id| !is_pending_pdf(store, id)) else {
+                break;
+            };
+            let evicted_id = store.order.remove(pos).expect("position valid");
+            store.sessions.remove(&evicted_id);
+        }
+        if incoming_pdf_bytes == 0 {
+            return;
+        }
+        let mut cached_pdf_bytes: usize = store
+            .sessions
+            .values()
+            .filter_map(|s| s.pdf.as_ref().map(|p| p.bytes.len()))
+            .sum();
+        while cached_pdf_bytes.saturating_add(incoming_pdf_bytes) > MAX_CACHED_PDF_BYTES {
+            let Some(pos) = store.order.iter().position(|id| {
+                store
+                    .sessions
+                    .get(id)
+                    .and_then(|s| s.pdf.as_ref())
+                    .is_some_and(|p| p.served)
+            }) else {
+                break;
+            };
+            let evicted_id = store.order.remove(pos).expect("position valid");
+            if let Some(removed) = store.sessions.remove(&evicted_id)
+                && let Some(entry) = removed.pdf
+            {
+                cached_pdf_bytes = cached_pdf_bytes.saturating_sub(entry.bytes.len());
+            }
+        }
+    }
+
+    pub fn open_pdf(&self, bytes: Vec<u8>) -> PdfOpen {
+        let session = Uuid::new_v4().simple().to_string();
+        let url = preview_url_for(&session, PDF_PATH, cfg!(windows));
+        let mut store = self.inner.lock();
+        Self::evict_for_capacity(&mut store, bytes.len());
+        store.order.push_back(session.clone());
+        store.sessions.insert(
+            session.clone(),
+            PreviewSession {
+                html: None,
+                index_path: String::new(),
+                pdf: Some(PdfCacheEntry {
+                    bytes: Arc::new(bytes),
+                    served: false,
+                }),
+                cwd: None,
+                host: None,
+                allow_scripts: false,
+                allow_images: false,
+                storage: None,
+            },
+        );
+        PdfOpen { session, url }
     }
 
     /// Removes a preview session so no further document, image, or state
@@ -1180,9 +1267,28 @@ impl PagePreviews {
         }
     }
 
+    #[cfg(test)]
     fn resolve_request(&self, session_id: &str, request_path: &str) -> Option<ResolvedRequest> {
+        self.resolve_request_with_pdf_mark(session_id, request_path, true)
+    }
+
+    fn resolve_request_with_pdf_mark(
+        &self,
+        session_id: &str,
+        request_path: &str,
+        mark_pdf_served: bool,
+    ) -> Option<ResolvedRequest> {
         let mut store = self.inner.lock();
         let session = store.sessions.get_mut(session_id)?;
+        if let Some(pdf) = session.pdf.as_mut() {
+            if request_path != PDF_PATH {
+                return None;
+            }
+            if mark_pdf_served {
+                pdf.served = true;
+            }
+            return Some(ResolvedRequest::Pdf(Arc::clone(&pdf.bytes)));
+        }
         if request_path == session.index_path {
             let html = session.html.take()?;
             return Some(ResolvedRequest::Html {
@@ -1225,7 +1331,7 @@ impl PagePreviews {
                 allow_scripts,
                 allow_images,
                 has_storage,
-            }) = self.resolve_request(session_id, req_path)
+            }) = self.resolve_request_with_pdf_mark(session_id, req_path, false)
         {
             return html_response(&session, bytes, allow_scripts, allow_images, has_storage);
         }
@@ -1246,6 +1352,118 @@ enum ResolvedRequest {
         cwd: String,
         host: Option<String>,
     },
+    Pdf(Arc<Vec<u8>>),
+}
+
+async fn assemble_pdf_slices<F, Fut>(mut fetch: F) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    let max_bytes = river_pilot_core::files::MAX_PDF_BYTES;
+    let first = fetch(0, river_pilot_core::files::MAX_PDF_SLICE_BYTES).await?;
+    let expected_total = first["totalBytes"]
+        .as_u64()
+        .ok_or_else(|| "Missing totalBytes in PDF slice".to_owned())?;
+    if expected_total == 0 || expected_total > max_bytes as u64 {
+        return Err(format!(
+            "PDF exceeds the {} MiB limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    if first["offset"].as_u64() != Some(0) {
+        return Err("Unexpected PDF slice offset".to_owned());
+    }
+    let expected_revision = first["revision"].as_str().unwrap_or("").to_owned();
+    let mut assembled = Vec::with_capacity(expected_total as usize);
+    let first_chunk = STANDARD
+        .decode(first["bytesBase64"].as_str().unwrap_or(""))
+        .map_err(|err| format!("Decoding PDF slice: {err}"))?;
+    if first_chunk.is_empty() {
+        return Err("PDF read returned an empty initial slice".to_owned());
+    }
+    assembled.extend_from_slice(&first_chunk);
+    let mut eof = first["eof"].as_bool().unwrap_or(false);
+    while (assembled.len() as u64) < expected_total {
+        if eof {
+            return Err("PDF ended unexpectedly before its full length was read".to_owned());
+        }
+        let expected_offset = assembled.len() as u64;
+        let next = fetch(
+            expected_offset,
+            river_pilot_core::files::MAX_PDF_SLICE_BYTES,
+        )
+        .await?;
+        if next["totalBytes"].as_u64() != Some(expected_total)
+            || next["offset"].as_u64() != Some(expected_offset)
+            || (!expected_revision.is_empty()
+                && next["revision"].as_str().unwrap_or("") != expected_revision)
+        {
+            return Err("PDF changed on disk while reading; please retry".to_owned());
+        }
+        let chunk = STANDARD
+            .decode(next["bytesBase64"].as_str().unwrap_or(""))
+            .map_err(|err| format!("Decoding PDF slice: {err}"))?;
+        if chunk.is_empty() {
+            return Err("PDF read returned an empty slice before EOF".to_owned());
+        }
+        if assembled.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "PDF exceeds the {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        assembled.extend_from_slice(&chunk);
+        eof = next["eof"].as_bool().unwrap_or(false);
+    }
+    if assembled.len() as u64 != expected_total || !eof {
+        return Err("PDF length mismatch; please retry".to_owned());
+    }
+    Ok(assembled)
+}
+
+/// Streams and validates a complete PDF up to `MAX_PDF_BYTES` through
+/// `Request::ReadPdfSlice`, rejecting truncated or mid-read modified files.
+pub async fn read_full_pdf(
+    hub: &Arc<river_pilot_core::link::Link>,
+    path: &str,
+    cwd: &str,
+    host: Option<String>,
+) -> Result<Vec<u8>, String> {
+    assemble_pdf_slices(|offset, length| {
+        let hub = Arc::clone(hub);
+        let path = path.to_owned();
+        let cwd = cwd.to_owned();
+        let host = host.clone();
+        async move {
+            hub.request(Request::ReadPdfSlice {
+                path,
+                cwd,
+                offset,
+                length,
+                host,
+            })
+            .await
+            .map_err(|error| format!("{error:#}"))
+        }
+    })
+    .await
+}
+
+/// Streams and validates the full PDF before registering a fresh
+/// `river-pilot-page:` session so any mid-transfer slice error propagates
+/// directly to `PdfViewer` (enabling Retry, thread error reporting, and
+/// reconnect recovery) instead of producing a blank 404 iframe.
+#[tauri::command]
+pub async fn pdf_preview_open(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+    previews: tauri::State<'_, PagePreviews>,
+) -> Result<PdfOpen, String> {
+    let bytes = read_full_pdf(&hub.0, &path, &cwd, host).await?;
+    Ok(previews.open_pdf(bytes))
 }
 
 /// Registers an HTML document for sandboxed preview under a fresh one-shot
@@ -1441,14 +1659,21 @@ pub fn protocol<R: Runtime>(
         return;
     }
 
-    if request.method() != Method::GET {
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
         responder.respond(not_found());
         return;
     }
-    let Some(resolved) = previews.resolve_request(session_id, request_path) else {
+    let Some(resolved) =
+        previews.resolve_request_with_pdf_mark(session_id, request_path, method == Method::GET)
+    else {
         responder.respond(not_found());
         return;
     };
+    if method == Method::HEAD && !matches!(resolved, ResolvedRequest::Pdf { .. }) {
+        responder.respond(not_found());
+        return;
+    }
     match resolved {
         ResolvedRequest::Html {
             session,
@@ -1496,6 +1721,9 @@ pub fn protocol<R: Runtime>(
                 };
                 responder.respond(response);
             });
+        }
+        ResolvedRequest::Pdf(bytes) => {
+            responder.respond(pdf_response(method == Method::HEAD, (*bytes).clone()));
         }
     }
 }
@@ -1546,6 +1774,23 @@ fn image_response(mime: &str, bytes: Vec<u8>) -> HttpResponse<Vec<u8>> {
         .header(header::CACHE_CONTROL, "no-store")
         .body(bytes)
         .expect("static image response headers are valid")
+}
+
+fn pdf_response(head_only: bool, bytes: Vec<u8>) -> HttpResponse<Vec<u8>> {
+    let len = bytes.len();
+    HttpResponse::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/pdf")
+        .header(header::CONTENT_DISPOSITION, "inline")
+        .header(header::CONTENT_LENGTH, len)
+        .header(
+            "Content-Security-Policy",
+            "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(if head_only { Vec::new() } else { bytes })
+        .expect("static PDF response headers are valid")
 }
 
 fn not_found() -> HttpResponse<Vec<u8>> {
@@ -2323,6 +2568,128 @@ mod tests {
         }
         assert!(!previews.contains(&first.session));
         assert_eq!(previews.inner.lock().sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn pdf_preview_session_resolves_only_document_pdf_and_closes_cleanly() {
+        let previews = PagePreviews::default();
+        let opened = previews.open_pdf(b"%PDF-1.4\nbody".to_vec());
+        assert_eq!(
+            opened.url,
+            preview_url_for(&opened.session, PDF_PATH, cfg!(windows))
+        );
+        assert!(matches!(
+            previews.resolve_request(&opened.session, PDF_PATH),
+            Some(ResolvedRequest::Pdf(ref bytes)) if bytes.as_slice() == b"%PDF-1.4\nbody"
+        ));
+        assert!(
+            previews
+                .resolve_request(&opened.session, "/other.pdf")
+                .is_none()
+        );
+        assert!(
+            previews
+                .resolve_request(&opened.session, "/__doc__/ws/a.png")
+                .is_none()
+        );
+        let resp = pdf_response(false, b"%PDF-1.4\n".to_vec());
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(resp.headers()[header::CONTENT_DISPOSITION], "inline");
+        assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(resp.body(), b"%PDF-1.4\n");
+        let head = pdf_response(true, b"%PDF-1.4\n".to_vec());
+        assert!(head.body().is_empty());
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "9");
+        previews.close(&opened.session);
+        assert!(
+            previews
+                .resolve_request(&opened.session, PDF_PATH)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_pdf_sessions_are_not_evicted_before_their_first_get_fetch() {
+        let previews = PagePreviews::default();
+        let fifty_mib = 50 * 1024 * 1024;
+        // Three concurrent 50 MiB PDF opens exceed MAX_CACHED_PDF_BYTES (128 MiB),
+        // yet none has been fetched yet so all three must stay available for their iframe GET.
+        let s1 = previews.open_pdf(vec![b'1'; fifty_mib]);
+        let s2 = previews.open_pdf(vec![b'2'; fifty_mib]);
+        let s3 = previews.open_pdf(vec![b'3'; fifty_mib]);
+
+        // HEAD must not mark a session as served/evictable.
+        assert!(
+            previews
+                .resolve_request_with_pdf_mark(&s1.session, PDF_PATH, false)
+                .is_some()
+        );
+        let s4 = previews.open_pdf(vec![b'4'; fifty_mib]);
+        assert!(previews.contains(&s1.session));
+        assert!(previews.contains(&s2.session));
+        assert!(previews.contains(&s3.session));
+        assert!(previews.contains(&s4.session));
+
+        // Once s1 and s2 complete their initial GET fetch, a subsequent open evicts
+        // already-served PDF sessions first to reclaim budget while keeping pending s3/s4.
+        assert!(previews.resolve_request(&s1.session, PDF_PATH).is_some());
+        assert!(previews.resolve_request(&s2.session, PDF_PATH).is_some());
+        let s5 = previews.open_pdf(vec![b'5'; fifty_mib]);
+        assert!(!previews.contains(&s1.session));
+        assert!(!previews.contains(&s2.session));
+        assert!(previews.contains(&s3.session));
+        assert!(previews.contains(&s4.session));
+        assert!(previews.contains(&s5.session));
+    }
+
+    #[tokio::test]
+    async fn assemble_pdf_slices_propagates_mid_transfer_failure_and_recovers_on_retry() {
+        let part1 = b"%PDF-1.4\npart1-";
+        let part2 = b"part2-eof";
+        let total = (part1.len() + part2.len()) as u64;
+
+        // First attempt: initial slice succeeds, second slice fails (e.g. peer disconnect).
+        let err = assemble_pdf_slices(|offset, _len| async move {
+            if offset == 0 {
+                Ok(serde_json::json!({
+                    "totalBytes": total,
+                    "offset": 0,
+                    "bytesBase64": STANDARD.encode(part1),
+                    "eof": false,
+                    "revision": "rev-1",
+                }))
+            } else {
+                Err("peer disconnected mid-transfer".to_owned())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("peer disconnected"), "{err}");
+
+        // Retry after reconnect: both slices succeed and produce the full verified PDF.
+        let assembled = assemble_pdf_slices(|offset, _len| async move {
+            if offset == 0 {
+                Ok(serde_json::json!({
+                    "totalBytes": total,
+                    "offset": 0,
+                    "bytesBase64": STANDARD.encode(part1),
+                    "eof": false,
+                    "revision": "rev-1",
+                }))
+            } else {
+                Ok(serde_json::json!({
+                    "totalBytes": total,
+                    "offset": part1.len() as u64,
+                    "bytesBase64": STANDARD.encode(part2),
+                    "eof": true,
+                    "revision": "rev-1",
+                }))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(assembled, b"%PDF-1.4\npart1-part2-eof");
     }
 
     #[test]

@@ -13,7 +13,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -25,25 +24,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
-import kotlin.math.abs
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -249,16 +248,22 @@ internal fun ArrangeWarpsForm(
                     delay(16L)
                 }
             }
-            // Keep active-drag state at list scope in viewport coordinates (PointerEventPass.Initial)
-            // so handle drags win over LazyColumn's own vertical scroll, taps still reach the handle
-            // menu button, and edge auto-scroll never invalidates translation or drop-target hit-testing.
+            // Keep active-drag state at list scope in viewport coordinates
+            // (PointerEventPass.Initial) so handle drags win over LazyColumn's own vertical
+            // scroll, taps still reach the handle menu button, and edge auto-scroll never
+            // invalidates translation or drop-target hit-testing.
             val listDrag =
                 Modifier.onGloballyPositioned { listCoords = it }
                     .pointerInput(list) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val down =
+                                awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Initial,
+                                )
                             if (!currentMovable) return@awaitEachGesture
-                            val container = listCoords?.takeIf { it.isAttached } ?: return@awaitEachGesture
+                            val container =
+                                listCoords?.takeIf { it.isAttached } ?: return@awaitEachGesture
                             val hitId =
                                 handleCoords.entries
                                     .firstOrNull { (_, coords) ->
@@ -298,7 +303,8 @@ internal fun ArrangeWarpsForm(
                                     val layout = list.layoutInfo
                                     val viewportStart = layout.viewportStartOffset.toFloat()
                                     val viewportEnd = layout.viewportEndOffset.toFloat()
-                                    dragPointerY = change.position.y.coerceIn(viewportStart, viewportEnd)
+                                    dragPointerY =
+                                        change.position.y.coerceIn(viewportStart, viewportEnd)
                                 }
                             } finally {
                                 val count = currentWarps.size
@@ -310,11 +316,14 @@ internal fun ArrangeWarpsForm(
                                     val target =
                                         visible
                                             .firstOrNull {
-                                                pointerY >= it.offset && pointerY < it.offset + it.size
+                                                pointerY >= it.offset &&
+                                                    pointerY < it.offset + it.size
                                             }
                                             ?.index
                                             ?: visible
-                                                .minByOrNull { abs(pointerY - (it.offset + it.size / 2f)) }
+                                                .minByOrNull {
+                                                    abs(pointerY - (it.offset + it.size / 2f))
+                                                }
                                                 ?.index
                                             ?: startIndex
                                     if (target != startIndex) currentMove(hitId, target)
@@ -344,8 +353,10 @@ internal fun ArrangeWarpsForm(
                         dragOffset = {
                             if (draggingId != id) 0f
                             else {
-                                val itemInfo = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
-                                if (itemInfo != null) dragPointerY - (itemInfo.offset + itemInfo.size / 2f)
+                                val itemInfo =
+                                    list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
+                                if (itemInfo != null)
+                                    dragPointerY - (itemInfo.offset + itemInfo.size / 2f)
                                 else 0f
                             }
                         },
@@ -448,9 +459,7 @@ private fun WarpEditor(
                 onClick = { menu = true },
                 enabled = movable,
                 modifier =
-                    Modifier.size(48.dp)
-                        .onGloballyPositioned(onHandlePositioned)
-                        .semantics {
+                    Modifier.size(48.dp).onGloballyPositioned(onHandlePositioned).semantics {
                         customActions = buildList {
                             if (movable && index > 0)
                                 add(

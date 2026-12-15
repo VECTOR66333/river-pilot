@@ -24,7 +24,9 @@ data class PairingConnectionStatus(
     val state: ConnectionState = ConnectionState.Connecting,
     val lastFailure: ConnectionFailure? = null,
     val suspended: Boolean = false,
-    /** Set after an offline failure; cleared on open, pause, or explicit user/foreground reconnect. */
+    /**
+     * Set after an offline failure; cleared on open, pause, or explicit user/foreground reconnect.
+     */
     val retrying: Boolean = false,
 )
 

@@ -1,7 +1,7 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import * as api from './api';
-import { hostLabel, selfHostId } from './hosts';
+import { hostLabel, hostReady, hostsSnapshot, selfHostId, type HostsState } from './hosts';
 import { reportUnscoped } from './report';
 import type {
   ArtifactShare,
@@ -25,6 +25,16 @@ export type {
 
 /** Daemon event emitted whenever shared links change on a host. */
 export const SHARES_CHANGED_EVENT = 'river-pilot-shares-changed';
+
+/** Daemon capability gating personal-peer artifact sharing across linked computers. */
+export const PEER_ARTIFACT_SHARES_CAPABILITY = 'peer_artifact_shares';
+
+export type ShareHostMode =
+  | { kind: 'local' }
+  | { kind: 'remote_supported'; host: string; name: string }
+  | { kind: 'remote_shared'; host: string; name: string }
+  | { kind: 'remote_offline'; host: string; name: string }
+  | { kind: 'remote_legacy'; host: string; name: string };
 
 export interface SharesChangedPayload {
   host: string;
@@ -50,6 +60,7 @@ export type ByoHttpProviderView = Required<ByoHttpProviderConfig> & {
 };
 
 export interface ListArtifactSharesInput {
+  host?: string;
   threadId?: string;
   targetKind?: ShareTargetKind;
   targetRef?: string;
@@ -77,16 +88,56 @@ export function isPrivateThread(flags?: readonly string[]): boolean {
 export const shareTargetKey = (kind: ShareTargetKind, ref: string, cwd?: string): string =>
   kind === 'file' ? `file:${cwd ?? ''}:${ref}` : `${kind}:${ref}`;
 
+/**
+ * Determines how this desktop window may interact with artifact sharing on `host`.
+ * Local sharing never requires `peer_artifact_shares` (preserving compatibility with
+ * older local daemons); remote sharing requires both the local daemon and a connected
+ * personal linked computer to advertise `peer_artifact_shares`.
+ */
+export function shareHostMode(
+  host: string | undefined,
+  hub: readonly string[],
+  hosts: HostsState = hostsSnapshot(),
+): ShareHostMode {
+  if (!isRemoteShareHost(host)) return { kind: 'local' };
+  const link = hosts.hosts.find((entry) => entry.id === host || entry.name === host);
+  const name = link?.name || remoteHostDisplayName(host);
+  const resolvedHost = link?.id ?? host ?? '';
+  if (hosts.self.shared || link?.shared || link?.daemon?.shared) {
+    return { kind: 'remote_shared', host: resolvedHost, name };
+  }
+  if (link?.state === 'incompatible') {
+    return { kind: 'remote_legacy', host: resolvedHost, name };
+  }
+  if (link && !hostReady(link)) {
+    return { kind: 'remote_offline', host: resolvedHost, name };
+  }
+  if (
+    !link ||
+    !hub.includes(PEER_ARTIFACT_SHARES_CAPABILITY) ||
+    !link.daemon?.capabilities?.includes(PEER_ARTIFACT_SHARES_CAPABILITY)
+  ) {
+    return { kind: 'remote_legacy', host: resolvedHost, name };
+  }
+  return { kind: 'remote_supported', host: resolvedHost, name };
+}
+
 /** Whether an artifact can be shared from this desktop window (matches `SharePopover`). */
 export const canShareArtifact = (
   host?: string,
   owner?: { flags?: readonly string[]; deleted?: boolean },
   requireOwner = false,
-): boolean =>
-  !isRemoteShareHost(host) &&
-  (!requireOwner || Boolean(owner)) &&
-  !owner?.deleted &&
-  !owner?.flags?.length;
+  hub: readonly string[] = [],
+  hosts?: HostsState,
+): boolean => {
+  const mode = shareHostMode(host, hub, hosts);
+  return (
+    (mode.kind === 'local' || mode.kind === 'remote_supported') &&
+    (!requireOwner || Boolean(owner)) &&
+    !owner?.deleted &&
+    !owner?.flags?.length
+  );
+};
 
 const RAW_AUDIENCE_KIND_TOKENS = new Set([
   'org',
@@ -155,6 +206,7 @@ interface ProviderCacheEntry {
 interface QueryMeta {
   loaded: boolean;
   loading: boolean;
+  error?: string;
 }
 
 interface ActiveTargetRegistration {
@@ -181,6 +233,9 @@ const confirmedSharesById = new Map<string, ArtifactShare>();
 const queryShareIds = new Map<string, readonly string[]>();
 const queryMeta = new Map<string, QueryMeta>();
 const queryFetchSeq = new Map<string, number>();
+const inFlightQueryKeys = new Set<string>();
+let withdrawalEpoch = 0;
+const withdrawnThreadSeq = new Map<string, number>();
 
 const mutationSeq = new Map<string, number>();
 const inFlightMutations = new Map<string, number>();
@@ -189,7 +244,7 @@ const mutationChains = new Map<string, Promise<void>>();
 
 const activeProviderHosts = new Map<string, { threadId?: string; count: number }>();
 const activeTargetQueries = new Map<string, ActiveTargetRegistration>();
-let activeAllSharesCount = 0;
+const activeAllShareHosts = new Map<string, { host?: string; count: number }>();
 let activeShareKey: string | null = null;
 let pendingShareKey: string | null = null;
 const shareUiListeners = new Set<() => void>();
@@ -225,6 +280,7 @@ export const usePendingShare = (key: string): boolean =>
 
 let unlisteners: Promise<UnlistenFn>[] | null = null;
 let eventEpoch = 0;
+let trackingEpoch = 0;
 let providerEventSeq = 0;
 
 function bump() {
@@ -249,10 +305,6 @@ function getVersion(): number {
   return storeVersion;
 }
 
-function hostScopeKey(host: string | undefined): string {
-  return host ?? '';
-}
-
 function isLocalShareHost(host: string | undefined): boolean {
   if (!host) return true;
   const local = selfHostId();
@@ -264,10 +316,42 @@ export function isRemoteShareHost(host: string | undefined): boolean {
   return !isLocalShareHost(host);
 }
 
-/** Friendly display name for a remote host in sharing guidance, with `'that host'` fallback. */
+/** Friendly display name for a remote computer in sharing guidance, with `'that computer'` fallback. */
 export function remoteHostDisplayName(host: string | undefined): string {
-  if (!host) return 'that host';
-  return hostLabel(host) || host || 'that host';
+  if (!host) return 'that computer';
+  return hostLabel(host) || host || 'that computer';
+}
+
+function remoteHostKey(host: string | undefined): string {
+  return host && isRemoteShareHost(host) ? host : '';
+}
+
+function isEventRemoteHost(host: string | undefined): boolean {
+  if (!host) return false;
+  const local = selfHostId();
+  return local
+    ? host !== local
+    : hostsSnapshot().hosts.some((entry) => entry.id === host || entry.name === host);
+}
+
+function sameShareHost(a: string | undefined, b: string | undefined): boolean {
+  return isLocalShareHost(a) && isLocalShareHost(b) ? true : Boolean(a && b && a === b);
+}
+
+function allQueryKey(host?: string): string {
+  const remote = remoteHostKey(host);
+  return remote ? `all:${remote}` : 'all';
+}
+
+function resolveRemoteFileRef(targetRef: string, cwd: string | undefined): string {
+  if (!cwd || /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(targetRef)) return targetRef;
+  const sep = cwd.includes('\\') && !cwd.includes('/') ? '\\' : '/';
+  return `${cwd.replace(/[\\/]+$/, '')}${sep}${targetRef.replace(/^[\\/]+/, '')}`;
+}
+
+function remoteHostPayload(host?: string): { host?: string } {
+  const remote = remoteHostKey(host);
+  return remote ? { host: remote } : {};
 }
 
 function isTerminalShareState(state: ArtifactShare['state']): boolean {
@@ -281,18 +365,21 @@ function targetQueryKey(
   targetRef: string,
   cwd?: string,
 ): string {
+  const scope = remoteHostKey(host);
   if (targetKind === 'file') {
-    return `target:${hostScopeKey(host)}:file:${cwd ?? ''}:${targetRef}`;
+    return `target:${scope}:file:${cwd ?? ''}:${targetRef}`;
   }
-  return `target:${hostScopeKey(host)}:${threadId ?? ''}:${targetKind}:${targetRef}`;
+  return `target:${scope}:${threadId ?? ''}:${targetKind}:${targetRef}`;
 }
 
 function isQueryPinned(key: string): boolean {
-  return key === 'all' || activeTargetQueries.has(key);
+  return key === 'all' || activeAllShareHosts.has(key) || activeTargetQueries.has(key);
 }
 
 function isReferencedByAnyActiveQuery(id: string): boolean {
-  if (activeAllSharesCount > 0 && queryShareIds.get('all')?.includes(id)) return true;
+  for (const [key, entry] of activeAllShareHosts) {
+    if (entry.count > 0 && queryShareIds.get(key)?.includes(id)) return true;
+  }
   for (const [key, reg] of activeTargetQueries) {
     if (reg.count > 0 && queryShareIds.get(key)?.includes(id)) return true;
   }
@@ -345,6 +432,112 @@ function setMutationSeqEntry(id: string, seq: number) {
   setBounded(mutationSeq, id, seq, isSharePinned);
 }
 
+interface ThreadLifecycleEvent {
+  kind?: string;
+  threadId?: string;
+  host?: string;
+  thread?: { id?: string; host?: string; deleted?: boolean; flags?: readonly string[] };
+}
+
+function handleThreadLifecycleEvent(event: ThreadLifecycleEvent | undefined) {
+  if (!event) return;
+  const withdrawn =
+    event.kind === 'threadDeleted' ||
+    (event.kind === 'thread' &&
+      (Boolean(event.thread?.deleted) || Boolean(event.thread?.flags?.length)));
+  if (!withdrawn) return;
+  const threadId = event.threadId || event.thread?.id;
+  if (!threadId) return;
+  const eventHost = event.host ?? event.thread?.host;
+  // Local shares (including `pending_revoke` / removed-provider rows) are authoritatively
+  // driven by local `river-pilot-shares-changed` events; never evict them on thread updates.
+  if (eventHost && !isEventRemoteHost(eventHost)) return;
+  const matchesRemoteHost = (candidateHost: string | undefined): boolean =>
+    isRemoteShareHost(candidateHost) && (!eventHost || candidateHost === eventHost);
+
+  withdrawalEpoch += 1;
+  setBounded(withdrawnThreadSeq, threadId, withdrawalEpoch);
+
+  const evictedIds = new Set<string>();
+  const collectMatches = (map: Map<string, ArtifactShare>) => {
+    for (const [id, share] of map) {
+      if (share.threadId === threadId && matchesRemoteHost(share.host)) {
+        evictedIds.add(id);
+      }
+    }
+  };
+  collectMatches(sharesById);
+  collectMatches(confirmedSharesById);
+
+  let changed = false;
+  for (const id of evictedIds) {
+    sharesById.delete(id);
+    confirmedSharesById.delete(id);
+    pendingLiveSyncCounts.delete(id);
+    changed = true;
+  }
+
+  for (const [key, ids] of queryShareIds) {
+    if (key === 'all' || key.startsWith('target::')) continue;
+    const filtered = ids.filter((id) => !evictedIds.has(id));
+    if (filtered.length !== ids.length) {
+      setQueryIds(key, filtered);
+      changed = true;
+    }
+  }
+
+  // Only invalidate remote queries that actually have an in-flight fetch (so repeated updates
+  // to already-private threads produce zero extra traffic), and re-fetch every active
+  // invalidated query whether it was a cold load or a background refresh.
+  const invalidatedKeys = new Set<string>();
+  for (const key of inFlightQueryKeys) {
+    if (key.startsWith('all:')) {
+      const host = key.slice(4);
+      if (matchesRemoteHost(host)) invalidatedKeys.add(key);
+    } else if (key.startsWith('target:')) {
+      const sep = key.indexOf(':', 7);
+      const host = sep > 7 ? key.slice(7, sep) : '';
+      if (!matchesRemoteHost(host)) continue;
+      const reg = activeTargetQueries.get(key);
+      if (
+        !reg ||
+        reg.threadId === threadId ||
+        reg.targetKind === 'file' ||
+        key.includes(`:${threadId}:`)
+      ) {
+        invalidatedKeys.add(key);
+      }
+    }
+  }
+
+  for (const key of invalidatedKeys) {
+    const wasLoading = queryMeta.get(key)?.loading === true;
+    inFlightQueryKeys.delete(key);
+    setQuerySeq(key, (queryFetchSeq.get(key) ?? 0) + 1);
+    const allEntry = activeAllShareHosts.get(key);
+    if (allEntry && allEntry.count > 0) {
+      void refreshAllArtifactShares(allEntry.host).catch(reportUnscoped);
+      continue;
+    }
+    const targetReg = activeTargetQueries.get(key);
+    if (targetReg && targetReg.count > 0 && targetReg.threadId !== threadId) {
+      void refreshTargetArtifactShares({
+        host: targetReg.hostKey || undefined,
+        threadId: targetReg.threadId,
+        targetKind: targetReg.targetKind,
+        targetRef: targetReg.targetRef,
+        cwd: targetReg.cwd,
+      }).catch(reportUnscoped);
+    } else if (wasLoading) {
+      const meta = queryMeta.get(key);
+      setQueryMetaEntry(key, { loaded: meta?.loaded ?? false, loading: false, error: '' });
+      changed = true;
+    }
+  }
+
+  if (changed) bump();
+}
+
 function attachEvents() {
   if (unlisteners) return;
   const epoch = ++eventEpoch;
@@ -361,8 +554,16 @@ function attachEvents() {
   };
   unlisteners = [
     safeListen<SharesChangedPayload>(SHARES_CHANGED_EVENT, handleSharesChangedEvent),
+    safeListen<ThreadLifecycleEvent>('river-pilot-event', handleThreadLifecycleEvent),
     safeListen<unknown>('river-pilot-sign-in', () => refreshActiveProviders(false)),
+    safeListen<{ host?: string }>('river-pilot-host-models', (payload) => {
+      if (payload?.host && isRemoteShareHost(payload.host)) {
+        refreshActiveProvidersForHost(payload.host);
+      }
+    }),
     safeListen<unknown>('river-pilot-resync', () => {
+      clearRemoteShareCaches();
+      bump();
       refreshActiveProviders(false);
       refreshAllActiveShareQueries();
       for (const cb of byoProviderListeners) cb(undefined);
@@ -370,11 +571,49 @@ function attachEvents() {
   ];
 }
 
+function isRemoteQueryKey(key: string): boolean {
+  return key.startsWith('all:') || (key.startsWith('target:') && !key.startsWith('target::'));
+}
+
+function clearRemoteShareCaches() {
+  trackingEpoch += 1;
+  for (const [id, share] of [...sharesById]) {
+    if (isRemoteShareHost(share.host)) {
+      sharesById.delete(id);
+      pendingLiveSyncCounts.delete(id);
+    }
+  }
+  for (const [id, share] of [...confirmedSharesById]) {
+    if (isRemoteShareHost(share.host)) confirmedSharesById.delete(id);
+  }
+  for (const key of [...queryShareIds.keys()]) {
+    if (isRemoteQueryKey(key)) queryShareIds.delete(key);
+  }
+  for (const key of [...queryMeta.keys()]) {
+    if (isRemoteQueryKey(key)) queryMeta.delete(key);
+  }
+  for (const key of [...inFlightQueryKeys]) {
+    if (isRemoteQueryKey(key)) inFlightQueryKeys.delete(key);
+  }
+  for (const [key, seq] of [...queryFetchSeq]) {
+    if (isRemoteQueryKey(key)) setQuerySeq(key, seq + 1);
+  }
+  for (const key of [...providersByHost.keys()]) {
+    if (key) providersByHost.delete(key);
+  }
+  for (const [key, seq] of [...providerFetchSeq]) {
+    if (key) providerFetchSeq.set(key, seq + 1);
+  }
+}
+
 function detachEvents() {
   eventEpoch += 1;
   const current = unlisteners;
   unlisteners = null;
   if (!current) return;
+  // Clear cached remote shares/providers and fence in-flight remote responses once
+  // thread-withdrawal tracking stops, so a withdrawal while unmounted can never resurface.
+  clearRemoteShareCaches();
   for (const pending of current) {
     void pending.then((stop) => {
       try {
@@ -383,6 +622,15 @@ function detachEvents() {
         // Ignore teardown failures in unmocked environments.
       }
     });
+  }
+}
+
+function refreshActiveProvidersForHost(host: string) {
+  for (const [hostKey, entry] of activeProviderHosts) {
+    if (entry.count <= 0) continue;
+    if (sameShareHost(hostKey || undefined, host)) {
+      void refreshShareProviders(hostKey || undefined, entry.threadId).catch(reportUnscoped);
+    }
   }
 }
 
@@ -398,24 +646,27 @@ function refreshActiveProviders(localOnly: boolean, changedHost?: string, forceD
 }
 
 function handleSharesChangedEvent(payload: SharesChangedPayload | undefined) {
+  const remoteEvent = isEventRemoteHost(payload?.host);
   if (payload?.providerId) {
-    providerEventSeq += 1;
-    if (activeProviderHosts.size > 0) refreshActiveProviders(true, payload.host, true);
-    for (const cb of byoProviderListeners) cb(payload.providerId);
+    if (!remoteEvent) {
+      providerEventSeq += 1;
+      if (activeProviderHosts.size > 0) refreshActiveProviders(true, payload.host, true);
+      for (const cb of byoProviderListeners) cb(payload.providerId);
+    } else if (payload.host) {
+      refreshActiveProvidersForHost(payload.host);
+    }
   }
-  if (activeAllSharesCount > 0 && isLocalShareHost(payload?.host)) {
-    void refreshAllArtifactShares().catch((error) => reportUnscoped(error));
+  const allKey = remoteEvent ? `all:${payload?.host}` : 'all';
+  const allEntry = activeAllShareHosts.get(allKey);
+  if (allEntry && allEntry.count > 0) {
+    void refreshAllArtifactShares(allEntry.host).catch((error) => reportUnscoped(error));
   }
   for (const reg of activeTargetQueries.values()) {
     if (reg.count <= 0) continue;
-    if (
-      payload?.host &&
-      reg.hostKey &&
-      payload.host !== reg.hostKey &&
-      (!payload.threadId || !reg.threadId || payload.threadId !== reg.threadId)
-    ) {
-      continue;
-    }
+    const hostMatches = remoteEvent
+      ? Boolean(reg.hostKey && payload?.host === reg.hostKey)
+      : isLocalShareHost(reg.hostKey || undefined);
+    if (!hostMatches) continue;
     if (
       reg.targetKind !== 'file' &&
       payload?.threadId &&
@@ -435,8 +686,10 @@ function handleSharesChangedEvent(payload: SharesChangedPayload | undefined) {
 }
 
 function refreshAllActiveShareQueries() {
-  if (activeAllSharesCount > 0) {
-    void refreshAllArtifactShares().catch((error) => reportUnscoped(error));
+  for (const entry of activeAllShareHosts.values()) {
+    if (entry.count > 0) {
+      void refreshAllArtifactShares(entry.host).catch((error) => reportUnscoped(error));
+    }
   }
   for (const reg of activeTargetQueries.values()) {
     if (reg.count <= 0) continue;
@@ -451,13 +704,18 @@ function refreshAllActiveShareQueries() {
 }
 
 function refreshQueriesForShare(share: ArtifactShare) {
-  if (activeAllSharesCount > 0 && isLocalShareHost(share.host)) {
-    void refreshAllArtifactShares().catch((error) => reportUnscoped(error));
+  const allKey = allQueryKey(share.host);
+  const allEntry = activeAllShareHosts.get(allKey);
+  if (allEntry && allEntry.count > 0) {
+    void refreshAllArtifactShares(allEntry.host).catch((error) => reportUnscoped(error));
   }
   for (const [key, reg] of activeTargetQueries) {
     if (reg.count <= 0) continue;
     const listed = queryShareIds.get(key)?.includes(share.id) ?? false;
-    const sameTarget = reg.targetKind === share.targetKind && reg.targetRef === share.targetRef;
+    const sameTarget =
+      sameShareHost(reg.hostKey || undefined, share.host) &&
+      reg.targetKind === share.targetKind &&
+      reg.targetRef === share.targetRef;
     if (listed || sameTarget) {
       void refreshTargetArtifactShares({
         host: reg.hostKey || undefined,
@@ -478,12 +736,13 @@ function upsertShare(share: ArtifactShare, targetKey?: string, scopeHost?: strin
     if (!existing.includes(share.id)) {
       setQueryIds(targetKey, [share.id, ...existing]);
     }
-    setQueryMetaEntry(targetKey, { loaded: true, loading: false });
+    setQueryMetaEntry(targetKey, { loaded: true, loading: false, error: '' });
   }
-  if (queryShareIds.has('all') && isLocalShareHost(scopeHost) && isLocalShareHost(share.host)) {
-    const allIds = queryShareIds.get('all') ?? [];
+  const allKey = allQueryKey(share.host);
+  if (queryShareIds.has(allKey) && sameShareHost(scopeHost, share.host)) {
+    const allIds = queryShareIds.get(allKey) ?? [];
     if (!allIds.includes(share.id)) {
-      setQueryIds('all', [share.id, ...allIds]);
+      setQueryIds(allKey, [share.id, ...allIds]);
     }
   }
 }
@@ -501,7 +760,7 @@ function applyShareList(key: string, shares: readonly ArtifactShare[]) {
     }
   }
   setQueryIds(key, ids);
-  setQueryMetaEntry(key, { loaded: true, loading: false });
+  setQueryMetaEntry(key, { loaded: true, loading: false, error: '' });
   if (prevIds) {
     for (const oldId of prevIds) {
       if (
@@ -582,12 +841,15 @@ export const testByoShareProvider = (
   input: { id: string } | { config: ByoHttpProviderConfig; secret?: string | null },
 ) => byo<{ ok: true; status: number }>({ action: 'test', ...input });
 
-/** Fetches available sharing providers from the daemon for `threadId` (or the local host). */
-export async function listShareProviders(threadId = ''): Promise<ShareProviderInfo[]> {
+/** Fetches available sharing providers from the daemon for `host` / `threadId`. */
+export async function listShareProviders(
+  threadId = '',
+  host?: string,
+): Promise<ShareProviderInfo[]> {
   const response = await runWorkflow<{ providers?: ShareProviderInfo[] }>(
     threadId,
     'share_providers',
-    {},
+    remoteHostPayload(host),
   );
   return Array.isArray(response?.providers) ? response.providers : [];
 }
@@ -597,14 +859,24 @@ export async function listArtifactShares(
   threadId = '',
   input: ListArtifactSharesInput = {},
 ): Promise<ArtifactShare[]> {
-  const payload: Record<string, unknown> = {};
+  const remote = isRemoteShareHost(input.host);
+  const payload: Record<string, unknown> = { ...remoteHostPayload(input.host) };
   if (input.threadId) payload.threadId = input.threadId;
   if (input.targetKind) payload.targetKind = input.targetKind;
-  if (input.targetRef) payload.targetRef = input.targetRef;
-  if (input.cwd) payload.cwd = input.cwd;
+  if (input.targetRef) {
+    payload.targetRef =
+      remote && input.targetKind === 'file'
+        ? resolveRemoteFileRef(input.targetRef, input.cwd)
+        : input.targetRef;
+  }
+  if (input.cwd && !remote) payload.cwd = input.cwd;
   if (input.includeRevoked !== undefined) payload.includeRevoked = input.includeRevoked;
   const response = await runWorkflow<{ shares?: ArtifactShare[] }>(threadId, 'share_list', payload);
-  return Array.isArray(response?.shares) ? response.shares : [];
+  const list = Array.isArray(response?.shares) ? response.shares : [];
+  if (input.host && remote) {
+    return list.map((share) => (share.host ? share : { ...share, host: input.host! }));
+  }
+  return list;
 }
 
 /** Refreshes and caches sharing providers for `host` in the background. */
@@ -612,7 +884,7 @@ export async function refreshShareProviders(
   host?: string,
   threadId = '',
 ): Promise<readonly ShareProviderInfo[]> {
-  const key = hostScopeKey(host);
+  const key = remoteHostKey(host);
   const seq = (providerFetchSeq.get(key) ?? 0) + 1;
   providerFetchSeq.set(key, seq);
   const prev = providersByHost.get(key);
@@ -626,7 +898,7 @@ export async function refreshShareProviders(
     bump();
   }
   try {
-    const providers = await listShareProviders(threadId);
+    const providers = await listShareProviders(threadId, host);
     if (providerFetchSeq.get(key) === seq) {
       providersByHost.set(key, { providers, loaded: true, loading: false, error: '' });
       bump();
@@ -659,53 +931,67 @@ export async function refreshTargetArtifactShares(options: {
   const key = targetQueryKey(host, threadId, targetKind, targetRef, cwd);
   const seq = (queryFetchSeq.get(key) ?? 0) + 1;
   setQuerySeq(key, seq);
+  inFlightQueryKeys.add(key);
   const prev = queryMeta.get(key);
   if (!prev?.loaded) {
-    setQueryMetaEntry(key, { loaded: false, loading: true });
+    setQueryMetaEntry(key, { loaded: false, loading: true, error: '' });
     bump();
   }
   try {
     const filter: ListArtifactSharesInput =
       targetKind === 'file'
-        ? { targetKind, targetRef, ...(cwd ? { cwd } : {}) }
-        : { ...(threadId ? { threadId } : {}), targetKind, targetRef };
+        ? { ...remoteHostPayload(host), targetKind, targetRef, ...(cwd ? { cwd } : {}) }
+        : { ...remoteHostPayload(host), ...(threadId ? { threadId } : {}), targetKind, targetRef };
     const shares = await listArtifactShares(threadId ?? '', filter);
     if (queryFetchSeq.get(key) === seq) {
+      inFlightQueryKeys.delete(key);
       applyShareList(key, shares);
       bump();
     }
     return shares;
   } catch (error) {
     if (queryFetchSeq.get(key) === seq) {
+      inFlightQueryKeys.delete(key);
       const current = queryMeta.get(key);
-      setQueryMetaEntry(key, { loaded: current?.loaded ?? false, loading: false });
+      setQueryMetaEntry(key, {
+        loaded: current?.loaded ?? false,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
       bump();
     }
     throw error;
   }
 }
 
-/** Refreshes the full active shares list across the local daemon (for Settings → Active Shares). */
-export async function refreshAllArtifactShares(): Promise<ArtifactShare[]> {
-  const key = 'all';
+/** Refreshes the full active shares list for one computer (local by default). */
+export async function refreshAllArtifactShares(host?: string): Promise<ArtifactShare[]> {
+  const key = allQueryKey(host);
   const seq = (queryFetchSeq.get(key) ?? 0) + 1;
   setQuerySeq(key, seq);
+  inFlightQueryKeys.add(key);
   const prev = queryMeta.get(key);
-  if (!prev?.loaded) {
-    setQueryMetaEntry(key, { loaded: false, loading: true });
+  if (!prev?.loaded || prev.error) {
+    setQueryMetaEntry(key, { loaded: prev?.loaded ?? false, loading: true, error: '' });
     bump();
   }
   try {
-    const shares = await listArtifactShares('', {});
+    const shares = await listArtifactShares('', remoteHostPayload(host));
     if (queryFetchSeq.get(key) === seq) {
+      inFlightQueryKeys.delete(key);
       applyShareList(key, shares);
       bump();
     }
     return shares;
   } catch (error) {
     if (queryFetchSeq.get(key) === seq) {
+      inFlightQueryKeys.delete(key);
       const current = queryMeta.get(key);
-      setQueryMetaEntry(key, { loaded: current?.loaded ?? false, loading: false });
+      setQueryMetaEntry(key, {
+        loaded: current?.loaded ?? false,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
       bump();
     }
     throw error;
@@ -717,12 +1003,19 @@ export async function createArtifactShare(
   input: CreateArtifactShareInput & { host?: string; threadId?: string },
 ): Promise<ArtifactShare> {
   const { host, threadId, ...rest } = input;
+  const remote = isRemoteShareHost(host);
+  const startWithdrawalEpoch = withdrawalEpoch;
+  const startTrackingEpoch = trackingEpoch;
   const payload: Record<string, unknown> = {
+    ...remoteHostPayload(host),
     targetKind: rest.targetKind,
-    targetRef: rest.targetRef,
+    targetRef:
+      remote && rest.targetKind === 'file'
+        ? resolveRemoteFileRef(rest.targetRef, rest.cwd)
+        : rest.targetRef,
   };
   if (rest.provider) payload.provider = rest.provider;
-  if (rest.cwd) payload.cwd = rest.cwd;
+  if (rest.cwd && !remote) payload.cwd = rest.cwd;
   if (rest.title) payload.title = rest.title;
   if (rest.liveSync !== undefined) payload.liveSync = rest.liveSync;
   if (rest.audienceKind) payload.audienceKind = rest.audienceKind;
@@ -732,7 +1025,18 @@ export async function createArtifactShare(
     'share_create',
     payload,
   );
-  const share = response.share;
+  const rawShare = response.share;
+  const share =
+    host && isRemoteShareHost(host) && !rawShare.host ? { ...rawShare, host } : rawShare;
+  if (
+    remote &&
+    (trackingEpoch !== startTrackingEpoch ||
+      [threadId, share.threadId].some(
+        (id) => Boolean(id) && (withdrawnThreadSeq.get(id!) ?? 0) > startWithdrawalEpoch,
+      ))
+  ) {
+    throw new Error('This thread is no longer available for sharing.');
+  }
   const key = targetQueryKey(host, threadId, rest.targetKind, rest.targetRef, rest.cwd);
   upsertShare(share, key, host);
   bump();
@@ -744,6 +1048,11 @@ export function updateArtifactShare(
   share: ArtifactShare,
   threadId?: string,
 ): Promise<ArtifactShare> {
+  if (isRemoteShareHost(share.host)) {
+    return Promise.reject(
+      new Error(`Ask the agent on ${remoteHostDisplayName(share.host)} to update this link.`),
+    );
+  }
   const id = share.id;
   if (!confirmedSharesById.has(id)) setConfirmedShareEntry(id, share);
   const seq = beginMutation(id);
@@ -779,6 +1088,13 @@ export function setArtifactShareLiveSync(
   liveSync: boolean,
   threadId?: string,
 ): Promise<ArtifactShare> {
+  if (isRemoteShareHost(share.host)) {
+    return Promise.reject(
+      new Error(
+        `Ask the agent on ${remoteHostDisplayName(share.host)} to change live sync for this link.`,
+      ),
+    );
+  }
   const id = share.id;
   if (!confirmedSharesById.has(id)) setConfirmedShareEntry(id, share);
   const current = sharesById.get(id) ?? share;
@@ -830,6 +1146,15 @@ export function revokeArtifactShare(
   threadId?: string,
 ): Promise<ArtifactShare> {
   const id = share.id;
+  const remote = isRemoteShareHost(share.host);
+  const startWithdrawalEpoch = withdrawalEpoch;
+  const startTrackingEpoch = trackingEpoch;
+  const wasWithdrawn = (updatedThreadId?: string) =>
+    remote &&
+    (trackingEpoch !== startTrackingEpoch ||
+      [threadId, share.threadId, updatedThreadId].some(
+        (tid) => Boolean(tid) && (withdrawnThreadSeq.get(tid!) ?? 0) > startWithdrawalEpoch,
+      ));
   if (!confirmedSharesById.has(id)) setConfirmedShareEntry(id, share);
   const current = sharesById.get(id) ?? share;
   const seq = beginMutation(id);
@@ -841,16 +1166,20 @@ export function revokeArtifactShare(
       const response = await runWorkflow<{ share: ArtifactShare }>(
         share.threadId ?? threadId ?? '',
         'share_revoke',
-        { id },
+        { id, ...remoteHostPayload(share.host) },
       );
-      setConfirmedShareEntry(id, response.share);
-      if (mutationSeq.get(id) === seq) {
-        setShareEntry(id, response.share);
-        bump();
+      const updated =
+        remote && !response.share.host ? { ...response.share, host: share.host } : response.share;
+      if (!wasWithdrawn(updated.threadId ?? undefined)) {
+        setConfirmedShareEntry(id, updated);
+        if (mutationSeq.get(id) === seq) {
+          setShareEntry(id, updated);
+          bump();
+        }
       }
-      return response.share;
+      return updated;
     } catch (error) {
-      if (mutationSeq.get(id) === seq) {
+      if (!wasWithdrawn() && mutationSeq.get(id) === seq) {
         const confirmed = confirmedSharesById.get(id) ?? share;
         setShareEntry(id, confirmed);
         bump();
@@ -889,7 +1218,7 @@ function matchesTarget(
     share.targetRef === targetRef ||
     (Boolean(resolvedTargetRef) && share.targetRef === resolvedTargetRef);
   if (!refMatches) return false;
-  if (host && share.host && share.host !== host) return false;
+  if (!sameShareHost(host, share.host)) return false;
   if (targetKind !== 'file' && threadId && share.threadId && share.threadId !== threadId) {
     return false;
   }
@@ -929,6 +1258,7 @@ function findActiveShareForTarget(
 export function useShareProviders(options: {
   host?: string;
   threadId?: string;
+  epoch?: number;
   enabled: boolean;
 }): {
   providers: readonly ShareProviderInfo[];
@@ -936,8 +1266,8 @@ export function useShareProviders(options: {
   loading: boolean;
   error: string;
 } {
-  const { host, threadId, enabled } = options;
-  const key = hostScopeKey(host);
+  const { host, threadId, epoch = 0, enabled } = options;
+  const key = remoteHostKey(host);
   const version = useSyncExternalStore(subscribeStore, getVersion, getVersion);
 
   useEffect(() => {
@@ -954,7 +1284,7 @@ export function useShareProviders(options: {
       if (entry.count <= 1) activeProviderHosts.delete(key);
       else activeProviderHosts.set(key, { ...entry, count: entry.count - 1 });
     };
-  }, [enabled, host, key, threadId]);
+  }, [enabled, epoch, host, key, threadId]);
 
   return useMemo(() => {
     void version;
@@ -976,17 +1306,28 @@ export function useArtifactShare(options: {
   targetRef: string;
   resolvedTargetRef?: string;
   cwd?: string;
+  epoch?: number;
   enabled: boolean;
 }): {
   share: ArtifactShare | undefined;
   loaded: boolean;
   loading: boolean;
+  error: string;
   liveSyncPending: boolean;
   refresh(): Promise<ArtifactShare[]>;
 } {
-  const { host, threadId, targetKind, targetRef, resolvedTargetRef, cwd, enabled } = options;
+  const {
+    host,
+    threadId,
+    targetKind,
+    targetRef,
+    resolvedTargetRef,
+    cwd,
+    epoch = 0,
+    enabled,
+  } = options;
   const key = targetQueryKey(host, threadId, targetKind, targetRef, cwd);
-  const hostKey = hostScopeKey(host);
+  const hostKey = remoteHostKey(host);
   const version = useSyncExternalStore(subscribeStore, getVersion, getVersion);
 
   const refresh = useCallback(() => {
@@ -1014,7 +1355,7 @@ export function useArtifactShare(options: {
       if (reg.count <= 1) activeTargetQueries.delete(key);
       else activeTargetQueries.set(key, { ...reg, count: reg.count - 1 });
     };
-  }, [cwd, enabled, host, hostKey, key, targetKind, targetRef, threadId]);
+  }, [cwd, enabled, epoch, host, hostKey, key, targetKind, targetRef, threadId]);
 
   return useMemo(() => {
     void version;
@@ -1031,32 +1372,50 @@ export function useArtifactShare(options: {
       share,
       loaded: meta?.loaded ?? Boolean(share),
       loading: meta?.loading ?? false,
+      error: meta?.error ?? '',
       liveSyncPending: share ? (pendingLiveSyncCounts.get(share.id) ?? 0) > 0 : false,
       refresh,
     };
   }, [host, key, refresh, resolvedTargetRef, targetKind, targetRef, threadId, version]);
 }
 
-/** Subscribes to all non-revoked artifact shares across the local daemon for Settings → Active Shares. */
-export function useAllArtifactShares(enabled: boolean): {
+/** Subscribes to all non-revoked artifact shares on one computer (local by default). */
+export function useAllArtifactShares(
+  enabled: boolean,
+  host?: string,
+  epoch = 0,
+): {
   shares: readonly ArtifactShare[];
   loaded: boolean;
   loading: boolean;
+  error: string;
+  refresh(): Promise<ArtifactShare[]>;
 } {
+  const key = allQueryKey(host);
+  const scopedHost = remoteHostKey(host) || undefined;
   const version = useSyncExternalStore(subscribeStore, getVersion, getVersion);
+
+  const refresh = useCallback(() => {
+    if (!enabled) return Promise.resolve([]);
+    return refreshAllArtifactShares(scopedHost);
+  }, [enabled, scopedHost]);
 
   useEffect(() => {
     if (!enabled) return;
-    activeAllSharesCount += 1;
-    void refreshAllArtifactShares().catch((error) => reportUnscoped(error));
+    const prev = activeAllShareHosts.get(key);
+    activeAllShareHosts.set(key, { host: scopedHost, count: (prev?.count ?? 0) + 1 });
+    void refreshAllArtifactShares(scopedHost).catch((error) => reportUnscoped(error));
     return () => {
-      activeAllSharesCount = Math.max(0, activeAllSharesCount - 1);
+      const entry = activeAllShareHosts.get(key);
+      if (!entry) return;
+      if (entry.count <= 1) activeAllShareHosts.delete(key);
+      else activeAllShareHosts.set(key, { ...entry, count: entry.count - 1 });
     };
-  }, [enabled]);
+  }, [enabled, epoch, key, scopedHost]);
 
   return useMemo(() => {
     void version;
-    const ids = queryShareIds.get('all');
+    const ids = queryShareIds.get(key);
     const seen = new Set<string>();
     const list: ArtifactShare[] = [];
     if (ids) {
@@ -1069,17 +1428,21 @@ export function useAllArtifactShares(enabled: boolean): {
       }
     } else {
       for (const share of sharesById.values()) {
-        if (!isTerminalShareState(share.state) && isLocalShareHost(share.host)) list.push(share);
+        if (!isTerminalShareState(share.state) && sameShareHost(share.host, scopedHost)) {
+          list.push(share);
+        }
       }
     }
     list.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
-    const meta = queryMeta.get('all');
+    const meta = queryMeta.get(key);
     return {
       shares: list,
       loaded: meta?.loaded ?? false,
       loading: meta?.loading ?? false,
+      error: meta?.error ?? '',
+      refresh,
     };
-  }, [version]);
+  }, [key, refresh, scopedHost, version]);
 }
 
 /** Clears all cached shares, providers, and listeners; for unit tests only. */
@@ -1094,13 +1457,17 @@ export function resetArtifactSharesForTest() {
   queryShareIds.clear();
   queryMeta.clear();
   queryFetchSeq.clear();
+  inFlightQueryKeys.clear();
+  trackingEpoch = 0;
+  withdrawalEpoch = 0;
+  withdrawnThreadSeq.clear();
   mutationSeq.clear();
   inFlightMutations.clear();
   pendingLiveSyncCounts.clear();
   mutationChains.clear();
   activeProviderHosts.clear();
   activeTargetQueries.clear();
-  activeAllSharesCount = 0;
+  activeAllShareHosts.clear();
   activeShareKey = null;
   pendingShareKey = null;
   shareUiListeners.clear();

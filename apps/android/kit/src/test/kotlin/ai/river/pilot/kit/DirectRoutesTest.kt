@@ -21,9 +21,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
- * The Iroh side of `river-pilot-mobile-ffi`'s dial as `DirectLink` sees it: each attempt follows the next
- * script, showing digits, waiting for the test to answer for the computer, and then being welcomed,
- * refused or dropped.
+ * The Iroh side of `river-pilot-mobile-ffi`'s dial as `DirectLink` sees it: each attempt follows
+ * the next script, showing digits, waiting for the test to answer for the computer, and then being
+ * welcomed, refused or dropped.
  */
 class FakeIrohRoute : DirectRoute {
     sealed interface Step {
@@ -124,7 +124,9 @@ class DirectRoutesTest {
     private fun linked(
         route: DirectRoute,
         saved: DirectPairing? = null,
-        pinned: (RiverPilotAddress.Pinned) -> DirectRoute = { error("no pinned route in this test") },
+        pinned: (RiverPilotAddress.Pinned) -> DirectRoute = {
+            error("no pinned route in this test")
+        },
     ): Pair<DirectLink, MutableList<DirectLink.Event>> {
         val events = mutableListOf<DirectLink.Event>()
         val link =
@@ -228,7 +230,8 @@ class DirectRoutesTest {
                     "This code expired. Make a new one in River Pilot’s Settings → Phones.",
                 DirectRefusal(Direct.CLOSE_CODE_REFUSED, "", "used") to
                     "This code was already used. Make a new one in River Pilot’s Settings → Phones.",
-                DirectRefusal(Direct.CLOSE_OFF, "", null) to "Phones were turned off on this River Pilot.",
+                DirectRefusal(Direct.CLOSE_OFF, "", null) to
+                    "Phones were turned off on this River Pilot.",
             )
         for ((refusal, said) in cases) {
             val route = FakeIrohRoute()
@@ -414,9 +417,17 @@ class DirectRoutesTest {
     @Test
     fun aPairingSavesTheFallbackARollbackWouldServeAndAnOlderSaveHasNone() {
         val iroh =
-            RiverPilotAddress.Iroh("a".repeat(64), emptyList(), Lookup.None, listOf("192.0.2.7:7842"))
+            RiverPilotAddress.Iroh(
+                "a".repeat(64),
+                emptyList(),
+                Lookup.None,
+                listOf("192.0.2.7:7842"),
+            )
         val fallback =
-            RiverPilotAddress.Pinned("wss://ada-mac.tail0123.ts.net:7842/client", ByteArray(32) { 5 })
+            RiverPilotAddress.Pinned(
+                "wss://ada-mac.tail0123.ts.net:7842/client",
+                ByteArray(32) { 5 },
+            )
         val pairing = DirectPairing(null, iroh, "h1", "Ada's Mac", "d1", fallback = fallback)
         assertEquals(pairing, DirectPairing.from(pairing.json))
         val older = JsonObject(pairing.json - "fallback")
@@ -499,7 +510,9 @@ class DirectRoutesTest {
 
         // Unreadable: neither address, a pin of another length, or an Iroh part that is not one.
         val noAddress =
-            RiverPilotJson.parseToJsonElement("""{"hostId":"h1","hostName":"Ada's Mac","device":"d1"}""")
+            RiverPilotJson.parseToJsonElement(
+                    """{"hostId":"h1","hostName":"Ada's Mac","device":"d1"}"""
+                )
                 .jsonObject
         assertNull(DirectPairing.from(noAddress))
         val shortPin =

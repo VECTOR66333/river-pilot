@@ -5,9 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { approvalAsk, ApprovalPanel } from '../src/Approval';
 import {
   displayAudienceLabel,
+  PEER_ARTIFACT_SHARES_CAPABILITY,
   resetArtifactSharesForTest,
   setArtifactShareLiveSync,
+  shareHostMode,
   SHARES_CHANGED_EVENT,
+  subscribeShareProviderChanges,
+  updateArtifactShare,
   type ArtifactShare,
   type ShareProviderInfo,
 } from '../src/artifactShares';
@@ -1853,6 +1857,1214 @@ describe('Action-bar and Settings integration', () => {
     expect(customGroup.querySelector('[data-byo-provider="team-srv"]')).not.toBeNull();
     expect(customGroup.textContent).toContain('Team Server');
     expect(container.textContent?.match(/Team Server/g)).toHaveLength(1);
+  });
+});
+
+describe('Remote personal-peer artifact sharing', () => {
+  function setRemotePeer(opts: {
+    id?: string;
+    name?: string;
+    state?: 'connected' | 'reconnecting' | 'connecting' | 'incompatible';
+    data?: 'up' | 'down';
+    capabilities?: readonly string[];
+    shared?: boolean;
+    selfShared?: boolean;
+  }) {
+    setHostsForTest({
+      self: { id: 'host-local', name: 'local-box', ...(opts.selfShared ? { shared: true } : {}) },
+      hosts: [
+        {
+          id: opts.id ?? 'host-remote',
+          name: opts.name ?? 'remote-box',
+          state: opts.state ?? 'connected',
+          ...(opts.data ? { data: opts.data } : {}),
+          ...(opts.shared ? { shared: true } : {}),
+          daemon: {
+            host: opts.id ?? 'host-remote',
+            capabilities: [...(opts.capabilities ?? [PEER_ARTIFACT_SHARES_CAPABILITY])],
+            ...(opts.shared ? { shared: true } : {}),
+          },
+        },
+      ],
+      config: { defaultHost: '', hosts: [] },
+    });
+  }
+
+  it('resolves every shareHostMode compatibility pair and keeps local sharing working on older local daemons', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    expect(shareHostMode(undefined, [])).toEqual({ kind: 'local' });
+    expect(shareHostMode('host-local', [])).toEqual({ kind: 'local' });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_supported',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    // Hub lacks capability -> legacy
+    expect(shareHostMode('host-remote', [])).toEqual({
+      kind: 'remote_legacy',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    // Peer lacks capability -> legacy
+    setRemotePeer({ capabilities: [] });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_legacy',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    // Offline or data-down peer -> remote_offline
+    setRemotePeer({ state: 'reconnecting', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_offline',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    setRemotePeer({
+      state: 'connected',
+      data: 'down',
+      capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY],
+    });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_offline',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    // Incompatible peer -> remote_legacy (needs update, not offline/reconnect)
+    setRemotePeer({
+      state: 'incompatible',
+      capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY],
+    });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_legacy',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    // Shared peer or shared self -> remote_shared
+    setRemotePeer({ shared: true, capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_shared',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+    setRemotePeer({ selfShared: true, capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    expect(shareHostMode('host-remote', [PEER_ARTIFACT_SHARES_CAPABILITY])).toEqual({
+      kind: 'remote_shared',
+      host: 'host-remote',
+      name: 'remote-box',
+    });
+
+    // Local sharing works with empty hub capabilities and never adds `host` to local payloads.
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    mocks.workflow.mockImplementation(async (_tid, op) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') return { shares: [] };
+      return {};
+    });
+    await renderWithCaps(
+      <ShareTrigger threadId="thread-local" targetKind="brief" targetRef="brief-1" title="B" />,
+      [],
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    const listCall = mocks.workflow.mock.calls.find(([, op]) => op === 'share_list');
+    const provCall = mocks.workflow.mock.calls.find(([, op]) => op === 'share_providers');
+    expect(listCall?.[2]).not.toHaveProperty('host');
+    expect(provCall?.[2]).toEqual({});
+  });
+
+  it('creates (with liveSync at creation), copies, shows Live pill, and revokes a remote personal peer share with host routing', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    let remoteShares: ArtifactShare[] = [];
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') return { shares: remoteShares };
+      if (op === 'share_create') {
+        const created = makeShare({
+          id: 'remote-share-1',
+          host: 'host-remote',
+          threadId: 'thread-remote',
+          targetKind: 'file',
+          targetRef: 'docs/plan.md',
+          url: 'https://share.example.test/r/plan',
+          liveSync: Boolean(input?.liveSync),
+        });
+        remoteShares = [created];
+        return { share: created };
+      }
+      if (op === 'share_revoke') {
+        const revoked = { ...remoteShares[0], state: 'revoked' as const, liveSync: false };
+        remoteShares = [];
+        return { share: revoked };
+      }
+      return {};
+    });
+
+    await renderWithCaps(
+      <ShareTrigger
+        host="host-remote"
+        threadId="thread-remote"
+        targetKind="file"
+        targetRef="docs/plan.md"
+        cwd="/remote/ws"
+        title="plan.md"
+      />,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+
+    expect(mocks.workflow).toHaveBeenCalledWith('thread-remote', 'share_list', {
+      host: 'host-remote',
+      targetKind: 'file',
+      targetRef: '/remote/ws/docs/plan.md',
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+    expect(mocks.workflow).toHaveBeenCalledWith('thread-remote', 'share_providers', {
+      host: 'host-remote',
+    });
+
+    // Enable liveSync at creation and click Create link (resolves relative path against cwd and omits caller cwd).
+    const liveCheckbox = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => {
+      liveCheckbox.click();
+    });
+    await act(async () => {
+      buttonByText(dialog, 'Create link')!.click();
+    });
+
+    const createCall = mocks.workflow.mock.calls.find(([, op]) => op === 'share_create')!;
+    expect(createCall[0]).toBe('thread-remote');
+    expect(createCall[2]).toEqual({
+      host: 'host-remote',
+      provider: 'team-docs',
+      targetKind: 'file',
+      targetRef: '/remote/ws/docs/plan.md',
+      title: 'plan.md',
+      liveSync: true,
+      audienceKind: 'org',
+    });
+    expect(createCall[2]).not.toHaveProperty('cwd');
+    expect(mocks.copyText).toHaveBeenCalledWith('https://share.example.test/r/plan');
+    expect(container.querySelector('.share-live-pill')).not.toBeNull();
+
+    // Active remote share must NOT expose live-sync checkbox or Update link button.
+    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(dialog.textContent).toContain('Ask the agent on remote-box to turn it off.');
+
+    // Revoke forwards `{ id, host: 'host-remote' }`.
+    await act(async () => {
+      buttonByText(dialog, 'Revoke')!.click();
+    });
+    expect(mocks.workflow).toHaveBeenCalledWith('thread-remote', 'share_revoke', {
+      id: 'remote-share-1',
+      host: 'host-remote',
+    });
+    expect(container.querySelector('.share-live-pill')).toBeNull();
+    expect(dialog.textContent).toContain('Link revoked.');
+  });
+
+  it('shows agent guidance instead of Update link / Retry sync / Live sync toggle on active remote shares and never calls local-only ops', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const changedSnapshot = makeShare({
+      id: 'remote-snap',
+      host: 'host-remote',
+      threadId: 'thread-remote',
+      liveSync: false,
+      localChanged: true,
+      url: 'https://share.example.test/r/snap',
+    });
+    const pausedLive = makeShare({
+      id: 'remote-paused',
+      host: 'host-remote',
+      threadId: 'thread-remote',
+      targetRef: 'brief-paused',
+      liveSync: true,
+      liveSyncError: 'Provider timed out',
+      url: 'https://share.example.test/r/paused',
+    });
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        return {
+          shares: input?.targetRef === 'brief-paused' ? [pausedLive] : [changedSnapshot],
+        };
+      }
+      return {};
+    });
+
+    await renderWithCaps(
+      <ShareTrigger
+        host="host-remote"
+        threadId="thread-remote"
+        targetKind="brief"
+        targetRef="brief-1"
+        title="Remote Snapshot"
+      />,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    let dialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+    expect(dialog.textContent).toContain('Ask the agent on remote-box to update this link.');
+    expect(dialog.textContent).toContain('Ask the agent on remote-box to turn live sync on.');
+    expect(buttonByText(dialog, 'Update link')).toBeUndefined();
+    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+
+    // Re-render for paused live sync remote share.
+    await renderWithCaps(
+      <ShareTrigger
+        host="host-remote"
+        threadId="thread-remote"
+        targetKind="brief"
+        targetRef="brief-paused"
+        title="Paused Live"
+      />,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    dialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+    expect(dialog.textContent).toContain(
+      'Live sync paused on remote-box: Provider timed out. Ask the agent on remote-box to retry sync.',
+    );
+    expect(buttonByText(dialog, 'Retry sync')).toBeUndefined();
+    expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+
+    // Direct helper guard rejects remote update/live-sync without issuing RPCs.
+    const callsBefore = mocks.workflow.mock.calls.length;
+    await expect(updateArtifactShare(changedSnapshot)).rejects.toThrow(
+      'Ask the agent on remote-box to update this link.',
+    );
+    await expect(setArtifactShareLiveSync(changedSnapshot, true)).rejects.toThrow(
+      'Ask the agent on remote-box to change live sync for this link.',
+    );
+    expect(mocks.workflow.mock.calls).toHaveLength(callsBefore);
+    expect(
+      mocks.workflow.mock.calls.some(
+        ([, op]) => op === 'share_update' || op === 'share_set_live_sync',
+      ),
+    ).toBe(false);
+  });
+
+  it('routes remote sign_in_required to Settings → Hosts (never local sign_in_begin), refreshes on host-models, and handles offline/shared/legacy with zero RPCs', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    let remoteProvider: ShareProviderInfo = {
+      ...ORG_PROVIDER,
+      status: { kind: 'sign_in_required', account: 'acme', label: 'Acme' },
+    };
+    mocks.workflow.mockImplementation(async (_tid, op) => {
+      if (op === 'share_providers') return { providers: [remoteProvider] };
+      if (op === 'share_list') return { shares: [] };
+      return {};
+    });
+    const onOpenSettings = vi.fn();
+
+    await renderWithCaps(
+      <ShareTrigger
+        host="host-remote"
+        threadId="thread-remote"
+        targetKind="brief"
+        targetRef="brief-signin"
+        title="Sign-in Brief"
+      />,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+      onOpenSettings,
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+    expect(dialog.textContent).toContain('Sign remote-box in to Acme in Settings → Hosts');
+    expect(buttonByText(dialog, 'Sign in with Acme')).toBeUndefined();
+
+    // Remote provider flips to ready while the popover stays OPEN -> `river-pilot-host-models`
+    // must trigger a fresh `share_providers` call and update the open popover in place.
+    remoteProvider = ORG_PROVIDER;
+    mocks.workflow.mockClear();
+    await act(async () => {
+      emitEvent('river-pilot-host-models', { host: 'host-remote' });
+    });
+    expect(mocks.workflow).toHaveBeenCalledWith('thread-remote', 'share_providers', {
+      host: 'host-remote',
+    });
+    expect(buttonByText(dialog, 'Create link')).toBeDefined();
+
+    // Re-switch to sign_in_required and verify clicking "Settings → Hosts" routes to hosts page
+    // without calling local sign_in_begin or ensure_sign_in.
+    remoteProvider = {
+      ...ORG_PROVIDER,
+      status: { kind: 'sign_in_required', account: 'acme', label: 'Acme' },
+    };
+    await act(async () => {
+      emitEvent('river-pilot-host-models', { host: 'host-remote' });
+    });
+    const hostsBtn = buttonByText(dialog, 'Settings → Hosts')!;
+    expect(hostsBtn).toBeDefined();
+    await act(async () => {
+      hostsBtn.click();
+    });
+    expect(onOpenSettings).toHaveBeenCalledWith({ page: 'hosts' });
+    expect(mocks.invoke).not.toHaveBeenCalledWith('sign_in_begin', expect.anything());
+    expect(mocks.backend).not.toHaveBeenCalledWith('ensure_sign_in', expect.anything());
+
+    // Offline, shared, and legacy remote hosts issue ZERO workflow RPCs.
+    for (const [opts, expectedText] of [
+      [
+        { state: 'reconnecting' as const, capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+        'remote-box is offline. Reconnect it to share this.',
+      ],
+      [
+        { shared: true, capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+        "Sharing isn't available for shared computers.",
+      ],
+      [{ capabilities: [] }, 'Ask the agent on remote-box to share this'],
+    ] as const) {
+      await act(async () => {
+        root.render(null);
+      });
+      resetArtifactSharesForTest();
+      mocks.workflow.mockClear();
+      setRemotePeer(opts);
+      await renderWithCaps(
+        <ShareTrigger
+          key={expectedText}
+          host="host-remote"
+          threadId="thread-remote"
+          targetKind="brief"
+          targetRef="brief-gated"
+          title="Gated"
+        />,
+        [PEER_ARTIFACT_SHARES_CAPABILITY],
+      );
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+      });
+      const gatedDialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+      expect(gatedDialog.textContent).toContain(expectedText);
+      expect(mocks.workflow).not.toHaveBeenCalled();
+    }
+  });
+
+  it('renders per-computer ActiveSharesSettings across local, online, offline, legacy, failing, and shared computers with isolated refresh and Retry', async () => {
+    setHostsForTest({
+      self: { id: 'host-local', name: 'local-box' },
+      hosts: [
+        {
+          id: 'host-remote',
+          name: 'alpha-vm',
+          state: 'connected',
+          daemon: { host: 'host-remote', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+        },
+        {
+          id: 'host-flaky',
+          name: 'beta-vm',
+          state: 'connected',
+          daemon: { host: 'host-flaky', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+        },
+        {
+          id: 'host-legacy',
+          name: 'gamma-vm',
+          state: 'connected',
+          daemon: { host: 'host-legacy', capabilities: [] },
+        },
+        {
+          id: 'host-offline',
+          name: 'delta-vm',
+          state: 'reconnecting',
+          daemon: { host: 'host-offline', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] },
+        },
+        {
+          id: 'host-shared',
+          name: 'shared-team-box',
+          state: 'connected',
+          shared: true,
+          daemon: {
+            host: 'host-shared',
+            shared: true,
+            capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY],
+          },
+        },
+      ],
+      config: { defaultHost: '', hosts: [] },
+    });
+
+    const localShare = makeShare({
+      id: 'local-s1',
+      host: 'host-local',
+      title: 'Local Brief',
+      url: 'https://share.example.test/l/1',
+    });
+    let alphaShares: ArtifactShare[] = [
+      makeShare({
+        id: 'alpha-s1',
+        host: 'host-remote',
+        threadId: 'thread-alpha',
+        title: 'Alpha Live Brief',
+        liveSync: true,
+        liveSyncError: 'Network blip',
+        url: 'https://share.example.test/a/1',
+      }),
+      makeShare({
+        id: 'alpha-removed',
+        host: 'host-remote',
+        threadId: 'thread-alpha',
+        title: 'Alpha Orphaned Share',
+        provider: 'old-byo',
+        providerMissing: true,
+        liveSync: false,
+        url: 'https://share.example.test/a/old',
+      }),
+    ];
+    let betaShouldFail = true;
+    const betaRecoveredShare = makeShare({
+      id: 'beta-s1',
+      host: 'host-flaky',
+      threadId: 'thread-beta',
+      title: 'Beta Recovered Brief',
+      url: 'https://share.example.test/b/1',
+    });
+
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [localShare] };
+        if (input.host === 'host-remote') return { shares: alphaShares };
+        if (input.host === 'host-flaky') {
+          if (betaShouldFail) throw new Error('beta unreachable');
+          return { shares: [betaRecoveredShare] };
+        }
+        throw new Error(`unexpected share_list host: ${String(input.host)}`);
+      }
+      if (op === 'share_revoke' && input?.host === 'host-remote' && input?.id === 'alpha-s1') {
+        const revoked = { ...alphaShares[0], state: 'revoked' as const, liveSync: false };
+        alphaShares = alphaShares.slice(1);
+        return { share: revoked };
+      }
+      return {};
+    });
+
+    const byoSpy = vi.fn();
+    const unsubByo = subscribeShareProviderChanges(byoSpy);
+
+    try {
+      await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, [
+        PEER_ARTIFACT_SHARES_CAPABILITY,
+      ]);
+
+      // Shared computer is excluded completely and receives zero RPCs.
+      expect(container.querySelector('[data-share-host="host-shared"]')).toBeNull();
+      expect(container.textContent).not.toContain('shared-team-box');
+
+      // Local computer renders first with its share.
+      const groups = [...container.querySelectorAll<HTMLElement>('.active-shares-host-group')];
+      expect(groups[0].dataset.shareHost).toBe('host-local');
+      expect(groups[0].textContent).toContain('local-box');
+      expect(groups[0].textContent).toContain('Local Brief');
+
+      // Online supported peer (alpha-vm): renders shares, no Retry sync, no Forget button.
+      const alphaGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+      expect(alphaGroup.textContent).toContain('Alpha Live Brief');
+      expect(alphaGroup.textContent).toContain('ask the agent on alpha-vm to retry sync.');
+      expect(buttonByText(alphaGroup, 'Retry sync')).toBeUndefined();
+      expect(alphaGroup.textContent).toContain(
+        'Provider removed on alpha-vm — forget its shares directly on alpha-vm.',
+      );
+      expect(buttonByText(alphaGroup, 'Forget shares from removed provider')).toBeUndefined();
+
+      // Offline & legacy peers show unavailable copy and receive ZERO RPCs.
+      const offlineGroup = container.querySelector<HTMLElement>(
+        '[data-share-host="host-offline"]',
+      )!;
+      expect(offlineGroup.textContent).toContain(
+        'Offline — unavailable until delta-vm reconnects.',
+      );
+      const legacyGroup = container.querySelector<HTMLElement>('[data-share-host="host-legacy"]')!;
+      expect(legacyGroup.textContent).toContain(
+        'Unavailable — update River Pilot on gamma-vm to view and manage its shared links here.',
+      );
+      expect(
+        mocks.workflow.mock.calls.some(
+          ([, , input]) =>
+            input?.host === 'host-offline' ||
+            input?.host === 'host-legacy' ||
+            input?.host === 'host-shared',
+        ),
+      ).toBe(false);
+
+      // Failing peer (beta-vm) shows isolated error + Retry without breaking local or alpha-vm.
+      const betaGroup = container.querySelector<HTMLElement>('[data-share-host="host-flaky"]')!;
+      expect(betaGroup.textContent).toContain(
+        "Couldn't load shared links from beta-vm: beta unreachable",
+      );
+      betaShouldFail = false;
+      await act(async () => {
+        buttonByText(betaGroup, 'Retry')!.click();
+      });
+      expect(betaGroup.textContent).toContain('Beta Recovered Brief');
+
+      // Revoking an alpha-vm share routes `{ id, host: 'host-remote' }`.
+      const alphaRow = alphaGroup.querySelector<HTMLElement>('[data-share-id="alpha-s1"]')!;
+      await act(async () => {
+        buttonByText(alphaRow, 'Revoke')!.click();
+      });
+      expect(mocks.workflow).toHaveBeenCalledWith('thread-alpha', 'share_revoke', {
+        id: 'alpha-s1',
+        host: 'host-remote',
+      });
+      expect(alphaGroup.querySelector('[data-share-id="alpha-s1"]')).toBeNull();
+
+      // Remote providerId change event refreshes ONLY host-remote and NEVER notifies local BYO listeners.
+      mocks.workflow.mockClear();
+      await act(async () => {
+        emitEvent(SHARES_CHANGED_EVENT, {
+          host: 'host-remote',
+          shareId: 'alpha-removed',
+          providerId: 'old-byo',
+        });
+      });
+      expect(byoSpy).not.toHaveBeenCalled();
+      expect(
+        mocks.workflow.mock.calls.filter(([, op, input]) => op === 'share_list' && !input?.host),
+      ).toHaveLength(0);
+      expect(
+        mocks.workflow.mock.calls.filter(
+          ([, op, input]) => op === 'share_list' && input?.host === 'host-remote',
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      unsubByo();
+    }
+  });
+
+  it('isolates local and remote ShareTrigger caches when both computers share the same targetRef and cwd', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const localFileShare = makeShare({
+      id: 'share-local-file',
+      host: 'host-local',
+      threadId: 'thread-local',
+      targetKind: 'file',
+      targetRef: 'docs/spec.md',
+      url: 'https://share.example.test/local/spec',
+      liveSync: false,
+    });
+    const remoteFileShare = makeShare({
+      id: 'share-remote-file',
+      host: 'host-remote',
+      threadId: 'thread-remote',
+      targetKind: 'file',
+      targetRef: 'docs/spec.md',
+      url: 'https://share.example.test/remote/spec',
+      liveSync: true,
+    });
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        return { shares: input?.host === 'host-remote' ? [remoteFileShare] : [localFileShare] };
+      }
+      return {};
+    });
+
+    await renderWithCaps(
+      <div>
+        <div data-local-box="">
+          <ShareTrigger
+            threadId="thread-local"
+            targetKind="file"
+            targetRef="docs/spec.md"
+            cwd="/repo"
+            title="spec.md"
+          />
+        </div>
+        <div data-remote-box="">
+          <ShareTrigger
+            host="host-remote"
+            threadId="thread-remote"
+            targetKind="file"
+            targetRef="docs/spec.md"
+            cwd="/repo"
+            title="spec.md"
+          />
+        </div>
+      </div>,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+
+    // Local has snapshot (no Live pill), remote has liveSync (shows Live pill).
+    expect(container.querySelector('[data-local-box] .share-live-pill')).toBeNull();
+    expect(container.querySelector('[data-remote-box] .share-live-pill')).not.toBeNull();
+
+    // Opening local popover shows local URL; opening remote popover shows remote URL.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-local-box] button[aria-label="Share"]')!
+        .click();
+    });
+    expect(
+      document.body.querySelector<HTMLInputElement>('.share-popover .share-url-input')?.value,
+    ).toBe('https://share.example.test/local/spec');
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-local-box] button[aria-label="Share"]')!
+        .click();
+    });
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-remote-box] button[aria-label="Share"]')!
+        .click();
+    });
+    expect(
+      document.body.querySelector<HTMLInputElement>('.share-popover .share-url-input')?.value,
+    ).toBe('https://share.example.test/remote/spec');
+  });
+
+  it('evicts cached remote shares and drops stale in-flight fetches when a thread becomes withheld (threadDeleted without thread_flag:private)', async () => {
+    // Peer advertises `peer_artifact_shares` WITHOUT `thread_flag:private`: when a thread flips
+    // private on the owner, PeerFlagFilter emits `river-pilot-event` (`kind: 'threadDeleted'`)
+    // and suppresses subsequent share-change events for that thread.
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const withheldShare = makeShare({
+      id: 'share-secret-thread',
+      host: 'host-remote',
+      threadId: 'thread-secret',
+      targetKind: 'brief',
+      targetRef: 'brief-secret',
+      title: 'Confidential Q4 Plan',
+      audienceKind: 'emails',
+      audienceLabel: 'Specific people',
+      audienceEmails: ['exec@example.com'],
+      liveSync: true,
+      url: 'https://share.example.test/r/secret',
+    });
+    const publicShare = makeShare({
+      id: 'share-public-thread',
+      host: 'host-remote',
+      threadId: 'thread-public',
+      targetKind: 'brief',
+      targetRef: 'brief-public',
+      title: 'Public Release Notes',
+      liveSync: false,
+      url: 'https://share.example.test/r/public',
+    });
+    let pendingList: ReturnType<typeof deferred<{ shares: ArtifactShare[] }>> | null = null;
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [] };
+        if (pendingList) return pendingList.promise;
+        if (input.targetRef === 'brief-secret') return { shares: [withheldShare] };
+        return { shares: [withheldShare, publicShare] };
+      }
+      return {};
+    });
+
+    await renderWithCaps(
+      <div>
+        <ShareTrigger
+          host="host-remote"
+          threadId="thread-secret"
+          targetKind="brief"
+          targetRef="brief-secret"
+          title="Confidential Q4 Plan"
+        />
+        <ActiveSharesSettings fail={vi.fn()} />
+      </div>,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+
+    const remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(remoteGroup.textContent).toContain('Confidential Q4 Plan');
+    expect(remoteGroup.textContent).toContain('Public Release Notes');
+    expect(container.querySelector('.share-trigger-group .share-live-pill')).not.toBeNull();
+
+    // Start a pre-withhold background refresh, then deliver `threadDeleted` (without top-level
+    // `host`, matching real `river-pilot-event` payloads) BEFORE it resolves.
+    let postWithholdCalls = 0;
+    pendingList = deferred<{ shares: ArtifactShare[] }>();
+    await act(async () => {
+      emitEvent(SHARES_CHANGED_EVENT, { host: 'host-remote', shareId: 'share-public-thread' });
+    });
+
+    const stalePending = pendingList;
+    pendingList = null;
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [] };
+        postWithholdCalls += 1;
+        return { shares: input.targetRef === 'brief-secret' ? [] : [publicShare] };
+      }
+      return {};
+    });
+
+    await act(async () => {
+      emitEvent('river-pilot-event', {
+        kind: 'threadDeleted',
+        threadId: 'thread-secret',
+      });
+    });
+
+    // Withheld thread's share title, recipients, and Live pill are evicted immediately.
+    expect(remoteGroup.textContent).not.toContain('Confidential Q4 Plan');
+    expect(remoteGroup.innerHTML).not.toContain('exec@example.com');
+    expect(remoteGroup.querySelector('[data-share-id="share-secret-thread"]')).toBeNull();
+    expect(container.querySelector('.share-trigger-group .share-live-pill')).toBeNull();
+    expect(remoteGroup.textContent).toContain('Public Release Notes');
+    expect(postWithholdCalls).toBeGreaterThan(0);
+
+    // Late resolution of the pre-withhold in-flight share_list MUST be dropped (never re-inserted).
+    await act(async () => {
+      stalePending.resolve({ shares: [withheldShare, publicShare] });
+      await Promise.resolve();
+    });
+    expect(remoteGroup.textContent).not.toContain('Confidential Q4 Plan');
+    expect(remoteGroup.querySelector('[data-share-id="share-secret-thread"]')).toBeNull();
+    expect(remoteGroup.textContent).toContain('Public Release Notes');
+  });
+
+  it('rejects late remote share_create replies after thread withdrawal without caching or copying withdrawn metadata', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const createGate = deferred<{ share: ArtifactShare }>();
+    mocks.workflow.mockImplementation(async (_tid, op) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') return { shares: [] };
+      if (op === 'share_create') return createGate.promise;
+      return {};
+    });
+
+    await renderWithCaps(
+      <div>
+        <ShareTrigger
+          host="host-remote"
+          threadId="thread-race"
+          targetKind="brief"
+          targetRef="brief-race"
+          title="Secret Draft"
+        />
+        <ActiveSharesSettings fail={vi.fn()} />
+      </div>,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+    await act(async () => {
+      buttonByText(dialog, 'Create link')!.click();
+    });
+
+    // Thread becomes private/withheld BEFORE the remote share_create reply returns.
+    await act(async () => {
+      emitEvent('river-pilot-event', { kind: 'threadDeleted', threadId: 'thread-race' });
+    });
+
+    await act(async () => {
+      createGate.resolve({
+        share: makeShare({
+          id: 'share-late-create',
+          host: 'host-remote',
+          threadId: 'thread-race',
+          targetKind: 'brief',
+          targetRef: 'brief-race',
+          title: 'Secret Draft',
+          audienceKind: 'emails',
+          audienceLabel: 'Specific people',
+          audienceEmails: ['vip@example.com'],
+          url: 'https://share.example.test/r/leaked',
+        }),
+      });
+      await Promise.resolve();
+    });
+
+    // Late create reply must NOT be copied, cached, or surfaced in Active Shares.
+    expect(mocks.copyText).not.toHaveBeenCalled();
+    const remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(remoteGroup.textContent).not.toContain('Secret Draft');
+    expect(remoteGroup.innerHTML).not.toContain('vip@example.com');
+    expect(remoteGroup.querySelector('[data-share-id="share-late-create"]')).toBeNull();
+    expect(dialog.textContent).toContain('This thread is no longer available for sharing.');
+  });
+
+  it('keeps withdrawn remote shares evicted when an in-flight share_revoke settles late (success or error)', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    for (const mode of ['resolve', 'reject'] as const) {
+      await act(async () => {
+        root.render(null);
+      });
+      resetArtifactSharesForTest();
+      mocks.workflow.mockReset();
+
+      const targetShare = makeShare({
+        id: `share-rev-${mode}`,
+        host: 'host-remote',
+        threadId: `thread-rev-${mode}`,
+        targetKind: 'brief',
+        targetRef: `brief-rev-${mode}`,
+        title: `Revoking ${mode} Secret`,
+        audienceKind: 'emails',
+        audienceLabel: 'Specific people',
+        audienceEmails: ['board@example.com'],
+        url: `https://share.example.test/r/rev-${mode}`,
+      });
+      const revokeGate = deferred<{ share: ArtifactShare }>();
+      let blockFollowupList: ReturnType<typeof deferred<{ shares: ArtifactShare[] }>> | null = null;
+      mocks.workflow.mockImplementation(async (_tid, op, input) => {
+        if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+        if (op === 'share_list') {
+          if (!input?.host) return { shares: [] };
+          if (blockFollowupList) return blockFollowupList.promise;
+          return { shares: [targetShare] };
+        }
+        if (op === 'share_revoke') return revokeGate.promise;
+        return {};
+      });
+
+      await renderWithCaps(
+        <div>
+          <ActiveSharesSettings fail={vi.fn()} />
+        </div>,
+        [PEER_ARTIFACT_SHARES_CAPABILITY],
+      );
+      const remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+      expect(remoteGroup.textContent).toContain(`Revoking ${mode} Secret`);
+
+      // Click Revoke (leaves share_revoke in flight), then withdraw the thread mid-flight.
+      const row = remoteGroup.querySelector<HTMLElement>(`[data-share-id="share-rev-${mode}"]`)!;
+      await act(async () => {
+        buttonByText(row, 'Revoke')!.click();
+      });
+      blockFollowupList = deferred<{ shares: ArtifactShare[] }>();
+      await act(async () => {
+        emitEvent('river-pilot-event', {
+          kind: 'threadDeleted',
+          threadId: `thread-rev-${mode}`,
+        });
+      });
+      expect(remoteGroup.querySelector(`[data-share-id="share-rev-${mode}"]`)).toBeNull();
+
+      // Settling the late revoke (either pending_revoke reply or error rollback) must NOT restore
+      // the evicted share into `sharesById`, while ActiveSharesSettings stays mounted at the same
+      // tree position (so `detachEvents` never runs) and follow-up share_list queries stay pending.
+      await act(async () => {
+        if (mode === 'resolve') {
+          revokeGate.resolve({
+            share: { ...targetShare, state: 'pending_revoke', liveSync: false },
+          });
+        } else {
+          revokeGate.reject(new Error('Not available on this host'));
+        }
+        await Promise.resolve();
+      });
+      await renderWithCaps(
+        <div>
+          <ActiveSharesSettings fail={vi.fn()} />
+          <ShareTrigger
+            host="host-remote"
+            threadId={`thread-rev-${mode}`}
+            targetKind="brief"
+            targetRef={`brief-rev-${mode}`}
+            title={`Revoking ${mode} Secret`}
+          />
+        </div>,
+        [PEER_ARTIFACT_SHARES_CAPABILITY],
+      );
+      const triggerBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!;
+      expect(triggerBtn.classList.contains('active')).toBe(false);
+      expect(triggerBtn.title).toBe('Share brief link');
+      expect(container.querySelector(`[data-share-id="share-rev-${mode}"]`)).toBeNull();
+      expect(container.textContent).not.toContain(`Revoking ${mode} Secret`);
+      expect(container.innerHTML).not.toContain('board@example.com');
+    }
+  });
+
+  it('clears cached remote shares on river-pilot-resync while views stay mounted under delayed or failing refreshes', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const remoteSecret = makeShare({
+      id: 'share-resync-secret',
+      host: 'host-remote',
+      threadId: 'thread-resync-secret',
+      title: 'Board Compensation Draft',
+      audienceKind: 'emails',
+      audienceLabel: 'Specific people',
+      audienceEmails: ['cfo@example.com'],
+      url: 'https://share.example.test/r/comp',
+    });
+    let delayedResyncList: ReturnType<typeof deferred<{ shares: ArtifactShare[] }>> | null = null;
+    let failResyncList = false;
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [] };
+        if (delayedResyncList) return delayedResyncList.promise;
+        if (failResyncList) throw new Error('resync fetch failed');
+        return { shares: [remoteSecret] };
+      }
+      return {};
+    });
+
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, [
+      PEER_ARTIFACT_SHARES_CAPABILITY,
+    ]);
+    const remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(remoteGroup.textContent).toContain('Board Compensation Draft');
+
+    // Resync with a delayed refresh: cached withdrawn metadata clears immediately while mounted.
+    delayedResyncList = deferred<{ shares: ArtifactShare[] }>();
+    await act(async () => {
+      emitEvent('river-pilot-resync', {});
+    });
+    expect(remoteGroup.textContent).toContain('Loading shared links on remote-box…');
+    expect(remoteGroup.textContent).not.toContain('Board Compensation Draft');
+    expect(remoteGroup.innerHTML).not.toContain('cfo@example.com');
+    expect(remoteGroup.querySelector('[data-share-id="share-resync-secret"]')).toBeNull();
+
+    // Resync with a failing refresh: error renders and cached share never returns.
+    delayedResyncList = null;
+    failResyncList = true;
+    await act(async () => {
+      emitEvent('river-pilot-resync', {});
+    });
+    expect(remoteGroup.textContent).toContain(
+      "Couldn't load shared links from remote-box: resync fetch failed",
+    );
+    expect(remoteGroup.textContent).not.toContain('Board Compensation Draft');
+    expect(remoteGroup.innerHTML).not.toContain('cfo@example.com');
+  });
+
+  it('clears cached remote shares when all share subscribers unmount so a missed withdrawal never resurfaces on remount', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const remoteSecret = makeShare({
+      id: 'share-unmount-secret',
+      host: 'host-remote',
+      threadId: 'thread-unmount-secret',
+      title: 'Private Acquisition Memo',
+      audienceKind: 'emails',
+      audienceLabel: 'Specific people',
+      audienceEmails: ['counsel@example.com'],
+      url: 'https://share.example.test/r/memo',
+    });
+    let failRemoteList = false;
+    let delayedRemoteList: ReturnType<typeof deferred<{ shares: ArtifactShare[] }>> | null = null;
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [] };
+        if (delayedRemoteList) return delayedRemoteList.promise;
+        if (failRemoteList) throw new Error('peer offline');
+        return { shares: [remoteSecret] };
+      }
+      return {};
+    });
+
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, [
+      PEER_ARTIFACT_SHARES_CAPABILITY,
+    ]);
+    expect(container.textContent).toContain('Private Acquisition Memo');
+
+    // Unmount all share views (detaches event listeners); withdrawal happens while unmounted.
+    await act(async () => {
+      root.render(null);
+    });
+    emitEvent('river-pilot-event', {
+      kind: 'threadDeleted',
+      threadId: 'thread-unmount-secret',
+    });
+
+    // Remount with a delayed refresh: must show loading, NOT stale cached withdrawn metadata.
+    delayedRemoteList = deferred<{ shares: ArtifactShare[] }>();
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, [
+      PEER_ARTIFACT_SHARES_CAPABILITY,
+    ]);
+    let remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(remoteGroup.textContent).toContain('Loading shared links on remote-box…');
+    expect(remoteGroup.textContent).not.toContain('Private Acquisition Memo');
+    expect(remoteGroup.innerHTML).not.toContain('counsel@example.com');
+    expect(remoteGroup.querySelector('[data-share-id="share-unmount-secret"]')).toBeNull();
+
+    // Unmount again and remount with a failing refresh: error renders, stale share never reappears.
+    delayedRemoteList = null;
+    failRemoteList = true;
+    await act(async () => {
+      root.render(null);
+    });
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, [
+      PEER_ARTIFACT_SHARES_CAPABILITY,
+    ]);
+    remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(remoteGroup.textContent).toContain(
+      "Couldn't load shared links from remote-box: peer offline",
+    );
+    expect(remoteGroup.textContent).not.toContain('Private Acquisition Memo');
+    expect(remoteGroup.innerHTML).not.toContain('counsel@example.com');
+  });
+
+  it('preserves local pending_revoke and removed-provider Forget controls on private local thread updates, and re-fetches remote background refreshes interrupted by unrelated private threads', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    const localPendingRemoved = makeShare({
+      id: 'local-pending-removed',
+      host: 'host-local',
+      threadId: 'thread-local-priv',
+      title: 'Local Private Pending Revoke',
+      provider: 'removed-prov',
+      providerMissing: true,
+      state: 'pending_revoke',
+      liveSync: false,
+      url: 'https://share.example.test/l/pending',
+    });
+    const remoteA = makeShare({
+      id: 'remote-a',
+      host: 'host-remote',
+      threadId: 'thread-remote-a',
+      title: 'Alpha Share',
+      url: 'https://share.example.test/r/a',
+    });
+    const remoteB = makeShare({
+      id: 'remote-b',
+      host: 'host-remote',
+      threadId: 'thread-remote-b',
+      title: 'Beta New Share',
+      url: 'https://share.example.test/r/b',
+    });
+
+    let remoteShares: ArtifactShare[] = [remoteA];
+    let heldRefresh: ReturnType<typeof deferred<{ shares: ArtifactShare[] }>> | null = null;
+    mocks.workflow.mockImplementation(async (_tid, op, input) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') {
+        if (!input?.host) return { shares: [localPendingRemoved] };
+        if (heldRefresh) {
+          const gate = heldRefresh;
+          heldRefresh = null;
+          return gate.promise;
+        }
+        return { shares: remoteShares };
+      }
+      return {};
+    });
+
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, [
+      PEER_ARTIFACT_SHARES_CAPABILITY,
+    ]);
+
+    const localGroup = container.querySelector<HTMLElement>('[data-share-host="host-local"]')!;
+    const remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(localGroup.textContent).toContain('Local Private Pending Revoke');
+    expect(buttonByText(localGroup, 'Forget shares from removed provider')).toBeDefined();
+    expect(remoteGroup.textContent).toContain('Alpha Share');
+
+    // Renaming a local private thread emits a `thread` event with `flags: ['private']`:
+    // local pending_revoke share and Forget button MUST stay intact.
+    await act(async () => {
+      emitEvent('river-pilot-event', {
+        kind: 'thread',
+        threadId: 'thread-local-priv',
+        thread: {
+          id: 'thread-local-priv',
+          host: 'host-local',
+          flags: ['private'],
+        },
+      });
+    });
+    expect(localGroup.textContent).toContain('Local Private Pending Revoke');
+    expect(localGroup.querySelector('[data-share-id="local-pending-removed"]')).not.toBeNull();
+    expect(buttonByText(localGroup, 'Forget shares from removed provider')).toBeDefined();
+
+    // Start a remote background refresh (already loaded -> loading === false), then deliver an
+    // unrelated private-thread update: the stale refresh is dropped AND a fresh re-fetch brings B.
+    remoteShares = [remoteA, remoteB];
+    const staleRefresh = deferred<{ shares: ArtifactShare[] }>();
+    heldRefresh = staleRefresh;
+    await act(async () => {
+      emitEvent(SHARES_CHANGED_EVENT, { host: 'host-remote', shareId: 'remote-b' });
+    });
+    await act(async () => {
+      emitEvent('river-pilot-event', {
+        kind: 'thread',
+        threadId: 'thread-unrelated-private',
+        thread: { id: 'thread-unrelated-private', flags: ['private'] },
+      });
+    });
+    await act(async () => {
+      staleRefresh.resolve({ shares: [remoteA] });
+      await Promise.resolve();
+    });
+    expect(remoteGroup.textContent).toContain('Alpha Share');
+    expect(remoteGroup.textContent).toContain('Beta New Share');
+
+    // Repeated private-thread events when NO remote fetch is in flight trigger ZERO extra RPCs.
+    mocks.workflow.mockClear();
+    await act(async () => {
+      emitEvent('river-pilot-event', {
+        kind: 'thread',
+        threadId: 'thread-unrelated-private',
+        thread: { id: 'thread-unrelated-private', flags: ['private'] },
+      });
+    });
+    expect(mocks.workflow).not.toHaveBeenCalled();
+  });
+
+  it('refreshes remote providers and shares when hostEpoch increments on reconnect and shows local-update guidance when hub lacks capability', async () => {
+    setRemotePeer({ capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    mocks.workflow.mockImplementation(async (_tid, op) => {
+      if (op === 'share_providers') return { providers: [ORG_PROVIDER] };
+      if (op === 'share_list') return { shares: [] };
+      return {};
+    });
+
+    await renderWithCaps(
+      <div>
+        <ShareTrigger
+          host="host-remote"
+          threadId="thread-remote"
+          targetKind="brief"
+          targetRef="brief-reconnect"
+          title="Reconnect Brief"
+        />
+        <ActiveSharesSettings fail={vi.fn()} />
+      </div>,
+      [PEER_ARTIFACT_SHARES_CAPABILITY],
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    mocks.workflow.mockClear();
+
+    // Fast disconnect + reconnect batched inside one act bumps hostEpoch('host-remote') without unmounting.
+    await act(async () => {
+      setRemotePeer({ state: 'reconnecting', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+      setRemotePeer({ state: 'connected', capabilities: [PEER_ARTIFACT_SHARES_CAPABILITY] });
+    });
+
+    expect(
+      mocks.workflow.mock.calls.some(
+        ([, op, input]) => op === 'share_providers' && input?.host === 'host-remote',
+      ),
+    ).toBe(true);
+    expect(
+      mocks.workflow.mock.calls.some(
+        ([, op, input]) => op === 'share_list' && input?.host === 'host-remote',
+      ),
+    ).toBe(true);
+
+    // Local hub lacking `peer_artifact_shares` renders the local-update message with zero remote RPCs.
+    await act(async () => {
+      root.render(null);
+    });
+    resetArtifactSharesForTest();
+    mocks.workflow.mockClear();
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />, []);
+    const remoteGroup = container.querySelector<HTMLElement>('[data-share-host="host-remote"]')!;
+    expect(remoteGroup.textContent).toContain(
+      'Unavailable — update River Pilot on this computer to manage shared links on remote-box.',
+    );
+    expect(mocks.workflow.mock.calls.some(([, , input]) => input?.host === 'host-remote')).toBe(
+      false,
+    );
   });
 });
 

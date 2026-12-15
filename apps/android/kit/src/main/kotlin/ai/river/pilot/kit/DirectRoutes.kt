@@ -12,8 +12,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /**
- * How a phone looks up where an Iroh endpoint is now: n0's public lookup, none, or the River Pilot's own
- * server. It mirrors river-pilot-mobile-ffi's `Lookup`.
+ * How a phone looks up where an Iroh endpoint is now: n0's public lookup, none, or River Pilot's
+ * own server. It mirrors river-pilot-mobile-ffi's `Lookup`.
  */
 sealed interface Lookup {
     data object Public : Lookup
@@ -54,9 +54,9 @@ sealed interface RiverPilotAddress {
     }
 
     /**
-     * A River Pilot's Iroh endpoint, as river-pilot-mobile-ffi's `DaemonAddress` names it: its endpoint id, the
-     * relays and lookup it uses, and the addresses (`ip:port`) to try directly. None of it is
-     * secret; the endpoint id is verified in the handshake.
+     * A River Pilot's Iroh endpoint, as river-pilot-mobile-ffi's `DaemonAddress` names it: its
+     * endpoint id, the relays and lookup it uses, and the addresses (`ip:port`) to try directly.
+     * None of it is secret; the endpoint id is verified in the handshake.
      */
     data class Iroh(
         val endpointId: String,
@@ -98,9 +98,9 @@ sealed interface RiverPilotAddress {
 }
 
 /**
- * What a `wss://` welcome says of Iroh. A River Pilot that serves phones over Iroh offers its endpoint
- * there, inside the pinned TLS and after the device key's hello, so no one on the path can put
- * another in its place.
+ * What a `wss://` welcome says of Iroh. A River Pilot that serves phones over Iroh offers its
+ * endpoint there, inside the pinned TLS and after the device key's hello, so no one on the path can
+ * put another in its place.
  */
 sealed interface IrohOffer {
     /** No `iroh`: a River Pilot from before Iroh, or rolled back to one. */
@@ -161,9 +161,9 @@ class Admission(
 )
 
 /**
- * One way to reach a River Pilot and be admitted there: today's pinned `wss://`, or Iroh. `DirectLink`
- * picks the route for the address it connects to; whatever the route, the connection it returns
- * carries the same client frames to `RelayClient`.
+ * One way to reach a River Pilot and be admitted there: today's pinned `wss://`, or Iroh.
+ * `DirectLink` picks the route for the address it connects to; whatever the route, the connection
+ * it returns carries the same client frames to `RelayClient`.
  */
 interface DirectRoute {
     /**
@@ -174,11 +174,11 @@ interface DirectRoute {
     val hasConnectDeadline: Boolean
 
     /**
-     * Opens a connection to the River Pilot and says hello with this phone's key, spending `claim` when
-     * there is one. `confirm` hears the digits this phone shows while the computer asks the user to
-     * Allow it, each time a connection asks. Returns once the River Pilot welcomes the phone; throws
-     * [DirectRefusal] when it refuses, and anything else when it cannot be reached. A cancel ends
-     * the attempt and releases its connection.
+     * Opens a connection to the River Pilot and says hello with this phone's key, spending `claim`
+     * when there is one. `confirm` hears the digits this phone shows while the computer asks the
+     * user to Allow it, each time a connection asks. Returns once the River Pilot welcomes the
+     * phone; throws [DirectRefusal] when it refuses, and anything else when it cannot be reached. A
+     * cancel ends the attempt and releases its connection.
      */
     suspend fun admit(
         request: RelayRequest,

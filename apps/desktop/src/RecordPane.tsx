@@ -26,7 +26,7 @@ import { NavigationContext } from './navigation';
 import { BrowserPage, browserCall } from './BrowserPage';
 import { copyText } from './clipboard';
 import { invoke } from '@tauri-apps/api/core';
-import { fileArgs, fileHost, hostName, hostsSnapshot, isLocal } from './hosts';
+import { fileArgs, fileHost, hostName, hostsSnapshot, isLocal, useHosts } from './hosts';
 import { listen } from '@tauri-apps/api/event';
 import { openFileDialog } from './fileDialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -146,6 +146,8 @@ import type {
 import { imeKey, label as keyLabel, openPlace, pressed, resolve } from './keys';
 import riverPilotIcon from '../icon.png';
 import { useSimulatorAvailable } from './simulatorAvailable';
+
+import { PdfViewer } from './PdfViewer';
 
 const FileEditor = lazy(() => import('./FileEditor'));
 const SimulatorPane = lazy(() =>
@@ -375,7 +377,7 @@ function findOpenFileTab(
   path: string,
   cwd: string,
   host: string | null,
-): Extract<WorkspaceTab, { kind: 'file' | 'image' | 'external' }> | undefined {
+): Extract<WorkspaceTab, { kind: 'file' | 'image' | 'pdf' | 'external' }> | undefined {
   // Legacy SSH remote-qualified cwds (`box:/repo`) carry machine identity outside `host`;
   // defer them to backend `preview_document` so they can never match a local tab.
   if (!isLocalAbsolutePath(cwd)) return undefined;
@@ -383,14 +385,22 @@ function findOpenFileTab(
   if (!resolved) return undefined;
   const windows = isWindowsAbsolutePath(resolved);
   const candidateId = `file:${fileKey(cwd, resolved, host ?? undefined)}`;
-  return tabs.find((tab): tab is Extract<WorkspaceTab, { kind: 'file' | 'image' | 'external' }> => {
-    if (tab.kind !== 'file' && tab.kind !== 'image' && tab.kind !== 'external') return false;
-    if (!isLocalAbsolutePath(tab.cwd)) return false;
-    if (tab.id === candidateId) return true;
-    if ((tab.host ?? null) !== host) return false;
-    const normalizedTab = normalizeForTabMatch(tab.path, windows);
-    return normalizedTab === resolved || tab.path === resolved || tab.path === path;
-  });
+  return tabs.find(
+    (tab): tab is Extract<WorkspaceTab, { kind: 'file' | 'image' | 'pdf' | 'external' }> => {
+      if (
+        tab.kind !== 'file' &&
+        tab.kind !== 'image' &&
+        tab.kind !== 'pdf' &&
+        tab.kind !== 'external'
+      )
+        return false;
+      if (!isLocalAbsolutePath(tab.cwd)) return false;
+      if (tab.id === candidateId) return true;
+      if ((tab.host ?? null) !== host) return false;
+      const normalizedTab = normalizeForTabMatch(tab.path, windows);
+      return normalizedTab === resolved || tab.path === resolved || tab.path === path;
+    },
+  );
 }
 
 /** Reads a document preview from its host and keeps the stale-while-revalidate document cache in sync. */
@@ -1017,7 +1027,13 @@ export function RecordPane({
     | { kind: 'editor'; editor: HTMLElement }
     | { kind: 'frame'; frame: HTMLIFrameElement | null }
     | { kind: 'dom'; viewport: HTMLElement; content: HTMLElement } => {
-    if (!visible || !activeTab || activeTab.kind === 'browser' || activeTab.kind === 'image')
+    if (
+      !visible ||
+      !activeTab ||
+      activeTab.kind === 'browser' ||
+      activeTab.kind === 'image' ||
+      activeTab.kind === 'pdf'
+    )
       return { kind: 'none' };
     const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
     if (!panel) return { kind: 'none' };
@@ -1564,6 +1580,7 @@ export function RecordPane({
         (/\.(md|markdown|html?)$/i.test(activeTab.path) || Boolean(activeTab.alternateHost)))),
   );
   const sharedClient = useContext(SharedClient);
+  const hostsState = useHosts();
   const activeThreadFileHost = thread ? (fileHost(thread) ?? null) : null;
   const fileTabHost = (tab: Extract<WorkspaceTab, { kind: 'file' }>) =>
     tab.host ? (fileHost({ host: tab.host }) ?? null) : null;
@@ -1579,7 +1596,13 @@ export function RecordPane({
       const tabHost = fileTabHost(tab);
       const sameHost = Boolean(thread) && tabHost === activeThreadFileHost;
       return (tabHost === null || sameHost) &&
-        artifactShares.canShareArtifact(tabHost ?? undefined, sameHost ? thread : undefined)
+        artifactShares.canShareArtifact(
+          tabHost ?? undefined,
+          sameHost ? thread : undefined,
+          false,
+          capabilities,
+          hostsState,
+        )
         ? artifactShares.shareTargetKey('file', tab.path, tab.cwd)
         : undefined;
     }
@@ -1601,6 +1624,8 @@ export function RecordPane({
       isBrief ? (doc.host ?? owner?.host) : owner?.host,
       owner,
       true,
+      capabilities,
+      hostsState,
     )
       ? artifactShares.shareTargetKey(doc.kind, doc.id)
       : undefined;
@@ -1901,6 +1926,25 @@ export function RecordPane({
               ...counts,
               [nextTab.id]: (counts[nextTab.id] ?? 0) + 1,
             }));
+            return;
+          }
+          if (existing.kind === 'pdf') {
+            const nextRevision = nextTab.kind === 'pdf' ? nextTab.revision : undefined;
+            const changed =
+              Boolean(nextRevision) &&
+              Boolean(existing.revision) &&
+              existing.revision !== nextRevision;
+            if (!failedTabs.current.has(existing.id) && !changed) {
+              if (!existing.revision && nextRevision) {
+                change((state) => openTab(state, nextTab), true);
+              }
+              return;
+            }
+            setReopenNonce((counts) => ({
+              ...counts,
+              [nextTab.id]: (counts[nextTab.id] ?? 0) + 1,
+            }));
+            change((state) => openTab(state, nextTab), true);
             return;
           }
           if (existing.kind === 'image') {
@@ -2398,17 +2442,29 @@ export function RecordPane({
     (preview: FilePreview, document: string, request: number) => {
       if (!thread) return;
       const location = fileReference(document)?.location;
+      const nextTab = fileTab(
+        preview,
+        workspacePath(thread),
+        location && { ...location, request: nextLocationRequest() },
+        fileArgs(workspacePath(thread), thread).host ?? null,
+      );
+      if (nextTab.kind === 'pdf') {
+        const existing = latestWorkspace.current.tabs.find((item) => item.id === nextTab.id);
+        const changed =
+          existing?.kind === 'pdf' &&
+          Boolean(existing.revision) &&
+          Boolean(nextTab.revision) &&
+          existing.revision !== nextTab.revision;
+        if (changed || failedTabs.current.has(nextTab.id)) {
+          setReopenNonce((counts) => ({
+            ...counts,
+            [nextTab.id]: (counts[nextTab.id] ?? 0) + 1,
+          }));
+        }
+      }
       change(
         (state) => ({
-          ...openTab(
-            state,
-            fileTab(
-              preview,
-              workspacePath(thread),
-              location && { ...location, request: nextLocationRequest() },
-              fileArgs(workspacePath(thread), thread).host ?? null,
-            ),
-          ),
+          ...openTab(state, nextTab),
           document,
         }),
         false,
@@ -2492,7 +2548,12 @@ export function RecordPane({
     return FILE_ICON;
   };
   const tabSubtitleFor = (tab: WorkspaceTab): string => {
-    if (tab.kind === 'file' || tab.kind === 'image' || tab.kind === 'external') {
+    if (
+      tab.kind === 'file' ||
+      tab.kind === 'image' ||
+      tab.kind === 'pdf' ||
+      tab.kind === 'external'
+    ) {
       const prefix = tab.cwd.endsWith('/') ? tab.cwd : `${tab.cwd}/`;
       return tab.path.startsWith(prefix) ? tab.path.slice(prefix.length) : tab.path;
     }
@@ -2676,7 +2737,10 @@ export function RecordPane({
   };
   const findShortcut = keyLabel(config, 'find_in_chat');
   const canFindInPane = Boolean(
-    activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image',
+    activeTab &&
+    activeTab.kind !== 'browser' &&
+    activeTab.kind !== 'image' &&
+    activeTab.kind !== 'pdf',
   );
   const stripOverflowActions: MenuAction[] = [
     {
@@ -3295,7 +3359,7 @@ export function RecordPane({
           {tabs.map((tab) => {
             const inlineBriefId = tab.kind === 'briefs' ? tab.briefId : undefined;
             const tabFileSameHost =
-              tab.kind === 'file' &&
+              (tab.kind === 'file' || tab.kind === 'pdf') &&
               Boolean(thread) &&
               (tab.host ? (fileHost({ host: tab.host }) ?? null) : null) === activeThreadFileHost;
             const planEntry =
@@ -3791,6 +3855,17 @@ export function RecordPane({
                     variant="document"
                   />
                 )}
+                {tab.kind === 'pdf' && (
+                  <PdfViewer
+                    key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
+                    path={tab.path}
+                    cwd={tab.cwd}
+                    host={tab.host}
+                    threadId={tabFileSameHost ? thread?.id : undefined}
+                    errorChanged={(failed) => tabErrorChanged(tab.id, failed)}
+                    fail={fail}
+                  />
+                )}
                 {tab.kind === 'external' && (
                   <div className="file-unavailable">
                     <p>
@@ -3798,7 +3873,9 @@ export function RecordPane({
                         ? 'This file isn’t a text document.'
                         : /\.html?$/i.test(tab.path)
                           ? 'This page is too large to show here.'
-                          : 'This file is too large for the editor (2 MiB limit).'}
+                          : /\.pdf$/i.test(tab.path)
+                            ? 'This PDF is too large to show here (64 MiB limit).'
+                            : 'This file is too large for the editor (2 MiB limit).'}
                     </p>
                     <p className="muted">{tab.path}</p>
                     <div className="actions">
@@ -3890,7 +3967,11 @@ export function RecordPane({
             handle={chatFind}
             label="Find in document"
             active={
-              visible && !!activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image'
+              visible &&
+              !!activeTab &&
+              activeTab.kind !== 'browser' &&
+              activeTab.kind !== 'image' &&
+              activeTab.kind !== 'pdf'
             }
             overSheet={inSheet}
             targetKey={`${workspace.active}:${activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : ''}:${findTargetRevision}`}
@@ -3933,6 +4014,7 @@ export function RecordPane({
               <ContextMenu ref={tabMenuRef} x={tabMenu.x} y={tabMenu.y} className="editor-tab-menu">
                 {(menuTab.kind === 'file' ||
                   menuTab.kind === 'image' ||
+                  menuTab.kind === 'pdf' ||
                   menuTab.kind === 'external' ||
                   menuTab.kind === 'plan') && (
                   <button
@@ -3947,6 +4029,7 @@ export function RecordPane({
                       if (
                         menuTab.kind === 'file' ||
                         menuTab.kind === 'image' ||
+                        menuTab.kind === 'pdf' ||
                         menuTab.kind === 'external'
                       )
                         void copyText(menuTab.path).catch(fail);

@@ -179,6 +179,7 @@ export const WORKSPACE_TAB_KINDS = [
   'new-plan',
   'external',
   'image',
+  'pdf',
   'file',
   'reader',
 ] as const;
@@ -227,6 +228,7 @@ type WorkspaceTabBody =
       reason: 'binary' | 'too_large';
     }
   | { id: string; kind: 'image'; path: string; cwd: string; host: string | null }
+  | { id: string; kind: 'pdf'; path: string; cwd: string; host: string | null; revision?: string }
   /** A web page; `url` is empty until the tab is given an address. See `BrowserPage`. */
   | { id: string; kind: 'browser'; url: string; title?: string }
   | {
@@ -273,7 +275,9 @@ void onlyKindsListed;
 
 /** Tabs that hold a document, as opposed to one of the pane's built-in views. */
 export function isDocumentTab(tab: WorkspaceTab): boolean {
-  return ['plan', 'new-plan', 'external', 'image', 'file', 'browser', 'reader'].includes(tab.kind);
+  return ['plan', 'new-plan', 'external', 'image', 'pdf', 'file', 'browser', 'reader'].includes(
+    tab.kind,
+  );
 }
 
 /** Whether `p` is a Windows absolute filesystem path (`C:\...`, `C:/...`, or UNC `\\...` / `//server/share`). */
@@ -313,7 +317,8 @@ export function documentBasename(path: string, cwd: string): string {
  * absent for a view or plan tab and for a file on another host or remote workspace.
  */
 export function localFilePath(tab: WorkspaceTab): string | undefined {
-  if (tab.kind !== 'file' && tab.kind !== 'image' && tab.kind !== 'external') return undefined;
+  if (tab.kind !== 'file' && tab.kind !== 'image' && tab.kind !== 'pdf' && tab.kind !== 'external')
+    return undefined;
   return tab.host === null && isLocalAbsolutePath(tab.cwd) && isLocalAbsolutePath(tab.path)
     ? tab.path
     : undefined;
@@ -342,6 +347,15 @@ export function fileTab(
   if (preview.kind === 'text')
     return { id, kind: 'file', path, cwd, host, location, alternateHost };
   if (preview.kind === 'image') return { id, kind: 'image', path, cwd, host };
+  if (preview.kind === 'pdf')
+    return {
+      id,
+      kind: 'pdf',
+      path,
+      cwd,
+      host,
+      ...(preview.revision ? { revision: preview.revision } : {}),
+    };
   return { id, kind: 'external', path, cwd, host, reason: preview.kind };
 }
 

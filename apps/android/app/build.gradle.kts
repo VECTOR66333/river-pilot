@@ -1,4 +1,5 @@
 import groovy.json.JsonOutput
+import java.time.Duration
 import javax.inject.Inject
 import javax.xml.parsers.DocumentBuilderFactory
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
@@ -134,6 +135,7 @@ val coverageEnabled = providers.gradleProperty("coverage").isPresent
 
 tasks.withType<Test>().configureEach {
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    timeout.set(Duration.ofMinutes(10))
     extensions.configure<JacocoTaskExtension> {
         isEnabled = coverageEnabled
         isIncludeNoLocationClasses = true

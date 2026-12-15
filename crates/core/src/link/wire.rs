@@ -333,6 +333,12 @@ pub const PHONE_ATTACHMENT_PREVIEW: &str = "phone_attachment_preview";
 /// total) for streaming video playback across local, peer, and phone sessions.
 pub const MEDIA_SLICE: &str = "media_slice";
 
+/// A daemon capability: it serves `Request::ReadPdfSlice`, returning bounded
+/// magic-byte-verified PDF slices (`<= 2 MiB` per slice, `<= 64 MiB` total)
+/// for in-app PDF viewing across local and linked peer hosts. Came after
+/// `HOME_PATHS`.
+pub const PDF_SLICE: &str = "pdf_slice";
+
 /// A daemon capability: its `models` workflow takes `refresh: true` and
 /// lists every provider again instead of answering from its cache.
 pub const REFRESH_MODELS: &str = "refresh_models";

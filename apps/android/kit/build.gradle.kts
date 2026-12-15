@@ -1,3 +1,4 @@
+import java.time.Duration
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
@@ -191,6 +192,7 @@ val coverageEnabled = providers.gradleProperty("coverage").isPresent
 
 tasks.test {
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    timeout.set(Duration.ofMinutes(10))
     extensions.configure<JacocoTaskExtension> {
         isEnabled = coverageEnabled
     }

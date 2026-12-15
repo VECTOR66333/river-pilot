@@ -531,58 +531,65 @@ class IrohTest {
         FakeDial().also { it.events.trySend(Result.success(DialEvent.Welcomed(session, welcome))) }
 
     @Test
-    fun pairingAnotherRiverPilotCancellingAndForgettingWhileOnIrohEachChangeTheConnection() = runTest {
-        val first = FakeSession()
-        client.dials.add(welcomedOn(first))
-        // Were a fresh connect to race, it would keep the session it raced.
-        repeat(3) { client.races.add(FakeRace().also { it.outcome.complete(RaceOutcome.Kept) }) }
-        val (direct, _) = linked(paired)
-        val other = "b".repeat(64)
-        running(direct) { relay ->
-            relay.start()
-            runCurrent()
-            assertEquals(ConnectionState.Open, relay.states().last())
+    fun pairingAnotherRiverPilotCancellingAndForgettingWhileOnIrohEachChangeTheConnection() =
+        runTest {
+            val first = FakeSession()
+            client.dials.add(welcomedOn(first))
+            // Were a fresh connect to race, it would keep the session it raced.
+            repeat(3) {
+                client.races.add(FakeRace().also { it.outcome.complete(RaceOutcome.Kept) })
+            }
+            val (direct, _) = linked(paired)
+            val other = "b".repeat(64)
+            running(direct) { relay ->
+                relay.start()
+                runCurrent()
+                assertEquals(ConnectionState.Open, relay.states().last())
 
-            // The user pairs another River Pilot, as the app does: the session to the one paired
-            // before ends, and the new one is dialled with its code.
-            val pairing = FakeDial().also { client.dials.add(it) }
-            direct.pair(
-                PairingLink(
-                    hints.copy(endpointId = other),
-                    ByteArray(32) { 6 }.base64Url(),
-                    "h2",
-                    "Bob's Mac",
-                ),
-                "Pixel",
-            )
-            relay.reconnectNow(fresh = true)
-            runCurrent()
-            assertTrue(client.resumes.isEmpty(), "no race to keep the other River Pilot's session")
-            assertEquals(1, first.closes, "its session ends")
-            assertEquals(other, client.connects.last().first.endpointId)
-            assertTrue(client.connects.last().second != null, "with the code")
+                // The user pairs another River Pilot, as the app does: the session to the one
+                // paired before ends, and the new one is dialled with its code.
+                val pairing = FakeDial().also { client.dials.add(it) }
+                direct.pair(
+                    PairingLink(
+                        hints.copy(endpointId = other),
+                        ByteArray(32) { 6 }.base64Url(),
+                        "h2",
+                        "Bob's Mac",
+                    ),
+                    "Pixel",
+                )
+                relay.reconnectNow(fresh = true)
+                runCurrent()
+                assertTrue(
+                    client.resumes.isEmpty(),
+                    "no race to keep the other River Pilot's session",
+                )
+                assertEquals(1, first.closes, "its session ends")
+                assertEquals(other, client.connects.last().first.endpointId)
+                assertTrue(client.connects.last().second != null, "with the code")
 
-            // Cancel: the new River Pilot's dial ends (4007), and the one paired before is dialled again.
-            val again = FakeSession()
-            client.dials.add(welcomedOn(again))
-            direct.cancelPairing()
-            relay.reconnectNow(fresh = true)
-            runCurrent()
-            assertEquals(1, pairing.cancels)
-            assertEquals(endpointId, client.connects.last().first.endpointId)
-            assertNull(client.connects.last().second)
-            assertEquals(ConnectionState.Open, relay.states().last())
+                // Cancel: the new River Pilot's dial ends (4007), and the one paired before is
+                // dialled again.
+                val again = FakeSession()
+                client.dials.add(welcomedOn(again))
+                direct.cancelPairing()
+                relay.reconnectNow(fresh = true)
+                runCurrent()
+                assertEquals(1, pairing.cancels)
+                assertEquals(endpointId, client.connects.last().first.endpointId)
+                assertNull(client.connects.last().second)
+                assertEquals(ConnectionState.Open, relay.states().last())
 
-            // Forget: its session ends, and nothing is dialled.
-            direct.forget()
-            relay.reconnectNow(fresh = true)
-            runCurrent()
-            assertTrue(client.resumes.isEmpty())
-            assertEquals(1, again.closes, "its session ends")
-            assertEquals(3, client.connects.size)
-            assertIs<ConnectionState.Offline>(relay.states().last())
+                // Forget: its session ends, and nothing is dialled.
+                direct.forget()
+                relay.reconnectNow(fresh = true)
+                runCurrent()
+                assertTrue(client.resumes.isEmpty())
+                assertEquals(1, again.closes, "its session ends")
+                assertEquals(3, client.connects.size)
+                assertIs<ConnectionState.Offline>(relay.states().last())
+            }
         }
-    }
 
     @Test
     fun anIrohWelcomesWssDetailsAreTakenOnlyWhenTheyAreAPinnedWssAddress() = runTest {
@@ -593,7 +600,8 @@ class IrohTest {
             )) {
             val route = IrohRoute(hints, { client }) {}
             client.dials.add(welcomedOn(FakeSession(), welcome.copy(wss = wss)))
-            val admission = route.admit(RelayRequest("wss://river-pilot.invalid/client", 1_000), null) {}
+            val admission =
+                route.admit(RelayRequest("wss://river-pilot.invalid/client", 1_000), null) {}
             assertNull(admission.pairing.pinned, "$wss")
             admission.connection.close()
         }
@@ -624,7 +632,10 @@ class IrohTest {
         val admission =
             IrohRoute(hints, { client }) {}
                 .admit(RelayRequest("wss://river-pilot.invalid/client", 1_000), null) {}
-        assertEquals(RiverPilotAddress.Pinned(rollback.url, rollback.pin), admission.pairing.fallback)
+        assertEquals(
+            RiverPilotAddress.Pinned(rollback.url, rollback.pin),
+            admission.pairing.fallback,
+        )
         assertNull(admission.pairing.pinned, "served only after a rollback, not now")
         admission.connection.close()
     }
@@ -757,8 +768,9 @@ class IrohTest {
             endpointAfter(moved, other, none),
             "another River Pilot",
         )
-        // Paired with another River Pilot through a link from before Iroh: the old key goes, and each
-        // River Pilot's endpoint has a key of its own (its slot), so none is reused for another.
+        // Paired with another River Pilot through a link from before Iroh: the old key goes,
+        // and each River Pilot's endpoint has a key of its own (its slot), so none is reused
+        // for another.
         val v1Other =
             DirectPairing("wss://bob-mac.example:8722/client", pin, "h2", "Bob's Mac", "d9")
         assertEquals(
@@ -970,7 +982,9 @@ class IrohTest {
             race.outcome.completeExceptionally(PhoneException.Unreachable("no path"))
             runCurrent()
             assertEquals(
-                listOf<ConnectionState>(ConnectionState.Offline("Can’t reach River Pilot: no path.")),
+                listOf<ConnectionState>(
+                    ConnectionState.Offline("Can’t reach River Pilot: no path.")
+                ),
                 relay.states(),
             )
             assertEquals(1, race.closes)
@@ -1248,7 +1262,8 @@ class IrohTest {
                 assertEquals(listOf("https://use1-1.relay.example/"), dialled.relays)
                 assertEquals(listOf("100.101.102.105:7842"), dialled.addrs)
 
-                // A legitimately empty list still clears relays when the River Pilot turns relays off.
+                // A legitimately empty list still clears relays when the River Pilot turns
+                // relays off.
                 val second = FakeSession()
                 client.dials.add(welcomedOn(second))
                 advanceTimeBy(timing.maxBackoff)

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, useMemo, useState, useSyncExternalStore } from 'react';
+import { act, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -38,6 +38,19 @@ vi.mock('../src/planStore', () => ({
   usePlans: () => ({ plan: () => ({ error: '', offline: false }), retry: () => {} }),
 }));
 const mockFileErrorCallbacks = new Map<string, (failed: boolean) => void>();
+const mockPdfMounts = new Map<string, number>();
+const mockPdfThreadIds = new Map<string, string | undefined>();
+
+vi.mock('../src/PdfViewer', () => {
+  const MockPdfViewer = ({ path, threadId }: { path: string; threadId?: string }) => {
+    mockPdfThreadIds.set(path, threadId);
+    useEffect(() => {
+      mockPdfMounts.set(path, (mockPdfMounts.get(path) ?? 0) + 1);
+    }, [path]);
+    return <div data-testid="mock-pdf-viewer" data-path={path} data-thread-id={threadId ?? ''} />;
+  };
+  return { PdfViewer: MockPdfViewer, default: MockPdfViewer };
+});
 
 vi.mock('../src/FileEditor', () => ({
   default: ({
@@ -1575,5 +1588,70 @@ describe('remote-host file link opening, error reporting, and zero-jump loading'
         .querySelector('.workspace-panel:not([hidden]) [data-testid="mock-file-editor"]')
         ?.getAttribute('data-path'),
     ).toBe(symlinkTarget);
+  });
+
+  it('passes threadId to same-host PDF tabs and reloads only when PDF revision changes', async () => {
+    mockPdfMounts.clear();
+    mockPdfThreadIds.clear();
+    const pdfPath = '/home/dev/notes/spec.pdf';
+    let currentRevision = '1000:10:0:1:1';
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'preview_document') {
+        return { kind: 'pdf', path: pdfPath, revision: currentRevision } satisfies FilePreview;
+      }
+      return {};
+    });
+
+    const history = createNavigation(
+      { thread: remoteThread.id, document: instructionsTab },
+      sessionStorage,
+    );
+    await act(async () => root.render(<Harness history={history} />));
+
+    // Open PDF from same-host thread -> receives owning threadId.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(OPEN_WORKSPACE_DOCUMENT, {
+          detail: {
+            document: pdfPath,
+            threadId: remoteThread.id,
+          } satisfies WorkspaceDocumentRequest,
+        }),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-testid="mock-pdf-viewer"]')).not.toBeNull(),
+    );
+    expect(mockPdfThreadIds.get(pdfPath)).toBe(remoteThread.id);
+    const mountsAfterFirstOpen = mockPdfMounts.get(pdfPath)!;
+
+    // Reopening with the same revision must NOT remount the PDF viewer.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(OPEN_WORKSPACE_DOCUMENT, {
+          detail: {
+            document: pdfPath,
+            threadId: remoteThread.id,
+          } satisfies WorkspaceDocumentRequest,
+        }),
+      );
+    });
+    expect(mockPdfMounts.get(pdfPath)).toBe(mountsAfterFirstOpen);
+
+    // Reopening after the PDF changes on disk (new revision) MUST remount to reload.
+    currentRevision = '2048:20:0:1:2';
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(OPEN_WORKSPACE_DOCUMENT, {
+          detail: {
+            document: pdfPath,
+            threadId: remoteThread.id,
+          } satisfies WorkspaceDocumentRequest,
+        }),
+      );
+    });
+    await vi.waitFor(() =>
+      expect(mockPdfMounts.get(pdfPath)).toBeGreaterThan(mountsAfterFirstOpen),
+    );
   });
 });

@@ -141,7 +141,8 @@ class PendingRemovalsTest {
         runCurrent()
         assertEquals(1, client.connects.size)
 
-        // The next launch: a key-only dial, then `unpair`, then the River Pilot closes it as removed.
+        // The next launch: a key-only dial, then `unpair`, then the River Pilot closes it
+        // as removed.
         val session = FakeSession()
         client.dials.add(
             FakeDial().also {
@@ -357,7 +358,8 @@ class PendingRemovalsTest {
                 DirectLink.Event.Removed(
                     adaPairing.copy(
                         iroh = null,
-                        pinned = RiverPilotAddress.Pinned("wss://a.example:8722/client", ByteArray(32)),
+                        pinned =
+                            RiverPilotAddress.Pinned("wss://a.example:8722/client", ByteArray(32)),
                     )
                 ),
                 null,
@@ -380,7 +382,10 @@ class PendingRemovalsTest {
                 "A",
                 "d",
             )
-        assertTrue(pinned("h-1", 1).sameRiverPilotAs(pinned("h-2", 1)), "the same certificate's pin")
+        assertTrue(
+            pinned("h-1", 1).sameRiverPilotAs(pinned("h-2", 1)),
+            "the same certificate's pin",
+        )
         assertFalse(pinned("h-1", 1).sameRiverPilotAs(pinned("h-2", 2)))
         val v1 =
             PairingLink(

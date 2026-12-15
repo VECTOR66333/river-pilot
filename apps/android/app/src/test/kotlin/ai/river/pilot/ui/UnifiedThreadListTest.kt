@@ -1313,7 +1313,8 @@ class UnifiedThreadListTest {
         // Initial connect or explicit Retry (retrying == false) shows Connecting with busy spinner.
         val freshStatuses =
             mapOf(
-                macId to PairingConnectionStatus(state = ConnectionState.Connecting, retrying = false),
+                macId to
+                    PairingConnectionStatus(state = ConnectionState.Connecting, retrying = false),
                 vmId to PairingConnectionStatus(state = ConnectionState.Open),
             )
         val freshBanner =
@@ -1381,7 +1382,7 @@ class UnifiedThreadListTest {
                         state = ConnectionState.Connecting,
                         lastFailure = ConnectionFailure("unreachable", 150L),
                         retrying = true,
-                    ),
+                    )
             )
         val hubConns = mapOf(macId to ConnectionState.Connecting)
 
@@ -1433,7 +1434,11 @@ class UnifiedThreadListTest {
 
         // When the hub starts a fresh connect / explicit retry (retrying == false), proxied
         // computers reflect Connecting again.
-        val hubFresh = mapOf(macId to PairingConnectionStatus(state = ConnectionState.Connecting, retrying = false))
+        val hubFresh =
+            mapOf(
+                macId to
+                    PairingConnectionStatus(state = ConnectionState.Connecting, retrying = false)
+            )
         val freshMultiBanner =
             resolveSyncBannerState(
                 hosts = listOf(offlineHub, offlineProxiedVm),
@@ -1443,7 +1448,10 @@ class UnifiedThreadListTest {
                 hasRows = true,
                 emptyState = ThreadListEmptyState.Empty,
             )
-        assertEquals(SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, null, 2), freshMultiBanner)
+        assertEquals(
+            SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, null, 2),
+            freshMultiBanner,
+        )
         assertEquals(true, freshMultiBanner?.isBusy)
         assertEquals(
             ThreadListEmptyState.Connecting,

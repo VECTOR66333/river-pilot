@@ -1,8 +1,8 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.kit.Attention
-import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WarpSection

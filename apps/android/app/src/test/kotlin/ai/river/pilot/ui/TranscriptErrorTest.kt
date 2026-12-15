@@ -43,7 +43,9 @@ class TranscriptErrorTest {
     @Test
     fun longPressCopiesACompleteErrorWithoutReadingTheHost() {
         compose.setContent {
-            RiverPilotTheme { TranscriptError(error) { throw AssertionError("Unexpected host read") } }
+            RiverPilotTheme {
+                TranscriptError(error) { throw AssertionError("Unexpected host read") }
+            }
         }
         compose.onNodeWithText("This turn stopped with an error.").assertIsDisplayed()
         compose.onNodeWithText(error.text, useUnmergedTree = true).assertDoesNotExist()

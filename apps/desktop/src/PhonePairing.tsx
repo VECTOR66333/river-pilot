@@ -8,6 +8,8 @@ import {
 } from 'react';
 import { backend } from './api';
 import { copyText } from './clipboard';
+import { claimEscape } from './hooks';
+import { imeKey } from './keys';
 import { PLATFORMS } from './phoneText';
 import type { PhoneAttempt, PhoneOfferState, PhonePairing } from './types';
 
@@ -78,13 +80,14 @@ export function PairPhone({
   fail(error: unknown): void;
 }) {
   const [session, setSession] = useState<Session>();
+  const [expanded, setExpanded] = useState(false);
   // The session that may still change what shows, and its code while that
   // code is still open, which closing, unmounting or the window going away
   // cancels. Replies for any other session are stale.
   const current = useRef<{ id: number; offer?: string }>(undefined);
   const sessions = useRef(0);
   const trigger = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const restore = useRef(false);
   const report = useRef(fail);
@@ -251,6 +254,8 @@ export function PairPhone({
   }, [phase, fallback]);
 
   const start = () => {
+    const previous = current.current;
+    if (previous?.offer) cancel(previous.offer);
     const id = ++sessions.current;
     current.current = { id };
     setSession({ id });
@@ -272,11 +277,13 @@ export function PairPhone({
         if (current.current?.id !== id) return;
         current.current = undefined;
         restore.current = true;
+        setExpanded(false);
         setSession(undefined);
         report.current(error);
       });
   };
   const pair = () => {
+    setExpanded(false);
     start();
   };
   const again = () => {
@@ -288,6 +295,7 @@ export function PairPhone({
     current.current = undefined;
     if (open?.offer) cancel(open.offer);
     restore.current = true;
+    setExpanded(false);
     setSession(undefined);
   };
   const copy = () => {
@@ -360,6 +368,8 @@ export function PairPhone({
     answer('deny');
   };
 
+  const showingQr = !!session?.secret && !session.waiting && !session.outcome && !session.up;
+
   return (
     <>
       <p>
@@ -374,26 +384,146 @@ export function PairPhone({
         </button>
       </p>
       {session && (
-        <div
-          ref={panel}
-          className="phone-pairing"
-          role="group"
-          aria-labelledby="phone-pairing-heading"
+        <PhonePairingDialog
+          dialogRef={panel}
+          headingRef={heading}
+          title={session.waiting && !session.outcome ? 'Allow this phone?' : 'Pair a phone'}
+          expanded={showingQr && expanded}
+          onClose={close}
         >
-          <h4 id="phone-pairing-heading" ref={heading} tabIndex={-1}>
-            {session.waiting && !session.outcome ? 'Allow this phone?' : 'Pair a phone'}
-          </h4>
           <PairingBody
             session={session}
+            expanded={expanded}
+            onToggleExpand={() => setExpanded((now) => !now)}
             onCopy={copy}
             onNew={again}
             onClose={close}
             onAllow={allow}
             onDeny={deny}
           />
-        </div>
+        </PhonePairingDialog>
       )}
     </>
+  );
+}
+
+/**
+ * Modal popup shell for pairing a phone: opens over Settings in the top layer
+ * with a centered heading, top-right close button, backdrop dismissal, and
+ * capture-phase Escape handling so Escape closes only this popup and leaves
+ * Settings open.
+ */
+export function PhonePairingDialog({
+  dialogRef,
+  headingRef,
+  title,
+  expanded = false,
+  onClose,
+  children,
+}: {
+  dialogRef: RefObject<HTMLDialogElement | null>;
+  headingRef: RefObject<HTMLHeadingElement | null>;
+  title: string;
+  expanded?: boolean;
+  onClose(): void;
+  children: ReactNode;
+}) {
+  const latestClose = useRef(onClose);
+  useEffect(() => {
+    latestClose.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    // Escape belongs to the pairing popup while open: run in capture phase
+    // before Settings' bubbling Escape listener.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !imeKey(event) && claimEscape(event)) latestClose.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  // Open in layout phase before the parent's focus effect focuses the heading,
+  // so showModal() cannot steal focus onto the top-right close button.
+  useLayoutEffect(() => {
+    const element = dialogRef.current;
+    if (!element) return;
+    if (typeof element.showModal === 'function' && !element.open) element.showModal();
+    else element.setAttribute('open', '');
+    return () => {
+      if (typeof element.close === 'function' && element.open) element.close();
+      else element.removeAttribute('open');
+    };
+  }, [dialogRef]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={`modal phone-pairing${expanded ? ' phone-pairing-expanded' : ''}`}
+      aria-labelledby="phone-pairing-heading"
+      onCancel={(event) => event.preventDefault()}
+      onClick={(event) => {
+        // A click on the dimmed backdrop outside the popup card closes it.
+        if (event.target === event.currentTarget) latestClose.current();
+      }}
+    >
+      <div className="phone-pairing-sheet">
+        <button type="button" className="phone-pairing-close" aria-label="Close" onClick={onClose}>
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" />
+          </svg>
+        </button>
+        <div className="phone-pairing-content">
+          <h2 id="phone-pairing-heading" ref={headingRef} tabIndex={-1}>
+            {title}
+          </h2>
+          {children}
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+/** Framed QR code card with bottom-right expand/shrink icon control. */
+export function PhonePairingQrCard({
+  svg,
+  expanded,
+  onToggleExpand,
+}: {
+  svg: string;
+  expanded: boolean;
+  onToggleExpand(): void;
+}) {
+  const size = expanded ? 280 : 216;
+  return (
+    <div className="phone-pairing-qr-card">
+      <img
+        alt="Pairing code: scan it with the River Pilot app"
+        src={`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`}
+        width={size}
+        height={size}
+      />
+      <div className="phone-pairing-qr-tools">
+        <button
+          type="button"
+          className="phone-pairing-icon-btn"
+          aria-label="Enlarge pairing code"
+          aria-pressed={expanded}
+          title={expanded ? 'Shrink code' : 'Enlarge code'}
+          onClick={onToggleExpand}
+        >
+          {expanded ? (
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 2.5V6H2.5M10 13.5V10h3.5M10 2.5V6h3.5M6 13.5V10H2.5" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 6V2.5H6M13.5 10v3.5H10M10 2.5h3.5V6M6 13.5H2.5V10" />
+            </svg>
+          )}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -448,6 +578,8 @@ export function OutcomeText({ outcome }: { outcome: Outcome }): ReactNode {
 
 function PairingBody({
   session,
+  expanded,
+  onToggleExpand,
   onCopy,
   onNew,
   onClose,
@@ -455,6 +587,8 @@ function PairingBody({
   onDeny,
 }: {
   session: Session;
+  expanded: boolean;
+  onToggleExpand(): void;
   onCopy(): void;
   onNew(): void;
   onClose(): void;
@@ -464,21 +598,25 @@ function PairingBody({
   const { outcome, secret, waiting } = session;
   if (outcome)
     return (
-      <>
+      <div className="phone-pairing-state">
         <p role="status" className={`phone-outcome phone-outcome-${outcome.kind}`}>
           <OutcomeText outcome={outcome} />
         </p>
-        <div className="row">
+        <div className="phone-pairing-actions">
           {outcome.kind !== 'paired' && (
             <button type="button" onClick={onNew}>
               New code
             </button>
           )}
-          <button type="button" onClick={onClose}>
+          <button
+            type="button"
+            className={outcome.kind === 'paired' ? 'primary' : undefined}
+            onClick={onClose}
+          >
             {outcome.kind === 'paired' ? 'Done' : 'Close'}
           </button>
         </div>
-      </>
+      </div>
     );
   if (waiting)
     return (
@@ -495,7 +633,7 @@ function PairingBody({
             The phone reconnected, so its digits changed. Check them again.
           </p>
         )}
-        <div className="row">
+        <div className="phone-pairing-actions">
           <button type="button" disabled={!!session.answering} onClick={onDeny}>
             {session.answering === 'deny' ? 'Denying…' : 'Deny'}
           </button>
@@ -512,31 +650,33 @@ function PairingBody({
     );
   if (session.up)
     return (
-      <>
+      <div className="phone-pairing-state">
         <p role="status">This code’s 10 minutes are up…</p>
-        <button type="button" onClick={onClose}>
-          Close
-        </button>
-      </>
+        <div className="phone-pairing-actions">
+          <button type="button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
     );
   if (!secret)
     return (
-      <>
-        <p role="status">Making a code…</p>
-        <button type="button" onClick={onClose}>
-          Cancel
-        </button>
-      </>
+      <div className="phone-pairing-state">
+        <div className="phone-pairing-loading">
+          <span className="add-provider-spinner" aria-hidden="true" />
+          <p role="status">Making a code…</p>
+        </div>
+        <div className="phone-pairing-actions">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </div>
     );
   const left = session.remaining;
   return (
     <>
-      <img
-        alt="Pairing code: scan it with the River Pilot app"
-        src={`data:image/svg+xml;utf8,${encodeURIComponent(secret.svg)}`}
-        width={264}
-        height={264}
-      />
+      <PhonePairingQrCard svg={secret.svg} expanded={expanded} onToggleExpand={onToggleExpand} />
       <p className="phone-once">
         <strong>Works once, for 10 minutes</strong>
         {left !== undefined && (
@@ -546,15 +686,17 @@ function PairingBody({
           </span>
         )}
       </p>
-      <p>
+      <p className="phone-pairing-hint muted">
         Scan this with your phone’s camera or the River Pilot app, or open the link on the phone.
         Treat it like a password: this computer then asks you to allow the phone.
       </p>
-      <label>
-        <span>Pairing link</span>
-        <input aria-label="Pairing link" readOnly value={secret.link} />
-      </label>
-      <div className="row">
+      <div className="phone-pairing-link">
+        <input
+          aria-label="Pairing link"
+          readOnly
+          value={secret.link}
+          onFocus={(event) => event.currentTarget.select()}
+        />
         <button type="button" disabled={session.copy === 'copying'} onClick={onCopy}>
           {session.copy === 'copying'
             ? 'Copying…'
@@ -562,6 +704,8 @@ function PairingBody({
               ? 'Copied'
               : 'Copy link'}
         </button>
+      </div>
+      <div className="phone-pairing-actions">
         <button type="button" onClick={onClose}>
           Cancel
         </button>

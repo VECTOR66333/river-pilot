@@ -73,7 +73,9 @@ class MoveTest {
     /** The same, with the pin each was dialled with. */
     private val pinnedDialled = mutableListOf<RiverPilotAddress.Pinned>()
 
-    /** The `wss://` path a build of this River Pilot from before Iroh would serve after a rollback. */
+    /**
+     * The `wss://` path a build of this River Pilot from before Iroh would serve after a rollback.
+     */
     private val rollbackPath =
         RiverPilotAddress.Pinned("wss://ada-mac.tail0123.ts.net:7842/client", ByteArray(32) { 5 })
 
@@ -96,8 +98,8 @@ class MoveTest {
     }
 
     /**
-     * What Iroh's welcome says: the endpoint's latest details, and `wss://` details while the River Pilot
-     * serves them.
+     * What Iroh's welcome says: the endpoint's latest details, plus any `wss://` details while
+     * River Pilot serves them.
      */
     private fun irohWelcome(
         socket: ScriptedSocket = ScriptedSocket(),
@@ -737,9 +739,9 @@ class MoveTest {
     @Test
     fun aMovedPairingRolledBackOverItsServedPathIsWssFirstThereEvenWhenItIsAlsoItsFallback() =
         runTest {
-            // A pairing with a path the River Pilot serves now goes back to it on a rollback, as any
-            // rollback does, even where a welcome also named that path as the fallback: only a
-            // pairing with no served path is held Iroh-first through one.
+            // A pairing with a path the River Pilot serves now goes back to it on a rollback,
+            // as any rollback does, even where a welcome also named that path as the fallback:
+            // only a pairing with no served path is held Iroh-first through one.
             irohRoute.scripts += listOf(FakeIrohRoute.Step.Fail(RelayError.NoPath("no path")))
             wssRoute.scripts += wssWelcome(IrohOffer.None)
             running(linked(moved.copy(fallback = wss))) { relay ->
@@ -755,8 +757,8 @@ class MoveTest {
         }
 
     /**
-     * On Iroh, a welcome names `named`; the session then drops and Iroh cannot reach the River Pilot: the
-     * link dials the `wss://` path it holds then.
+     * On Iroh, a welcome names `named`; the session then drops and Iroh cannot reach River Pilot,
+     * so the link dials the `wss://` path it holds then.
      */
     private suspend fun TestScope.dialledAfterAWelcomeNames(
         saved: DirectPairing,
@@ -991,8 +993,8 @@ class MoveTest {
                 "wss://-first again, the endpoint it moved to kept",
             )
 
-            // The next connection goes to wss:// first; the River Pilot, updated again, offers Iroh,
-            // with no network change since Iroh failed: that failure was the rollback's.
+            // The next connection goes to wss:// first; the River Pilot, updated again, offers
+            // Iroh, with no network change since Iroh failed: that failure was the rollback's.
             rolledBack.drop()
             advanceTimeBy(timing.maxBackoff)
             runCurrent()
@@ -1076,50 +1078,51 @@ class MoveTest {
     }
 
     @Test
-    fun anIrohWelcomeFromAnotherRiverPilotOrDeviceIsDialledAgainOnlyAtTheNextNetworkChange() = runTest {
-        val first = ScriptedSocket()
-        wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh), first)
-        wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh))
-        wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh))
-        // Every dial there welcomes the phone as another River Pilot, or as another device.
-        repeat(25) {
-            irohRoute.scripts +=
-                listOf(
-                    FakeIrohRoute.Step.Welcome(
-                        DirectPairing(wss, iroh, "h2", "Bob's Mac", "d1"),
-                        ScriptedSocket().also { it.alive = true },
+    fun anIrohWelcomeFromAnotherRiverPilotOrDeviceIsDialledAgainOnlyAtTheNextNetworkChange() =
+        runTest {
+            val first = ScriptedSocket()
+            wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh), first)
+            wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh))
+            wssRoute.scripts += wssWelcome(IrohOffer.Offered(iroh))
+            // Every dial there welcomes the phone as another River Pilot, or as another device.
+            repeat(25) {
+                irohRoute.scripts +=
+                    listOf(
+                        FakeIrohRoute.Step.Welcome(
+                            DirectPairing(wss, iroh, "h2", "Bob's Mac", "d1"),
+                            ScriptedSocket().also { it.alive = true },
+                        )
                     )
-                )
-            irohRoute.scripts +=
-                listOf(
-                    FakeIrohRoute.Step.Welcome(
-                        DirectPairing(wss, iroh, "h1", "Ada's Mac", "d2"),
-                        ScriptedSocket().also { it.alive = true },
+                irohRoute.scripts +=
+                    listOf(
+                        FakeIrohRoute.Step.Welcome(
+                            DirectPairing(wss, iroh, "h1", "Ada's Mac", "d2"),
+                            ScriptedSocket().also { it.alive = true },
+                        )
                     )
-                )
+            }
+            val link = linked(v1)
+            running(link) { relay ->
+                relay.start()
+                runCurrent()
+                assertEquals(1, irohRoute.claims.size, "one dial, then it waits")
+                advanceTimeBy(timing.maxBackoff * 100)
+                runCurrent()
+                assertEquals(1, irohRoute.claims.size, "no timer of its own")
+                // A new wss:// connection on the same network is no new network: it dials nothing.
+                first.drop()
+                advanceTimeBy(timing.maxBackoff * 2)
+                runCurrent()
+                assertEquals(2, wssRoute.attempts)
+                assertEquals(1, irohRoute.claims.size, "Iroh welcomed another there: it waits")
+                switchNetwork(relay, link)
+                assertEquals(3, wssRoute.attempts, "a switch replaces the wss:// connection")
+                assertEquals(2, irohRoute.claims.size, "one more at the next network change")
+                assertEquals(ConnectionState.Open, relay.states().last(), "on wss:// throughout")
+                assertEquals(listOf<DirectLink.Event>(DirectLink.Event.Updated(offered)), events)
+                assertEquals(listOf(ENDPOINT, ENDPOINT), idle, "its endpoint waits after each")
+            }
         }
-        val link = linked(v1)
-        running(link) { relay ->
-            relay.start()
-            runCurrent()
-            assertEquals(1, irohRoute.claims.size, "one dial, then it waits")
-            advanceTimeBy(timing.maxBackoff * 100)
-            runCurrent()
-            assertEquals(1, irohRoute.claims.size, "no timer of its own")
-            // A new wss:// connection on the same network is no new network: it dials nothing.
-            first.drop()
-            advanceTimeBy(timing.maxBackoff * 2)
-            runCurrent()
-            assertEquals(2, wssRoute.attempts)
-            assertEquals(1, irohRoute.claims.size, "Iroh welcomed another there: it waits")
-            switchNetwork(relay, link)
-            assertEquals(3, wssRoute.attempts, "a switch replaces the wss:// connection")
-            assertEquals(2, irohRoute.claims.size, "one more at the next network change")
-            assertEquals(ConnectionState.Open, relay.states().last(), "on wss:// throughout")
-            assertEquals(listOf<DirectLink.Event>(DirectLink.Event.Updated(offered)), events)
-            assertEquals(listOf(ENDPOINT, ENDPOINT), idle, "its endpoint waits after each")
-        }
-    }
 
     @Test
     fun aFreshConnectWhileThePhoneSwapsFailsAWaitingCallAtOnce() = runTest {
@@ -1176,8 +1179,8 @@ class MoveTest {
         assertTrue(unpairOnce(moved, routes, StandardTestDispatcher(testScheduler), timing))
         assertEquals(1, answering.calls("unpair").size)
 
-        // Never moved, and offered Iroh: it tells the River Pilot over wss:// and dials nothing beside
-        // it.
+        // Never moved, and offered Iroh: it tells the River Pilot over wss:// and dials
+        // nothing beside it.
         val again =
             ScriptedSocket().also { socket ->
                 socket.responder = { call -> FakeHost.result(call, JsonObject(emptyMap())) }
@@ -1409,14 +1412,19 @@ class MoveTest {
                     .let { it as JsonObject }
             )
         assertEquals(IrohOffer.Offered(iroh), read.iroh)
-        assertEquals(IrohOffer.None, welcome(null).iroh, "a River Pilot before Iroh, or rolled back")
+        assertEquals(
+            IrohOffer.None,
+            welcome(null).iroh,
+            "a River Pilot before Iroh, or rolled back",
+        )
         assertEquals(
             IrohOffer.Unreadable,
             welcome(buildJsonObject { put("relays", "no endpoint") }).iroh,
         )
         // Only an address the native core would dial is taken: an endpoint id that reads, https
         // relays, a lookup that is public, none or an https URL, and ip:port addresses.
-        fun offer(field: String) = welcome(RiverPilotJson.parseToJsonElement(field) as JsonObject).iroh
+        fun offer(field: String) =
+            welcome(RiverPilotJson.parseToJsonElement(field) as JsonObject).iroh
         val good =
             """"relays":["https://relay.example/"],"lookup":"none","addrs":["192.0.2.7:7842"]"""
         for (bad in

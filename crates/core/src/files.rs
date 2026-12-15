@@ -28,8 +28,10 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The largest HTML page read. A page that carries its own images or code is
 /// often past what the editor takes; a window shows it, and does not edit it.
 const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_MEDIA_SLICE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_PDF_SLICE_BYTES: usize = 2 * 1024 * 1024;
 pub use river_pilot_harness::video::video_type;
 
 #[derive(Default)]
@@ -86,6 +88,17 @@ pub struct MediaSlice {
     pub eof: bool,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfSlice {
+    pub path: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub bytes_base64: String,
+    pub eof: bool,
+    pub revision: String,
+}
+
 impl AttachmentPreview {
     pub fn path(&self) -> &str {
         match self {
@@ -97,10 +110,23 @@ impl AttachmentPreview {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Preview {
-    Text { document: Document },
-    Image { path: String },
-    Binary { path: String },
-    TooLarge { path: String },
+    Text {
+        document: Document,
+    },
+    Image {
+        path: String,
+    },
+    Pdf {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
+    Binary {
+        path: String,
+    },
+    TooLarge {
+        path: String,
+    },
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -1007,6 +1033,162 @@ fn media_slice_from_open_file(
         offset: safe_offset,
         bytes_base64: STANDARD.encode(&chunk),
         eof,
+    })
+}
+
+pub fn is_pdf_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+}
+
+pub async fn read_pdf_slice(
+    path: String,
+    cwd: String,
+    offset: u64,
+    length: usize,
+) -> Result<PdfSlice> {
+    let requested = format!("PDF slice {path:?} from {cwd:?}");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let resolved = resolve_attachment_or_path(&path, &cwd)?;
+            if !fs_err::metadata(&resolved)?.is_file() {
+                bail!("PDF is not a regular file: {}", resolved.display());
+            }
+            let file: std::fs::File = fs_err::File::open(&resolved)?.into();
+            let metadata = file
+                .metadata()
+                .with_context(|| format!("reading opened PDF metadata {}", resolved.display()))?;
+            if !metadata.is_file() {
+                bail!("PDF is not a regular file: {}", resolved.display());
+            }
+            pdf_slice_from_open_file(file, metadata, &resolved, offset, length)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("PDF slice task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+pub async fn read_pdf_slice_resolved(
+    path: PathBuf,
+    offset: u64,
+    length: usize,
+) -> Result<PdfSlice> {
+    let requested = format!("PDF slice {}", path.display());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = open_canonical_regular(&path, "PDF")?;
+            pdf_slice_from_open_file(file, metadata, &path, offset, length)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("PDF slice task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+pub async fn read_pdf_slice_anchored(
+    root_dir: std::fs::File,
+    relative: PathBuf,
+    resolved: PathBuf,
+    offset: u64,
+    length: usize,
+) -> Result<PdfSlice> {
+    let requested = format!("PDF slice {}", resolved.display());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let (file, metadata) = open_regular_anchored(&root_dir, &relative, &resolved, "PDF")?;
+            pdf_slice_from_open_file(file, metadata, &resolved, offset, length)
+        }),
+    )
+    .await
+    .with_context(|| format!("Reading {requested} exceeded 10 seconds"))?
+    .with_context(|| format!("PDF slice task failed for {requested}"))?
+    .with_context(|| format!("Reading {requested}"))
+}
+
+fn file_metadata_revision(metadata: &std::fs::Metadata) -> String {
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        format!(
+            "{}:{}:{}:{}:{}",
+            metadata.len(),
+            mtime.map_or(0, |(s, _)| s),
+            mtime.map_or(0, |(_, n)| n),
+            metadata.dev(),
+            metadata.ino(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!(
+            "{}:{}:{}",
+            metadata.len(),
+            mtime.map_or(0, |(s, _)| s),
+            mtime.map_or(0, |(_, n)| n),
+        )
+    }
+}
+
+fn pdf_slice_from_open_file(
+    mut file: std::fs::File,
+    metadata: std::fs::Metadata,
+    path: &Path,
+    offset: u64,
+    length: usize,
+) -> Result<PdfSlice> {
+    let total_bytes = metadata.len();
+    if total_bytes > MAX_PDF_BYTES as u64 {
+        bail!(
+            "PDF exceeds the {} MiB limit: {}",
+            MAX_PDF_BYTES / (1024 * 1024),
+            path.display()
+        );
+    }
+    let revision = file_metadata_revision(&metadata);
+    let mut head = Vec::with_capacity(5);
+    (&file)
+        .take(5)
+        .read_to_end(&mut head)
+        .with_context(|| format!("reading PDF header {}", path.display()))?;
+    if !is_pdf_signature(&head) {
+        bail!("File is not a PDF document: {}", path.display());
+    }
+    let clamped_len = length.clamp(1, MAX_PDF_SLICE_BYTES);
+    let safe_offset = offset.min(total_bytes);
+    file.seek(SeekFrom::Start(safe_offset))
+        .with_context(|| format!("seeking PDF {}", path.display()))?;
+    let to_read = (total_bytes - safe_offset).min(clamped_len as u64) as usize;
+    let mut chunk = Vec::with_capacity(to_read);
+    if to_read > 0 {
+        (&file)
+            .take(to_read as u64)
+            .read_to_end(&mut chunk)
+            .with_context(|| format!("reading PDF slice {}", path.display()))?;
+    }
+    let after_meta = file
+        .metadata()
+        .with_context(|| format!("re-checking PDF metadata {}", path.display()))?;
+    if file_metadata_revision(&after_meta) != revision {
+        bail!("PDF changed on disk while reading: {}", path.display());
+    }
+    let eof = safe_offset + (chunk.len() as u64) >= total_bytes;
+    Ok(PdfSlice {
+        path: path.to_str().context("PDF path is not UTF-8")?.to_owned(),
+        total_bytes,
+        offset: safe_offset,
+        bytes_base64: STANDARD.encode(&chunk),
+        eof,
+        revision,
     })
 }
 
@@ -2298,6 +2480,7 @@ fn read_nofollow(path: &Path) -> Result<Document> {
     match preview_nofollow(path)? {
         Preview::Text { document } => Ok(document),
         Preview::Image { path } => bail!("Document is an image, not editable text: {path}"),
+        Preview::Pdf { path, .. } => bail!("Document is a PDF, not editable text: {path}"),
         Preview::Binary { path } => bail!("Document is not UTF-8 text: {path}"),
         Preview::TooLarge { path } => bail!(
             "Document exceeds the {} MiB limit: {path}",
@@ -2344,6 +2527,15 @@ fn preview_from_open_file(
     if image_mime(&bytes).is_some() {
         return Ok(Preview::Image { path: resolved });
     }
+    if is_pdf_signature(&bytes) {
+        if metadata.len() > MAX_PDF_BYTES as u64 {
+            return Ok(Preview::TooLarge { path: resolved });
+        }
+        return Ok(Preview::Pdf {
+            path: resolved,
+            revision: Some(file_metadata_revision(&metadata)),
+        });
+    }
     let limit = max_bytes(path);
     if metadata.len() > limit as u64 {
         return Ok(Preview::TooLarge { path: resolved });
@@ -2374,6 +2566,7 @@ fn read(path: &Path) -> Result<Document> {
     match preview(path)? {
         Preview::Text { document } => Ok(document),
         Preview::Image { path } => bail!("Document is an image, not editable text: {path}"),
+        Preview::Pdf { path, .. } => bail!("Document is a PDF, not editable text: {path}"),
         Preview::Binary { path } => bail!("Document is not UTF-8 text: {path}"),
         Preview::TooLarge { path } => bail!(
             "Document exceeds the {} MiB limit: {path}",

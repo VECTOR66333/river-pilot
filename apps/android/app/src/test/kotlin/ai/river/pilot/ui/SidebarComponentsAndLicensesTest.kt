@@ -436,7 +436,8 @@ class SidebarComponentsAndLicensesTest {
             foldControl.assertIsDisplayed()
             assertTrue(compose.onAllNodesWithText("Quiet thread 0").fetchSemanticsNodes().isEmpty())
 
-            // Expanding via the fold control reveals quiet threads while keeping the control for collapsing.
+            // Expanding via the fold control reveals quiet threads while keeping the control
+            // for collapsing.
             foldControl.performClick()
             compose.waitForIdle()
             compose.onNodeWithText("Quiet thread 0").assertIsDisplayed()
@@ -453,7 +454,8 @@ class SidebarComponentsAndLicensesTest {
                 .assertIsOff()
             assertFalse(model.foldIdleThreads)
 
-            // Return to ThreadListScreen: all quiet threads stay visible and the fold control is gone.
+            // Return to ThreadListScreen: all quiet threads stay visible and the fold control
+            // is gone.
             compose.runOnUiThread { model.showSettings = false }
             compose.waitForIdle()
             compose.onNodeWithText("Quiet thread 0").assertIsDisplayed()

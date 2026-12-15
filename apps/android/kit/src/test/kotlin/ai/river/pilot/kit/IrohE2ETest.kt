@@ -40,14 +40,14 @@ import uniffi.river_pilot_mobile_ffi.newTransportSecret
 import uniffi.river_pilot_mobile_ffi.parsePairingLink
 
 /**
- * The phone against real river-pilot-daemons. `scripts/android-test.sh direct` builds this checkout's
- * daemon and one from the latest release before Iroh, and passes their paths in `riverPilot.e2e.daemon`
- * and `riverPilot.e2e.olderDaemon`; without them the tests are skipped.
+ * The phone against real river-pilot-daemons. `scripts/android-test.sh direct` builds this
+ * checkout's daemon and one from the latest release before Iroh, and passes their paths in
+ * `riverPilot.e2e.daemon` and `riverPilot.e2e.olderDaemon`; without them the tests are skipped.
  *
  * Each test runs its computer in a home of its own under /tmp, phones on loopback only, with no
  * relay and no lookup, and stops only the daemons it started. The phone is the kit as the app wires
- * it: `DirectLink` over the Iroh route (river-pilot-mobile-ffi, built for this computer) and the pinned
- * `wss://` route (OkHttp), under a `RelayClient`; its keys are software keys.
+ * it: `DirectLink` over the Iroh route (river-pilot-mobile-ffi, built for this computer) and the
+ * pinned `wss://` route (OkHttp), under a `RelayClient`; its keys are software keys.
  */
 class IrohE2ETest {
     private val daemon = System.getProperty("riverPilot.e2e.daemon").orEmpty()
@@ -211,7 +211,9 @@ class IrohE2ETest {
         val port = ServerSocket(0).use { it.localPort }
         computer.cli("phones", "enable", "--address", "127.0.0.1", "--port", "$port")
         val linkText =
-            RiverPilotJson.parseToJsonElement(computer.cli("pair", "--json")).jsonObject.string("link")
+            RiverPilotJson.parseToJsonElement(computer.cli("pair", "--json"))
+                .jsonObject
+                .string("link")
         val link = PairingLink.parse(linkText)
         val pinned = assertNotNull(link.address as? RiverPilotAddress.Pinned, linkText)
         val phone = Phone().closedAfter()
@@ -420,7 +422,8 @@ class IrohE2ETest {
 
     /** A computer: river-pilot-daemons run one at a time in one isolated home. */
     private class Computer : AutoCloseable {
-        val home: File = Files.createTempDirectory(Path.of("/tmp"), "river-pilot-android-e2e.").toFile()
+        val home: File =
+            Files.createTempDirectory(Path.of("/tmp"), "river-pilot-android-e2e.").toFile()
         private val config = File(home, "config")
         private var running: Process? = null
         private var binary: String? = null
@@ -508,7 +511,8 @@ class IrohE2ETest {
         /** The updated daemon's phones, from `phones --json`. */
         fun phones(): List<JsonObject> = status().getValue("phones").jsonArray.map { it.jsonObject }
 
-        fun status(): JsonObject = RiverPilotJson.parseToJsonElement(cli("phones", "--json")).jsonObject
+        fun status(): JsonObject =
+            RiverPilotJson.parseToJsonElement(cli("phones", "--json")).jsonObject
 
         fun endpointId(): String = status().getValue("endpoint").jsonObject.string("id")
 
@@ -533,11 +537,14 @@ class IrohE2ETest {
                     "phones = true\nrelays = \"none\"\nlookup = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n"
                 )
             File(config, "connections.moved")
-                .writeText("connections.toml was moved here from phones.toml by a River Pilot update.\n")
+                .writeText(
+                    "connections.toml was moved here from phones.toml by a River Pilot update.\n"
+                )
         }
 
         /**
-         * `river-pilot-daemon pair --json`, which prints each change of its code and takes Allow or Deny.
+         * `river-pilot-daemon pair --json`, which prints each change of its code and takes Allow or
+         * Deny.
          */
         fun pairing(): Pairing =
             Pairing(
