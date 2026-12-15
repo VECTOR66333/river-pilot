@@ -682,7 +682,7 @@ struct SyncBanner: View {
     private var syncingHosts: [HostState] {
         hosts.filter {
             activeConnection(for: $0) == .open && $0.online && $0.error == nil
-                && ($0.snapshot == nil || store.isSyncing(host: $0.id) || !store.isSynced(host: $0.id) || store.syncLag(host: $0.id) > 0)
+                && ($0.snapshot == nil || store.isSyncing(host: $0.id) || !store.isSynced(host: $0.id))
         }
     }
 
@@ -696,10 +696,8 @@ struct SyncBanner: View {
         let syncing = syncingHosts
         if !syncing.isEmpty {
             if syncing.count > 1 { return "Syncing \(syncing.count) computers…" }
-            let h = syncing[0], lag = store.syncLag(host: h.id)
-            let behind = h.snapshot != nil && !store.isSyncing(host: h.id) && store.isSynced(host: h.id) && lag > 0
-            let name = multi ? ThreadHostAvailability.cleanHostDisplayName(h.name) : nil
-            return name.map { behind ? "Syncing \($0) · \(lag) behind" : "Syncing \($0)…" } ?? (behind ? "Syncing · \(lag) behind" : "Syncing…")
+            let name = multi ? ThreadHostAvailability.cleanHostDisplayName(syncing[0].name) : nil
+            return name.map { "Syncing \($0)…" } ?? "Syncing…"
         }
         let connecting = connectingHosts
         if !connecting.isEmpty {

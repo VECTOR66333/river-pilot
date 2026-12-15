@@ -29,7 +29,15 @@ import androidx.compose.runtime.setValue
 import ai.river.pilot.kit.RiverPilotAddress
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
@@ -42,6 +50,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -60,6 +70,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TopAppBarDefaults
 import ai.river.pilot.kit.ThreadStore
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +82,14 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -584,19 +602,29 @@ fun PairingScreen(model: AppModel) {
             listState.scrollToItem(0)
         }
     }
-    Scaffold { padding ->
+    Scaffold(containerColor = RiverPilotPalette.page, contentColor = RiverPilotPalette.ink) { padding ->
         LazyColumn(
-            Modifier.padding(padding).fillMaxSize().testTag("pairing-list"),
+            Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize().testTag("pairing-list"),
             state = listState,
-            contentPadding = pagePadding,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(horizontal = RiverPilotMetrics.pageMargin, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             item(key = "pairing-top") {
-                Text(
-                    "Connect to your River Pilot",
-                    Modifier.testTag("pairing-top"),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    if (state is AppModel.PairingState.Idle && model.notice == null) {
+                        Icon(painterResource(R.drawable.ic_pairing_devices), null)
+                    }
+                    Text(
+                        "Connect to River Pilot",
+                        Modifier.testTag("pairing-top").semantics { heading() },
+                        style = MaterialTheme.typography.headlineLarge,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
             model.notice?.let { notice ->
                 item(key = "pairing-notice") {
@@ -606,15 +634,7 @@ fun PairingScreen(model: AppModel) {
             if (!model.connects && state !is AppModel.PairingState.Idle) {
                 item(key = "pairing-status") { PairingStatus(model, state) }
             }
-            item(key = "on-your-computer") { Heading("On your computer") }
-            item(key = "step-1") { Text("1. In River Pilot, open Settings → Phones.") }
-            item(key = "step-2") {
-                Text(
-                    "2. Turn on Allow phones to connect. An older River Pilot also asks for an address this phone can reach: the same Wi-Fi, Tailscale or WireGuard.",
-                )
-            }
-            item(key = "step-3") { Text("3. Choose Pair a phone.") }
-            item(key = "on-this-phone") { Heading("On this phone") }
+            item(key = "on-your-computer") { PairingInstructions("On your computer") }
             item(key = "pairing-form") {
                 PairingForm(
                     model = model,
@@ -675,6 +695,52 @@ private fun PairingStatus(
 }
 
 @Composable
+private fun PairingInstructions(title: String) {
+    Surface(
+        modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        color = RiverPilotPalette.card,
+        contentColor = RiverPilotPalette.ink,
+    ) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            PairingStep(1, "In River Pilot, open ", "Settings → Phones")
+            PairingStep(2, "Turn on ", "Allow phones to connect")
+            PairingStep(3, "Choose ", "Pair a phone")
+            HorizontalDivider(color = RiverPilotPalette.border)
+            Caption(
+                "If asked, choose an address this phone can reach on the same Wi-Fi, Tailscale or WireGuard.",
+                color = RiverPilotPalette.muted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PairingStep(number: Int, instruction: String, action: String) {
+    Row(
+        Modifier.semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
+                .widthIn(min = 24.dp).heightIn(min = 24.dp).padding(4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(number.toString(), style = MaterialTheme.typography.labelMedium)
+        }
+        Text(
+            buildAnnotatedString {
+                append(instruction)
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(action) }
+            },
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    }
+}
+
+@Composable
 private fun PairingForm(
     model: AppModel,
     link: String,
@@ -684,48 +750,75 @@ private fun PairingForm(
 ) {
     val context = LocalContext.current
     val pairing = model.pairingState is AppModel.PairingState.Pairing
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = scan, enabled = !pairing, modifier = Modifier.testTag("pairing-scan")) { Text("Scan the pairing code") }
+    Column(Modifier.widthIn(max = 480.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(
+            onClick = scan,
+            enabled = !pairing,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("pairing-scan"),
+        ) {
+            Icon(painterResource(R.drawable.ic_pairing_scan), null, Modifier.size(22.dp))
+            Spacer(Modifier.size(10.dp))
+            Text("Scan the pairing code", style = MaterialTheme.typography.titleMedium)
+        }
+        Row(
+            Modifier.padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            HorizontalDivider(Modifier.weight(1f), color = RiverPilotPalette.border)
+            Caption("or use a link", color = RiverPilotPalette.muted)
+            HorizontalDivider(Modifier.weight(1f), color = RiverPilotPalette.border)
+        }
         OutlinedTextField(
             value = link,
             onValueChange = onLinkChange,
-            label = { Text("Or paste the pairing link") },
+            label = { Text("Pairing link", color = RiverPilotPalette.muted) },
             textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.fillMaxWidth().testTag("pairing-link"),
+            shape = RoundedCornerShape(16.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                unfocusedContainerColor = RiverPilotPalette.card,
+                focusedContainerColor = RiverPilotPalette.card,
+            ),
+            trailingIcon = {
+                TextButton(
+                    onClick = {
+                        val pasted =
+                            runCatching {
+                                context
+                                    .getSystemService(ClipboardManager::class.java)
+                                    ?.primaryClip
+                                    ?.takeIf { it.itemCount > 0 }
+                                    ?.getItemAt(0)
+                                    ?.text
+                                    ?.toString()
+                            }.getOrNull()
+                        if (!pasted.isNullOrEmpty()) onLinkChange(pasted)
+                    },
+                    enabled = !pairing,
+                    modifier = Modifier.padding(end = 4.dp).testTag("pairing-paste"),
+                ) {
+                    Text("Paste")
+                }
+            },
         )
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(
-                onClick = {
-                    val pasted =
-                        runCatching {
-                            context
-                                .getSystemService(ClipboardManager::class.java)
-                                ?.primaryClip
-                                ?.takeIf { it.itemCount > 0 }
-                                ?.getItemAt(0)
-                                ?.text
-                                ?.toString()
-                        }.getOrNull()
-                    if (!pasted.isNullOrEmpty()) onLinkChange(pasted)
-                },
-                enabled = !pairing,
-                modifier = Modifier.testTag("pairing-paste"),
-            ) {
-                Text("Paste")
-            }
-            Spacer(Modifier.weight(1f))
-            TextButton(
-                onClick = {
-                    onSubmitted()
-                    model.pair(link)
-                },
-                enabled = link.isNotBlank() && !pairing,
-                modifier = Modifier.testTag("pairing-connect"),
-            ) {
-                Text("Connect")
-            }
+        Button(
+            onClick = {
+                onSubmitted()
+                model.pair(link)
+            },
+            enabled = link.isNotBlank() && !pairing,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("pairing-connect"),
+        ) {
+            Text("Connect")
         }
-        Caption("The code works once, for a few minutes. Treat it like a password: anyone with it can pair their phone instead.")
+        Row(Modifier.padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Outlined.Lock, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
+            Caption(
+                "Keep your code private. Anyone with it can pair a phone. It works once and expires in a few minutes.",
+                color = RiverPilotPalette.muted,
+            )
+        }
     }
 }
 
@@ -792,8 +885,11 @@ internal fun AddComputerScreen(
         if (state !is AppModel.PairingState.Idle) listState.scrollToItem(0)
     }
     Scaffold(
+        containerColor = RiverPilotPalette.page,
+        contentColor = RiverPilotPalette.ink,
         topBar = {
             CenterAlignedTopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = RiverPilotPalette.page),
                 expandedHeight = RiverPilotMetrics.topBarHeight,
                 title = { Text("Add a computer", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = {
@@ -805,24 +901,17 @@ internal fun AddComputerScreen(
         },
     ) { padding ->
         LazyColumn(
-            Modifier.padding(padding).fillMaxSize().testTag("add-computer-list"),
+            Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize().testTag("add-computer-list"),
             state = listState,
             contentPadding = pagePadding,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (state !is AppModel.PairingState.Idle) {
                 item(key = "pairing-status") { PairingStatus(model, state) }
             }
             val computerHeading = model.pairingTarget?.hostName?.let { "On $it" } ?: "On your computer"
-            item(key = "on-your-computer") { Heading(computerHeading) }
-            item(key = "step-1") { Text("1. In River Pilot, open Settings → Phones.") }
-            item(key = "step-2") {
-                Text(
-                    "2. Turn on Allow phones to connect. An older River Pilot also asks for an address this phone can reach: the same Wi-Fi, Tailscale or WireGuard.",
-                )
-            }
-            item(key = "step-3") { Text("3. Choose Pair a phone.") }
-            item(key = "on-this-phone") { Heading("On this phone") }
+            item(key = "on-your-computer") { PairingInstructions(computerHeading) }
             item(key = "pairing-form") {
                 PairingForm(
                     model = model,

@@ -443,4 +443,101 @@ struct SyncUiTests {
         #expect(banner.isBusy == true)
         #expect(banner.syncLabel == "Syncing…")
     }
+
+    @Test func syncBannerDoesNotFlashBusyDuringBackgroundTurnCacheLag() async throws {
+        let cache = try tempDir("turn-cache-lag")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let endpoints = SyncEndpointBox()
+        let pairing = DirectPairing(iroh: syncDaemonVm, wss: nil, hostId: vmId, hostName: "Build VM", device: "dev-vm")
+        let suiteName = "ai.river.pilot.syncui.lag.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let core = PhoneCore(
+            parseLink: { try .v1(PairingLink(parsing: $0)) },
+            newTransportSecret: { endpoints.nextSecret() },
+            makeClient: { _, _, _ in endpoints.makeClient() })
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
+            pairings: InMemoryDirectPairingStore([pairing]),
+            transportKeys: InMemoryTransportKeyStore(),
+            removals: InMemoryPendingRemovalStore(),
+            core: core,
+            device: syncDeviceInfo,
+            defaults: defaults,
+            cacheDirectory: cache)
+        model.start()
+
+        #expect(await waitUntil { endpoints.count >= 1 })
+        var dials = try #require(endpoints.client(0)).dials.makeAsyncIterator()
+        let dial = try #require(await dials.next())
+        let session = FakeSession()
+        defer { session.shutdown() }
+        session.responder = { frame in
+            guard frame["type"]?.stringValue == "call",
+                let call = frame["call"]?.stringValue,
+                let id = frame["id"]
+            else { return nil }
+            // Leave background TurnCache calls (`directory`/`sync`) unanswered so cacheLag stays non-zero.
+            if call == "snapshot" {
+                return [
+                    "type": "result",
+                    "host": .string(self.vmId),
+                    "id": id,
+                    "result": [
+                        "threads": [[
+                            "id": "t-live", "title": "Working task", "cwd": "/vm", "model": "m",
+                            "placement": "active", "position": 0, "status": "running", "unread": false,
+                            "lastUsedAt": "2026-12-15T00:00:00Z",
+                        ]],
+                        "items": [], "queued": [], "alerts": [:],
+                        "capabilities": ["sync": true, "turns": true],
+                    ],
+                ]
+            }
+            if call == "transcript_page" {
+                return [
+                    "type": "result",
+                    "host": .string(self.vmId),
+                    "id": id,
+                    "result": ["threadId": "t-live", "items": [], "before": .null],
+                ]
+            }
+            return nil
+        }
+        dial.give(
+            .welcomed(
+                session: session,
+                welcome: IrohWelcome(
+                    device: "dev-vm", hostId: vmId, hostName: "Build VM", relays: [], lookup: .none,
+                    addrs: syncDaemonVm.addrs, wss: nil)))
+        session.deliver(.frame(encodeHostsFrame([(id: vmId, name: "Build VM")])))
+
+        #expect(await waitUntil {
+            !model.store.isSyncing(host: self.vmId)
+                && model.store.isSynced(host: self.vmId)
+                && model.store.host(self.vmId)?.syncGeneration == 1
+        })
+
+        let threadKey = ThreadKey(host: vmId, thread: "t-live")
+        model.store.ensureTranscript(threadKey)
+        #expect(await waitUntil {
+            model.store.transcript(threadKey).loaded && !model.store.isTranscriptLoading(threadKey)
+        })
+
+        let syncNotice: JSONValue = [
+            "type": "event",
+            "host": .string(vmId),
+            "event": "river-pilot-sync",
+            "payload": ["generation": "gen-1", "head": 38],
+        ]
+        session.deliver(.frame(String(decoding: try JSONCoding.encoder.encode(syncNotice), as: UTF8.self)))
+
+        #expect(await waitUntil { model.store.syncLag(host: self.vmId) == 38 })
+
+        let syncedHost = try #require(model.store.host(vmId))
+        let banner = SyncBanner(store: model.store, host: syncedHost, pairingStatuses: model.pairingStatuses)
+        #expect(banner.isBusy == false)
+        #expect(banner.syncLabel == "Up to date")
+        #expect(ThreadTitle.syncLabel(store: model.store, host: syncedHost, key: threadKey) == nil)
+    }
 }

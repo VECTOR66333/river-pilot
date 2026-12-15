@@ -1607,12 +1607,16 @@ async fn held_in_part(retired: bool) -> Result<(Pair, String)> {
 }
 
 /// The last write of a whole fetch of 20,000 items holds the store a chunk
-/// at a time, and a reader between two chunks sees the replica incomplete.
+/// at a time (letting another writer commit between chunks via `lock_fair`),
+/// and a reader between two chunks sees the replica incomplete. Checked
+/// structurally via lock handoff and chunk counts rather than wall-clock hold
+/// duration so a loaded CI runner cannot fail it due to OS scheduling jitter.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_whole_fetch_writes_its_items_a_chunk_at_a_time() -> Result<()> {
     const ITEMS: usize = 20_000;
     let pair = linked(&[])?;
     let id = thread(&pair.owner, "Theirs")?;
+    let probe_id = thread(&pair.hub, "Probe")?;
     link_up(&pair).await?;
     {
         let store = pair.owner.state.store.lock();
@@ -1640,14 +1644,40 @@ async fn a_whole_fetch_writes_its_items_a_chunk_at_a_time() -> Result<()> {
             .await?
             .context("the thread is held")?;
 
+    let started = Arc::new(std::sync::Barrier::new(2));
     let done = Arc::new(AtomicBool::new(false));
+    pair.hub.state.store.reset();
     let seen = std::thread::Builder::new()
         .name("replica-reader".into())
         .spawn({
-            let (hub, id, done) = (pair.hub.clone(), id.clone(), done.clone());
-            move || -> Result<Vec<(bool, i64)>> {
+            let (hub, id, probe_id, started, done) = (
+                pair.hub.clone(),
+                id.clone(),
+                probe_id.clone(),
+                started.clone(),
+                done.clone(),
+            );
+            move || -> Result<(Vec<(bool, i64)>, usize)> {
+                started.wait();
                 let mut seen = Vec::new();
+                let mut interleaved_writes = 0usize;
                 while !done.load(Ordering::Acquire) {
+                    let wrote = hub.state.store.lock_fair(|store| -> Result<bool> {
+                        let held: i64 = store.conn.query_row(
+                            "SELECT count(*) FROM items WHERE thread_id=?1",
+                            [&id],
+                            |row| row.get(0),
+                        )?;
+                        if held > 0 && held < ITEMS as i64 {
+                            store.journal(&probe_id, "probe", "Probe", json!({}))?;
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    })?;
+                    if wrote {
+                        interleaved_writes += 1;
+                    }
                     let reader = hub.state.reader.lock();
                     let held: i64 = reader.conn.query_row(
                         "SELECT count(*) FROM items WHERE thread_id=?1",
@@ -1656,34 +1686,40 @@ async fn a_whole_fetch_writes_its_items_a_chunk_at_a_time() -> Result<()> {
                     )?;
                     seen.push((reader.replica_complete(&id)?, held));
                     drop(reader);
-                    std::thread::sleep(Duration::from_millis(2));
                 }
-                Ok(seen)
+                Ok((seen, interleaved_writes))
             }
         })?;
-    pair.hub.state.store.reset();
     let applied = tokio::task::spawn_blocking({
-        let (hub, host) = (pair.hub.clone(), pair.host.clone());
+        let (hub, host, started) = (pair.hub.clone(), pair.host.clone(), started.clone());
         let none = crate::replica::CatchUp::default();
-        move || crate::replica::apply_fetched(&hub, &host, &fetched, &none)
+        move || {
+            started.wait();
+            crate::replica::apply_fetched(&hub, &host, &fetched, &none)
+        }
     })
-    .await??;
-    let held = pair
+    .await;
+    done.store(true, Ordering::Release);
+    let (seen, interleaved_writes) = seen.join().expect("the reader ran")?;
+    let applied = applied??;
+    let swap_holds: u64 = pair
         .hub
         .state
         .store
         .sites()
-        .values()
-        .map(|site| site.hold.max)
-        .max()
-        .unwrap_or_default();
-    done.store(true, Ordering::Release);
-    let seen = seen.join().expect("the reader ran")?;
+        .iter()
+        .filter(|(site, _)| site.contains("/replica.rs:") || site.contains("\\replica.rs:"))
+        .map(|(_, site)| site.count)
+        .sum();
 
     assert_eq!(applied, ITEMS);
     assert!(
-        held <= Duration::from_millis(250),
-        "the store was held {held:?} at once"
+        swap_holds >= 3,
+        "expected whole fetch swap to release the store across multiple chunks, saw {swap_holds} replica holds"
+    );
+    assert!(
+        interleaved_writes > 0,
+        "concurrent writer never committed between two chunks of the swap"
     );
     assert!(
         seen.iter().all(|(complete, _)| !complete),

@@ -1526,9 +1526,10 @@ pub(crate) async fn supervise(core: Core) {
 }
 
 /// Ends iroh's endpoint under the one serving, as iroh does by itself when
-/// its sockets fail.
+/// its sockets fail. The returned dialer holds the old UDP port until
+/// dropped, so tests can force a real bind failure without racing teardown.
 #[cfg(test)]
-pub(crate) async fn end_underneath() -> Result<()> {
+pub(crate) async fn end_underneath() -> Result<Dialer> {
     let dialer = CONTROL
         .active
         .lock()
@@ -1536,7 +1537,7 @@ pub(crate) async fn end_underneath() -> Result<()> {
         .and_then(|active| active.dialer.lock().clone())
         .context("no endpoint is serving")?;
     dialer.end_underneath().await;
-    Ok(())
+    Ok(dialer)
 }
 
 /// Resets process-global endpoint control state and test hooks between

@@ -715,14 +715,17 @@ pub(crate) fn mark_a_rollbacks_pairing(core: &Core, config_path: &Path) -> Resul
     Ok(true)
 }
 
+/// Holds `provision` right before writing `phones.toml`, for testing
+/// concurrent settings saves racing fallback provisioning.
+#[cfg(test)]
+pub(crate) static PROVISION_GATE: Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = Mutex::new(None);
+
 async fn provision(core: &Core, why: Provide) -> Result<Option<WssDetails>> {
-    let (connections, moved, phones) = {
+    let (connections, moved) = {
         let config = core.state.config.lock();
-        (
-            config.connections.clone(),
-            config.phones_moved,
-            config.phones.clone(),
-        )
+        (config.connections.clone(), config.phones_moved)
     };
     // Waiting to move, or moved: `phones.toml` is the one the user chose,
     // and `wss://` is served from it already.
@@ -769,25 +772,34 @@ async fn provision(core: &Core, why: Provide) -> Result<Option<WssDetails>> {
     let identity = tokio::task::spawn_blocking(move || Identity::load_or_create(&root))
         .await
         .context("joining the phone TLS key")??;
-    let provided = crate::config::Phones {
-        enabled: connections.phones_enabled(),
-        address: address.clone(),
-        port: connections.port,
-    };
-    if phones != provided {
-        crate::config::patch(
-            core,
-            json!({"phones": {
-                "enabled": provided.enabled,
-                "address": provided.address,
-                "port": provided.port,
-            }}),
-        )
-        .await
-        .context("writing phones.toml for a rollback")?;
+    #[cfg(test)]
+    {
+        let gate = PROVISION_GATE.lock().take();
+        if let Some((reached, go)) = gate {
+            reached.notify_one();
+            go.notified().await;
+        }
     }
+    let port = {
+        let core = core.clone();
+        let expected_listen = connections.listen.clone();
+        let address = address.clone();
+        #[cfg(test)]
+        let _blocking = AfterSettingsActive::enter();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _blocking = _blocking;
+            crate::config::save_phones_fallback(&core, &expected_listen, &address)
+        })
+        .await
+        .context("joining phones.toml rollback write")?
+        .context("writing phones.toml for a rollback")?
+    };
+    let Some(port) = port else {
+        return Ok(None);
+    };
     Ok(Some(WssDetails {
-        url: wss_url(&address, connections.port),
+        url: wss_url(&address, port),
         pin: identity.pin_text(),
     }))
 }
@@ -2502,6 +2514,7 @@ use test_isolation::{AfterSettingsActive, TEST_TASKS, after_settings_tracked};
 #[cfg(test)]
 pub(crate) use test_isolation::{
     PhoneTestGuard, lock_for_test, own_core_for_test, phone_test_owns, track_test_task,
+    wait_after_settings_idle,
 };
 
 #[cfg(test)]
@@ -2567,7 +2580,7 @@ mod test_isolation {
         after_settings(core).await;
     }
 
-    async fn wait_after_settings_idle() {
+    pub(crate) async fn wait_after_settings_idle() {
         loop {
             let notified = AFTER_SETTINGS_IDLE.notified();
             tokio::pin!(notified);
@@ -2643,6 +2656,9 @@ mod test_isolation {
         if let Some((_, go)) = DUPLICATE_KEY_GATE.lock().take() {
             go.notify_waiters();
         }
+        if let Some((_, go)) = PROVISION_GATE.lock().take() {
+            go.notify_waiters();
+        }
         let _ = STATUS_GATE.lock().take();
         *FAIL_A_STATUS.lock() = None;
         let _ = TELLER_ENDED.lock().take();
@@ -2675,6 +2691,9 @@ mod test_isolation {
         // Unblock any gate first so any unwinding task exits immediately.
         HOLD_MIGRATION.store(false, Ordering::SeqCst);
         if let Some((_, go)) = DUPLICATE_KEY_GATE.lock().take() {
+            go.notify_waiters();
+        }
+        if let Some((_, go)) = PROVISION_GATE.lock().take() {
             go.notify_waiters();
         }
         let _ = STATUS_GATE.lock().take();

@@ -464,7 +464,11 @@ fn clean_shutdown_and_drain_checkpoint_wal_promptly() -> Result<()> {
     let mut store = Store::open(root.path())?;
     let thread_id = uuid::Uuid::new_v4().to_string();
     store.create(&thread_id, "Shutdown speed", test_workspace(root.path()))?;
-    for i in 0..40 {
+    // Write 80 KiB across 20 commits (staying well under `CHECKPOINT_PAGES = 1000`)
+    // so the background checkpointer does not race mid-burst and
+    // `checkpoint_wal_passive(SHUTDOWN_CHECKPOINT_TIMEOUT)` flushes every
+    // committed frame itself.
+    for i in 0..20 {
         store.event(&json!({
             "threadId": thread_id,
             "kind": "item",
@@ -473,7 +477,7 @@ fn clean_shutdown_and_drain_checkpoint_wal_promptly() -> Result<()> {
                 "threadId": thread_id,
                 "kind": "assistant",
                 "state": "complete",
-                "text": "x".repeat(2048),
+                "text": "x".repeat(4096),
             }
         }))?;
     }

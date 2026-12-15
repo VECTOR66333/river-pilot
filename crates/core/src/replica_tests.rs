@@ -1440,3 +1440,68 @@ fn a_swap_under_way_owns_its_staging_and_leaves_the_replica_incomplete() -> Resu
     );
     Ok(())
 }
+
+/// Every phase of `replica_swap_chunk` (including `Discard` when zero rows are
+/// removed and `Pages` cleanup) bounds its work per expired slice and yields
+/// across phase transitions instead of scanning the entire thread in one hold.
+#[test]
+fn replica_swap_chunk_bounds_discard_scan_and_phase_transitions_per_slice() -> Result<()> {
+    const TOTAL: i64 = 1_000;
+    let (_root, mut store) = store()?;
+    store.replica_put_thread(&peer_thread(&store, T1))?;
+    let cursor = ("gen".to_owned(), 0);
+    let staged: Vec<Value> = (1..=TOTAL)
+        .map(|n| item(&format!("i{n:04}"), n, "complete"))
+        .collect();
+    store.replica_stage((T1, "t"), &staged, Some(&cursor), (TOTAL, true))?;
+    let answer = json!({
+        "threadId": T1, "items": [], "gone": [], "changeGeneration": "gen", "goneThrough": 0, "upTo": TOTAL,
+    });
+    let mut swap = store
+        .replica_swap_begin((T1, "t"), &answer)?
+        .expect("the thread is held");
+
+    let past = std::time::Instant::now();
+    // Drive Write until all TOTAL items are in `items`.
+    let mut write_chunks = 0usize;
+    loop {
+        assert!(!store.replica_swap_chunk(&mut swap, past)?);
+        write_chunks += 1;
+        let written: i64 = store.conn.query_row(
+            "SELECT count(*) FROM items WHERE thread_id=?1",
+            [T1],
+            |row| row.get(0),
+        )?;
+        if written == TOTAL {
+            break;
+        }
+    }
+    // 1,000 items / 256 per batch = 4 Write batches.
+    assert_eq!(write_chunks, 4);
+
+    // Zero items are deleted, yet Discard must scan `items` in bounded 256-row
+    // windows and yield across Write->Discard->Cursor instead of running
+    // Discard+Cursor in a single chunk.
+    let mut post_write_before_cursor = 0usize;
+    while fetches(&store)? > 0 {
+        assert!(!store.replica_swap_chunk(&mut swap, past)?);
+        post_write_before_cursor += 1;
+    }
+    // 1 chunk for Write->Discard transition + 4 chunks scanning 1,000 items
+    // in 256-row windows + 1 chunk for Discard->Cursor + 1 chunk for Cursor = 7.
+    assert!(
+        post_write_before_cursor >= 6,
+        "expected Discard scan and phase transitions to yield across multiple chunks, saw only {post_write_before_cursor}"
+    );
+
+    // Pages cleanup deletes 1,000 rows in bounded 512-row slices + final check.
+    let mut pages_chunks = 0usize;
+    while !store.replica_swap_chunk(&mut swap, past)? {
+        pages_chunks += 1;
+    }
+    assert!(
+        pages_chunks >= 2,
+        "expected Pages cleanup of {TOTAL} rows to take multiple bounded slices, saw {pages_chunks}"
+    );
+    Ok(())
+}

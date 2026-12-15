@@ -18,7 +18,7 @@ struct UsabilityRenderTests {
                     state: .quiet, project: "Payments")
                 ThreadTitle(
                     thread: RiverPilotThread(id: "b", title: "Profile cold start", lastUsedAt: Date().ISO8601Format(), status: .running, runningTools: ["bash"]),
-                    state: .working, project: "Infra", syncLabel: "Syncing · 42 behind")
+                    state: .working, project: "Infra", syncLabel: "Syncing…")
                 ThreadTitle(
                     thread: RiverPilotThread(id: "c", title: "Reconcile ledger exports", lastUsedAt: Date().ISO8601Format(), status: .idle),
                     state: .quiet, project: nil, syncLabel: "Resyncing…")

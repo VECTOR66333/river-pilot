@@ -914,6 +914,7 @@ impl Store {
         until: std::time::Instant,
     ) -> Result<bool> {
         const BATCH: i64 = 256;
+        const PAGES_BATCH: i64 = BATCH * 2;
         let thread_id = swap.thread_id.clone();
         let tx = self.conn.savepoint()?;
         loop {
@@ -928,51 +929,60 @@ impl Store {
                         .query_row(params![thread_id, after.as_str(), BATCH], |row| {
                             Ok((row.get(0)?, row.get(1)?))
                         })?;
-                    let Some(last) = last else {
-                        swap.step = SwapStep::Discard(String::new());
-                        continue;
-                    };
-                    let range = params![thread_id, after.as_str(), last];
-                    swap.replaced.extend(
-                        rows(
-                            &tx,
-                            "SELECT json_array(json(s.body), json(i.body)) FROM replica_pages s
-                                JOIN items i ON i.thread_id=s.thread_id AND i.id=s.id
-                                WHERE s.thread_id=?1 AND s.id>?2 AND s.id<=?3 AND i.body<>s.body",
-                            range,
+                    if let Some(last) = last {
+                        let range = params![thread_id, after.as_str(), last];
+                        swap.replaced.extend(
+                            rows(
+                                &tx,
+                                "SELECT json_array(json(s.body), json(i.body)) FROM replica_pages s
+                                    JOIN items i ON i.thread_id=s.thread_id AND i.id=s.id
+                                    WHERE s.thread_id=?1 AND s.id>?2 AND s.id<=?3 AND i.body<>s.body",
+                                range,
+                            )?
+                            .into_iter()
+                            .filter_map(|mut pair| (pair[0] != pair[1]).then(|| pair[0].take())),
+                        );
+                        tx.prepare_cached(
+                            "INSERT INTO items(thread_id,id,body,seq)
+                                SELECT thread_id,id,body,seq FROM replica_pages WHERE thread_id=?1 AND id>?2 AND id<=?3
+                                ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq
+                                WHERE items.body<>excluded.body OR items.seq<>excluded.seq",
                         )?
-                        .into_iter()
-                        .filter_map(|mut pair| (pair[0] != pair[1]).then(|| pair[0].take())),
-                    );
-                    tx.prepare_cached(
-                        "INSERT INTO items(thread_id,id,body,seq)
-                            SELECT thread_id,id,body,seq FROM replica_pages WHERE thread_id=?1 AND id>?2 AND id<=?3
-                            ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq
-                            WHERE items.body<>excluded.body OR items.seq<>excluded.seq",
-                    )?
-                    .execute(range)?;
-                    swap.staged += usize::try_from(count)?;
-                    *after = last;
+                        .execute(range)?;
+                        swap.staged += usize::try_from(count)?;
+                        *after = last;
+                    } else {
+                        swap.step = SwapStep::Discard(String::new());
+                    }
                 }
                 SwapStep::Discard(after) => {
                     swap_owned(&tx, &thread_id, &swap.token)?;
-                    let gone: Vec<String> = tx
+                    let last: Option<String> = tx
                         .prepare_cached(
-                            "SELECT id FROM items WHERE thread_id=?1 AND seq<=?2 AND id>?3
-                                AND NOT EXISTS (SELECT 1 FROM replica_pages p WHERE p.thread_id=?1 AND p.id=items.id)
-                                ORDER BY id LIMIT ?4",
+                            "SELECT max(id) FROM (SELECT id FROM items
+                                WHERE thread_id=?1 AND id>?2 ORDER BY id LIMIT ?3)",
                         )?
-                        .query_map(params![thread_id, swap.up_to, after.as_str(), BATCH], |row| row.get(0))?
-                        .collect::<rusqlite::Result<_>>()?;
-                    let Some(last) = gone.last() else {
+                        .query_row(params![thread_id, after.as_str(), BATCH], |row| row.get(0))?;
+                    if let Some(last) = last {
+                        let gone: Vec<String> = tx
+                            .prepare_cached(
+                                "SELECT id FROM items WHERE thread_id=?1 AND id>?2 AND id<=?3 AND seq<=?4
+                                    AND NOT EXISTS (SELECT 1 FROM replica_pages p WHERE p.thread_id=?1 AND p.id=items.id)
+                                    ORDER BY id",
+                            )?
+                            .query_map(
+                                params![thread_id, after.as_str(), last.as_str(), swap.up_to],
+                                |row| row.get(0),
+                            )?
+                            .collect::<rusqlite::Result<_>>()?;
+                        for id in gone {
+                            tx.prepare_cached("DELETE FROM items WHERE thread_id=?1 AND id=?2")?
+                                .execute(params![thread_id, id])?;
+                            swap.discarded.push(json!(id));
+                        }
+                        *after = last;
+                    } else {
                         swap.step = SwapStep::Cursor;
-                        continue;
-                    };
-                    *after = last.clone();
-                    for id in gone {
-                        tx.prepare_cached("DELETE FROM items WHERE thread_id=?1 AND id=?2")?
-                            .execute(params![thread_id, id])?;
-                        swap.discarded.push(json!(id));
                     }
                 }
                 SwapStep::Cursor => {
@@ -999,7 +1009,7 @@ impl Store {
                     let dropped = tx.execute(
                         "DELETE FROM replica_pages WHERE rowid IN (SELECT rowid FROM replica_pages WHERE thread_id=?1 LIMIT ?2)
                             AND NOT EXISTS (SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
-                        params![thread_id, BATCH * 8],
+                        params![thread_id, PAGES_BATCH],
                     )?;
                     if dropped == 0 {
                         let newer: bool = tx.query_row(

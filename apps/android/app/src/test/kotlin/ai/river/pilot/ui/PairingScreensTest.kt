@@ -21,11 +21,14 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.net.Uri
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -34,6 +37,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.ColorUtils
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
@@ -50,6 +54,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowLooper
 
 /**
@@ -138,6 +143,26 @@ class PairingScreensTest {
             ShadowLooper.idleMainLooper()
             check()
         }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pairingTitleContrastsWithThePageInBothThemes() {
+        val model = model(FakeDial())
+        val dark = mutableStateOf(false)
+        compose.setContent { RiverPilotTheme(dark = dark.value) { PairingScreen(model) } }
+        for (night in listOf(false, true)) {
+            compose.runOnIdle { dark.value = night }
+            val title = compose.onNodeWithTag("pairing-top").captureToImage().asAndroidBitmap()
+            val page = title.getPixel(0, 0)
+            val hasVisibleText =
+                (0 until title.height).any { y ->
+                    (0 until title.width).any { x ->
+                        ColorUtils.calculateContrast(title.getPixel(x, y), page) >= 4.5
+                    }
+                }
+            assertTrue("Pairing title blends into the page (dark=$night)", hasVisibleText)
+        }
+    }
 
     @Test
     fun theDigitsShowWhileTheComputerAsksToAllowAndADenialSaysWhoRefused() {

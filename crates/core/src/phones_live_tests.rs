@@ -969,17 +969,7 @@ async fn a_replacement_that_cannot_bind_its_port_is_tried_again_until_it_can() -
     let EndpointState::Ready { id, port, .. } = crate::phone_endpoint::state() else {
         bail!("the endpoint is not ready");
     };
-    // Hold the replacement's start until its port is taken: the lost
-    // endpoint has let go of it by then.
-    let reached = Arc::new(tokio::sync::Notify::new());
-    let go = Arc::new(tokio::sync::Notify::new());
-    *crate::phone_endpoint::START_GATE.lock() = Some((reached.clone(), go.clone()));
-    crate::phone_endpoint::end_underneath().await?;
-    timeout(WAIT, reached.notified())
-        .await
-        .context("no replacement was started")?;
-    let taken = std::net::UdpSocket::bind(("127.0.0.1", port))?;
-    go.notify_one();
+    let old_dialer = crate::phone_endpoint::end_underneath().await?;
     wait_until(|| {
         matches!(
             crate::phone_endpoint::state(),
@@ -991,7 +981,7 @@ async fn a_replacement_that_cannot_bind_its_port_is_tried_again_until_it_can() -
     })
     .await?;
 
-    drop(taken);
+    drop(old_dialer);
     wait_until(|| {
         matches!(
             crate::phone_endpoint::state(),
@@ -1028,13 +1018,7 @@ async fn a_probe_while_a_replacement_cannot_bind_leaves_it_tried_again() -> Resu
         *crate::phone_endpoint::START_GATE.lock() = Some((reached.clone(), go.clone()));
         (reached, go)
     };
-    let (reached, go) = hold_next_start();
-    crate::phone_endpoint::end_underneath().await?;
-    timeout(WAIT, reached.notified())
-        .await
-        .context("no replacement was started")?;
-    let taken = std::net::UdpSocket::bind(("127.0.0.1", port))?;
-    go.notify_one();
+    let old_dialer = crate::phone_endpoint::end_underneath().await?;
     wait_until(failed_on_its_port).await?;
 
     // The probe's lease comes and goes while the supervisor waits to try
@@ -1044,10 +1028,17 @@ async fn a_probe_while_a_replacement_cannot_bind_leaves_it_tried_again() -> Resu
     timeout(WAIT, reached.notified())
         .await
         .context("nothing was started after the probe")?;
+    // Failed stays visible across retries. Keep the port occupied until the
+    // next start proves the probe's attempt finished and the timer fired.
+    let (retry, bind) = hold_next_start();
     go.notify_one();
-    wait_until(failed_on_its_port).await?;
+    timeout(WAIT, retry.notified())
+        .await
+        .context("no timed retry after the probe")?;
+    assert!(failed_on_its_port());
 
-    drop(taken);
+    drop(old_dialer);
+    bind.notify_one();
     wait_until(|| {
         matches!(
             crate::phone_endpoint::state(),
@@ -6075,6 +6066,10 @@ async fn direct_pair_reissues_offer_for_already_paired_same_key_while_enforcing_
     crate::config::patch(&peer_core, json!({"connections": direct_only(0)})).await?;
     wait_until(|| crate::phone_endpoint::ready_for_pairing().is_some()).await?;
 
+    // Saving the new port starts a fallback update that can outlive endpoint startup.
+    // Let it publish settings before we simulate shared and closed modes in memory.
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+
     // 2b. Shared hub & shared daemon STILL refuse even an already-paired key.
     hub_core.state.config.lock().shared_daemon.enabled = true;
     assert!(
@@ -6347,5 +6342,321 @@ async fn direct_pair_reissues_offer_for_already_paired_same_key_while_enforcing_
     phone_app3.shutdown();
     race_app.shutdown();
     supervise.abort();
+    Ok(())
+}
+
+fn seed_paired_phone(core: &Core) -> Result<()> {
+    let phone = Phone::new()?;
+    core.state.store.lock().pair_phone(&PairedPhone {
+        id: phone.id(),
+        name: "Test Phone".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(phone.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        pairing: Some(uuid::Uuid::new_v4().to_string()),
+        ..PairedPhone::default()
+    })?;
+    Ok(())
+}
+
+fn saved_phones_switch() -> Result<Option<bool>> {
+    let file = crate::config::connections_path(&crate::config::file());
+    let connections: river_pilot_net::settings::Connections =
+        toml::from_str(&fs_err::read_to_string(file)?)?;
+    Ok(connections.phones)
+}
+
+fn other_free_port(avoid: u16) -> Result<u16> {
+    for _ in 0..16 {
+        let port = free_port()?;
+        if port != avoid {
+            return Ok(port);
+        }
+    }
+    bail!("could not pick a port different from {avoid}")
+}
+
+fn arm_provision_gate() -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    *crate::phones::PROVISION_GATE.lock() = Some((reached.clone(), go.clone()));
+    (reached, go)
+}
+
+/// Regression (Bug A race): changing the UDP port while phones are off starts
+/// fallback provisioning; turning phones on before its write lands must leave
+/// `connections.phones == Some(true)` on disk, in memory, and after reload,
+/// with `phones.toml` updated to the new port and `enabled = true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_provisioning_race_never_overwrites_newer_phones_enable() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    seed_paired_phone(&core)?;
+    let port = free_port()?;
+    crate::config::patch(&core, json!({"connections": direct_only(port)})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(older_phones()?.context("initial fallback")?.port, port);
+
+    crate::config::patch(&core, json!({"connections": {"phones": false}})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(older_phones()?.map(|p| p.enabled), Some(false));
+
+    let (reached, go) = arm_provision_gate();
+    let next = other_free_port(port)?;
+    crate::config::patch(&core, json!({"connections": {"port": next}})).await?;
+    timeout(WAIT, reached.notified()).await?;
+
+    crate::config::patch(&core, json!({"connections": {"phones": true}})).await?;
+    assert_eq!(saved_phones_switch()?, Some(true));
+
+    go.notify_one();
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+
+    assert_eq!(saved_phones_switch()?, Some(true));
+    assert_eq!(
+        core.state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        Some(true)
+    );
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: true,
+            address: "127.0.0.1".into(),
+            port: next,
+        })
+    );
+
+    crate::config::reload(&core);
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(saved_phones_switch()?, Some(true));
+    assert_eq!(
+        core.state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        Some(true)
+    );
+    Ok(())
+}
+
+/// Regression (Bug A reverse race): turning phones off while a port-change
+/// fallback write is in flight must not let the older `phones = true` snapshot
+/// write `enabled = true` back into `phones.toml`.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_provisioning_race_never_restores_stale_enabled_after_phones_disable() -> Result<()>
+{
+    let _guard = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    seed_paired_phone(&core)?;
+    let port = free_port()?;
+    crate::config::patch(&core, json!({"connections": direct_only(port)})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(older_phones()?.map(|p| p.enabled), Some(true));
+
+    let (reached, go) = arm_provision_gate();
+    let next = other_free_port(port)?;
+    crate::config::patch(&core, json!({"connections": {"port": next}})).await?;
+    timeout(WAIT, reached.notified()).await?;
+
+    crate::config::patch(&core, json!({"connections": {"phones": false}})).await?;
+    assert_eq!(saved_phones_switch()?, Some(false));
+
+    // Hold the follow-up provisioner queued by the disable save so we inspect
+    // the exact state left by the first (stale) provisioner before it runs.
+    let (reached2, go2) = arm_provision_gate();
+    go.notify_one();
+    timeout(WAIT, reached2.notified()).await?;
+
+    assert_eq!(saved_phones_switch()?, Some(false));
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.1".into(),
+            port: next,
+        })
+    );
+
+    go2.notify_one();
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+
+    assert_eq!(saved_phones_switch()?, Some(false));
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.1".into(),
+            port: next,
+        })
+    );
+    Ok(())
+}
+
+/// Regression (Bug A unset): on a paired host with explicit listen addresses
+/// and port but no `phones` key (`None`), fallback provisioning alone must
+/// keep `connections.phones` absent (`None`) so linked personal computers can
+/// still enable phones on demand.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_provisioning_keeps_unset_phones_none() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    seed_paired_phone(&core)?;
+    let port = free_port()?;
+    let mut connections = direct_only(port);
+    connections.as_object_mut().unwrap().remove("phones");
+
+    crate::config::patch(&core, json!({"connections": connections})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+
+    assert_eq!(saved_phones_switch()?, None);
+    let table: toml::Table = toml::from_str(&fs_err::read_to_string(
+        crate::config::connections_path(&crate::config::file()),
+    )?)?;
+    assert!(
+        !table.contains_key("phones"),
+        "provisioning must not write a `phones` key into connections.toml: {table:?}"
+    );
+    assert_eq!(
+        core.state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        None
+    );
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.1".into(),
+            port,
+        })
+    );
+
+    crate::config::reload(&core);
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(saved_phones_switch()?, None);
+    Ok(())
+}
+
+/// Regression (Bug A explicit off): fallback provisioning on a paired host
+/// with explicit `connections.phones == Some(false)` keeps `Some(false)` across
+/// provisioning, port updates, and reloads.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_provisioning_keeps_explicit_phones_false() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    seed_paired_phone(&core)?;
+    let port = free_port()?;
+    let mut connections = direct_only(port);
+    connections["phones"] = json!(false);
+
+    crate::config::patch(&core, json!({"connections": connections})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(saved_phones_switch()?, Some(false));
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.1".into(),
+            port,
+        })
+    );
+
+    let next = other_free_port(port)?;
+    crate::config::patch(&core, json!({"connections": {"port": next}})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(saved_phones_switch()?, Some(false));
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.1".into(),
+            port: next,
+        })
+    );
+
+    crate::config::reload(&core);
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(saved_phones_switch()?, Some(false));
+    assert_eq!(
+        core.state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        Some(false)
+    );
+    Ok(())
+}
+
+/// Regression (Bug A owned fields): fallback provisioning still updates the
+/// `address` and `port` it owns in `phones.toml` and `reach().fallback` while
+/// leaving `connections.phones` untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_provisioning_updates_owned_port_and_address() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    seed_paired_phone(&core)?;
+    let port1 = free_port()?;
+    let mut connections = direct_only(port1);
+    connections.as_object_mut().unwrap().remove("phones");
+
+    crate::config::patch(&core, json!({"connections": connections})).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.1".into(),
+            port: port1,
+        })
+    );
+    assert_eq!(
+        crate::phone_endpoint::reach()
+            .fallback
+            .as_ref()
+            .map(|f| f.url.as_str()),
+        Some(format!("wss://127.0.0.1:{port1}/client").as_str())
+    );
+    assert_eq!(saved_phones_switch()?, None);
+
+    let port2 = other_free_port(port1)?;
+    crate::config::patch(
+        &core,
+        json!({"connections": {"listen": ["127.0.0.2"], "port": port2}}),
+    )
+    .await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    assert_eq!(
+        older_phones()?,
+        Some(OlderPhones {
+            enabled: false,
+            address: "127.0.0.2".into(),
+            port: port2,
+        })
+    );
+    assert_eq!(
+        crate::phone_endpoint::reach()
+            .fallback
+            .as_ref()
+            .map(|f| f.url.as_str()),
+        Some(format!("wss://127.0.0.2:{port2}/client").as_str())
+    );
+    assert_eq!(saved_phones_switch()?, None);
     Ok(())
 }

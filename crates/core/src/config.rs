@@ -1610,6 +1610,51 @@ pub(crate) fn patch_connections(config_path: &Path, patch: Value) -> Result<()> 
     )
 }
 
+/// Writes `phones.toml` as a rollback fallback (`crate::phones::provision`)
+/// from the current on-disk `connections.toml` under `PUBLISH` + `SAVES`.
+/// Never writes or mirrors into `connections.toml`, so it cannot overwrite a
+/// concurrent enable or turn an unset `connections.phones` (`None`) into
+/// `Some(false)`. Returns `Ok(None)` if settings closed, moved, or changed.
+pub(crate) fn save_phones_fallback(
+    core: &Core,
+    expected_listen: &river_pilot_net::settings::Listen,
+    address: &str,
+) -> Result<Option<u16>> {
+    let _publish = lock_publish();
+    if is_closed(core) {
+        return Ok(None);
+    }
+    let path = file();
+    let save = lock_saves();
+    if phones_moved(&path) {
+        return Ok(None);
+    }
+    let Some(connections) =
+        load_connections(&path)?.filter(|c| c.listen == *expected_listen && c.port != 0)
+    else {
+        return Ok(None);
+    };
+    let provided = Phones {
+        enabled: connections.phones_enabled(),
+        address: address.to_owned(),
+        port: connections.port,
+    };
+    let wrote = !Phones::path(&path).exists() || Phones::load(&path)? != provided;
+    if wrote {
+        Phones::patch(&path, serde_json::to_value(&provided)?)?;
+    }
+    drop(save);
+    if wrote {
+        let for_clients = {
+            let mut config = core.state.config.lock();
+            config.phones = provided;
+            config.for_clients()?
+        };
+        core.emit("river-pilot-config", for_clients)?;
+    }
+    Ok(Some(connections.port))
+}
+
 /// Which web search agents get. `mode` unset is the default, provider-hosted
 /// search; it stays unset so a later default reaches hosts that never chose.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

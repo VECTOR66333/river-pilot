@@ -53,8 +53,7 @@ let consentStateHandler: ((udid: string) => Promise<ConsentState | null>) | unde
 let setConsentHandler: ((udid: string, allowed: boolean) => Promise<ConsentState>) | undefined;
 let ownersState: Record<string, DeviceOwnership> | undefined;
 let openHandler:
-  | ((args: Record<string, unknown>, generation: number) => Promise<object>)
-  | undefined;
+  ((args: Record<string, unknown>, generation: number) => Promise<object>) | undefined;
 
 type ScreenListener = (event: { payload: { generation: number; screen: object } }) => void;
 /** The host's `simulator-screen` listeners. */
@@ -2190,4 +2189,276 @@ it('preserves early screen geometry updates for a replacement open when a supers
     generation: 2,
     input: { kind: 'touch', phase: 'down', x: 900, y: 600 },
   });
+});
+
+it('preserves side-by-side mode and chosen devices per thread when switching to another chat and back', async () => {
+  daemonIsLocal = true;
+  const iosA = '11111111-AAAA-BBBB-CCCC-000000000001';
+  const iosB = '11111111-AAAA-BBBB-CCCC-000000000002';
+  const androidA = 'android:Pixel_10';
+  devices = [
+    iphone(iosA, 'Booted', 30),
+    iphone(iosB, 'Booted', 20),
+    {
+      udid: androidA,
+      name: 'Pixel 10',
+      runtime: 'Android API 37',
+      state: 'Booted',
+      uptimeSecs: 10,
+    },
+  ];
+  const threadA = mkThread('thread-a', 'Mobile parity');
+  const threadB = mkThread('thread-b', 'Backend fix');
+
+  // Open chat A, turn on Side by side, and pick non-default enabled primary & secondary devices
+  // (automatic defaults are androidA as primary and iosA as secondary).
+  await act(async () =>
+    root.render(
+      <SimulatorPane key={threadA.id} active thread={threadA} threads={[threadA, threadB]} />,
+    ),
+  );
+  await settle();
+  await act(async () => button('Side by side')!.click());
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(2);
+
+  const primarySelect = container.querySelector<HTMLSelectElement>(
+    'select[aria-label="Primary device"]',
+  )!;
+  const secondarySelect = container.querySelector<HTMLSelectElement>(
+    'select[aria-label="Secondary device"]',
+  )!;
+  expect(Array.from(primarySelect.options).find((o) => o.value === iosB)?.disabled).toBe(false);
+  await act(async () => {
+    primarySelect.value = iosB;
+    primarySelect.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle();
+  expect(Array.from(secondarySelect.options).find((o) => o.value === iosA)?.disabled).toBe(false);
+  await act(async () => {
+    secondarySelect.value = iosA;
+    secondarySelect.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await settle();
+
+  // Switch to chat B (remounts SimulatorPane, matching RecordPane keyed by thread.id).
+  // Chat B has its own view and stays single-device.
+  await act(async () =>
+    root.render(
+      <SimulatorPane key={threadB.id} active thread={threadB} threads={[threadA, threadB]} />,
+    ),
+  );
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(1);
+  expect(button('Side by side')?.getAttribute('aria-pressed')).toBe('false');
+
+  // Come back to chat A: side-by-side mode and both non-default chosen devices are restored.
+  calls.length = 0;
+  await act(async () =>
+    root.render(
+      <SimulatorPane key={threadA.id} active thread={threadA} threads={[threadA, threadB]} />,
+    ),
+  );
+  await settle();
+  expect(button('Side by side')?.getAttribute('aria-pressed')).toBe('true');
+  expect(container.querySelectorAll('canvas')).toHaveLength(2);
+  expect(
+    container.querySelector<HTMLSelectElement>('select[aria-label="Primary device"]')?.value,
+  ).toBe(iosB);
+  expect(
+    container.querySelector<HTMLSelectElement>('select[aria-label="Secondary device"]')?.value,
+  ).toBe(iosA);
+  expect(
+    named('simulator_open').some((call) => call.args.udid === iosB && call.args.slot === undefined),
+  ).toBe(true);
+  expect(
+    named('simulator_open').some(
+      (call) => call.args.udid === iosA && call.args.slot === 'secondary',
+    ),
+  ).toBe(true);
+
+  // Turning Side by side off persists across another chat switch.
+  await act(async () => button('Side by side')!.click());
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(1);
+
+  await act(async () =>
+    root.render(
+      <SimulatorPane key={threadB.id} active thread={threadB} threads={[threadA, threadB]} />,
+    ),
+  );
+  await settle();
+  await act(async () =>
+    root.render(
+      <SimulatorPane key={threadA.id} active thread={threadA} threads={[threadA, threadB]} />,
+    ),
+  );
+  await settle();
+  expect(button('Side by side')?.getAttribute('aria-pressed')).toBe('false');
+  expect(container.querySelectorAll('canvas')).toHaveLength(1);
+  expect(container.querySelector<HTMLSelectElement>('select[aria-label="Device"]')?.value).toBe(
+    iosB,
+  );
+});
+
+it('retains saved primary and secondary device picks across transient partial or empty device listings', async () => {
+  vi.useFakeTimers();
+  try {
+    const iosA = '33333333-AAAA-BBBB-CCCC-000000000001';
+    const iosB = '33333333-AAAA-BBBB-CCCC-000000000002';
+    const androidDefault = 'android:Pixel_9';
+    const androidA = 'android:Pixel_10';
+    const fullDevices: SimDevice[] = [
+      iphone(iosA, 'Booted', 30),
+      iphone(iosB, 'Booted', 20),
+      {
+        udid: androidDefault,
+        name: 'Pixel 9',
+        runtime: 'Android API 36',
+        state: 'Booted',
+        uptimeSecs: 40,
+      },
+      {
+        udid: androidA,
+        name: 'Pixel 10',
+        runtime: 'Android API 37',
+        state: 'Booted',
+        uptimeSecs: 10,
+      },
+    ];
+    devices = fullDevices;
+    const threadA = mkThread('thread-transient', 'Transient SDK');
+
+    await act(async () =>
+      root.render(<SimulatorPane key={threadA.id} active thread={threadA} threads={[threadA]} />),
+    );
+    await settle();
+    await act(async () => button('Side by side')!.click());
+    await settle();
+
+    // Pick iosB (primary) and androidA (secondary).
+    const primarySelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Primary device"]',
+    )!;
+    const secondarySelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Secondary device"]',
+    )!;
+    await act(async () => {
+      primarySelect.value = iosB;
+      primarySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    await act(async () => {
+      secondarySelect.value = androidA;
+      secondarySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+
+    // Transient partial listing (Android discovery failed, only iOS returned): falls back
+    // temporarily to iosA without erasing the saved Android secondary choice.
+    devices = [iphone(iosA, 'Booted', 30), iphone(iosB, 'Booted', 20)];
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await settle();
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Secondary device"]')?.value,
+    ).toBe(iosA);
+
+    // Intervening remount while still seeing the iOS-only partial listing must still keep
+    // androidA saved so it restores once full discovery recovers.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await act(async () =>
+      root.render(<SimulatorPane key={threadA.id} active thread={threadA} threads={[threadA]} />),
+    );
+    await settle();
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Primary device"]')?.value,
+    ).toBe(iosB);
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Secondary device"]')?.value,
+    ).toBe(iosA);
+
+    devices = fullDevices;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await settle();
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Primary device"]')?.value,
+    ).toBe(iosB);
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Secondary device"]')?.value,
+    ).toBe(androidA);
+
+    // Empty successful listing followed by recovery with a different default primary (androidA
+    // has lowest uptimeSecs) must restore the user's saved primary iosB without remounting.
+    devices = [];
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await settle();
+    expect(container.querySelectorAll('canvas')).toHaveLength(0);
+
+    devices = fullDevices;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await settle();
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Primary device"]')?.value,
+    ).toBe(iosB);
+    expect(
+      container.querySelector<HTMLSelectElement>('select[aria-label="Secondary device"]')?.value,
+    ).toBe(androidA);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('restores per-thread side-by-side state across in-place thread switches and falls back cleanly when devices disappear', async () => {
+  const iosA = '22222222-AAAA-BBBB-CCCC-000000000001';
+  const androidA = 'android:Pixel_10';
+  devices = [
+    iphone(iosA, 'Booted', 20),
+    {
+      udid: androidA,
+      name: 'Pixel 10',
+      runtime: 'Android API 37',
+      state: 'Booted',
+      uptimeSecs: 10,
+    },
+  ];
+  const threadA = mkThread('thread-inplace-a', 'Thread A');
+  const threadB = mkThread('thread-inplace-b', 'Thread B');
+
+  // Corrupt storage for threadB must not break mounting.
+  localStorage.setItem('river-pilot-simulator-view:thread-inplace-b', '{not json');
+
+  await act(async () =>
+    root.render(<SimulatorPane active thread={threadA} threads={[threadA, threadB]} />),
+  );
+  await settle();
+  await act(async () => button('Side by side')!.click());
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(2);
+
+  // Switch thread prop in place to threadB, then back to threadA.
+  await act(async () =>
+    root.render(<SimulatorPane active thread={threadB} threads={[threadA, threadB]} />),
+  );
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(1);
+
+  await act(async () =>
+    root.render(<SimulatorPane active thread={threadA} threads={[threadA, threadB]} />),
+  );
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(2);
+
+  // If fewer than 2 simulators remain on a later remount, fall back to single-device view cleanly.
+  devices = [iphone(iosA, 'Booted', 20)];
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await act(async () =>
+    root.render(<SimulatorPane active thread={threadA} threads={[threadA, threadB]} />),
+  );
+  await settle();
+  expect(container.querySelectorAll('canvas')).toHaveLength(1);
+  expect(container.querySelector<HTMLSelectElement>('select[aria-label="Device"]')?.value).toBe(
+    iosA,
+  );
 });

@@ -135,22 +135,7 @@ struct ThreadView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 if let thread {
-                    let transcript = store.transcript(key)
-                    let hostReady = store.isSynced(host: key.host)
-                    let transcriptCurrent = !store.isTranscriptLoading(key)
-                        && transcript.error == nil
-                        && (transcript.loaded || host?.error != nil || host?.owns(key.thread) != true)
-                        && (host.map { transcript.generation >= $0.syncGeneration } ?? true)
-                    let lag = store.syncLag(host: key.host)
-                    let label: String? = {
-                        if let host, host.error != nil { return "Sync error" }
-                        if host?.online != true { return nil }
-                        if transcript.error != nil { return "Sync error" }
-                        if !hostReady || host?.snapshot == nil { return "Resyncing…" }
-                        if !transcriptCurrent { return "Syncing…" }
-                        if lag > 0 { return "Syncing · \(lag) behind" }
-                        return nil
-                    }()
+                    let label = ThreadTitle.syncLabel(store: store, host: host, key: key)
                     ThreadTitle(thread: thread, state: state(thread), project: project(thread), syncLabel: label)
                 }
             }
@@ -991,6 +976,20 @@ struct ThreadTitle: View {
     let state: FleetState
     let project: String?
     var syncLabel: String?
+
+    @MainActor
+    static func syncLabel(store: ThreadStore, host: HostState?, key: ThreadKey) -> String? {
+        if let host, host.error != nil { return "Sync error" }
+        if host?.online != true { return nil }
+        let transcript = store.transcript(key)
+        if transcript.error != nil { return "Sync error" }
+        if !store.isSynced(host: key.host) || host?.snapshot == nil { return "Resyncing…" }
+        let transcriptCurrent = !store.isTranscriptLoading(key)
+            && (transcript.loaded || host?.owns(key.thread) != true)
+            && (host.map { transcript.generation >= $0.syncGeneration } ?? true)
+        if !transcriptCurrent { return "Syncing…" }
+        return nil
+    }
 
     var body: some View {
         VStack(spacing: 1) {

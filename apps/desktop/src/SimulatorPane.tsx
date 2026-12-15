@@ -92,6 +92,55 @@ const STREAM_FPS = 30;
 const STREAM_MAX_WIDTH: number | null = null;
 const SIDE_BY_SIDE_MAX_WIDTH = 960;
 
+const SIMULATOR_VIEW_KEY = 'river-pilot-simulator-view:';
+
+interface SavedSimulatorView {
+  sideBySide: boolean;
+  primaryUdid?: string;
+  secondaryUdid?: string;
+}
+
+const simulatorViewKey = (threadId: string | undefined) =>
+  `${SIMULATOR_VIEW_KEY}${threadId || 'empty'}`;
+
+function readSimulatorView(threadId: string | undefined): SavedSimulatorView {
+  try {
+    const raw = localStorage.getItem(simulatorViewKey(threadId));
+    if (!raw) return { sideBySide: false };
+    const parsed = JSON.parse(raw) as Partial<SavedSimulatorView> | null;
+    if (!parsed || typeof parsed !== 'object') return { sideBySide: false };
+    return {
+      sideBySide: parsed.sideBySide === true,
+      primaryUdid:
+        typeof parsed.primaryUdid === 'string' && parsed.primaryUdid
+          ? parsed.primaryUdid
+          : undefined,
+      secondaryUdid:
+        typeof parsed.secondaryUdid === 'string' && parsed.secondaryUdid
+          ? parsed.secondaryUdid
+          : undefined,
+    };
+  } catch {
+    return { sideBySide: false };
+  }
+}
+
+function writeSimulatorView(threadId: string | undefined, view: SavedSimulatorView): void {
+  try {
+    const key = simulatorViewKey(threadId);
+    if (!view.sideBySide && !view.primaryUdid && !view.secondaryUdid) {
+      localStorage.removeItem(key);
+      return;
+    }
+    const payload: SavedSimulatorView = { sideBySide: view.sideBySide };
+    if (view.primaryUdid) payload.primaryUdid = view.primaryUdid;
+    if (view.secondaryUdid) payload.secondaryUdid = view.secondaryUdid;
+    localStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
 /** How long the pane says where a screenshot went. */
 const SAVED_NOTICE_MS = 2500;
 
@@ -1014,10 +1063,14 @@ export function SimulatorPane({
     () => document.visibilityState === 'visible',
   );
   const active = shown && windowVisible;
+  const threadId = thread?.id;
+  const [initialView] = useState(() => readSimulatorView(threadId));
   const [devices, setDevices] = useState<SimDevice[]>();
-  const [udid, setUdid] = useState<string>();
-  const [secondaryUdid, setSecondaryUdid] = useState<string>();
-  const [sideBySide, setSideBySide] = useState(false);
+  const devicesRef = useRef<SimDevice[] | undefined>(undefined);
+  const [udid, setUdid] = useState<string | undefined>(initialView.primaryUdid);
+  const [secondaryUdid, setSecondaryUdid] = useState<string | undefined>(initialView.secondaryUdid);
+  const [sideBySide, setSideBySide] = useState(initialView.sideBySide);
+  const splitActive = sideBySide && (!devices || devices.length >= 2);
   const [showAllRunning, setShowAllRunning] = useState(false);
   const [bootingUdids, setBootingUdids] = useState<string[]>([]);
   const [localDaemon, setLocalDaemon] = useState(false);
@@ -1036,17 +1089,16 @@ export function SimulatorPane({
   const [hinges, setHinges] = useState<Record<string, number>>({});
   const lastHostHingesRef = useRef<Record<string, number | undefined>>({});
   const shownRef = useRef(shown);
-  const sideBySideStateRef = useRef(sideBySide);
+  const sideBySideStateRef = useRef(splitActive);
   const attachedBySlotRef = useRef<Partial<Record<Slot, string>>>({});
+  const savedViewRef = useRef<SavedSimulatorView>(initialView);
 
   const onSlotAttached = useCallback((slot: Slot, nextUdid: string | undefined) => {
     attachedBySlotRef.current[slot] = nextUdid;
   }, []);
 
-  const [picked, setPicked] = useState(false);
-  const pickedRef = useRef(false);
-  const [secondaryPicked, setSecondaryPicked] = useState(false);
-  const threadId = thread?.id;
+  const [picked, setPicked] = useState(Boolean(initialView.primaryUdid));
+  const [secondaryPicked, setSecondaryPicked] = useState(Boolean(initialView.secondaryUdid));
 
   useEffect(() => {
     shownRef.current = shown;
@@ -1068,14 +1120,27 @@ export function SimulatorPane({
     };
   }, [shown]);
 
-  // Reset auto-selection pin when switching to a different thread.
+  // Restore each thread's saved view state when switching threads without unmounting.
   const prevThreadId = useRef(threadId);
+  const updateSavedView = useCallback((patch: Partial<SavedSimulatorView>) => {
+    const next: SavedSimulatorView = { ...savedViewRef.current, ...patch };
+    savedViewRef.current = next;
+    writeSimulatorView(prevThreadId.current, next);
+  }, []);
+
   useEffect(() => {
     if (prevThreadId.current === threadId) return;
     prevThreadId.current = threadId;
-    pickedRef.current = false;
-    setPicked(false);
-    setSecondaryPicked(false);
+    const restored = readSimulatorView(threadId);
+    savedViewRef.current = restored;
+    setSideBySide(restored.sideBySide);
+    setPicked(Boolean(restored.primaryUdid));
+    setUdid(
+      restored.primaryUdid ??
+        (devicesRef.current ? firstDevice(devicesRef.current)?.udid : undefined),
+    );
+    setSecondaryPicked(Boolean(restored.secondaryUdid));
+    setSecondaryUdid(restored.secondaryUdid);
   }, [threadId]);
 
   const clearHinge = useCallback((target: string) => {
@@ -1213,8 +1278,12 @@ export function SimulatorPane({
     [localDaemon, threadId, ownersMap],
   );
 
+  const primaryPinnedAvailable = Boolean(
+    picked && udid && devices?.some((entry) => entry.udid === udid),
+  );
+
   const matchedDevice = useMemo(() => {
-    if (picked || !devices?.length) return undefined;
+    if (primaryPinnedAvailable || !devices?.length) return undefined;
     if (localDaemon && threadId) {
       const activeMine = devices.find((entry) => {
         const calls = activityByUdid.get(canonicalUdid(entry.udid)) ?? [];
@@ -1246,7 +1315,7 @@ export function SimulatorPane({
     }
     return undefined;
   }, [
-    picked,
+    primaryPinnedAvailable,
     devices,
     localDaemon,
     threadId,
@@ -1258,12 +1327,18 @@ export function SimulatorPane({
     udid,
   ]);
 
-  const effectiveUdid = matchedDevice?.udid ?? udid;
+  const effectiveUdid =
+    matchedDevice?.udid ??
+    (udid && (!devices || devices.some((entry) => entry.udid === udid))
+      ? udid
+      : devices
+        ? firstDevice(devices)?.udid
+        : undefined);
   const orderedDevices = useMemo(() => (devices ? orderDevices(devices) : undefined), [devices]);
   const device = devices?.find((entry) => entry.udid === effectiveUdid);
 
   const effectiveSecondaryUdid = useMemo(() => {
-    if (!sideBySide || !devices?.length) return undefined;
+    if (!splitActive || !devices?.length) return undefined;
     if (
       secondaryPicked &&
       secondaryUdid &&
@@ -1274,7 +1349,7 @@ export function SimulatorPane({
     }
     return pickSecondaryDevice(devices, effectiveUdid, threadId, ownersMap, activityByUdid)?.udid;
   }, [
-    sideBySide,
+    splitActive,
     devices,
     secondaryPicked,
     secondaryUdid,
@@ -1291,8 +1366,8 @@ export function SimulatorPane({
   }, [effectiveUdid]);
 
   useEffect(() => {
-    sideBySideStateRef.current = sideBySide;
-    if (!sideBySide && shownRef.current) {
+    sideBySideStateRef.current = splitActive;
+    if (!splitActive && shownRef.current) {
       const sec = attachedBySlotRef.current.secondary;
       attachedBySlotRef.current.secondary = undefined;
       if (
@@ -1304,7 +1379,7 @@ export function SimulatorPane({
         void invoke('simulator_detach', { udid: sec, slot: 'secondary' }).catch(report);
       }
     }
-  }, [sideBySide]);
+  }, [splitActive]);
 
   const effectiveSecondaryRef = useRef<string | undefined>(undefined);
   useEffect(() => {
@@ -1367,6 +1442,7 @@ export function SimulatorPane({
     () =>
       invoke<SimDevice[]>('simulator_devices').then(
         (listed) => {
+          devicesRef.current = listed;
           setDevices(listed);
           const prevHost = lastHostHingesRef.current;
           const nextHost: Record<string, number | undefined> = {};
@@ -1395,13 +1471,7 @@ export function SimulatorPane({
             }
             return changed ? next : current;
           });
-          setUdid((current) =>
-            current &&
-            listed.some((entry) => entry.udid === current) &&
-            (pickedRef.current || current === firstDevice(listed)?.udid)
-              ? current
-              : firstDevice(listed)?.udid,
-          );
+          setUdid(() => savedViewRef.current.primaryUdid ?? firstDevice(listed)?.udid);
           const displayed = effectiveUdidRef.current;
           refreshConsent(
             displayed && listed.some((entry) => entry.udid === displayed)
@@ -1415,6 +1485,7 @@ export function SimulatorPane({
           refreshOwners();
         },
         (error) => {
+          devicesRef.current = [];
           setDevices([]);
           void report(error);
         },
@@ -1480,9 +1551,9 @@ export function SimulatorPane({
   }, [active, effectiveUdid, refreshConsent]);
 
   useEffect(() => {
-    if (!active || !sideBySide || !effectiveSecondaryUdid) return;
+    if (!active || !splitActive || !effectiveSecondaryUdid) return;
     refreshConsent(effectiveSecondaryUdid);
-  }, [active, sideBySide, effectiveSecondaryUdid, refreshConsent]);
+  }, [active, splitActive, effectiveSecondaryUdid, refreshConsent]);
 
   const primaryConsent = effectiveUdid ? consentByUdid[effectiveUdid] : undefined;
   const secondaryConsent = effectiveSecondaryUdid
@@ -1494,12 +1565,13 @@ export function SimulatorPane({
   const bootDevice = async (targetUdid: string | undefined, slot: Slot) => {
     if (!targetUdid || bootingUdids.includes(targetUdid)) return;
     if (slot === 'primary') {
-      pickedRef.current = true;
       setPicked(true);
       setUdid(targetUdid);
+      updateSavedView({ primaryUdid: targetUdid });
     } else {
       setSecondaryPicked(true);
       setSecondaryUdid(targetUdid);
+      updateSavedView({ secondaryUdid: targetUdid });
     }
     clearHinge(targetUdid);
     setBootingUdids((current) =>
@@ -1675,12 +1747,13 @@ export function SimulatorPane({
   const shutdownDevice = async (targetUdid: string | undefined, slot?: Slot) => {
     if (!targetUdid || stoppingUdids.includes(targetUdid)) return;
     if (slot === 'primary') {
-      pickedRef.current = true;
       setPicked(true);
       setUdid(targetUdid);
+      updateSavedView({ primaryUdid: targetUdid });
     } else if (slot === 'secondary') {
       setSecondaryPicked(true);
       setSecondaryUdid(targetUdid);
+      updateSavedView({ secondaryUdid: targetUdid });
     }
     clearHinge(targetUdid);
     setDisplayMenuOpen(false);
@@ -1714,24 +1787,27 @@ export function SimulatorPane({
   };
 
   const toggleSideBySide = () => {
+    const next = showAllRunning ? true : !sideBySide;
     setShowAllRunning(false);
-    setSideBySide((current) => {
-      const next = !current;
-      if (next && devices?.length) {
-        const pickedPair = pickSecondaryDevice(
-          devices,
-          effectiveUdid,
-          threadId,
-          ownersMap,
-          activityByUdid,
-        );
-        if (pickedPair) {
-          setSecondaryUdid(pickedPair.udid);
-          setSecondaryPicked(false);
-        }
+    if (next === sideBySide) return;
+    setSideBySide(next);
+    if (next && devices?.length) {
+      const pickedPair = pickSecondaryDevice(
+        devices,
+        effectiveUdid,
+        threadId,
+        ownersMap,
+        activityByUdid,
+      );
+      if (pickedPair) {
+        setSecondaryUdid(pickedPair.udid);
+        setSecondaryPicked(false);
       }
-      return next;
-    });
+    } else if (!next) {
+      setSecondaryUdid(undefined);
+      setSecondaryPicked(false);
+    }
+    updateSavedView({ sideBySide: next, secondaryUdid: undefined });
   };
 
   const toggleAllRunning = () => {
@@ -1740,22 +1816,33 @@ export function SimulatorPane({
   };
 
   const switchThreadDevice = (nextUdid: string) => {
-    pickedRef.current = true;
     setPicked(true);
     setUdid(nextUdid);
+    updateSavedView({ primaryUdid: nextUdid });
   };
 
   const watchRunningDevice = (primaryTarget: string, secondaryTarget?: string) => {
     setShowAllRunning(false);
-    pickedRef.current = true;
     setPicked(true);
     setUdid(primaryTarget);
     if (secondaryTarget) {
       setSecondaryPicked(true);
       setSecondaryUdid(secondaryTarget);
       setSideBySide(true);
+      updateSavedView({
+        sideBySide: true,
+        primaryUdid: primaryTarget,
+        secondaryUdid: secondaryTarget,
+      });
     } else {
+      setSecondaryPicked(false);
+      setSecondaryUdid(undefined);
       setSideBySide(false);
+      updateSavedView({
+        sideBySide: false,
+        primaryUdid: primaryTarget,
+        secondaryUdid: undefined,
+      });
     }
   };
 
@@ -1763,12 +1850,13 @@ export function SimulatorPane({
     if (!value) return;
     setDisplayMenuOpen(false);
     if (slot === 'primary') {
-      pickedRef.current = true;
       setPicked(true);
       setUdid(value);
+      updateSavedView({ primaryUdid: value });
     } else {
       setSecondaryPicked(true);
       setSecondaryUdid(value);
+      updateSavedView({ secondaryUdid: value });
     }
   };
 
@@ -1893,7 +1981,7 @@ export function SimulatorPane({
     ownedByThisThread: boolean;
   }[] = [];
   if (localDaemon && anyConsent && isolationSupported) {
-    const candidates = sideBySide ? [device, secondaryDevice] : [device];
+    const candidates = splitActive ? [device, secondaryDevice] : [device];
     for (const entry of candidates) {
       if (!entry || !booted(entry)) continue;
       const key = canonicalUdid(entry.udid);
@@ -1926,7 +2014,7 @@ export function SimulatorPane({
       menuOwnerItems.push({
         udid: entry.udid,
         name: entry.name,
-        ownerSummary: sideBySide ? `${entry.name} · ${ownerSummary}` : ownerSummary,
+        ownerSummary: splitActive ? `${entry.name} · ${ownerSummary}` : ownerSummary,
         hasOwners: entryOwners.length > 0,
         canClaim,
         canRelease,
@@ -1938,7 +2026,7 @@ export function SimulatorPane({
   return (
     <div className="simulator document-body" aria-label="Simulator">
       <div className="simulator-controls">
-        {!sideBySide && !showAllRunning && (
+        {!splitActive && !showAllRunning && (
           <select
             aria-label="Device"
             value={effectiveUdid ?? ''}
@@ -1955,7 +2043,7 @@ export function SimulatorPane({
             ))}
           </select>
         )}
-        {!sideBySide &&
+        {!splitActive &&
           !showAllRunning &&
           device &&
           (!booted(device) || primaryBooting) &&
@@ -1975,7 +2063,7 @@ export function SimulatorPane({
             type="button"
             aria-label="Side by side"
             data-tooltip="Side by side"
-            aria-pressed={sideBySide && !showAllRunning}
+            aria-pressed={splitActive && !showAllRunning}
             onClick={toggleSideBySide}
           >
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
@@ -2030,18 +2118,18 @@ export function SimulatorPane({
         )}
         {!showAllRunning &&
           anyConsent &&
-          (sideBySide || (device && (booted(device) || primaryStopping) && !primaryBooting)) && (
+          (splitActive || (device && (booted(device) || primaryStopping) && !primaryBooting)) && (
             <div className="simulator-menu-wrap">
               <button
                 type="button"
                 aria-label="Display"
                 data-tooltip={
-                  displayMenuOpen || (!sideBySide && primaryStopping)
+                  displayMenuOpen || (!splitActive && primaryStopping)
                     ? undefined
                     : 'Simulator settings'
                 }
                 aria-expanded={displayMenuOpen}
-                disabled={!sideBySide && primaryStopping}
+                disabled={!splitActive && primaryStopping}
                 onClick={toggleDisplayMenu}
               >
                 <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
@@ -2072,7 +2160,7 @@ export function SimulatorPane({
               </button>
               {displayMenuOpen && (
                 <div className="simulator-menu" role="dialog" aria-label="Simulator settings">
-                  {!sideBySide && primaryConsent && effectiveUdid && (
+                  {!splitActive && primaryConsent && effectiveUdid && (
                     <label className="simulator-menu-toggle">
                       Allow agent on this device
                       <input
@@ -2107,7 +2195,7 @@ export function SimulatorPane({
                     </label>
                   )}
                   {isolationSupported &&
-                    !sideBySide &&
+                    !splitActive &&
                     primaryConsent &&
                     effectiveUdid &&
                     primaryConsent.isolationMode === 'isolated' && (
@@ -2161,7 +2249,7 @@ export function SimulatorPane({
               )}
             </div>
           )}
-        {!sideBySide &&
+        {!splitActive &&
           !showAllRunning &&
           device &&
           (booted(device) || primaryStopping) &&
@@ -2178,7 +2266,7 @@ export function SimulatorPane({
           )}
       </div>
 
-      {!sideBySide && !showAllRunning && threadDevices.length >= 2 && (
+      {!splitActive && !showAllRunning && threadDevices.length >= 2 && (
         <div
           className="simulator-thread-devices"
           role="group"
@@ -2353,7 +2441,7 @@ export function SimulatorPane({
             })
           )}
         </div>
-      ) : sideBySide ? (
+      ) : splitActive ? (
         <div className="simulator-split">
           {(
             [
