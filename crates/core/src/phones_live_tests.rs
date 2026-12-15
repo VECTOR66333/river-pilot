@@ -6660,3 +6660,196 @@ async fn fallback_provisioning_updates_owned_port_and_address() -> Result<()> {
     assert_eq!(saved_phones_switch()?, None);
     Ok(())
 }
+
+fn arm_configure_read_gate() -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    *crate::phones::CONFIGURE_READ_GATE.lock() = Some((reached_tx, resume_rx));
+    (reached_rx, resume_tx)
+}
+
+struct ParkedLeaseDrop {
+    resume: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ParkedLeaseDrop {
+    async fn spawn(core: &Core, lease: crate::phone_endpoint::ProbeLease) -> Result<Self> {
+        let (reached, resume) = arm_configure_read_gate();
+        let runtime = core.runtime().clone();
+        let thread = std::thread::spawn(move || {
+            let _entered = runtime.enter();
+            drop(lease);
+        });
+        let parked = Self {
+            resume: Some(resume),
+            thread: Some(thread),
+        };
+        timeout(WAIT, reached).await??;
+        Ok(parked)
+    }
+
+    async fn release(mut self) -> Result<()> {
+        if let Some(resume) = self.resume.take() {
+            let _ = resume.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            tokio::task::spawn_blocking(move || thread.join())
+                .await?
+                .map_err(|_| anyhow::anyhow!("probe lease drop thread panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ParkedLeaseDrop {
+    fn drop(&mut self) {
+        drop(self.resume.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Regression (Bug B, off -> on): a `ProbeLease::drop` racing a newer save
+/// that turns phones on must never apply its older "phones off" snapshot over
+/// the newer save; the endpoint stays Ready and pairing works.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_probe_lease_drop_never_turns_phones_off_after_newer_enable() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let (_root, core, supervise) = fresh(direct_only(free_port_below_ephemeral()?)).await?;
+    crate::config::patch(&core, json!({"connections": {"phones": false}})).await?;
+    wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Off)).await?;
+
+    let lease = crate::phone_endpoint::acquire_probe_lease(&core);
+    crate::phone_endpoint::wait_for_ready(WAIT).await?;
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+
+    let parked = ParkedLeaseDrop::spawn(&core, lease).await?;
+
+    // Run the contending synchronous save on the blocking pool so even a
+    // single-worker Tokio runtime continues driving the timeout below.
+    let (save_entered_tx, save_entered_rx) = tokio::sync::oneshot::channel();
+    let core_for_save = core.clone();
+    let mut saving = tokio::task::spawn_blocking(move || {
+        let _ = save_entered_tx.send(());
+        crate::config::patch_at(
+            &core_for_save,
+            &crate::config::file(),
+            json!({"connections": {"phones": true}}),
+        )
+    });
+    timeout(WAIT, save_entered_rx).await??;
+
+    // Under the fix, `parked` holds `config::PUBLISH` so `saving` blocks until
+    // `parked.release()` finishes. If `configure` were unserialized (reverted),
+    // `saving` completes inside this window and reaches Ready before the stale
+    // lease drop resumes and turns the endpoint off.
+    if let Ok(saved) = tokio::time::timeout(Duration::from_millis(200), &mut saving).await {
+        saved??;
+        crate::phone_endpoint::wait_for_pairing_ready(WAIT).await?;
+        parked.release().await?;
+    } else {
+        parked.release().await?;
+        timeout(WAIT, saving).await???;
+    }
+
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    wait_until(|| !matches!(crate::phone_endpoint::state(), EndpointState::Starting)).await?;
+
+    assert!(
+        matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. }),
+        "expected Ready after newer enable, got {:?}",
+        crate::phone_endpoint::state()
+    );
+    crate::phone_endpoint::wait_for_pairing_ready(WAIT).await?;
+    let offer = crate::phones::backend(&core, "phone_pair", &json!({})).await?;
+    assert!(offer["link"].is_string(), "expected pairing link: {offer}");
+    assert_eq!(saved_phones_switch()?, Some(true));
+    assert_eq!(
+        core.state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        Some(true)
+    );
+    supervise.abort();
+    Ok(())
+}
+
+/// Regression (Bug B, on -> off, security-relevant): a `ProbeLease::drop`
+/// racing a newer save that turns phones off must never apply its older
+/// "phones on" snapshot and re-enable the endpoint after the user turned
+/// phones off.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_probe_lease_drop_never_re_enables_phones_after_newer_disable() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let (_root, core, supervise) = fresh(direct_only(free_port_below_ephemeral()?)).await?;
+
+    let lease = crate::phone_endpoint::acquire_probe_lease(&core);
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+
+    let parked = ParkedLeaseDrop::spawn(&core, lease).await?;
+
+    // Run the contending synchronous save on the blocking pool so even a
+    // single-worker Tokio runtime continues driving the timeout below.
+    let (save_entered_tx, save_entered_rx) = tokio::sync::oneshot::channel();
+    let core_for_save = core.clone();
+    let mut saving = tokio::task::spawn_blocking(move || {
+        let _ = save_entered_tx.send(());
+        crate::config::patch_at(
+            &core_for_save,
+            &crate::config::file(),
+            json!({"connections": {"phones": false}}),
+        )
+    });
+    timeout(WAIT, save_entered_rx).await??;
+
+    // Under the fix, `parked` holds `config::PUBLISH` so `saving` blocks until
+    // `parked.release()` finishes. If `configure` were unserialized (reverted),
+    // `saving` shuts the endpoint down inside this window and the stale lease
+    // drop then restarts it with `phones = true`.
+    if let Ok(saved) = tokio::time::timeout(Duration::from_millis(200), &mut saving).await {
+        saved??;
+        wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Off)).await?;
+        parked.release().await?;
+    } else {
+        parked.release().await?;
+        timeout(WAIT, saving).await???;
+    }
+
+    timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
+    wait_until(|| !matches!(crate::phone_endpoint::state(), EndpointState::Starting)).await?;
+
+    assert_eq!(crate::phone_endpoint::state(), EndpointState::Off);
+    assert_eq!(crate::phone_endpoint::host_endpoint_status().state, "off");
+    assert!(
+        crate::phone_endpoint::wait_for_pairing_ready(WAIT)
+            .await
+            .is_err(),
+        "pairing must stay off after disable"
+    );
+    assert!(
+        crate::phones::backend(&core, "phone_pair", &json!({}))
+            .await
+            .is_err(),
+        "phone_pair must be refused while phones are off"
+    );
+    assert_eq!(saved_phones_switch()?, Some(false));
+    assert_eq!(
+        core.state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        Some(false)
+    );
+    supervise.abort();
+    Ok(())
+}

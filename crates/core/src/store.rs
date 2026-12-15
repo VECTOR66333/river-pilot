@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -274,6 +274,20 @@ struct CommitTracker {
     /// Incremented in `wal_hook` AFTER SQLite writes frames to `main`'s `-wal`
     /// (never incremented by `TEMP`-only SQLite transactions).
     commits: AtomicU64,
+    /// Frame watermark moved by the last `PRAGMA wal_checkpoint(PASSIVE)` so
+    /// `wal_hook` counts newly appended frames instead of re-arming `immediate`
+    /// on every commit while an open reader keeps SQLite from resetting the WAL
+    /// to frame 1.
+    ///
+    /// Known blind spot: if a complete checkpoint finishes at `N` frames, all
+    /// readers drain so SQLite resets the WAL on the next commit, and that
+    /// single post-reset transaction writes `[max(N, CHECKPOINT_PAGES), N +
+    /// CHECKPOINT_PAGES)` pages (`>= 4 MiB` in one transaction), `pages` stays
+    /// at or above the prior watermark and falls back to `quiet_delay` (2 s,
+    /// or up to `max_dirty_window` = 8 s under sustained writes; still within
+    /// the 10 s durability bound). Similarly, an out-of-order `wal_hook` from
+    /// an auxiliary writer can clear the watermark for at most one extra pass.
+    checkpointed_pages: AtomicI32,
     /// Whether the parent directory has been synced for the current WAL file
     /// (Unix ext4/XFS requires syncing the parent directory once when a fresh
     /// `-wal` directory entry is created under `synchronous=NORMAL`).
@@ -283,6 +297,31 @@ struct CommitTracker {
     shutdown_fenced: AtomicBool,
     #[cfg(test)]
     wal_syncs: AtomicU64,
+}
+
+impl CommitTracker {
+    fn record_checkpointed(&self, log: i64, moved: i64) {
+        if log >= 0 && moved >= 0 {
+            let pages = i32::try_from(moved).unwrap_or(i32::MAX);
+            self.checkpointed_pages.store(pages, Ordering::Release);
+        }
+    }
+
+    fn hit_page_limit(&self, pages: i32) -> bool {
+        let checkpointed = self.checkpointed_pages.load(Ordering::Acquire);
+        if pages < checkpointed {
+            // SQLite reset the WAL to a lower frame count; clear the stale
+            // watermark before checking against `CHECKPOINT_PAGES`.
+            let _ = self.checkpointed_pages.compare_exchange(
+                checkpointed,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            return pages >= crate::log::CHECKPOINT_PAGES;
+        }
+        pages.saturating_sub(checkpointed) >= crate::log::CHECKPOINT_PAGES
+    }
 }
 
 fn wal_path_for(db_path: &Path) -> PathBuf {
@@ -397,7 +436,7 @@ impl WalCommitNotifier {
             // checkpoint and clearing the dirty flag.
             self.tracker.commits.fetch_add(1, Ordering::SeqCst);
             let became_dirty = !self.tracker.dirty.swap(true, Ordering::SeqCst);
-            let hit_page_limit = pages >= crate::log::CHECKPOINT_PAGES;
+            let hit_page_limit = self.tracker.hit_page_limit(pages);
             if became_dirty || hit_page_limit {
                 let (mutex, condvar) = &*self.signal;
                 let mut state = mutex.lock();
@@ -436,6 +475,7 @@ impl WalCheckpointer {
         let tracker = Arc::new(CommitTracker {
             dirty: AtomicBool::new(false),
             commits: AtomicU64::new(0),
+            checkpointed_pages: AtomicI32::new(0),
             #[cfg(unix)]
             wal_dir_synced: AtomicBool::new(false),
             active_writers: AtomicUsize::new(0),
@@ -552,6 +592,7 @@ impl WalCheckpointer {
                                     ))
                                 }) {
                                     Ok((busy, log, moved)) => {
+                                        worker_tracker.record_checkpointed(log, moved);
                                         let partial = busy != 0
                                             || log < 0
                                             || moved < 0
@@ -696,10 +737,10 @@ impl Drop for WalCheckpointer {
     }
 }
 
-/// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` with a bounded busy
-/// timeout, restoring `DEFAULT_BUSY_TIMEOUT` before returning. Returns `true`
-/// when all WAL frames were moved into the main database file.
-pub(crate) fn run_passive_checkpoint(conn: &Connection, busy_timeout: Duration) -> Result<bool> {
+fn run_passive_checkpoint_outcome(
+    conn: &Connection,
+    busy_timeout: Duration,
+) -> Result<(bool, i64, i64)> {
     let _ = conn.busy_timeout(busy_timeout);
     let outcome = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
         Ok((
@@ -710,7 +751,15 @@ pub(crate) fn run_passive_checkpoint(conn: &Connection, busy_timeout: Duration) 
     });
     let _ = conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
     let (busy, log, moved) = outcome.context("running passive WAL checkpoint")?;
-    Ok(busy == 0 && log >= 0 && moved >= 0 && (log == 0 || moved == log))
+    let complete = busy == 0 && log >= 0 && moved >= 0 && (log == 0 || moved == log);
+    Ok((complete, log, moved))
+}
+
+/// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` with a bounded busy
+/// timeout, restoring `DEFAULT_BUSY_TIMEOUT` before returning. Returns `true`
+/// when all WAL frames were moved into the main database file.
+pub(crate) fn run_passive_checkpoint(conn: &Connection, busy_timeout: Duration) -> Result<bool> {
+    Ok(run_passive_checkpoint_outcome(conn, busy_timeout)?.0)
 }
 
 /// Identifies the current OS boot using a kernel-minted per-boot identifier
@@ -2101,7 +2150,11 @@ impl Store {
         } else {
             None
         };
-        run_passive_checkpoint(&self.conn, busy_timeout)
+        let (complete, log, moved) = run_passive_checkpoint_outcome(&self.conn, busy_timeout)?;
+        if let Some(checkpointer) = &self.conn.checkpointer {
+            checkpointer.tracker.record_checkpointed(log, moved);
+        }
+        Ok(complete)
     }
 
     /// Executes `f` with `PRAGMA synchronous = FULL` (and `PRAGMA fullfsync =
@@ -2256,6 +2309,29 @@ impl Store {
             .checkpointer
             .as_ref()
             .map_or(0, |cp| cp.completed.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_checkpoint_idle(&self) -> bool {
+        self.conn.checkpointer.as_ref().is_none_or(|cp| {
+            let state = cp.signal.0.lock();
+            !state.dirty && !state.immediate && !state.in_progress
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_checkpoint_immediate_or_in_progress(&self) -> bool {
+        self.conn.checkpointer.as_ref().is_some_and(|cp| {
+            let state = cp.signal.0.lock();
+            state.immediate || state.in_progress
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_checkpointed_pages(&self) -> i32 {
+        self.conn.checkpointer.as_ref().map_or(0, |cp| {
+            cp.tracker.checkpointed_pages.load(Ordering::Acquire)
+        })
     }
 
     #[cfg(test)]

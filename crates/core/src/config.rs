@@ -5164,7 +5164,7 @@ fn apply_published_with_secrets(
     // the reindexing a new tool-output setting starts.
     crate::search::configure(core)?;
     core.emit("river-pilot-config", config.for_clients()?)?;
-    crate::phones::configure(core);
+    crate::phones::configure_locked(core);
     crate::peers::reconcile_iroh_dials(core);
     crate::keep_awake::refresh(core);
     // Memory on: the memory agent thread exists from now, its queue
@@ -5666,6 +5666,12 @@ impl Drop for Held {
 thread_local! {
     /// How often this thread holds `PUBLISH` and `SAVES`.
     static HOLDING: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether this thread currently holds `PUBLISH`.
+#[cfg(test)]
+pub(crate) fn holds_publish() -> bool {
+    HOLDING.with(|holding| holding.get().0 > 0)
 }
 
 /// Takes `PUBLISH` for this thread.

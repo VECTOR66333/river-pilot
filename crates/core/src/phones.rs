@@ -202,9 +202,48 @@ pub(crate) fn wanted(
     })
 }
 
+/// Holds `configure_locked` right after reading `core.state.config` and before
+/// applying settings to `phone_endpoint`, for testing concurrent config saves
+/// racing non-publishing `phones::configure` callers.
+#[cfg(test)]
+pub(crate) static CONFIGURE_READ_GATE: Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+> = Mutex::new(None);
+
+#[cfg(test)]
+fn pause_configure_read() {
+    let gate = CONFIGURE_READ_GATE.lock().take();
+    if let Some((reached, resume)) = gate {
+        let _ = reached.send(());
+        let _ = resume.recv();
+    }
+}
+
 /// Applies the phones' settings from the current config: both paths, and,
 /// with phones off on both, the end of every open code.
+///
+/// Serialized under `config::with_apply_lock` (`PUBLISH`) so non-publishing
+/// callers (`ProbeLease::drop`, `acquire_probe_lease`, startup, `iroh_hosts`)
+/// never apply an older settings snapshot after a newer save or reload.
 pub fn configure(core: &Core) {
+    #[cfg(test)]
+    if !phone_test_owns(core) {
+        return;
+    }
+    crate::config::with_apply_lock(|| configure_locked(core));
+}
+
+/// [`configure`] for callers already holding `config::with_apply_lock`
+/// (`PUBLISH`), such as `config::apply_published_with_secrets`.
+pub(crate) fn configure_locked(core: &Core) {
+    #[cfg(test)]
+    assert!(
+        crate::config::holds_publish(),
+        "phones::configure_locked requires config::PUBLISH"
+    );
     // Under in-process `cargo test`, unrelated suites (`config_tests`,
     // `session_tests`, `usage_send_tests`, etc.) call `apply_published` on
     // their own `Core`s concurrently with phone tests. Ignore `Core`s that do
@@ -238,6 +277,8 @@ pub fn configure(core: &Core) {
             config.shared_daemon.enabled,
         )
     };
+    #[cfg(test)]
+    pause_configure_read();
     let iroh_hosts = crate::iroh_hosts::sync_allowed_from_disk();
     // A phone paired during a rollback is served again, and the rollback's
     // fallback follows the settings: the listen addresses, the port, phones
@@ -2659,6 +2700,7 @@ mod test_isolation {
         if let Some((_, go)) = PROVISION_GATE.lock().take() {
             go.notify_waiters();
         }
+        let _ = CONFIGURE_READ_GATE.lock().take();
         let _ = STATUS_GATE.lock().take();
         *FAIL_A_STATUS.lock() = None;
         let _ = TELLER_ENDED.lock().take();
@@ -2696,6 +2738,7 @@ mod test_isolation {
         if let Some((_, go)) = PROVISION_GATE.lock().take() {
             go.notify_waiters();
         }
+        let _ = CONFIGURE_READ_GATE.lock().take();
         let _ = STATUS_GATE.lock().take();
         crate::phone_endpoint::reset_for_test();
 

@@ -7375,6 +7375,167 @@ fn background_checkpointer_backs_off_exponentially_under_pinned_reader_and_recov
 }
 
 #[test]
+fn wal_hook_tracks_checkpointed_pages_watermark_when_wal_cannot_reset() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let policy = WalCheckpointPolicy {
+        quiet_delay: Duration::from_secs(60),
+        max_dirty_window: Duration::from_secs(120),
+        initial_retry_backoff: Duration::from_millis(25),
+        max_retry_backoff: Duration::from_millis(100),
+        busy_timeout: Duration::from_millis(100),
+    };
+    let mut store = Store::open_with_checkpoint_policy(root.path(), policy)?;
+    let id = create(&mut store, root.path())?;
+
+    // Pin the WAL briefly while growing it past CHECKPOINT_PAGES (1,000 frames)
+    // so the background checkpointer cannot reset mxFrame mid-burst.
+    let pin = store.archive_reader()?;
+    pin.conn
+        .execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+    let payload = "x".repeat(64 * 1024);
+    for i in 0..45 {
+        store.event(&json!({
+            "threadId": id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": format!("grow-{i}"), "role": "assistant", "content": [{"type": "output_text", "text": payload}]}
+        }))?;
+    }
+
+    // Open a replacement reader at the current WAL end (>= 1,000 frames) before
+    // releasing `pin` so the background PASSIVE checkpoint can backfill every
+    // frame while SQLite still cannot reset the WAL to frame 1 on later writes.
+    let reader = store.archive_reader()?;
+    reader
+        .conn
+        .execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+    pin.conn.execute_batch("COMMIT;")?;
+    drop(pin);
+
+    let wait_initial = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_initial
+        && (store.background_checkpoints() == 0 || !store.wal_checkpoint_idle())
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        store.background_checkpoints() >= 1 && store.wal_checkpoint_idle(),
+        "background checkpointer must complete its PASSIVE pass and park idle once `pin` drops"
+    );
+    let initial_watermark = store.wal_checkpointed_pages();
+    assert!(
+        initial_watermark >= crate::log::CHECKPOINT_PAGES,
+        "expected recorded checkpointed watermark >= {}, got {initial_watermark}",
+        crate::log::CHECKPOINT_PAGES,
+    );
+
+    let wal_path = root.path().join("threads.sqlite-wal");
+    let initial_wal_len = std::fs::metadata(&wal_path)?.len();
+    let bg_after_initial = store.background_checkpoints();
+    let incomplete_after_initial = store.background_incomplete_checkpoints();
+
+    // Phase 1: small commits appended past the watermark while `reader` pins
+    // the WAL must not re-arm immediate checkpoints or defeat `quiet_delay`.
+    for i in 0..5 {
+        store.event(&json!({
+            "threadId": id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": format!("small-{i}"), "role": "assistant", "content": [{"type": "output_text", "text": "tiny"}]}
+        }))?;
+    }
+    assert!(
+        !store.wal_checkpoint_immediate_or_in_progress()
+            && store.background_checkpoints() == bg_after_initial
+            && store.background_incomplete_checkpoints() == incomplete_after_initial,
+        "small commits (< CHECKPOINT_PAGES new frames) after a full PASSIVE checkpoint must not trigger immediate re-checkpointing"
+    );
+    let after_small_wal_len = std::fs::metadata(&wal_path)?.len();
+    assert!(
+        after_small_wal_len > initial_wal_len,
+        "expected WAL to append past {initial_wal_len} bytes without resetting, got {after_small_wal_len}"
+    );
+
+    // Phase 2: committing >= CHECKPOINT_PAGES new frames while `reader` still
+    // pins the WAL must re-arm immediate and wake the background checkpointer
+    // without waiting for the 60 s `quiet_delay`. Because `reader` still holds
+    // a snapshot at `initial_watermark`, SQLite's PASSIVE pass is partial
+    // (`moved == initial_watermark < log`) and records an incomplete checkpoint.
+    for i in 0..80 {
+        store.event(&json!({
+            "threadId": id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": format!("grow2-{i}"), "role": "assistant", "content": [{"type": "output_text", "text": payload}]}
+        }))?;
+        if store.background_incomplete_checkpoints() > incomplete_after_initial {
+            break;
+        }
+    }
+    let wait_phase2 = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_phase2
+        && store.background_incomplete_checkpoints() == incomplete_after_initial
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        store.background_incomplete_checkpoints() > incomplete_after_initial,
+        "committing >= CHECKPOINT_PAGES new frames past the watermark must wake the background checkpointer immediately"
+    );
+
+    // Phase 3: once `reader` ends, the background checkpointer's retry pass
+    // backfills all frames (`high_watermark >= initial_watermark + CHECKPOINT_PAGES`).
+    // The next small commit then resets SQLite's WAL to frame 1 (`pages < watermark`),
+    // clearing `checkpointed_pages` to 0 so the next 1,000-frame burst wakes
+    // immediately instead of waiting for `high_watermark + CHECKPOINT_PAGES`.
+    reader.conn.execute_batch("COMMIT;")?;
+    drop(reader);
+    let wait_recover = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_recover
+        && (store.background_checkpoints() == bg_after_initial || !store.wal_checkpoint_idle())
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        store.background_checkpoints() > bg_after_initial && store.wal_checkpoint_idle(),
+        "background checkpointer must complete recovery and park idle once `reader` ends"
+    );
+    let high_watermark = store.wal_checkpointed_pages();
+    assert!(
+        high_watermark >= initial_watermark + crate::log::CHECKPOINT_PAGES,
+        "expected phase 2 watermark ({high_watermark}) >= {}",
+        initial_watermark + crate::log::CHECKPOINT_PAGES,
+    );
+    store.event(&json!({
+        "threadId": id,
+        "kind": "modelItem",
+        "item": {"type": "message", "id": "reset", "role": "assistant", "content": [{"type": "output_text", "text": "reset"}]}
+    }))?;
+    assert_eq!(
+        store.wal_checkpointed_pages(),
+        0,
+        "WAL reset below prior watermark must clear checkpointed_pages to 0"
+    );
+    let bg_before_reset_burst = store.background_checkpoints();
+    for i in 0..80 {
+        store.event(&json!({
+            "threadId": id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": format!("post-reset-{i}"), "role": "assistant", "content": [{"type": "output_text", "text": payload}]}
+        }))?;
+        if store.background_checkpoints() > bg_before_reset_burst {
+            break;
+        }
+    }
+    let wait_phase3 = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < wait_phase3 && store.background_checkpoints() == bg_before_reset_burst {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        store.background_checkpoints() > bg_before_reset_burst,
+        "after WAL reset cleared the watermark, 1,000+ frames must trigger an immediate background checkpoint"
+    );
+    Ok(())
+}
+
+#[test]
 fn boot_state_rotates_log_generation_only_after_unclean_os_reboot() -> Result<()> {
     let root = tempfile::tempdir()?;
 
