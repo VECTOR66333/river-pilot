@@ -89,6 +89,11 @@ pub struct Config {
     /// the rest after a rollback.
     #[serde(skip_deserializing)]
     pub web_links: WebLinks,
+    /// Where a pull request link the user opens goes, from `pr-links.toml`:
+    /// its own file, so builds that reject unknown keys in `config.toml` or
+    /// `web-links.toml` still read the rest after a rollback.
+    #[serde(skip_deserializing)]
+    pub pr_links: PrLinks,
     /// Brief authoring preferences, from `briefs.toml`: its own file, so
     /// builds that reject unknown keys in `config.toml` still read the rest
     /// after a rollback.
@@ -1277,6 +1282,29 @@ impl WebLinks {
     }
 }
 
+/// Where a pull request link the user opens goes, from `pr-links.toml`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct PrLinks {
+    /// A pull request link the user clicks goes to the default browser instead
+    /// of its thread's PRs tab. Off by default.
+    pub default_browser: bool,
+}
+
+impl PrLinks {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("pr-links.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    fn patch(config_path: &Path, patch: Value) -> Result<()> {
+        patch_side_file::<Self>(&Self::path(config_path), patch, "pull request links")
+    }
+}
+
 /// Brief authoring preferences, from `briefs.toml`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -1853,6 +1881,7 @@ impl Default for Config {
             title_bar: TitleBar::default(),
             sidebar: Sidebar::default(),
             web_links: WebLinks::default(),
+            pr_links: PrLinks::default(),
             briefs: Briefs::default(),
             status_bar: StatusBar::default(),
             web_search: WebSearch::default(),
@@ -2395,6 +2424,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.title_bar = TitleBar::load(path)?;
     config.sidebar = Sidebar::load(path)?;
     config.web_links = WebLinks::load(path)?;
+    config.pr_links = PrLinks::load(path)?;
     config.briefs = Briefs::load(path)?;
     config.status_bar = StatusBar::load(path)?;
     config.web_search = WebSearch::load(path)?;
@@ -2465,6 +2495,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("titleBar");
     root.remove("sidebar");
     root.remove("webLinks");
+    root.remove("prLinks");
     root.remove("briefs");
     root.remove("statusBar");
     root.remove("webSearch");
@@ -4470,6 +4501,7 @@ impl WatchedSettings {
                 TitleBar::path(path),
                 Sidebar::path(path),
                 WebLinks::path(path),
+                PrLinks::path(path),
                 Briefs::path(path),
                 StatusBar::path(path),
                 WebSearch::path(path),
@@ -5364,6 +5396,12 @@ fn patch_locked(
     {
         WebLinks::patch(path, setting)?;
     }
+    if let Some(setting) = patch
+        .as_object_mut()
+        .and_then(|root| root.remove("prLinks"))
+    {
+        PrLinks::patch(path, setting)?;
+    }
     if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove("briefs")) {
         Briefs::patch(path, setting)?;
     }
@@ -5490,6 +5528,7 @@ fn patch_locked(
     config.title_bar = TitleBar::load(path)?;
     config.sidebar = Sidebar::load(path)?;
     config.web_links = WebLinks::load(path)?;
+    config.pr_links = PrLinks::load(path)?;
     config.briefs = Briefs::load(path)?;
     config.status_bar = StatusBar::load(path)?;
     config.web_search = WebSearch::load(path)?;

@@ -36,6 +36,7 @@ import { WorktreeSettings } from './WorktreeSettings';
 import { PhoneSettings } from './PhoneSettings';
 import { PrivacySettings } from './PrivacySettings';
 import { SharedWithProviders } from './ProviderSharing';
+import { closeAllTaggedBrowserTabs } from './linkActions';
 import { deleteLocalHistory } from './DeleteHistoryDialog';
 import { HostsSettings } from './HostsSettings';
 import { ActiveSharesSettings } from './SharePopover';
@@ -750,6 +751,27 @@ export function Settings({
                           </p>
                         </>
                       )}
+                      {config.prLinks && (
+                        <>
+                          <label className="check" data-search="prLinks.defaultBrowser">
+                            <input
+                              type="checkbox"
+                              aria-describedby="pr-links-help"
+                              checked={Boolean(
+                                edits.get('prLinks.defaultBrowser')?.value ??
+                                config.prLinks.defaultBrowser,
+                              )}
+                              onChange={(event) => {
+                                void set(['prLinks', 'defaultBrowser'], event.target.checked);
+                              }}
+                            />
+                            <span>Open pull requests in the default browser</span>
+                          </label>
+                          <p className="muted" id="pr-links-help">
+                            Off, a pull request link opens in its thread’s PRs tab.
+                          </p>
+                        </>
+                      )}
                       <ChoiceTiles
                         label="Thread list"
                         caption
@@ -906,17 +928,6 @@ export function Settings({
                       ))}
                     </select>
                   </label>
-                  <p className="muted">
-                    Until you choose a model for a thread yourself; then new threads take the last
-                    one you chose.
-                  </p>
-                  <SettingsMore>
-                    <p className="muted">
-                      New threads use the model and effort you last used on a thread whose model you
-                      chose. Threads agents start, or whose model an agent changed, do not count.
-                      These defaults apply until you have one.
-                    </p>
-                  </SettingsMore>
                   <label>
                     <span>Reviewer model</span>
                     <select
@@ -1270,6 +1281,7 @@ export function Settings({
                       ensure: () => invoke('ensure_daemon'),
                       seal: () => invoke('compose_seal'),
                       unseal: () => invoke('compose_unseal'),
+                      beforeReload: closeAllTaggedBrowserTabs,
                     })
                   }
                   go={(target) => reveal(target.page, target.group)}

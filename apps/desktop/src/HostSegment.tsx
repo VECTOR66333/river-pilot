@@ -1,7 +1,8 @@
-import { useContext, useEffect, useEffectEvent, useRef, useState } from 'react';
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import { ActionMenu, type MenuPlace } from './ActionMenu';
 import { DaemonCapabilities } from './hooks';
 import { linkDot, ownerSupports } from './HostChip';
+import { HostIconPaths } from './HostGlyph';
 import { label } from './keys';
 import {
   type HostLink,
@@ -175,7 +176,8 @@ export function HostSegment({ thread, config }: { thread: Thread; config: Config
   const choices = hostChoices(hosts);
   const link = hostOf(thread, hosts);
   const name = hostName(thread, hosts);
-  const current = isLocal(thread, hosts) ? '' : name;
+  const local = isLocal(thread, hosts);
+  const current = local ? '' : name;
   const offline = hostOffline(link);
   /** The thread's own host in the menu. */
   const at = Math.max(
@@ -230,6 +232,36 @@ export function HostSegment({ thread, config }: { thread: Thread; config: Config
     if (open)
       list.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]')[active]?.focus();
   }, [open, active]);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const anchorEl = anchor.current;
+    const menuEl = list.current;
+    if (!anchorEl || !menuEl) return;
+    const container = anchorEl.closest('.composer');
+    const place = () => {
+      menuEl.style.left = '0px';
+      const menuWidth = menuEl.getBoundingClientRect().width;
+      if (menuWidth === 0) return;
+      const anchorBox = anchorEl.getBoundingClientRect();
+      const bounds = container?.getBoundingClientRect();
+      const minLeft = bounds && bounds.width > 0 ? Math.max(8, bounds.left + 10) : 8;
+      const maxRight =
+        bounds && bounds.width > 0
+          ? Math.min(window.innerWidth - 8, bounds.right - 10)
+          : window.innerWidth - 8;
+      const clamped = Math.max(minLeft, Math.min(anchorBox.left, maxRight - menuWidth));
+      menuEl.style.left = `${clamped - anchorBox.left}px`;
+    };
+    place();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+    observer?.observe(menuEl);
+    if (container) observer?.observe(container);
+    window.addEventListener('resize', place);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, [open]);
   if (choices.length < 2) return null;
   const rtt = link?.state === 'connected' && link.rttMs !== undefined ? ` · ${link.rttMs} ms` : '';
   const close = () => {
@@ -261,6 +293,15 @@ export function HostSegment({ thread, config }: { thread: Thread; config: Config
         }}
       >
         <span className={`status-dot ${link ? linkDot(link) : 'connected'}`} aria-hidden="true" />
+        <svg
+          className="host-button-glyph"
+          viewBox="0 0 16 16"
+          width="12"
+          height="12"
+          aria-hidden="true"
+        >
+          <HostIconPaths local={local} offline={offline} />
+        </svg>
         <span className="host-button-name">{name}</span>
         <small aria-hidden="true">▾</small>
       </button>

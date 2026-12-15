@@ -27,11 +27,11 @@ struct FleetTests {
         #expect(Fleet.chief(hosts: [host("none", threads: [RiverPilotThread(id: "w", title: "W")])]) == nil)
     }
 
-    @Test func warpEditsAreTheDesktopsActions() {
+    @Test func warpMovesOptIntoDisplayedRootsAndRenamesStayUnmarked() {
         #expect(Action.moveWarp(warp: "w", placement: .active, before: "x").json
-            == ["action": "move_warp", "warp": "w", "placement": "active", "before": "x"])
+            == ["action": "move_warp", "warp": "w", "placement": "active", "before": "x", "anchor": "root"])
         #expect(Action.moveWarp(warp: "w", placement: .backlog, before: nil).json
-            == ["action": "move_warp", "warp": "w", "placement": "backlog", "before": .null])
+            == ["action": "move_warp", "warp": "w", "placement": "backlog", "before": .null, "anchor": "root"])
         #expect(Action.renameWarp(warp: "w", name: "Payments").json == ["action": "update_warp", "warp": "w", "name": "Payments"])
     }
 

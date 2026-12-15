@@ -6,7 +6,7 @@ import {
   anchorFor,
   departure,
   PlacementConfirm,
-  standingSubthreads,
+  movingSubthreads,
   type Departure,
 } from '../src/PlacementConfirm';
 import { placeBeside } from '../src/placement';
@@ -46,6 +46,7 @@ function show(
   asked: Departure,
   move: () => Promise<unknown>,
   {
+    status = 'idle' as Thread['status'],
     persistent = true,
     subthreads = [] as string[],
     anchor = undefined as DOMRect | undefined,
@@ -55,9 +56,14 @@ function show(
   act(() =>
     root.render(
       <PlacementConfirm
-        thread={{ title: 'Inbox Watcher', persistent: persistent ? { tickSecs: 3600 } : null }}
+        thread={{
+          title: 'Inbox Watcher',
+          status,
+          placement: 'active',
+          persistent: persistent ? { tickSecs: 3600 } : null,
+        }}
         departure={asked}
-        subthreads={subthreads}
+        subthreads={subthreads.map((title) => ({ title, persistent: { tickSecs: 3600 } }))}
         anchor={anchor}
         returnFocus={returnFocus}
         move={move}
@@ -85,48 +91,22 @@ const key = (target: Element, init: KeyboardEventInit) => {
 };
 
 it.each([
-  { persistent: true, from: 'active', to: 'retired', asks: 'retired' },
-  { persistent: true, from: 'active', to: 'backlog', asks: 'backlog' },
-  { persistent: true, from: 'active', to: 'finished', asks: 'finished' },
-  { persistent: true, from: 'backlog', to: 'retired', asks: 'retired' },
-  { persistent: true, from: 'backlog', to: 'finished', asks: 'finished' },
-  { persistent: true, from: 'backlog', to: 'active', asks: undefined },
-  { persistent: true, from: 'backlog', to: 'backlog', asks: undefined },
-  // A retired thread does not tick, so moving it anywhere stops nothing.
-  { persistent: true, from: 'retired', to: 'backlog', asks: undefined },
-  { persistent: true, from: 'retired', to: 'finished', asks: undefined },
-  { persistent: false, from: 'active', to: 'retired', asks: undefined },
-  { persistent: false, from: 'active', to: 'backlog', asks: undefined },
-  { persistent: false, from: 'active', to: 'finished', asks: undefined },
-] as const)(
-  'persistent $persistent, $from to $to: asks $asks',
-  ({ persistent, from, to, asks }) => {
-    const thread = { persistent: persistent ? { tickSecs: 3600 } : undefined, placement: from };
-    expect(departure(thread, to)).toBe(asks);
-  },
-);
+  ['active', 'backlog', 'backlog'],
+  ['active', 'retired', 'retired'],
+  ['active', 'finished', 'finished'],
+  ['backlog', 'active', undefined],
+  ['backlog', 'backlog', undefined],
+  ['backlog', 'retired', 'retired'],
+  ['backlog', 'finished', 'finished'],
+  ['retired', 'active', undefined],
+  ['retired', 'backlog', 'backlog'],
+  ['retired', 'retired', undefined],
+  ['retired', 'finished', undefined],
+] as const)('%s to %s asks for %s', (from, to, asks) => {
+  expect(departure(from, to)).toBe(asks);
+});
 
-it.each([
-  { persistent: false, from: 'active', to: 'retired', asks: 'retired' },
-  { persistent: false, from: 'backlog', to: 'retired', asks: 'retired' },
-  { persistent: true, from: 'active', to: 'retired', asks: 'retired' },
-  // Backlog takes the subthreads out of Active with it too.
-  { persistent: false, from: 'active', to: 'backlog', asks: 'backlog' },
-  { persistent: true, from: 'active', to: 'backlog', asks: 'backlog' },
-  { persistent: false, from: 'backlog', to: 'backlog', asks: undefined },
-  // Mark finished retires only the thread itself.
-  { persistent: false, from: 'active', to: 'finished', asks: undefined },
-  { persistent: false, from: 'retired', to: 'retired', asks: undefined },
-  { persistent: false, from: 'backlog', to: 'active', asks: undefined },
-] as const)(
-  'with a persistent subthread, persistent $persistent, $from to $to: asks $asks',
-  ({ persistent, from, to, asks }) => {
-    const thread = { persistent: persistent ? { tickSecs: 3600 } : undefined, placement: from };
-    expect(departure(thread, to, ['Janitor'])).toBe(asks);
-  },
-);
-
-it('the standing subthreads are the persistent, unretired threads anywhere under the thread', () => {
+it('includes all live descendants in the confirmation, even those that do not persist', () => {
   const row = (id: string, patch: Partial<Thread>) => ({ id, title: id, ...patch }) as Thread;
   const threads = [
     row('lead', { placement: 'active', persistent: { tickSecs: 3600 } }),
@@ -136,15 +116,26 @@ it('the standing subthreads are the persistent, unretired threads anywhere under
     row('finished', { placement: 'retired', parent: 'lead', persistent: { tickSecs: 600 } }),
     row('elsewhere', { placement: 'active', persistent: { tickSecs: 600 } }),
   ];
-  expect(standingSubthreads(threads, 'lead').map((thread) => thread.id)).toEqual([
+  expect(movingSubthreads(threads, 'lead').map((thread) => thread.id)).toEqual([
     'captain',
+    'worker',
     'watcher',
   ]);
-  expect(standingSubthreads(threads, 'elsewhere')).toEqual([]);
+  expect(movingSubthreads(threads, 'elsewhere')).toEqual([]);
 });
 
-it('a persistence the host cleared to null does not ask', () => {
-  expect(departure({ persistent: null, placement: 'active' }, 'retired')).toBeUndefined();
+it('warns about skipped questions and blocks retiring running work without blocking Backlog', () => {
+  show('retired', vi.fn(), { status: 'waiting', persistent: false });
+  expect(popover()!.textContent).toContain('skips the open question');
+  expect(button('Retire').disabled).toBe(false);
+  button('Retire').focus();
+  expect(document.activeElement).toBe(button('Retire'));
+  show('retired', vi.fn(), { status: 'running', persistent: false });
+  expect(button('Retire').disabled).toBe(true);
+  expect(document.activeElement).toBe(button('Cancel'));
+  show('backlog', vi.fn(), { status: 'running', persistent: false });
+  expect(popover()!.textContent).toContain('Work will continue');
+  expect(button('Move to Backlog').disabled).toBe(false);
 });
 
 const view = { width: 1200, height: 800 };
@@ -228,8 +219,9 @@ it('opens beside the control, naming the move and the thread, with Cancel focuse
   expect(box.style.left).toBe('228px');
   expect(box.style.top).toBe('265px');
   const title = document.getElementById(box.getAttribute('aria-labelledby')!)!;
-  expect(title.textContent).toBe('Retire Inbox Watcher?');
+  expect(title.textContent).toBe('Retire thread?');
   const description = document.getElementById(box.getAttribute('aria-describedby')!)!;
+  expect(description.textContent).toContain('Inbox Watcher');
   expect(description.textContent).toContain('stops waking itself');
   expect(document.activeElement).toBe(button('Cancel'));
   expect(button('Retire').className).toContain('danger');
@@ -244,7 +236,8 @@ it('Backlog says the thread keeps waking itself and names the way to stop it', (
 
 it('Mark finished names its own action', () => {
   show('finished', vi.fn());
-  expect(popover()!.textContent).toContain('Mark finished Inbox Watcher?');
+  expect(popover()!.textContent).toContain('Mark finished?');
+  expect(popover()!.textContent).toContain('Inbox Watcher');
   expect(button('Mark finished').className).toContain('danger');
 });
 
@@ -322,7 +315,12 @@ it('the confirm button makes the move once, then closes', async () => {
   let made!: () => void;
   const move = vi.fn(() => new Promise<void>((resolve) => (made = resolve)));
   show('retired', move);
-  act(() => button('Retire').click());
+  const retire = button('Retire');
+  key(button('Cancel'), { key: 'Tab' });
+  expect(key(retire, { key: 'Enter', repeat: true }).defaultPrevented).toBe(true);
+  expect(move).not.toHaveBeenCalled();
+  expect(key(retire, { key: 'Enter' }).defaultPrevented).toBe(true);
+  act(() => retire.click());
   expect(move).toHaveBeenCalledOnce();
   // While the move is made the buttons wait, and Escape and a click outside do not close.
   expect(button('Retiring…').disabled).toBe(true);

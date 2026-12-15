@@ -4,8 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { ChatMarkdown, DaemonCapabilities } from '../src/hooks';
+import { ChatMarkdown, DaemonCapabilities, OpenBrowserTab } from '../src/hooks';
 import { knownPrs } from '../src/githubRepositories';
+import { KeyConfig } from '../src/keys';
+import { dispatchBrowserTab, openInDefaultBrowser } from '../src/linkActions';
 import { Markdown } from '../src/Markdown';
 import {
   PR_PREVIEW_REFRESH_MS,
@@ -13,7 +15,8 @@ import {
   pullRequestUrl,
 } from '../src/prPreviews';
 import { THREAD_TOOLTIP_DELAY_MS } from '../src/ThreadTooltip';
-import { OPEN_THREAD_PR } from '../src/workspace';
+import { defaultConfig } from '../src/types';
+import { OPEN_THREAD_PR, OPEN_WORKSPACE_BROWSER } from '../src/workspace';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
@@ -428,6 +431,49 @@ it("shows the PR in its thread's PRs tab on click, and GitHub only when asked or
   }
 });
 
+it('sends a plain click on a PR link to the default browser when Settings says, and keeps the modifier click', async () => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'browser_open_external') return undefined;
+    const { input } = args as { input: { url: string } };
+    return { pr: record(Number(input.url.split('/').pop())), note: null };
+  });
+  const asked: unknown[] = [];
+  const listen = (event: Event) => {
+    asked.push((event as CustomEvent).detail);
+    event.preventDefault();
+  };
+  window.addEventListener(OPEN_THREAD_PR, listen);
+  try {
+    await act(async () =>
+      root.render(
+        <KeyConfig value={{ ...defaultConfig, prLinks: { defaultBrowser: true } }}>
+          <DaemonCapabilities value={['pr_preview']}>
+            <ChatMarkdown value>
+              <Markdown text={`Opened [#161](${repoUrl}/pull/161).`} threadId="t1" />
+            </ChatMarkdown>
+          </DaemonCapabilities>
+        </KeyConfig>,
+      ),
+    );
+    await act(async () => link('#161').click());
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === 'browser_open_external'),
+    ).toEqual([['browser_open_external', { url: `${repoUrl}/pull/161` }]]);
+    expect(asked).toEqual([]);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    await act(async () =>
+      link('#161').dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }),
+      ),
+    );
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(`${repoUrl}/pull/161`);
+    expect(asked).toEqual([]);
+  } finally {
+    window.removeEventListener(OPEN_THREAD_PR, listen);
+  }
+});
+
 it('names the repository of a link whose text does not in its label and card, not after it', async () => {
   answer((url) => record(Number(url.split('/').pop())));
   /** Everything the link draws after its text: only the status dot. */
@@ -474,4 +520,196 @@ it('mounts the PR preview card inside an open modal dialog so its actions stay i
   await hover(prLink);
   expect(dialog.querySelector('.pr-preview')).not.toBeNull();
   expect(document.body.querySelector(':scope > .pr-preview')).toBeNull();
+});
+
+it('opens the PR preview button in River Pilot browser on plain click and in the external browser on Cmd+click', async () => {
+  answer((url) => record(Number(url.split('/').pop())));
+  document.documentElement.dataset.mac = '';
+  const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  const prTabRequests: unknown[] = [];
+  const browserTabRequests: unknown[] = [];
+  const onThreadPr = (event: Event) => {
+    prTabRequests.push((event as CustomEvent).detail);
+    event.preventDefault();
+  };
+  const onWorkspaceBrowser = (event: Event) => {
+    browserTabRequests.push((event as CustomEvent).detail);
+    event.preventDefault();
+  };
+  window.addEventListener(OPEN_THREAD_PR, onThreadPr);
+  window.addEventListener(OPEN_WORKSPACE_BROWSER, onWorkspaceBrowser);
+  try {
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pr_preview']}>
+          <OpenBrowserTab value={(url) => dispatchBrowserTab(url, 't1')}>
+            <ChatMarkdown value>
+              <Markdown text={`Opened [#171](${repoUrl}/pull/171).`} threadId="t1" />
+            </ChatMarkdown>
+          </OpenBrowserTab>
+        </DaemonCapabilities>,
+      ),
+    );
+
+    const openButton = () =>
+      card()?.querySelector<HTMLButtonElement>('button[aria-label="Open in River Pilot"]');
+
+    // Plain click opens River Pilot's built-in browser tab, not the PRs tab or external browser.
+    await hover(link('#171'));
+    expect(openButton()?.getAttribute('title')).toBe('Open in River Pilot (⌘-click for browser)');
+    await act(async () => openButton()!.click());
+    expect(card()).toBeNull();
+    expect(browserTabRequests).toEqual([{ url: `${repoUrl}/pull/171`, threadId: 't1' }]);
+    expect(prTabRequests).toEqual([]);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    // Cmd+click on macOS opens the system default browser instead of River Pilot's browser.
+    await hover(link('#171'));
+    await act(async () =>
+      openButton()!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true }),
+      ),
+    );
+    expect(card()).toBeNull();
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(`${repoUrl}/pull/171`);
+    expect(browserTabRequests).toHaveLength(1);
+    expect(prTabRequests).toEqual([]);
+
+    // Control-click and Cmd+Control-click on macOS stay in River Pilot's browser.
+    vi.mocked(openUrl).mockClear();
+    await hover(link('#171'));
+    await act(async () =>
+      openButton()!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }),
+      ),
+    );
+    await hover(link('#171'));
+    await act(async () =>
+      openButton()!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true, ctrlKey: true }),
+      ),
+    );
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(browserTabRequests).toHaveLength(3);
+  } finally {
+    window.removeEventListener(OPEN_THREAD_PR, onThreadPr);
+    window.removeEventListener(OPEN_WORKSPACE_BROWSER, onWorkspaceBrowser);
+    delete document.documentElement.dataset.mac;
+    platform.mockRestore();
+  }
+});
+
+it('honors webLinks.defaultBrowser and non-macOS default-browser fallback on the PR preview button while keeping in-app open when only prLinks.defaultBrowser is on', async () => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'browser_open_external') return undefined;
+    const { input } = args as { input: { url: string } };
+    return { pr: record(Number(input.url.split('/').pop())), note: null };
+  });
+  const openBrowserTab = vi.fn();
+  const browserTabRequests: unknown[] = [];
+  const onWorkspaceBrowser = (event: Event) => {
+    browserTabRequests.push((event as CustomEvent).detail);
+    event.preventDefault();
+  };
+  window.addEventListener(OPEN_WORKSPACE_BROWSER, onWorkspaceBrowser);
+  const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+  try {
+    // macOS with prLinks.defaultBrowser on (webLinks.defaultBrowser still off): tooltip button still opens in-app on plain click.
+    document.documentElement.dataset.mac = '';
+    await act(async () =>
+      root.render(
+        <KeyConfig value={{ ...defaultConfig, prLinks: { defaultBrowser: true } }}>
+          <DaemonCapabilities value={['pr_preview']}>
+            <OpenBrowserTab value={openBrowserTab}>
+              <ChatMarkdown value>
+                <Markdown text={`Opened [#172](${repoUrl}/pull/172).`} threadId="t1" />
+              </ChatMarkdown>
+            </OpenBrowserTab>
+          </DaemonCapabilities>
+        </KeyConfig>,
+      ),
+    );
+    await hover(link('#172'));
+    const inAppBtn = card()?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open in River Pilot"]',
+    );
+    expect(inAppBtn?.getAttribute('title')).toBe('Open in River Pilot (⌘-click for browser)');
+    await act(async () => inAppBtn!.click());
+    expect(openBrowserTab).toHaveBeenCalledExactlyOnceWith(`${repoUrl}/pull/172`);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    // macOS with webLinks.defaultBrowser on: label reflects default browser and plain click invokes browser_open_external (as App's OpenBrowserTab provider does) without opening a browser tab.
+    await act(async () =>
+      root.render(
+        <KeyConfig value={{ ...defaultConfig, webLinks: { defaultBrowser: true } }}>
+          <DaemonCapabilities value={['pr_preview']}>
+            <OpenBrowserTab value={(url) => openInDefaultBrowser(url)}>
+              <ChatMarkdown value>
+                <Markdown text={`Opened [#173](${repoUrl}/pull/173).`} threadId="t1" />
+              </ChatMarkdown>
+            </OpenBrowserTab>
+          </DaemonCapabilities>
+        </KeyConfig>,
+      ),
+    );
+    await hover(link('#173'));
+    const webDefaultBtn = card()?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open in default browser"]',
+    );
+    expect(webDefaultBtn?.getAttribute('title')).toBe('Open in default browser');
+    await act(async () => webDefaultBtn!.click());
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === 'browser_open_external'),
+    ).toEqual([['browser_open_external', { url: `${repoUrl}/pull/173` }]]);
+    expect(browserTabRequests).toEqual([]);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    await hover(link('#173'));
+    await act(async () =>
+      card()
+        ?.querySelector<HTMLButtonElement>('button[aria-label="Open in default browser"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true })),
+    );
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(`${repoUrl}/pull/173`);
+    expect(browserTabRequests).toEqual([]);
+
+    // Linux/Windows without internal browser support: label reflects default browser and opens externally.
+    openBrowserTab.mockClear();
+    vi.mocked(openUrl).mockClear();
+    delete document.documentElement.dataset.mac;
+    platform.mockReturnValue('Linux x86_64');
+    await act(async () =>
+      root.render(
+        <DaemonCapabilities value={['pr_preview']}>
+          <OpenBrowserTab value={openBrowserTab}>
+            <ChatMarkdown value>
+              <Markdown text={`Opened [#174](${repoUrl}/pull/174).`} threadId="t1" />
+            </ChatMarkdown>
+          </OpenBrowserTab>
+        </DaemonCapabilities>,
+      ),
+    );
+    await hover(link('#174'));
+    const linuxBtn = card()?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open in default browser"]',
+    );
+    expect(linuxBtn?.getAttribute('title')).toBe('Open in default browser');
+    await act(async () => linuxBtn!.click());
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(`${repoUrl}/pull/174`);
+    expect(openBrowserTab).not.toHaveBeenCalled();
+
+    vi.mocked(openUrl).mockClear();
+    await hover(link('#174'));
+    await act(async () =>
+      card()
+        ?.querySelector<HTMLButtonElement>('button[aria-label="Open in default browser"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })),
+    );
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(`${repoUrl}/pull/174`);
+    expect(openBrowserTab).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener(OPEN_WORKSPACE_BROWSER, onWorkspaceBrowser);
+    delete document.documentElement.dataset.mac;
+    platform.mockRestore();
+  }
 });

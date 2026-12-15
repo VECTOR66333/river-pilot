@@ -7,7 +7,11 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
     public var hostName: String?
     public var title: String
     public var placement: Placement
-    public var position: Int
+    public var position: Int?
+    public var role: ThreadRole?
+    public var delegation: String?
+    public var lastUsedAt: String?
+    public var sidebarPending: Bool?
     public var warp: String?
     public var parent: String?
     public var status: ThreadStatus
@@ -21,6 +25,10 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
         title = thread.title
         placement = thread.placement
         position = thread.position
+        role = thread.role
+        delegation = thread.delegation
+        lastUsedAt = thread.lastUsedAt
+        sidebarPending = thread.sidebarPending
         warp = thread.warp
         parent = thread.parent
         status = thread.status
@@ -29,9 +37,13 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var thread: RiverPilotThread {
-        RiverPilotThread(
-            id: id, title: title, placement: placement, position: position, status: status,
+        var row = RiverPilotThread(
+            id: id, title: title, placement: placement, position: position, lastUsedAt: lastUsedAt, status: status,
             unread: unread, warp: warp, parent: parent, compacting: compacting)
+        row.role = role
+        row.delegation = delegation
+        row.sidebarPending = sidebarPending
+        return row
     }
 }
 
@@ -82,11 +94,6 @@ public enum SidebarReducer {
 
 public enum SidebarOrdering {
     public static func threads(on host: HostState) -> [RiverPilotThread] {
-        let threads = host.snapshot?.sidebarThreads?.map(\.thread) ?? host.snapshot?.threads ?? []
-        return threads.filter { $0.placement != .retired }.sorted {
-            if $0.placement != $1.placement { return $0.placement == .active }
-            if $0.position != $1.position { return $0.position < $1.position }
-            return $0.id < $1.id
-        }
+        ThreadGrouping.byWarp(hosts: [host], orderingHost: host.id).flatMap(\.rows).map(\.thread)
     }
 }

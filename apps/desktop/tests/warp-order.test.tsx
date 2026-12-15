@@ -665,6 +665,10 @@ it("a create's bootstrap keeps an edit still waiting on its host", async () => {
     ...container.querySelectorAll<HTMLButtonElement>('.context-menu [role="menuitem"]'),
   ].find((item) => item.textContent === 'Move to Backlog')!;
   await act(async () => backlog.click());
+  expect(sidebar()).toEqual(['loose', 'kept']);
+  await act(async () =>
+    document.querySelector<HTMLButtonElement>('.placement-confirm .primary')!.click(),
+  );
   expect(sidebar()).toEqual(['kept']);
   const reads = () => native.invoke.mock.calls.filter(([command]) => command === 'rows').length;
   const before = reads();

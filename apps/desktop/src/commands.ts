@@ -64,6 +64,8 @@ const ACTIONS: Record<KeyAction, Entry | { omit: string }> = {
   find_in_chat: { group: 'Thread', enabled: open },
   select_thread: { omit: 'It takes a number; the palette lists the threads.' },
   go_to_tab: { omit: 'It takes a number; the tab strip lists the tabs.' },
+  previous_tab: { group: 'Go', enabled: open },
+  next_tab: { group: 'Go', enabled: open },
   search_tabs: { group: 'Go' },
   move_thread_up: { group: 'Thread', enabled: live },
   move_thread_down: { group: 'Thread', enabled: live },

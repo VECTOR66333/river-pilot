@@ -146,7 +146,7 @@ actor HostSession {
     /// Replies the fixture thread's transcript pages hold instead of its fixture page; 0 for the fixture page.
     private var history = 0
     private var holding: Set<String> = []
-    private var held: [(PhoneSocket, String)] = []
+    private var held: [(PhoneSocket, String, (@Sendable () async -> Void)?)] = []
     private var synthetic: SyntheticHost?
     private var live: Task<Void, Never>?
     private(set) var marks: [JSONValue] = []
@@ -331,7 +331,19 @@ actor HostSession {
     func release(first count: Int? = nil) async {
         let answers = Array(held.prefix(count ?? held.count))
         held.removeFirst(answers.count)
-        for (phone, text) in answers { await phone.send(text) }
+        for (phone, text, beforeReply) in answers {
+            if let beforeReply { await beforeReply() }
+            await phone.send(text)
+        }
+    }
+
+    func setThreadStatus(_ status: String, for threadId: String) async {
+        arranged = FixtureModelSettings.setStatus(status, for: threadId, in: arranged ?? fixtures.snapshot)
+        await emit(event: "river-pilot-event", payload: ["kind": "status", "threadId": .string(threadId), "status": .string(status)])
+        await emit(event: "river-pilot-event", payload: [
+            "kind": "sidebar", "threadId": "",
+            "sidebar": [["id": .string(threadId), "status": .string(status)]],
+        ])
     }
 
     func setHistory(_ count: Int) {
@@ -432,6 +444,8 @@ actor HostSession {
                         "type": "result", "host": own, "id": id,
                         "result": fixtures.dashboard ?? ["prs": [], "history": [], "totalPRs": 0, "moreHistory": false, "truncated": false],
                     ]
+                case "models":
+                    reply = ["type": "result", "host": own, "id": id, "result": FixtureModelSettings.catalog]
                 case "transcript_page":
                     var page = frame["args"]?["threadId"]?.stringValue.flatMap { fixtures.transcripts[$0] } ?? fixtures.transcriptPage
                     if history > 0, let thread = page["threadId"]?.stringValue, frame["args"]?["threadId"]?.stringValue == thread {
@@ -455,6 +469,37 @@ actor HostSession {
                     // As the desktop does: the thread exists and holds its first message before the answer.
                     await start(frame["args"] ?? [:])
                     reply = ["type": "result", "host": own, "id": id, "result": ["id": frame["args"]?["id"] ?? .null]]
+                case "act" where frame["args"]?["action"]?["action"]?.stringValue == "set_model":
+                    let action = frame["args"]!["action"]!
+                    if holding.contains(call) {
+                        // Defer applying `set_model` until `/release` so the phone observes
+                        // "Saving…" while in flight and never sees premature confirmation.
+                        let planned = FixtureModelSettings.apply(action, to: arranged ?? fixtures.snapshot)
+                        switch planned {
+                        case .success(let change):
+                            reply = ["type": "result", "host": own, "id": id, "result": change.thread]
+                            held.append((phone, encode(reply), { [self] in
+                                await self.applyModelChange(action)
+                            }))
+                        case .failure(let refusal):
+                            reply = ["type": "error", "host": own, "id": id, "error": .string(refusal.message)]
+                            held.append((phone, encode(reply), nil))
+                        case .none:
+                            reply = ["type": "result", "host": own, "id": id, "result": [:]]
+                            held.append((phone, encode(reply), nil))
+                        }
+                        return
+                    }
+                    switch FixtureModelSettings.apply(action, to: arranged ?? fixtures.snapshot) {
+                    case .success(let change):
+                        arranged = change.snapshot
+                        for (event, payload) in change.events { await emit(event: event, payload: payload) }
+                        reply = ["type": "result", "host": own, "id": id, "result": change.thread]
+                    case .failure(let refusal):
+                        reply = ["type": "error", "host": own, "id": id, "error": .string(refusal.message)]
+                    case .none:
+                        reply = ["type": "result", "host": own, "id": id, "result": [:]]
+                    }
                 case "act", "command", "answer_question", "dismiss_question":
                     reply = ["type": "result", "host": own, "id": id, "result": [:]]
                 case "plans":
@@ -475,7 +520,7 @@ actor HostSession {
                 }
             }
             if holding.contains(call) {
-                held.append((phone, encode(reply)))
+                held.append((phone, encode(reply), nil))
             } else {
                 await phone.send(encode(reply))
             }
@@ -491,12 +536,20 @@ actor HostSession {
                 accepted.append(item)
                 await emit(event: "river-pilot-event", payload: ["kind": "item", "threadId": .string(threadId), "item": item])
             }
-            if call == "act", synthetic == nil, !failing.contains(call), let action = frame["args"]?["action"] {
+            if call == "act", synthetic == nil, !failing.contains(call), let action = frame["args"]?["action"],
+                action["action"]?.stringValue != "set_model"
+            {
                 await arrange(action)
             }
         default:
             break
         }
+    }
+
+    private func applyModelChange(_ action: JSONValue) async {
+        guard case .success(let change) = FixtureModelSettings.apply(action, to: arranged ?? fixtures.snapshot) else { return }
+        arranged = change.snapshot
+        for (event, payload) in change.events { await emit(event: event, payload: payload) }
     }
 
     /// Applies a warp move or rename to the served snapshot as the desktop
@@ -892,11 +945,7 @@ final class ControlServer: @unchecked Sendable {
             else { return ("400 Bad Request", "{\"error\":\"body must be {event, payload}\"}") }
             await session.emit(event: event, payload: payload)
         case ("POST", "thread") where segments.count == 4 && segments[2] == "status":
-            await session.emit(event: "river-pilot-event", payload: ["kind": "status", "threadId": .string(segments[1]), "status": .string(segments[3])])
-            await session.emit(event: "river-pilot-event", payload: [
-                "kind": "sidebar", "threadId": "",
-                "sidebar": [["id": .string(segments[1]), "status": .string(segments[3])]],
-            ])
+            await session.setThreadStatus(segments[3], for: segments[1])
         default:
             return ("404 Not Found", "{\"error\":\"unknown route \(request.method) \(request.path)\"}")
         }

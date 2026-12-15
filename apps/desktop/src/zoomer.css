@@ -1,0 +1,1194 @@
+/*
+ * Zoomer Mode ("zoomer mode 🚀"): peak AI-slop neon gradients, shimmer sweeps,
+ * marquee hype ticker, Dopamine XP/combo HUD, micro screen-shake, rising
+ * TikTok Live reaction stream, and Split-Screen Stimulation Dock.
+ *
+ * Strictly scoped to `:root[data-palette='zoomer']` (plus the detached chrome
+ * elements mounted by `zoomer/dock.ts` and `zoomer/dopamine.ts`) so no other
+ * theme is affected. Motion halts under `data-zoomer-version='mild'` and
+ * `prefers-reduced-motion: reduce`.
+ */
+
+@keyframes zoomer-gradient-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes zoomer-shimmer {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(240%) skewX(-18deg);
+  }
+}
+
+@keyframes zoomer-marquee-scroll {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes zoomer-pulse-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1.5px color-mix(in srgb, var(--accent) 68%, transparent),
+      0 0 22px color-mix(in srgb, var(--accent) 34%, transparent),
+      0 0 42px color-mix(in srgb, var(--unread) 22%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--unread) 88%, transparent),
+      0 0 28px color-mix(in srgb, var(--unread) 44%, transparent),
+      0 0 54px color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+}
+
+@keyframes zoomer-shake-frames {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  20% {
+    transform: translate3d(-4px, 2px, 0);
+  }
+  40% {
+    transform: translate3d(4px, -2px, 0);
+  }
+  60% {
+    transform: translate3d(-3px, -1px, 0);
+  }
+  80% {
+    transform: translate3d(3px, 2px, 0);
+  }
+}
+
+@keyframes zoomer-reaction-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(0) scale(0.6) rotate(-8deg);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(-28px) scale(1.15) rotate(6deg);
+  }
+  75% {
+    opacity: 0.92;
+    transform: translateY(-190px) scale(1) rotate(-8deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-260px) scale(0.8) rotate(10deg);
+  }
+}
+
+@keyframes zoomer-toast-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.88);
+  }
+  12% {
+    opacity: 1;
+    transform: translateY(0) scale(1.04);
+  }
+  20% {
+    transform: translateY(0) scale(1);
+  }
+  84% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-18px) scale(0.95);
+  }
+}
+
+:root[data-palette='zoomer'] {
+  /* Every stop in --zoomer-slop-grad meets >= 4.5:1 WCAG contrast against #ffffff. */
+  --zoomer-slop-grad: linear-gradient(120deg, #6d12d6, #b8006e, #006680, #3b20c8, #6d12d6);
+  --zoomer-bar-grad: linear-gradient(120deg, #b84dff, #ff4da6, #00f0ff, #ffd93d, #b84dff);
+  --zoomer-neon-pink: #ff4da6;
+  --zoomer-neon-cyan: #00e5ff;
+  --zoomer-neon-gold: #ffd93d;
+}
+
+:root[data-palette='zoomer'][data-theme='dark'] {
+  --zoomer-slop-grad: linear-gradient(120deg, #6d12d6, #b8006e, #006680, #3b20c8, #6d12d6);
+}
+
+:root[data-palette='zoomer'] .zoomer-shake {
+  animation: zoomer-shake-frames 220ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* Belt-and-suspenders guard: Zoomer Mode chrome never renders under any other theme. */
+:root:not([data-palette='zoomer'])
+  :is(
+    .zoomer-controls,
+    .zoomer-marquee,
+    .zoomer-dock,
+    .zoomer-pod,
+    .zoomer-backdrop,
+    .zoomer-confetti,
+    .zoomer-reaction-stream,
+    .zoomer-toast-host
+  ) {
+  display: none !important;
+}
+
+/* Status bar leaves room for the speaker beside the pin. */
+:root[data-palette='zoomer'] .status-dock > .status-bar {
+  padding-right: calc(var(--status-pin-right) + 58px);
+}
+
+/* Title bar reserves space for `.zoomer-controls` ahead of its own buttons. */
+:root[data-palette='zoomer'] .title-bar > .title-side.end::before {
+  content: '';
+  flex: none;
+  width: var(--zoomer-controls-wide, 0px);
+}
+:root:has(.first-run) .zoomer-controls,
+:root:has(.first-run) .zoomer-marquee,
+:root:has(.first-run) .zoomer-dock,
+:root:has(.first-run) .zoomer-pod,
+:root:has(.first-run) .zoomer-backdrop {
+  display: none;
+}
+
+/* Keep modal dialogs (Settings, Command Palette, confirmations) completely unobstructed. */
+:root:has(dialog[open], [aria-modal='true'], [role='dialog'], .modal-backdrop)
+  :is(.zoomer-dock, .zoomer-pod) {
+  display: none;
+}
+
+/* ── Live Moving AI-Slop Backdrop Canvas behind chat text ───────────────── */
+
+.zoomer-backdrop {
+  position: fixed;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.zoomer-backdrop[hidden] {
+  display: none;
+}
+
+:root[data-palette='zoomer'][data-zoomer-bg] main.conversation {
+  background: transparent;
+  background-image: none;
+}
+
+:root[data-palette='zoomer'][data-zoomer-bg] .conversation-dock::before {
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--canvas) 72%, transparent) 22px
+  );
+}
+
+/* Translucent scrim behind messages so text & code stay crisp over the moving slop canvas. */
+:root[data-palette='zoomer'][data-zoomer-bg] .message.assistant,
+:root[data-palette='zoomer'][data-zoomer-bg] .message.user,
+:root[data-palette='zoomer'][data-zoomer-bg] .message.trace {
+  background: color-mix(in srgb, var(--canvas) 72%, transparent);
+  border-radius: 12px;
+  padding: 10px 14px;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+:root[data-palette='zoomer']:has(.first-run) .title-bar > .title-side.end::before {
+  content: none;
+}
+
+/* ── AI-slop chrome surfaces & neon accents ─────────────────────────────── */
+
+:root[data-palette='zoomer'] .title-bar {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 18%, var(--sidebar)),
+    color-mix(in srgb, var(--unread) 16%, var(--sidebar)),
+    color-mix(in srgb, var(--accent) 18%, var(--sidebar))
+  );
+  border-bottom-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+:root[data-palette='zoomer'] .sidebar {
+  background-image:
+    radial-gradient(
+      circle at 12% 96%,
+      color-mix(in srgb, var(--accent) 22%, transparent),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 88% 10%,
+      color-mix(in srgb, var(--unread) 16%, transparent),
+      transparent 48%
+    );
+}
+
+/* Subtle vaporwave neon mesh behind the chat canvas (never reduces text contrast). */
+:root[data-palette='zoomer'][data-zoomer-version='max'] .conversation {
+  background-image:
+    radial-gradient(
+      circle at 82% 18%,
+      color-mix(in srgb, var(--accent) 10%, transparent),
+      transparent 42%
+    ),
+    radial-gradient(
+      circle at 14% 74%,
+      color-mix(in srgb, var(--unread) 9%, transparent),
+      transparent 44%
+    );
+}
+
+:root[data-palette='zoomer'] .thread-row {
+  border-radius: 10px;
+}
+
+:root[data-palette='zoomer'] .thread-row.selected {
+  position: relative;
+  box-shadow:
+    inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 58%, transparent),
+    0 0 14px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+:root[data-palette='zoomer'][data-zoomer-version='max'] .thread-row.selected::after {
+  content: '🔥';
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+/* Peak AI-slop assistant & user message styling (pointer-events: none badges keep copy clean). */
+:root[data-palette='zoomer'] .message.assistant {
+  border-left: 3px solid var(--accent);
+  padding-left: 12px;
+}
+
+:root[data-palette='zoomer'][data-zoomer-version='max'] .message.assistant::before {
+  content: '✨ AI-GENERATED 10X INSIGHT 🚀';
+  display: inline-block;
+  margin-bottom: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--accent);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  pointer-events: none;
+}
+
+:root[data-palette='zoomer'] .message.user .bubble,
+:root[data-palette='zoomer'] .message.user {
+  border-color: color-mix(in srgb, var(--unread) 45%, var(--border));
+}
+
+/* Iridescent AI-slop composer glow + subtle corner badge (pointer-events: none). */
+:root[data-palette='zoomer'] .conversation-dock .composer {
+  border-radius: 16px;
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--border));
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--accent) 42%, transparent),
+    0 10px 30px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+:root[data-palette='zoomer'][data-zoomer-version='max'] .conversation-dock .composer:focus-within {
+  animation: zoomer-pulse-glow 1.9s ease-in-out infinite;
+}
+
+:root[data-palette='zoomer'] .conversation-dock .composer::after {
+  content: '✨ NEXT-GEN AI SLOP 🚀';
+  position: absolute;
+  top: -10px;
+  right: 14px;
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: var(--zoomer-slop-grad);
+  background-size: 260% 260%;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  line-height: 15px;
+  pointer-events: none;
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--accent) 48%, transparent);
+}
+
+:root[data-palette='zoomer'][data-zoomer-version='max'] .conversation-dock .composer::after {
+  animation: zoomer-gradient-flow 3.2s ease infinite;
+}
+
+/* Rainbow animated gradient Send button with shimmer sweep + bouncy hover! */
+:root[data-palette='zoomer'] .composer .send {
+  position: relative;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--zoomer-slop-grad);
+  background-size: 260% 260%;
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: 0 2px 16px color-mix(in srgb, var(--accent) 52%, transparent);
+  transition: transform 110ms ease;
+}
+
+:root[data-palette='zoomer'] .composer .send:hover {
+  transform: scale(1.06);
+}
+
+:root[data-palette='zoomer'][data-zoomer-version='max'] .composer .send {
+  animation: zoomer-gradient-flow 2.6s ease infinite;
+}
+
+:root[data-palette='zoomer'][data-zoomer-version='max'] .composer .send::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 48%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.52), transparent);
+  pointer-events: none;
+  animation: zoomer-shimmer 2s ease-in-out infinite;
+}
+
+/* Pill-shaped primary buttons (excluding `.plan-build`, which keeps its contrast-tested fill). */
+:root[data-palette='zoomer'] button.primary:not(.plan-build) {
+  border-radius: 999px;
+}
+
+:root[data-palette='zoomer'] .workspace-tab.active {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* Neon scrollbar thumb. */
+:root[data-palette='zoomer'] ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--accent) 56%, var(--border));
+  border-radius: 999px;
+}
+
+/* ── Title-bar control strip (`.zoomer-controls`) ───────────────────────── */
+
+.zoomer-controls[hidden] {
+  display: none;
+}
+
+.zoomer-controls {
+  position: fixed;
+  top: 6px;
+  right: 12px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  -webkit-app-region: no-drag;
+}
+
+.zoomer-version-tabs {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, var(--border));
+  border-radius: 999px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.zoomer-version-tabs button {
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.zoomer-version-tabs button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.zoomer-version-tabs button[aria-selected='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.zoomer-xp-pill,
+.zoomer-pill-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, var(--border));
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.zoomer-xp-pill {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
+.zoomer-boom-btn {
+  padding: 0 6px;
+}
+
+.zoomer-xp-pill:hover,
+.zoomer-pill-btn:hover {
+  background: var(--hover);
+}
+
+.zoomer-pill-btn[aria-pressed='true'] {
+  background: var(--selected);
+  border-color: var(--accent);
+}
+
+.zoomer-pill-accent {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+.zoomer-pill-accent:hover {
+  background: var(--accent-hover);
+}
+
+/* ── AI-slop marquee hype ticker ────────────────────────────────────────── */
+
+.zoomer-marquee {
+  position: fixed;
+  top: 34px;
+  left: 0;
+  right: 0;
+  z-index: 4;
+  height: 19px;
+  overflow: hidden;
+  pointer-events: none;
+  background: linear-gradient(90deg, #6d12d6, #b8006e, #006680, #6d12d6);
+  background-size: 200% 100%;
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  line-height: 19px;
+  opacity: 0.94;
+  box-shadow: 0 2px 14px rgba(124, 20, 232, 0.35);
+}
+
+.zoomer-marquee[hidden] {
+  display: none;
+}
+
+.zoomer-marquee-track {
+  display: flex;
+  width: max-content;
+  white-space: nowrap;
+  animation: zoomer-marquee-scroll 21s linear infinite;
+}
+
+.zoomer-marquee-track span {
+  padding-right: 28px;
+}
+
+/* ── Floating Split-Screen Stimulation Dock ─────────────────────────────── */
+
+.zoomer-dock {
+  position: fixed;
+  bottom: 32px;
+  right: 14px;
+  z-index: 6;
+  width: 282px;
+  display: flex;
+  flex-direction: column;
+  border: 2px solid color-mix(in srgb, var(--accent) 76%, var(--border));
+  border-radius: 16px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.42),
+    0 0 28px color-mix(in srgb, var(--accent) 30%, transparent);
+  overflow: hidden;
+}
+
+.zoomer-dock[data-side='left'] {
+  right: auto;
+  left: 14px;
+}
+
+.zoomer-dock[hidden] {
+  display: none;
+}
+
+.zoomer-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  background: var(--zoomer-slop-grad);
+  background-size: 240% 240%;
+  color: #ffffff;
+}
+
+:root[data-zoomer-version='max'] .zoomer-dock-head {
+  animation: zoomer-gradient-flow 4s ease infinite;
+}
+
+.zoomer-dock-title {
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.zoomer-dock-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.zoomer-icon-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 6px;
+  background: rgba(13, 6, 24, 0.4);
+  color: #ffffff;
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.zoomer-icon-btn:hover {
+  background: rgba(13, 6, 24, 0.72);
+}
+
+.zoomer-dock-xp {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.zoomer-dock-xp-meta {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--text);
+  margin-bottom: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.zoomer-dock-xp-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hover);
+  overflow: hidden;
+}
+
+.zoomer-dock-xp-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--zoomer-bar-grad);
+  background-size: 200% 200%;
+  transition: width 150ms ease-out;
+}
+
+.zoomer-attn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.zoomer-attn-label {
+  font-size: 9px;
+  font-weight: 800;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.zoomer-attn-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--hover);
+  overflow: hidden;
+}
+
+.zoomer-attn-fill {
+  height: 100%;
+  width: 90%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #00e5ff, #4affb5);
+  transition: width 240ms ease-out;
+}
+
+.zoomer-attn-fill[data-low='true'] {
+  background: linear-gradient(90deg, #ff3b9a, #ffd93d);
+}
+
+.zoomer-dock-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+
+.zoomer-dock-tabs button {
+  height: 26px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.zoomer-dock-tabs button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.zoomer-dock-tabs button[aria-selected='true'] {
+  background: var(--selected);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.zoomer-dock-body {
+  padding: 9px;
+}
+
+.zoomer-panel[hidden] {
+  display: none;
+}
+
+.zoomer-canvas {
+  display: block;
+  width: 100%;
+  height: 240px;
+  border-radius: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 52%, var(--border));
+  background: #090314;
+  cursor: pointer;
+  outline: none;
+}
+
+.zoomer-canvas-top {
+  height: 168px;
+}
+
+.zoomer-canvas-bottom {
+  height: 108px;
+  margin-top: 7px;
+  border-color: color-mix(in srgb, var(--unread) 58%, var(--border));
+  cursor: default;
+}
+
+.zoomer-canvas:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.zoomer-runner-bar {
+  display: grid;
+  grid-template-columns: 34px 1fr 34px auto;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.zoomer-runner-bar button {
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--control);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.zoomer-runner-bar button:hover {
+  background: var(--hover);
+}
+
+.zoomer-runner-bar .zoomer-auto-btn[aria-pressed='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+.zoomer-panel-note {
+  margin: 8px 0 0;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+/* Brainrot Soundscape Mixer & 10-Pad Soundboard */
+.zoomer-bed-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  margin-bottom: 7px;
+}
+
+.zoomer-bed-btn {
+  height: 24px;
+  padding: 0 2px;
+  border: 1px solid var(--control);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.zoomer-bed-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.zoomer-bed-btn[aria-checked='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+.zoomer-vol-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.zoomer-vol-label {
+  width: 44px;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.zoomer-vol-slider {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.zoomer-typing-row {
+  margin: 0 0 8px;
+}
+
+.zoomer-sfx-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.zoomer-sfx-pad {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  min-height: 46px;
+  padding: 6px 8px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 52%, var(--control));
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: transform 90ms ease;
+}
+
+.zoomer-sfx-pad:hover {
+  background: var(--hover);
+  border-color: var(--accent);
+}
+
+.zoomer-sfx-pad:active {
+  transform: scale(0.94);
+}
+
+.zoomer-sfx-label {
+  font-size: 10.5px;
+  font-weight: 900;
+  line-height: 1.2;
+}
+
+.zoomer-sfx-tag {
+  margin-top: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 8.5px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+}
+
+/* Pop-It Fidget Grid */
+.zoomer-pop-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.zoomer-pop-bubble {
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  transition:
+    transform 100ms ease,
+    box-shadow 100ms ease;
+  box-shadow:
+    inset 0 4px 8px rgba(255, 255, 255, 0.45),
+    0 3px 6px rgba(0, 0, 0, 0.25);
+}
+
+.zoomer-pop-bubble[data-row='0'] {
+  background: #ff4da6;
+}
+.zoomer-pop-bubble[data-row='1'] {
+  background: #ffd93d;
+}
+.zoomer-pop-bubble[data-row='2'] {
+  background: #00e5ff;
+}
+.zoomer-pop-bubble[data-row='3'] {
+  background: #a855f7;
+}
+
+.zoomer-pop-bubble[data-popped='true'] {
+  transform: scale(0.84);
+  box-shadow:
+    inset 0 4px 10px rgba(0, 0, 0, 0.55),
+    0 1px 2px rgba(0, 0, 0, 0.15);
+  opacity: 0.72;
+}
+
+.zoomer-synergy-btn {
+  width: 100%;
+  margin-top: 10px;
+  height: 34px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--zoomer-slop-grad);
+  background-size: 240% 240%;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.zoomer-synergy-btn:active {
+  transform: scale(0.95);
+}
+
+/* Side-Browser Presets panel */
+.zoomer-browser-panel .zoomer-panel-note {
+  margin: 0 0 8px;
+}
+
+.zoomer-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.zoomer-preset-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border: 1px solid var(--control);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.zoomer-preset-btn:hover {
+  background: var(--hover);
+  border-color: var(--accent);
+}
+
+.zoomer-preset-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+}
+
+.zoomer-custom-form {
+  display: flex;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.zoomer-custom-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--control);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 11px;
+}
+
+.zoomer-custom-go {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.zoomer-auto-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 10.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+/* ── 4X Peripheral Surround Arcade Pods ─────────────────────────────────── */
+
+.zoomer-pod {
+  position: fixed;
+  z-index: 5;
+  width: 224px;
+  display: flex;
+  flex-direction: column;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 70%, var(--border));
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.36),
+    0 0 20px color-mix(in srgb, var(--unread) 22%, transparent);
+  overflow: hidden;
+}
+
+.zoomer-pod[hidden] {
+  display: none;
+}
+
+.zoomer-pod-tr {
+  top: 58px;
+  right: 14px;
+}
+
+.zoomer-pod-mr {
+  top: 186px;
+  right: 14px;
+}
+
+.zoomer-pod-bl {
+  bottom: 32px;
+  left: 12px;
+}
+
+.zoomer-pod-ml {
+  bottom: 162px;
+  left: 12px;
+}
+
+.zoomer-pod-ul {
+  bottom: 290px;
+  left: 12px;
+}
+
+.zoomer-pod-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  background: var(--zoomer-slop-grad);
+  background-size: 240% 240%;
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-zoomer-version='max'] .zoomer-pod-head {
+  animation: zoomer-gradient-flow 4.5s ease infinite;
+}
+
+.zoomer-pod-close {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  border-radius: 4px;
+  background: rgba(13, 6, 24, 0.45);
+  color: #ffffff;
+  font-size: 9px;
+  line-height: 14px;
+  cursor: pointer;
+}
+
+.zoomer-pod-close:hover {
+  background: rgba(13, 6, 24, 0.78);
+}
+
+.zoomer-pod-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #090314;
+  cursor: pointer;
+}
+
+@media (max-width: 960px) {
+  :root[data-palette='zoomer'] .title-bar > .title-side.end::before {
+    width: 0;
+  }
+
+  .zoomer-controls,
+  .zoomer-pod {
+    display: none;
+  }
+}
+
+@media (max-height: 740px) {
+  .zoomer-pod-mr,
+  .zoomer-pod-ul {
+    display: none;
+  }
+}
+
+/* ── Confetti Canvas, TikTok Live Reaction Stream & XP/Achievement Toasts ─ */
+
+.zoomer-confetti {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 9;
+  pointer-events: none;
+}
+
+.zoomer-reaction-stream {
+  position: fixed;
+  right: 0;
+  bottom: 42px;
+  width: 72px;
+  height: 280px;
+  z-index: 9;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.zoomer-reaction-emoji {
+  position: absolute;
+  bottom: 0;
+  line-height: 1;
+  animation: zoomer-reaction-rise 1.7s ease-out forwards;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+}
+
+.zoomer-toast-host {
+  position: fixed;
+  top: 58px;
+  right: 16px;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.zoomer-xp-toast {
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--zoomer-slop-grad);
+  background-size: 220% 220%;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  animation: zoomer-toast-pop 2.4s ease forwards;
+}
+
+.zoomer-xp-toast-warn {
+  background: linear-gradient(120deg, #b00020, #a80054);
+}
+
+.zoomer-xp-toast-achievement {
+  border: 1.5px solid #ffd93d;
+  background: linear-gradient(120deg, #1b0636, #6b14c9, #1b0636);
+  color: #ffd93d;
+  box-shadow:
+    0 6px 24px rgba(0, 0, 0, 0.5),
+    0 0 18px rgba(255, 217, 61, 0.45);
+  animation: zoomer-toast-pop 3.2s ease forwards;
+}
+
+/* ── Reduced Motion ─────────────────────────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  .zoomer-marquee-track,
+  .zoomer-dock-head,
+  .zoomer-pod-head,
+  .zoomer-shake,
+  .zoomer-reaction-emoji,
+  :root[data-palette='zoomer'] .conversation-dock .composer,
+  :root[data-palette='zoomer'] .conversation-dock .composer::after,
+  :root[data-palette='zoomer'] .composer .send,
+  :root[data-palette='zoomer'] .composer .send::after,
+  .zoomer-xp-toast {
+    animation: none !important;
+  }
+}

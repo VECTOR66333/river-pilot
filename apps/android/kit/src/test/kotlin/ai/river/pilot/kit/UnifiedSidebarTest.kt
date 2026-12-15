@@ -680,12 +680,15 @@ class UnifiedSidebarTest {
                     placement = Placement.Active,
                 )
             assertEquals(listOf("Release", "Threads"), sections.map { it.title })
-            assertEquals(listOf("parent-w", "child-loose"), sections[0].rows.map { it.thread.id })
-            assertEquals(listOf("unrelated-loose"), sections[1].rows.map { it.thread.id })
+            assertEquals(listOf("parent-w"), sections[0].rows.map { it.thread.id })
+            assertEquals(
+                listOf("child-loose", "unrelated-loose"),
+                sections[1].rows.map { it.thread.id },
+            )
+            assertNull(sections[1].rows.first().resolvedParentKey)
         }
 
-        // Child arriving before its warped parent also stays grouped under the parent's warp
-        // identically in both unified and single-computer filtered views.
+        // A different warp makes the child a root at its own position, even before the parent.
         val childFirstHub =
             hub.copy(
                 snapshot =
@@ -717,9 +720,11 @@ class UnifiedSidebarTest {
                     orderingHost = ordering,
                     placement = Placement.Active,
                 )
-            assertEquals(listOf("Release", "Threads"), sections.map { it.title })
-            assertEquals(listOf("parent-w", "child-loose"), sections[0].rows.map { it.thread.id })
-            assertEquals(listOf("unrelated-loose"), sections[1].rows.map { it.thread.id })
+            assertEquals(listOf("Threads", "Release", "Threads"), sections.map { it.title })
+            assertEquals(
+                listOf("child-loose", "parent-w", "unrelated-loose"),
+                sections.flatMap { it.rows }.map { it.thread.id },
+            )
         }
     }
 
@@ -861,7 +866,7 @@ class UnifiedSidebarTest {
                                     "VM child waiting",
                                     position = 0,
                                     status = ThreadStatus.Waiting,
-                                    warp = null,
+                                    warp = "w1",
                                     parent = "p-mac",
                                 ),
                                 // Remote loose parent whose child lives on Mac.

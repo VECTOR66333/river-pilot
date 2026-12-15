@@ -736,6 +736,13 @@ async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, Stri
     #[cfg(not(target_os = "macos"))]
     let builder = builder.data_store_identifier(store_id);
     let page = builder.build().map_err(|error| error.to_string())?;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    if let Err(error) = crate::frame_keys::forward_browser(&page) {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "tab shortcuts pressed in a browser tab go unheard"
+        );
+    }
     #[cfg(target_os = "linux")]
     if let Err(error) = crate::file_dialog::install_linux_file_chooser(&page) {
         tracing::error!(

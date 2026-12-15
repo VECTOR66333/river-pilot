@@ -42,7 +42,14 @@ use tracing::error;
 pub const EVENT: &str = "river-pilot-frame-key";
 
 /// Actions whose chords a key press must match to reach the window while a preview iframe has focus.
-const ACTIONS: [&str; 2] = ["quote_selection", "find_in_chat"];
+const ACTIONS: [&str; 6] = [
+    "quote_selection",
+    "find_in_chat",
+    "previous_tab",
+    "next_tab",
+    "focus_left_pane",
+    "focus_right_pane",
+];
 
 /// A key press as the window reads a `KeyboardEvent`'s fields: `key` is
 /// what `KeyboardEvent.key` names, a character or a named key, as WebKit
@@ -65,6 +72,11 @@ pub struct FrameKey {
     /// dispatches the event once regardless of whether a preview iframe holds focus.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     handled: bool,
+    /// True when the key press came from one of River Pilot's built-in browser
+    /// tab windows (`browser.rs`), which is a separate native window from the
+    /// main window so `document.activeElement` is not an iframe.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_browser: bool,
 }
 
 /// The modifiers a chord holds, as `keys.ts` reads them.
@@ -403,7 +415,13 @@ impl FrameKey {
             alt_key: held.alt,
             repeat,
             handled,
+            from_browser: false,
         }
+    }
+
+    fn with_from_browser(mut self, from_browser: bool) -> FrameKey {
+        self.from_browser = from_browser;
+        self
     }
 }
 
@@ -812,6 +830,16 @@ fn windows_key_in_layout(
 /// reaches focused sandboxed HTML preview iframes.
 #[cfg(target_os = "windows")]
 pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    forward_webview(window, false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn forward_browser(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    forward_webview(window, true)
+}
+
+#[cfg(target_os = "windows")]
+fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     use tauri::Manager;
     use webview2_com::{
@@ -861,7 +889,7 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
                     shift: down(VK_SHIFT),
                     alt: down(VK_MENU),
                 };
-                let matches_menu_mods = held.in_any(&MENU_CHORDS.read(), false);
+                let matches_menu_mods = !from_browser && held.in_any(&MENU_CHORDS.read(), false);
                 let matches_quote_mods = held.in_any(&CHORDS.read(), false);
                 if !matches_menu_mods && !matches_quote_mods {
                     return Ok(());
@@ -900,7 +928,10 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 if matches_quote_mods {
-                    tell(&app, FrameKey::new(key, code, held, repeat));
+                    tell(
+                        &app,
+                        FrameKey::new(key, code, held, repeat).with_from_browser(from_browser),
+                    );
                 }
                 Ok(())
             }));
@@ -914,7 +945,7 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
                 error!(%error, "registering WebView2 AcceleratorKeyPressed hook");
             }
         })
-        .context("Reaching the main webview to hear keys pressed in a preview")
+        .context("Reaching the webview to hear keys pressed in a preview or browser tab")
 }
 
 /// Hears the key presses the page leaves unhandled in the main window's web
@@ -924,6 +955,16 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
 /// that handler, this one hears only the second delivery, after the page.
 #[cfg(target_os = "linux")]
 pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    forward_webview(window, false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn forward_browser(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    forward_webview(window, true)
+}
+
+#[cfg(target_os = "linux")]
+fn forward_webview(window: &tauri::WebviewWindow, from_browser: bool) -> anyhow::Result<()> {
     use anyhow::Context;
     use gtk::{gdk, glib, prelude::*};
     use tauri::Manager;
@@ -953,13 +994,13 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
                         if let Some(key) = wanted(held, false, || {
                             Some((gdk_key(press.keyval())?, xkb_code(press.hardware_keycode())))
                         }) {
-                            tell(&app, key);
+                            tell(&app, key.with_from_browser(from_browser));
                         }
                     }
                     Some(glib::Propagation::Proceed.into())
                 });
         })
-        .context("Reaching the main webview to hear keys pressed in a preview")
+        .context("Reaching the webview to hear keys pressed in a preview or browser tab")
 }
 
 /// The `KeyboardEvent.key` WebKitGTK gives the key GDK names `keyval`: a
@@ -1021,8 +1062,32 @@ pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn forward_browser(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use objc2::{msg_send, runtime::AnyObject};
+
+    let ns_window = window
+        .ns_window()
+        .context("Reaching the browser NSWindow")?;
+    // SAFETY: `ns_window` is the live browser tab window, an NSWindow.
+    let number: isize = unsafe { msg_send![&*ns_window.cast::<AnyObject>(), windowNumber] };
+    appkit::register_browser_window(number);
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            appkit::unregister_browser_window(number);
+        }
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 mod appkit {
-    use std::{ffi::c_void, panic::AssertUnwindSafe, sync::OnceLock};
+    use std::{
+        collections::HashSet,
+        ffi::c_void,
+        panic::AssertUnwindSafe,
+        sync::{LazyLock, OnceLock},
+    };
 
     use anyhow::{Context, Result, bail};
     use objc2::{
@@ -1031,6 +1096,7 @@ mod appkit {
         sel,
     };
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use parking_lot::RwLock;
 
     use super::{FrameKey, Modifiers, appkit_code, appkit_key, tell, wanted};
 
@@ -1040,8 +1106,20 @@ mod appkit {
 
     /// The number of the main window, whose keys are heard, and what hears them.
     static MAIN: OnceLock<(isize, Sink)> = OnceLock::new();
+    /// Numbers of live built-in browser tab child windows whose unhandled keys
+    /// are forwarded to the main window with `from_browser = true`.
+    static BROWSER_WINDOWS: LazyLock<RwLock<HashSet<isize>>> =
+        LazyLock::new(|| RwLock::new(HashSet::new()));
     /// `keyDown:` as the web view's holder had it before `hook`.
     static ORIGINAL: OnceLock<KeyDown> = OnceLock::new();
+
+    pub fn register_browser_window(number: isize) {
+        BROWSER_WINDOWS.write().insert(number);
+    }
+
+    pub fn unregister_browser_window(number: isize) {
+        BROWSER_WINDOWS.write().remove(&number);
+    }
 
     /// Replaces `keyDown:` on the class of the view holding `web_view`, the
     /// main window's WKWebView, numbered `number`, so the window hears the
@@ -1146,17 +1224,25 @@ mod appkit {
         }
     }
 
-    /// Tells the window of `press` when it is a key down in the main window
-    /// that could be a bound chord.
+    /// Tells the window of `press` when it is a key down in the main window or a
+    /// registered built-in browser tab window that could be a bound chord.
     fn hear(press: &NSEvent) {
         let Some((main, sink)) = MAIN.get() else {
             return;
         };
         // AppKit raises for `characters`, `keyCode` or `isARepeat` asked of
         // any other event.
-        if press.r#type() != NSEventType::KeyDown || press.windowNumber() != *main {
+        if press.r#type() != NSEventType::KeyDown {
             return;
         }
+        let number = press.windowNumber();
+        let from_browser = if number == *main {
+            false
+        } else if BROWSER_WINDOWS.read().contains(&number) {
+            true
+        } else {
+            return;
+        };
         let flags = press.modifierFlags();
         let held = Modifiers {
             command: flags.contains(NSEventModifierFlags::Command),
@@ -1174,7 +1260,7 @@ mod appkit {
             Some((key, appkit_code(press.keyCode())))
         };
         if let Some(key) = wanted(held, press.isARepeat(), typed) {
-            sink(key);
+            sink(key.with_from_browser(from_browser));
         }
     }
 
@@ -1288,6 +1374,14 @@ mod appkit {
             let _chords = crate::frame_keys::tests::CHORDS_HELD.lock();
             let mut bindings = std::collections::BTreeMap::new();
             bindings.insert("quote_selection".to_owned(), vec!["cmd+e".to_owned()]);
+            bindings.insert(
+                "focus_left_pane".to_owned(),
+                vec!["cmd+alt+arrowleft".to_owned()],
+            );
+            bindings.insert(
+                "focus_right_pane".to_owned(),
+                vec!["cmd+alt+arrowright".to_owned()],
+            );
             super::super::bind(&bindings);
             let holder = Holder::create();
             HOLDER_OBJECT.store(
@@ -1343,6 +1437,32 @@ mod appkit {
             send(&key(NSEventModifierFlags::Command, "p", 0x23, 7));
             assert_eq!(told(), ["e"]);
             assert_eq!(HANDED_ON.load(Ordering::SeqCst), 6, "every event went on");
+
+            // A registered browser tab window forwards tab shortcuts with `from_browser = true`,
+            // and stops forwarding once unregistered.
+            register_browser_window(42);
+            send(&key(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+                "\u{f703}",
+                0x7c,
+                42,
+            ));
+            {
+                let events = TOLD.lock().expect("the told keys");
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[1].key, "ArrowRight");
+                assert!(events[1].meta_key && events[1].alt_key);
+                assert!(events[1].from_browser);
+                assert!(!events[0].from_browser);
+            }
+            unregister_browser_window(42);
+            send(&key(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+                "\u{f702}",
+                0x7b,
+                42,
+            ));
+            assert_eq!(told(), ["e", "ArrowRight"]);
         }
 
         /// wry's view by the name objc2 gives it, whatever wry's version, and
@@ -1443,12 +1563,19 @@ pub(crate) mod tests {
     fn the_bindings_in_force_replace_the_defaults() {
         let _chords = CHORDS_HELD.lock();
         assert_eq!(
-            *CHORDS.read(),
-            [Modifiers {
-                command: true,
-                ..Modifiers::default()
-            }],
-            "the default, cmd+e"
+            action_chords(None),
+            [
+                Modifiers {
+                    command: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    command: true,
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            ],
+            "the defaults: cmd+e/cmd+f and cmd+alt+arrowleft/right"
         );
         let mut bindings = std::collections::BTreeMap::new();
         bindings.insert(
@@ -1456,6 +1583,8 @@ pub(crate) mod tests {
             vec!["alt+shift+q".to_owned(), String::new()],
         );
         bindings.insert("find_in_chat".to_owned(), vec!["ctrl+f".to_owned()]);
+        bindings.insert("previous_tab".to_owned(), vec!["cmd+shift+[".to_owned()]);
+        bindings.insert("next_tab".to_owned(), vec!["cmd+shift+]".to_owned()]);
         bindings.insert("save".to_owned(), vec!["cmd+s".to_owned()]);
         bind(&bindings);
         assert_eq!(
@@ -1470,12 +1599,20 @@ pub(crate) mod tests {
                     control: true,
                     ..Modifiers::default()
                 },
+                Modifiers {
+                    command: true,
+                    shift: true,
+                    ..Modifiers::default()
+                },
             ]
         );
         bindings.insert("quote_selection".to_owned(), Vec::new());
         bindings.insert("find_in_chat".to_owned(), Vec::new());
+        bindings.insert("previous_tab".to_owned(), Vec::new());
+        bindings.insert("next_tab".to_owned(), Vec::new());
         bind(&bindings);
         assert!(CHORDS.read().is_empty(), "unbound actions take no keys");
+        *CHORDS.write() = action_chords(None);
     }
 
     #[test]

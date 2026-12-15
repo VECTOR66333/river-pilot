@@ -12,7 +12,7 @@ use crate::{
     app::Core,
     delegation::{PeerKind, RequestState},
     journal::JournalActor,
-    model::{Placement, Role, Status, Thread},
+    model::{Delegation, Placement, Role, Status, Thread},
     queue::{Delivery, QueueState},
     store::{Store, rows},
 };
@@ -26,6 +26,71 @@ const WAIT_RECHECK: Duration = Duration::from_secs(5);
 /// that came before it.
 const WAIT_COALESCE: Duration = Duration::from_millis(25);
 pub(crate) const READER_PERMITS: usize = 4;
+
+/// Which row gives a warp its place. An unmarked move must keep the order
+/// older phones and the desktop use, even if a replica's child arrived first.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpAnchor {
+    #[default]
+    Member,
+    Root,
+}
+
+impl WarpAnchor {
+    pub(crate) fn is_member(&self) -> bool {
+        *self == Self::Member
+    }
+}
+
+// Resolve the same links once for finding the drop target and writing the
+// order. A reviewer and a delegated sibling must keep their relative order.
+enum Families {
+    Stored,
+    Displayed(HashMap<String, String>),
+}
+
+impl Families {
+    fn parent<'a>(&'a self, thread: &'a Thread) -> Option<&'a str> {
+        match self {
+            Self::Stored => thread.parent.as_deref(),
+            Self::Displayed(parents) => parents.get(&thread.id).map(String::as_str),
+        }
+    }
+
+    fn displayed(threads: &[Thread]) -> Self {
+        let rows: HashMap<_, _> = threads
+            .iter()
+            .filter(|t| !t.deleted)
+            .map(|t| (&t.id, t))
+            .collect();
+        let mut parents = HashMap::new();
+        for &child in rows.values() {
+            // Like threadTree.ts, only a reviewer's cycle check follows authors.
+            let reviewer = child.parent.is_none();
+            let above = |row: &Thread| {
+                let id = match &row.role {
+                    Some(Role::Reviewer { author }) if reviewer => author,
+                    _ => row.parent.as_ref()?,
+                };
+                rows.get(id).copied()
+            };
+            let Some(parent) = above(child) else { continue };
+            if child.warp != parent.warp
+                || (child.placement != parent.placement
+                    && (reviewer || child.delegation != Some(Delegation::Finished)))
+            {
+                continue;
+            }
+            let mut seen = HashSet::from([&child.id]);
+            if std::iter::successors(Some(parent), |row| above(row)).all(|row| seen.insert(&row.id))
+            {
+                parents.insert(child.id.clone(), parent.id.clone());
+            }
+        }
+        Self::Displayed(parents)
+    }
+}
 
 /// A named group of threads. Membership is `Thread::warp`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -601,9 +666,27 @@ impl Store {
         placement: Placement,
         before: Option<&str>,
     ) -> Result<Vec<Thread>> {
+        self.reorder_warp_at(warp, placement, before, WarpAnchor::Member)
+    }
+
+    pub(crate) fn reorder_warp_at(
+        &mut self,
+        warp: &str,
+        placement: Placement,
+        before: Option<&str>,
+        anchor: WarpAnchor,
+    ) -> Result<Vec<Thread>> {
         self.warp(warp)?;
-        let (members, mut rest): (Vec<_>, Vec<_>) = self
-            .threads()?
+        let mut threads = self.threads()?;
+        let families = if anchor == WarpAnchor::Root && placement != Placement::Retired {
+            let families = Families::displayed(&threads);
+            // Stable: the first root anchors each warp, even if a child arrived first.
+            threads.sort_by_cached_key(|t| families.parent(t).is_some());
+            families
+        } else {
+            Families::Stored
+        };
+        let (members, mut rest): (Vec<_>, Vec<_>) = threads
             .into_iter()
             .filter(|thread| thread.placement == placement && !thread.deleted)
             .partition(|thread| thread.warp.as_deref() == Some(warp));
@@ -617,10 +700,9 @@ impl Store {
                 .with_context(|| {
                     format!("Warp drop target {before} is not outside warp {warp} in {placement:?}")
                 })?;
-            let inside_family = rest[target]
-                .parent
-                .as_ref()
-                .is_some_and(|parent| rest.iter().any(|thread| &thread.id == parent));
+            let inside_family = families
+                .parent(&rest[target])
+                .is_some_and(|id| rest.iter().any(|thread| thread.id == id));
             if inside_family {
                 bail!("Cannot move a warp inside a delegated thread family");
             }
@@ -636,7 +718,7 @@ impl Store {
             rest.len()
         };
         rest.splice(position..position, members);
-        self.write_order(rest, Vec::new(), None)
+        self.write_order_at(rest, Vec::new(), None, &families)
     }
 
     /// Puts a thread in `warp`, then moves that warp above every other
@@ -695,6 +777,16 @@ impl Store {
         moved: Vec<Thread>,
         vacated_warp: Option<&str>,
     ) -> Result<Vec<Thread>> {
+        self.write_order_at(list, moved, vacated_warp, &Families::Stored)
+    }
+
+    fn write_order_at(
+        &mut self,
+        list: Vec<Thread>,
+        moved: Vec<Thread>,
+        vacated_warp: Option<&str>,
+        families: &Families,
+    ) -> Result<Vec<Thread>> {
         let runs = list
             .first()
             .is_some_and(|thread| thread.placement != Placement::Retired);
@@ -712,14 +804,19 @@ impl Store {
                 Some(_) => {}
             }
         }
+        let mut children: HashMap<&str, Vec<&Thread>> = HashMap::new();
+        for thread in &ordered {
+            if let Some(parent) = families.parent(thread) {
+                children.entry(parent).or_default().push(thread);
+            }
+        }
         let mut family_order = Vec::with_capacity(ordered.len());
         let mut emitted = HashSet::new();
         for thread in &ordered {
             let mut root = thread;
             let mut ancestors = HashSet::new();
-            while let Some(parent) = root
-                .parent
-                .as_deref()
+            while let Some(parent) = families
+                .parent(root)
                 .and_then(|id| ordered.iter().find(|thread| thread.id == id))
             {
                 if !ancestors.insert(root.id.clone()) {
@@ -727,7 +824,7 @@ impl Store {
                 }
                 root = parent;
             }
-            append_family(root, &ordered, &mut emitted, &mut family_order);
+            append_family(root, &children, &mut emitted, &mut family_order);
         }
         let slots = if runs {
             (0..family_order.len() as i64).collect()
@@ -964,7 +1061,7 @@ fn longest_increasing(values: &[i64]) -> Vec<usize> {
 
 fn append_family(
     thread: &Thread,
-    threads: &[Thread],
+    children: &HashMap<&str, Vec<&Thread>>,
     emitted: &mut HashSet<String>,
     ordered: &mut Vec<Thread>,
 ) {
@@ -972,11 +1069,8 @@ fn append_family(
         return;
     }
     ordered.push(thread.clone());
-    for child in threads
-        .iter()
-        .filter(|child| child.parent.as_deref() == Some(&thread.id))
-    {
-        append_family(child, threads, emitted, ordered);
+    for child in children.get(thread.id.as_str()).into_iter().flatten() {
+        append_family(child, children, emitted, ordered);
     }
 }
 

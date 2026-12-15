@@ -250,7 +250,9 @@ const paths: {
     placement: 'backlog',
     points: 'row',
     take: () =>
-      act(async () => native.listeners.get('river-pilot-thread-action')!({ payload: 'move_backlog' })),
+      act(async () =>
+        native.listeners.get('river-pilot-thread-action')!({ payload: 'move_backlog' }),
+      ),
   },
   {
     path: 'Retire in the menu bar’s Thread menu',
@@ -316,6 +318,8 @@ it.each(paths)(
     const open = dialog();
     expect(open).not.toBeNull();
     expect(open!.textContent).toContain('Standing');
+    // Retirement clears persistence before the owner checks whether the thread is empty.
+    expect(open!.textContent!.includes('permanently deleted')).toBe(placement === 'retired');
     expect(open!.getAttribute('role')).toBe('dialog');
     expect(moves()).toEqual([]);
 
@@ -394,11 +398,22 @@ it('while it waits, the thread’s row keeps its buttons showing for the pointer
 });
 
 it.each(paths)(
-  'a thread that does not persist moves at once from $path',
+  'a thread that does not persist waits for confirmation from $path',
   async ({ placement, take }) => {
     await start(plain);
     await take(plain);
+    expect(dialog()!.textContent).toContain('Plain');
+    expect(document.activeElement).toBe(button(dialog()!, 'Cancel'));
+    expect(moves()).toEqual([]);
+    await act(async () =>
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    );
     expect(dialog()).toBeNull();
+    expect(moves()).toEqual([]);
+    await take(plain);
+    await act(async () =>
+      button(dialog()!, placement === 'retired' ? 'Retire' : 'Move to Backlog').click(),
+    );
     await vi.waitFor(() =>
       expect(moves()).toEqual([{ action: 'set_placement', id: 'Plain', placement }]),
     );
@@ -406,11 +421,26 @@ it.each(paths)(
   },
 );
 
-it('moving a persistent thread back to Active does not ask', async () => {
-  await start(standing);
-  await act(async () => void pane.save!({ id: 'Standing', placement: 'active' }));
-  expect(dialog()).toBeNull();
-});
+it.each(['backlog', 'retired'] as const)(
+  'returns a thread from %s to Active immediately',
+  async (placement) => {
+    await start(standing);
+    seq += 1;
+    await act(async () =>
+      native.listeners.get('river-pilot-rows')!({
+        payload: { entries: [entry({ ...standing, placement })], through: seq },
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        container.querySelector('.thread-list[data-placement="active"] [data-thread="Standing"]'),
+      ).toBeNull(),
+    );
+    await act(async () => void pane.save!({ id: 'Standing', placement: 'active' }));
+    expect(dialog()).toBeNull();
+    expect(moves()).toEqual([{ action: 'set_placement', id: 'Standing', placement: 'active' }]);
+  },
+);
 
 it('a move the host reports, as an agent makes it, shows no dialog', async () => {
   await start(standing);
@@ -437,7 +467,9 @@ const finishes: { path: string; take(subject: Thread): Promise<unknown> }[] = [
   {
     path: 'the menu bar’s Thread menu',
     take: () =>
-      act(async () => native.listeners.get('river-pilot-thread-action')!({ payload: 'mark_finished' })),
+      act(async () =>
+        native.listeners.get('river-pilot-thread-action')!({ payload: 'mark_finished' }),
+      ),
   },
   {
     path: 'the workspace menu',
@@ -464,20 +496,28 @@ it.each(finishes)(
 );
 
 it.each(finishes)(
-  'Mark finished in $path finishes a thread that does not persist at once',
+  'Mark finished in $path asks before retiring a thread that does not persist',
   async ({ take }) => {
     await start(worker);
     await take(worker);
+    expect(sent('finish_delegation')).toEqual([]);
+    await act(async () => button(dialog()!, 'Mark finished').click());
     expect(dialog()).toBeNull();
     expect(sent('finish_delegation')).toEqual([{ action: 'finish_delegation', id: 'Worker' }]);
   },
 );
 
-it('a retired persistent subthread, which does not tick, moves back without asking', async () => {
+it('asks before detaching a retired subthread to move it to Backlog', async () => {
   await start(done);
   // The host answers, so the move follows the detach it waits behind.
   vi.mocked(appAction).mockImplementation(async () => null);
-  await act(async () => native.listeners.get('river-pilot-thread-action')!({ payload: 'move_backlog' }));
+  await act(async () =>
+    native.listeners.get('river-pilot-thread-action')!({ payload: 'move_backlog' }),
+  );
+  expect(sent('make_independent')).toEqual([]);
+  expect(moves()).toEqual([]);
+  expect(dialog()!.textContent).toContain('independent');
+  await act(async () => button(dialog()!, 'Move to Backlog').click());
   expect(dialog()).toBeNull();
   await vi.waitFor(() =>
     expect(moves()).toEqual([{ action: 'set_placement', id: 'Done', placement: 'backlog' }]),

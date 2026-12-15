@@ -95,6 +95,7 @@ fun QuestionCard(
     store: ThreadStore,
     drafts: QuestionDrafts,
     docked: Boolean = false,
+    dictatingAnswer: Boolean = false,
 ) {
     val step = rememberSaveable(item.id) { mutableIntStateOf(0) }
     QuestionContent(
@@ -104,6 +105,7 @@ fun QuestionCard(
         drafts,
         if (docked) QuestionPlacement.Docked else QuestionPlacement.Inline,
         step,
+        dictatingAnswer,
     )
 }
 
@@ -122,6 +124,7 @@ private fun QuestionContent(
     drafts: QuestionDrafts,
     placement: QuestionPlacement,
     stepState: MutableIntState,
+    dictatingAnswer: Boolean,
 ) {
     val docked = placement == QuestionPlacement.Docked
     val host by
@@ -172,7 +175,15 @@ private fun QuestionContent(
                         Icon(Icons.Filled.Close, stringResource(R.string.work_close))
                     }
                 }
-                QuestionContent(item, hostId, store, drafts, QuestionPlacement.Sheet, stepState)
+                QuestionContent(
+                    item,
+                    hostId,
+                    store,
+                    drafts,
+                    QuestionPlacement.Sheet,
+                    stepState,
+                    dictatingAnswer,
+                )
             }
         }
     }
@@ -386,7 +397,11 @@ private fun QuestionContent(
             }
             Button(
                 onClick = { if (last) drafts.answer(hostId, item) else step++ },
-                enabled = online && !sending && (if (last) complete else settled(question.id)),
+                enabled =
+                    online &&
+                        !sending &&
+                        !dictatingAnswer &&
+                        (if (last) complete else settled(question.id)),
                 modifier = Modifier.widthIn(min = 112.dp).testTag(if (last) "answer" else "next"),
             ) {
                 Text(

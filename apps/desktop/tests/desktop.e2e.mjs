@@ -314,6 +314,12 @@ async function pressEnter() {
 }
 
 describe('River Pilot desktop', () => {
+  before(async () => {
+    // The first-run wizard hides the sidebar until setup is complete.
+    await invoke('backend', { method: 'dismiss_welcome', params: {} });
+    await browser.refresh();
+  });
+
   it('keeps five independent threads, drafts, and concurrent activity separate', async () => {
     await $('button.new-thread').waitForDisplayed();
     for (let index = 0; index < 5; index++) await create(`Thread ${index + 1}`);
@@ -643,6 +649,7 @@ describe('River Pilot desktop', () => {
     });
     await threadButton('Thread 10').moveTo();
     await withThreadActions('Thread 10', () => $('button[aria-label="Backlog Thread 10"]').click());
+    await $('.placement-confirm').$('button=Move to Backlog').click();
     await browser.waitUntil(
       async () =>
         (await invoke('snapshot')).threads.find((thread) => thread.id === held.id).position === 0,
@@ -657,6 +664,7 @@ describe('River Pilot desktop', () => {
     );
     assert.ok(!(await $('button[aria-label="Backlog Thread 10"]').isExisting()));
     await withThreadActions('Thread 10', () => $('button[aria-label="Retire Thread 10"]').click());
+    await $('.placement-confirm').$('button=Retire').click();
     await browser.waitUntil(
       async () =>
         (await invoke('snapshot')).threads.find((t) => t.title === 'Thread 10').placement ===
@@ -664,6 +672,7 @@ describe('River Pilot desktop', () => {
     );
     await $('button*=Retired').click();
     await withThreadActions('Thread 10', () => $('button[aria-label="Backlog Thread 10"]').click());
+    await $('.placement-confirm').$('button=Move to Backlog').click();
     await browser.waitUntil(
       async () =>
         (await invoke('snapshot')).threads.find((t) => t.title === 'Thread 10').placement ===
@@ -2132,6 +2141,8 @@ describe('River Pilot retirement', () => {
     );
     await threadContextMenu('Empty retirement');
     await $('[role="menuitem"]=Retire').click();
+    await $('.placement-confirm').$('p*=delete it permanently').waitForDisplayed();
+    await $('.placement-confirm').$('button=Retire').click();
     await browser.waitUntil(
       async () => !(await invoke('snapshot')).threads.some((t) => t.title === 'Empty retirement'),
     );
@@ -2147,17 +2158,12 @@ describe('River Pilot retirement', () => {
     await create('Draft retirement');
     await message().setValue('Keep this unsent request');
     await threadContextMenu('Draft retirement');
-    const loggedBefore = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
     await $('[role="menuitem"]=Retire').click();
-    await browser.waitUntil(async () =>
-      browser.execute(
-        (from) =>
-          (window.__riverPilotDebugLog ?? [])
-            .slice(from)
-            .some((entry) => entry.includes('unsent message or draft')),
-        loggedBefore,
-      ),
-    );
+    await $('.placement-confirm').$('button=Retire').click();
+    const refusal = $('.placement-confirm [role="alert"]');
+    await refusal.waitForDisplayed();
+    assert.match(await refusal.getText(), /unsent message or draft/);
+    await $('.placement-confirm').$('button=Cancel').click();
     assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
     const thread = (await invoke('snapshot')).threads.find((t) => t.title === 'Draft retirement');
     assert.equal(thread.placement, 'active');
@@ -2989,8 +2995,9 @@ describe('River Pilot warps', () => {
     assert.equal(members[0].id, lead.id);
     const added = members[1];
     assert.equal(added.cwd, lead.cwd);
-    assert.equal(added.model, 'different-model', 'the last used thread decides the model');
-    assert.equal(added.effort, 'low');
+    assert.notEqual(added.model, 'different-model');
+    assert.equal(added.model, lead.model || initial.config.defaultModel);
+    assert.equal(added.effort, lead.effort || initial.config.defaultEffort);
     assert.equal(added.untitled, true);
     assert.equal(added.status, 'idle');
     assert.equal((await readTranscript(invoke, added.id)).length, 0);

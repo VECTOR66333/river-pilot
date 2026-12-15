@@ -32,6 +32,7 @@ final class RiverPilotUITests: XCTestCase {
         let pairing = FakeHostPairing(control: control)
         launched = try MainActor.assumeIsolated {
             let app = XCUIApplication()
+            app.launchArguments += ["-dictation-test"]
             app.launch()
             try pairing.pairIfAsked(app)
             Self.showThreads(in: app)
@@ -208,6 +209,11 @@ final class RiverPilotUITests: XCTestCase {
     @MainActor
     func serveHistory() throws {
         try post("history/400")
+        try reconnect()
+    }
+
+    @MainActor
+    private func reconnect() throws {
         let snapshots = try calls().filter { $0["call"] as? String == "snapshot" }.count
         try post("disconnect")
         try post("connect")
@@ -215,7 +221,7 @@ final class RiverPilotUITests: XCTestCase {
         while try calls().filter({ $0["call"] as? String == "snapshot" }).count <= snapshots, Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         }
-        XCTAssertGreaterThan(try calls().filter { $0["call"] as? String == "snapshot" }.count, snapshots, "the app took the history snapshot")
+        XCTAssertGreaterThan(try calls().filter { $0["call"] as? String == "snapshot" }.count, snapshots, "the app took a fresh snapshot")
     }
 
     /// Each "Load earlier" puts 40 older replies above; the reply on top of
@@ -440,6 +446,284 @@ final class RiverPilotUITests: XCTestCase {
         openShip()
         XCTAssertTrue(app.staticTexts["sent while away"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Sending…"].firstMatch.waitForExistence(timeout: 2), "the host echoed the message")
+    }
+
+    @MainActor
+    func testDictationOnARunningThreadPreviewsThenSteersOnlyOnSend() throws {
+        openShip()
+        let field = app.textFields["composer"].firstMatch
+        let stop = app.buttons["stop"].firstMatch
+        let mic = app.buttons["mic"].firstMatch
+        let send = app.buttons["send"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 5) && mic.waitForExistence(timeout: 5))
+        XCTAssertTrue(stop.isHittable && mic.isHittable && !send.isEnabled)
+        field.tap()
+        field.typeText("typed")
+        XCTAssertTrue(stop.isHittable && mic.isHittable && send.isEnabled)
+        XCTAssertLessThanOrEqual(stop.frame.maxX, mic.frame.minX)
+        XCTAssertLessThanOrEqual(mic.frame.maxX, send.frame.minX)
+        let micFrame = mic.frame
+        mic.tap()
+        let preview = app.staticTexts["dictation-preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertEqual(preview.label, "live words")
+        XCTAssertEqual(field.value as? String, "typed")
+        XCTAssertFalse(send.isEnabled)
+        try post("events/5")
+        let approval: [String: Any] = [
+            "id": "new-approval", "threadId": Self.ship, "kind": "approval", "state": "pending", "seq": 1060,
+            "text": "Run the tests", "request": ["id": "ask", "question": false],
+        ]
+        let payload: [String: Any] = ["kind": "item", "threadId": Self.ship, "item": approval]
+        try post("event", body: JSONSerialization.data(withJSONObject: ["event": "river-pilot-event", "payload": payload]))
+        XCTAssertTrue(app.buttons["approve"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.exists, "an approval does not redirect the draft")
+        let finish = app.buttons["finish-dictation"].firstMatch
+        XCTAssertEqual(finish.frame.midX, micFrame.midX, accuracy: 1)
+        finish.doubleTap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5), "double-tapping Done must not reopen the microphone")
+        XCTAssertFalse(preview.exists)
+        XCTAssertEqual(field.value as? String, "typed dictated words")
+        XCTAssertTrue(stop.isHittable && mic.isHittable)
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "command" })
+        send.tap()
+        let call = try waitForCall("command")
+        let action = try XCTUnwrap((call["args"] as? [String: Any])?["action"] as? [String: Any])
+        XCTAssertEqual(action["prompt"] as? String, "typed dictated words")
+        XCTAssertEqual(action["id"] as? String, Self.ship)
+        XCTAssertEqual(action["delivery"] as? String, "steer")
+    }
+
+    @MainActor
+    func testDictationHoldSlideAndIndependentStop() throws {
+        openShip()
+        let field = app.textFields["composer"].firstMatch
+        let mic = app.buttons["mic"].firstMatch
+        let stop = app.buttons["stop"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5) && stop.isHittable)
+        mic.press(forDuration: 0.6)
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "dictated words")
+        let center = mic.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.press(forDuration: 0.6, thenDragTo: center.withOffset(CGVector(dx: -110, dy: 0)))
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "dictated words")
+        XCTAssertFalse(try calls().contains { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "stop" })
+        mic.tap()
+        XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.waitForExistence(timeout: 5))
+        stop.tap()
+        _ = try waitForCall("act") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "stop" }
+        try post("thread/\(Self.ship)/status/idle")
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.exists)
+        app.buttons["cancel-dictation"].firstMatch.tap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5) && mic.isHittable)
+        XCTAssertEqual(field.value as? String, "dictated words")
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "command" })
+    }
+
+    @MainActor
+    func testDictationUnavailableOrDeniedKeepsKeyboardAndStop() throws {
+        for reason in ["unsupported", "denied"] {
+            app.terminate()
+            app.launchArguments = ["-dictation-test", "-dictation-\(reason)"]
+            app.launch()
+            openShip()
+            let field = app.textFields["composer"].firstMatch
+            field.tap()
+            field.typeText("typed")
+            let mic = app.buttons["mic"].firstMatch
+            if reason == "unsupported" {
+                XCTAssertFalse(mic.waitForExistence(timeout: 2))
+            } else {
+                XCTAssertTrue(mic.waitForExistence(timeout: 5))
+                mic.tap()
+                let problem = app.staticTexts["dictation-problem"].firstMatch
+                XCTAssertTrue(problem.waitForExistence(timeout: 5))
+                XCTAssertTrue(problem.label.contains("Settings"))
+                XCTAssertTrue(mic.isHittable)
+                field.typeText(" more")
+                XCTAssertTrue(problem.waitForNonExistence(timeout: 5))
+            }
+            XCTAssertEqual(field.value as? String, reason == "unsupported" ? "typed" : "typed more")
+            XCTAssertTrue(app.buttons["send"].firstMatch.isEnabled && app.buttons["stop"].firstMatch.isHittable)
+        }
+    }
+
+    @MainActor
+    func testDictationRejectionDoesNotMoveStopUnderTheMicrophone() throws {
+        app.terminate()
+        app.launchArguments = ["-dictation-test", "-dictation-rejected"]
+        app.launch()
+        openShip()
+        let mic = app.buttons["mic"].firstMatch
+        let stop = app.buttons["stop"].firstMatch
+        let send = app.buttons["send"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5) && stop.isHittable)
+        let before = (stop.frame, mic.frame, send.frame)
+        mic.tap()
+        XCTAssertTrue(mic.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(stop.frame, before.0)
+        XCTAssertEqual(send.frame, before.2)
+        XCTAssertFalse(stop.frame.intersects(before.1))
+    }
+
+    @MainActor
+    func testSentVideoInterruptsDictation() throws { try openSentMedia("movie.mp4", type: "video/mp4") }
+
+    @MainActor
+    func testSentPictureInterruptsDictation() throws { try openSentMedia("photo.png", type: "image/png") }
+
+    @MainActor
+    func testDraftVideoInterruptsDictation() throws { try openDraftMedia("Play video movie.mp4") }
+
+    @MainActor
+    func testDraftPictureInterruptsDictation() throws { try openDraftMedia("photo.png") }
+
+    @MainActor
+    private func openSentMedia(_ name: String, type: String) throws {
+        openShip()
+        XCTAssertTrue(app.buttons["work-r1"].firstMatch.waitForExistence(timeout: 5))
+        let item: [String: Any] = [
+            "id": "media", "threadId": Self.ship, "kind": "user", "state": "complete", "seq": 1060,
+            "text": "Media", "attachments": [["name": name, "path": "/fixtures/\(name)", "mediaType": type]],
+        ]
+        let payload: [String: Any] = ["kind": "item", "threadId": Self.ship, "item": item]
+        try post("event", body: JSONSerialization.data(withJSONObject: ["event": "river-pilot-event", "payload": payload]))
+        try checkMediaInterruption(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch)
+        XCTAssertFalse(app.buttons["send"].firstMatch.isEnabled)
+    }
+
+    @MainActor
+    private func openDraftMedia(_ label: String) throws {
+        app.terminate()
+        app.launchArguments += ["-dictation-media-draft"]
+        app.launch()
+        openShip()
+        try checkMediaInterruption(app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch)
+        XCTAssertEqual(app.textFields["composer"].firstMatch.value as? String, "typed")
+    }
+
+    @MainActor
+    private func checkMediaInterruption(_ tile: XCUIElement) throws {
+        let mic = app.buttons["mic"].firstMatch
+        let preview = app.staticTexts["dictation-preview"].firstMatch
+        XCTAssertTrue(tile.waitForExistence(timeout: 5))
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        tile.tap()
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["dictation-problem"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.exists)
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "command" })
+    }
+
+    @MainActor
+    func testBackgroundingDoesNotRestartDictation() throws {
+        openShip()
+        let mic = app.buttons["mic"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        let preview = app.staticTexts["dictation-preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.exists)
+        XCTAssertFalse(app.buttons["send"].firstMatch.isEnabled)
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "command" })
+    }
+
+    @MainActor
+    func testReconnectKeepsDictationLocalUntilDone() throws {
+        openShip()
+        let mic = app.buttons["mic"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        let preview = app.staticTexts["dictation-preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        try reconnect()
+        XCTAssertTrue(preview.exists)
+        app.buttons["finish-dictation"].firstMatch.tap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["composer"].firstMatch.value as? String, "dictated words")
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "command" })
+    }
+
+    @MainActor
+    func testDictationDoesNotContinueUnderWorkSheet() throws {
+        openShip()
+        let mic = app.buttons["mic"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["work-r1"].firstMatch.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["work-details"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["send"].firstMatch.isEnabled)
+    }
+
+    @MainActor
+    func testModelSheetInterruptsDictationWithoutChangingTheDraft() throws {
+        openShip()
+        let field = app.textFields["composer"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("typed")
+        let mic = app.buttons["mic"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        let preview = app.staticTexts["dictation-preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        app.buttons["composer-model"].firstMatch.tap()
+        let cancel = app.buttons["model-cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.exists)
+        XCTAssertEqual(field.value as? String, "typed")
+    }
+
+    @MainActor
+    func testDictationCannotCrossIntoANewQuestionAndKeepsItsSelection() throws {
+        openShip()
+        let mic = app.buttons["mic"].firstMatch
+        XCTAssertTrue(mic.waitForExistence(timeout: 5))
+        mic.tap()
+        XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.waitForExistence(timeout: 5))
+        let question: [String: Any] = ["id": "q1", "multiple": false, "options": ["Roots", "Leaf"], "question": "Which?"]
+        let item: [String: Any] = [
+            "id": "new-question", "threadId": Self.ship, "kind": "question", "state": "pending", "seq": 1060, "text": "Which?",
+            "request": ["id": "new-request", "question": true, "questions": [question]],
+        ]
+        let payload: [String: Any] = ["kind": "item", "threadId": Self.ship, "item": item]
+        try post("event", body: JSONSerialization.data(withJSONObject: ["event": "river-pilot-event", "payload": payload]))
+        let option = app.buttons["option-Roots"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        XCTAssertTrue(mic.waitForExistence(timeout: 5), "the prior dictation is not the answer")
+        XCTAssertTrue(app.staticTexts["dictation-problem"].firstMatch.waitForExistence(timeout: 5))
+        option.tap()
+        let cardAnswer = app.buttons["answer"].firstMatch
+        XCTAssertTrue(cardAnswer.isEnabled)
+        mic.tap()
+        XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.waitForExistence(timeout: 5))
+        let send = app.buttons["send"].firstMatch
+        XCTAssertFalse(cardAnswer.isEnabled)
+        XCTAssertFalse(send.isEnabled)
+        app.buttons["finish-dictation"].firstMatch.tap()
+        XCTAssertTrue(mic.waitForExistence(timeout: 5) && send.isEnabled && cardAnswer.isEnabled)
+        send.tap()
+        let call = try waitForCall("answer_question")
+        let answers = try XCTUnwrap((call["args"] as? [String: Any])?["answers"] as? [String: Any])
+        let answer = try XCTUnwrap(answers["q1"] as? [String: Any])
+        XCTAssertEqual(answer["selected"] as? [String], ["Roots"])
+        XCTAssertEqual(answer["text"] as? String, "dictated words")
     }
 
     @MainActor
@@ -672,6 +956,178 @@ final class RiverPilotUITests: XCTestCase {
         try post("thread/\(Self.janitor)/status/failed")
         let failed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "failed"), object: janitor)
         wait(for: [failed], timeout: 5)
+    }
+
+    /// Choosing a model while a thread runs shows "Saving…" until confirmed,
+    /// lets Send steer immediately while the change is pending, never stops
+    /// the running turn, and displays the saved selection in Row 2 once confirmed.
+    @MainActor
+    func testModelPickerAppliesWhileBusyAndSendSteersWhileSaving() throws {
+        openShip()
+        let stop = app.buttons["stop"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 5), "the fixture thread is running")
+        let composer = app.textFields["composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        let modelButton = app.buttons["composer-model"].firstMatch
+        XCTAssertFalse(modelButton.exists, "unfocused empty composer stays 1-line without model row")
+
+        // Model does not live in the top-right thread menu.
+        app.buttons["thread-menu"].firstMatch.tap()
+        XCTAssertFalse(app.buttons["Model"].firstMatch.waitForExistence(timeout: 1))
+        // Dismiss the menu popover first, then tap composer to focus & expand to 2 rows.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "focusing expands composer and reveals Row 2 model selector")
+
+        // Hold `act` (`set_model`) while letting `command` (`send`) go straight through.
+        try post("hold/act")
+
+        modelButton.tap()
+
+        let defaultModel = app.buttons["model-gpt-6-astra"].firstMatch
+        XCTAssertTrue(defaultModel.waitForExistence(timeout: 10), "the host's catalog loaded")
+        let apply = app.buttons["model-apply"].firstMatch
+        XCTAssertFalse(apply.isEnabled, "Apply waits for a change")
+
+        app.buttons["model-claude-opus-5"].firstMatch.tap()
+        app.buttons["effort-xhigh"].firstMatch.tap()
+        app.buttons["window-1000000"].firstMatch.tap()
+        XCTAssertTrue(apply.isEnabled)
+
+        // Capture a live screenshot of the open model sheet for review evidence.
+        XCTContext.runActivity(named: "model-sheet-open") { activity in
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "model-sheet-open"
+            shot.lifetime = .keepAlways
+            activity.add(shot)
+        }
+
+        apply.tap()
+
+        // Immediately shows "Saving…" even while collapsed after dismissing the sheet.
+        let status = app.descendants(matching: .any)["model-change-status"].firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 5), "Saving… appears while collapsed")
+        XCTAssertTrue(status.label.contains("Saving…"))
+        _ = try waitForCall("act") { (($0["args"] as? [String: Any])?["action"] as? [String: Any])?["action"] as? String == "set_model" }
+
+        // Focus composer while set_model is still held: Row 2 model button shows "Saving…", and Send steers immediately.
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        let savingInRow = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Saving…"), object: modelButton)
+        wait(for: [savingInRow], timeout: 5)
+        composer.typeText("steer while saving model")
+        app.buttons["send"].firstMatch.tap()
+        let steerCall = try waitForCall("command") {
+            let action = ($0["args"] as? [String: Any])?["action"] as? [String: Any]
+            return action?["action"] as? String == "send" && action?["prompt"] as? String == "steer while saving model"
+        }
+        let steerAction = try XCTUnwrap((steerCall["args"] as? [String: Any])?["action"] as? [String: Any])
+        XCTAssertEqual(steerAction["delivery"] as? String, "steer")
+
+        // Release set_model and confirm wire format + saved selection display in Row 2.
+        try post("release")
+        XCTAssertTrue(status.waitForNonExistence(timeout: 5), "Saving… clears once confirmed")
+        XCTAssertTrue(stop.exists, "changing the next-turn model never stops the running turn")
+
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        let saved = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "claude-opus-5 · xhigh · 1M"),
+            object: modelButton
+        )
+        wait(for: [saved], timeout: 5)
+
+        let setModelCall = try waitForCall("act") {
+            (($0["args"] as? [String: Any])?["action"] as? [String: Any])?["action"] as? String == "set_model"
+        }
+        let setModelAction = try XCTUnwrap((setModelCall["args"] as? [String: Any])?["action"] as? [String: Any])
+        XCTAssertEqual(setModelAction["id"] as? String, Self.ship)
+        XCTAssertEqual(setModelAction["model"] as? String, "claude-opus-5")
+        XCTAssertEqual(setModelAction["effort"] as? String, "xhigh")
+        XCTAssertEqual(setModelAction["contextWindow"] as? Double, 1_000_000)
+    }
+
+    /// A refused `set_model` reconciles back to the host's authoritative row and says so.
+    @MainActor
+    func testModelPickerRefusalReconcilesToCurrentRowAndShowsError() throws {
+        openShip()
+        let composer = app.textFields["composer"].firstMatch
+        let modelButton = app.buttons["composer-model"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+
+        // First confirm a known saved model on the thread.
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        modelButton.tap()
+        XCTAssertTrue(app.buttons["model-claude-opus-5"].firstMatch.waitForExistence(timeout: 10))
+        app.buttons["model-claude-opus-5"].firstMatch.tap()
+        app.buttons["effort-high"].firstMatch.tap()
+        app.buttons["model-apply"].firstMatch.tap()
+
+        // Confirm saved row after re-expanding.
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "claude-opus-5 · high"),
+            object: modelButton
+        )], timeout: 5)
+
+        // Now refuse `act` and try switching to glm-5.3 · max.
+        try post("fail/act")
+        modelButton.tap()
+        XCTAssertTrue(app.buttons["model-glm-5.3"].firstMatch.waitForExistence(timeout: 10))
+        app.buttons["model-glm-5.3"].firstMatch.tap()
+        app.buttons["effort-max"].firstMatch.tap()
+        app.buttons["model-apply"].firstMatch.tap()
+
+        let errorText = app.staticTexts["model-change-error"].firstMatch
+        XCTAssertTrue(errorText.waitForExistence(timeout: 5), "the refusal message appears inline")
+
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        XCTAssertEqual(modelButton.label, "claude-opus-5 · high", "reconciled back to the thread's authoritative row")
+    }
+
+    /// The composer starts as a 1-line bar when unfocused and empty, expands
+    /// to a full-width Row 1 strictly above Row 2 controls on focus, collapses
+    /// back to 1-line after sending, and hides the model selector while a
+    /// single question is docked.
+    @MainActor
+    func testComposerExpandsFullWidthOnFocusAndCollapsesWhenEmpty() throws {
+        openShip()
+        let composer = app.textFields["composer"].firstMatch
+        let send = app.buttons["send"].firstMatch
+        let modelButton = app.buttons["composer-model"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertFalse(modelButton.exists, "collapsed composer hides Row 2 model selector")
+        let collapsedWidth = composer.frame.width
+
+        composer.tap()
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "focused composer shows Row 2 model selector")
+        XCTAssertGreaterThan(
+            composer.frame.width,
+            collapsedWidth + 40,
+            "expanded Row 1 input uses full capsule width without side button margins"
+        )
+        XCTAssertLessThanOrEqual(
+            composer.frame.maxY,
+            send.frame.minY + 4,
+            "expanded Row 1 input stays strictly above Row 2 controls"
+        )
+
+        composer.typeText("hello two-row composer")
+        send.tap()
+        XCTAssertTrue(modelButton.waitForNonExistence(timeout: 5), "sending clears draft and collapses back to 1-line")
+
+        // On a thread with a single docked question, focusing does not offer the model selector.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let reviewRow = app.buttons["thread-\(Self.review)"].firstMatch
+        XCTAssertTrue(reviewRow.waitForExistence(timeout: 10))
+        reviewRow.tap()
+        XCTAssertTrue(app.buttons["option-Roots"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        XCTAssertFalse(modelButton.waitForExistence(timeout: 1), "model selector stays hidden while answering a single question")
     }
 }
 

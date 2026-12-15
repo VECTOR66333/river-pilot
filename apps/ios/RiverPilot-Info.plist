@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Use the microphone to dictate a message. Audio stays on this device.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Turn your speech into editable text on this device. Only the message you send goes to your computer.</string>
 	<!-- river-pilot://pair?… links: the Camera app opens a scanned pairing code in River Pilot. -->
 	<key>CFBundleURLTypes</key>
 	<array>

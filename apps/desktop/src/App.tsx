@@ -193,11 +193,11 @@ import {
   applyDerivedOverlay,
   branchContains,
   createdPosition,
+  defaultThreadModel,
   dropThreads,
   familyDropPosition,
   orderedWhileClosing,
   keepCreated,
-  lastUsedModel,
   retiredThreadGroups,
   threadSegments,
   threadTree,
@@ -225,10 +225,12 @@ import {
   hasCustomHeader,
   imeKey,
   isDisplacedMenuShortcut,
+  isSentAction,
   label,
   openPlace,
   pressed,
   resolve,
+  runAction,
 } from './keys';
 import { ThreadChat, flushDrafts } from './ThreadChat';
 import {
@@ -333,7 +335,7 @@ import {
   anchorFor,
   departure,
   PlacementConfirm,
-  standingSubthreads,
+  movingSubthreads,
   type Departure,
 } from './PlacementConfirm';
 import { sleepLabel } from './threadSleep';
@@ -791,14 +793,13 @@ export function App() {
   const killThread = state.threads.find((thread) => thread.id === killing);
   const [deleting, setDeleting] = useState<string>();
   const deleteThread = state.threads.find((thread) => thread.id === deleting);
-  /** A persistent thread's move the user asked for, held for `PlacementConfirm`'s confirmation. */
+  /** A thread move awaiting the user's confirmation. */
   const [confirmingMove, setConfirmingMove] = useState<{
     /** Which confirmation this is: a later move replaces it, and nothing of this one closes that. */
     key: number;
     thread: Thread;
     departure: Departure;
-    /** The persistent subthreads that retire with it. */
-    subthreads: string[];
+    subthreads: Thread[];
     /** Where the control that asked is; see `anchorFor`. */
     anchor?: DOMRect;
     /** What had focus before the first of the confirmations that replaced one another opened. */
@@ -1226,11 +1227,16 @@ export function App() {
   useEffect(() => replayTouchpadPinches(), []);
   // Local file drops on Linux, which WebKitGTK strips from DOM drag events (`file_drop.rs`).
   useEffect(() => replayLinuxFileDrops(), []);
-  // A key pressed in an HTML preview, which the host hears for the page (`frame_keys.rs`).
+  // A key pressed in an HTML preview or built-in browser tab, which the host hears (`frame_keys.rs`).
   const forwardFrameKey = useEffectEvent(
-    (event: KeyboardEvent) =>
-      pressed(config, 'find_in_chat', event) ||
-      (hasCustomHeader() && isDisplacedMenuShortcut(config, event)),
+    (event: KeyboardEvent, context?: { fromBrowser: boolean }) =>
+      pressed(config, 'previous_tab', event) ||
+      pressed(config, 'next_tab', event) ||
+      pressed(config, 'focus_left_pane', event) ||
+      pressed(config, 'focus_right_pane', event) ||
+      (!context?.fromBrowser &&
+        (pressed(config, 'find_in_chat', event) ||
+          (hasCustomHeader() && isDisplacedMenuShortcut(config, event)))),
   );
   useEffect(() => attachFrameKeys(forwardFrameKey), []);
   // Trusted link clicks and selection updates from isolated `river-pilot-page:` preview frames.
@@ -1939,11 +1945,7 @@ export function App() {
     },
     [commit],
   );
-  // The user's moves of a thread, Mark finished among them: `run` makes the
-  // move now, or, when it would stop a persistent thread or the persistent
-  // threads under it (`departure`), once `PlacementConfirm`, opened beside
-  // `from`, the control that asked, is confirmed; nothing of it happens
-  // before. Agents move threads through the host, which never comes here.
+  // Hold the entire move, including any detach, until the user confirms it.
   const moveOrAsk = useCallback(
     <T,>(
       thread: Thread,
@@ -1951,18 +1953,15 @@ export function App() {
       run: () => Promise<T>,
       from?: Element,
     ) => {
-      const standing =
-        to === 'retired' || to === 'backlog'
-          ? standingSubthreads(stateRef.current.threads, thread.id)
-          : [];
-      const asked = departure(thread, to, standing);
+      const asked = departure(thread.placement, to);
       if (!asked) return run();
       moveKey.current += 1;
       const next = {
         key: moveKey.current,
         thread,
         departure: asked,
-        subthreads: standing.map((each) => each.title),
+        subthreads:
+          asked === 'finished' ? [] : movingSubthreads(stateRef.current.threads, thread.id),
         anchor: anchorFor(from, thread.id),
         run,
       };
@@ -2642,10 +2641,13 @@ export function App() {
       const id = crypto.randomUUID();
       const model = settings
         ? { model: settings.model, effort: settings.effort }
-        : lastUsedModel(state.threads, {
-            model: config.defaultModel,
-            effort: config.defaultEffort,
-          });
+        : defaultThreadModel(
+            {
+              model: config.defaultModel,
+              effort: config.defaultEffort,
+            },
+            host ? hostIdOf(host) : undefined,
+          );
       const contextWindow = settings?.contextWindow ?? null;
       const provisional: Thread = {
         id,
@@ -4338,6 +4340,22 @@ export function App() {
                 requestAnimationFrame(() => focusedComposer()?.focus());
               },
             );
+          } else if (
+            !split &&
+            !activity &&
+            local &&
+            !settings &&
+            !palette &&
+            !creating &&
+            !importing &&
+            !e.defaultPrevented &&
+            !imeKey(e) &&
+            !isSentAction(e)
+          ) {
+            const tabAction = hit.action === 'focus_left_pane' ? 'previous_tab' : 'next_tab';
+            if (chords(config, tabAction).length === 0 && runAction(tabAction)) {
+              e.preventDefault();
+            }
           }
           break;
         case 'close_pane':
@@ -5978,10 +5996,8 @@ export function App() {
           threads={state.threads}
           warps={warps}
           project={launched}
-          {...lastUsedModel(state.threads, {
-            model: config.defaultModel,
-            effort: config.defaultEffort,
-          })}
+          model={config.defaultModel}
+          effort={config.defaultEffort}
           config={config}
           extensionMetadata={extensionMetadata}
           close={() => setCreating(false)}
@@ -6032,7 +6048,10 @@ export function App() {
       {confirmingMove && (
         <PlacementConfirm
           key={confirmingMove.key}
-          thread={confirmingMove.thread}
+          thread={
+            state.threads.find((t) => t.id === confirmingMove.thread.id) ?? confirmingMove.thread
+          }
+          unused={offersClose(confirmingMove.thread, closable)}
           departure={confirmingMove.departure}
           subthreads={confirmingMove.subthreads}
           anchor={confirmingMove.anchor}

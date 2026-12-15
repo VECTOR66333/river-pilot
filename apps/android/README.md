@@ -29,6 +29,12 @@ appears above the composer. When that request has a single question, the compose
 
 ## What a thread offers
 
+- **Dictate a draft.** Tap the microphone, speak, then tap the checkmark. Or
+  hold the microphone as you speak and release to finish. Slide toward the text or tap
+  **Cancel dictation** to discard it. Check the text before tapping **Send**.
+  **Stop** still interrupts the running turn, not the dictation. The microphone
+  appears on Android 12 or later with on-device speech recognition. Audio stays
+  on the phone. River Pilot asks for microphone access only when you dictate.
 - **Send joins the running turn.** A message sent while the thread works
   reaches the agent at its next model call, as Enter does on the desktop, and
   on an idle thread it starts a turn. The computer steers every message a phone

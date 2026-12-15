@@ -75,6 +75,36 @@ struct ThreadStoreTests {
     }
 
     @Test(arguments: [false, true])
+    func warpMovesUseTheDestinationCapabilityOnOneConnection(macSupportsRoots: Bool) async throws {
+        let snapshot = try #require(try Fixtures.json("result_snapshot.json")["result"]?.objectValue)
+        let supported = try #require(snapshot["capabilities"]?["rootWarpMoves"])
+        // The Mac advertises its own sidebar and proxies the mini on the same socket.
+        let (store, socket, _) = try await connectedStore { frame in
+            guard let id = frame["id"], let host = frame["host"] else { return nil }
+            var result = snapshot
+            let direct = host.stringValue == Fixtures.mac
+            var capabilities: [String: JSONValue] = ["warpEdits": true, "sidebarOrder": .bool(direct)]
+            if direct == macSupportsRoots { capabilities["rootWarpMoves"] = supported }
+            else if !direct { capabilities["rootWarpMoves"] = false }
+            result["capabilities"] = .object(capabilities)
+            return ["type": "result", "host": host, "id": id, "result": frame["call"] == "snapshot" ? .object(result) : [:]]
+        }
+        defer { store.stop() }
+        try #require(await eventually { store.hosts.allSatisfy { $0.syncGeneration == 1 } })
+        let move = Action.moveWarp(warp: "A", placement: .active, before: "B")
+        let rename = Action.renameWarp(warp: "A", name: "Plans")
+        for host in store.hosts {
+            let allowed = (host.id == Fixtures.mac) == macSupportsRoots
+            #expect(host.canMoveWarps == allowed)
+            #expect(await store.act(host: host.id, move) == allowed)
+            #expect(await store.act(host: host.id, rename))
+            let calls = socket.sentFrames.filter { $0["call"] == "act" && $0["host"]?.stringValue == host.id }
+            let expected: [JSONValue?] = allowed ? [move.json, rename.json] : [rename.json]
+            #expect(calls.map { $0["args"]?["action"] } == expected)
+        }
+    }
+
+    @Test(arguments: [false, true])
     func performActionPreservesHostRefusalsAndRetriesOnlyOnANewCall(approval: Bool) async throws {
         let (store, socket, _) = try await connectedStore(responder: FakeHost.responder(failing: ["act"]))
         defer { store.stop() }

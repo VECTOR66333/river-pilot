@@ -89,7 +89,13 @@ const LEGACY_ACTIONS: &[&str] = &[
 /// back to `bindings` do not recognize them). Leaving them empty in
 /// `legacy_bindings()` ensures they never reserve a `mod` slot and displace an
 /// older client's existing `ctrl` override.
-const CHORDS_ONLY_ACTIONS: &[&str] = &["search_tabs", "close_other_tabs", "toggle_unread"];
+const CHORDS_ONLY_ACTIONS: &[&str] = &[
+    "search_tabs",
+    "close_other_tabs",
+    "toggle_unread",
+    "previous_tab",
+    "next_tab",
+];
 
 const NAMED_KEYS: &[&str] = &[
     "enter",

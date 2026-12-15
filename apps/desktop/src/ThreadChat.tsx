@@ -2038,7 +2038,7 @@ export function ThreadChat({
               title={
                 unavailable
                   ? `${unavailable.reason ?? `No provider ${modelHost ? `on ${hostName(thread, hosts)}` : 'here'} serves ${model}.`} Choose a model with ${label(config, 'model_palette')}.`
-                  : `Choose model with ${label(config, 'model_palette')}`
+                  : `${[model, thread.effort, windowLabel(threadContextWindow(thread) ?? modelWindow(config, model))].filter(Boolean).join(' · ')} · Choose model with ${label(config, 'model_palette')}`
               }
               onClick={() => {
                 openPalette();
@@ -3688,16 +3688,20 @@ function ModelButtonContent({
   if (!host && unavailable && listsNoModels(list))
     return (
       <span className="model-button-content">
-        <span>Connect a provider</span>
+        <span className="model-button-name">Connect a provider</span>
         <Chevron />
       </span>
     );
   return (
     <span className="model-button-content">
-      <span title={model}>{text}</span>
+      <span className="model-button-name" title={model}>
+        {text}
+      </span>
       {unavailable && <small className="model-unavailable">unavailable</small>}
-      {effort ? <small>{effort}</small> : null}
-      <small title="Context window">{window}</small>
+      {effort ? <small className="model-button-effort">{effort}</small> : null}
+      <small className="model-button-window" title="Context window">
+        {window}
+      </small>
       <Chevron />
     </span>
   );

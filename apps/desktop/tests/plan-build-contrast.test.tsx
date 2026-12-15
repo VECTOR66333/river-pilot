@@ -40,7 +40,7 @@ function loadCss(filePath: string): string {
 }
 
 const srcDir = resolve(import.meta.dirname, '../src');
-const stylesheets = ['style.css', 'themes.css', 'sortie.css']
+const stylesheets = ['style.css', 'themes.css', 'sortie.css', 'zoomer.css']
   .map((file) => loadCss(resolve(srcDir, file)))
   .join('\n')
   .replace(/:hover(?![\w-])/g, '.__hover');

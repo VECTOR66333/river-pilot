@@ -1,12 +1,14 @@
 import type { FilePreview } from './fileBuffer';
 import type { FileLocation } from './fileReference';
 import { fileHost } from './hosts';
+import { drainEphemeralBrowserTabs, EPHEMERAL_BROWSER_SESSION_KEY } from './localHistory';
 import { hasReaderDocument } from './readerStore';
 import type { Artifact, Thread } from './types';
 
 export const OPEN_WORKSPACE_VIEW = 'river-pilot-open-workspace-view';
 export const OPEN_WORKSPACE_DOCUMENT = 'river-pilot-open-workspace-document';
 export const OPEN_WORKSPACE_BROWSER = 'river-pilot-open-workspace-browser';
+export const CLOSE_WORKSPACE_BROWSER_TAG = 'river-pilot-close-workspace-browser-tag';
 export const OPEN_THREAD_PR = 'river-pilot-open-thread-pr';
 export const OPEN_FILE_FINDER = 'river-pilot-open-file-finder';
 export const FILE_ALTERNATE_HOST = 'river-pilot-file-alternate-host';
@@ -69,6 +71,15 @@ export type WorkspaceDocumentRequest = {
 export type WorkspaceBrowserRequest = {
   url: string;
   threadId?: string;
+  /** Optional owner tag for newly created tabs so a mode can close only tabs it opened. */
+  ephemeralTag?: string;
+};
+
+/** Closes browser tabs newly created with `tag`, leaving pre-existing tabs untouched. */
+export type WorkspaceBrowserCloseTagRequest = {
+  tag: string;
+  ids: string[];
+  handled: Set<string>;
 };
 
 /** An `OPEN_THREAD_PR` request: show `url`, a pull request's canonical URL, in `threadId`'s PRs tab. */
@@ -230,7 +241,7 @@ type WorkspaceTabBody =
   | { id: string; kind: 'image'; path: string; cwd: string; host: string | null }
   | { id: string; kind: 'pdf'; path: string; cwd: string; host: string | null; revision?: string }
   /** A web page; `url` is empty until the tab is given an address. See `BrowserPage`. */
-  | { id: string; kind: 'browser'; url: string; title?: string }
+  | { id: string; kind: 'browser'; url: string; title?: string; ephemeralTag?: string }
   | {
       id: string;
       kind: 'file';
@@ -395,19 +406,139 @@ function unpinnedCopy(tab: WorkspaceTab): WorkspaceTab {
   return copy;
 }
 
-/** Whether a saved tab can still be reopened after reload. */
+/** Module-scoped ownership for mode-created browser tabs: tag -> (threadKey -> Set<tabId>). */
+const taggedBrowserTabs = new Map<string, Map<string, Set<string>>>();
+/** Mode-owned browser tab IDs revoked on teardown so no restore path can resurrect them. */
+const revokedBrowserTabIds = new Set<string>();
+
+function syncEphemeralBrowserSession(): void {
+  try {
+    const ids: string[] = [];
+    for (const byThread of taggedBrowserTabs.values()) {
+      for (const set of byThread.values()) {
+        for (const id of set) ids.push(id);
+      }
+    }
+    if (ids.length === 0) sessionStorage.removeItem(EPHEMERAL_BROWSER_SESSION_KEY);
+    else sessionStorage.setItem(EPHEMERAL_BROWSER_SESSION_KEY, JSON.stringify(ids));
+  } catch {
+    // Session storage unavailable.
+  }
+}
+
+/** Drains any mode-owned browser tab IDs left in `sessionStorage` across a page reload. */
+export function drainStaleEphemeralBrowserTabIds(): string[] {
+  const ids = drainEphemeralBrowserTabs();
+  for (const id of ids) revokedBrowserTabIds.add(id);
+  return ids;
+}
+
+/** Records a newly created browser tab as owned by `tag` within `threadKey`. */
+export function registerTaggedBrowserTab(tag: string, threadKey: string, tabId: string): void {
+  let byThread = taggedBrowserTabs.get(tag);
+  if (!byThread) {
+    byThread = new Map();
+    taggedBrowserTabs.set(tag, byThread);
+  }
+  let ids = byThread.get(threadKey);
+  if (!ids) {
+    ids = new Set();
+    byThread.set(threadKey, ids);
+  }
+  ids.add(tabId);
+  syncEphemeralBrowserSession();
+}
+
+/** Whether `tab` is session-only and must never be persisted to `localStorage` or navigation history. */
+export function isEphemeralTab(tab: WorkspaceTab): boolean {
+  return tab.kind === 'reader' || (tab.kind === 'browser' && Boolean(tab.ephemeralTag));
+}
+
+/**
+ * Revokes all browser tabs owned by `tag` across every thread, clears them from
+ * the in-session overlay (and any persisted storage), and returns every revoked tab ID.
+ */
+export function revokeTaggedBrowserTabs(tag: string): string[] {
+  const byThread = taggedBrowserTabs.get(tag);
+  if (!byThread) return [];
+  taggedBrowserTabs.delete(tag);
+  const allIds: string[] = [];
+  for (const [threadKey, ids] of byThread) {
+    const idList = [...ids];
+    for (const id of idList) {
+      revokedBrowserTabIds.add(id);
+      allIds.push(id);
+    }
+    const overlay = sessionEphemeral.get(threadKey);
+    if (overlay) {
+      const remaining = overlay.tabs.filter((tab) => !ids.has(tab.id));
+      if (remaining.length === 0) sessionEphemeral.delete(threadKey);
+      else {
+        sessionEphemeral.set(threadKey, {
+          tabs: remaining,
+          active: overlay.active && !ids.has(overlay.active) ? overlay.active : undefined,
+        });
+      }
+    }
+    try {
+      const storageKey = `river-pilot-workspace-${threadKey}`;
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const state = savedWorkspace(raw);
+        const cleaned = idList.reduce((acc, id) => closeTab(acc, id), state);
+        localStorage.setItem(storageKey, JSON.stringify(persistableWorkspace(cleaned)));
+      }
+      const closedKey = `river-pilot-workspace-closed-${threadKey}`;
+      const rawClosed = localStorage.getItem(closedKey);
+      if (rawClosed) {
+        const cleanedClosed = savedClosedTabs(rawClosed).filter((tab) => !ids.has(tab.id));
+        localStorage.setItem(closedKey, JSON.stringify(cleanedClosed));
+      }
+    } catch {
+      // Storage unavailable.
+    }
+  }
+  syncEphemeralBrowserSession();
+  return allIds;
+}
+
+/** Revokes every registered ephemeral browser tag plus any stale IDs saved in `sessionStorage`. */
+export function revokeAllTaggedBrowserTabs(): string[] {
+  const tags = [...taggedBrowserTabs.keys()];
+  const ids = new Set<string>();
+  for (const tag of tags) {
+    for (const id of revokeTaggedBrowserTabs(tag)) ids.add(id);
+  }
+  for (const id of drainStaleEphemeralBrowserTabIds()) ids.add(id);
+  return [...ids];
+}
+
+function hasLiveTaggedBrowserTab(tag: string, tabId: string): boolean {
+  if (revokedBrowserTabIds.has(tabId)) return false;
+  const byThread = taggedBrowserTabs.get(tag);
+  if (!byThread) return false;
+  for (const ids of byThread.values()) {
+    if (ids.has(tabId)) return true;
+  }
+  return false;
+}
+
+/** Whether a saved tab can still be reopened after reload or from navigation history. */
 export function restorableTab(tab: WorkspaceTab): boolean {
   return (
     savedTabNamesHost(tab) &&
     !retiredTab(tab) &&
+    (tab.kind !== 'browser' ||
+      (!revokedBrowserTabIds.has(tab.id) &&
+        (!tab.ephemeralTag || hasLiveTaggedBrowserTab(tab.ephemeralTag, tab.id)))) &&
     (tab.kind !== 'reader' || hasReaderDocument(tab.threadId, tab.itemId))
   );
 }
 
-/** Strips ephemeral in-memory `reader` tabs before writing workspace state to `localStorage`. */
+/** Strips session-only ephemeral tabs (`reader` and mode-owned browser tabs) before writing to `localStorage`. */
 export function persistableWorkspace(state: WorkspaceState): WorkspaceState {
-  if (!state.tabs.some((tab) => tab.kind === 'reader')) return state;
-  const tabs = state.tabs.filter((tab) => tab.kind !== 'reader');
+  if (!state.tabs.some(isEphemeralTab)) return state;
+  const tabs = state.tabs.filter((tab) => !isEphemeralTab(tab));
   const active =
     state.active === '' || tabs.some((tab) => tab.id === state.active)
       ? state.active
@@ -415,42 +546,51 @@ export function persistableWorkspace(state: WorkspaceState): WorkspaceState {
   return { ...state, tabs, active };
 }
 
-type ReaderTab = Extract<WorkspaceTab, { kind: 'reader' }>;
+type EphemeralTab =
+  Extract<WorkspaceTab, { kind: 'reader' }> | Extract<WorkspaceTab, { kind: 'browser' }>;
 
-const sessionReaders = new Map<string, { tabs: ReaderTab[]; active?: string }>();
+const sessionEphemeral = new Map<string, { tabs: EphemeralTab[]; active?: string }>();
 
 /**
- * Remembers ephemeral in-memory `reader` tabs for a thread so switching away and back
- * restores them without writing `'reader'` tabs into `localStorage`.
+ * Remembers ephemeral in-memory tabs (`reader` and mode-owned `browser` tabs) for a thread
+ * so switching away and back restores them within the same session without persisting them
+ * into `localStorage`.
  */
 export function rememberWorkspace(threadKey: string, state: WorkspaceState): void {
-  const readerTabs = state.tabs.filter((tab): tab is ReaderTab => tab.kind === 'reader');
-  if (readerTabs.length === 0) {
-    sessionReaders.delete(threadKey);
+  const ephemeralTabs = state.tabs.filter(
+    (tab): tab is EphemeralTab =>
+      isEphemeralTab(tab) && !(tab.kind === 'browser' && revokedBrowserTabIds.has(tab.id)),
+  );
+  if (ephemeralTabs.length === 0) {
+    sessionEphemeral.delete(threadKey);
     return;
   }
-  const active = readerTabs.some((tab) => tab.id === state.active) ? state.active : undefined;
-  sessionReaders.set(threadKey, { tabs: readerTabs, active });
+  const active = ephemeralTabs.some((tab) => tab.id === state.active) ? state.active : undefined;
+  sessionEphemeral.set(threadKey, { tabs: ephemeralTabs, active });
 }
 
-/** Clears the in-memory reader tab overlay (used by tests to simulate a cold restart). */
+/** Clears the in-memory ephemeral tab overlay and ownership registry (used by tests to simulate a cold restart). */
 export function clearSessionWorkspaces(): void {
-  sessionReaders.clear();
+  sessionEphemeral.clear();
+  taggedBrowserTabs.clear();
+  revokedBrowserTabIds.clear();
 }
 
-/** Loads a thread's workspace from `localStorage`, merging any live in-memory `reader` tabs for this session. */
+/** Loads a thread's workspace from `localStorage`, merging any live in-session ephemeral tabs. */
 export function loadWorkspace(threadKey: string, saved: string | null): WorkspaceState {
   const base = savedWorkspace(saved);
   if (saved === null) return base;
-  const overlay = sessionReaders.get(threadKey);
+  const overlay = sessionEphemeral.get(threadKey);
   if (!overlay) return base;
-  const liveReaders = overlay.tabs.filter(
-    (tab) => restorableTab(tab) && !base.tabs.some((existing) => existing.id === tab.id),
-  );
-  if (liveReaders.length === 0) return base;
-  const tabs = normalizePinOrder([...base.tabs, ...liveReaders]);
+  const liveEphemeral = overlay.tabs.filter((tab) => {
+    if (base.tabs.some((existing) => existing.id === tab.id)) return false;
+    if (tab.kind === 'browser') return !revokedBrowserTabIds.has(tab.id);
+    return restorableTab(tab);
+  });
+  if (liveEphemeral.length === 0) return base;
+  const tabs = normalizePinOrder([...base.tabs, ...liveEphemeral]);
   const active =
-    overlay.active && liveReaders.some((tab) => tab.id === overlay.active)
+    overlay.active && liveEphemeral.some((tab) => tab.id === overlay.active)
       ? overlay.active
       : base.active;
   return { ...base, tabs, active };
@@ -568,9 +708,17 @@ export function openTab(state: WorkspaceState, tab: WorkspaceTab): WorkspaceStat
   };
 }
 
-/** A new browser tab, optionally initialized with `url`. Its id is also its page's name to the host. */
-export function browserTab(url = ''): Extract<WorkspaceTab, { kind: 'browser' }> {
-  return { id: `web-${crypto.randomUUID()}`, kind: 'browser', url };
+/** A new browser tab, optionally initialized with `url` and session-only `ephemeralTag`. Its id is also its page's name to the host. */
+export function browserTab(
+  url = '',
+  ephemeralTag?: string,
+): Extract<WorkspaceTab, { kind: 'browser' }> {
+  return {
+    id: `web-${crypto.randomUUID()}`,
+    kind: 'browser',
+    url,
+    ...(ephemeralTag ? { ephemeralTag } : {}),
+  };
 }
 
 /**

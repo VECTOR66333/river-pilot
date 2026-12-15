@@ -8,32 +8,10 @@ export function hostHue(name: string): number {
   return (hash + 25) % 360;
 }
 
-/**
- * Where a thread runs, at a glance: a laptop for this machine, a server
- * for another host, in that host's colour. The default host's glyph fades
- * into the row so only exceptions stand out; an offline host's glyph is
- * struck through and its row dims.
- */
-export function HostGlyph({ thread, size = 12 }: { thread: Pick<Thread, 'host'>; size?: number }) {
-  const hosts = useHosts();
-  if (hosts.config.hosts.length === 0) return null;
-  const link = hostOf(thread, hosts);
-  const local = link === null && (!thread.host || thread.host === hosts.self.id);
-  const name = link?.name ?? (local ? hosts.self.name : (thread.host ?? '').slice(0, 8));
-  const offline = hostOffline(link);
-  const isDefault = (hosts.config.defaultHost || '') === (local ? '' : name);
-  const title = offline ? `${name} offline` : `runs on ${name}`;
+/** The laptop (this machine) or server (another host) glyph paths in a 16×16 viewBox. */
+export function HostIconPaths({ local, offline }: { local: boolean; offline: boolean }) {
   return (
-    <svg
-      className={`host-glyph${isDefault ? ' default' : ''}${offline ? ' offline' : ''}`}
-      style={local ? undefined : { color: `hsl(${hostHue(name)} 55% 45%)` }}
-      viewBox="0 0 16 16"
-      width={size}
-      height={size}
-      role="img"
-      aria-label={title}
-      data-host={name}
-    >
+    <>
       {local ? (
         <>
           <rect
@@ -77,6 +55,37 @@ export function HostGlyph({ thread, size = 12 }: { thread: Pick<Thread, 'host'>;
       {offline && (
         <path d="M2 14 14 2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
       )}
+    </>
+  );
+}
+
+/**
+ * Where a thread runs, at a glance: a laptop for this machine, a server
+ * for another host, in that host's colour. The default host's glyph fades
+ * into the row so only exceptions stand out; an offline host's glyph is
+ * struck through and its row dims.
+ */
+export function HostGlyph({ thread, size = 12 }: { thread: Pick<Thread, 'host'>; size?: number }) {
+  const hosts = useHosts();
+  if (hosts.config.hosts.length === 0) return null;
+  const link = hostOf(thread, hosts);
+  const local = link === null && (!thread.host || thread.host === hosts.self.id);
+  const name = link?.name ?? (local ? hosts.self.name : (thread.host ?? '').slice(0, 8));
+  const offline = hostOffline(link);
+  const isDefault = (hosts.config.defaultHost || '') === (local ? '' : name);
+  const title = offline ? `${name} offline` : `runs on ${name}`;
+  return (
+    <svg
+      className={`host-glyph${isDefault ? ' default' : ''}${offline ? ' offline' : ''}`}
+      style={local ? undefined : { color: `hsl(${hostHue(name)} 55% 45%)` }}
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      role="img"
+      aria-label={title}
+      data-host={name}
+    >
+      <HostIconPaths local={local} offline={offline} />
     </svg>
   );
 }

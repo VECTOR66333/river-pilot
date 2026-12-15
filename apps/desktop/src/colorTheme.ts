@@ -3,6 +3,7 @@ import { wearSortie } from './sortie/wear';
 import { planBuildColors } from './themeContrast';
 import { THEME_VARIABLES } from './userTheme';
 import { forgetUserTheme, keepUserTheme, onUserThemes, userTheme } from './userThemes';
+import { wearZoomer } from './zoomer/wear';
 
 /**
  * The theme setting. A theme is a palette: values for the colour variables in
@@ -34,6 +35,13 @@ export const palettes = [
     id: 'sortie',
     name: 'Genesis',
     about: 'A launch console: amber, violet and signal green on black, ruled and squared. Solid.',
+    glass: false,
+  },
+  {
+    id: 'zoomer',
+    name: 'zoomer mode 🚀',
+    about:
+      'Peak AI slop: neon gradients, dopamine XP/combo HUD, brainrot SFX, and Subway Surfers stimulation. Solid.',
     glass: false,
   },
 ] as const;
@@ -117,6 +125,7 @@ export function applyPalette(palette: ThemeChoice) {
   worn = palette;
   wearColors(palette);
   wearSortie(palette === 'sortie');
+  wearZoomer(palette === 'zoomer');
   if (own && !watching) {
     watching = true;
     // The colours set on the root are one mode's, so the other mode needs its own.
@@ -172,9 +181,14 @@ function blurBehindWindow(on: boolean) {
   return settled;
 }
 
+export const PALETTE_CHOSEN_EVENT = 'river-pilot-palette-chosen';
+
 export function choosePalette(palette: ThemeChoice) {
   localStorage.setItem(KEY, palette);
   const own = chosenUserTheme(palette);
   if (own) keepUserTheme(own);
   applyPalette(palette);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<ThemeChoice>(PALETTE_CHOSEN_EVENT, { detail: palette }));
+  }
 }

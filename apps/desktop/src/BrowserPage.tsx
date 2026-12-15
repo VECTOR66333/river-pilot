@@ -51,7 +51,7 @@ const DIALOGS =
   'dialog[open], [aria-modal="true"], [role="dialog"], .modal-backdrop, .app[data-sheet="threads"]';
 /** A menu covers only where it is, and so do link/PR/outline popovers and one-time hints whose buttons must be reached. */
 const MENUS =
-  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover[data-state="open"]';
+  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover[data-state="open"], .zoomer-dock, .zoomer-pod';
 
 /**
  * Whether something of the window's lies over `box`. A web page is a native view above the
@@ -61,13 +61,15 @@ export function covered(box: DOMRect): boolean {
   // One that is in the document but not on screen, a closed popover among them, covers nothing.
   // Where the webview cannot say (macOS 14.0's), an element or an ancestor with no box says so.
   const shown = (cover: Element) => {
+    if (cover.hasAttribute('hidden')) return false;
     if (cover.checkVisibility) return cover.checkVisibility();
     for (let part: Element | null = cover; part; part = part.parentElement)
-      if (getComputedStyle(part).display === 'none') return false;
+      if (part.hasAttribute('hidden') || getComputedStyle(part).display === 'none') return false;
     return true;
   };
   if ([...window.document.querySelectorAll(DIALOGS)].some(shown)) return true;
   return [...window.document.querySelectorAll(MENUS)].some((menu) => {
+    if (!shown(menu)) return false;
     const over = menu.getBoundingClientRect();
     return (
       over.width > 0 &&
@@ -215,9 +217,15 @@ export function BrowserPage({
     });
     sizes.observe(frame.current!);
     sizes.observe(window.document.documentElement);
-    // A menu or dialog opening anywhere in the window may lie over the page.
+    // A menu or dialog opening anywhere in the window may lie over the page,
+    // and floating overlays (such as Zoomer's dock and pods) toggle `hidden` or `data-side`.
     const covers = new MutationObserver(queue);
-    covers.observe(window.document.body, { childList: true, subtree: true });
+    covers.observe(window.document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden', 'open', 'data-state', 'data-side'],
+    });
     // The window's layout moves the frame without resizing it: mirrored, or a pane shown.
     const layout = window.document.querySelector('.app');
     if (layout) covers.observe(layout, { attributes: true });

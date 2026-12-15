@@ -293,6 +293,11 @@ function exactElsewhere(config: Config, action: KeyAction, event: KeyboardEvent)
 /** Keydowns that stand for an action whatever its chords are. */
 const sent = new WeakMap<KeyboardEvent, KeyAction>();
 
+/** Whether `event` was synthesized by `runAction` or `send` rather than pressed on the keyboard. */
+export function isSentAction(event: KeyboardEvent): boolean {
+  return sent.has(event);
+}
+
 /**
  * Runs `action` as pressing its shortcut would, bound or not: every shortcut
  * listener on the window reads the keydown as that action's.

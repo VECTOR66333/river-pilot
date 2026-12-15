@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -120,7 +121,13 @@ internal fun ConversationComposer(
     modelLabel: String? = null, canChooseModel: Boolean = false, onChooseModel: (() -> Unit)? = null,
     /** Keeps the composer expanded while an associated modal (such as the model sheet) is open. */
     keepExpanded: Boolean = false,
+    dictation: Dictation? = null,
 ) {
+    val session = dictation?.session
+    var showedMic by remember { mutableStateOf(false) }
+    dictation?.problem?.let { problem ->
+        DictationProblem(problem)
+    }
     val colors = MaterialTheme.colorScheme
     val control = ConversationColors.control
     val controlBorder = ConversationColors.controlBorder
@@ -144,7 +151,7 @@ internal fun ConversationComposer(
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
         val innerMaxHeight = (maxHeight - 8.dp).coerceAtLeast(0.dp)
         val canFitTwoRows = innerMaxHeight >= RiverPilotMetrics.touchTarget * 2
-        val expanded = showModelPill && canFitTwoRows && (focused || text.isNotEmpty() || keepExpanded)
+        val expanded = canFitTwoRows && (session != null || showModelPill && (focused || text.isNotEmpty() || keepExpanded))
         val progress by animateFloatAsState(
             targetValue = if (expanded) 1f else 0f,
             animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 550f),
@@ -163,9 +170,13 @@ internal fun ConversationComposer(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                 content = {
                     Box(Modifier.layoutId(ComposerSlot.TextField)) {
-                        ComposerTextField(
+                        if (session != null) DictationPreview(session, compact = !canFitTwoRows)
+                        else ComposerTextField(
                             text = text,
-                            onChange = onChange,
+                            onChange = {
+                                dictation?.problem = null
+                                onChange(it)
+                            },
                             editable = editable,
                             placeholder = placeholder,
                             padding = PaddingValues(
@@ -178,12 +189,14 @@ internal fun ConversationComposer(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    if (onAttach != null) {
+                    if (session == null && onAttach != null) {
                         Box(Modifier.layoutId(ComposerSlot.Attach)) {
                             ComposerAttachButton(onAttach, canAttach, control, controlBorder)
                         }
                     }
-                    if (showModelPill && canFitTwoRows && (expanded || p > 0.01f)) {
+                    if (session != null && canFitTwoRows) {
+                        Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) { DictationMeter(session) }
+                    } else if (showModelPill && canFitTwoRows && (expanded || p > 0.01f)) {
                         val pillAlpha = ((p - 0.1f) / 0.9f).coerceIn(0f, 1f)
                         val direction = LocalLayoutDirection.current
                         Box(Modifier.layoutId(ComposerSlot.ModelPill).clipToBounds()) {
@@ -209,7 +222,14 @@ internal fun ConversationComposer(
                             if (stop != null) {
                                 ComposerStopButton(stop, canStop, onStop, control, controlBorder)
                             }
-                            ComposerSendButton(writtenAnswer, canSend, onSend)
+                            if (dictation != null && (session != null || editable && dictation.prepared != null)) {
+                                SideEffect { showedMic = true }
+                                DictationButton(dictation)
+                            } else if (showedMic || dictation?.unavailable == false) {
+                                // Reserve the slot during preflight and never put Stop under a second tap.
+                                Spacer(Modifier.size(RiverPilotMetrics.touchTarget))
+                            }
+                            ComposerSendButton(writtenAnswer, canSend && session == null, onSend)
                         }
                     }
                 },

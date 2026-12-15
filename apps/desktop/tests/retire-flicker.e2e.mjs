@@ -63,6 +63,7 @@ async function rename(id, title) {
 async function retire(id) {
   await contextMenu(id);
   await $('[role="menuitem"]=Retire').click();
+  await $('.placement-confirm').$('button=Retire').click();
 }
 
 /** Records, on every page change, each of `ids`' title and whether it shows, and any toast. */

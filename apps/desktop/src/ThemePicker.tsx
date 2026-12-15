@@ -61,6 +61,17 @@ function Cell({ x, y, lit }: { x: number; y: number; lit?: number }) {
   );
 }
 
+/** A four-point AI-slop sparkle star in the Zoomer Mode swatch. */
+function Sparkle({ x, y, size, alt }: { x: number; y: number; size: number; alt?: boolean }) {
+  return (
+    <path
+      className={alt ? 'alt' : undefined}
+      d="M0-4 1.1-1.1 4 0 1.1 1.1 0 4-1.1 1.1-4 0-1.1-1.1Z"
+      transform={`translate(${x} ${y}) scale(${size})`}
+    />
+  );
+}
+
 /**
  * The window in miniature, painted with one theme's own colours whatever
  * theme the window wears: `.theme-swatch` starts from style.css's values and
@@ -112,6 +123,12 @@ function ThemeSwatch({ palette, colors }: { palette?: Palette; colors?: ThemeVal
           <Cell x={110.5} y={45.4} lit={0.45} />
           <Cell x={103.7} y={45.4} />
           <Cell x={107.1} y={39.5} lit={0.2} />
+        </g>
+        <g className="sparkles">
+          <Sparkle x={109} y={28} size={1.15} />
+          <Sparkle x={102} y={34} size={0.7} alt />
+          <Sparkle x={25} y={58} size={0.95} alt />
+          <Sparkle x={17} y={62} size={0.6} />
         </g>
 
         <circle cx="96" cy="73" r="1.2" style={fill('success')} />

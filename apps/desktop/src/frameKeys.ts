@@ -27,6 +27,15 @@ export type FrameKey = {
    * fire; `deliverFrameKey` then dispatches the event once even outside preview iframes.
    */
   handled?: boolean;
+  /**
+   * True when the key press came from a built-in browser tab's native child window
+   * (`browser.rs`), so `document.activeElement` is not an iframe in the main window.
+   */
+  fromBrowser?: boolean;
+};
+
+export type FrameKeyForwardContext = {
+  fromBrowser: boolean;
 };
 
 /** What each mounted preview frame does with a key pressed in it. */
@@ -52,7 +61,7 @@ export function onFrameKey(frame: HTMLIFrameElement, take: (event: KeyboardEvent
  */
 export function deliverFrameKey(
   key: FrameKey,
-  shouldForward?: (event: KeyboardEvent) => boolean,
+  shouldForward?: (event: KeyboardEvent, context?: FrameKeyForwardContext) => boolean,
 ): boolean {
   const event = new KeyboardEvent('keydown', {
     key: key.key,
@@ -65,6 +74,16 @@ export function deliverFrameKey(
     bubbles: true,
     cancelable: true,
   });
+  // A built-in browser tab runs in its own native child window, so `document.activeElement`
+  // is not a registered preview iframe. Forward only shortcuts explicitly allowed from
+  // browser tabs (such as tab switching / split-pane focus).
+  if (key.fromBrowser) {
+    if (shouldForward?.(event, { fromBrowser: true })) {
+      window.dispatchEvent(event);
+      return true;
+    }
+    return false;
+  }
   // The window's own document names the frame its active element while the
   // keyboard is in it.
   const frame = document.activeElement;
@@ -73,7 +92,10 @@ export function deliverFrameKey(
     take(event);
     // Forward approved chords (such as `find_in_chat`, plus displaced menu shortcuts
     // on Linux/Windows where there is no native OS menu bar) up to window listeners.
-    if (!event.defaultPrevented && (shouldForward?.(event) || (hasCustomHeader() && key.handled))) {
+    if (
+      !event.defaultPrevented &&
+      (shouldForward?.(event, { fromBrowser: false }) || (hasCustomHeader() && key.handled))
+    ) {
       window.dispatchEvent(event);
     }
     return true;
@@ -94,7 +116,9 @@ export function deliverFrameKey(
 }
 
 /** Hands each key the host hears to the preview frame the keyboard is in, until the returned function stops it. */
-export function attachFrameKeys(shouldForward?: (event: KeyboardEvent) => boolean): () => void {
+export function attachFrameKeys(
+  shouldForward?: (event: KeyboardEvent, context?: FrameKeyForwardContext) => boolean,
+): () => void {
   let active = true;
   let notifiedReady = false;
   const windows = isWindows();

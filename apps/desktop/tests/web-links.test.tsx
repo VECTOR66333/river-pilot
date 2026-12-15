@@ -416,3 +416,30 @@ it('does not offer the choice where there are no browser tabs, or the host canno
   await renderSettings(defaultConfig);
   expect(toggle()).toBeUndefined();
 });
+
+const prToggle = () =>
+  [...container.querySelectorAll('label')]
+    .find((label) => label.textContent === 'Open pull requests in the default browser')
+    ?.querySelector('input');
+
+it('saves the pull request choice apart from web links, off by default, and hides it from a host without it', async () => {
+  vi.mocked(backend).mockResolvedValue({ models: [], errors: [], sounds: [] });
+  vi.mocked(appAction).mockImplementation(() => new Promise(() => {}));
+  await renderSettings(defaultConfig);
+  expect(prToggle()!.checked).toBe(false);
+  await act(async () => prToggle()!.click());
+  expect(appAction).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { prLinks: { defaultBrowser: true } },
+  });
+  expect(prToggle()!.checked).toBe(true);
+  expect(toggle()!.checked).toBe(false);
+
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await renderSettings({ ...defaultConfig, prLinks: { defaultBrowser: true } });
+  expect(prToggle()!.checked).toBe(true);
+
+  await renderSettings({ ...defaultConfig, prLinks: undefined });
+  expect(prToggle()).toBeUndefined();
+});

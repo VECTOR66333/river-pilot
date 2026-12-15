@@ -1,8 +1,12 @@
 import type { MouseEvent, ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { KeyConfig } from '../src/keys';
 import { ToolLine } from '../src/Trace';
+import { openThreadPr } from '../src/workspace';
+import { defaultConfig } from '../src/types';
 import { WorkContent } from '../src/WorkBlock';
 import type { Item } from '../src/types';
 
@@ -19,6 +23,11 @@ vi.mock('react/jsx-dev-runtime', async (original) => {
   };
 });
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../src/workspace', async (original) => ({
+  ...(await original<typeof import('../src/workspace')>()),
+  openThreadPr: vi.fn(() => false),
+}));
 
 const url = 'https://github.com/source/project/pull/138';
 const item = (name: string, argumentsValue: unknown = { url }, output?: string): Item => ({
@@ -34,6 +43,7 @@ const item = (name: string, argumentsValue: unknown = { url }, output?: string):
 beforeEach(() => {
   rendered.length = 0;
   vi.clearAllMocks();
+  vi.mocked(openThreadPr).mockReturnValue(false);
 });
 
 describe('PR tool links', () => {
@@ -70,6 +80,46 @@ describe('PR tool links', () => {
       expect(event.preventDefault).toHaveBeenCalledOnce();
       expect(event.stopPropagation).toHaveBeenCalledOnce();
       expect(openUrl).toHaveBeenCalledExactlyOnceWith(url);
+    },
+  );
+
+  it.each([false, true])(
+    "opens a plain click in the thread's PRs tab, or the default browser when Settings says (%s), and a modifier click in the browser",
+    async (defaultBrowser) => {
+      vi.mocked(openThreadPr).mockReturnValue(true);
+      renderToStaticMarkup(
+        <KeyConfig value={{ ...defaultConfig, prLinks: { defaultBrowser } }}>
+          <ToolLine item={item('watch_pr')} />
+        </KeyConfig>,
+      );
+      const link = rendered.find((element) => element.type === 'a')!;
+      const onClick = link.props.onClick as (event: MouseEvent<HTMLAnchorElement>) => void;
+      const click = (modifiers: { ctrlKey?: boolean } = {}) =>
+        onClick({
+          preventDefault: vi.fn(),
+          stopPropagation: vi.fn(),
+          metaKey: false,
+          ctrlKey: false,
+          altKey: false,
+          ...modifiers,
+        } as unknown as MouseEvent<HTMLAnchorElement>);
+      click();
+      await Promise.resolve();
+      if (defaultBrowser) {
+        expect(invoke).toHaveBeenCalledExactlyOnceWith('browser_open_external', { url });
+        expect(openThreadPr).not.toHaveBeenCalled();
+      } else {
+        expect(openThreadPr).toHaveBeenCalledExactlyOnceWith({ url, threadId: 'fork' });
+        expect(invoke).not.toHaveBeenCalled();
+      }
+      expect(openUrl).not.toHaveBeenCalled();
+      vi.mocked(invoke).mockClear();
+      vi.mocked(openThreadPr).mockClear();
+      click({ ctrlKey: true });
+      await Promise.resolve();
+      expect(openUrl).toHaveBeenCalledExactlyOnceWith(url);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(openThreadPr).not.toHaveBeenCalled();
     },
   );
 

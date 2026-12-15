@@ -22,7 +22,7 @@ public enum Urgency: Int, Comparable, Sendable {
             self = .unread
         } else if thread.status.isBusy || thread.compacting == true {
             self = .working
-        } else if thread.status == .killed {
+        } else if thread.status == .killed || thread.sidebarPending == true || thread.delegation == "result_ready" {
             self = .pending
         } else {
             self = .quiet

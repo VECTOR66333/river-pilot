@@ -2801,6 +2801,7 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "titleBar",
     "sidebar",
     "webLinks",
+    "prLinks",
     "statusBar",
     "composer",
     "sendAfterTurn",

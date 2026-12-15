@@ -81,6 +81,8 @@ host leaves out a Control chord whose Command form another action uses.
 | `find_in_chat`         | app     | `cmd+f`                         | Find in the conversation                             |
 | `select_thread`        | app     | `cmd+{n}`                       | Select thread by number (1–9)                        |
 | `go_to_tab`            | app     | unbound                         | Go to tab 1–9                                        |
+| `previous_tab`         | app     | unbound                         | Switch to the previous workspace tab                 |
+| `next_tab`             | app     | unbound                         | Switch to the next workspace tab                     |
 | `search_tabs`          | app     | `cmd+shift+a`                   | Search tabs                                          |
 | `move_thread_up`       | app     | `cmd+shift+arrowup`             | Move thread up                                       |
 | `move_thread_down`     | app     | `cmd+shift+arrowdown`           | Move thread down                                     |
@@ -100,8 +102,8 @@ host leaves out a Control chord whose Command form another action uses.
 | `toggle_record`        | app     | `cmd+alt+b`                     | Toggle record pane                                   |
 | `toggle_mirror`        | app     | `cmd+shift+m`                   | Mirror layout                                        |
 | `toggle_split`         | app     | `cmd+alt+v`                     | Split view: open the last thread beside, or close    |
-| `focus_left_pane`      | app     | `cmd+alt+arrowleft`             | Split view: focus the left pane                      |
-| `focus_right_pane`     | app     | `cmd+alt+arrowright`            | Split view: focus the right pane                     |
+| `focus_left_pane`      | app     | `cmd+alt+arrowleft`             | Split view: focus the left pane (or previous tab when unsplit) |
+| `focus_right_pane`     | app     | `cmd+alt+arrowright`            | Split view: focus the right pane (or next tab when unsplit)    |
 | `close_pane`           | app     | `cmd+alt+w`                     | Split view: close the focused pane                   |
 | `swap_panes`           | app     | unbound                         | Split view: swap sides                               |
 | `zoom_in`              | app     | `cmd+=`, `cmd+shift++`, `cmd++` | Enlarge the whole UI                                 |

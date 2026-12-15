@@ -8,10 +8,12 @@ import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlacementConfirmation
+import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadRow
+import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.WarpSection
@@ -50,8 +52,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
@@ -311,12 +315,12 @@ fun ThreadListScreen(
     }
     val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
     val chief = remember(fleet, selected, preferredHostId) { ThreadTriage.chief(fleet, if (unified) preferredHostId else host?.id) }
-    val needsOnly = model.sidebarNeedsYou
+    val needsOnly = placement == Placement.Active && model.sidebarNeedsYou
     var arrangingHostId by rememberSaveable(selected, placement) { mutableStateOf<String?>(null) }
     var confirmingMove by remember(selected, placement) { mutableStateOf<Pair<String, PlacementConfirmation>?>(null) }
     val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
     var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
-    val foldIdle = model.foldIdleThreads
+    val foldIdle = placement == Placement.Active && model.foldIdleThreads
     val folds = remember(sections, needsOnly, foldIdle, expandedVersion) {
         val now = Instant.now()
         sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, needsOnly, foldIdle) }
@@ -347,7 +351,7 @@ fun ThreadListScreen(
                         ChiefCard(chief, waitingCount, onClick = { model.open(chief.key) })
                         Spacer(Modifier.height(10.dp))
                     }
-                    ThreadFocusSwitch(needsOnly, needsCount, model::filterSidebar)
+                    if (placement == Placement.Active) ThreadFocusSwitch(needsOnly, needsCount, model::filterSidebar)
                 }
             }
             if (sections.isEmpty()) {
@@ -449,13 +453,16 @@ fun ThreadListScreen(
     }
     arrangingHostId?.let { targetHostId ->
         if (owners[targetHostId]?.snapshot?.capabilities?.warpEdits == true) {
-            val hostSections = remember(hosts, targetHostId, placement, pairedNames) { ThreadTriage.sections(hosts, targetHostId, placement, pairedHostNames = pairedNames) }
+            val hostSections = remember(hosts, targetHostId, placement, pairedNames) {
+                ThreadTriage.arrangeSections(ThreadTriage.sections(hosts, targetHostId, placement, pairedHostNames = pairedNames))
+            }
             ArrangeWarpsSheet(model, targetHostId, placement, hostSections, onClose = { arrangingHostId = null })
         }
     }
     confirmingMove?.let { (hostId, confirmation) ->
         PlacementConfirmDialog(
             confirmation = confirmation,
+            thread = owners[hostId]?.snapshot?.threads?.firstOrNull { it.id == confirmation.thread.id } ?: confirmation.thread,
             onDismiss = { confirmingMove = null },
             onConfirm = {
                 if (confirmation.target == Placement.Retired) {
@@ -580,6 +587,7 @@ private fun placementLabel(target: Placement): String = when (target) {
 @Composable
 internal fun PlacementConfirmDialog(
     confirmation: PlacementConfirmation,
+    thread: RiverPilotThread = confirmation.thread,
     onDismiss: () -> Unit,
     onConfirm: suspend () -> Unit,
 ) {
@@ -588,7 +596,8 @@ internal fun PlacementConfirmDialog(
     var refusal by remember(confirmation) { mutableStateOf<String?>(null) }
     val verb = placementLabel(confirmation.target)
     val busyVerb = if (confirmation.target == Placement.Retired) "Retiring…" else "Moving…"
-    val title = confirmation.thread.title.ifEmpty { "Untitled" }
+    val title = thread.title.ifEmpty { "Untitled" }
+    val blocked = confirmation.target == Placement.Retired && thread.isRunning
     val effect =
         if (confirmation.target == Placement.Retired) {
             "Persistence turns off, so it stops waking itself."
@@ -629,13 +638,27 @@ internal fun PlacementConfirmDialog(
         }
     AlertDialog(
         onDismissRequest = { if (!moving) onDismiss() },
-        title = { Text("$verb $title?") },
+        title = { Text(if (confirmation.target == Placement.Retired) "Retire thread?" else "Move to Backlog?") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (confirmation.target == Placement.Retired) {
-                    Text("It leaves this list. You can restore it from the desktop.")
+                    // Phone snapshots omit `closable`, so explain both outcomes rather than guessing from local history.
+                    Text("“$title” will leave this list. Threads without saved content are permanently deleted. You can restore saved threads on your computer.")
+                    if (blocked) {
+                        Text("Stop the active turn before retiring this thread.", color = RiverPilotPalette.error)
+                    } else if (thread.status == ThreadStatus.Waiting) {
+                        Text("Retiring ends the current turn and skips the open question.", color = RiverPilotPalette.error)
+                    }
+                } else {
+                    Text("“$title” will leave Active. You can move it back anytime.")
+                    if (thread.isRunning) Text("Work will continue in Backlog.")
                 }
-                if (confirmation.thread.isPersistent) Text(effect)
+                val otherChildren = confirmation.familyKeys.size - 1 - subthreads.size - unknownSubthreads.size
+                if (otherChildren > 0) {
+                    val count = if (otherChildren == 1) "1 subthread" else "$otherChildren subthreads"
+                    Text("This move also affects $count.")
+                }
+                if (thread.isPersistent) Text(effect)
                 if (subthreadNote != null) Text(subthreadNote)
                 if (unknownNote != null) Text(unknownNote)
                 refusal?.let { message ->
@@ -649,7 +672,7 @@ internal fun PlacementConfirmDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !moving,
+                enabled = !moving && !blocked,
                 colors =
                     if (confirmation.target == Placement.Retired) {
                         ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
@@ -657,6 +680,7 @@ internal fun PlacementConfirmDialog(
                         ButtonDefaults.textButtonColors()
                     },
                 onClick = {
+                    if (moving) return@TextButton
                     moving = true
                     refusal = null
                     scope.launch {

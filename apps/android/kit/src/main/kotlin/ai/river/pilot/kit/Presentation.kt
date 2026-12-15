@@ -116,158 +116,107 @@ object ThreadGrouping {
         val orderedHosts = hosts.filter { it.snapshot != null && (unified || it.id == orderingHost) }
             .sortedWith(compareBy({ if (it.id == preferredOrderingHost) 0 else 1 }, { if (it.online) 0 else 1 }, { it.id }))
         val warpsById = (orderedHosts + hosts.sortedBy { it.id }).flatMap { it.warps }.associateByFirst { it.id }
-        val allKeys = HashSet<ThreadKey>()
-        val seenKeys = HashSet<ThreadKey>()
-        val resolvedByKey = HashMap<ThreadKey, RiverPilotThread>()
-        val entriesByHost =
-            orderedHosts.mapIndexed { hostIndex, host ->
-                val snapshot = host.snapshot!!
-                val rawEntries =
-                    (snapshot.sidebarThreads?.map { Triple(it.host, it.hostName, it.thread) }
-                        ?: snapshot.threads.map { Triple(host.id, null, it) })
-                        .filter { it.third.placement != Placement.Retired }
-                        .sortedWith(compareBy({ it.third.placement != Placement.Active }, { it.third.position }, { it.third.id }, { it.first }))
-                val resolved = mutableListOf<Triple<String, String?, RiverPilotThread>>()
-                for ((ownerId, entryHostName, raw) in rawEntries) {
-                    val dedupKey = ThreadKey(ownerId, raw.id)
-                    if (dedupKey in seenKeys) continue
-                    val direct = directOwned[dedupKey]
-                    if (unified && ownerId != host.id && (direct?.placement == Placement.Retired || raw.id in retiredByOwner[ownerId].orEmpty())) continue
-                    val thread =
-                        when {
-                            direct == null -> raw
-                            unified -> direct.copy(position = raw.position)
-                            else -> direct.copy(placement = raw.placement, position = raw.position, warp = raw.warp, parent = raw.parent)
-                        }
-                    if (thread.placement == Placement.Retired) continue
-                    allKeys.add(dedupKey)
-                    if (placement != null && thread.placement != placement) continue
-                    seenKeys.add(dedupKey)
-                    resolvedByKey[dedupKey] = thread
-                    resolved.add(Triple(ownerId, entryHostName, thread))
+        val rows = linkedMapOf<ThreadKey, ThreadRow>()
+        val displays = mutableMapOf<ThreadKey, HostState>()
+        for (host in orderedHosts) {
+            val snapshot = host.snapshot ?: continue
+            val sidebar = snapshot.sidebarThreads
+            val entries = if (sidebar == null || placement == Placement.Retired) {
+                snapshot.threads.map { Triple(host.id, null, it) }
+            } else sidebar.map { Triple(it.host, it.hostName, it.thread) }
+            // The first desktop showing a thread owns its position, even on a direct connection to the owner.
+            for ((ownerId, name, raw) in entries.sortedWith(compareBy({ it.third.position ?: Int.MAX_VALUE }, { it.third.id }, { it.first }))) {
+                val key = ThreadKey(ownerId, raw.id)
+                if (key in rows) continue
+                if (unified && host.id != ownerId && raw.id in retiredByOwner[ownerId].orEmpty()) continue
+                val direct = directOwned[key]
+                val thread = when {
+                    direct == null -> raw
+                    unified -> direct.copy(position = raw.position)
+                    else -> direct.copy(placement = raw.placement, position = raw.position, warp = raw.warp, parent = raw.parent, role = raw.role, delegation = raw.delegation)
                 }
-                Triple(hostIndex, host, resolved)
-            }
-        val parents = ParentLookup(allKeys)
-        val sections = LinkedHashMap<String, WarpSection>()
-        val rowsBySection = HashMap<String, MutableList<ThreadRow>>()
-        val sectionByKey = HashMap<ThreadKey, String>()
-        val loose = HashMap<Pair<ThreadKey, Placement>, String>()
-        val lastLoose = HashMap<Placement, String>()
-        for ((hostIndex, host, resolvedEntries) in entriesByHost) {
-            val warps = host.warps.associateByFirst { it.id }
-            var run: Pair<String, Placement>? = null
-            for ((ownerId, entryHostName, thread) in resolvedEntries) {
-                val dedupKey = ThreadKey(ownerId, thread.id)
-                var curKey = dedupKey
-                var curThread = thread
-                val visited = hashSetOf(curKey)
-                var ancestorSection: String? = null
-                var ancestorWarp: String? = null
-                while (true) {
-                    val parentId = curThread.parent ?: break
-                    val parentKey = parents.resolveParentKey(curKey.host, parentId) ?: break
-                    if (ancestorSection == null) {
-                        ancestorSection = sectionByKey[parentKey]?.takeIf { sections[it]?.placement == thread.placement }
-                    }
-                    val parent = resolvedByKey[parentKey] ?: break
-                    if (ancestorWarp == null && parent.placement == thread.placement && parent.warp != null) {
-                        ancestorWarp = parent.warp
-                    }
-                    if (!visited.add(parentKey)) break
-                    curKey = parentKey
-                    curThread = parent
-                }
-                val rootKey = curKey
-                val effectiveWarp = thread.warp ?: ancestorWarp
-                val rowWarp = thread.warp?.let { warps[it] ?: warpsById[it] }
-                val sectionWarp = effectiveWarp?.let { warps[it] ?: warpsById[it] }
-                val place = thread.placement.name.lowercase()
-                val key = if (effectiveWarp != null) {
-                    run = null
-                    if (unified) "all/$place/warp/$effectiveWarp" else "${host.id}/$place/$effectiveWarp"
-                } else {
-                    val trailing = if (unified && hostIndex > 0) lastLoose[thread.placement]?.takeIf { sections[it]?.warpId == null } else null
-                    val chosen = ancestorSection ?: loose[rootKey to thread.placement] ?: run?.takeIf { it.second == thread.placement }?.first ?: trailing
-                        ?: if (unified) "all/$place/loose/${host.id}/${rootKey.thread}" else "${host.id}/$place/${rootKey.thread}"
-                    if (sections[chosen]?.warpId == null) {
-                        loose[rootKey to thread.placement] = chosen
-                        run = chosen to thread.placement
-                    } else {
-                        run = null
-                    }
-                    chosen
-                }
-                sectionByKey.putIfAbsent(dedupKey, key)
+                if (thread.placement == Placement.Retired && placement != Placement.Retired) continue
                 val owner = owners[ownerId]
                 val hostName = cleanHostDisplayName(owner?.name) ?: cleanHostDisplayName(pairedHostNames[ownerId])
-                    ?: cleanHostDisplayName(entryHostName) ?: hosts.ownerHostName(ownerId, thread.id, pairedHostNames[ownerId]) ?: ""
-                val row =
-                    ThreadRow(
-                        hostId = ownerId,
-                        hostName = hostName,
-                        hostOnline = owner?.online == true,
-                        thread = thread,
-                        attention = attention(thread, thread.id in waitingByOwner[ownerId].orEmpty()),
-                        warpName = rowWarp?.name,
-                        parentResolved = true,
-                        resolvedParentKey = thread.parent?.let { parents.resolveParentKey(ownerId, it) },
-                    )
-                val sectionHostId = if (!unified || effectiveWarp == null) host.id
-                    else listOfNotNull(host, owner).firstOrNull { h -> h.warps.any { it.id == effectiveWarp } && h.snapshot?.capabilities?.warpEdits == true }?.id
-                        ?: orderedHosts.firstOrNull { h -> h.warps.any { it.id == effectiveWarp } && h.snapshot?.capabilities?.warpEdits == true }?.id
-                        ?: orderedHosts.firstOrNull { h -> h.warps.any { it.id == effectiveWarp } }?.id
-                        ?: if (warps[effectiveWarp] != null) host.id else ownerId
-                sections.getOrPut(key) {
-                    lastLoose[thread.placement] = key
-                    WarpSection(
-                        id = key,
-                        hostId = sectionHostId,
-                        warpId = effectiveWarp,
-                        placement = thread.placement,
-                        title = sectionWarp?.name ?: if (effectiveWarp == null) "Threads" else "Warp",
-                        color = sectionWarp?.color,
-                        rows = emptyList(),
-                    )
-                }
-                rowsBySection.getOrPut(key) { mutableListOf() }.add(row)
+                    ?: cleanHostDisplayName(name) ?: hosts.ownerHostName(ownerId, thread.id, pairedHostNames[ownerId]) ?: ""
+                displays[key] = host
+                rows[key] = ThreadRow(ownerId, hostName, owner?.online == true, thread,
+                    attention(thread, thread.id in waitingByOwner[ownerId].orEmpty()), warpsById[thread.warp]?.name, parentResolved = true)
             }
         }
-        return sections.values.map { it.copy(rows = familyOrder(rowsBySection[it.id].orEmpty(), parents)) }
+
+        // threadTree.ts builds families before threadSegments looks at warps. Only a root sets a block's position.
+        val families = families(rows).filter { placement == null || it.first().thread.placement == placement }
+        val ordered = when (placement) {
+            Placement.Retired -> families.sortedByDescending { family -> family.maxOf { it.thread.lastUsedAt.orEmpty() } }
+            null -> families.sortedBy { it.first().thread.placement != Placement.Active }
+            else -> families
+        }
+        val sections = mutableListOf<WarpSection>()
+        val blocks = mutableMapOf<String, MutableList<ThreadRow>>()
+        var loose: MutableList<ThreadRow>? = null
+        for (family in ordered) {
+            val root = family.first()
+            val host = displays.getValue(root.key)
+            val place = root.thread.placement
+            val warp = warpsById[root.thread.warp]
+            val active = place == Placement.Active
+            val existing = if (!active) null else if (warp != null) blocks[warp.id] else loose
+            if (existing != null) {
+                existing.addAll(family)
+                continue
+            }
+            val members = family.toMutableList()
+            loose = if (active && warp == null) members else null
+            if (active && warp != null) blocks[warp.id] = members
+            val scope = if (unified) ALL_HOSTS else host.id
+            val id = when {
+                active && warp != null -> if (unified) "warp/${warp.id}" else warp.id
+                unified -> "loose/${root.id}"
+                else -> root.thread.id
+            }
+            val editor = if (!unified || warp == null) host else
+                (listOfNotNull(host, owners[root.hostId]) + orderedHosts).firstOrNull { h ->
+                    h.snapshot?.capabilities?.warpEdits == true && h.warps.any { it.id == warp.id }
+                } ?: orderedHosts.firstOrNull { h -> h.warps.any { it.id == warp.id } } ?: host
+            sections.add(WarpSection("$scope/${place.name.lowercase()}/$id", editor.id, warp?.id, place, warp?.name ?: "Threads", warp?.color, members))
+        }
+        return sections
     }
 
-    private fun familyOrder(rows: List<ThreadRow>, parents: ParentLookup? = null): List<ThreadRow> {
-        if (rows.none { it.thread.parent != null }) return rows.distinctBy { it.id }
-        val byKey = rows.associateByFirst { it.key }
-        val lookup = parents ?: if (rows.all { it.parentResolved }) null else ParentLookup(byKey.keys)
-        fun parentOf(row: ThreadRow): ThreadRow? {
-            val parentKey =
-                if (row.parentResolved) row.resolvedParentKey
-                else row.thread.parent?.let { lookup?.resolveParentKey(row.hostId, it) }
-            return parentKey?.let { byKey[it] }
+    private fun families(rows: Map<ThreadKey, ThreadRow>): List<List<ThreadRow>> {
+        val lookup = ParentLookup(rows.keys)
+        fun parent(row: ThreadRow, followAuthors: Boolean): ThreadRow? {
+            val thread = row.thread
+            val id = if (followAuthors && thread.role?.kind == "reviewer") thread.role.author else thread.parent
+            if (id == null) return null
+            return rows[lookup.resolveParentKey(row.hostId, id)]
         }
-        val children = HashMap<String, MutableList<ThreadRow>>()
-        for (row in rows) parentOf(row)?.let { children.getOrPut(it.id) { mutableListOf() }.add(row) }
-        val emitted = HashSet<String>()
-        val result = mutableListOf<ThreadRow>()
-        for (row in rows) {
-            if (row.id in emitted) continue
-            var root = row
-            val ancestors = hashSetOf(root.id)
-            while (true) {
-                val parent = parentOf(root) ?: break
-                if (!ancestors.add(parent.id)) { root = row; break }
-                root = parent
+        fun nestsUnder(row: ThreadRow): ThreadKey? {
+            // Only reviewer nesting follows author links when checking for cycles.
+            val reviewer = row.thread.parent == null && row.thread.placement != Placement.Retired
+            val above = parent(row, reviewer) ?: return null
+            if (above.thread.warp != row.thread.warp) return null
+            if (above.thread.placement != row.thread.placement && (row.thread.parent == null || row.thread.delegation != "finished")) return null
+            val seen = hashSetOf(row.key)
+            var ancestor: ThreadRow? = above
+            while (ancestor != null) {
+                if (!seen.add(ancestor.key)) return null
+                ancestor = parent(ancestor, reviewer)
             }
+            return above.key
+        }
+        val children = rows.values.map { it.copy(resolvedParentKey = nestsUnder(it)) }.groupBy { it.resolvedParentKey }
+        return children[null].orEmpty().map { root ->
             val pending = ArrayDeque(listOf(root))
-            while (true) {
-                val member = pending.removeLastOrNull() ?: break
-                if (!emitted.add(member.id)) continue
-                result.add(member)
-                pending.addAll(children[member.id].orEmpty().asReversed())
+            buildList {
+                while (pending.isNotEmpty()) {
+                    val row = pending.removeLast()
+                    add(row)
+                    pending.addAll(children[row.key].orEmpty().asReversed())
+                }
             }
         }
-        return result
     }
 
     fun timeAgo(

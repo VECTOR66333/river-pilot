@@ -30,6 +30,7 @@ struct QuestionCard: View {
     @State private var sending = false
     @State private var failed = false
     @State private var typing: Set<String> = []
+    @Environment(Dictation.self) private var voice: Dictation?
     @State private var reading = false
     @State private var tall = false
     /// The question shown, when there are several.
@@ -296,10 +297,13 @@ struct QuestionCard: View {
                     }
                 }
             if tall {
-                Button("Read the whole question") { reading = true }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.Palette.accent)
-                    .accessibilityIdentifier("read-question")
+                Button("Read the whole question") {
+                    voice?.interrupt()
+                    reading = true
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.Palette.accent)
+                .accessibilityIdentifier("read-question")
             }
         } else {
             MarkdownView(text: text)
@@ -323,7 +327,7 @@ struct QuestionCard: View {
                 Text(sending ? "Sending…" : last ? "Answer" : "Next").frame(minWidth: 70)
             }
             .buttonStyle(InkButtonStyle())
-            .disabled(sending || !ready)
+            .disabled(sending || !ready || (boxAnswers && (voice?.phase ?? .idle) != .idle))
             .accessibilityIdentifier(last ? "answer" : "next")
         }
     }

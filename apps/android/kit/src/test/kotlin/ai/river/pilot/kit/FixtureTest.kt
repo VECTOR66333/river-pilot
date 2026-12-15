@@ -160,7 +160,7 @@ class FixtureTest {
     }
 
     @Test
-    fun sidebarOrderMatchesTheOrderTheDesktopWrote() {
+    fun sidebarUsesRootPositionsBeforeAndAfterTheDesktopArrangesThreads() {
         val fixture = Fixtures.json("sidebar_order.json").jsonObject
         val id = fixture.getValue("host").jsonPrimitive.content
         val rows = fixture.getValue("sidebarThreads").decode<List<SidebarThread>>()
@@ -171,9 +171,13 @@ class FixtureTest {
                 online = true,
                 lastSeen = 0,
                 snapshot = Snapshot(emptyList(), emptyList(), emptyList(), emptyMap(), sidebarThreads = rows),
+                warps = listOf(Warp(requireNotNull(rows.first().warp), "Together", 0)),
             )
         val shown = ThreadGrouping.byWarp(listOf(host), orderingHost = id).flatMap { section -> section.rows.map { it.thread.id } }
         assertEquals(fixture.getValue("expectedOrder").jsonArray.map { (it as JsonPrimitive).content }, shown)
+        val arranged = fixture.getValue("arrangedOrder").decode<List<String>>()
+        val updated = host.copy(snapshot = host.snapshot!!.copy(sidebarThreads = rows.map { it.copy(position = arranged.indexOf(it.id)) }))
+        assertEquals(arranged, SidebarOrdering.threads(updated).map { it.id })
         val replica = ThreadGrouping.byWarp(listOf(host)).flatMap { it.rows }.first { it.thread.id == Fixtures.REVIEW }
         assertEquals(Fixtures.MAC, replica.hostId, "a replicated row opens on its owner")
         assertNotNull(host.thread(Fixtures.REVIEW))

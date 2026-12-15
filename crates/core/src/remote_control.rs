@@ -248,7 +248,7 @@ pub struct ImportArgs {
 /// app's `android/kit/src/main/kotlin/ai/river/pilot/kit/Model.kt`, plus
 /// additive fields staged for phone clients to decode. Fields are only
 /// added here.
-pub(crate) const PHONE_THREAD_FIELDS: [&str; 21] = [
+pub(crate) const PHONE_THREAD_FIELDS: [&str; 24] = [
     "id",
     "title",
     "cwd",
@@ -270,12 +270,31 @@ pub(crate) const PHONE_THREAD_FIELDS: [&str; 21] = [
     "delegate",
     "setup",
     "persistent",
+    "role",
+    "delegation",
+    "sidebarPending",
 ];
+
+// Match sidebarFocus.ts without sending drafts or the contents of reminders to phones.
+fn sidebar_pending(thread: &Value) -> bool {
+    thread["draft"].as_str().is_some_and(|s| !s.is_empty())
+        || thread["queuePaused"] == true
+        || ["sleep", "nudge", "persistent"]
+            .iter()
+            .any(|key| !thread[*key].is_null())
+}
 
 /// Cuts a thread's row to `PHONE_THREAD_FIELDS`.
 fn phone_thread(thread: &mut Value) {
+    let pending = sidebar_pending(thread);
     if let Some(fields) = thread.as_object_mut() {
-        fields.retain(|field, _| PHONE_THREAD_FIELDS.contains(&field.as_str()));
+        fields.retain(|field, value| {
+            PHONE_THREAD_FIELDS.contains(&field.as_str())
+                && (field != "delegation" || !value.is_null())
+        });
+        if pending {
+            fields.insert("sidebarPending".into(), Value::Bool(true));
+        }
     }
 }
 
@@ -460,7 +479,7 @@ fn with_own_host_name(
 }
 
 fn phone_capabilities() -> Value {
-    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "documents": true})
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "documents": true})
 }
 
 fn is_shared_hub(core: &Core) -> bool {
@@ -502,6 +521,7 @@ fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Val
         "syncHead": false,
         "commands": true,
         "warpEdits": true,
+        "rootWarpMoves": peer.runs(crate::link::ROOT_WARP_MOVES),
         "placementEdits": peer.runs(crate::link::COMMAND_SET_PLACEMENT),
         "newThreads": false,
         "modelSettings": false,
@@ -1694,6 +1714,14 @@ pub(crate) fn sidebar_thread(
         if let Some(value) = thread.get(field) {
             row.insert(field.into(), value.clone());
         }
+    }
+    for field in ["role", "delegation", "lastUsedAt"] {
+        if let Some(value) = thread.get(field).filter(|value| !value.is_null()) {
+            row.insert(field.into(), value.clone());
+        }
+    }
+    if sidebar_pending(thread) {
+        row.insert("sidebarPending".into(), Value::Bool(true));
     }
     let host = thread.get("host").and_then(Value::as_str);
     let resolved_name = thread

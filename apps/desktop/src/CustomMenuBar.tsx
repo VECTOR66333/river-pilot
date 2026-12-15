@@ -316,6 +316,19 @@ export const CustomMenuBar = memo(function CustomMenuBar({
             run: () => send('navigate_forward'),
           },
           {
+            label: 'Previous Tab',
+            shortcut: key('previous_tab'),
+            separator: true,
+            unavailable: hasThread ? undefined : 'Select a thread first',
+            run: () => send('previous_tab'),
+          },
+          {
+            label: 'Next Tab',
+            shortcut: key('next_tab'),
+            unavailable: hasThread ? undefined : 'Select a thread first',
+            run: () => send('next_tab'),
+          },
+          {
             label: 'Search Threads',
             shortcut: key('open_search'),
             separator: true,

@@ -59,7 +59,7 @@ object SnapshotReducer {
             return state.copy(
                 threads =
                     (state.threads.filterNot { it.id == event.threadId } + thread)
-                        .sortedWith(compareBy({ it.position }, { it.id })),
+                        .sortedWith(compareBy({ it.position ?: Int.MAX_VALUE }, { it.id })),
             )
         }
         state =
@@ -277,9 +277,6 @@ object SidebarReducer {
 
 object SidebarOrdering {
     fun threads(host: HostState): List<RiverPilotThread> {
-        val threads = host.snapshot?.sidebarThreads?.map { it.thread } ?: host.snapshot?.threads ?: emptyList()
-        return threads
-            .filter { it.placement != Placement.Retired }
-            .sortedWith(compareBy({ it.placement != Placement.Active }, { it.position }, { it.id }))
+        return ThreadGrouping.byWarp(listOf(host), host.id).flatMap { it.rows }.map { it.thread }
     }
 }

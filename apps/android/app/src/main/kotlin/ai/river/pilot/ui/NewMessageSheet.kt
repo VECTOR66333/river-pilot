@@ -7,7 +7,6 @@ import ai.river.pilot.kit.SendReceipt
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
-import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.cleanHostDisplayName
 import ai.river.pilot.kit.mark
@@ -108,8 +107,8 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
             ?: sortedHosts.firstOrNull()
     val hostId = host?.id
     val canStart = host != null && host.online && !host.syncing && host.snapshot?.capabilities?.newThreads == true && connection == ConnectionState.Open
-    val choices = remember(hosts) {
-        ThreadTriage.fleet(hosts).sortedWith(compareBy<ThreadRow> { it.mark }.thenByDescending { it.thread.lastUsedAt })
+    val choices = remember(hosts, model.orderingHost, preferredId) {
+        ThreadTriage.fleet(hosts, orderingHost = model.orderingHost, preferredOrderingHost = preferredId)
     }
     val warps = remember(hosts, hostId) {
         if (hostId == null) emptyList() else ThreadGrouping.byWarp(hosts, hostId, Placement.Active).filter { it.warpId != null }

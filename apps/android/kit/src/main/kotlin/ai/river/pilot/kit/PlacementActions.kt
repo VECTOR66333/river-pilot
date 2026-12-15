@@ -3,14 +3,7 @@ package ai.river.pilot.kit
 /** One placement move offered in a thread's actions menu. */
 data class PlacementMenuAction(val placement: Placement, val enabled: Boolean)
 
-/**
- * Confirmation details for a placement move on Android.
- *
- * Every Retire asks for confirmation because retired threads are not listed on the phone and are
- * restored from the desktop. Moving to Backlog asks only when the thread or any non-retired
- * descendant (including cross-computer descendants or descendants whose persistence metadata is
- * unavailable or unverified) is affected, mirroring desktop `PlacementConfirm.tsx`.
- */
+/** The thread and live family affected by a move to Backlog or Retired. */
 data class PlacementConfirmation(
     val thread: RiverPilotThread,
     val target: Placement,
@@ -151,12 +144,7 @@ fun familyPersistence(
     )
 }
 
-/**
- * Returns confirmation details when moving [thread] to [target] should ask first, or `null` when
- * the move can proceed immediately. Every Retire confirms on Android (with desktop-restore
- * guidance); Backlog confirms when persistence is affected or descendant metadata on another
- * computer is unavailable or unverified.
- */
+/** Every move to Backlog or Retired asks first. Moving back to Active is immediate. */
 fun placementConfirmation(
     thread: RiverPilotThread,
     target: Placement,
@@ -166,14 +154,6 @@ fun placementConfirmation(
     if (thread.placement == Placement.Retired || target == Placement.Active) return null
     if (target == Placement.Backlog && thread.placement == Placement.Backlog) return null
     val family = familyPersistence(hostId, thread.id, hosts)
-    if (
-        target != Placement.Retired &&
-            !thread.isPersistent &&
-            family.persistentSubthreads.isEmpty() &&
-            family.unknownSubthreads.isEmpty()
-    ) {
-        return null
-    }
     return PlacementConfirmation(
         thread = thread,
         target = target,

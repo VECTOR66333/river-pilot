@@ -4982,20 +4982,22 @@ body.resizing .document-reader-shell[data-wide].has-outline > .document-body,
 .delete-dialog [role='alert'] {
   color: var(--error);
 }
-/* The confirmation beside a control that moves a persistent thread (`PlacementConfirm`). */
+/* Thread placement confirmation beside the control that opened it. */
 .placement-confirm {
   position: fixed;
   z-index: 60;
-  width: max-content;
-  max-width: min(300px, calc(100vw - 16px));
-  padding: 10px 12px;
+  width: min(304px, calc(100vw - 16px));
+  padding: 14px 16px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--canvas);
-  box-shadow: 0 10px 30px #00000033;
+  box-shadow:
+    0 8px 28px #0002,
+    0 2px 6px #0000000e;
   color: var(--text);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 13px;
+  line-height: 19px;
+  letter-spacing: -0.19px;
 }
 .placement-confirm:focus {
   outline: none;
@@ -5004,21 +5006,29 @@ body.resizing .document-reader-shell[data-wide].has-outline > .document-body,
   margin: 0 0 4px;
   color: var(--muted);
 }
-.placement-confirm .placement-confirm-title {
-  display: flex;
-  gap: 0;
-  margin-bottom: 4px;
+.placement-confirm h2 {
+  margin: 0 0 5px;
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: -0.31px;
+}
+.placement-confirm strong {
   color: var(--text);
   font-weight: 600;
-  white-space: nowrap;
 }
-.placement-confirm-title > span:first-child {
-  margin-right: 0.3em;
+#placement-confirm-description {
+  max-height: min(50vh, 280px);
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
-.placement-confirm-thread {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.placement-confirm .placement-warning {
+  margin-top: 9px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 17px;
 }
 .placement-confirm .placement-confirm-subthreads {
   overflow: hidden;
@@ -5032,15 +5042,25 @@ body.resizing .document-reader-shell[data-wide].has-outline > .document-body,
 .placement-confirm-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 6px;
-  margin-top: 8px;
+  gap: 8px;
+  margin-top: 10px;
 }
 .placement-confirm-actions button {
-  padding: 3px 10px;
+  padding: 4px 11px;
+  border-radius: 6px;
   font-size: 12px;
+  line-height: 18px;
+}
+.placement-confirm-actions :is(.primary, .danger) {
+  font-weight: 600;
 }
 .placement-confirm-actions .danger {
+  background: var(--error-bg);
+  border-color: color-mix(in srgb, var(--error) 20%, var(--error-bg));
   color: var(--error);
+}
+.placement-confirm-actions .danger:hover {
+  background: color-mix(in srgb, var(--error) 10%, var(--error-bg));
 }
 /*
  * The pointer at the control that asked, on the edge that faces it, at --caret along it: a
@@ -5076,7 +5096,11 @@ body.resizing .document-reader-shell[data-wide].has-outline > .document-body,
   border-bottom-width: 1px;
   border-right-width: 1px;
 }
-/* The row whose move waits on it keeps its buttons showing, so the pointer has one to point at. */
+/* Keep the row and its buttons visible while the popover points at them. */
+.thread-row[data-confirming],
+.search-thread-row[data-confirming] {
+  background: var(--selected);
+}
 .thread-row[data-confirming] .thread-actions,
 .search-thread-row[data-confirming] .thread-actions {
   visibility: visible;

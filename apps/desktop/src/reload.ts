@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { flushDrafts } from './composerDrafts';
+import { closeAllTaggedBrowserTabs } from './linkActions';
 import { saveBeforeExit } from './quit';
 import { report } from './report';
 
@@ -18,6 +19,7 @@ export async function reloadAfterSaving(
   flush: () => Promise<void> = flushDrafts,
 ): Promise<void> {
   await saveBeforeExit(flush);
+  await closeAllTaggedBrowserTabs().catch(() => undefined);
   reload();
 }
 

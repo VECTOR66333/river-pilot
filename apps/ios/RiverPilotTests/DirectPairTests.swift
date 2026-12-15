@@ -1696,9 +1696,10 @@ struct DirectPairTests {
         await ctx1.model.forget(hostId: "hVM")
         #expect(!ctx1.model.isDirectlyPaired("hVM"))
         #expect((sharedDefaults.stringArray(forKey: "directPairOptOut") ?? []).contains("hVM"))
-        // Wait for hub fallback route to settle, then have the hub re-advertise hVM in the same session.
-        #expect(await dpUntil { ctx1.model.multiRelay.proxyHub(for: "hVM") == "hHub" })
-        await ctx1.model.multiRelay.waitUntilUpdatesProcessed()
+        // Forget lifts suppression after draining relay updates. Until then the store drops the hub's re-advertisement.
+        try #require(await dpUntil {
+            ctx1.model.multiRelay.proxyHub(for: "hVM") == "hHub" && ctx1.model.store.suppressedHosts["hVM"] == nil
+        })
         hubSession1.deliver(.frame(dpHostsJSON([(id: "hHub", name: "Desktop Hub")])))
         hubSession1.deliver(.frame(dpHostsJSON([(id: "hHub", name: "Desktop Hub"), (id: "hVM", name: "Build VM")])))
         #expect(await dpUntil { ctx1.model.store.host("hVM").map { $0.online && $0.syncGeneration > 0 } == true })

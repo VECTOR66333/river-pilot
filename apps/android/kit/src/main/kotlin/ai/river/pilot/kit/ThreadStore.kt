@@ -57,6 +57,9 @@ data class HostState(
     /** A snapshot is on its way: what the phone shows for this host may be behind. */
     val syncing: Boolean = false,
 ) {
+    /** Older hosts can rename warps but place moves by stored member, not displayed root. */
+    val canMoveWarps: Boolean get() = snapshot?.capabilities?.warpEdits == true && snapshot.capabilities.rootWarpMoves == true
+
     /** This host's latest snapshot has been confirmed on the current connection. */
     val hasCurrentSnapshot: Boolean get() = online && !syncing && error == null && syncGeneration > 0 && snapshot != null
 
@@ -858,6 +861,7 @@ class ThreadStore(
         host: String,
         action: Action,
     ) {
+        if (action is Action.MoveWarp && host(host)?.canMoveWarps != true) throw StoreError.HostNotReady()
         try {
             if (action is Action.MoveWarp || action is Action.UpdateWarp) {
                 if (syncs[host]?.ready != true) throw StoreError.HostNotReady()

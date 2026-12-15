@@ -247,17 +247,21 @@ export function ModelOfferPill({
   use(): void;
 }) {
   const promoted = preset?.offer;
+  const label = offer.promotion?.title ?? offer.name;
+  const action = picked ? 'Selected' : 'Try it';
   return (
     <button
       type="button"
       className="model-offer-pill"
+      aria-label={`${label} — ${action}`}
+      title={`${label} — ${action}`}
       aria-pressed={picked}
       style={promoted && offerColours(promoted)}
       onClick={use}
     >
       <span className="model-offer-dot" aria-hidden="true" />
-      {offer.promotion?.title ?? offer.name}
-      <span className="model-offer-try">{picked ? 'Selected' : 'Try it'}</span>
+      <span className="model-offer-title">{label}</span>
+      <span className="model-offer-try">{action}</span>
     </button>
   );
 }

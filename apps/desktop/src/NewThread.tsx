@@ -6,10 +6,11 @@ import {
   hasExtensionCapability,
   type ExtensionMetadata,
 } from './extensions';
-import { defaultHost, hostChoices, hostOffline, useHosts } from './hosts';
+import { defaultHost, hostChoices, hostIdOf, hostOffline, useHosts } from './hosts';
 import { onBackdropClick, useEscape } from './hooks';
 import { ImportSessions } from './ImportSessions';
 import { windowChoices, windowLabel } from './Palette';
+import { defaultThreadModel } from './threadTree';
 
 /**
  * The form's memory is per host: a project typed for one machine is a
@@ -91,6 +92,10 @@ export function NewThread({
   // starts here whatever the default host is.
   const [host, setHost] = useState(() => initialHost ?? (launched ? '' : defaultHost(hosts)));
   const remote = host !== '';
+  const effectiveModel = defaultThreadModel(
+    { model, effort },
+    remote ? hostIdOf(host, hosts) : undefined,
+  );
   const launchedHere = remote ? undefined : launched;
   const attachedHost = remote ? host : '';
   const [chosenWindow, setChosenWindow] = useState<number | null>(null);
@@ -309,8 +314,8 @@ export function NewThread({
           cwd,
           host,
           title: title.trim() || candidate.title,
-          model,
-          effort,
+          model: effectiveModel.model,
+          effort: effectiveModel.effort,
           contextWindow,
           flags: selectedFlags.length ? selectedFlags : undefined,
         }),
@@ -344,8 +349,8 @@ export function NewThread({
             newWorktree: fresh,
             branch: fresh ? branch : undefined,
             destination: fresh ? destination : undefined,
-            model,
-            effort,
+            model: effectiveModel.model,
+            effort: effectiveModel.effort,
             contextWindow,
             flags: selectedFlags.length ? selectedFlags : undefined,
           });

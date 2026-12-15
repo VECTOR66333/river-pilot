@@ -1474,6 +1474,12 @@ export interface Config {
    */
   webLinks?: { defaultBrowser: boolean };
   /**
+   * Whether a plain click on a pull request link goes to the default browser instead of its
+   * thread's PRs tab (`pr-links.toml`). Absent on older daemons: it goes to the PRs tab, and
+   * Settings does not offer the setting.
+   */
+  prLinks?: { defaultBrowser: boolean };
+  /**
    * Brief authoring preferences (`briefs.toml`). Absent on older daemons:
    * threads author Markdown briefs and Settings does not offer the toggle.
    */
@@ -1832,6 +1838,7 @@ export const defaultConfig: Config = {
   titleBar: { warpName: true },
   sidebar: { foldIdle: true },
   webLinks: { defaultBrowser: false },
+  prLinks: { defaultBrowser: false },
   briefs: { richHtml: false },
   statusBar: {},
   webSearch: { dailyLimit: 10_000, threadDailyLimit: 50, baseUrl: 'https://google.serper.dev' },

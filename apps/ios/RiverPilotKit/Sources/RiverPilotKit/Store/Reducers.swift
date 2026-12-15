@@ -59,7 +59,7 @@ public enum SnapshotReducer {
                 state.items = state.items.filter { $0.threadId != event.threadId } + items
             }
             state.threads = (state.threads.filter { $0.id != event.threadId } + [thread]).sorted {
-                $0.position != $1.position ? $0.position < $1.position : $0.id < $1.id
+                ($0.position ?? .max, $0.id) < ($1.position ?? .max, $1.id)
             }
             return state
         }

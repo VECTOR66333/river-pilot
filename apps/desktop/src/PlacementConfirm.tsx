@@ -4,34 +4,20 @@ import { useDismiss } from './hooks';
 import { placeBeside } from './placement';
 import type { Thread } from './types';
 
-/** What a persistent thread's move asks about: Backlog, Retired, or Mark finished, which retires it. */
+/** Mark finished also retires a delegated thread. */
 export type Departure = 'backlog' | 'retired' | 'finished';
 
-/**
- * What the user's move of `thread` to `to` asks about, if anything: a
- * persistent thread leaving Active for Backlog, or leaving Active or Backlog
- * for Retired, by a move or by Mark finished; or a move to Backlog or Retired
- * that takes `standing`, its persistent subthreads (`standingSubthreads`),
- * with it. A move back, and any move of a retired thread, which does not
- * tick, goes ahead without asking.
- */
+/** Only a return to Active or a move that leaves placement unchanged skips confirmation. */
 export function departure(
-  thread: Pick<Thread, 'persistent' | 'placement'>,
-  to: Thread['placement'] | 'finished',
-  standing: readonly unknown[] = [],
+  from: Thread['placement'],
+  to: Departure | 'active',
 ): Departure | undefined {
-  if (thread.placement === 'retired' || to === 'active') return undefined;
-  if (to === 'backlog' && thread.placement === 'backlog') return undefined;
-  if (to !== 'finished' && standing.length > 0) return to;
-  return thread.persistent ? to : undefined;
+  if (to === 'active' || from === to || (to === 'finished' && from === 'retired')) return undefined;
+  return to;
 }
 
-/**
- * The persistent threads under `id` that are not retired: moving `id` to
- * Backlog or Retired moves every thread under it too (the host's `family`).
- * In Retired they stop ticking; in Backlog they leave Active and keep it.
- */
-export function standingSubthreads(threads: readonly Thread[], id: string): Thread[] {
+/** Moving a parent takes its live descendants with it (the host's `family`). */
+export function movingSubthreads(threads: readonly Thread[], id: string): Thread[] {
   const family = new Set([id]);
   for (let size = 0; size !== family.size;) {
     size = family.size;
@@ -39,11 +25,7 @@ export function standingSubthreads(threads: readonly Thread[], id: string): Thre
       if (thread.parent && family.has(thread.parent)) family.add(thread.id);
   }
   return threads.filter(
-    (thread) =>
-      thread.id !== id &&
-      family.has(thread.id) &&
-      thread.persistent &&
-      thread.placement !== 'retired',
+    (thread) => thread.id !== id && family.has(thread.id) && thread.placement !== 'retired',
   );
 }
 
@@ -89,26 +71,22 @@ const WORDS: Record<Departure, { verb: string; busy: string; effect: string }> =
   },
 };
 
-/**
- * A small confirmation beside the control that moves a persistent thread to
- * Backlog or Retired, or retires a thread with persistent subthreads: one
- * line of what the move does to their persistence, then Cancel and the move.
- * Escape and a click outside cancel. Agents move threads through the host,
- * never through here.
- */
+/** Confirms a user's move beside its trigger. Agent actions go directly through the host. */
 export function PlacementConfirm({
   thread,
   departure,
   subthreads = [],
+  unused,
   anchor,
   returnFocus,
   move,
   close,
 }: {
-  thread: Pick<Thread, 'title' | 'persistent'>;
+  thread: Pick<Thread, 'title' | 'persistent' | 'status' | 'placement' | 'parent'>;
   departure: Departure;
-  /** The titles of the persistent subthreads a retirement takes with it. */
-  subthreads?: readonly string[];
+  subthreads?: readonly Pick<Thread, 'title' | 'persistent'>[];
+  /** True confirms an empty thread. False cannot rule out deletion on the owner after retirement. */
+  unused?: boolean;
   /** Where the control that asked is (`anchorFor`); absent, the middle of the window. */
   anchor?: DOMRect;
   /** What gets focus back when the popover closes, if it is still there. */
@@ -147,7 +125,11 @@ export function PlacementConfirm({
       window.removeEventListener('resize', update);
     };
   }, [anchor]);
-  useLayoutEffect(() => cancel.current!.focus({ preventScroll: true }), []);
+  const retiring = departure === 'retired';
+  const running = thread.status === 'running';
+  const blocked = retiring && running;
+  // Default to Cancel on open, after a refusal, and when live work disables Retire.
+  useLayoutEffect(() => cancel.current!.focus({ preventScroll: true }), [refusal, blocked]);
   // Focus goes back to `returnFocus`, if it is still there, once the popover
   // closes. A layout cleanup, so a confirmation that replaces this one takes
   // focus after it.
@@ -157,13 +139,14 @@ export function PlacementConfirm({
     },
     [returnFocus],
   );
-  // A refused move gives its buttons back, and focus to Cancel.
-  useLayoutEffect(() => {
-    if (refusal) cancel.current!.focus({ preventScroll: true });
-  }, [refusal]);
   // Tab stays on the popover's two buttons while it is open, and on the
   // popover itself while a move waits with both buttons off.
   const trap = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Enter' && event.target instanceof HTMLButtonElement) {
+      event.preventDefault();
+      if (!event.repeat && !event.nativeEvent.isComposing) event.target.click();
+      return;
+    }
     if (event.key !== 'Tab') return;
     event.preventDefault();
     const buttons = [...box.current!.querySelectorAll<HTMLButtonElement>('button:enabled')];
@@ -176,15 +159,17 @@ export function PlacementConfirm({
     buttons[next].focus();
   };
   const words = WORDS[departure];
-  const one = subthreads.length === 1;
-  const others =
-    departure === 'backlog'
-      ? one
-        ? 'Its persistent subthread moves with it and keeps waking itself'
-        : `${subthreads.length} persistent subthreads move with it and keep waking themselves`
-      : one
-        ? 'Its persistent subthread retires with it'
-        : `${subthreads.length} persistent subthreads retire with it`;
+  const backlog = departure === 'backlog';
+  const persistent = subthreads.filter((child) => child.persistent).map((child) => child.title);
+  const others = subthreads.length - persistent.length;
+  const one = persistent.length === 1;
+  const note = backlog
+    ? one
+      ? 'Its persistent subthread moves with it and keeps waking itself'
+      : `${persistent.length} persistent subthreads move with it and keep waking themselves`
+    : one
+      ? 'Its persistent subthread retires with it'
+      : `${persistent.length} persistent subthreads retire with it`;
 
   return createPortal(
     <div
@@ -197,15 +182,49 @@ export function PlacementConfirm({
       tabIndex={-1}
       onKeyDown={trap}
     >
-      <p id="placement-confirm-title" className="placement-confirm-title">
-        <span>{words.verb}</span> <span className="placement-confirm-thread">{thread.title}</span>
-        <span>?</span>
-      </p>
+      <h2 id="placement-confirm-title">{retiring ? 'Retire thread' : words.verb}?</h2>
       <div id="placement-confirm-description">
+        <p>
+          <strong>“{thread.title}”</strong>{' '}
+          {backlog ? (
+            <>
+              {thread.parent
+                ? 'will become an independent thread'
+                : `will leave ${thread.placement === 'retired' ? 'Retired' : 'Active'}`}
+              .
+              <br />
+              You can move it to Active anytime.
+            </>
+          ) : retiring && unused ? (
+            'has no saved content. Retiring it will delete it permanently.'
+          ) : retiring ? (
+            <>
+              will leave this list. Threads without saved content are permanently deleted.
+              <br />
+              You can restore saved threads from Retired.
+            </>
+          ) : (
+            'will move to Retired. You can restore saved threads anytime.'
+          )}
+        </p>
+        {backlog && (running || thread.status === 'delegating') && (
+          <p>Work will continue in Backlog.</p>
+        )}
+        {blocked && (
+          <p className="placement-warning">Stop the active turn before retiring this thread.</p>
+        )}
+        {retiring && thread.status === 'waiting' && (
+          <p className="placement-warning">
+            Retiring ends the current turn and skips the open question.
+          </p>
+        )}
+        {others > 0 && (
+          <p>This move also affects {others === 1 ? '1 subthread' : `${others} subthreads`}.</p>
+        )}
         {thread.persistent && <p>{words.effect}</p>}
-        {subthreads.length > 0 && (
-          <p className="placement-confirm-subthreads" title={subthreads.join(', ')}>
-            {others}: {subthreads.join(', ')}
+        {persistent.length > 0 && (
+          <p className="placement-confirm-subthreads" title={persistent.join(', ')}>
+            {note}: {persistent.join(', ')}
           </p>
         )}
       </div>
@@ -223,8 +242,8 @@ export function PlacementConfirm({
         </button>
         <button
           type="button"
-          className={departure === 'backlog' ? undefined : 'danger'}
-          disabled={moving}
+          className={backlog ? 'primary' : 'danger'}
+          disabled={moving || blocked}
           onClick={() => {
             // The button is about to turn off, which would drop focus to the
             // window behind: the popover holds it until the host answers.

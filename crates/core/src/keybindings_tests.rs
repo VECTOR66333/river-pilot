@@ -481,3 +481,26 @@ fn search_tabs_default_yields_and_close_other_tabs_rebinds() {
     assert_eq!(legacy["open_daily"], ["mod+shift+a"]);
     assert!(legacy["search_tabs"].is_empty());
 }
+
+#[test]
+fn previous_and_next_tab_rebind_and_displace_yielding_split_pane_defaults() {
+    let defaults = Keybindings::default().bindings;
+    assert!(defaults["previous_tab"].is_empty());
+    assert!(defaults["next_tab"].is_empty());
+    assert_eq!(defaults["focus_left_pane"], ["cmd+alt+arrowleft"]);
+    assert_eq!(defaults["focus_right_pane"], ["cmd+alt+arrowright"]);
+
+    // Binding previous_tab/next_tab to cmd+alt+arrowleft/right yields the split-pane defaults cleanly.
+    let (_dir, _path, keybindings) =
+        with_file("previous_tab = \"cmd+alt+arrowleft\"\nnext_tab = \"cmd+alt+arrowright\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["previous_tab"], ["cmd+alt+arrowleft"]);
+    assert_eq!(keybindings.bindings["next_tab"], ["cmd+alt+arrowright"]);
+    assert!(keybindings.bindings["focus_left_pane"].is_empty());
+    assert!(keybindings.bindings["focus_right_pane"].is_empty());
+
+    // Chords-only actions stay empty in legacy_bindings() so older clients do not lose overrides.
+    let legacy = keybindings.legacy_bindings();
+    assert!(legacy["previous_tab"].is_empty());
+    assert!(legacy["next_tab"].is_empty());
+}

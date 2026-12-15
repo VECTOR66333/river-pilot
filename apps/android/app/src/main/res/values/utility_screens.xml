@@ -12,6 +12,7 @@
     <string name="arrange_active">Warps</string>
     <string name="arrange_backlog">Backlog warps</string>
     <string name="arrange_help">Drag to reorder. Tap a name to rename it.</string>
+    <string name="arrange_rename_only">Tap a name to rename it.</string>
     <string name="arrange_refused">Change not saved. Check the connection and try again.</string>
     <string name="arrange_offline">Reconnect to the computer to save changes.</string>
     <string name="arrange_name">Warp name</string>

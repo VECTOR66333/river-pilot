@@ -1744,11 +1744,29 @@ it('opens chat Markdown web, PR, commit, and linked-image URLs in the system def
       prLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
       vi.advanceTimersByTime(300);
     });
-    expect(
-      document
-        .querySelector('.pr-preview button[aria-label="Open in default browser"]')
-        ?.getAttribute('title'),
-    ).toBe('Open in default browser (⌘-click)');
+    const macPrBtn = document.querySelector<HTMLButtonElement>(
+      '.pr-preview button[aria-label="Open in River Pilot"]',
+    );
+    expect(macPrBtn?.getAttribute('title')).toBe('Open in River Pilot (⌘-click for browser)');
+    openBrowserTab.mockClear();
+    vi.mocked(openUrl).mockClear();
+    await clickWith(macPrBtn!);
+    expect(openBrowserTab).toHaveBeenCalledExactlyOnceWith(prUrl);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    await act(async () => {
+      prLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      vi.advanceTimersByTime(300);
+    });
+    openBrowserTab.mockClear();
+    await clickWith(
+      document.querySelector<HTMLButtonElement>(
+        '.pr-preview button[aria-label="Open in River Pilot"]',
+      )!,
+      { metaKey: true },
+    );
+    expect(openBrowserTab).not.toHaveBeenCalled();
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(prUrl);
 
     // Non-web links keep their existing in-app behavior on macOS Cmd+click.
     vi.mocked(openUrl).mockClear();
@@ -1827,7 +1845,8 @@ it('opens chat Markdown web, PR, commit, and linked-image URLs in the system def
       expect(openUrl).not.toHaveBeenCalled();
     }
 
-    // Hover bar and PR preview card tooltips advertise Ctrl+click on Linux/Windows.
+    // Non-macOS modifier handling (with internal-browser capability kept enabled as above):
+    // hover bar and PR preview card advertise Ctrl+click, plain click stays in-app, Ctrl+click opens externally.
     platform.mockReturnValue('Linux x86_64');
     await act(async () => {
       httpLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
@@ -1845,12 +1864,48 @@ it('opens chat Markdown web, PR, commit, and linked-image URLs in the system def
       prLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
       vi.advanceTimersByTime(300);
     });
-    expect(
-      document
-        .querySelector('.pr-preview button[aria-label="Open in default browser"]')
-        ?.getAttribute('title'),
-    ).toBe('Open in default browser (Ctrl+click)');
+    const linuxPrBtn = document.querySelector<HTMLButtonElement>(
+      '.pr-preview button[aria-label="Open in River Pilot"]',
+    );
+    expect(linuxPrBtn?.getAttribute('title')).toBe('Open in River Pilot (Ctrl+click for browser)');
+    openBrowserTab.mockClear();
+    vi.mocked(openUrl).mockClear();
+    await clickWith(linuxPrBtn!);
+    expect(openBrowserTab).toHaveBeenCalledExactlyOnceWith(prUrl);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    await act(async () => {
+      prLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      vi.advanceTimersByTime(300);
+    });
+    openBrowserTab.mockClear();
+    await clickWith(
+      document.querySelector<HTMLButtonElement>(
+        '.pr-preview button[aria-label="Open in River Pilot"]',
+      )!,
+      { ctrlKey: true },
+    );
+    expect(openBrowserTab).not.toHaveBeenCalled();
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(prUrl);
+
+    // Real Linux without internal browser support (`data-mac` absent): button advertises
+    // "Open in default browser" and plain click opens externally without calling openBrowserTab.
+    delete document.documentElement.dataset.mac;
+    await act(async () => {
+      prLink.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      vi.advanceTimersByTime(300);
+    });
+    const realLinuxPrBtn = document.querySelector<HTMLButtonElement>(
+      '.pr-preview button[aria-label="Open in default browser"]',
+    );
+    expect(realLinuxPrBtn?.getAttribute('title')).toBe('Open in default browser');
+    openBrowserTab.mockClear();
+    vi.mocked(openUrl).mockClear();
+    await clickWith(realLinuxPrBtn!);
+    expect(openBrowserTab).not.toHaveBeenCalled();
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(prUrl);
   } finally {
+    delete document.documentElement.dataset.mac;
     platform.mockRestore();
   }
 });

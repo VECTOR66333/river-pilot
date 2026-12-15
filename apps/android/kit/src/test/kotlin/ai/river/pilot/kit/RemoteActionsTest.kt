@@ -775,6 +775,42 @@ class RemoteActionsTest {
     }
 
     @Test
+    fun warpMovesUseTheDestinationCapabilityOnOneConnection() = runTest {
+        val snapshot = Fixtures.snapshotJson()
+        val supported = snapshot.getValue("capabilities").jsonObject.getValue("rootWarpMoves")
+        val move = Action.MoveWarp("A", Placement.Active, "B")
+        val marked = JsonObject(move.json + ("anchor" to JsonPrimitive("root")))
+        val hosts = listOf(Fixtures.MAC, Fixtures.MINI)
+        val rename = Action.UpdateWarp("A", "Plans")
+        for (capable in hosts) {
+            // The Mac advertises its own sidebar and proxies the mini on the same socket.
+            fun respond(frame: JsonObject): JsonElement? {
+                if (frame.getValue("call") != JsonPrimitive("snapshot")) {
+                    return FakeHost.responder()(frame)
+                }
+                val host = frame.getValue("host").jsonPrimitive.content
+                val capabilities = buildJsonObject {
+                    put("warpEdits", true)
+                    put("sidebarOrder", host == Fixtures.MAC)
+                    if (host == capable) put("rootWarpMoves", supported)
+                    else if (host == Fixtures.MINI) put("rootWarpMoves", false)
+                }
+                return FakeHost.result(frame, JsonObject(snapshot + ("capabilities" to capabilities)))
+            }
+            val harness = Harness(this, responder = ::respond)
+            harness.connect(this)
+            for (host in hosts) {
+                val allowed = host == capable
+                assertEquals(allowed, harness.store.host(host)?.canMoveWarps)
+                assertEquals(allowed, harness.store.act(host, move))
+                assertTrue(harness.store.act(host, rename))
+                val sent = harness.socket.calls("act").filter { it["host"] == JsonPrimitive(host) }
+                assertEquals(if (allowed) listOf(marked, rename.json) else listOf(rename.json), sent.map { it.args()["action"] })
+            }
+        }
+    }
+
+    @Test
     fun setPlacementIsGatedOnPlacementEditsCapability() =
         runTest {
             val capable = Fixtures.snapshotJson()
@@ -902,8 +938,10 @@ class RemoteActionsTest {
         val grandchild = activeIdle.copy(id = "t-grand", title = "Deep", parent = standingChild.id, persistent = ThreadPersistence(900))
         val family = listOf(plainParent, standingChild, retiredStandingChild, grandchild)
 
-        // Plain thread moving to Backlog needs no confirmation; Retire always confirms on Android.
-        assertNull(placementConfirmation(activeIdle, Placement.Backlog, listOf(currentHost("mac", listOf(activeIdle))), "mac"))
+        // Plain threads ask before either move, too.
+        val backlog = placementConfirmation(activeIdle, Placement.Backlog, listOf(currentHost("mac", listOf(activeIdle))), "mac")
+        assertEquals(Placement.Backlog, backlog?.target)
+        assertEquals(activeIdle, backlog?.thread)
         val plainRetireConfirm =
             placementConfirmation(activeIdle, Placement.Retired, listOf(currentHost("mac", listOf(activeIdle))), "mac")
         assertEquals(Placement.Retired, plainRetireConfirm?.target)
@@ -1007,9 +1045,12 @@ class RemoteActionsTest {
             crossBacklog?.familyKeys,
         )
 
-        // 2. Non-persistent child on another current capable host needs no Backlog confirmation.
+        // 2. A known non-persistent child moves too, without a persistence warning.
         val vmPlainCurrent = hostState("vm", listOf(vmPlainChild), placementEdits = true)
-        assertNull(placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmPlainCurrent), "mac"))
+        val plain = placementConfirmation(parent, Placement.Backlog, listOf(macHost, vmPlainCurrent), "mac")
+        assertEquals(setOf(ThreadKey("mac", parent.id), ThreadKey("vm", vmPlainChild.id)), plain?.familyKeys)
+        assertEquals(emptyList(), plain?.unknownSubthreads)
+        assertEquals(emptyList(), plain?.subthreads)
 
         // 3. Older descendant host without `placementEdits` omits `persistent` on the wire -> treated as unknown, not non-persistent.
         val vmOlderHost = hostState("vm", listOf(vmPlainChild), placementEdits = null)
@@ -1046,7 +1087,7 @@ class RemoteActionsTest {
         val macFamily = familyPersistence("mac", "dup-root", dupHosts)
         assertEquals(setOf(ThreadKey("mac", "dup-root"), ThreadKey("mac", "mac-child")), macFamily.familyKeys)
         assertEquals(emptyList(), macFamily.persistentSubthreads)
-        assertNull(placementConfirmation(macRoot, Placement.Backlog, dupHosts, "mac"))
+        assertEquals(macFamily.familyKeys, placementConfirmation(macRoot, Placement.Backlog, dupHosts, "mac")?.familyKeys)
         val vmFamily = familyPersistence("vm", "dup-root", dupHosts)
         assertEquals(setOf(ThreadKey("vm", "dup-root"), ThreadKey("vm", "vm-child")), vmFamily.familyKeys)
         assertEquals(listOf("VM Persistent Child"), vmFamily.persistentSubthreads)
@@ -1071,7 +1112,7 @@ class RemoteActionsTest {
         val detachedFamily = familyPersistence("mac", parent.id, listOf(macWithStaleStub, vmWithIndependent))
         assertEquals(setOf(ThreadKey("mac", parent.id)), detachedFamily.familyKeys)
         assertEquals(emptyList(), detachedFamily.persistentSubthreads)
-        assertNull(placementConfirmation(parent, Placement.Backlog, listOf(macWithStaleStub, vmWithIndependent), "mac"))
+        assertEquals(detachedFamily.familyKeys, placementConfirmation(parent, Placement.Backlog, listOf(macWithStaleStub, vmWithIndependent), "mac")?.familyKeys)
 
         // 8. Descendant confirmed retired in its owning host's retiredTitles is excluded despite a stale active sidebar stub.
         val retiredTitleChildId = "t-retired-title-child"
@@ -1107,6 +1148,6 @@ class RemoteActionsTest {
         val retiredTitleFamily = familyPersistence("mac", parent.id, listOf(macWithStaleRetiredStub, vmWithRetiredTitle))
         assertEquals(setOf(ThreadKey("mac", parent.id)), retiredTitleFamily.familyKeys)
         assertEquals(emptyList(), retiredTitleFamily.unknownSubthreads)
-        assertNull(placementConfirmation(parent, Placement.Backlog, listOf(macWithStaleRetiredStub, vmWithRetiredTitle), "mac"))
+        assertEquals(retiredTitleFamily.familyKeys, placementConfirmation(parent, Placement.Backlog, listOf(macWithStaleRetiredStub, vmWithRetiredTitle), "mac")?.familyKeys)
     }
 }

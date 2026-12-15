@@ -142,7 +142,34 @@ export function RoutePrivacyIndicator({
       aria-label={info.label}
     >
       <span className="route-privacy-dot" aria-hidden="true" />
-      <span>{info.label}</span>
+      {info.kind === 'private' && (
+        <svg
+          className="route-privacy-icon"
+          viewBox="0 0 12 12"
+          width="10"
+          height="10"
+          aria-hidden="true"
+        >
+          <rect
+            x="2.25"
+            y="5.25"
+            width="7.5"
+            height="5"
+            rx="1.2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+          />
+          <path
+            d="M4 5.25V3.75a2 2 0 0 1 4 0v1.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+          />
+        </svg>
+      )}
+      <span className="route-privacy-label">{info.label}</span>
     </span>
   );
 }

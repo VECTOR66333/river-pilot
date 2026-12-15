@@ -534,8 +534,8 @@ its own. A split holds two threads. The iOS app shows one thread at a time.
 | Action             | Default     | What it does                                                    |
 | ------------------ | ----------- | --------------------------------------------------------------- |
 | `toggle_split`     | `mod+alt+v` | Open the last thread you viewed to the left, or close the split |
-| `focus_left_pane`  | `mod+alt+←` | Focus the left pane                                             |
-| `focus_right_pane` | `mod+alt+→` | Focus the right pane                                            |
+| `focus_left_pane`  | `mod+alt+←` | Focus the left pane (switches to previous tab when unsplit)     |
+| `focus_right_pane` | `mod+alt+→` | Focus the right pane (switches to next tab when unsplit)        |
 | `close_pane`       | `mod+alt+w` | Close the focused pane                                          |
 | `swap_panes`       | unbound     | Swap sides                                                      |
 

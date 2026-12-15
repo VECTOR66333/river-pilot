@@ -1,4 +1,3 @@
-import { fileHost } from './hosts';
 import { hasListedEfforts, modelEffort } from './models';
 import { hideClosing, hideDismissedAlerts, holdReads, reapplyPending, type Intent } from './state';
 import { isIdle, isRunning } from './threadStatus';
@@ -10,27 +9,19 @@ export interface ThreadBranch {
 }
 
 /**
- * The model and effort the user last used of their own choosing: those of
- * the thread with the newest `userModelAt`, which only the user's own
- * create, import, model pick, or typed message stamps. A thread an agent
- * started, or whose model an agent set, has none and never counts. When the
- * model's supported efforts are known, the effort is clamped to one it
- * supports; otherwise the saved effort is preserved until the catalog loads.
- * Falls back to the configured defaults when no thread qualifies.
+ * The configured default model and effort for new threads. When the model's
+ * supported efforts are known on `host`, the effort is clamped to one it
+ * supports; otherwise the configured effort is preserved until the catalog loads.
  */
-export function lastUsedModel(
-  threads: Thread[],
-  fallback: { model: string; effort: string },
+export function defaultThreadModel(
+  defaults: { model: string; effort: string },
+  host?: string,
 ): { model: string; effort: string } {
-  let latest: Thread | undefined;
-  for (const thread of threads)
-    if (thread.model && (thread.userModelAt ?? '') > (latest?.userModelAt ?? '')) latest = thread;
-  if (!latest) return fallback;
-  const host = fileHost(latest);
-  const saved = latest.effort || fallback.effort;
   return {
-    model: latest.model,
-    effort: hasListedEfforts(latest.model, host) ? modelEffort(latest.model, saved, host) : saved,
+    model: defaults.model,
+    effort: hasListedEfforts(defaults.model, host)
+      ? modelEffort(defaults.model, defaults.effort, host)
+      : defaults.effort,
   };
 }
 

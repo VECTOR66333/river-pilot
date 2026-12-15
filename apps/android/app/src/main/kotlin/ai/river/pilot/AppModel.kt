@@ -144,6 +144,8 @@ class AppModel(
 
     val store: ThreadStore
     val dashboard = DashboardStore()
+    // Requested locale to installed speech tag; null means checked but not installed.
+    internal val dictationSupport = mutableStateMapOf<String, String?>()
     val updates =
         AppUpdateController(
             preferences = preferences,
@@ -1189,6 +1191,8 @@ class AppModel(
      * probes and resyncs.
      */
     internal fun foregrounded() {
+        // An offline language may have been installed while the app was in the background.
+        if (backgrounded) dictationSupport.filterValues { it == null }.keys.forEach(dictationSupport::remove)
         backgrounded = false
         pauseJob?.cancel()
         pauseJob = null

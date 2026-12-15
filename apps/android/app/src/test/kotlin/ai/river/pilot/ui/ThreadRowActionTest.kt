@@ -34,6 +34,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -249,8 +250,8 @@ class ThreadRowActionTest {
         }
 
         // Retire confirmation matches desktop copy, notes desktop restore, and lists persistent subthreads.
-        compose.onNodeWithText("Retire Monitor?").assertIsDisplayed()
-        compose.onNodeWithText("It leaves this list. You can restore it from the desktop.").assertIsDisplayed()
+        compose.onNodeWithText("Retire thread?").assertIsDisplayed()
+        compose.onNodeWithText("You can restore saved threads on your computer.", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Persistence turns off, so it stops waking itself.").assertIsDisplayed()
         compose.onNodeWithText("Its persistent subthread retires with it: Child Watcher").assertIsDisplayed()
 
@@ -271,10 +272,10 @@ class ThreadRowActionTest {
         // Non-persistent Retire shows desktop-restore guidance without the persistence warning.
         val plain = standing.copy(id = "plain-1", title = "Notes", persistent = null)
         compose.runOnIdle {
-            confirmation.value = PlacementConfirmation(plain, Placement.Retired, emptyList())
+            confirmation.value = PlacementConfirmation(plain.copy(status = ThreadStatus.Waiting), Placement.Retired, emptyList())
         }
-        compose.onNodeWithText("Retire Notes?").assertIsDisplayed()
-        compose.onNodeWithText("It leaves this list. You can restore it from the desktop.").assertIsDisplayed()
+        compose.onNodeWithText("“Notes” will leave this list.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Retiring ends the current turn and skips the open question.").assertIsDisplayed()
         assertTrue(compose.onAllNodesWithText("Persistence turns off, so it stops waking itself.").fetchSemanticsNodes().isEmpty())
         compose.onNodeWithTag("placement-confirm-cancel").performClick()
         compose.waitForIdle()
@@ -291,8 +292,10 @@ class ThreadRowActionTest {
                     unknownSubthreads = listOf("Offline Child"),
                 )
         }
-        compose.onNodeWithText("Move to Backlog Monitor?").assertIsDisplayed()
-        assertTrue(compose.onAllNodesWithText("It leaves this list. You can restore it from the desktop.").fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithText("Move to Backlog?").assertIsDisplayed()
+        compose.onNodeWithText("“Monitor” will leave Active. You can move it back anytime.").assertIsDisplayed()
+        assertTrue(compose.onAllNodesWithText("restore saved threads", substring = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onAllNodesWithText("permanently deleted", substring = true).fetchSemanticsNodes().isEmpty())
         compose.onNodeWithText("It keeps waking itself. To stop that, use Stop persisting.").assertIsDisplayed()
         compose
             .onNodeWithText("Subthread persistence on another computer couldn’t be checked; if persistent it keeps waking itself: Offline Child")
@@ -358,9 +361,20 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
         val threadId = activeThread.id
         waitFor("thread-$threadId")
 
-        // Move Active -> Backlog immediately without confirmation, sending bare daemon threadId.
-        compose.onNodeWithTag("thread-$threadId").performSemanticsAction(SemanticsActions.OnLongClick)
+        val row = compose.onNodeWithTag("thread-$threadId")
+        row.performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithText("Move to Backlog").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Move to Backlog?").assertIsDisplayed()
+        compose.onNodeWithTag("placement-confirm-cancel").performClick()
+        compose.waitForIdle()
+        assertTrue(host.actions.none { text(it, "action") == "set_placement" })
+
+        // Accessibility actions must ask too, before sending the bare daemon thread ID.
+        val shortcut = row.fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "Move to Backlog" }
+        compose.runOnIdle { assertTrue(shortcut.action()) }
+        compose.onNodeWithText("Move to Backlog?").assertIsDisplayed()
+        assertTrue(host.actions.none { text(it, "action") == "set_placement" })
+        compose.onNodeWithTag("placement-confirm-accept").performClick()
         val toBacklog = acted("set_placement")
         assertEquals(threadId, text(toBacklog, "id"))
         assertEquals("backlog", text(toBacklog, "placement"))
@@ -522,6 +536,7 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
 
         compose.onNodeWithTag("thread-$vmThreadId").performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithText("Move to Backlog").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("placement-confirm-accept").performClick()
         settled {
             host.actionCalls.any { (_, action) -> action.getValue("action").jsonPrimitive.content == "set_placement" }
         }
@@ -545,14 +560,27 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
         // Tapping Retire on a non-persistent thread opens confirmation and sends nothing yet.
         compose.onNodeWithTag("thread-$threadId").performSemanticsAction(SemanticsActions.OnLongClick)
         compose.onNodeWithText("Retire").assertIsDisplayed().performClick()
-        compose.onNodeWithText("It leaves this list. You can restore it from the desktop.").assertIsDisplayed()
+        compose.onNodeWithText("“${activeThread.title}” will leave this list.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Threads without saved content are permanently deleted.", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("You can restore saved threads on your computer.", substring = true).assertIsDisplayed()
         assertTrue(compose.onAllNodesWithText("Persistence turns off, so it stops waking itself.").fetchSemanticsNodes().isEmpty())
         assertTrue(host.actions.none { text(it, "action") == "set_placement" })
+
+        // A turn can begin or pause for a question while confirmation is open.
+        fun publish(status: ThreadStatus) {
+            host.publishThread(threadId, Json.encodeToJsonElement(RiverPilotThread.serializer(), activeThread.copy(status = status)).jsonObject)
+            settled { model.store.host(host.id)?.snapshot?.threads?.firstOrNull { it.id == threadId }?.status == status }
+        }
+        publish(ThreadStatus.Running)
+        compose.onNodeWithTag("placement-confirm-accept").assertIsNotEnabled()
+        publish(ThreadStatus.Waiting)
+        compose.onNodeWithTag("placement-confirm-accept").assertIsEnabled()
+        compose.onNodeWithText("Retiring ends the current turn and skips the open question.").assertIsDisplayed()
 
         // Cancelling the dialog leaves the thread untouched and sends no action.
         compose.onNodeWithTag("placement-confirm-cancel").performClick()
         compose.waitForIdle()
-        assertTrue(compose.onAllNodesWithText("It leaves this list. You can restore it from the desktop.").fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithTag("placement-confirm-accept").assertDoesNotExist()
         assertTrue(host.actions.none { text(it, "action") == "set_placement" })
 
         // Re-opening Retire and confirming sends set_placement(retired) with the bare daemon thread ID.

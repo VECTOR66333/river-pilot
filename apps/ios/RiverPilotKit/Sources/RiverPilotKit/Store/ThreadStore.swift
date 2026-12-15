@@ -36,12 +36,23 @@ public struct HostState: Identifiable, Hashable, Sendable {
         self.syncGeneration = syncGeneration
     }
 
+    /// Older hosts can rename warps but place moves by stored member, not displayed root.
+    public var canMoveWarps: Bool {
+        snapshot?.capabilities?.warpEdits == true && snapshot?.capabilities?.rootWarpMoves == true
+    }
+
     /// A thread's row; for a retired thread the snapshot sent as a title,
     /// which the host sends only for a read thread, a retired, read, idle
     /// row with that title.
     public func thread(_ id: String) -> RiverPilotThread? {
         snapshot?.threads.first { $0.id == id } ?? snapshot?.sidebarThreads?.first { $0.id == id }?.thread
             ?? snapshot?.retiredTitles?[id].map { RiverPilotThread(id: id, title: $0, placement: .retired) }
+    }
+
+    /// Whether the host sent thread `id`'s full row (with model, effort, and context window).
+    /// Threads known only from `sidebarThreads` or `retiredTitles` lack model settings.
+    public func hasFullRow(_ id: String) -> Bool {
+        snapshot?.threads.contains { $0.id == id } == true
     }
 
     /// This host owns `id`: its snapshot lists the thread as its own, or
@@ -51,6 +62,16 @@ public struct HostState: Identifiable, Hashable, Sendable {
         snapshot?.threads.contains { $0.id == id } == true || snapshot?.retiredTitles?[id] != nil
             || snapshot?.sidebarThreads?.contains { $0.id == id && $0.host == self.id } == true
     }
+}
+
+/// The status of the phone's latest `set_model` request for a thread.
+public enum ModelChangeState: Equatable, Sendable {
+    /// Sent to the owning host and awaiting its confirmation.
+    case saving(id: UUID, requested: ModelSettings)
+    /// Connection dropped before the host answered; refreshing the snapshot to check whether it landed.
+    case unconfirmed(id: UUID, requested: ModelSettings)
+    /// Refused by the owning host (or unconfirmed after refresh); reconciled to the thread's row.
+    case refused(id: UUID, message: String)
 }
 
 /// One thread's loaded transcript, and the window of its entries the
@@ -173,8 +194,13 @@ public final class ThreadStore {
     public private(set) var syncingHosts: Set<String> = []
     public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
     public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
+    /// Pending or recently refused `set_model` requests per thread.
+    public private(set) var modelChanges: [ThreadKey: ModelChangeState] = [:]
     public var error: String?
     public private(set) var dashboardRevision = 0
+    /// Monotonic counter incremented when a host snapshot or `thread` event updates a thread row,
+    /// preventing a late `set_model` reply from overwriting a newer owner event.
+    private var threadEventEpochs: [ThreadKey: Int] = [:]
     /// Invoked on `@MainActor` whenever a host finishes loading a snapshot.
     public var onHostSynced: ((String) -> Void)?
     private var stopped = false
@@ -238,7 +264,7 @@ public final class ThreadStore {
     /// Hosts currently suppressed while an asynchronous `MultiRelay.removePairing` and its
     /// buffered-update drain complete, keyed by monotonic suppression generation so a re-pairing
     /// or newer suppression is never cleared by an older forget completion.
-    private var suppressedHosts: [String: UInt64] = [:]
+    private(set) var suppressedHosts: [String: UInt64] = [:]
     private var suppressionGeneration: UInt64 = 0
 
     private final class Sync {
@@ -412,6 +438,8 @@ public final class ThreadStore {
             cacheGenerations[id] = nextGen
             targetGenerations[id] = nextGen
         }
+        for key in Array(modelChanges.keys) where ids.contains(key.host) { modelChanges.removeValue(forKey: key) }
+        for key in Array(threadEventEpochs.keys) where ids.contains(key.host) { threadEventEpochs.removeValue(forKey: key) }
         hosts.removeAll { ids.contains($0.id) }
         for key in Array(loads.keys) where ids.contains(key.host) { cancelTranscriptLoad(key) }
         for key in Array(activeTranscripts) where ids.contains(key.host) { activeTranscripts.remove(key) }
@@ -611,6 +639,10 @@ public final class ThreadStore {
             return
         }
         let setupCleared = runtime.thread.map { $0.setup == nil && host(id)?.thread($0.id)?.setup != nil } ?? false
+        if runtime.thread != nil {
+            let key = ThreadKey(host: id, thread: runtime.threadId)
+            threadEventEpochs[key, default: 0] += 1
+        }
         update(host: id) { host in
             guard let snapshot = host.snapshot else { return }
             host.snapshot = SnapshotReducer.apply(snapshot, metadataEvent: runtime)
@@ -633,8 +665,10 @@ public final class ThreadStore {
                 }
                 hosts[index].snapshot = next
             }
-            let keys = Set(transcripts.keys).union(loads.keys).union(pending.keys)
+            let keys = Set(transcripts.keys).union(loads.keys).union(pending.keys).union(modelChanges.keys).union(threadEventEpochs.keys)
             for key in keys where key.thread == id {
+                modelChanges.removeValue(forKey: key)
+                threadEventEpochs.removeValue(forKey: key)
                 applyTranscript(host: key.host, event: deletion)
             }
         }
@@ -684,6 +718,10 @@ public final class ThreadStore {
                     host.error = nil
                     host.syncGeneration += 1
                 }
+                for thread in snapshot.threads {
+                    threadEventEpochs[ThreadKey(host: id, thread: thread.id), default: 0] += 1
+                }
+                reconcileUnconfirmedModelChanges(host: id, snapshot: snapshot)
                 if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: now()) }
                 onHostSynced?(id)
                 for key in pending.keys where key.host == id {
@@ -714,6 +752,131 @@ public final class ThreadStore {
         guard host(id)?.snapshot?.capabilities?.dashboard == true else { throw DashboardError.unsupported }
         return try await relay.call(host: id, "dashboard", args: ["open": .array(open.map(JSONValue.string))])
             .decode(MobileDashboard.self)
+    }
+
+    /// Whether `host` currently allows changing `threadId`'s model settings:
+    /// connected with a current snapshot, advertising `modelSettings`, and holding
+    /// the thread's full row.
+    public func canSetModel(host id: String, threadId: String) -> Bool {
+        guard hasCurrentSnapshot(id), let host = host(id) else { return false }
+        return host.snapshot?.capabilities?.modelSettings == true && host.hasFullRow(threadId)
+    }
+
+    /// The host's model catalog, with each model's efforts and context windows (`models`).
+    public func models(host id: String) async throws -> ModelList {
+        guard syncs[id]?.ready == true else {
+            throw StoreError.hostNotReady
+        }
+        guard host(id)?.snapshot?.capabilities?.modelSettings == true else {
+            throw StoreError.modelSettingsUnsupported
+        }
+        return try await relay.call(host: id, "models", args: [:]).decode(ModelList.self)
+    }
+
+    /// Sends `set_model` to `host` for `threadId`, marking the thread `.saving`
+    /// immediately until the owning host confirms or refuses it. Revalidates
+    /// live capability, full-row availability, and connection readiness before
+    /// sending. Never delays or blocks `send(...)`. On refusal or unconfirmed
+    /// disconnect, reconciles to the thread's authoritative row.
+    @discardableResult
+    public func setModel(host: String, threadId: String, settings: ModelSettings) async -> Bool {
+        let key = ThreadKey(host: host, thread: threadId)
+        let id = UUID()
+        guard hasCurrentSnapshot(host), let hostState = self.host(host) else {
+            modelChanges[key] = .refused(id: id, message: "Not connected. Kept the thread’s current settings.")
+            return false
+        }
+        guard hostState.snapshot?.capabilities?.modelSettings == true else {
+            modelChanges[key] = .refused(id: id, message: StoreError.modelSettingsUnsupported.localizedDescription)
+            return false
+        }
+        guard hostState.hasFullRow(threadId) else {
+            modelChanges[key] = .refused(id: id, message: "This thread’s model settings are no longer available.")
+            return false
+        }
+        let startEpoch = threadEventEpochs[key, default: 0]
+        modelChanges[key] = .saving(id: id, requested: settings)
+        let action = Action.setModel(
+            threadId: threadId,
+            model: settings.model,
+            effort: settings.effort,
+            contextWindow: settings.contextWindow
+        )
+        do {
+            let result = try await relay.call(host: host, "act", args: ["action": action.json])
+            guard case .saving(let current, _) = modelChanges[key], current == id else {
+                return true
+            }
+            if threadEventEpochs[key, default: 0] == startEpoch,
+                let updated = try? result.decode(RiverPilotThread.self),
+                updated.id == threadId
+            {
+                update(host: host) { hostState in
+                    guard var snapshot = hostState.snapshot,
+                        let index = snapshot.threads.firstIndex(where: { $0.id == threadId })
+                    else { return }
+                    var row = snapshot.threads[index]
+                    row.model = updated.model
+                    row.effort = updated.effort
+                    row.window = updated.window
+                    row.contextWindow = updated.contextWindow
+                    snapshot.threads[index] = row
+                    hostState.snapshot = snapshot
+                }
+            }
+            modelChanges[key] = nil
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            if case .saving(let current, let requested) = modelChanges[key], current == id {
+                switch error {
+                case RelayError.connectionLost:
+                    modelChanges[key] = .unconfirmed(id: id, requested: requested)
+                    resync(host: host)
+                case RelayError.closed:
+                    modelChanges[key] = .unconfirmed(id: id, requested: requested)
+                case RelayError.hostError(_, _, let reason) where !reason.isEmpty:
+                    modelChanges[key] = .refused(id: id, message: "Change refused: \(reason)")
+                case RelayError.notConnected:
+                    modelChanges[key] = .refused(id: id, message: "Not connected. Kept the thread’s current settings.")
+                default:
+                    modelChanges[key] = .refused(id: id, message: "The computer did not save that change. Kept the thread’s current settings.")
+                }
+            }
+            return false
+        }
+    }
+
+    /// Settles any `.unconfirmed` model change on `host` against the freshly synced
+    /// authoritative `snapshot`: clears it if the host's row reflects `requested`,
+    /// otherwise records that the change was not confirmed and keeps the host's row.
+    private func reconcileUnconfirmedModelChanges(host id: String, snapshot: Snapshot) {
+        let keys = modelChanges.keys.filter { $0.host == id }
+        for key in keys {
+            guard case .unconfirmed(let changeId, let requested) = modelChanges[key] else { continue }
+            guard let row = snapshot.threads.first(where: { $0.id == key.thread }) else {
+                modelChanges[key] = nil
+                continue
+            }
+            let applied =
+                row.model == requested.model
+                && (row.effort ?? "") == requested.effort
+                && row.chosenWindow == requested.contextWindow
+            if applied {
+                modelChanges[key] = nil
+            } else {
+                modelChanges[key] = .refused(
+                    id: changeId,
+                    message: "Connection was lost before the computer confirmed. Kept the thread’s current settings."
+                )
+            }
+        }
+    }
+
+    public func clearModelChangeNotice(_ key: ThreadKey) {
+        if case .refused = modelChanges[key] {
+            modelChanges[key] = nil
+        }
     }
 
     /// Sends `name` to `host` as it is, for a call the store keeps no state for.
@@ -866,6 +1029,9 @@ public final class ThreadStore {
     }
 
     public func performAction(host: String, _ action: Action) async throws {
+        if case .moveWarp = action {
+            guard syncs[host]?.ready == true, self.host(host)?.canMoveWarps == true else { throw StoreError.hostNotReady }
+        }
         do {
             _ = try await relay.call(host: host, "act", args: ["action": action.json])
         } catch {
@@ -1740,6 +1906,7 @@ public enum StoreError: Error, LocalizedError, Equatable {
     case invalidTranscriptCursor(Int, Int)
     case visibleHistoryLimit
     case newThreadsUnsupported
+    case modelSettingsUnsupported
     case attachmentTooLarge(String)
     case unsupportedImageFormat(String)
 
@@ -1753,6 +1920,7 @@ public enum StoreError: Error, LocalizedError, Equatable {
         case .invalidTranscriptCursor(let next, let previous): "Transcript cursor \(next) did not advance before \(previous)"
         case .visibleHistoryLimit: "The visible history could not be refreshed within 20 pages or 8 MiB; cached messages were kept."
         case .newThreadsUnsupported: "Update River Pilot on the computer to start threads from the phone."
+        case .modelSettingsUnsupported: "Update River Pilot on the desktop host to change a thread's model."
         case .attachmentTooLarge(let name): "\(name) is over 8 MB, the most a phone can attach."
         case .unsupportedImageFormat(let name): "\(name) could not be converted to a supported PNG, JPEG, GIF, or WebP image."
         }

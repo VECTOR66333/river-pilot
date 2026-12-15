@@ -328,6 +328,17 @@ describe('Sidebar search', () => {
 
     // An active thread retires from its row's hover action, as in the sidebar.
     await titleAction(id, 'Retire Shelved migration');
+    const confirm = $('.placement-confirm');
+    await confirm.waitForDisplayed();
+    assert.equal(await placement(id), 'active');
+    assert.equal(await confirm.$('button=Cancel').isFocused(), true);
+    await browser.keys('Escape');
+    await confirm.waitForExist({ reverse: true });
+    assert.equal(await placement(id), 'active');
+    await titleAction(id, 'Retire Shelved migration');
+    await browser.keys('Tab');
+    assert.equal(await confirm.$('button=Retire').isFocused(), true);
+    await browser.keys('Enter');
     await browser.waitUntil(async () => (await placement(id)) === 'retired', {
       timeoutMsg: 'the hover action did not retire the thread',
     });
@@ -404,6 +415,9 @@ describe('Sidebar search', () => {
 
     // Its hover action moves it, leaving its parent first as the host requires.
     await titleAction(helper, 'Backlog Finished helper task');
+    await $('.placement-confirm').waitForDisplayed();
+    assert.equal(await placement(helper), 'retired');
+    await $('.placement-confirm').$('button=Move to Backlog').click();
     await browser.waitUntil(
       async () => {
         const thread = (await invoke('snapshot')).threads.find((entry) => entry.id === helper);

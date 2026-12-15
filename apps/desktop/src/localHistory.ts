@@ -13,6 +13,22 @@
 export const SETTLED_KEY = 'river-pilot-delete-history-settled';
 /** A failed deletion the user opened River Pilot beside, by its id. */
 export const OPENED_KEY = 'river-pilot-delete-history-opened';
+/** Session-only registry of mode-owned ephemeral browser tab IDs awaiting cleanup across reloads. */
+export const EPHEMERAL_BROWSER_SESSION_KEY = 'river-pilot-ephemeral-browser-tabs';
+
+/** Reads and removes any mode-owned ephemeral browser tab IDs saved in `session`. */
+export function drainEphemeralBrowserTabs(session: Storage = sessionStorage): string[] {
+  try {
+    const raw = session.getItem(EPHEMERAL_BROWSER_SESSION_KEY);
+    session.removeItem(EPHEMERAL_BROWSER_SESSION_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0);
+  } catch {
+    return [];
+  }
+}
 
 /**
  * What the window keeps of its own storage when local history is deleted:
@@ -28,6 +44,16 @@ export const KEPT_STORAGE = [
   'river-pilot-setup-examples-hidden',
   'river-pilot-sortie-sound',
   'river-pilot-sortie-version',
+  'river-pilot-zoomer-sound',
+  'river-pilot-zoomer-bed',
+  'river-pilot-zoomer-volume',
+  'river-pilot-zoomer-typing',
+  'river-pilot-zoomer-version',
+  'river-pilot-zoomer-dock-open',
+  'river-pilot-zoomer-dock-side',
+  'river-pilot-zoomer-dock-tab',
+  'river-pilot-zoomer-auto-browser',
+  'river-pilot-zoomer-surround',
   'river-pilot-editor-font',
   'river-pilot-ui-zoom',
   'river-pilot-favorite-models',
@@ -78,6 +104,8 @@ export const HISTORY_STORAGE = [
   'river-pilot-brief-state:',
   'river-pilot-brief-ack-ledger',
   'river-pilot-simulator-view:',
+  'river-pilot-zoomer-custom-url',
+  EPHEMERAL_BROWSER_SESSION_KEY,
 ];
 
 /**
@@ -179,6 +207,7 @@ export async function deleteLocalHistory({
   seal,
   unseal,
   storage = localStorage,
+  beforeReload,
   reload = () => window.location.reload(),
   id = crypto.randomUUID(),
   wait = sleep,
@@ -190,6 +219,7 @@ export async function deleteLocalHistory({
   seal(): Promise<unknown>;
   unseal(): Promise<unknown>;
   storage?: Storage;
+  beforeReload?: () => Promise<unknown>;
   reload?: () => void;
   id?: string;
   wait?: (ms: number) => Promise<void>;
@@ -251,6 +281,7 @@ export async function deleteLocalHistory({
   // Asked for again: a failure the user opened River Pilot beside is shown again,
   // with its Retry.
   storage.removeItem(OPENED_KEY);
+  await beforeReload?.().catch(() => undefined);
   reload();
 }
 
@@ -344,6 +375,7 @@ export async function followHistory({
   retry,
   clearCompose,
   unseal,
+  closeBrowser,
   render,
   holding = () => {},
   storage = localStorage,
@@ -355,6 +387,7 @@ export async function followHistory({
   retry(): Promise<unknown>;
   clearCompose(): Promise<unknown>;
   unseal(): Promise<unknown>;
+  closeBrowser?: (id: string) => Promise<unknown>;
   render(view: HistoryView): void;
   holding?: (on: boolean) => void;
   storage?: Storage;
@@ -388,6 +421,13 @@ export async function followHistory({
     if (!known.answers) start();
     const { record } = known;
     if (record.serving && record.id !== null && !settled(record, storage)) {
+      // Close any mode-owned native browser pages before clearing session storage erases their IDs.
+      if (closeBrowser) {
+        const stalePages = drainEphemeralBrowserTabs(session);
+        if (stalePages.length > 0) {
+          await Promise.allSettled(stalePages.map((id) => closeBrowser(id)));
+        }
+      }
       // A full reset leaves the window nothing of its own either: how it
       // looks and its preferences go too, for a first run.
       clearStoredHistory(storage, session, record.scope === 'everything');

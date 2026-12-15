@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.R
 import ai.river.pilot.kit.*
 import android.app.Application
 import androidx.activity.ComponentDialog
@@ -259,6 +260,93 @@ class UtilityScreensTest {
         label.assertTextContains(rows[1].title)
         compose.onNodeWithTag("warp-name-w0").performClick()
         assertTrue(lines() > 1)
+    }
+
+    @Test
+    fun proxiedPersonalPeerTakesOneWarpMoveWithoutExtraCapabilities() {
+        // A linked VM can still name a parent in another warp. Its proxy advertises
+        // warp edits, not the paired computer's sidebar or any newer move features.
+        val source = sections(Placement.Active)
+        val parent =
+            source.first().rows.single().thread.copy(id = "parent", warp = null, position = -1)
+        val threads =
+            listOf(parent) +
+                source.mapIndexed { i, section ->
+                    section.rows
+                        .single()
+                        .thread
+                        .copy(warp = section.warpId, parent = if (i == 0) parent.id else null)
+                }
+        val snapshot =
+            Snapshot(
+                threads,
+                emptyList(),
+                emptyList(),
+                emptyMap(),
+                capabilities = Capabilities(warpEdits = true, sidebarOrder = false),
+            )
+        val vm =
+            HostState(
+                "vm",
+                "VM",
+                true,
+                0,
+                snapshot,
+                source.map { Warp(requireNotNull(it.warpId), it.title, 0) },
+            )
+        val hosts = listOf(HostState("hub", "Mac", true, 0), vm)
+        val rows = ThreadTriage.sections(hosts, vm.id, Placement.Active)
+        val changes = mutableListOf<Action>()
+        var refreshed = 0
+        compose.setContent {
+            RiverPilotTheme {
+                ArrangeWarpsForm(
+                    Placement.Active,
+                    rows,
+                    true,
+                    act = { changes.add(it) },
+                    refresh = { refreshed++ },
+                    onClose = {},
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("Reorder Release").performClick()
+        compose.onNodeWithText("Move up").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(Action.MoveWarp("w2", Placement.Active, "thread-1")), changes)
+        assertEquals(1, refreshed)
+        compose.onNodeWithText(app.getString(R.string.arrange_help)).assertExists()
+    }
+
+    @Test
+    fun renameStillWorksWhileReorderIsUnavailableAndHandlesReturnWhenItClears() {
+        val rows = sections(Placement.Active)
+        val canReorder = mutableStateOf(false)
+        val changes = mutableListOf<Action>()
+        compose.setContent {
+            RiverPilotTheme {
+                ArrangeWarpsForm(
+                    Placement.Active,
+                    rows,
+                    true,
+                    act = { changes.add(it) },
+                    refresh = {},
+                    onClose = {},
+                    canReorder = canReorder.value,
+                )
+            }
+        }
+        val handle = compose.onNodeWithContentDescription("Reorder Release")
+        handle.assertDoesNotExist()
+        compose.onNodeWithTag("warp-name-w0").performTextReplacement("Plans")
+        compose.onNodeWithText("Done").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(Action.UpdateWarp("w0", "Plans")), changes)
+        canReorder.value = true
+        handle.performClick()
+        compose.onNodeWithText("Move up").performClick()
+        compose.waitForIdle()
+        assertEquals(Action.MoveWarp("w2", Placement.Active, "thread-1"), changes.last())
     }
 
     @Test

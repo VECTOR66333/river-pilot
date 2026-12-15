@@ -2174,6 +2174,7 @@ async fn a_deleted_thread_is_neither_moved_nor_a_drop_target() -> anyhow::Result
             warp: warp.id.clone(),
             placement: Placement::Active,
             before: Some(gone.clone()),
+            anchor: Default::default(),
         },
     )
     .await

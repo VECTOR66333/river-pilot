@@ -33,6 +33,8 @@ const follow = async (holding: (on: boolean) => void) => {
       retry: () => invoke('history_retry'),
       clearCompose: () => invoke('compose_clear'),
       unseal: () => invoke('compose_unseal'),
+      closeBrowser: (id) =>
+        invoke('browser_close', { id, turn: Number.MAX_SAFE_INTEGER }).catch(() => undefined),
       render: (view) => {
         const message = document.getElementById('startup-message');
         if (message) renderOnStartup(message, view);

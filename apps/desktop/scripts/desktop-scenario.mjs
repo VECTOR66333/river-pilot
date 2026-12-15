@@ -128,6 +128,7 @@ const PROXIED_SPECS = [
 // Specs whose hub links a second daemon, which stands in for another machine.
 const PEER_SPECS = [
   'bad-wifi.e2e.mjs',
+  'composer-toolbar-overflow.e2e.mjs',
   'hosts.e2e.mjs',
   'link-budget.e2e.mjs',
   'host-glyph-column.e2e.mjs',

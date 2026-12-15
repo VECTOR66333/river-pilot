@@ -12,6 +12,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -88,13 +89,16 @@ data class ThreadPersistence(
 )
 
 @Serializable
+data class ThreadRole(val kind: String, val author: String? = null)
+
+@Serializable
 data class RiverPilotThread(
     val id: String,
     val title: String,
     val cwd: String,
     val model: String,
     val placement: Placement,
-    val position: Int,
+    val position: Int? = null,
     val lastUsedAt: String? = null,
     val status: ThreadStatus,
     val unread: Boolean,
@@ -114,6 +118,9 @@ data class RiverPilotThread(
     val contextWindow: Long? = null,
     /** Present on a persistent thread; retiring clears it on the host. */
     val persistent: ThreadPersistence? = null,
+    val role: ThreadRole? = null,
+    val delegation: String? = null,
+    val sidebarPending: Boolean? = null,
 ) {
     val isRunning: Boolean get() = status.isBusy
 
@@ -434,6 +441,8 @@ data class Capabilities(
     val commands: Boolean? = null,
     val newThreads: Boolean? = null,
     val warpEdits: Boolean? = null,
+    /** The host accepts `anchor: "root"` on `move_warp`. */
+    val rootWarpMoves: Boolean? = null,
     /** The host permits `Action.SetPlacement` from a phone. */
     val placementEdits: Boolean? = null,
     /** The host serves `models`. */
@@ -655,7 +664,7 @@ data class SidebarThread(
     val host: String,
     val title: String,
     val placement: Placement,
-    val position: Int,
+    val position: Int? = null,
     val warp: String? = null,
     val parent: String? = null,
     val status: ThreadStatus,
@@ -663,6 +672,10 @@ data class SidebarThread(
     val compacting: Boolean? = null,
     /** Optional display name of the owning host; omitted by current daemons until a future daemon release populates it. */
     val hostName: String? = null,
+    val role: ThreadRole? = null,
+    val delegation: String? = null,
+    val lastUsedAt: String? = null,
+    val sidebarPending: Boolean? = null,
 ) {
     val thread: RiverPilotThread
         get() =
@@ -678,6 +691,10 @@ data class SidebarThread(
                 warp = warp,
                 parent = parent,
                 compacting = compacting,
+                role = role,
+                delegation = delegation,
+                lastUsedAt = lastUsedAt,
+                sidebarPending = sidebarPending,
             )
 }
 
@@ -898,6 +915,7 @@ sealed interface Action {
                     }
                     is MoveWarp -> {
                         put("action", "move_warp")
+                        put("anchor", "root")
                         put("warp", action.warp)
                         put("placement", action.placement.toJson())
                         put("before", action.before)

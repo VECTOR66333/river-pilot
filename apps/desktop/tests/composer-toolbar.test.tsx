@@ -1,0 +1,236 @@
+// @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HostSegment } from '../src/HostSegment';
+import { ModelOfferPill } from '../src/ProviderSharing';
+import { RoutePrivacyIndicator } from '../src/ProviderWallet';
+import { setHostsForTest } from '../src/hosts';
+import { defaultConfig, type Config, type SharingOffer, type Thread } from '../src/types';
+
+const mocked = vi.hoisted(() => ({
+  offers: [] as SharingOffer[],
+}));
+
+vi.mock('../src/sharingOffers', () => ({
+  useSharingOffers: () => mocked.offers,
+  useProviderSharing: () => mocked.offers,
+  refreshSharing: vi.fn(async () => {}),
+}));
+
+let container: HTMLDivElement;
+let root: Root;
+let style: HTMLStyleElement;
+
+const thread = {
+  id: 'narrow-thread',
+  host: 'mac',
+  model: 'hosted/claude-opus-4-6-extended-context',
+  effort: 'high',
+  privacyLocked: true,
+  untitled: true,
+} as Thread;
+
+const offer: SharingOffer = {
+  account: 'hosted',
+  name: 'Hosted',
+  signIn: 1,
+  offered: true,
+  enabled: false,
+  version: 1,
+  revision: 0,
+  title: 'Share traces',
+  disclosure: 'Disclosure',
+  policyUrl: 'https://example.com/privacy',
+  asked: false,
+  promotion: {
+    title: 'Free Kimi 3.1 Pro',
+    label: 'Launch offer',
+    text: 'Try it free',
+    models: ['kimi-3.1-pro'],
+  },
+};
+
+const config: Config = {
+  ...defaultConfig,
+  providers: [
+    ...defaultConfig.providers,
+    {
+      id: 'hosted',
+      name: 'Hosted API',
+      api: 'responses',
+      baseUrl: 'https://models.example.com/v1',
+      auth: 'bearer',
+      credential: 'session:hosted',
+    },
+  ],
+};
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  setHostsForTest({
+    self: { id: 'mac', name: 'ada-workstation-pro' },
+    hosts: [{ id: 'vm', name: 'vm-ada', state: 'connected', rttMs: 24 }],
+    config: {
+      defaultHost: '',
+      hosts: [{ name: 'vm-ada', workspace: '/home/ada', command: [] }],
+    },
+  });
+  mocked.offers = [offer];
+  style = document.createElement('style');
+  style.textContent = ['style.css', 'composer.css']
+    .map((file) => readFileSync(`${import.meta.dirname}/../src/${file}`, 'utf8'))
+    .join('\n');
+  document.head.append(style);
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  style.remove();
+  mocked.offers = [];
+  vi.unstubAllGlobals();
+});
+
+describe('Composer top toolbar controls', () => {
+  it('keeps accessibility labels, tooltips, and icon-collapse elements on every toolbar control', () => {
+    const pickOffer = vi.fn();
+
+    act(() =>
+      root.render(
+        <section className="composer">
+          <div className="composer-controls">
+            <button className="model-button" aria-label="Model">
+              <span className="model-button-content">
+                <span className="model-button-name">Claude Opus 4.6 (1M context)</span>
+                <small className="model-button-effort">xhigh</small>
+                <small className="model-button-window">1M</small>
+              </span>
+            </button>
+            <HostSegment thread={thread} config={config} />
+            <RoutePrivacyIndicator thread={thread} config={config} linked={false} />
+            <span className="composer-offer">
+              <ModelOfferPill offer={offer} picked={false} use={pickOffer} />
+            </span>
+          </div>
+        </section>,
+      ),
+    );
+
+    const composer = container.querySelector<HTMLElement>('.composer')!;
+    const controls = container.querySelector<HTMLElement>('.composer-controls')!;
+    const modelButton = container.querySelector<HTMLButtonElement>('.model-button')!;
+    const modelName = container.querySelector<HTMLElement>('.model-button-name')!;
+    const hostAnchor = container.querySelector<HTMLElement>('.host-menu-anchor')!;
+    const hostButton = container.querySelector<HTMLButtonElement>('button[aria-label="Host"]')!;
+    const hostName = container.querySelector<HTMLElement>('.host-button-name')!;
+    const hostGlyph = container.querySelector<SVGSVGElement>('.host-button-glyph')!;
+    const privacy = container.querySelector<HTMLElement>('.route-privacy-pill')!;
+    const privacyIcon = container.querySelector<SVGSVGElement>('.route-privacy-icon')!;
+    const privacyLabel = container.querySelector<HTMLElement>('.route-privacy-label')!;
+    const offerButton = container.querySelector<HTMLButtonElement>('.model-offer-pill')!;
+    const offerTitle = container.querySelector<HTMLElement>('.model-offer-title')!;
+
+    // Accessibility labels and tooltips survive icon-only narrow collapse.
+    expect(hostButton.getAttribute('aria-label')).toBe('Host');
+    expect(hostButton.title).toContain('ada-workstation-pro');
+    expect(hostGlyph.getAttribute('aria-hidden')).toBe('true');
+    expect(privacy.getAttribute('aria-label')).toBe('Hosted API · private');
+    expect(privacy.title).toContain('privately');
+    expect(privacyIcon.getAttribute('aria-hidden')).toBe('true');
+    expect(privacyLabel.textContent).toBe('Hosted API · private');
+    expect(offerButton.getAttribute('aria-label')).toBe('Free Kimi 3.1 Pro — Try it');
+    expect(offerButton.title).toBe('Free Kimi 3.1 Pro — Try it');
+    expect(offerTitle.textContent).toBe('Free Kimi 3.1 Pro');
+    expect(offerButton.textContent).toBe('Free Kimi 3.1 ProTry it');
+
+    // Offer button stays interactive.
+    act(() => offerButton.click());
+    expect(pickOffer).toHaveBeenCalledOnce();
+
+    // Base layout styles enforce single-row shrinking and ellipsis truncation, model first.
+    expect(getComputedStyle(composer).containerType || composer.style.containerType).toBeDefined();
+    expect(getComputedStyle(controls).minWidth).toBe('0px');
+    expect(getComputedStyle(modelButton).minWidth).toBe('0px');
+    expect(Number(getComputedStyle(modelButton).flexShrink)).toBeGreaterThan(
+      Number(getComputedStyle(hostAnchor).flexShrink),
+    );
+    for (const label of [modelName, hostName, privacyLabel, offerTitle]) {
+      const computed = getComputedStyle(label);
+      expect(computed.overflow).toBe('hidden');
+      expect(computed.textOverflow).toBe('ellipsis');
+      expect(computed.whiteSpace).toBe('nowrap');
+    }
+    expect(getComputedStyle(hostButton).whiteSpace).toBe('nowrap');
+  });
+
+  it('renders the trace-shared privacy pill with its accessible label and dot', () => {
+    mocked.offers = [{ ...offer, enabled: true }];
+    act(() =>
+      root.render(
+        <RoutePrivacyIndicator
+          thread={{ ...thread, privacyLocked: false }}
+          config={config}
+          linked={false}
+        />,
+      ),
+    );
+    const pill = container.querySelector<HTMLElement>('.route-privacy-pill')!;
+    expect(pill.dataset.privacy).toBe('shared');
+    expect(pill.getAttribute('aria-label')).toBe('Free · traces shared');
+    expect(pill.querySelector('.route-privacy-dot')).not.toBeNull();
+    expect(pill.querySelector('.route-privacy-icon')).toBeNull();
+    expect(pill.querySelector('.route-privacy-label')!.textContent).toBe('Free · traces shared');
+  });
+
+  it('clamps the open host menu horizontally inside the composer and viewport', () => {
+    act(() =>
+      root.render(
+        <section className="composer">
+          <div className="composer-controls">
+            <HostSegment thread={thread} config={config} />
+          </div>
+        </section>,
+      ),
+    );
+    const composer = container.querySelector<HTMLElement>('.composer')!;
+    const anchor = container.querySelector<HTMLElement>('.host-menu-anchor')!;
+    const hostButton = container.querySelector<HTMLButtonElement>('button[aria-label="Host"]')!;
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 760, configurable: true });
+    vi.spyOn(composer, 'getBoundingClientRect').mockReturnValue(new DOMRect(300, 600, 419, 100));
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(604, 610, 90, 22));
+    const protoRect = HTMLElement.prototype.getBoundingClientRect;
+    const menuSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains('host-menu')) return new DOMRect(604, 480, 220, 120);
+        if (this === composer) return new DOMRect(300, 600, 419, 100);
+        if (this === anchor) return new DOMRect(604, 610, 90, 22);
+        return protoRect.call(this);
+      });
+    try {
+      act(() => hostButton.click());
+      const menu = container.querySelector<HTMLElement>('.host-menu')!;
+      // Composer right edge is 719 -> inner right 709; 220px menu clamps to left 489 (-115px from anchor 604).
+      expect(menu.style.left).toBe('-115px');
+    } finally {
+      menuSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { value: originalWidth, configurable: true });
+    }
+  });
+
+  it('draws the remote server glyph for a linked host thread and the local laptop glyph for this machine', () => {
+    act(() => root.render(<HostSegment thread={thread} config={config} />));
+    const localGlyph = container.querySelector<SVGSVGElement>('.host-button-glyph')!;
+    expect(localGlyph.querySelectorAll('rect')).toHaveLength(1);
+
+    act(() => root.render(<HostSegment thread={{ ...thread, host: 'vm' }} config={config} />));
+    const remoteGlyph = container.querySelector<SVGSVGElement>('.host-button-glyph')!;
+    expect(remoteGlyph.querySelectorAll('rect')).toHaveLength(2);
+  });
+});

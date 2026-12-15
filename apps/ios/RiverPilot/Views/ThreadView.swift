@@ -8,7 +8,18 @@ struct ThreadView: View {
     let key: ThreadKey
     /// Single entry point for pairing an unpaired owning host; defaults to `model.pairHost`.
     var onPairHost: ((String, String?) -> Void)?
-    @State private var draft = ComposerDraft()
+    @State private var draft: ComposerDraft = {
+        #if DEBUG && targetEnvironment(simulator)
+            if CommandLine.arguments.contains("-dictation-media-draft") {
+                return ComposerDraft(text: "typed", attachments: [
+                    Attachment(path: "/fixtures/movie.mp4", name: "movie.mp4", mediaType: "video/mp4"),
+                    Attachment(path: "/fixtures/photo.png", name: "photo.png", mediaType: "image/png"),
+                ])
+            }
+        #endif
+        return ComposerDraft()
+    }()
+    @State private var voice = Dictation()
     @State private var attacher = ComposerAttacher()
     @State private var stopAction = ActionSubmission()
     @State private var atBottom = true
@@ -16,6 +27,7 @@ struct ThreadView: View {
     @State private var keeper = RowKeeper()
     @State private var userScrolling = false
     @State private var selectedWork: WorkSelection?
+    @State private var showingModelSheet = false
     @FocusState private var composerFocused: Bool
     /// The docked question's answers so far; a message typed in the box answers it too.
     @State private var dockedAnswers: [String: Answer] = [:]
@@ -169,6 +181,12 @@ struct ThreadView: View {
             .presentationDetents([.medium, .large])
             .presentationBackground(Theme.Palette.card)
         }
+        .sheet(isPresented: $showingModelSheet) {
+            if let thread {
+                ModelSheet(store: store, key: key, thread: thread)
+                    .presentationBackground(Theme.Palette.page)
+            }
+        }
         .onAppear {
             if !atBottom { store.setTranscriptAnchor(key, entryID: visibleEntryID) }
             store.ensureTranscript(key)
@@ -178,7 +196,11 @@ struct ThreadView: View {
             stopAction.reconcile(effectConfirmed: thread?.isRunning != true)
         }
         .onDisappear { store.releaseTranscript(key) }
+        .environment(voice)
         .environment(\.attachmentSource, AttachmentSource(store: store, host: key.host, cwd: thread?.cwd))
+        // Sheets can cover the controls without making the thread disappear.
+        .onChange(of: selectedWork != nil || showingModelSheet || attacher.pickingFiles || attacher.pickingPhotos) { voice.interrupt() }
+        .onChange(of: model.offeredLink != nil || model.showingOffline || model.showingAddComputer) { voice.interrupt() }
         .photosPicker(
             isPresented: $attacher.pickingPhotos,
             selection: $attacher.selectedPhotos,
@@ -221,7 +243,7 @@ struct ThreadView: View {
             if case .item(let item) = entry { return item.kind != .user || !queuedIds.contains(item.id) }
             return true
         })
-        let docked = dockedRequest(snapshot: snapshot, shown: entries)
+        let docked = Self.dockedRequest(threadID: key.thread, snapshot: snapshot, shown: entries)
         let byId = Self.workItems(entries, in: transcript.items)
         let working = thread.isRunning && docked == nil && !entries.contains { entry in
             if case .work(_, _, let running) = entry { return running }
@@ -441,8 +463,8 @@ struct ThreadView: View {
     /// above the message box, so it is never lost in the scroll. The
     /// snapshot lists every request that waits; the shown entries add one
     /// the snapshot does not carry yet.
-    private func dockedRequest(snapshot: Snapshot, shown: ArraySlice<TranscriptEntry>) -> Item? {
-        let waiting = snapshot.items.filter { $0.threadId == key.thread && $0.isPendingRequest }
+    private static func dockedRequest(threadID: String, snapshot: Snapshot, shown: ArraySlice<TranscriptEntry>) -> Item? {
+        let waiting = snapshot.items.filter { $0.threadId == threadID && $0.isPendingRequest }
         let loaded = shown.compactMap { entry -> Item? in
             if case .item(let item) = entry, item.isPendingRequest, !waiting.contains(where: { $0.id == item.id }) { return item }
             return nil
@@ -474,6 +496,14 @@ struct ThreadView: View {
     private func project(_ thread: RiverPilotThread) -> String? {
         guard let warp = thread.warp, let host else { return nil }
         return host.warps.first { $0.id == warp }?.name
+    }
+
+    private func canOfferModelPicker(host: HostState?, thread: RiverPilotThread) -> Bool {
+        host?.snapshot?.capabilities?.modelSettings == true && host?.hasFullRow(thread.id) == true
+    }
+
+    private func canChooseModel(host: HostState?, thread: RiverPilotThread) -> Bool {
+        host != nil && store.canSetModel(host: key.host, threadId: thread.id)
     }
 
     @ViewBuilder
@@ -567,18 +597,30 @@ struct ThreadView: View {
         composerFocused = false
     }
 
-    /// The message box: a glass capsule, Stop as a plain square while the
-    /// thread works, Send in ink once there is a draft. Send always joins the
-    /// running turn, as Enter does on the desktop. With a single question
-    /// docked, a message answers it.
+    /// The composer expands on focus or when there's a draft. The input takes
+    /// the full first row; the model picker and actions share the second.
+    /// Send joins a running turn or answers the single docked question.
     @ViewBuilder
     private func composer(host: HostState, thread: RiverPilotThread, docked: Item?) -> some View {
         let text = draft.trimmedText
-        let question = docked.flatMap { $0.kind == .question && ($0.request?.questions?.count ?? 0) == 1 ? $0.request?.questions?.first : nil }
+        let question = docked?.singleQuestion
         let canAttach = question == nil && host.snapshot?.capabilities?.attachments == true
         let hasContent = question == nil ? draft.hasSendableContent : !text.isEmpty
         let sendable = hasContent && !answering && !attacher.isBusy && (host.online || store.queuesSends(key))
         let session = draft.generation
+        // Only a single question redirects the message box. An approval can arrive mid-sentence.
+        let answerID = question == nil ? nil : docked?.id
+        let destination = Dictation.Destination(text: $draft.text(for: session)) {
+            [store, key, questionID = question?.id] in
+            guard let snapshot = store.host(key.host)?.snapshot else { return false }
+            let live = Self.dockedRequest(threadID: key.thread, snapshot: snapshot, shown: store.transcript(key).shown)
+            guard let current = live?.singleQuestion else { return answerID == nil }
+            return live?.id == answerID && current.id == questionID
+        }
+        let isExpanded = composerFocused || !text.isEmpty || (question == nil && !draft.attachments.isEmpty)
+        let showsModelButton = isExpanded && question == nil && canOfferModelPicker(host: host, thread: thread)
+        let cornerRadius: CGFloat = isExpanded ? 22 : 25
+
         VStack(alignment: .leading, spacing: 6) {
             ComposerAttachmentsStrip(
                 attachments: draft.attachments,
@@ -592,89 +634,227 @@ struct ThreadView: View {
                     .padding(.horizontal, 6)
                     .accessibilityIdentifier("attach-status")
             }
-            HStack(alignment: .bottom, spacing: 4) {
-                if canAttach {
-                    Menu {
-                        Button("Photo Library", systemImage: "photo.on.rectangle") {
-                            attacher.pickingPhotos = true
-                        }
-                        Button("Choose Files…", systemImage: "doc") {
-                            attacher.pickingFiles = true
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(host.online && !attacher.isBusy ? Color.primary : Theme.Palette.subtle)
-                            .frame(width: 40, height: 40)
-                            .contentShape(Circle())
-                    }
-                    .disabled(!host.online || attacher.isBusy)
-                    .accessibilityLabel("Attach")
-                    .accessibilityIdentifier("attach")
-                }
+            modelChangeFeedback(showPendingLine: !showsModelButton)
+            DictationBar(destination: destination, generation: session, requestID: answerID, expanded: isExpanded) {
                 TextField(
                     question == nil ? "Message…" : "Or answer in your own words…",
                     text: $draft.text(for: session),
                     axis: .vertical
                 )
-                .lineLimit(1...6)
-                .padding(.vertical, 8)
-                .padding(.leading, canAttach ? 2 : 12)
-                .frame(minHeight: 40)
+                .lineLimit(1...5)
+                .frame(maxWidth: .infinity, minHeight: isExpanded ? 24 : 40, alignment: .leading)
                 .focused($composerFocused)
                 .accessibilityIdentifier("composer")
                 .id(session)
-                if thread.isRunning {
-                    Button {
-                        guard let request = stopAction.begin() else { return }
-                        Task {
-                            do {
-                                try await store.performAction(host: key.host, .stop(threadId: key.thread))
-                            } catch {
-                                if stopAction.fail(request, error: error) { store.resync(host: key.host) }
-                            }
-                        }
-                    } label: {
-                        Group {
-                            if stopAction.feedback == .pending || stopAction.feedback == .unknown {
-                                ProgressView()
-                            } else {
-                                Image(systemName: "stop.fill").font(.system(size: 15, weight: .semibold))
-                            }
-                        }
-                        .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!stopAction.feedback.canSubmit)
-                    .accessibilityLabel(stopAction.feedback.title("Stop", pending: "Stopping"))
-                    .accessibilityHint(stopAction.feedback.help)
-                    .accessibilityIdentifier("stop")
+                .layoutValue(key: ComposerSlotKey.self, value: .input)
+
+                if canAttach {
+                    attachButton(host: host, expanded: isExpanded)
+                        .layoutValue(key: ComposerSlotKey.self, value: .attach)
                 }
+
+                if showsModelButton {
+                    modelButton(host: host, thread: thread)
+                        .layoutValue(key: ComposerSlotKey.self, value: .model)
+                }
+            } stop: {
+                if thread.isRunning { stopButton(expanded: isExpanded) }
+            } submit: {
+                sendButton(
+                    docked: docked,
+                    question: question,
+                    hasContent: hasContent,
+                    sendable: sendable,
+                    running: thread.isRunning,
+                    expanded: isExpanded
+                )
+            }
+            .id(key)
+            .riverPilotGlass(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: true)
+            .animation(.snappy(duration: 0.22), value: isExpanded)
+        }
+    }
+
+    private func attachButton(host: HostState, expanded: Bool) -> some View {
+        let size: CGFloat = expanded ? 36 : 40
+        return Menu {
+            Button("Photo Library", systemImage: "photo.on.rectangle") {
+                attacher.pickingPhotos = true
+            }
+            Button("Choose Files…", systemImage: "doc") {
+                attacher.pickingFiles = true
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(host.online && !attacher.isBusy ? Color.primary : Theme.Palette.subtle)
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+        }
+        .disabled(!host.online || attacher.isBusy)
+        .accessibilityLabel("Attach")
+        .accessibilityIdentifier("attach")
+    }
+
+    private func stopButton(expanded: Bool) -> some View {
+        let size: CGFloat = expanded ? 34 : 40
+        return Button {
+            guard let request = stopAction.begin() else { return }
+            Task {
+                do {
+                    try await store.performAction(host: key.host, .stop(threadId: key.thread))
+                } catch {
+                    if stopAction.fail(request, error: error) { store.resync(host: key.host) }
+                }
+            }
+        } label: {
+            Group {
+                if stopAction.feedback == .pending || stopAction.feedback == .unknown {
+                    ProgressView()
+                } else {
+                    Image(systemName: "stop.fill").font(.system(size: expanded ? 13 : 15, weight: .semibold))
+                }
+            }
+            .foregroundStyle(.primary)
+            .frame(width: size, height: size)
+            .background {
+                if expanded {
+                    Circle().fill(Theme.Palette.surface)
+                }
+            }
+            .overlay {
+                if expanded {
+                    Circle().stroke(Theme.Palette.border, lineWidth: 0.5)
+                }
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!stopAction.feedback.canSubmit)
+        .accessibilityLabel(stopAction.feedback.title("Stop", pending: "Stopping"))
+        .accessibilityHint(stopAction.feedback.help)
+        .accessibilityIdentifier("stop")
+    }
+
+    private func sendButton(
+        docked: Item?,
+        question: Question?,
+        hasContent: Bool,
+        sendable: Bool,
+        running: Bool,
+        expanded: Bool
+    ) -> some View {
+        let size: CGFloat = expanded ? 34 : 40
+        return Button {
+            if let docked, let question {
+                let current = draft.trimmedText
+                guard !current.isEmpty else { return }
+                answer(docked, question: question, text: current)
+                return
+            }
+            sendMessage()
+        } label: {
+            Image(systemName: "arrow.up")
+                .font(.system(size: expanded ? 15 : 16, weight: .bold))
+                .foregroundStyle(!hasContent ? Theme.Palette.subtle : Theme.Palette.page)
+                .frame(width: size, height: size)
+                .background(!hasContent ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!sendable)
+        .accessibilityIdentifier("send")
+        .accessibilityLabel(question == nil ? "Send" : "Answer")
+        .accessibilityHint(running ? "Joins the running turn" : "")
+    }
+
+    @ViewBuilder
+    private func modelButton(host: HostState, thread: RiverPilotThread) -> some View {
+        let changeState = store.modelChanges[key]
+        let isPending: Bool = {
+            switch changeState {
+            case .saving, .unconfirmed: true
+            case .refused, .none: false
+            }
+        }()
+        let label = ModelSelectionPresentation.label(
+            thread: thread,
+            changeState: changeState
+        )
+        let enabled = canChooseModel(host: host, thread: thread)
+
+        Button {
+            composerFocused = false
+            showingModelSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                if isPending {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(label)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(isPending || !enabled ? Theme.Palette.subtle : Theme.Palette.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+        .accessibilityHint("Choose model and reasoning effort")
+        .accessibilityIdentifier("composer-model")
+    }
+
+    @ViewBuilder
+    private func modelChangeFeedback(showPendingLine: Bool) -> some View {
+        switch store.modelChanges[key] {
+        case .saving where showPendingLine:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Saving…")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.Palette.muted)
+            }
+            .padding(.horizontal, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Saving…")
+            .accessibilityIdentifier("model-change-status")
+        case .unconfirmed where showPendingLine:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("Refreshing…")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.Palette.muted)
+            }
+            .padding(.horizontal, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Refreshing…")
+            .accessibilityIdentifier("model-change-status")
+        case .refused(_, let message):
+            HStack(spacing: 6) {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(Theme.Palette.error)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("model-change-error")
+                Spacer(minLength: 0)
                 Button {
-                    if let docked, let question {
-                        let current = draft.trimmedText
-                        guard !current.isEmpty else { return }
-                        answer(docked, question: question, text: current)
-                        return
-                    }
-                    sendMessage()
+                    store.clearModelChangeNotice(key)
                 } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(!hasContent ? Theme.Palette.subtle : Theme.Palette.page)
-                        .frame(width: 40, height: 40)
-                        .background(!hasContent ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
-                .disabled(!sendable)
-                .accessibilityIdentifier("send")
-                .accessibilityLabel(question == nil ? "Send" : "Answer")
-                .accessibilityHint(thread.isRunning ? "Joins the running turn" : "")
+                .accessibilityLabel("Dismiss model error")
+                .accessibilityIdentifier("dismiss-model-error")
             }
-            .padding(5)
-            .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)
+            .padding(.horizontal, 6)
+        default:
+            EmptyView()
         }
     }
 
@@ -695,6 +875,13 @@ struct ThreadView: View {
             }
             answering = false
         }
+    }
+}
+
+private extension Item {
+    var singleQuestion: Question? {
+        guard kind == .question, let questions = request?.questions, questions.count == 1 else { return nil }
+        return questions.first
     }
 }
 

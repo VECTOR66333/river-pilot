@@ -89,10 +89,12 @@ import {
   OPEN_WORKSPACE_VIEW,
   OPEN_WORKSPACE_DOCUMENT,
   OPEN_WORKSPACE_BROWSER,
+  CLOSE_WORKSPACE_BROWSER_TAG,
   OPEN_THREAD_PR,
   FILE_ALTERNATE_HOST,
   type WorkspaceDocumentRequest,
   type WorkspaceBrowserRequest,
+  type WorkspaceBrowserCloseTagRequest,
   type ThreadPrRequest,
   type FileAlternateHostUpdate,
   OPEN_MACHINE_FILE,
@@ -102,6 +104,7 @@ import {
   fileTab,
   getAlternateHost,
   isDocumentTab,
+  isEphemeralTab,
   isLocalAbsolutePath,
   isWindowsAbsolutePath,
   loadWorkspace,
@@ -109,6 +112,7 @@ import {
   openTab,
   persistableWorkspace,
   planOwnerId,
+  registerTaggedBrowserTab,
   rememberWorkspace,
   restorableTab,
   type WorkspaceState,
@@ -538,7 +542,7 @@ export function RecordPane({
    * the control that asked, which a confirmation of the move opens beside.
    */
   save(patch: ThreadPatch, from?: Element): Promise<unknown>;
-  /** Marks a delegated thread's work finished, which retires it; the window's own asks first for a persistent one. */
+  /** Asks before marking a delegated thread's work finished, which retires it. */
   finish(thread: Thread, from?: Element): Promise<unknown>;
   /** The devices agents act on now (`agentSimulatorDevices`), for the Simulator pane. */
   agentSimulators?: string;
@@ -1382,7 +1386,7 @@ export function RecordPane({
     );
   }, [threadKey, storageKey, workspace]);
   useEffect(() => {
-    const persistable = recentlyClosed.filter((tab) => tab.kind !== 'reader');
+    const persistable = recentlyClosed.filter((tab) => !isEphemeralTab(tab));
     if (persistable.length === 0) {
       if (localStorage.getItem(recentlyClosedKey) !== null) {
         localStorage.removeItem?.(recentlyClosedKey);
@@ -2044,11 +2048,26 @@ export function RecordPane({
     });
   };
   const openMachineFile = useEffectEvent(runOpenMachineFile);
-  const openBrowserUrl = useEffectEvent(({ url }: WorkspaceBrowserRequest) => {
-    if (!pages || !url) return;
+  const openBrowserUrl = useEffectEvent(({ url, ephemeralTag }: WorkspaceBrowserRequest) => {
+    if (!pages || !url) return false;
     reveal();
     const existing = workspace.tabs.find((item) => item.kind === 'browser' && item.url === url);
-    openWorkspaceTab(existing ?? browserTab(url));
+    if (existing) {
+      openWorkspaceTab(existing);
+      return true;
+    }
+    const created = browserTab(url, ephemeralTag);
+    if (ephemeralTag) registerTaggedBrowserTab(ephemeralTag, threadKey, created.id);
+    openWorkspaceTab(created);
+    return true;
+  });
+  const closeBrowserTag = useEffectEvent(({ ids, handled }: WorkspaceBrowserCloseTagRequest) => {
+    const present = ids.filter((id) =>
+      latestWorkspace.current.tabs.some((tab) => tab.kind === 'browser' && tab.id === id),
+    );
+    if (present.length === 0) return;
+    for (const id of present) handled.add(id);
+    change((state) => present.reduce((acc, id) => closeTab(acc, id), state));
   });
   /** Shows a chat link's PR in this thread's PRs tab; whether this pane can. */
   const openPr = useEffectEvent(({ url, threadId }: ThreadPrRequest) => {
@@ -2134,8 +2153,13 @@ export function RecordPane({
       openDocument((event as CustomEvent<WorkspaceDocumentRequest>).detail);
     const openOnMachine = (event: Event) =>
       openMachineFile((event as CustomEvent<MachineFileRequest>).detail);
-    const openBrowser = (event: Event) =>
-      openBrowserUrl((event as CustomEvent<WorkspaceBrowserRequest>).detail);
+    const openBrowser = (event: Event) => {
+      if (openBrowserUrl((event as CustomEvent<WorkspaceBrowserRequest>).detail)) {
+        event.preventDefault();
+      }
+    };
+    const closeBrowserByTag = (event: Event) =>
+      closeBrowserTag((event as CustomEvent<WorkspaceBrowserCloseTagRequest>).detail);
     // Taking the request tells the link not to open GitHub (`openThreadPr`).
     const openThreadPr = (event: Event) => {
       if (openPr((event as CustomEvent<ThreadPrRequest>).detail)) event.preventDefault();
@@ -2147,6 +2171,7 @@ export function RecordPane({
     window.addEventListener(OPEN_WORKSPACE_DOCUMENT, open);
     window.addEventListener(OPEN_MACHINE_FILE, openOnMachine);
     window.addEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
+    window.addEventListener(CLOSE_WORKSPACE_BROWSER_TAG, closeBrowserByTag);
     window.addEventListener(OPEN_THREAD_PR, openThreadPr);
     window.addEventListener(FILE_ALTERNATE_HOST, onAlternate);
     window.addEventListener(OPEN_READER_DOCUMENT, openReader);
@@ -2154,6 +2179,7 @@ export function RecordPane({
       window.removeEventListener(OPEN_WORKSPACE_DOCUMENT, open);
       window.removeEventListener(OPEN_MACHINE_FILE, openOnMachine);
       window.removeEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
+      window.removeEventListener(CLOSE_WORKSPACE_BROWSER_TAG, closeBrowserByTag);
       window.removeEventListener(OPEN_THREAD_PR, openThreadPr);
       window.removeEventListener(FILE_ALTERNATE_HOST, onAlternate);
       window.removeEventListener(OPEN_READER_DOCUMENT, openReader);
@@ -2297,6 +2323,35 @@ export function RecordPane({
       change((state) => ({ ...state, active: tab.id }));
     });
   });
+  /** Switches to the previous or next tab in `.workspace-header`, wrapping around and counting the leading chat tab in takeover mode. */
+  const stepTab = useEffectEvent((delta: -1 | 1, event: KeyboardEvent) => {
+    const onDestination = !!destination?.location.destination;
+    const open = orderedTabs.filter((tab) => !(tab.id in closingTabs));
+    if (takeover && showChat) {
+      if (open.length === 0) return;
+      const total = open.length + 1;
+      const activeIndex = !visible ? 0 : open.findIndex((tab) => tab.id === workspace.active) + 1;
+      const nextIndex = (activeIndex + delta + total) % total;
+      event.preventDefault();
+      if (nextIndex === 0) {
+        if (visible || onDestination) showChat();
+        return;
+      }
+      const target = open[nextIndex - 1];
+      if (!visible || onDestination) reveal();
+      change((state) => ({ ...state, active: target.id }));
+      return;
+    }
+    if (open.length === 0) return;
+    const index = open.findIndex((tab) => tab.id === workspace.active);
+    if (open.length === 1 && visible && !onDestination && index === 0) return;
+    const nextIndex =
+      index < 0 ? (delta > 0 ? 0 : open.length - 1) : (index + delta + open.length) % open.length;
+    const target = open[nextIndex];
+    event.preventDefault();
+    if (!visible || onDestination) reveal();
+    change((state) => ({ ...state, active: target.id }));
+  });
   useEffect(() => {
     const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
       // The menu names a view by its shortcut action and a file action by its own word.
@@ -2312,6 +2367,14 @@ export function RecordPane({
       const hit = resolve(config, event);
       if (hit?.action === 'go_to_tab' && hit.n >= 1) {
         goToTab(hit.n, event);
+        return;
+      }
+      if (hit?.action === 'previous_tab') {
+        stepTab(-1, event);
+        return;
+      }
+      if (hit?.action === 'next_tab') {
+        stepTab(1, event);
         return;
       }
       if (hit?.action === 'search_tabs') {
@@ -3149,6 +3212,7 @@ export function RecordPane({
               role="tablist"
               aria-label="Open editors"
               onKeyDown={(event) => {
+                if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
                 if (orderedTabs.length === 0) return;
                 event.preventDefault();

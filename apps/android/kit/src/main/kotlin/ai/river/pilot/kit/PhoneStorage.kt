@@ -169,6 +169,10 @@ internal class PhoneStorage(root: File, relay: String) {
                             status = thread.status,
                             unread = thread.unread,
                             compacting = thread.compacting,
+                            role = thread.role,
+                            delegation = thread.delegation,
+                            lastUsedAt = thread.lastUsedAt,
+                            sidebarPending = thread.sidebarPending,
                         )
                     }
 
@@ -205,7 +209,7 @@ internal class PhoneStorage(root: File, relay: String) {
                 .sortedWith(
                     compareBy<SidebarThread>(
                         { if (it.placement == Placement.Active) 0 else 1 },
-                        { it.position },
+                        { it.position ?: Int.MAX_VALUE },
                         { it.id },
                     )
                 )

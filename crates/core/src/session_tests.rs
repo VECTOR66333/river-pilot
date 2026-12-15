@@ -1841,6 +1841,7 @@ fn a_peer_that_predates_hub_local_order_is_never_asked_to_reorder() {
             warp: "w".into(),
             placement: crate::model::Placement::Active,
             before: None,
+            anchor: Default::default(),
         },
     ];
     for action in moves {
@@ -4714,6 +4715,25 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "shared_client should permit SetConfig sidebar.foldIdle: {sidebar_ok:?}"
     );
     assert!(!core.state.config.lock().sidebar.fold_idle);
+
+    let pr_links_ok = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"prLinks": {"defaultBrowser": true}}),
+            },
+        },
+        None,
+        shared_policy.clone(),
+        true,
+    )
+    .await;
+    assert!(
+        pr_links_ok.is_ok(),
+        "shared_client should permit SetConfig prLinks.defaultBrowser: {pr_links_ok:?}"
+    );
+    assert!(core.state.config.lock().pr_links.default_browser);
 
     for patch in [
         json!({"sharedDaemon": {"enabled": false}}),
@@ -8741,6 +8761,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 warp: move_pub_warp_id.0.clone(),
                 placement: crate::model::Placement::Active,
                 before: None,
+                anchor: Default::default(),
             },
         },
         None,

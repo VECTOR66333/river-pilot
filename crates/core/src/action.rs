@@ -129,6 +129,8 @@ pub enum Action {
         placement: Placement,
         #[schemars(transform = thread_ref)]
         before: Option<String>,
+        #[serde(default, skip_serializing_if = "crate::warps::WarpAnchor::is_member")]
+        anchor: crate::warps::WarpAnchor,
     },
     CreateWarp {
         name: String,
@@ -1295,11 +1297,13 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             warp,
             placement,
             before,
+            anchor,
         } => {
-            let threads = state
-                .store
-                .lock()
-                .reorder_warp(&warp, placement, before.as_deref())?;
+            let threads =
+                state
+                    .store
+                    .lock()
+                    .reorder_warp_at(&warp, placement, before.as_deref(), anchor)?;
             crate::warps::emit_threads(core, &threads)?;
             json!(threads)
         }

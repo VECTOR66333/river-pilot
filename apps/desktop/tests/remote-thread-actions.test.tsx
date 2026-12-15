@@ -206,6 +206,13 @@ it("retires a linked host's thread its replica calls unused, never closing it", 
   await vi.waitFor(() => expect(rowButton('Close Local')).not.toBeNull());
   expect(rowButton('Close Remote')).toBeNull();
   await act(async () => rowButton('Retire Remote')!.click());
+  const message = document.querySelector('.placement-confirm')!.textContent;
+  expect(message).toContain('permanently deleted');
+  expect(message).toContain('restore saved threads');
+  expect(sent('set_placement')).toEqual([]);
+  await act(async () =>
+    document.querySelector<HTMLButtonElement>('.placement-confirm .danger')!.click(),
+  );
   expect(sent('set_placement')).toEqual([
     { action: 'set_placement', id: 'Remote', placement: 'retired' },
   ]);

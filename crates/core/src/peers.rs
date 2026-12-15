@@ -1930,6 +1930,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::KILL_THREAD_AND_TOOLS,
     link::REPORT_ERROR,
     link::SIDEBAR_ORDER,
+    link::ROOT_WARP_MOVES,
     link::DISMISS_QUESTION,
     link::MEMORY,
     link::MEMORY_CONFIRM,

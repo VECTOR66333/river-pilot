@@ -68,6 +68,20 @@
     "numbered": true,
     "opens": true
   },
+  "previous_tab": {
+    "scope": "app",
+    "label": "Previous tab",
+    "keys": [],
+    "opens": false,
+    "repeats": true
+  },
+  "next_tab": {
+    "scope": "app",
+    "label": "Next tab",
+    "keys": [],
+    "opens": false,
+    "repeats": true
+  },
   "search_tabs": {
     "scope": "app",
     "label": "Search tabs",

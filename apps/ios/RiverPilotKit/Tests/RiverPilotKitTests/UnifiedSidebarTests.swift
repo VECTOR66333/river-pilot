@@ -208,8 +208,9 @@ struct UnifiedSidebarTests {
         for ordering in [ThreadGrouping.allHosts, macId] {
             let sections = ThreadGrouping.byWarp(hosts: [hub], orderingHost: ordering, placement: .active)
             #expect(sections.map(\.title) == ["Release", "Threads"])
-            #expect(sections[0].rows.map(\.thread.id) == ["parent-w", "child-loose"])
-            #expect(sections[1].rows.map(\.thread.id) == ["unrelated-loose"])
+            #expect(sections[0].rows.map(\.thread.id) == ["parent-w"])
+            #expect(sections[1].rows.map(\.thread.id) == ["child-loose", "unrelated-loose"])
+            #expect(SidebarFocus.families(sections[1].rows).count == 2)
         }
     }
 
@@ -257,7 +258,7 @@ struct UnifiedSidebarTests {
             snapshot: Snapshot(
                 threads: [
                     // Remote child waiting on the user under Mac's quiet warped parent.
-                    RiverPilotThread(id: "c-vm", title: "VM child waiting", position: 0, status: .waiting, warp: nil, parent: "p-mac"),
+                    RiverPilotThread(id: "c-vm", title: "VM child waiting", position: 0, status: .waiting, warp: "w1", parent: "p-mac"),
                     // Remote loose parent whose child lives on Mac.
                     RiverPilotThread(id: "p-vm", title: "VM loose parent", position: 1, warp: nil),
                     RiverPilotThread(id: "dup", title: "VM dup", position: 2, warp: "w1"),

@@ -379,6 +379,42 @@ fn web_links_open_in_a_browser_tab_until_their_own_file_says_the_default_browser
 }
 
 #[test]
+fn pr_links_open_in_the_prs_tab_until_their_own_file_says_the_default_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("pr-links.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+    let config = load(&path).unwrap();
+    assert!(!config.pr_links.default_browser);
+    assert_eq!(json!(config)["prLinks"]["defaultBrowser"], false);
+
+    let config = patch_file(&path, json!({"prLinks": {"defaultBrowser": true}})).unwrap();
+    assert!(config.pr_links.default_browser);
+    assert!(!config.web_links.default_browser);
+    assert_eq!(json!(config)["prLinks"]["defaultBrowser"], true);
+    assert!(load(&path).unwrap().pr_links.default_browser);
+    // Builds without the setting never read `pr-links.toml`, and still read
+    // `config.toml` and `web-links.toml` unchanged after a rollback.
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    assert!(!dir.path().join("web-links.toml").exists());
+    assert_eq!(
+        fs_err::read_to_string(&setting).unwrap(),
+        "defaultBrowser = true\n"
+    );
+
+    assert!(patch_file(&path, json!({"prLinks": {"defaultBrowser": "yes"}})).is_err());
+    assert!(load(&path).unwrap().pr_links.default_browser);
+    let config = patch_file(&path, json!({"prLinks": {"defaultBrowser": false}})).unwrap();
+    assert!(!config.pr_links.default_browser);
+    fs_err::write(&setting, "defaultBrowser = 1\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("pr-links.toml"), "{error}");
+}
+
+#[test]
 fn rich_html_briefs_default_off_and_live_in_their_own_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -1796,6 +1832,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("titleBar");
     file.as_table_mut().unwrap().remove("sidebar");
     file.as_table_mut().unwrap().remove("webLinks");
+    file.as_table_mut().unwrap().remove("prLinks");
     file.as_table_mut().unwrap().remove("briefs");
     file.as_table_mut().unwrap().remove("statusBar");
     file.as_table_mut().unwrap().remove("webSearch");

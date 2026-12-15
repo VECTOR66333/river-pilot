@@ -90,6 +90,8 @@ struct FixtureDecodingTests {
         #expect(snapshot.warps?.map(\.name) == ["River Pilot"])
         #expect(snapshot.capabilities?.questionBatches == true)
         #expect(snapshot.capabilities?.warpEdits == true, "the host lets the phone reorder and rename warps")
+        #expect(snapshot.capabilities?.models == true)
+        #expect(snapshot.capabilities?.modelSettings == true)
         #expect(snapshot.alerts[Fixtures.janitor] == 1)
         #expect(snapshot.queued.map(\.prompt) == ["Also add a settings screen."])
         let kinds = snapshot.items.map(\.kind)

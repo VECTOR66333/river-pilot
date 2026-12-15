@@ -305,6 +305,7 @@ private struct SentPictureThumbnailView: View {
     let attachment: Attachment
     @State private var thumb: UIImage?
     @State private var failed = false
+    @Environment(Dictation.self) private var voice: Dictation?
     @State private var opening: OpeningRemotePicture?
 
     private var shape: RoundedRectangle { Theme.shape(Theme.Radius.block) }
@@ -325,6 +326,7 @@ private struct SentPictureThumbnailView: View {
             if let image = displayImage {
                 let ratio = image.size.height > 0 ? min(max(image.size.width / image.size.height, 0.5), 2.5) : 1.33
                 Button {
+                    voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: image)
                 } label: {
                     Image(uiImage: image)
@@ -339,13 +341,18 @@ private struct SentPictureThumbnailView: View {
                 .accessibilityIdentifier("sent-picture")
             } else if failed || !canPreview {
                 Button {
+                    voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: nil)
                 } label: {
+                    // The fallback card's file gesture must not swallow the picture button's tap.
                     AttachmentFileCardView(attachment: attachment, source: nil, compact: false)
+                        .allowsHitTesting(false)
+                        .contentShape(shape)
                 }
                 .buttonStyle(.plain)
             } else {
                 Button {
+                    voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: nil)
                 } label: {
                     shape
@@ -401,6 +408,7 @@ private struct ComposerPictureTileView: View {
     let source: AttachmentSource
     let attachment: Attachment
     @State private var thumb: UIImage?
+    @Environment(Dictation.self) private var voice: Dictation?
     @State private var opening: OpeningRemotePicture?
 
     private var shape: RoundedRectangle { Theme.shape(Theme.Radius.block) }
@@ -420,6 +428,7 @@ private struct ComposerPictureTileView: View {
         Group {
             if let image = displayImage {
                 Button {
+                    voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: image)
                 } label: {
                     Image(uiImage: image)
@@ -433,6 +442,7 @@ private struct ComposerPictureTileView: View {
                 .accessibilityLabel(attachment.name)
             } else {
                 Button {
+                    voice?.interrupt()
                     opening = OpeningRemotePicture(source: source, attachment: attachment, preview: nil)
                 } label: {
                     shape
@@ -595,6 +605,7 @@ private struct SentVideoThumbnailView: View {
     let source: AttachmentSource
     let attachment: Attachment
     @State private var loaded: AttachmentPreviewCache.ShownFilePreview?
+    @Environment(Dictation.self) private var voice: Dictation?
     @State private var playing: PlayingVideoItem?
 
     private var shape: RoundedRectangle { Theme.shape(Theme.Radius.block) }
@@ -625,6 +636,7 @@ private struct SentVideoThumbnailView: View {
         }()
 
         Button {
+            voice?.interrupt()
             playing = PlayingVideoItem(source: source, attachment: attachment)
         } label: {
             ZStack {
@@ -688,6 +700,7 @@ private struct ComposerVideoTileView: View {
     let source: AttachmentSource
     let attachment: Attachment
     @State private var loaded: AttachmentPreviewCache.ShownFilePreview?
+    @Environment(Dictation.self) private var voice: Dictation?
     @State private var playing: PlayingVideoItem?
 
     private var shape: RoundedRectangle { Theme.shape(Theme.Radius.block) }
@@ -704,6 +717,7 @@ private struct ComposerVideoTileView: View {
         }()
 
         Button {
+            voice?.interrupt()
             playing = PlayingVideoItem(source: source, attachment: attachment)
         } label: {
             ZStack {
@@ -889,6 +903,7 @@ struct AttachmentFileCardView: View {
     let compact: Bool
     var onImageLoaded: ((UIImage) -> Void)? = nil
     @State private var loaded: AttachmentPreviewCache.ShownFilePreview?
+    @Environment(Dictation.self) private var voice: Dictation?
     @State private var openedSheet = false
 
     private var shape: RoundedRectangle { Theme.shape(Theme.Radius.block) }
@@ -942,6 +957,7 @@ struct AttachmentFileCardView: View {
         .contentShape(shape)
         .onTapGesture {
             if canOpen {
+                voice?.interrupt()
                 openedSheet = true
             }
         }

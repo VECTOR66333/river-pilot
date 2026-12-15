@@ -284,7 +284,11 @@ fn sidebar_order_fixture() -> Result<Value> {
         .into_iter()
         .map(|thread| thread.id)
         .collect();
-    Ok(json!({"host": SECOND_MAC, "sidebarThreads": sidebar, "expectedOrder": expected_order}))
+    // Before arrange writes new positions, desktop draws X, B, C, A, A-child:
+    // a child never sets the position of its parent or of the parent's warp.
+    Ok(
+        json!({"host": SECOND_MAC, "sidebarThreads": sidebar, "expectedOrder": [x, JANITOR, c, SHIP, REVIEW], "arrangedOrder": expected_order}),
+    )
 }
 
 fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
@@ -604,11 +608,12 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
         &json!({"kind":"status","threadId":SHIP,"status":"idle"}),
         true,
     );
-    let sidebar_events = json!([event(
+    let mut sidebar_events = json!([event(
         MAC,
         "river-pilot-event",
         sidebar.take().context("sidebar fixture updates")?
     )]);
+    normalize(&mut sidebar_events);
 
     Ok(vec![
         (

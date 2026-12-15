@@ -21,13 +21,27 @@ public struct RetryState: Codable, Hashable, Sendable {
     public var reason: String
 }
 
+public struct ThreadRole: Codable, Hashable, Sendable {
+    public var kind: String
+    public var author: String?
+}
+
 public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var title: String
     public var cwd: String
     public var model: String
+    /// The reasoning effort; empty for the host's default. A host without `modelSettings` sends none.
+    public var effort: String?
+    /// A context window from before `contextWindow`, in tokens; 0 for none.
+    public var window: Int64?
+    /// The context window the user chose, in tokens; absent for the model's default.
+    public var contextWindow: Int64?
     public var placement: Placement
-    public var position: Int
+    public var position: Int?
+    public var role: ThreadRole?
+    public var delegation: String?
+    public var sidebarPending: Bool?
     public var lastUsedAt: String?
     public var status: ThreadStatus
     public var unread: Bool
@@ -41,15 +55,20 @@ public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     public var setup: ThreadSetup?
 
     public init(
-        id: String, title: String, cwd: String = "", model: String = "", placement: Placement = .active,
-        position: Int = 0, lastUsedAt: String? = nil, status: ThreadStatus = .idle, unread: Bool = false,
-        warp: String? = nil, parent: String? = nil, compacting: Bool? = nil, runningTools: [String]? = nil,
-        waitingOnTools: Bool? = nil, retry: RetryState? = nil, delegate: Bool? = nil, setup: ThreadSetup? = nil
+        id: String, title: String, cwd: String = "", model: String = "", effort: String? = nil,
+        window: Int64? = nil, contextWindow: Int64? = nil,
+        placement: Placement = .active, position: Int? = 0, lastUsedAt: String? = nil,
+        status: ThreadStatus = .idle, unread: Bool = false, warp: String? = nil, parent: String? = nil,
+        compacting: Bool? = nil, runningTools: [String]? = nil, waitingOnTools: Bool? = nil,
+        retry: RetryState? = nil, delegate: Bool? = nil, setup: ThreadSetup? = nil
     ) {
         self.id = id
         self.title = title
         self.cwd = cwd
         self.model = model
+        self.effort = effort
+        self.window = window
+        self.contextWindow = contextWindow
         self.placement = placement
         self.position = position
         self.lastUsedAt = lastUsedAt
@@ -66,6 +85,17 @@ public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isRunning: Bool { status.isBusy }
+
+    /// The chosen context window in tokens, or `nil` for the model's default.
+    public var chosenWindow: Int64? {
+        if let contextWindow, contextWindow > 0 { return contextWindow }
+        if let window, window > 0 { return window }
+        return nil
+    }
+
+    /// Whether a harness turn is live (running or waiting on an answer or approval).
+    /// A thread waiting only on children (`delegating`) has ended its harness turn.
+    public var hasActiveTurn: Bool { status == .running || status == .waiting }
 }
 
 /// Workspace setup, or a fork's history copy, still in progress.
@@ -318,8 +348,14 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var commands: Bool?
     /// The host lets the phone reorder and rename warps (`move_warp`, `update_warp`).
     public var warpEdits: Bool?
+    /// The destination can anchor a warp at its first displayed root rather than its first stored member.
+    public var rootWarpMoves: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
+    /// The host serves `models`.
+    public var models: Bool?
+    /// A thread's row carries its effort and context window, and `models` each model's choices of both.
+    public var modelSettings: Bool?
     /// The host serves `save_attachment`.
     public var attachments: Bool?
     /// The host serves `read_attachment_preview`.
@@ -332,6 +368,208 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var directPair: Bool?
     /// The host re-issues `direct_pair` offers idempotently for an already-paired phone key.
     public var directPairRecoverable: Bool?
+
+    public init(
+        dashboard: Bool? = nil, questionBatches: Bool? = nil, questionDismiss: Bool? = nil,
+        sidebarOrder: Bool? = nil, sync: Bool? = nil, turns: Bool? = nil, commands: Bool? = nil,
+        warpEdits: Bool? = nil, rootWarpMoves: Bool? = nil, newThreads: Bool? = nil,
+        models: Bool? = nil, modelSettings: Bool? = nil,
+        attachments: Bool? = nil, attachmentPreviews: Bool? = nil, mediaSlices: Bool? = nil,
+        documents: Bool? = nil, directPair: Bool? = nil, directPairRecoverable: Bool? = nil
+    ) {
+        self.dashboard = dashboard
+        self.questionBatches = questionBatches
+        self.questionDismiss = questionDismiss
+        self.sidebarOrder = sidebarOrder
+        self.sync = sync
+        self.turns = turns
+        self.commands = commands
+        self.warpEdits = warpEdits
+        self.rootWarpMoves = rootWarpMoves
+        self.newThreads = newThreads
+        self.models = models
+        self.modelSettings = modelSettings
+        self.attachments = attachments
+        self.attachmentPreviews = attachmentPreviews
+        self.mediaSlices = mediaSlices
+        self.documents = documents
+        self.directPair = directPair
+        self.directPairRecoverable = directPairRecoverable
+    }
+}
+
+/// One model of the `models` result, with the choices the desktop's picker offers for it.
+public struct ModelOption: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var owner: String?
+    public var efforts: [String]?
+    /// The context windows it runs with, in tokens; the first is its default.
+    public var contextWindows: [Int64]?
+
+    public init(id: String, owner: String? = nil, efforts: [String]? = nil, contextWindows: [Int64]? = nil) {
+        self.id = id
+        self.owner = owner
+        self.efforts = efforts
+        self.contextWindows = contextWindows
+    }
+}
+
+/// A resolved model, reasoning effort, and context window selection.
+public struct ModelSettings: Codable, Hashable, Sendable {
+    public var model: String
+    public var effort: String
+    /// In tokens; `nil` for the model's default.
+    public var contextWindow: Int64?
+
+    public init(model: String, effort: String, contextWindow: Int64? = nil) {
+        self.model = model
+        self.effort = effort
+        self.contextWindow = contextWindow
+    }
+}
+
+/// The `models` result: the host's catalog and the defaults a thread with nothing chosen uses.
+public struct ModelList: Codable, Hashable, Sendable {
+    public var models: [ModelOption]
+    public var defaultModel: String
+    public var defaultEffort: String
+
+    /// The owners listed first, in the desktop's order; any other follows, by its name.
+    private static let ownerOrder = ["openai", "anthropic", "google"]
+
+    public init(models: [ModelOption], defaultModel: String = "", defaultEffort: String = "") {
+        self.models = models
+        self.defaultModel = defaultModel
+        self.defaultEffort = defaultEffort
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case models, defaultModel, defaultEffort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        models = try container.decodeIfPresent([ModelOption].self, forKey: .models) ?? []
+        defaultModel = try container.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort) ?? ""
+    }
+
+    /// The model, effort and context window `thread` runs with (or will run with next).
+    public func settings(for thread: RiverPilotThread) -> ModelSettings {
+        let model = thread.model.isEmpty ? defaultModel : thread.model
+        let rawEffort = (thread.effort ?? "").isEmpty ? defaultEffort : (thread.effort ?? "")
+        return ModelSettings(model: model, effort: effort(for: model, desired: rawEffort), contextWindow: thread.chosenWindow)
+    }
+
+    public func option(_ model: String) -> ModelOption? {
+        models.first { $0.id == model }
+    }
+
+    /// `desired` when `model` takes it (or when `model` takes no efforts or is unlisted),
+    /// else `high` if supported, else the highest effort `model` lists: the desktop's `modelEffort`.
+    public func effort(for model: String, desired: String) -> String {
+        guard let efforts = option(model)?.efforts, !efforts.isEmpty else { return desired }
+        if efforts.contains(desired) { return desired }
+        return efforts.contains("high") ? "high" : (efforts.last ?? desired)
+    }
+
+    /// `desired` when `model` runs with it, else `nil` for the model's default.
+    public func window(for model: String, desired: Int64?) -> Int64? {
+        guard let desired, option(model)?.contextWindows?.contains(desired) == true else { return nil }
+        return desired
+    }
+
+    /// The models a picker lists: `current` first, though the catalog may not hold it, then the
+    /// rest by provider in the desktop's order, each provider's as the host sorted them. `query`
+    /// keeps the models whose ID contains it, whatever the case.
+    public func listed(current: String, query: String = "") -> [ModelOption] {
+        func rank(_ option: ModelOption) -> Int {
+            option.owner.flatMap { Self.ownerOrder.firstIndex(of: $0) } ?? Self.ownerOrder.count
+        }
+        // Preserve each provider's host-sorted order via enumerated tie-breaker.
+        let rest = models
+            .filter { $0.id != current }
+            .enumerated()
+            .sorted { lhs, rhs in
+                let leftRank = rank(lhs.element)
+                let rightRank = rank(rhs.element)
+                if leftRank != rightRank { return leftRank < rightRank }
+                let leftOwner = lhs.element.owner ?? ""
+                let rightOwner = rhs.element.owner ?? ""
+                if leftOwner != rightOwner { return leftOwner < rightOwner }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        var all: [ModelOption] = []
+        if !current.isEmpty {
+            all.append(option(current) ?? ModelOption(id: current))
+        }
+        all.append(contentsOf: rest)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return all }
+        return all.filter { $0.id.localizedCaseInsensitiveContains(needle) }
+    }
+
+    /// A context window as the desktop and Android write it: `200K`, `1M`, `1.5M`.
+    public static func windowLabel(_ tokens: Int64) -> String {
+        if tokens >= 1_000_000 {
+            let tenths = tokens / 100_000
+            if tenths % 10 == 0 {
+                return "\(tenths / 10)M"
+            }
+            return "\(tenths / 10).\(tenths % 10)M"
+        }
+        return "\((tokens + 500) / 1_000)K"
+    }
+}
+
+/// Concise formatting for a thread's saved model selection and pending save feedback.
+public enum ModelSelectionPresentation {
+    /// Strips any leading provider path (e.g. `openai/gpt-6-astra` -> `gpt-6-astra`),
+    /// falls back to `fallback` when blank, and appends explicit effort and context window.
+    public static func shortLabel(
+        model: String,
+        effort: String?,
+        contextWindow: Int64?,
+        fallback: String = "Model"
+    ) -> String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterSlash = trimmed.lastIndex(of: "/").map { String(trimmed[trimmed.index(after: $0)...]) } ?? trimmed
+        let shortModel = afterSlash.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = shortModel.isEmpty ? (trimmed.isEmpty ? fallback : trimmed) : shortModel
+        var parts = [name]
+        if let effort = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !effort.isEmpty {
+            parts.append(effort)
+        }
+        if let contextWindow, contextWindow > 0 {
+            parts.append(ModelList.windowLabel(contextWindow))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The label shown on the thread's composer model control:
+    /// `"Saving…"` while a `set_model` change is awaiting owner confirmation,
+    /// `"Refreshing…"` while checking after a dropped connection,
+    /// otherwise the thread's saved model, effort, and context window.
+    public static func label(
+        thread: RiverPilotThread,
+        changeState: ModelChangeState? = nil,
+        fallback: String = "Model"
+    ) -> String {
+        switch changeState {
+        case .saving:
+            return "Saving…"
+        case .unconfirmed:
+            return "Refreshing…"
+        case .refused, .none:
+            return shortLabel(
+                model: thread.model,
+                effort: thread.effort,
+                contextWindow: thread.chosenWindow,
+                fallback: fallback
+            )
+        }
+    }
 }
 
 /// The `snapshot` result: everything the thread list needs, plus the control
@@ -467,6 +705,8 @@ public enum Action: Sendable, Equatable {
     case resumeAll
     case approve(threadId: String, request: String, allow: Bool)
     case setUnread(threadId: String, unread: Bool)
+    /// `contextWindow` in tokens; `nil` for the model's default.
+    case setModel(threadId: String, model: String, effort: String, contextWindow: Int64?)
     case cancelTool(threadId: String, call: String)
     case killThread(threadId: String)
     /// Puts `warp` before `before` among the warps of `placement`; `nil` puts it last.
@@ -504,12 +744,23 @@ public enum Action: Sendable, Equatable {
             return ["action": "approve", "id": .string(threadId), "request": .string(request), "allow": .bool(allow), "answers": [:]]
         case .setUnread(let threadId, let unread):
             return ["action": "set_unread", "id": .string(threadId), "unread": .bool(unread)]
+        case .setModel(let threadId, let model, let effort, let contextWindow):
+            return [
+                "action": "set_model",
+                "id": .string(threadId),
+                "model": .string(model),
+                "effort": .string(effort),
+                "contextWindow": contextWindow.map { .number(Double($0)) } ?? .null,
+            ]
         case .cancelTool(let threadId, let call):
             return ["action": "cancel_tool", "id": .string(threadId), "call": .string(call)]
         case .killThread(let threadId):
             return ["action": "kill_thread", "id": .string(threadId)]
         case .moveWarp(let warp, let placement, let before):
-            return ["action": "move_warp", "warp": .string(warp), "placement": .string(placement.rawValue), "before": before.map(JSONValue.string) ?? .null]
+            return [
+                "action": "move_warp", "warp": .string(warp), "placement": .string(placement.rawValue),
+                "before": before.map(JSONValue.string) ?? .null, "anchor": "root",
+            ]
         case .renameWarp(let warp, let name):
             return ["action": "update_warp", "warp": .string(warp), "name": .string(name)]
         }

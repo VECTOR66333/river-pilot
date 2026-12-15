@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { browserCall } from './BrowserPage';
 import { copyText } from './clipboard';
 import { isEditableTarget } from './contextMenuGuard';
 import { fileReference } from './fileReference';
@@ -7,15 +8,22 @@ import { ownerSupports } from './HostChip';
 import { fileArgs, hostsSnapshot } from './hosts';
 import { externalBrowserClickLabel, isExternalBrowserClick, isMac } from './keys';
 import { openExternalUrl, openWebUrl, safeWebUrl } from './openLink';
+import { wholePullRequestUrl } from './prPreviews';
 import { report } from './report';
 import { showToast } from './Toast';
 import {
+  CLOSE_WORKSPACE_BROWSER_TAG,
+  drainStaleEphemeralBrowserTabIds,
   isLocalAbsolutePath,
   isWindowsAbsolutePath,
   OPEN_FILE_FINDER,
   OPEN_WORKSPACE_BROWSER,
+  openThreadPr,
+  revokeAllTaggedBrowserTabs,
+  revokeTaggedBrowserTabs,
   supportsInternalBrowser,
   type FileFinderRequest,
+  type WorkspaceBrowserCloseTagRequest,
   type WorkspaceBrowserRequest,
 } from './workspace';
 
@@ -68,21 +76,82 @@ export async function resolveRemoteFileUrl(
 
 export { externalBrowserClickLabel, isExternalBrowserClick };
 
-/** Dispatches an internal browser tab open on macOS, falling back to the OS default browser. */
-export function dispatchBrowserTab(url: string, threadId?: string) {
+/**
+ * Dispatches an internal browser tab open on macOS, falling back to the OS default browser.
+ * Returns whether a mounted workspace listener accepted the internal tab request (or the
+ * external browser fallback was invoked).
+ */
+export function tryDispatchBrowserTab(
+  url: string,
+  threadId?: string,
+  ephemeralTag?: string,
+): boolean {
   const safe = safeWebUrl(url);
   if (!safe) {
     void openWebUrl(url).catch((error: unknown) => void report(error, threadId));
-    return;
+    return true;
   }
   if (supportsInternalBrowser()) {
+    const event = new CustomEvent(OPEN_WORKSPACE_BROWSER, {
+      cancelable: true,
+      detail: {
+        url: safe,
+        threadId,
+        ...(ephemeralTag ? { ephemeralTag } : {}),
+      } satisfies WorkspaceBrowserRequest,
+    });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  void openExternalUrl(safe).catch((error: unknown) => void report(error, threadId));
+  return true;
+}
+
+/** Dispatches an internal browser tab open on macOS, falling back to the OS default browser. */
+export function dispatchBrowserTab(url: string, threadId?: string, ephemeralTag?: string): void {
+  tryDispatchBrowserTab(url, threadId, ephemeralTag);
+}
+
+/**
+ * Closes every browser tab newly created with `tag` across all threads — scrubbing
+ * persisted workspaces, updating any mounted RecordPane, and closing inactive
+ * native browser pages directly.
+ */
+export function closeTaggedBrowserTabs(tag: string) {
+  const ids = revokeTaggedBrowserTabs(tag);
+  if (ids.length === 0) return;
+  const handled = new Set<string>();
+  if (typeof window !== 'undefined') {
     window.dispatchEvent(
-      new CustomEvent(OPEN_WORKSPACE_BROWSER, {
-        detail: { url: safe, threadId } satisfies WorkspaceBrowserRequest,
+      new CustomEvent(CLOSE_WORKSPACE_BROWSER_TAG, {
+        detail: { tag, ids, handled } satisfies WorkspaceBrowserCloseTagRequest,
       }),
     );
-  } else {
-    void openExternalUrl(safe).catch((error: unknown) => void report(error, threadId));
+  }
+  for (const id of ids) {
+    if (!handled.has(id)) {
+      void Promise.resolve(browserCall('browser_close', id)).catch(() => undefined);
+    }
+  }
+}
+
+/** Closes every mode-owned ephemeral native browser page before a window reload. */
+export async function closeAllTaggedBrowserTabs(): Promise<void> {
+  const ids = revokeAllTaggedBrowserTabs();
+  if (ids.length === 0) return;
+  await Promise.allSettled(
+    ids.map((id) => Promise.resolve(browserCall('browser_close', id)).catch(() => undefined)),
+  );
+}
+
+/** Closes any orphaned mode-owned native browser pages left over from a previous window load. */
+export function reconcileStaleTaggedBrowserTabs(): void {
+  const ids = drainStaleEphemeralBrowserTabIds();
+  for (const id of ids) {
+    // Use MAX_SAFE_INTEGER so a post-reload close always beats any pre-reload host turn counter.
+    void Promise.resolve(invoke('browser_close', { id, turn: Number.MAX_SAFE_INTEGER })).catch(
+      () => undefined,
+    );
   }
 }
 
@@ -105,6 +174,27 @@ export function openWebPage(url: string, threadId: string | undefined, defaultBr
   if (defaultBrowser) {
     void openInDefaultBrowser(url).catch((error: unknown) => void report(error, threadId));
   } else dispatchBrowserTab(url, threadId);
+}
+
+/**
+ * Opens a plain click on a pull request link in its thread's PRs tab (`openThreadPr`), unless
+ * Settings sends pull requests to the default browser (`prLinks.defaultBrowser` in
+ * `pr-links.toml`); whether it did. A link that is not a whole pull request, a modifier click, or
+ * a PRs tab that does not take it is the caller's to open as any other link.
+ */
+export function openPullRequestClick(
+  href: string,
+  threadId: string | undefined,
+  event: Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'altKey'>,
+  defaultBrowser: boolean,
+): boolean {
+  const url = wholePullRequestUrl(href);
+  if (!url || isExternalBrowserClick(event)) return false;
+  if (defaultBrowser) {
+    void openInDefaultBrowser(url).catch((error: unknown) => void report(error, threadId));
+    return true;
+  }
+  return !!threadId && openThreadPr({ url, threadId });
 }
 
 export async function copyLinkUrl(url: string, anchor?: HTMLElement | null) {

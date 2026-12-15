@@ -9,9 +9,9 @@ import {
   ThreadTitles,
   ToolFiles,
 } from './hooks';
-import { isExternalBrowserClick } from './keys';
+import { KeyConfig } from './keys';
+import { openPullRequestClick } from './linkActions';
 import { openWebUrl } from './openLink';
-import { wholePullRequestUrl } from './prPreviews';
 import { ImagePreview } from './ImagePreview';
 import { InlineDiff } from './InlineDiff';
 import { FileLink, Markdown } from './Markdown';
@@ -21,7 +21,6 @@ import stripAnsi from 'strip-ansi';
 import { parse, Allow } from 'partial-json';
 import type { Item } from './types';
 import { followThreadReference } from './ThreadReference';
-import { openThreadPr } from './workspace';
 
 type Tool = NonNullable<Item['tool']>;
 
@@ -740,6 +739,7 @@ function PrToolLine({
   const [open, setOpen] = useState(false);
   const [error, setError] = useState('');
   const thread = useContext(FileThread);
+  const prDefaultBrowser = useContext(KeyConfig).prLinks?.defaultBrowser === true;
   const bodyId = useId();
   const { verb } = subject(tool, item.state);
   const check = tool.name === 'pr_check_log' ? str(args(tool).check) : '';
@@ -775,12 +775,7 @@ function PrToolLine({
               event.preventDefault();
               event.stopPropagation();
               setError('');
-              const whole = wholePullRequestUrl(url);
-              if (
-                !isExternalBrowserClick(event) &&
-                whole &&
-                openThreadPr({ url: whole, threadId: thread ?? item.threadId })
-              )
+              if (openPullRequestClick(url, thread ?? item.threadId, event, prDefaultBrowser))
                 return;
               void openWebUrl(url).catch((error: unknown) =>
                 setError(`Could not open ${name}: ${String(error)}`),

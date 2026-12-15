@@ -56,6 +56,14 @@ docked, a message answers it. Stop sits in the message box while a turn runs.
 A launch shows each desktop's list as its last snapshot showed it, before it
 connects, and a thread opened before shows its cached turns.
 
+If your phone supports on-device speech recognition for your language, tap
+the microphone in a thread and speak when the red dot appears. Tap the
+checkmark to finish dictation and add the words to your draft, or the cross
+to cancel. You can also hold the microphone and release to finish, or slide
+toward the text to cancel. Audio stays on your phone. Review the text and tap
+**Send** or **Answer** when ready. **Stop** still stops the running turn,
+even while you dictate.
+
 ## Install
 
 TestFlight is the release channel. After the Apple setup below, each dispatch

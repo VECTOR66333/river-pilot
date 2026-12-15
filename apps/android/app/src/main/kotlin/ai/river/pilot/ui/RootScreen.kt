@@ -126,7 +126,10 @@ private fun PairedShell(model: AppModel) {
     var composing by rememberSaveable { mutableStateOf(false) }
     var questions by rememberSaveable { mutableStateOf(false) }
     // Keep search index and fleet data warm across thread/settings pushes so Back has zero flash.
-    val fleet = remember(hosts) { ThreadTriage.fleet(hosts, includeBacklog = true) }
+    val preferred = model.unifiedOrderingHost(hosts)
+    val fleet = remember(hosts, model.orderingHost, preferred) {
+        ThreadTriage.fleet(hosts, includeBacklog = true, orderingHost = model.orderingHost, preferredOrderingHost = preferred)
+    }
     val waitingCount = remember(fleet) { fleet.count { it.mark == ThreadMark.Waiting } }
     var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
 

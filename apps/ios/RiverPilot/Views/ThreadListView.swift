@@ -67,14 +67,16 @@ struct ThreadListView: View {
                         Button("Dismiss", systemImage: "xmark") { model.clearStopAllNotice() }.labelStyle(.iconOnly).font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.subtle).buttonStyle(.plain)
                     }.padding(.vertical, 4).accessibilityIdentifier("stop-resume-notice")
                 }
-                if let chief, let thread = Fleet.threads(hosts: store.hosts).first(where: { $0.key == chief }) {
+                if let chief, let thread = Fleet.ownedThreads(hosts: store.hosts).first(where: { $0.key == chief }) {
                     ChiefCard(chief: thread, waiting: NeedsYou.count(model: model)) { model.push(.thread(chief)) }
                         .padding(.horizontal, -4)
                         .padding(.bottom, 14)
                 }
                 // The card and the switch span the list's width, past the header's text inset.
-                FocusSwitch(focus: $focus, needsYou: needs)
-                    .padding(.horizontal, -4)
+                if placement == .active {
+                    FocusSwitch(focus: $focus, needsYou: needs)
+                        .padding(.horizontal, -4)
+                }
             }
             .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
             .listRowBackground(Color.clear)
@@ -86,8 +88,8 @@ struct ThreadListView: View {
             }
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
                 let arranged = SidebarFocus.arrange(
-                    families[index], focus: focus, unfolded: unfolded.contains(section.id), settledBefore: settled,
-                    foldsIdle: model.foldIdleThreads)
+                    families[index], focus: placement == .active ? focus : .all, unfolded: unfolded.contains(section.id), settledBefore: settled,
+                    foldsIdle: placement == .active && model.foldIdleThreads)
                 if focus == .all || !arranged.shown.isEmpty {
                     let refolds = model.foldIdleThreads && unfolded.contains(section.id) && arranged.quiet > SidebarFocus.foldAfter
                     Section {

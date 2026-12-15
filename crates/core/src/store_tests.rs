@@ -4873,6 +4873,167 @@ fn a_warp_survives_other_placements_and_failed_membership_changes() -> Result<()
 }
 
 #[test]
+fn moving_a_warp_past_a_loose_child_needs_a_root_anchor() -> Result<()> {
+    use crate::warps::WarpAnchor;
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let b = store.create_warp("B")?;
+    let a = store.create_warp("A")?;
+    let mut rows = Vec::new();
+    for title in ["child", "B", "A", "P"] {
+        let id = create(&mut store, root.path())?;
+        let mut row = store.thread(&id)?;
+        row.title = title.into();
+        row.position = rows.len() as i64;
+        rows.push(row);
+    }
+    rows[0].parent = Some(rows[3].id.clone());
+    rows[1].warp = Some(b.id.clone());
+    rows[2].warp = Some(a.id);
+    // Dropping B below A means inserting it before the loose family P.
+    for (anchor, expected) in [
+        (WarpAnchor::Member, ["P", "child", "A", "B"]),
+        (WarpAnchor::Root, ["A", "B", "P", "child"]),
+    ] {
+        for row in &rows {
+            store.save_thread(row)?;
+        }
+        store.reorder_warp_at(&b.id, Placement::Active, Some(&rows[3].id), anchor)?;
+        let saved = store.threads()?;
+        assert_eq!(
+            saved.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn warp_drop_uses_the_displayed_roots_even_when_a_replica_child_arrived_first() -> Result<()> {
+    use crate::warps::WarpAnchor;
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let a = store.create_warp("A")?;
+    let b = store.create_warp("B")?;
+    let c = store.create_warp("C")?;
+    for (position, (title, warp)) in [("child", &b), ("C", &c), ("B", &b), ("A", &a)]
+        .into_iter()
+        .enumerate()
+    {
+        let id = create(&mut store, root.path())?;
+        let mut thread = store.thread(&id)?;
+        thread.title = title.into();
+        thread.warp = Some(warp.id.clone());
+        thread.position = position as i64;
+        store.save_thread(&thread)?;
+    }
+    let mut threads = store.threads()?;
+    let target = threads[2].id.clone();
+    threads[0].parent = Some(target.clone());
+    store.save_thread(&threads[0])?;
+    store.reorder_warp_at(&a.id, Placement::Active, Some(&target), WarpAnchor::Root)?;
+    let rows = store.threads()?;
+    assert_eq!(
+        rows.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["C", "A", "B", "child"]
+    );
+    assert!(
+        store
+            .reorder_warp_at(&a.id, Placement::Active, Some(&target), WarpAnchor::Root)?
+            .is_empty()
+    );
+
+    // A root that still names a parent in another warp is an exact drop target.
+    // Keep the link, but don't pull it back across the inserted warp.
+    let mut separate = store.thread(&target)?;
+    separate.parent = Some(threads[1].id.clone());
+    store.save_thread(&separate)?;
+    store.reorder_warp_at(&a.id, Placement::Active, None, WarpAnchor::Root)?;
+    store.reorder_warp_at(&a.id, Placement::Active, Some(&target), WarpAnchor::Root)?;
+    let rows = store.threads()?;
+    assert_eq!(
+        rows.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["C", "A", "B", "child"]
+    );
+    assert_eq!(rows[2].parent, separate.parent);
+
+    // A finished child of an active thread does not anchor its warp in Backlog.
+    let parent = create(&mut store, root.path())?;
+    let mut active = store.thread(&parent)?;
+    active.warp = Some(b.id.clone());
+    store.save_thread(&active)?;
+    threads[0].parent = Some(parent);
+    threads[0].delegation = Some(Delegation::Finished);
+    threads[1].warp = None;
+    for thread in &mut threads {
+        thread.placement = Placement::Backlog;
+        store.save_thread(thread)?;
+    }
+    store.reorder_warp_at(&a.id, Placement::Backlog, Some(&target), WarpAnchor::Root)?;
+    let rows = store.threads()?;
+    let shown: Vec<_> = rows
+        .iter()
+        .filter(|t| t.placement == Placement::Backlog && t.parent.is_none())
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(shown, ["C", "A", "B"]);
+    Ok(())
+}
+
+#[test]
+fn moving_another_warp_keeps_reviewer_and_delegated_siblings_in_order() -> Result<()> {
+    use crate::{model::Role, warps::WarpAnchor};
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let family = store.create_warp("Family")?;
+    let moving = store.create_warp("Moving")?;
+    for _ in 0..4 {
+        create(&mut store, root.path())?;
+    }
+    let mut rows = store.threads()?;
+    let author = rows[2].id.clone();
+    rows[0].role = Some(Role::Reviewer {
+        author: author.clone(),
+    });
+    rows[1].parent = Some(author.clone());
+    for (row, (title, warp)) in rows.iter_mut().zip([
+        ("reviewer", &family),
+        ("child", &family),
+        ("author", &family),
+        ("moving", &moving),
+    ]) {
+        row.title = title.into();
+        row.warp = Some(warp.id.clone());
+        store.save_thread(row)?;
+    }
+    store.reorder_warp_at(
+        &moving.id,
+        Placement::Active,
+        Some(&author),
+        WarpAnchor::Root,
+    )?;
+    let mut rows = store.threads()?;
+    assert_eq!(
+        rows.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["moving", "author", "reviewer", "child"]
+    );
+    // The reviewer is also the author's parent. As on desktop, break the
+    // cycle by ignoring the reviewer link, not the delegation.
+    rows[1].parent = Some(rows[2].id.clone());
+    store.save_thread(&rows[1])?;
+    store.reorder_warp_at(&moving.id, Placement::Active, None, WarpAnchor::Root)?;
+    let rows = store.threads()?;
+    assert_eq!(
+        rows.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        ["reviewer", "author", "child", "moving"]
+    );
+    Ok(())
+}
+
+#[test]
 fn dragging_a_warp_preserves_families_membership_and_other_placements() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;

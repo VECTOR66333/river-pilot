@@ -171,7 +171,7 @@ struct TabDock: View {
 enum NeedsYou {
     @MainActor
     static func count(model: AppModel) -> Int {
-        Fleet.threads(hosts: model.store.hosts).filter { $0.state == .needsYou }.count
+        Fleet.ownedThreads(hosts: model.store.hosts).filter { $0.state == .needsYou }.count
     }
 }
 

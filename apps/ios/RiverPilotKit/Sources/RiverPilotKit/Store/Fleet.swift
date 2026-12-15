@@ -103,9 +103,8 @@ public enum Fleet {
 
     /// Every thread each host owns, counted once, by its owner: the active
     /// list, and a backlog thread only while something in it waits on the
-    /// user. `backlog` adds every backlog thread, for search. The order is
-    /// the hosts', then each desktop's sidebar order.
-    public static func threads(hosts: [HostState], backlog: Bool = false) -> [FleetThread] {
+    /// user. `backlog` adds every backlog thread, for search.
+    public static func ownedThreads(hosts: [HostState], backlog: Bool = false) -> [FleetThread] {
         hosts.sorted { $0.id < $1.id }.flatMap { host -> [FleetThread] in
             guard let snapshot = host.snapshot else { return [] }
             let own =
@@ -120,7 +119,7 @@ public enum Fleet {
             for thread in own where thread.status.isBusy {
                 if let parent = thread.parent { running[parent, default: 0] += 1 }
             }
-            return own.sorted(by: sidebarOrder).compactMap { thread in
+            return own.compactMap { thread in
                 let waiting = (requests[thread.id] ?? []).sorted { ($0.at ?? "") < ($1.at ?? "") }
                 let alerts = snapshot.alerts[thread.id] ?? 0
                 switch thread.placement {
@@ -137,10 +136,21 @@ public enum Fleet {
         }
     }
 
-    private static func sidebarOrder(_ lhs: RiverPilotThread, _ rhs: RiverPilotThread) -> Bool {
-        if lhs.placement != rhs.placement { return lhs.placement == .active }
-        if lhs.position != rhs.position { return lhs.position < rhs.position }
-        return lhs.id < rhs.id
+    /// Apply the sidebar order only for lists, not for lookups or counts.
+    public static func threads(
+        hosts: [HostState], backlog: Bool = false, orderingHost: String? = nil, preferredOrderingHost: String? = nil
+    ) -> [FleetThread] {
+        let owned = ownedThreads(hosts: hosts, backlog: backlog)
+        // Unlinked computers still appear in search. Append them in unified sidebar order.
+        var order: [ThreadKey: Int] = [:]
+        func append(_ display: String?) {
+            for section in ThreadGrouping.byWarp(hosts: hosts, orderingHost: display, preferredOrderingHost: preferredOrderingHost) {
+                for row in section.rows where order[row.key] == nil { order[row.key] = order.count }
+            }
+        }
+        append(orderingHost)
+        if !ThreadGrouping.isAllHosts(orderingHost), owned.contains(where: { order[$0.key] == nil }) { append(nil) }
+        return owned.sorted { (order[$0.key] ?? .max) < (order[$1.key] ?? .max) }
     }
 }
 

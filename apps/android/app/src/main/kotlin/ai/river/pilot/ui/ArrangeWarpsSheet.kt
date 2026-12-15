@@ -67,6 +67,7 @@ internal fun ArrangeWarpsSheet(
         refresh = { model.store.resync(hostId) },
         onClose = onClose,
         snapshotGeneration = host?.syncGeneration ?: 0,
+        canReorder = host?.canMoveWarps == true,
     )
 }
 
@@ -80,6 +81,7 @@ internal fun ArrangeWarpsForm(
     refresh: () -> Unit,
     onClose: () -> Unit,
     snapshotGeneration: Int = 0,
+    canReorder: Boolean = true,
 ) {
     val sourceWarps = remember(sections) { sections.filter { it.warpId != null } }
     val sourceOrder = remember(sourceWarps) { sourceWarps.map { requireNotNull(it.warpId) } }
@@ -131,8 +133,9 @@ internal fun ArrangeWarpsForm(
             }
         }
     }
+    val movable = canReorder && online && !busy && warps.size > 1
     fun move(id: String, target: Int) {
-        if (busy || !online) return
+        if (busy || !online || !canReorder) return
         val currentIds = warps.map { requireNotNull(it.warpId) }
         val from = currentIds.indexOf(id)
         if (from < 0 || from == target || target !in currentIds.indices) return
@@ -227,7 +230,7 @@ internal fun ArrangeWarpsForm(
             var draggingId by remember { mutableStateOf<String?>(null) }
             var dragPointerY by remember { mutableFloatStateOf(0f) }
             val currentWarps by rememberUpdatedState(warps)
-            val currentMovable by rememberUpdatedState(online && !busy && warps.size > 1)
+            val currentMovable by rememberUpdatedState(movable)
             val currentMove by rememberUpdatedState(::move)
             // Continuously auto-scroll while the pointer stays in the edge zone, and cancel
             // automatically as soon as draggingId clears on release or cancellation.
@@ -363,7 +366,8 @@ internal fun ArrangeWarpsForm(
                         isDragging = isDragging,
                         onHandlePositioned = { coords -> handleCoords[id] = coords },
                         editable = !busy,
-                        movable = online && !busy && warps.size > 1,
+                        movable = movable,
+                        canReorder = canReorder,
                         onSaveName = { saveSingle(id) },
                         move = { target -> move(id, target) },
                     )
@@ -374,6 +378,7 @@ internal fun ArrangeWarpsForm(
                             failed -> R.string.arrange_refused
                             blank -> R.string.arrange_blank
                             !online -> R.string.arrange_offline
+                            !canReorder -> R.string.arrange_rename_only
                             else -> R.string.arrange_help
                         }
                     Text(
@@ -404,6 +409,7 @@ private fun WarpEditor(
     onHandlePositioned: (LayoutCoordinates) -> Unit,
     editable: Boolean,
     movable: Boolean,
+    canReorder: Boolean,
     onSaveName: () -> Unit,
     move: (Int) -> Unit,
 ) {
@@ -454,6 +460,7 @@ private fun WarpEditor(
                 }
             },
         )
+        if (!canReorder) return@Row
         Box {
             IconButton(
                 onClick = { menu = true },

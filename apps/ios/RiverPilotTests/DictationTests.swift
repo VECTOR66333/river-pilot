@@ -1,0 +1,172 @@
+import RiverPilotKit
+import SwiftUI
+import Testing
+
+@testable import RiverPilot
+
+private actor Input: SpeechInput {
+    typealias Emit = @Sendable (SpeechEvent) -> Void
+    let starts = AsyncStream.makeStream(of: Emit.self)
+    let ends = AsyncStream.makeStream(of: Bool.self)
+    let supported: Bool
+
+    init(supported: Bool = true) { self.supported = supported }
+
+    func start(_ id: UUID, emit: @escaping Emit) { starts.continuation.yield(emit) }
+    func end(_ id: UUID, cancel: Bool) { ends.continuation.yield(cancel) }
+}
+
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct DictationTests {
+
+    @MainActor
+    private final class Box {
+        var draft = ComposerDraft(text: "typed")
+        var question: String?
+        var destination: Dictation.Destination {
+            let text = Binding(get: { self.draft }, set: { self.draft = $0 }).text(for: draft.generation)
+            return Dictation.Destination(text: text) { [question] in self.question == question }
+        }
+    }
+
+    private let box = Box()
+    private let input = Input()
+
+    private func start(_ voice: Dictation) async throws -> Input.Emit {
+        await voice.checkSupport()
+        voice.start(box.destination)
+        #expect(voice.phase == .starting)
+        return try #require(await input.starts.stream.first { @Sendable _ in true })
+    }
+
+    /// Each event enqueues a main-queue update. Wait for those updates, not a timer.
+    private func flush() async {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
+    @Test func partialsStayLocalUntilDoneAndOnlyFinalWordsJoinTheCurrentDraft() async throws {
+        let voice = Dictation(input: input)
+        let emit = try await start(voice)
+        emit(.recording)
+        emit(.level(0.5))
+        emit(.partial("first"))
+        emit(.partial("revised"))
+        await flush()
+        #expect(voice.phase.canFinish)
+        #expect(voice.level == 0.5 && voice.partial == "revised")
+        #expect(box.draft.text == "typed")
+        let file = Attachment(path: "file", name: "recipe", mediaType: "text/plain")
+        box.draft.attachments.append(file)
+        voice.finish()
+        #expect(voice.phase == .transcribing)
+        #expect(await input.ends.stream.first { @Sendable _ in true } == false)
+        box.draft.text += " while waiting"
+        emit(.final("  final words \n"))
+        emit(.final("duplicate"))
+        await flush()
+        #expect(voice.phase == .idle && voice.level == 0 && voice.partial.isEmpty)
+        #expect(box.draft == ComposerDraft(text: "typed while waiting final words", attachments: [file]))
+    }
+
+    @Test func systemPromptCanTakeTheTouchButBackgroundCancellationWins() async throws {
+        let voice = Dictation(input: input)
+        let emit = try await start(voice)
+        emit(.prompting)
+        await flush()
+        voice.touchCancelled()
+        voice.sceneChanged(to: .inactive)
+        #expect(voice.phase == .prompting && !voice.phase.canFinish)
+        emit(.recording)
+        await flush()
+        #expect(voice.phase.canFinish)
+        voice.sceneChanged(to: .inactive)
+        #expect(voice.phase == .idle && voice.problem != nil)
+        let next = try await start(voice)
+        #expect(voice.problem == nil)
+        next(.prompting)
+        await flush()
+        voice.sceneChanged(to: .background)
+        next(.recording)
+        next(.final("abandoned"))
+        await flush()
+        #expect(voice.phase == .idle && box.draft.text == "typed")
+    }
+
+    @Test func cancellationDuringStartupAndFinalizationRejectsLateEvents() async throws {
+        let voice = Dictation(input: input)
+        let abandoned = try await start(voice)
+        voice.cancel()
+        #expect(await input.ends.stream.first { @Sendable _ in true } == true)
+        let emit = try await start(voice)
+        abandoned(.recording)
+        abandoned(.failed("stale"))
+        await flush()
+        #expect(voice.phase == .starting && voice.problem == nil)
+        emit(.recording)
+        await flush()
+        voice.finish()
+        voice.cancel()
+        let next = try await start(voice)
+        emit(.partial("old"))
+        emit(.final("old"))
+        await flush()
+        #expect(voice.phase == .starting && voice.partial.isEmpty)
+        next(.failed("permission denied"))
+        await flush()
+        #expect(voice.phase == .idle && voice.problem != nil && box.draft.text == "typed")
+    }
+
+    @Test func unsupportedNeverStartsAndSilenceOrInterruptionKeepsTyping() async throws {
+        let unavailable = Dictation(input: Input(supported: false))
+        #expect(unavailable.supported == nil)
+        await unavailable.checkSupport()
+        unavailable.start(box.destination)
+        #expect(unavailable.supported == false && unavailable.phase == .idle)
+        let voice = Dictation(input: input)
+        for event in [SpeechEvent.final(" \n"), .interrupted, .failed("microphone"), .unsupported] {
+            let emit = try await start(voice)
+            emit(.recording)
+            emit(.partial("not final"))
+            emit(event)
+            await flush()
+            #expect(voice.phase == .idle && voice.partial.isEmpty && box.draft.text == "typed")
+        }
+        #expect(voice.supported == false)
+    }
+
+    @Test func newQuestionBeforeFinalCallbackRejectsWordsEvenBeforeTheViewUpdates() async throws {
+        let voice = Dictation(input: input)
+        box.question = "first"
+        let emit = try await start(voice)
+        emit(.recording)
+        await flush()
+        voice.finish()
+        let generation = box.draft.generation
+        box.question = "second"
+        emit(.final("for the first question"))
+        await flush()
+        #expect(box.draft.generation == generation && box.draft.text == "typed")
+        #expect(voice.phase == .idle && voice.problem != nil)
+    }
+
+    @Test func speechEndingBeforeReleaseCanStillBeCancelledAndCannotReplaceAnotherAnswer() async throws {
+        let voice = Dictation(input: input)
+        let emit = try await start(voice)
+        emit(.recording)
+        emit(.final("early"))
+        await flush()
+        #expect(voice.phase == .review && box.draft.text == "typed")
+        voice.cancel()
+        let second = try await start(voice)
+        second(.recording)
+        await flush()
+        voice.finish()
+        let cleared = box.draft.clearIfUnchanged(matchingTrimmed: "typed")
+        #expect(cleared)
+        box.draft.text = "another answer"
+        second(.final("stale"))
+        await flush()
+        #expect(box.draft.text == "another answer")
+    }
+}

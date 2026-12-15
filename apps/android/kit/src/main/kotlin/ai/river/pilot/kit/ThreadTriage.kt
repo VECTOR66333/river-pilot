@@ -33,20 +33,31 @@ val ThreadMark.needsAttention: Boolean
 
 /** Owner-scoped rows for cross-computer triage, search and addressing a message. */
 object ThreadTriage {
-    fun fleet(hosts: List<HostState>, includeBacklog: Boolean = false): List<ThreadRow> =
-        hosts.sortedBy { it.id }.flatMap { host ->
+    fun fleet(hosts: List<HostState>, includeBacklog: Boolean = false, orderingHost: String? = null, preferredOrderingHost: String? = null): List<ThreadRow> {
+        val owned = hosts.sortedBy { it.id }.flatMap { host ->
             val snapshot = host.snapshot ?: return@flatMap emptyList()
             val own = snapshot.threads.ifEmpty { snapshot.sidebarThreads.orEmpty().filter { it.host == host.id }.map { it.thread } }
             val activity = ActivityIndex(snapshot)
             // The host's warps: a live `river-pilot-warps` event renames them there, not in the snapshot.
             val warps = host.warps.associateBy { it.id }
-            own.sortedBy { it.position }.mapNotNull { thread ->
+            own.mapNotNull { thread ->
                 if (thread.placement == Placement.Retired) return@mapNotNull null
                 val attention = ThreadGrouping.attention(thread, activity.needsAttention(thread.id))
                 val row = ThreadRow(host.id, host.name, host.online, thread, attention, warps[thread.warp]?.name, activity.label(thread))
                 row.takeIf { includeBacklog || thread.placement == Placement.Active || row.mark.needsAttention }
             }
         }
+        // Unlinked computers still appear in search. Append them in unified sidebar order.
+        val order = mutableMapOf<ThreadKey, Int>()
+        fun append(display: String?) {
+            for (section in ThreadGrouping.byWarp(hosts, display, preferredOrderingHost = preferredOrderingHost)) {
+                for (row in section.rows) order.putIfAbsent(row.key, order.size)
+            }
+        }
+        append(orderingHost)
+        if (!ThreadGrouping.isAllHosts(orderingHost) && owned.any { it.key !in order }) append(null)
+        return owned.sortedBy { order[it.key] ?: Int.MAX_VALUE }
+    }
 
     fun needsYou(fleet: List<ThreadRow>): List<ThreadRow> =
         fleet.filter { it.mark.needsAttention }.sortedBy { if (it.mark == ThreadMark.Waiting) 0 else 1 }
@@ -54,7 +65,7 @@ object ThreadTriage {
     fun chief(rows: List<ThreadRow>, host: String?): ThreadRow? =
         rows.firstOrNull { it.hostId == host && it.thread.delegate == true } ?: rows.firstOrNull { it.thread.delegate == true }
 
-    /** Join adjacent loose groups and keep each computer's warp and delegated-family order. */
+    /** Add activity labels without changing the display computer's family order. */
     fun sections(
         hosts: List<HostState>,
         hostId: String?,
@@ -63,31 +74,9 @@ object ThreadTriage {
         pairedHostNames: Map<String, String> = emptyMap(),
     ): List<WarpSection> {
         val activity = hosts.associate { it.id to ActivityIndex(it.snapshot) }
-        val owned = hosts.associate { it.id to it.snapshot?.threads.orEmpty().associateBy { thread -> thread.id } }
-        val result = mutableListOf<WarpSection>()
-        var loose: MutableList<ThreadRow>? = null
-        for (section in ThreadGrouping.byWarp(hosts, hostId, placement, preferredOrderingHost, pairedHostNames)) {
-            val rows = section.rows.map { row ->
-                val id = row.thread.id
-                val owner = activity[row.hostId] ?: emptyActivity
-                // An ordering Mac supplies the family and warp. The owner supplies live activity and last-used time.
-                val thread = owned[row.hostId]?.get(id)?.copy(
-                    placement = row.thread.placement, position = row.thread.position, parent = row.thread.parent, warp = row.thread.warp,
-                ) ?: row.thread
-                row.copy(thread = thread, attention = ThreadGrouping.attention(thread, owner.needsAttention(id)), activity = owner.label(thread))
-            }
-            if (section.warpId != null) {
-                loose = null
-                result.add(section.copy(rows = rows))
-            } else {
-                if (loose == null) {
-                    loose = mutableListOf()
-                    result.add(section.copy(rows = loose))
-                }
-                loose.addAll(rows)
-            }
+        return ThreadGrouping.byWarp(hosts, hostId, placement, preferredOrderingHost, pairedHostNames).map { section ->
+            section.copy(rows = section.rows.map { row -> row.copy(activity = (activity[row.hostId] ?: emptyActivity).label(row.thread)) })
         }
-        return result
     }
 
     private val emptyActivity = ActivityIndex(null)
@@ -161,12 +150,18 @@ object ThreadTriage {
             family.all { member ->
                 val row = member.row
                 val last = row.thread.lastUsedAt?.let { runCatching { Instant.parse(it) }.getOrNull() }
-                row.mark == ThreadMark.Quiet && (last == null || last < cutoff)
+                row.mark == ThreadMark.Quiet && row.thread.sidebarPending != true && row.thread.delegation != "result_ready" && (last == null || last < cutoff)
             }
         }
         if (quiet.size <= 4 || quiet.size == families.size) return Fold(families.flatten(), 0)
         val hidden = quiet.mapTo(hashSetOf()) { it.first().row.id }
         return Fold(if (expanded) families.flatten() else families.filterNot { it.first().row.id in hidden }.flatten(), quiet.size)
+    }
+
+    /** Backlog shows families separately, but the arrange sheet moves whole warps. */
+    fun arrangeSections(sections: List<WarpSection>): List<WarpSection> {
+        val seen = mutableSetOf<String>()
+        return sections.filter { it.warpId == null || seen.add(it.warpId) }
     }
 
     /** move_warp takes the first thread of the block the moved warp must precede. */

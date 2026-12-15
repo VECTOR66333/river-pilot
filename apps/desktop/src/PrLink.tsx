@@ -1,4 +1,5 @@
 import {
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -9,29 +10,25 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
+import { OpenBrowserTab } from './hooks';
 import {
   copyLinkUrl,
   externalBrowserClickLabel,
   isExternalBrowserClick,
-  openLinkDefaultBrowser,
+  openPullRequestClick,
   shouldIgnoreLinkClick,
 } from './linkActions';
+import { KeyConfig } from './keys';
 import { LinkContextMenu } from './LinkContextMenu';
 import { ExternalBrowserIcon } from './LinkHoverBar';
 import { placeAbove } from './placement';
 import { report } from './report';
 import { prMergeTokens } from './prMergeTokens';
-import {
-  refreshPrPreview,
-  usePrPreview,
-  watchPrPreview,
-  wholePullRequestUrl,
-  type PrPreview,
-} from './prPreviews';
+import { refreshPrPreview, usePrPreview, watchPrPreview, type PrPreview } from './prPreviews';
 import { pullRequestStatus } from './ThreadPullRequests';
 import { THREAD_TOOLTIP_DELAY_MS } from './ThreadTooltip';
 import type { PullRequest } from './types';
-import { openThreadPr } from './workspace';
+import { supportsInternalBrowser } from './workspace';
 
 /**
  * A link to a pull request. A dot after its text shows the PR's status in the colors of the
@@ -62,6 +59,13 @@ export function PrLink({
     'iu',
   ).test(text);
   const anchor = useRef<HTMLAnchorElement>(null);
+  const config = useContext(KeyConfig);
+  const openBrowserTab = useContext(OpenBrowserTab);
+  const prDefaultBrowser = config.prLinks?.defaultBrowser === true;
+  const openInApp =
+    Boolean(openBrowserTab) &&
+    supportsInternalBrowser() &&
+    config.webLinks?.defaultBrowser !== true;
   const id = useId();
   const preview = usePrPreview(url);
   /** The card is on its way or shown. */
@@ -152,11 +156,8 @@ export function PrLink({
             void copyLinkUrl(url, anchor.current).catch((err) => void report(err, threadId));
             return;
           }
-          const externalBrowser = isExternalBrowserClick(event.nativeEvent);
-          const whole = wholePullRequestUrl(href);
-          if (!externalBrowser && whole && threadId && openThreadPr({ url: whole, threadId }))
-            return;
-          open(href, { externalBrowser });
+          if (openPullRequestClick(href, threadId, event.nativeEvent, prDefaultBrowser)) return;
+          open(href, { externalBrowser: isExternalBrowserClick(event.nativeEvent) });
         }}
         onContextMenu={(event) => {
           if (isContextMenuOnSpanningLinkSelection(event.currentTarget, event)) return;
@@ -198,6 +199,8 @@ export function PrLink({
             url={url}
             threadId={threadId}
             preview={preview}
+            openInApp={openInApp}
+            open={open}
             enter={enter}
             leave={leave}
             onHide={hide}
@@ -223,6 +226,8 @@ function PrPreviewCard({
   url,
   threadId,
   preview,
+  openInApp,
+  open,
   enter,
   leave,
   onHide,
@@ -232,6 +237,8 @@ function PrPreviewCard({
   url: string;
   threadId?: string;
   preview: PrPreview;
+  openInApp: boolean;
+  open(href: string, options?: { externalBrowser?: boolean }): void;
   enter(): void;
   leave(): void;
   onHide(): void;
@@ -322,13 +329,17 @@ function PrPreviewCard({
           <button
             type="button"
             className="link-hover-action"
-            aria-label="Open in default browser"
-            title={`Open in default browser (${externalBrowserClickLabel()})`}
+            aria-label={openInApp ? 'Open in River Pilot' : 'Open in default browser'}
+            title={
+              openInApp
+                ? `Open in River Pilot (${externalBrowserClickLabel()} for browser)`
+                : 'Open in default browser'
+            }
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
               onHide();
-              void openLinkDefaultBrowser(url).catch((err) => void report(err, threadId));
+              open(url, { externalBrowser: isExternalBrowserClick(event.nativeEvent) });
             }}
           >
             <ExternalBrowserIcon />

@@ -8,12 +8,12 @@ import {
   applyDerivedOverlay,
   branchContains,
   createdPosition,
+  defaultThreadModel,
   delegatedCounts,
   dropThreads,
   familyDropPosition,
   orderedWhileClosing,
   keepCreated,
-  lastUsedModel,
   retiredThreadGroups,
   threadSegments,
   threadTree,
@@ -655,91 +655,29 @@ describe('reviewer sidebar', () => {
   });
 });
 
-describe('lastUsedModel', () => {
-  const fallback = { model: 'default-model', effort: 'low' };
-
-  it('takes the model and effort the user used last of their own choosing', () => {
-    const threads = [
-      thread('old', { model: 'a', effort: 'high', userModelAt: '2026-01-01T00:00:00Z' }),
-      thread('new', { model: 'b', effort: 'xhigh', userModelAt: '2026-01-02T00:00:00Z' }),
-      thread('never', { model: 'c', effort: 'medium' }),
-    ];
-    expect(lastUsedModel(threads, fallback)).toEqual({ model: 'b', effort: 'xhigh' });
+describe('defaultThreadModel', () => {
+  it('uses the configured default model and effort', () => {
+    expect(defaultThreadModel({ model: 'gemini-4-neon', effort: 'xhigh' })).toEqual({
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+    });
   });
 
-  it('ignores threads whose model an agent chose, however recently they were used', () => {
-    const threads = [
-      thread('user', {
-        model: 'a',
-        effort: '',
-        lastUsedAt: '2026-01-01T00:00:00Z',
-        userModelAt: '2026-01-01T00:00:00Z',
-      }),
-      thread('reviewer', {
-        model: 'b',
-        role: { kind: 'reviewer', author: 'user' },
-        lastUsedAt: '2026-01-03T00:00:00Z',
-      }),
-      thread('child', { model: 'c', parent: 'user', lastUsedAt: '2026-01-04T00:00:00Z' }),
-    ];
-    expect(lastUsedModel(threads, fallback)).toEqual({ model: 'a', effort: 'low' });
-  });
-
-  it('keeps the user’s latest choice when another thread is retired after it', () => {
-    const threads = [
-      thread('chosen', { model: 'a', effort: 'high', userModelAt: '2026-01-02T00:00:00Z' }),
-      thread('retired', {
-        model: 'b',
-        placement: 'retired',
-        lastUsedAt: '2026-01-03T00:00:00Z',
-        userModelAt: '2026-01-01T00:00:00Z',
-      }),
-    ];
-    expect(lastUsedModel(threads, fallback)).toEqual({ model: 'a', effort: 'high' });
-  });
-
-  it('keeps the effort valid for the inherited model', () => {
+  it('clamps the effort to one the default model supports when listed', () => {
     rememberEfforts([
       { id: 'google/gemini-3-pro', api: 'interactions', efforts: ['low', 'medium', 'high'] },
     ]);
-    const threads = [
-      thread('gemini', {
-        model: 'google/gemini-3-pro',
-        effort: '',
-        userModelAt: '2026-01-01T00:00:00Z',
-      }),
-    ];
-    expect(lastUsedModel(threads, { model: 'gpt-5.5', effort: 'xhigh' })).toEqual({
+    expect(defaultThreadModel({ model: 'google/gemini-3-pro', effort: 'xhigh' })).toEqual({
       model: 'google/gemini-3-pro',
       effort: 'high',
     });
   });
 
-  it('preserves a saved effort such as max before the catalog has loaded that model', () => {
-    const threads = [
-      thread('cold-max', {
-        model: 'hosted/unloaded-max-model',
-        effort: 'max',
-        userModelAt: '2026-01-01T00:00:00Z',
-      }),
-    ];
-    expect(lastUsedModel(threads, fallback)).toEqual({
+  it('preserves a configured effort such as max before the catalog has loaded that model', () => {
+    expect(defaultThreadModel({ model: 'hosted/unloaded-max-model', effort: 'max' })).toEqual({
       model: 'hosted/unloaded-max-model',
       effort: 'max',
     });
-  });
-
-  it('uses the configured defaults until the user has chosen a model', () => {
-    expect(lastUsedModel([], fallback)).toEqual(fallback);
-    expect(
-      lastUsedModel(
-        [
-          thread('blank', { model: '', userModelAt: '2026-01-01T00:00:00Z' }),
-          thread('agent', { model: 'b', lastUsedAt: '2026-01-02T00:00:00Z' }),
-        ],
-        fallback,
-      ),
-    ).toEqual(fallback);
   });
 });
 

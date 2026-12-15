@@ -243,6 +243,9 @@ pub const REPORT_ERROR: &str = "report_error";
 /// sidebar, a replica included, instead of going to a thread's owner.
 pub const SIDEBAR_ORDER: &str = "sidebar_order";
 
+/// A personal peer accepts `anchor: "root"` on a phone's `move_warp`.
+pub const ROOT_WARP_MOVES: &str = "root_warp_moves";
+
 /// A daemon capability: it runs the `dismiss_question` workflow, so a
 /// window may offer to close a question batch without answering it.
 pub const DISMISS_QUESTION: &str = "dismiss_question";
@@ -551,8 +554,9 @@ pub const PEER_ARTIFACT_SHARES: &str = "peer_artifact_shares";
 
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 7] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 8] = [
     HOST_RUN,
+    ROOT_WARP_MOVES,
     THREAD_HANDOFF,
     PEER_ANSWER,
     PEER_AGENT_READS,

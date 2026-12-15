@@ -101,6 +101,7 @@ export const config = {
         './tests/trace-activity.e2e.mjs',
         './tests/composer-position.e2e.mjs',
         './tests/composer-scroll-stability.e2e.mjs',
+        './tests/composer-toolbar-overflow.e2e.mjs',
         './tests/palette.e2e.mjs',
         './tests/settings.e2e.mjs',
         './tests/third-party-licenses.e2e.mjs',

@@ -14,7 +14,13 @@ struct WarpArrangement: Identifiable {
     init(hostId: String, placement: Placement, sections: [WarpSection]) {
         self.hostId = hostId
         self.placement = placement
-        let shown = sections.filter { $0.hostId == hostId && $0.placement == placement }
+        // Backlog shows families separately, but a move applies to the whole warp.
+        var seen: Set<String> = []
+        let shown = sections.filter { section in
+            guard section.hostId == hostId, section.placement == placement else { return false }
+            guard let warp = section.warpId else { return true }
+            return seen.insert(warp).inserted
+        }
         warps = shown.compactMap { section in
             section.warpId.map { Warp(id: $0, name: section.title, color: section.color ?? 0) }
         }
@@ -29,6 +35,9 @@ struct WarpArrangement: Identifiable {
 struct ArrangeWarpsSheet: View {
     let model: AppModel
     let arrangement: WarpArrangement
+
+    private var canReorder: Bool { model.store.host(arrangement.hostId)?.canMoveWarps == true }
+
     @Environment(\.dismiss) private var dismiss
     @State private var order: [Warp] = []
     @State private var blocks: WarpBlocks?
@@ -62,15 +71,16 @@ struct ArrangeWarpsSheet: View {
                                 .accessibilityIdentifier("warp-name-\(warp.id)")
                         }
                         .listRowBackground(Theme.Palette.card)
-                        .moveDisabled(moving > 0)
+                        .moveDisabled(!canReorder || moving > 0)
                     }
                     .onMove(perform: move)
                 } footer: {
-                    Text(failed ? "That change was not saved. Check the connection and try again." : "Drag to reorder. Tap a name to rename it.")
+                    let help = canReorder ? "Drag to reorder. Tap a name to rename it." : "Tap a name to rename it."
+                    Text(failed ? "That change was not saved. Check the connection and try again." : help)
                         .foregroundStyle(failed ? Theme.Palette.error : Theme.Palette.muted)
                 }
             }
-            .environment(\.editMode, .constant(.active))
+            .environment(\.editMode, Binding<EditMode>.constant(canReorder ? .active : .inactive))
             .scrollContentBackground(.hidden)
             .background(Theme.Palette.page)
             .navigationTitle(arrangement.placement == .backlog ? "Backlog warps" : "Warps")
@@ -135,7 +145,7 @@ struct ArrangeWarpsSheet: View {
     /// the Mac refuses is undone, so the list never shows an order the Mac
     /// does not have.
     private func move(from source: IndexSet, to destination: Int) {
-        guard let moved = source.first.map({ order[$0].id }) else { return }
+        guard canReorder, let moved = source.first.map({ order[$0].id }) else { return }
         let (previousOrder, previousBlocks) = (order, blocks)
         order.move(fromOffsets: source, toOffset: destination)
         guard let index = order.firstIndex(where: { $0.id == moved }), var next = blocks else { return }

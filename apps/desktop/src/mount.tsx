@@ -4,6 +4,7 @@ import { App } from './App';
 import { installContextMenuGuard } from './contextMenuGuard';
 import { keepEscapeInApp } from './hooks';
 import { trackInputModality } from './inputModality';
+import { reconcileStaleTaggedBrowserTabs } from './linkActions';
 import { startPerfProbe } from './perfProbe';
 import { listenForReload } from './reload';
 import { RenderFailure, reportCarriedFailure } from './RenderFailure';
@@ -45,6 +46,7 @@ export function mount() {
   // The window opened in the theme it kept; the folder says whether that file is still there.
   void refreshUserThemes();
   installContextMenuGuard();
+  reconcileStaleTaggedBrowserTabs();
   void listenForReload();
   reportCarriedFailure(sessionStorage);
   createRoot(document.getElementById('root')!).render(

@@ -16,7 +16,8 @@ struct SearchView: View {
             (model.dashboard.snapshot(for: host, store: store)?.history ?? []).map { HostedHistory(hostId: host.id, entry: $0) }
         }
         let results = SearchResults(
-            query, threads: Fleet.threads(hosts: store.hosts, backlog: true),
+            query, threads: Fleet.threads(
+                hosts: store.hosts, backlog: true, orderingHost: model.orderingHost, preferredOrderingHost: model.unifiedOrderingHost),
             pullRequests: model.dashboard.pullRequests(store: store), history: history)
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ScrollView {

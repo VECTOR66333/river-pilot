@@ -41,9 +41,10 @@ struct SidebarOrderingTests {
     }
 
     @Test(arguments: [false, true])
-    func child_before_parent_and_interleaved_replicas_match_rust_write_order(reversedArrival: Bool) throws {
+    func child_before_parent_and_interleaved_replicas_follow_root_positions(reversedArrival: Bool) throws {
         let fixture = try Fixtures.decode("sidebar_order.json", as: SidebarOrderFixture.self)
         var display = host(fixture.host, threads: [])
+        display.warps = [Warp(id: try #require(fixture.sidebarThreads.first?.warp), name: "Together", color: 0)]
         let arrivals = reversedArrival ? Array(fixture.sidebarThreads.reversed()) : fixture.sidebarThreads
         for row in arrivals {
             let update = RuntimeEvent(kind: "sidebar", threadId: "", sidebar: [SidebarUpdate(id: row.id, thread: row)])
@@ -54,12 +55,139 @@ struct SidebarOrderingTests {
         let owners = Dictionary(uniqueKeysWithValues: fixture.sidebarThreads.map { ($0.id, $0.host) })
         #expect(rows.allSatisfy { $0.hostId == owners[$0.thread.id] })
         #expect(display.snapshot?.threads.isEmpty == true)
+        display.snapshot?.sidebarThreads = arrivals.map { row in
+            var placed = row
+            placed.position = fixture.arrangedOrder.firstIndex(of: row.id)
+            return placed
+        }
+        #expect(SidebarOrdering.threads(on: display).map(\.id) == fixture.arrangedOrder)
     }
 
     private struct SidebarOrderFixture: Decodable {
         var host: String
         var sidebarThreads: [SidebarThread]
         var expectedOrder: [String]
+        var arrangedOrder: [String]
+    }
+
+    @Test func desktopFamiliesSetWarpOrderBeforeFilteringOrFolding() throws {
+        struct Orders: Decodable {
+            var active, backlog, retiredOrder: [[String]]
+            var folded, needs: [String]
+        }
+        let expected = try Fixtures.decode("sidebar_parity.json", as: Orders.self)
+        let snapshot = try Fixtures.decode("sidebar_parity.json", as: Snapshot.self)
+        var mac = host(threads: snapshot.threads, sidebar: false)
+        mac.warps = snapshot.warps ?? []
+        func sections(_ place: Placement) -> [WarpSection] {
+            ThreadGrouping.byWarp(hosts: [mac], orderingHost: mac.id, placement: place)
+        }
+        func order(_ place: Placement) -> [[String]] { sections(place).map { $0.rows.map(\.thread.id) } }
+        #expect(order(.active) == expected.active)
+        #expect(order(.backlog) == expected.backlog)
+        #expect(order(.retired) == expected.retiredOrder)
+        #expect(Fleet.threads(hosts: [mac], backlog: true).map(\.thread.id) == (expected.active + expected.backlog).flatMap { $0 })
+        let group = try #require(sections(.active).last)
+        func visible(_ focus: ThreadFocus) -> [ThreadFamily.Member] {
+            SidebarFocus.arrange(SidebarFocus.families(group.rows), focus: focus, unfolded: false, settledBefore: nil).shown.flatMap(\.members)
+        }
+        #expect(visible(.needsYou).prefix(4).map(\.depth) == [0, 1, 2, 1])
+        #expect(visible(.all).map(\.row.thread.id) == expected.folded)
+        #expect(visible(.needsYou).map(\.row.thread.id) == expected.needs)
+    }
+
+    @Test func personalPeerWithoutSidebarOrderUsesTheNextDisplayedRoot() {
+        let warps = ["A", "B", "C"].map { Warp(id: $0, name: $0, color: 0) }
+        for (ids, moved, before) in [
+            (["B", "C", "A"], "A", "C"), (["child", "B", "A", "Q", "P"], "B", "Q"),
+            (["child", "B", "A", "P"], "B", "P"), (["B", "A", "P", "child"], "B", "P"),
+        ] {
+            var peer = host("vm", threads: ids.enumerated().map { i, id in
+                RiverPilotThread(id: id, title: id, position: i, warp: warps.first { $0.id == id }?.id, parent: ["child": "P", "C": "B"][id])
+            }, sidebar: false)
+            peer.warps = warps
+            peer.snapshot?.capabilities?.warpEdits = true
+            #expect(!peer.canMoveWarps)
+            peer.snapshot?.capabilities?.rootWarpMoves = true
+            #expect(peer.canMoveWarps)
+            let sections = ThreadGrouping.byWarp(hosts: [host("hub", threads: []), peer], orderingHost: peer.id, placement: .active)
+            var blocks = WarpBlocks(sections: sections)
+            #expect(blocks.move(moved, toWarpIndex: 1) == before)
+            #expect(blocks.warps[1] == moved)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func pickerAndSearchFollowTheSelectedDisplaysWarpEvenWhenTheOwnerHasChanged(backlog: Bool) {
+        let rows = ["a", "b", "c"].enumerated().map { RiverPilotThread(id: $1, title: $1, position: $0) }
+        let vm = host("vm", threads: rows)
+        var mac = host("mac", threads: [])
+        mac.snapshot?.sidebarThreads = rows.map { row in
+            var replica = row
+            if row.id != "b" { replica.warp = "w" }
+            return SidebarThread(thread: replica, host: vm.id)
+        }
+        func order(_ selected: String) -> [String] {
+            Fleet.threads(hosts: [vm, mac], backlog: backlog, orderingHost: selected, preferredOrderingHost: mac.id).map(\.thread.id)
+        }
+        #expect(order(mac.id) == ["a", "c", "b"])
+        #expect(order(ThreadGrouping.allHosts) == ["a", "b", "c"])
+    }
+
+    @Test(arguments: [false, true])
+    func pickerAndSearchAppendUnlinkedComputersInSidebarOrder(backlog: Bool) {
+        let vm = host("a", threads: [
+            RiverPilotThread(id: "child", title: "Child", position: 0, parent: "root"),
+            RiverPilotThread(id: "root", title: "Root", position: 1),
+        ])
+        let mac = host("b", threads: [RiverPilotThread(id: "selected", title: "Selected", position: 0)])
+        let rows = Fleet.threads(hosts: [vm, mac], backlog: backlog, orderingHost: mac.id)
+        #expect(rows.map(\.thread.id) == ["selected", "root", "child"])
+    }
+
+    @Test func moveBetweenRootsWhenTargetChildArrivedFirst() {
+        let rows = ["child", "C", "B", "A"].enumerated().map { i, id in
+            RiverPilotThread(id: id, title: id, position: i, warp: i == 0 ? "B" : id, parent: i == 0 ? "B" : nil)
+        }
+        var mac = host(threads: rows)
+        mac.warps = ["A", "B", "C"].map { Warp(id: $0, name: $0, color: 0) }
+        let sections = ThreadGrouping.byWarp(hosts: [mac], orderingHost: mac.id, placement: .active)
+        var blocks = WarpBlocks(sections: sections)
+        #expect(blocks.warps == ["C", "B", "A"])
+        #expect(blocks.move("A", toWarpIndex: 1) == "B")
+        #expect(blocks.warps == ["C", "A", "B"])
+    }
+
+    @Test func movingPastAnEarlyLooseChildTargetsTheParent() {
+        func blocks(_ ids: [String]) -> WarpBlocks {
+            var mac = host(threads: ids.enumerated().map { i, id in
+                RiverPilotThread(id: id, title: id, position: i, warp: ["A", "B"].contains(id) ? id : nil, parent: id == "child" ? "P" : nil)
+            })
+            mac.warps = ["A", "B"].map { Warp(id: $0, name: $0, color: 0) }
+            return WarpBlocks(sections: ThreadGrouping.byWarp(hosts: [mac], orderingHost: mac.id, placement: .active))
+        }
+        var sheet = blocks(["child", "B", "A", "P"])
+        #expect(sheet.move("B", toWarpIndex: 1) == "P")
+        #expect(sheet.blocks.map(\.first) == ["A", "B", "P"])
+    }
+
+    @Test func preferredDisplayOwnsPositionsAndMissingPositionsFallBackToId() throws {
+        let vm = host("vm", threads: [RiverPilotThread(id: "a", title: "A"), RiverPilotThread(id: "b", title: "B", position: 1)])
+        var mac = host("mac", threads: [])
+        let row: JSONValue = ["id": "y", "host": "vm", "title": "Y", "placement": "active", "status": "idle", "unread": false, "cwd": "", "model": ""]
+        let missing = try row.decode(SidebarThread.self)
+        #expect(try row.decode(RiverPilotThread.self).position == nil)
+        var x = missing
+        x.id = "x"
+        mac.snapshot?.sidebarThreads = [missing, SidebarThread(thread: RiverPilotThread(id: "a", title: "A", position: 1), host: "vm"), x,
+                                       SidebarThread(thread: RiverPilotThread(id: "b", title: "B"), host: "vm")]
+        let hosts = [vm, mac]
+        func order(_ preferred: String) -> [String] {
+            ThreadGrouping.byWarp(hosts: hosts, placement: .active, preferredOrderingHost: preferred).flatMap(\.rows).map(\.thread.id)
+        }
+        #expect(order(mac.id) == ["b", "a", "x", "y"])
+        #expect(order(vm.id) == ["a", "b", "x", "y"])
+        #expect(Fleet.threads(hosts: hosts, preferredOrderingHost: mac.id).map(\.thread.id) == ["b", "a"])
     }
 
     @Test func nested_and_orphan_families_use_the_same_traversal() throws {

@@ -686,6 +686,23 @@ private fun ColumnScope.Conversation(
             }
         }
     }
+    val drafts by model.drafts.drafts.collectAsStateWithLifecycle()
+    val questionDraft = docked?.let { drafts[model.drafts.key(key.host, it)] }
+    val answer = questionDraft?.answers?.get(single?.id) ?: Answer()
+    // An answer belongs to its request. A message draft is still there after the request is over.
+    val composing = if (single != null) answer.text else draft
+    var queueFailed by remember(draftState) { mutableStateOf(false) }
+    fun change(text: String) {
+        if (single != null) model.drafts.set(key.host, docked, single.id, answer.copy(text = text, skipped = null)) else {
+            draftState.text = text
+            queueFailed = false
+        }
+    }
+    val dictation = rememberDictation(model.dictationSupport) { words ->
+        val current = if (single == null) draftState.text else answer.text
+        change(current + (if (current.isEmpty() || current.last().isWhitespace()) "" else " ") + words)
+    }
+
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
     Column(Modifier.weight(1f).fillMaxWidth()) {
         ThreadPullRequest(model, key)
@@ -865,7 +882,10 @@ private fun ColumnScope.Conversation(
                             // Keep the actions below the scrolling options. In a shorter window the whole card can scroll too.
                             val minCardHeight = with(LocalDensity.current) { 200.sp.toDp() }
                             Box(Modifier.heightIn(max = maxOf(dockHeight, minCardHeight))) {
-                                QuestionCard(docked, key.host, store, model.drafts, docked = true)
+                                QuestionCard(
+                                    docked, key.host, store, model.drafts, docked = true,
+                                    dictatingAnswer = single != null && dictation?.session != null,
+                                )
                             }
                         } else ApprovalCard(docked, key.host, store, docked = true)
                     }
@@ -883,12 +903,6 @@ private fun ColumnScope.Conversation(
     }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val drafts by model.drafts.drafts.collectAsStateWithLifecycle()
-    val questionDraft = docked?.let { drafts[model.drafts.key(key.host, it)] }
-    val answer = questionDraft?.answers?.get(single?.id) ?: Answer()
-    // An answer belongs to its request. A message draft is still there after the request is over.
-    val composing = if (single != null) answer.text else draft
-    var queueFailed by remember(draftState) { mutableStateOf(false) }
     if (single == null && queueFailed) Text(stringResource(R.string.send_storage_failed), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
     if (single == null) MessageDraftProblem(draftState)
     val attacher = rememberAttacher(store, key.host) { draftState.attachments = draftState.attachments + it }
@@ -925,14 +939,18 @@ private fun ColumnScope.Conversation(
     val modelLabel = remember(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel) {
         composerModelLabel(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel)
     }
+    val editable = if (single == null) draftState.ready else questionDraft?.sending != true
+    // Changing the destination or covering the composer ends the gesture, not the support check.
+    val answerId = if (single != null) docked.id else null
+    DisposableEffect(dictation, draftState, answerId, single?.id, editable, readingWork, choosingModel) {
+        onDispose {
+            dictation?.session?.cancel()
+            dictation?.problem = null
+        }
+    }
     ConversationComposer(
-        text = composing, writtenAnswer = single != null, editable = if (single == null) draftState.ready else questionDraft?.sending != true,
-        onChange = {
-            if (single != null) model.drafts.set(key.host, docked, single.id, answer.copy(text = it, skipped = null)) else {
-                draftState.text = it
-                queueFailed = false
-            }
-        },
+        text = composing, writtenAnswer = single != null, editable = editable, dictation = dictation,
+        onChange = ::change,
         stop = stop.takeIf { thread.isRunning }, canStop = online, onStop = onStop,
         canSend = if (single != null) online && questionDraft?.sending != true && answer.text.isNotBlank() else sendable,
         onSend = {

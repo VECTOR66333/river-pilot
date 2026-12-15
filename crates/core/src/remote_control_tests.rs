@@ -118,6 +118,59 @@ fn a_phone_is_sent_only_the_thread_fields_it_decodes() -> Result<()> {
 }
 
 #[test]
+fn phone_orders_reviewers_and_finished_children_from_snapshots_and_live_events() -> Result<()> {
+    use crate::model::{Delegation, Role};
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let author = thread(&mut store, root.path(), "Author")?;
+    let reviewer = thread(&mut store, root.path(), "Reviewer")?;
+    let child = thread(&mut store, root.path(), "Child")?;
+    let mut review = store.thread(&reviewer)?;
+    review.role = Some(Role::Reviewer {
+        author: author.clone(),
+    });
+    review.draft = "private draft".into();
+    store.save_thread(&review)?;
+    let mut delegated = store.thread(&child)?;
+    delegated.parent = Some(author.clone());
+    delegated.delegation = Some(Delegation::Finished);
+    store.save_thread(&delegated)?;
+
+    for snapshot in [
+        snapshot(&store)?,
+        phone_snapshot(&store, serde_json::from_value(json!({"retired":false}))?)?,
+    ] {
+        for field in ["threads", "sidebarThreads"] {
+            let rows = snapshot[field].as_array().unwrap();
+            let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(row(&reviewer)["role"]["author"], author);
+            assert_eq!(row(&reviewer)["sidebarPending"], true);
+            assert!(row(&reviewer).get("draft").is_none());
+            assert_eq!(row(&child)["delegation"], "finished");
+            assert_eq!(row(&child)["parent"], author);
+            for t in [&review, &delegated] {
+                let event = crate::warps::thread_event(&store, t)?;
+                let live = for_phone("river-pilot-event", &event);
+                let sidebar =
+                    crate::remote_control::sidebar_thread(&event["thread"], &Default::default())
+                        .unwrap();
+                for key in [
+                    "position",
+                    "lastUsedAt",
+                    "role",
+                    "delegation",
+                    "sidebarPending",
+                ] {
+                    assert_eq!(row(&t.id)[key], live["thread"][key]);
+                    assert_eq!(row(&t.id)[key], sidebar[key]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_thread_event_reaches_a_phone_with_only_the_fields_it_decodes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
@@ -321,17 +374,43 @@ fn assert_phones_decode(models: Vec<(&str, Vec<(String, bool)>)>) -> Result<()> 
     Ok(())
 }
 
+// Released builds require position. Current builds also accept rows without one.
+fn current_thread_fields(properties: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    let required: Vec<_> = properties
+        .iter()
+        .filter_map(|(name, required)| required.then_some(name.as_str()))
+        .collect();
+    assert_eq!(
+        required,
+        [
+            "id",
+            "title",
+            "cwd",
+            "model",
+            "placement",
+            "status",
+            "unread"
+        ]
+    );
+    assert!(properties.contains(&("position".into(), false)));
+    properties
+}
+
 /// Every build of the iOS app is sent each field it decodes: `RiverPilotThread`
 /// in the app's source today and at every revision that changed it. A
 /// property the app starts to decode is one this host must send.
 #[test]
 fn the_phone_thread_fields_cover_what_every_build_of_the_ios_app_decodes() -> Result<()> {
     let current = app_source("ios/RiverPilotKit/Sources/RiverPilotKit/Protocol/Model.swift")?;
-    let models = THREAD_MODELS
+    let mut models = THREAD_MODELS
         .into_iter()
-        .chain([("the iOS app's source", current.as_str())])
         .map(|(revision, source)| Ok((revision, decoded("RiverPilotThread", 8, source, revision)?)))
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
+    let app = "the iOS app's source";
+    models.push((
+        app,
+        current_thread_fields(decoded("RiverPilotThread", 7, &current, app)?),
+    ));
     assert_phones_decode(models)
 }
 
@@ -339,16 +418,20 @@ fn the_phone_thread_fields_cover_what_every_build_of_the_ios_app_decodes() -> Re
 #[test]
 fn the_phone_thread_fields_cover_what_every_build_of_the_android_app_decodes() -> Result<()> {
     let current = app_source("android/kit/src/main/kotlin/ai/river/pilot/kit/Model.kt")?;
-    let models = ANDROID_THREAD_MODELS
+    let mut models = ANDROID_THREAD_MODELS
         .into_iter()
-        .chain([("the Android app's source", current.as_str())])
         .map(|(revision, source)| {
             Ok((
                 revision,
                 android_decoded("RiverPilotThread", 8, source, revision)?,
             ))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
+    let app = "the Android app's source";
+    models.push((
+        app,
+        current_thread_fields(android_decoded("RiverPilotThread", 7, &current, app)?),
+    ));
     assert_phones_decode(models)
 }
 
@@ -2299,6 +2382,139 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn a_phone_opts_into_root_anchored_warp_moves_directly_and_through_a_hub() -> Result<()> {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    assert!(crate::link::PEER_ONLY_CAPABILITIES.contains(&crate::link::ROOT_WARP_MOVES));
+    let (hub_dir, peer_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let hub = crate::projector_tests::core(hub_dir.path())?;
+    let peer = crate::projector_tests::core(peer_dir.path())?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer.state.host.clone(),
+        "VM".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Default::default(),
+            seen_deliveries: Default::default(),
+        }),
+    )))?;
+    let (a, target, rows) = {
+        let mut store = peer.state.store.lock();
+        let a = store.create_warp("A")?;
+        let b = store.create_warp("B")?;
+        let c = store.create_warp("C")?;
+        let mut rows = Vec::new();
+        for (title, warp) in [("child", &b), ("C", &c), ("B", &b), ("A", &a)] {
+            let id = thread(&mut store, peer_dir.path(), title)?;
+            let mut row = store.thread(&id)?;
+            row.position = rows.len() as i64;
+            row.warp = Some(warp.id.clone());
+            rows.push(row);
+        }
+        rows[0].parent = Some(rows[2].id.clone());
+        (a, rows[1].id.clone(), rows)
+    };
+    hub.state.store.lock().save_warp(&a)?;
+    for route in [&peer, &hub] {
+        let call = |name, args| {
+            crate::remote_control::answer_for_host(
+                route,
+                &route.state.host,
+                &peer.state.host,
+                "test-device",
+                name,
+                args,
+            )
+        };
+        let snapshot = call("snapshot", json!({"retired":false})).await?;
+        assert_eq!(snapshot["capabilities"]["rootWarpMoves"], true);
+        let plain =
+            json!({"action":"move_warp", "warp":a.id, "placement":"active", "before":target});
+        let mut marked = plain.clone();
+        marked["anchor"] = json!("root");
+        // Old phones see B first. A root-aware phone sees C first, then B.
+        for (action, expected) in [
+            (plain, ["B", "child", "A", "C"]),
+            (marked, ["A", "C", "B", "child"]),
+        ] {
+            let parsed: Action = serde_json::from_value(action.clone())?;
+            assert_eq!(serde_json::to_value(parsed)?, action);
+            for row in &rows {
+                peer.state.store.lock().save_thread(row)?;
+            }
+            call("act", json!({"action":action})).await?;
+            let moved = peer.state.store.lock().threads()?;
+            assert_eq!(
+                moved.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmarked_warp_move_keeps_a_loose_reviewer_and_backlog_child_in_place() -> Result<()> {
+    use crate::model::{Delegation, Placement, Role};
+
+    let dir = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(dir.path())?;
+    let action = {
+        let mut store = core.state.store.lock();
+        let b = store.create_warp("B")?;
+        let a = store.create_warp("A")?;
+        let mut rows = Vec::new();
+        for title in ["R", "B", "A", "P", "done"] {
+            let id = thread(&mut store, dir.path(), title)?;
+            let mut row = store.thread(&id)?;
+            row.position = rows.len() as i64;
+            rows.push(row);
+        }
+        rows[0].role = Some(Role::Reviewer {
+            author: rows[3].id.clone(),
+        });
+        rows[1].warp = Some(b.id.clone());
+        rows[2].warp = Some(a.id.clone());
+        rows[4].placement = Placement::Backlog;
+        rows[4].position = 0;
+        rows[4].warp = Some(a.id);
+        rows[4].parent = Some(rows[2].id.clone());
+        rows[4].delegation = Some(Delegation::Finished);
+        for row in &rows {
+            store.save_thread(row)?;
+        }
+        json!({"action":"move_warp", "warp":b.id, "placement":"active", "before": rows[3].id})
+    };
+    crate::remote_control::answer_for_host(
+        &core,
+        &core.state.host,
+        &core.state.host,
+        "test-device",
+        "act",
+        json!({"action":action}),
+    )
+    .await?;
+    let rows = core.state.store.lock().threads()?;
+    assert_eq!(
+        rows.iter()
+            .filter(|t| t.placement == Placement::Active)
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["R", "A", "B", "P"]
+    );
+    assert!(
+        rows.iter()
+            .any(|t| t.title == "done" && t.placement == Placement::Backlog && t.position == 0)
+    );
+    Ok(())
+}
+
 /// Regression test for H -> P -> S transitive warp-edit isolation and proxied
 /// snapshot `sharedHost` warp stripping:
 /// - Hub `H` proxies personal peer `P`, while `P` is linked to shared daemon `S`.
@@ -2566,8 +2782,10 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
     .await?;
     assert_eq!(updated["name"], json!("Personal Renamed"));
 
-    // 4. Personal warp MoveWarp succeeds, shifts placement order on P, and
-    //    filters the returned thread rows so shared-host S's thread never leaks.
+    // 4. A personal peer with no extra link capabilities takes the same single
+    //    move_warp request. Shared-host S's thread never leaks in the reply.
+    assert_eq!(snap["capabilities"]["warpEdits"], true);
+    assert_eq!(snap["capabilities"]["rootWarpMoves"], false);
     let moved = crate::remote_control::answer_for_host(
         &hub,
         &hub.state.host,
@@ -2591,6 +2809,8 @@ async fn hub_proxy_blocks_shared_warp_edits_across_hops_and_strips_shared_warps_
         !moved_ids.contains(&shared_tid.as_str()),
         "MoveWarp reply must strip shifted shared-host threads: {moved}"
     );
+    let store = peer_core.state.store.lock();
+    assert!(store.thread(&p_tid)?.position > store.thread(&p_tid2)?.position);
     Ok(())
 }
 

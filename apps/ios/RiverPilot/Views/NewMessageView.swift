@@ -46,10 +46,8 @@ struct NewMessageView: View {
     }
 
     var body: some View {
-        let threads = Fleet.threads(hosts: model.store.hosts).sorted { lhs, rhs in
-            if lhs.state != rhs.state { return lhs.state < rhs.state }
-            return (lhs.thread.lastUsedAt ?? "") > (rhs.thread.lastUsedAt ?? "")
-        }
+        let threads = Fleet.threads(
+            hosts: model.store.hosts, orderingHost: model.orderingHost, preferredOrderingHost: model.unifiedOrderingHost)
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {

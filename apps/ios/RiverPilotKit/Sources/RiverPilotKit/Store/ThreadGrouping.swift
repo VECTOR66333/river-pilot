@@ -106,6 +106,9 @@ public enum ThreadGrouping {
         preferredOrderingHost: String? = nil, pairedHostNames: [String: String] = [:]
     ) -> [WarpSection] {
         let owners = Dictionary(hosts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let waitingByOwner = owners.mapValues { owner in
+            Set(owner.snapshot?.items.filter(\.isPendingRequest).map(\.threadId) ?? [])
+        }
         var directOwned: [ThreadKey: RiverPilotThread] = [:], retiredByOwner: [String: Set<String>] = [:]
         for h in hosts {
             guard let s = h.snapshot else { continue }
@@ -125,155 +128,133 @@ public enum ThreadGrouping {
                 < ($1.id == preferredOrderingHost ? 0 : 1, $1.online ? 0 : 1, $1.id)
         }
         let warpsById = Dictionary((orderedHosts + hosts.sorted { $0.id < $1.id }).flatMap(\.warps).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var allKeys: Set<ThreadKey> = []
-        var seenKeys: Set<ThreadKey> = []
-        var resolvedByKey: [ThreadKey: RiverPilotThread] = [:]
-        var entriesByHost: [(hostIndex: Int, host: HostState, entries: [(host: String, hostName: String?, thread: RiverPilotThread)])] = []
-        for (hostIndex, host) in orderedHosts.enumerated() {
+        var rows: [ThreadRow] = []
+        var displays: [ThreadKey: HostState] = [:]
+        for host in orderedHosts {
             guard let snapshot = host.snapshot else { continue }
-            let rawEntries: [(host: String, hostName: String?, thread: RiverPilotThread)] =
-                (snapshot.sidebarThreads?.map { ($0.host, $0.hostName, $0.thread) }
-                    ?? snapshot.threads.map { (host.id, nil, $0) })
-                .filter { $0.thread.placement != .retired }
-                .sorted {
-                    if $0.thread.placement != $1.thread.placement { return $0.thread.placement == .active }
-                    if $0.thread.position != $1.thread.position { return $0.thread.position < $1.thread.position }
-                    return ($0.thread.id, $0.host) < ($1.thread.id, $1.host)
-                }
-            var resolved: [(host: String, hostName: String?, thread: RiverPilotThread)] = []
-            for (ownerId, entryHostName, raw) in rawEntries {
-                let dedupKey = ThreadKey(host: ownerId, thread: raw.id)
-                if seenKeys.contains(dedupKey) { continue }
-                let direct = directOwned[dedupKey]
-                if unified, ownerId != host.id, direct?.placement == .retired || retiredByOwner[ownerId]?.contains(raw.id) == true { continue }
-                var thread = direct ?? raw
-                if direct != nil {
-                    thread.position = raw.position
-                    if !unified {
-                        thread.placement = raw.placement
-                        thread.warp = raw.warp
-                        thread.parent = raw.parent
-                    }
-                }
-                guard thread.placement != .retired else { continue }
-                allKeys.insert(dedupKey)
-                guard placement == nil || thread.placement == placement else { continue }
-                seenKeys.insert(dedupKey)
-                resolvedByKey[dedupKey] = thread
-                resolved.append((ownerId, entryHostName, thread))
+            var entries: [(host: String, name: String?, thread: RiverPilotThread)]
+            if let sidebar = snapshot.sidebarThreads, placement != .retired {
+                entries = sidebar.map { ($0.host, $0.hostName, $0.thread) }
+            } else {
+                entries = snapshot.threads.map { (host.id, nil, $0) }
             }
-            entriesByHost.append((hostIndex, host, resolved))
-        }
-        let parents = ParentLookup(keys: allKeys)
-        struct LooseKey: Hashable { let root: ThreadKey; let placement: Placement }
-        var result: [WarpSection] = []
-        var rowsBySection: [String: [ThreadRow]] = [:]
-        var sectionByKey: [ThreadKey: String] = [:]
-        var looseSection: [LooseKey: String] = [:]
-        var sectionIndex: [String: Int] = [:], lastLoose: [Placement: String] = [:]
-        for (hostIndex, host, resolvedEntries) in entriesByHost {
-            let warps = Dictionary(host.warps.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            // Threads in no warp share one section with the unwarped threads
-            // right before them; a family stays in its root's section.
-            var run: (key: String, placement: Placement)?
-            for (ownerId, entryHostName, thread) in resolvedEntries {
-                let dedupKey = ThreadKey(host: ownerId, thread: thread.id)
-                var curKey = dedupKey
-                var curThread = thread
-                var visited: Set<ThreadKey> = [curKey]
-                var ancestorSection: String?
-                var ancestorWarp: String?
-                while let pid = curThread.parent,
-                    let parentKey = parents.resolveParentKey(childHostId: curKey.host, parentId: pid)
-                {
-                    if ancestorSection == nil, let sec = sectionByKey[parentKey],
-                        let idx = sectionIndex[sec], result[idx].placement == thread.placement
-                    {
-                        ancestorSection = sec
-                    }
-                    guard let parent = resolvedByKey[parentKey] else { break }
-                    if ancestorWarp == nil, parent.placement == thread.placement, let w = parent.warp {
-                        ancestorWarp = w
-                    }
-                    guard visited.insert(parentKey).inserted else { break }
-                    curKey = parentKey
-                    curThread = parent
+            // The first desktop showing a thread owns its position, even on a direct connection to the owner.
+            entries.sort {
+                ($0.thread.position ?? .max, $0.thread.id, $0.host) < ($1.thread.position ?? .max, $1.thread.id, $1.host)
+            }
+            for (ownerId, name, raw) in entries {
+                let key = ThreadKey(host: ownerId, thread: raw.id)
+                if displays[key] != nil { continue }
+                if unified, ownerId != host.id, retiredByOwner[ownerId]?.contains(raw.id) == true { continue }
+                var thread = directOwned[key] ?? raw
+                thread.position = raw.position
+                if !unified {
+                    thread.placement = raw.placement
+                    thread.warp = raw.warp
+                    thread.parent = raw.parent
+                    thread.role = raw.role
+                    thread.delegation = raw.delegation
                 }
-                let rootKey = curKey
-                let effectiveWarp = thread.warp ?? ancestorWarp
-                let rowWarp = thread.warp.flatMap { warps[$0] ?? warpsById[$0] }
-                let sectionWarp = effectiveWarp.flatMap { warps[$0] ?? warpsById[$0] }
-                let key: String
-                if let warpId = effectiveWarp {
-                    key = unified ? "all/\(thread.placement.rawValue)/warp/\(warpId)" : "\(host.id)/\(thread.placement.rawValue)/\(warpId)"
-                    run = nil
-                } else {
-                    let looseKey = LooseKey(root: rootKey, placement: thread.placement)
-                    let trailing = (unified && hostIndex > 0) ? lastLoose[thread.placement].flatMap { k in sectionIndex[k].flatMap { result[$0].warpId == nil ? k : nil } } : nil
-                    let joined = run.flatMap { $0.placement == thread.placement ? $0.key : nil }
-                    key = ancestorSection ?? looseSection[looseKey] ?? joined ?? trailing
-                        ?? (unified ? "all/\(thread.placement.rawValue)/loose/\(host.id)/\(rootKey.thread)" : "\(host.id)/\(thread.placement.rawValue)/\(rootKey.thread)")
-                    let isLoose = sectionIndex[key].map { result[$0].warpId == nil } ?? true
-                    if isLoose { looseSection[looseKey] = key; run = (key, thread.placement) } else { run = nil }
-                }
-                if sectionByKey[dedupKey] == nil { sectionByKey[dedupKey] = key }
+                guard thread.placement != .retired || placement == .retired else { continue }
                 let owner = owners[ownerId]
                 let hostName = ThreadHostAvailability.cleanHostDisplayName(owner?.name)
                     ?? ThreadHostAvailability.cleanHostDisplayName(pairedHostNames[ownerId])
-                    ?? ThreadHostAvailability.cleanHostDisplayName(entryHostName)
+                    ?? ThreadHostAvailability.cleanHostDisplayName(name)
                     ?? ThreadHostAvailability.ownerHostName(hostId: ownerId, threadId: thread.id, hosts: hosts, pairedName: pairedHostNames[ownerId]) ?? ""
-                let resolvedParent = thread.parent.flatMap { parents.resolveParentKey(childHostId: ownerId, parentId: $0) }
-                let row = ThreadRow(
+                displays[key] = host
+                rows.append(ThreadRow(
                     hostId: ownerId, hostName: hostName, hostOnline: owner?.online == true, thread: thread,
-                    attention: attention(thread, items: owner?.snapshot?.items ?? [], alerts: owner?.snapshot?.alerts[thread.id] ?? 0),
-                    warpName: rowWarp?.name, resolvedParentKey: .some(resolvedParent))
-                if rowsBySection[key] == nil {
-                    let sectionHostId: String = !unified || effectiveWarp == nil ? host.id
-                        : ([host, owner].compactMap { $0 }.first { h in h.warps.contains { $0.id == effectiveWarp } && h.snapshot?.capabilities?.warpEdits == true }?.id
-                            ?? orderedHosts.first { h in h.warps.contains { $0.id == effectiveWarp } && h.snapshot?.capabilities?.warpEdits == true }?.id
-                            ?? orderedHosts.first { h in h.warps.contains { $0.id == effectiveWarp } }?.id
-                            ?? (warps[effectiveWarp!] != nil ? host.id : ownerId))
-                    sectionIndex[key] = result.count
-                    lastLoose[thread.placement] = key
-                    result.append(WarpSection(
-                        id: key, hostId: sectionHostId, warpId: effectiveWarp, placement: thread.placement,
-                        title: sectionWarp?.name ?? (effectiveWarp == nil ? "Threads" : "Warp"), color: sectionWarp?.color, rows: []))
-                }
-                rowsBySection[key, default: []].append(row)
+                    attention: waitingByOwner[ownerId]?.contains(thread.id) == true ? .waiting
+                        : attention(thread, items: [], alerts: owner?.snapshot?.alerts[thread.id] ?? 0),
+                    warpName: thread.warp.flatMap { warpsById[$0]?.name }))
             }
         }
-        for index in result.indices {
-            result[index].rows = familyOrder(rowsBySection[result[index].id] ?? [])
+
+        // threadTree.ts builds families before threadSegments looks at warps. Only a root sets a block's position.
+        var ordered = families(rows).filter { placement == nil || $0[0].thread.placement == placement }
+        if placement == .retired {
+            func latest(_ family: [ThreadRow]) -> String { family.compactMap(\.thread.lastUsedAt).max() ?? "" }
+            ordered.sort { latest($0) > latest($1) }
+        } else if placement == nil {
+            ordered.sort { $0[0].thread.placement == .active && $1[0].thread.placement != .active }
+        }
+        var result: [WarpSection] = []
+        var blocks: [String: Int] = [:]
+        for family in ordered {
+            let root = family[0]
+            guard let host = displays[root.key] else { continue }
+            let place = root.thread.placement
+            let warp = root.thread.warp.flatMap { warpsById[$0] }
+            if place == .active {
+                if let warp {
+                    if let index = blocks[warp.id] {
+                        result[index].rows.append(contentsOf: family)
+                        continue
+                    }
+                    blocks[warp.id] = result.count
+                } else if let last = result.indices.last, result[last].warpId == nil {
+                    result[last].rows.append(contentsOf: family)
+                    continue
+                }
+            }
+            let scope = unified ? allHosts : host.id
+            let id: String
+            if place == .active, let warp {
+                id = unified ? "warp/\(warp.id)" : warp.id
+            } else {
+                id = unified ? "loose/\(root.id)" : root.thread.id
+            }
+            var editor = host
+            if unified, let warp {
+                let candidates = [host, owners[root.hostId]].compactMap { $0 } + orderedHosts
+                editor = candidates.first { h in h.snapshot?.capabilities?.warpEdits == true && h.warps.contains { $0.id == warp.id } }
+                    ?? orderedHosts.first { h in h.warps.contains { $0.id == warp.id } } ?? host
+            }
+            result.append(WarpSection(
+                id: "\(scope)/\(place.rawValue)/\(id)", hostId: editor.id, warpId: warp?.id,
+                placement: place, title: warp?.name ?? "Threads", color: warp?.color, rows: family))
         }
         return result
     }
 
-    private static func familyOrder(_ rows: [ThreadRow]) -> [ThreadRow] {
-        let byKey = Dictionary(rows.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
-        func parentOf(_ r: ThreadRow) -> ThreadRow? {
-            r.resolvedParentKey.flatMap { $0 }.flatMap { byKey[$0] }
+    private static func families(_ rows: [ThreadRow]) -> [[ThreadRow]] {
+        let byKey = Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0) })
+        let lookup = ParentLookup(keys: byKey.keys)
+        func parent(_ row: ThreadRow, followAuthors: Bool) -> ThreadRow? {
+            let thread = row.thread
+            guard let id = followAuthors && thread.role?.kind == "reviewer" ? thread.role?.author : thread.parent,
+                let key = lookup.resolveParentKey(childHostId: row.hostId, parentId: id) else { return nil }
+            return byKey[key]
         }
-        var children: [String: [ThreadRow]] = [:]
-        for row in rows {
-            if let parent = parentOf(row) { children[parent.id, default: []].append(row) }
-        }
-        var emitted: Set<String> = []
-        var result: [ThreadRow] = []
-        for row in rows where !emitted.contains(row.id) {
-            var root = row
-            var ancestors: Set<String> = [root.id]
-            while let parent = parentOf(root) {
-                if !ancestors.insert(parent.id).inserted { root = row; break }
-                root = parent
+        func nestsUnder(_ row: ThreadRow) -> ThreadKey? {
+            // Only reviewer nesting follows author links when checking for cycles.
+            let reviewer = row.thread.parent == nil && row.thread.placement != .retired
+            guard let above = parent(row, followAuthors: reviewer), above.thread.warp == row.thread.warp,
+                above.thread.placement == row.thread.placement || (row.thread.parent != nil && row.thread.delegation == "finished")
+            else { return nil }
+            var seen: Set<ThreadKey> = [row.key]
+            var ancestor: ThreadRow? = above
+            while let current = ancestor {
+                guard seen.insert(current.key).inserted else { return nil }
+                ancestor = parent(current, followAuthors: reviewer)
             }
+            return above.key
+        }
+        var children: [ThreadKey?: [ThreadRow]] = [:]
+        for var row in rows {
+            let key = nestsUnder(row)
+            row.resolvedParentKey = .some(key)
+            children[key, default: []].append(row)
+        }
+        return (children[nil] ?? []).map { root in
             var pending = [root]
+            var family: [ThreadRow] = []
             while let member = pending.popLast() {
-                guard emitted.insert(member.id).inserted else { continue }
-                result.append(member)
-                pending.append(contentsOf: (children[member.id] ?? []).reversed())
+                family.append(member)
+                pending.append(contentsOf: (children[member.key] ?? []).reversed())
             }
+            return family
         }
-        return result
     }
 
     public static func timeAgo(since: Date, now: Date) -> String {
