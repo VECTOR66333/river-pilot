@@ -54,7 +54,7 @@ export function useUpdates() {
    */
   const check = useCallback(async () => {
     setOpen(true);
-    if (statusRef.current?.renamedInstance) return;
+    if (statusRef.current?.renamedInstance || statusRef.current?.packageManager) return;
     if (operation.current) return;
     operation.current = true;
     setPending(true);
@@ -257,10 +257,12 @@ export function UpdateDialog({ updates }: { updates: Updates }) {
   const restarting = phase === 'installing' && !saving;
   const development = status?.development || status?.installedChannel === 'dev';
   const renamed = !!status?.renamedInstance;
+  const packageManager = status?.packageManager ?? null;
+  const managedExternally = renamed || !!packageManager;
   const appName = status?.instanceName ?? 'River Pilot';
-  const available = renamed ? null : status?.available;
+  const available = managedExternally ? null : status?.available;
   /** The channel's build, older than this one, that River Pilot stays ahead of. */
-  const behind = !available && !development && !renamed ? status?.behind : null;
+  const behind = !available && !development && !managedExternally ? status?.behind : null;
   const activeChannel = activeUpdateChannel(status);
   const channelName = activeChannel === 'main' ? 'Main' : 'Release';
   /** The older build the user asked to go back to, until they confirm or cancel. */
@@ -299,7 +301,7 @@ export function UpdateDialog({ updates }: { updates: Updates }) {
           aria-label="Update channel"
           aria-describedby="update-channel-description"
           value={activeChannel}
-          disabled={!status || busy || status.clientOnly || renamed}
+          disabled={!status || busy || status.clientOnly || managedExternally}
           onChange={(event) => void updates.setChannel(event.target.value as UpdateChannel)}
         >
           <option value="release">Release</option>
@@ -332,7 +334,9 @@ export function UpdateDialog({ updates }: { updates: Updates }) {
         <p role="status">
           {renamed
             ? `Updates are disabled on this renamed side-by-side instance (“${appName}”) so it won’t overwrite the main River Pilot installation.`
-            : status?.clientOnly
+            : packageManager
+              ? `Managed by system package manager (${packageManager}). Install newer releases using your system package manager.`
+              : status?.clientOnly
               ? 'This client-only window does not manage updates. Update its app copy and daemon separately.'
               : development
                 ? 'Development builds can save an update channel but do not install updates. Install a signed River Pilot build to use automatic updates.'
@@ -355,10 +359,10 @@ export function UpdateDialog({ updates }: { updates: Updates }) {
         </p>
       )}
       {phase === 'staging' && <p role="status">Preparing update in the background…</p>}
-      {!renamed && phase === 'ready' && <p role="status">Ready to restart.</p>}
+      {!managedExternally && phase === 'ready' && <p role="status">Ready to restart.</p>}
       {saving && <p role="status">Saving work… Closing this window cancels the restart.</p>}
       {restarting && <p role="status">Restarting…</p>}
-      {!renamed && error && <p role="alert">{error}</p>}
+      {!managedExternally && error && <p role="alert">{error}</p>}
       {confirmingBack ? (
         <div className="update-actions">
           <button onClick={() => setBackAsked(null)}>Cancel</button>
@@ -378,7 +382,7 @@ export function UpdateDialog({ updates }: { updates: Updates }) {
             {saving ? 'Cancel restart' : restarting || !available ? 'Close' : 'Later'}
           </button>
           {/* A staged go-back asks one thing: go back on Restart, or stay. */}
-          {!development && !status?.clientOnly && !renamed && !available?.back && (
+          {!development && !status?.clientOnly && !managedExternally && !available?.back && (
             <button disabled={busy || !status} onClick={() => void updates.check()}>
               {error ? 'Retry' : 'Check for updates'}
             </button>

@@ -89,11 +89,75 @@ installer.
 
 ## The Linux desktop
 
-The desktop app runs on Linux on x86_64 or aarch64: Ubuntu 22.04 or newer, or
-another distribution with glibc 2.35 and WebKitGTK 4.1. Install it from a
-graphical session with the same `install.sh` command as on a Mac. It needs
-`curl`, `jq`, `minisign`, and a systemd user session (no GitHub CLI required);
-the window needs WebKitGTK:
+The desktop app runs on Linux on `x86_64` or `aarch64` with **glibc 2.35 and
+WebKitGTK 4.1** or newer: Ubuntu 22.04/24.04+, Debian 12/13+, Fedora 38+,
+openSUSE Leap 15.6+ / Tumbleweed, and RHEL/Rocky/AlmaLinux 10 (with EPEL 10).
+RHEL/Rocky/AlmaLinux 9 is not supported for the desktop app because EL9 does
+not ship WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) in standard repositories
+(the headless Linux daemon runs on glibc 2.31+, including EL9).
+
+### Native `.deb` and `.rpm` packages
+
+Download the package for your architecture (`x86_64` or `aarch64`) from the
+[latest release](https://github.com/riverai-org/river-pilot/releases/latest):
+
+- **Debian / Ubuntu** (`River-Pilot-linux-x86_64.deb`, `River-Pilot-linux-aarch64.deb`):
+
+  ```sh
+  sudo apt install ./River-Pilot-linux-x86_64.deb
+  ```
+
+- **Fedora / RHEL 10 / Rocky 10 / AlmaLinux 10** (`River-Pilot-linux-x86_64.rpm`, `River-Pilot-linux-aarch64.rpm`):
+
+  On **AlmaLinux 10** or **Rocky Linux 10**, enable CRB and EPEL 10 first so `webkit2gtk4.1` is available:
+
+  ```sh
+  sudo dnf install -y epel-release
+  sudo dnf config-manager --set-enabled crb
+  ```
+
+  On **RHEL 10**, enable CodeReady Builder and EPEL 10 first:
+
+  ```sh
+  sudo subscription-manager repos --enable "codeready-builder-for-rhel-10-$(arch)-rpms"
+  sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+  ```
+
+  Then install River Pilot (on Fedora, run this directly):
+
+  ```sh
+  sudo dnf install ./River-Pilot-linux-x86_64.rpm
+  ```
+
+- **openSUSE**:
+
+  ```sh
+  sudo zypper install ./River-Pilot-linux-x86_64.rpm
+  ```
+
+Each package installs River Pilot into `/usr/lib/river-pilot/` (alongside
+`THIRD-PARTY-NOTICES.txt` and the remote `daemon/linux-{x86_64,aarch64}` binaries
+that `river-pilot daemon install <host>` uploads), places the `river-pilot`
+launcher in `/usr/bin/river-pilot`, and registers the desktop entry
+(`/usr/share/applications/ai.river.pilot.desktop`) and hicolor icons. Package
+installs disable in-app self-updates so your system package manager owns
+upgrades; install a newer `.deb` or `.rpm` to upgrade.
+
+If you previously installed River Pilot with `install.sh`, remove the user-local
+launcher and desktop entry so `/usr/bin/river-pilot` and the system menu entry
+take precedence:
+
+```sh
+systemctl --user disable --now river-pilot-desktop-heal.timer 2>/dev/null || true
+rm -f ~/.local/bin/river-pilot ~/.local/share/applications/ai.river.pilot.desktop
+rm -rf ~/.local/lib/river-pilot
+```
+
+### Rootless per-user install (`install.sh`)
+
+To install without root and receive automatic in-app updates, run `install.sh`
+from a graphical session. It needs `curl`, `jq`, `minisign`, and a systemd user
+session (no GitHub CLI required); the window needs WebKitGTK:
 
 ```sh
 sudo apt-get install -y curl jq minisign libwebkit2gtk-4.1-0 libayatana-appindicator3-1

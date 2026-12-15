@@ -1301,6 +1301,170 @@ describe('SharePopover and ShareTrigger', () => {
     expect(secondDialog.querySelector('.share-spinner')).toBeNull();
     expect(buttonByText(secondDialog, 'Create link')).toBeDefined();
   });
+
+  it('shows audience selector only for multi-audience providers, reaches Recipient emails, and sends chosen audience', async () => {
+    const multiAudienceProvider: ShareProviderInfo = {
+      id: 'team-cloud',
+      label: 'Team Cloud',
+      audienceKind: 'org',
+      audienceLabel: 'Your organization',
+      supportedAudiences: [
+        { kind: 'org', label: 'Your organization' },
+        { kind: 'emails', label: 'Specific people in org' },
+      ],
+      capabilities: {
+        browserUrl: true,
+        authGated: true,
+        liveUpdates: true,
+        offlineDurable: true,
+        supportsEmailAcl: true,
+      },
+      status: { kind: 'ready' },
+    };
+    const singleAudienceProvider: ShareProviderInfo = {
+      ...PUBLIC_LINK_PROVIDER,
+      id: 'github-gist',
+      label: 'GitHub · Gist',
+      supportedAudiences: [{ kind: 'anyone_with_link', label: 'Anyone with the link' }],
+    };
+    const noEmailAclProvider: ShareProviderInfo = {
+      ...ORG_PROVIDER,
+      id: 'org-no-acl',
+      label: 'Org Only',
+      supportedAudiences: [
+        { kind: 'org', label: 'Your organization' },
+        { kind: 'emails', label: 'Specific people' },
+      ],
+      capabilities: { ...ORG_PROVIDER.capabilities, supportsEmailAcl: false },
+    };
+    // ORG_PROVIDER omits `supportedAudiences` (older daemon compatibility).
+    const providers = [
+      multiAudienceProvider,
+      singleAudienceProvider,
+      ORG_PROVIDER,
+      noEmailAclProvider,
+    ];
+    let currentShares: ArtifactShare[] = [];
+
+    mocks.workflow.mockImplementation(async (_threadId, op, input) => {
+      if (op === 'share_providers') return { providers };
+      if (op === 'share_list') return { shares: currentShares };
+      if (op === 'share_create') {
+        const created = makeShare({
+          provider: String(input?.provider ?? 'team-cloud'),
+          providerLabel: 'Team Cloud',
+          audienceKind: (input?.audienceKind as ArtifactShare['audienceKind']) ?? 'org',
+          audienceLabel: '2 invited people',
+          audienceEmails: (input?.audienceEmails as string[]) ?? [],
+        });
+        currentShares = [created];
+        return { share: created };
+      }
+      return {};
+    });
+
+    await renderWithCaps(
+      <ShareTrigger
+        threadId="thread-1"
+        targetKind="brief"
+        targetRef="brief-1"
+        title="Weekly Status Brief"
+      />,
+    );
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Share"]')!.click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('.share-popover')!;
+
+    // Multi-audience provider renders the Audience selector defaulting to `org`, hiding emails input.
+    const audienceSelect = dialog.querySelector<HTMLSelectElement>(
+      'select[aria-label="Share audience"]',
+    )!;
+    expect(audienceSelect).not.toBeNull();
+    expect([...audienceSelect.options].map((o) => [o.value, o.textContent])).toEqual([
+      ['org', 'Your organization'],
+      ['emails', 'Specific people in org'],
+    ]);
+    expect(audienceSelect.value).toBe('org');
+    expect(dialog.querySelector('input[placeholder*="name@example.com"]')).toBeNull();
+
+    // Selecting `emails` updates the badge and makes the Recipient emails field reachable.
+    await act(async () => {
+      audienceSelect.value = 'emails';
+      audienceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(dialog.querySelector('[data-audience="emails"]')?.textContent).toBe(
+      'Specific people in org',
+    );
+    const emailInput = dialog.querySelector<HTMLInputElement>(
+      'input[placeholder*="name@example.com"]',
+    )!;
+    expect(emailInput).not.toBeNull();
+
+    // Empty emails fail inline without calling share_create.
+    await act(async () => {
+      buttonByText(dialog, 'Create link')!.click();
+    });
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('recipient email');
+    expect(mocks.workflow).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'share_create',
+      expect.anything(),
+    );
+
+    // Switching to single-audience, old-daemon (no supportedAudiences), or supportsEmailAcl:false
+    // hides the audience selector and resets selection/emails on return.
+    const providerSelect = dialog.querySelector<HTMLSelectElement>(
+      'select[aria-label="Share provider"]',
+    )!;
+    for (const id of ['github-gist', ORG_PROVIDER.id, 'org-no-acl']) {
+      await act(async () => {
+        providerSelect.value = id;
+        providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(dialog.querySelector('select[aria-label="Share audience"]')).toBeNull();
+      expect(dialog.querySelector('input[placeholder*="name@example.com"]')).toBeNull();
+    }
+
+    // Switch back to Team Cloud -> resets to default `org`, then choose `emails` and publish.
+    await act(async () => {
+      providerSelect.value = 'team-cloud';
+      providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const backAudience = dialog.querySelector<HTMLSelectElement>(
+      'select[aria-label="Share audience"]',
+    )!;
+    expect(backAudience.value).toBe('org');
+    await act(async () => {
+      backAudience.value = 'emails';
+      backAudience.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const restoredInput = dialog.querySelector<HTMLInputElement>(
+      'input[placeholder*="name@example.com"]',
+    )!;
+    expect(restoredInput.value).toBe('');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        restoredInput,
+        'teammate@example.com, reviewer@example.com',
+      );
+      restoredInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      buttonByText(dialog, 'Create link')!.click();
+    });
+
+    expect(mocks.workflow).toHaveBeenCalledWith('thread-1', 'share_create', {
+      provider: 'team-cloud',
+      targetKind: 'brief',
+      targetRef: 'brief-1',
+      title: 'Weekly Status Brief',
+      liveSync: false,
+      audienceKind: 'emails',
+      audienceEmails: ['teammate@example.com', 'reviewer@example.com'],
+    });
+  });
 });
 
 describe('Action-bar and Settings integration', () => {
@@ -1547,6 +1711,148 @@ describe('Action-bar and Settings integration', () => {
       id: 'share-settings-1',
     });
     expect(group.querySelectorAll('.active-share-row')).toHaveLength(0);
+  });
+
+  it('lists ready providers read-only with status and supported audiences in ActiveSharesSettings', async () => {
+    const readyMulti: ShareProviderInfo = {
+      id: 'team-cloud',
+      label: 'Team Cloud',
+      audienceKind: 'org',
+      audienceLabel: 'Your organization',
+      supportedAudiences: [
+        { kind: 'org', label: 'Your organization' },
+        { kind: 'emails', label: 'Specific people in org' },
+      ],
+      capabilities: {
+        browserUrl: true,
+        authGated: true,
+        liveUpdates: true,
+        offlineDurable: true,
+        supportsEmailAcl: true,
+      },
+      status: { kind: 'ready' },
+    };
+    // Omits supportedAudiences to exercise old-daemon single-audience fallback.
+    const readySingleOldDaemon: ShareProviderInfo = {
+      ...PUBLIC_LINK_PROVIDER,
+      id: 'github-gist',
+      label: 'GitHub · Gist',
+    };
+    const unconfigured: ShareProviderInfo = {
+      ...ORG_PROVIDER,
+      id: 'unready-prov',
+      label: 'Unready Provider',
+      status: { kind: 'unconfigured', hint: 'Configure CLI first.' },
+    };
+
+    mocks.workflow.mockImplementation(async (_threadId, op) => {
+      if (op === 'share_providers') {
+        return { providers: [readyMulti, readySingleOldDaemon, unconfigured] };
+      }
+      if (op === 'share_list') return { shares: [] };
+      return {};
+    });
+
+    await renderWithCaps(<ActiveSharesSettings fail={vi.fn()} />);
+
+    const providersBox = container.querySelector<HTMLElement>('.active-shares-providers')!;
+    expect(providersBox).not.toBeNull();
+
+    const cloudRow = providersBox.querySelector<HTMLElement>('[data-share-provider="team-cloud"]')!;
+    expect(cloudRow).not.toBeNull();
+    expect(cloudRow.textContent).toContain('Team Cloud');
+    expect(cloudRow.textContent).toContain('Ready');
+    expect(cloudRow.querySelector('[data-audience="org"]')?.textContent).toBe('Your organization');
+    expect(cloudRow.querySelector('[data-audience="emails"]')?.textContent).toBe(
+      'Specific people in org',
+    );
+    expect(cloudRow.querySelectorAll('button')).toHaveLength(0);
+
+    const gistRow = providersBox.querySelector<HTMLElement>('[data-share-provider="github-gist"]')!;
+    expect(gistRow).not.toBeNull();
+    expect(gistRow.textContent).toContain('GitHub · Gist');
+    expect(gistRow.textContent).toContain('Ready');
+    const gistBadge = gistRow.querySelector<HTMLElement>('[data-audience="anyone_with_link"]')!;
+    expect(gistBadge.textContent).toBe('Anyone with the link');
+    expect(gistBadge.classList.contains('share-audience-warning')).toBe(true);
+    expect(gistRow.querySelectorAll('button')).toHaveLength(0);
+
+    const unreadyRow = providersBox.querySelector<HTMLElement>(
+      '[data-share-provider="unready-prov"]',
+    )!;
+    expect(unreadyRow).not.toBeNull();
+    expect(unreadyRow.textContent).toContain('Configure CLI first.');
+  });
+
+  it('dedupes BYO destinations out of Active Shares in Settings even against an older daemon without custom metadata', async () => {
+    // Old-daemon share_providers payload: no `supportedAudiences` and no `custom` marker.
+    const oldDaemonGist: ShareProviderInfo = {
+      ...PUBLIC_LINK_PROVIDER,
+      id: 'github-gist',
+      label: 'GitHub · Gist',
+    };
+    const oldDaemonByo: ShareProviderInfo = {
+      ...ORG_PROVIDER,
+      id: 'team-srv',
+      label: 'Team Server',
+      audienceKind: 'custom',
+      audienceLabel: 'Team members',
+    };
+    const byoView = {
+      id: 'team-srv',
+      kind: 'http',
+      label: 'Team Server',
+      url: 'https://share.example.test',
+      authHeader: 'Authorization',
+      authScheme: 'Bearer',
+      authGated: true,
+      audienceLabel: 'Team members',
+      effectiveAudienceLabel: 'Team members',
+      hasSecret: true,
+    };
+
+    mocks.workflow.mockImplementation(async (_threadId, op, input) => {
+      if (op === 'share_providers') return { providers: [oldDaemonGist, oldDaemonByo] };
+      if (op === 'share_list') return { shares: [] };
+      if (op === 'share_byo' && input?.action === 'list') return { providers: [byoView] };
+      return {};
+    });
+
+    Element.prototype.scrollIntoView = vi.fn();
+
+    await renderWithCaps(
+      <Settings
+        config={defaultConfig}
+        configPath="/fixture/config.toml"
+        updates={dummyUpdates}
+        chatgpt={{ status: null, phase: null, error: '', act: vi.fn() }}
+        section={{ page: 'sharing' }}
+        sharedClient={false}
+        close={vi.fn()}
+        fail={vi.fn()}
+      />,
+    );
+
+    const activeGroup = container.querySelector<HTMLElement>(
+      '.settings-group[data-group="Active Shares"]',
+    )!;
+    const customGroup = container.querySelector<HTMLElement>(
+      '.settings-group[data-group="Custom Share Destinations"]',
+    )!;
+    expect(activeGroup).not.toBeNull();
+    expect(customGroup).not.toBeNull();
+
+    // Built-in ready provider appears once in Active Shares (read-only).
+    expect(activeGroup.querySelector('[data-share-provider="github-gist"]')).not.toBeNull();
+    expect(activeGroup.textContent).toContain('GitHub · Gist');
+    expect(activeGroup.textContent).toContain('Ready');
+
+    // BYO destination appears ONLY under Custom Share Destinations, never duplicated in Active Shares.
+    expect(activeGroup.querySelector('[data-share-provider="team-srv"]')).toBeNull();
+    expect(activeGroup.textContent).not.toContain('Team Server');
+    expect(customGroup.querySelector('[data-byo-provider="team-srv"]')).not.toBeNull();
+    expect(customGroup.textContent).toContain('Team Server');
+    expect(container.textContent?.match(/Team Server/g)).toHaveLength(1);
   });
 });
 

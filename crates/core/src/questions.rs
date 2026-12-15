@@ -258,6 +258,8 @@ impl Store {
                     multiple: question.multiple,
                     recommendation,
                     recommendations,
+                    blocked_on: question.blocked_on,
+                    context: question.context,
                     answer: None,
                 }
             })

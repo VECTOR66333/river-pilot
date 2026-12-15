@@ -69,6 +69,9 @@ class BuildMetadataTests(unittest.TestCase):
             "bundle_version": "2026.9.28",
             "commit_sha": sha,
             "build_timestamp": 1790591400,
+            "deb_version": f"0.0.0.20260928.103000+g{sha[:8]}-1",
+            "rpm_version": "0.0.0.20260928.103000",
+            "rpm_release": f"1.g{sha[:8]}",
         }
 
     def test_same_day_commits_carry_strictly_increasing_build_timestamps(self):
@@ -146,14 +149,44 @@ class BuildMetadataTests(unittest.TestCase):
         assert meta_shallow == meta_d
 
     def test_main_channel_changes_version_without_changing_build_identity(self):
-        self.commit("first")
+        sha = self.commit("first")
         release = self.metadata()
         assert self.metadata(channel="release") == release
         assert self.metadata(channel="main") == {
             **release,
             "version": release["version"] + ".main",
             "channel": "main",
+            "deb_version": f"0.0.0.20260928.103000+main.g{sha[:8]}-1",
+            "rpm_release": f"1.main.g{sha[:8]}",
         }
+
+    def test_package_versions_are_valid_monotonic_and_below_0_0_1(self):
+        import re
+
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T00:05:00+00:00"
+        self.commit("early")
+        early = self.metadata()
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T15:30:45+00:00"
+        self.commit("later")
+        later = self.metadata()
+
+        # Debian policy §5.6.12: starts with digit, only [0-9A-Za-z.+~:-].
+        deb_re = re.compile(r"^[0-9][0-9A-Za-z.+~]*-[0-9A-Za-z.+~]+$")
+        # RPM Version/Release: strictly [A-Za-z0-9._~^] (no '-' or '+').
+        rpm_re = re.compile(r"^[0-9A-Za-z._~^]+$")
+        for meta in (early, later):
+            assert deb_re.match(meta["deb_version"]), meta["deb_version"]
+            assert rpm_re.match(meta["rpm_version"]), meta["rpm_version"]
+            assert rpm_re.match(meta["rpm_release"]), meta["rpm_release"]
+            # Numeric segments start with 0.0.0 so a future 0.0.1 or 1.0.0
+            # upgrades cleanly without an Epoch bump.
+            parts = [int(p) for p in meta["rpm_version"].split(".")]
+            assert parts[:3] == [0, 0, 0]
+            assert tuple(parts) < (0, 0, 1)
+
+        early_parts = tuple(int(p) for p in early["rpm_version"].split("."))
+        later_parts = tuple(int(p) for p in later["rpm_version"].split("."))
+        assert later_parts > early_parts
 
     def test_unknown_channel_fails_without_metadata(self):
         self.commit("first")

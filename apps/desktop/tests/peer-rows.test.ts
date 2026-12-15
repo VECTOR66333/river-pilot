@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { groupPeers, peerExcerpt, peerText, scriptName } from '../src/peerRows';
+import { groupPeers, peerExcerpt, peerLabel, peerText, scriptName } from '../src/peerRows';
 import type { Item } from '../src/types';
 
 const base: Item = {
@@ -78,4 +78,10 @@ it('names a script sender by its label and leaves thread ids to the thread refer
   expect(scriptName('script')).toBe('Script');
   expect(scriptName('0b5f4c1e-9a7d-4a43-8d0e-3c1b2a9f6e10')).toBeUndefined();
   expect(scriptName('scripted')).toBeUndefined();
+});
+
+it('labels an advisory review apart from a plain message', () => {
+  expect(peerLabel({ kind: 'message', review: true })).toBe('review');
+  expect(peerLabel({ kind: 'message' })).toBe('message');
+  expect(peerLabel({ kind: 'watch' })).toBe('digest');
 });

@@ -212,6 +212,17 @@ pub fn settle(
         }
         return Ok(None);
     }
+    if let Some(pm) = bundle::package_manager(&app) {
+        if state.transaction.is_some() {
+            warn!(
+                app = %app.display(),
+                package_manager = %pm,
+                "River Pilot at this path is managed by the system package manager; the update in flight leaves it alone"
+            );
+            return Ok(Some(Decision::Wait));
+        }
+        return Ok(None);
+    }
     // On non-Unix (Windows), reconcile any interrupted 3-rename swap using
     // only trusted `app`, `paths.staging(&app)`, and durable `state.transaction`
     // before inspecting the installed bundle or transaction decision.
@@ -1384,6 +1395,14 @@ pub(crate) fn heal_from(paths: &Paths, platform: &dyn Platform, source: &dyn Sou
         );
         return Ok(());
     }
+    if let Some(pm) = bundle::package_manager(&app) {
+        info!(
+            app = %app.display(),
+            package_manager = %pm,
+            "River Pilot at this path is managed by the system package manager; heal leaves it alone"
+        );
+        return Ok(());
+    }
     let running = !platform.running(&app)?.is_empty();
     let damaged = !running
         && match bundle::installed(&app) {
@@ -1483,6 +1502,7 @@ fn adopt_from(
     source: &Path,
     disable: bool,
 ) -> Result<()> {
+    ensure_not_package_managed(app)?;
     // Waited for as long as any other installer step: adoption runs in the
     // background, and this app's state must not start before the user's
     // choices in the replaced one have carried over (`hand_over`).
@@ -1948,8 +1968,23 @@ fn remove_safe_staging_dir(dir: &Path, bundle_name: &str) {
     }
 }
 
-/// Refuses an install path that holds another app (`bundle::foreign`):
-/// River Pilot never installs over, swaps or repairs a bundle that is not its own.
+/// Refuses an install path owned by the system package manager (`deb`/`rpm`):
+/// in-place swaps would fail on root-owned directories and corrupt package
+/// manager file tracking.
+fn ensure_not_package_managed(app: &Path) -> Result<()> {
+    if let Some(pm) = bundle::package_manager(app) {
+        bail!(
+            "{} at {} is managed by the system package manager ({pm}); upgrade it using your system package manager",
+            crate::flavor::current().product_name,
+            app.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses an install path that holds another app (`bundle::foreign`) or a
+/// system package-managed install (`bundle::package_manager`): River Pilot
+/// never installs over, swaps or repairs a bundle that is not its own.
 fn ensure_ours(app: &Path) -> Result<()> {
     if let Some(other) = bundle::foreign(app) {
         bail!(
@@ -1957,7 +1992,7 @@ fn ensure_ours(app: &Path) -> Result<()> {
             app.display()
         );
     }
-    Ok(())
+    ensure_not_package_managed(app)
 }
 
 /// Moves this app's installer state out of the folder every River Pilot app on
@@ -3042,5 +3077,133 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs_err::read(paths.installer()).unwrap(), b"installer");
+    }
+
+    #[test]
+    fn package_managed_bundle_is_refused_by_adopt_and_ensure_ours_and_left_alone_by_heal() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::app(root.path().join("home"));
+        let source = bundled_installer(root.path());
+        let app = root.path().join("river-pilot");
+        if cfg!(target_os = "macos") {
+            fs_err::create_dir_all(app.join("Contents")).unwrap();
+            fs_err::write(
+                app.join("Contents/Info.plist"),
+                "<dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>ai.river.pilot</string>\n\t<key>RiverPilotBuildID</key>\n\t<string>261205-deadbeef</string>\n\t<key>RiverPilotPackageManager</key>\n\t<string>deb</string>\n</dict>",
+            )
+            .unwrap();
+        } else {
+            fs_err::create_dir_all(&app).unwrap();
+            fs_err::write(
+                app.join(bundle::LINUX_INFO),
+                r#"{"CFBundleIdentifier":"ai.river.pilot","RiverPilotBuildID":"261205-deadbeef","RiverPilotPackageManager":"deb"}"#,
+            )
+            .unwrap();
+        }
+
+        let err = ensure_ours(&app).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("system package manager (deb)"),
+            "{err:#}"
+        );
+
+        let agents = Agents::default();
+        let adopt_err = adopt_from(
+            &paths,
+            &agents,
+            &app,
+            Some(Channel::Release),
+            "0.0.0+261205-deadbeef",
+            &source,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{adopt_err:#}").contains("system package manager (deb)"),
+            "{adopt_err:#}"
+        );
+        assert!(
+            agents.0.borrow().is_empty(),
+            "adopt must not touch service managers for package-managed installs"
+        );
+        assert!(
+            !paths.state().exists(),
+            "adopt must not write state for package-managed installs"
+        );
+
+        // If an older installer state still points at this path, heal leaves it
+        // alone without erroring or contacting any release source.
+        struct PanicSource;
+        impl Source for PanicSource {
+            fn pointer(&self, _: Channel) -> Result<release::Pointer> {
+                panic!("heal must not contact GitHub for a package-managed bundle")
+            }
+            fn compare(&self, _: &str, _: &str) -> Result<String> {
+                panic!("heal must not compare commits for a package-managed bundle")
+            }
+            fn fetch(
+                &self,
+                _: &release::Pointer,
+                _: Channel,
+                _: &Path,
+                _: &mut dyn FnMut(Event),
+            ) -> Result<Fetched> {
+                panic!("heal must not download archives for a package-managed bundle")
+            }
+        }
+        crate::state::write_json(
+            &paths.state(),
+            &State {
+                app: Some(app.clone()),
+                ..State::default()
+            },
+        )
+        .unwrap();
+        heal_from(&paths, &agents, &PanicSource).unwrap();
+
+        // Even with an overdue in-flight transaction and a staged rollback bundle,
+        // settle() and heal_from() must leave a package-managed bundle and its
+        // marker untouched instead of rolling back over it.
+        let old_id = BuildId::parse("261204-11111111").unwrap();
+        let new_id = BuildId::parse("261205-deadbeef").unwrap();
+        let staging = paths.staging(&app);
+        if cfg!(target_os = "macos") {
+            fs_err::create_dir_all(staging.join("Contents")).unwrap();
+            fs_err::write(
+                staging.join("Contents/Info.plist"),
+                "<dict>\n\t<key>CFBundleIdentifier</key>\n\t<string>ai.river.pilot</string>\n\t<key>RiverPilotBuildID</key>\n\t<string>261204-11111111</string>\n</dict>",
+            )
+            .unwrap();
+        } else {
+            fs_err::create_dir_all(&staging).unwrap();
+            fs_err::write(
+                staging.join(bundle::LINUX_INFO),
+                r#"{"CFBundleIdentifier":"ai.river.pilot","RiverPilotBuildID":"261204-11111111"}"#,
+            )
+            .unwrap();
+        }
+        crate::state::write_json(
+            &paths.state(),
+            &State {
+                app: Some(app.clone()),
+                transaction: Some(Transaction {
+                    from: Build {
+                        id: old_id,
+                        channel: Channel::Release,
+                    },
+                    to: Build {
+                        id: new_id.clone(),
+                        channel: Channel::Release,
+                    },
+                    swapped_at: 1,
+                    supervised: true,
+                }),
+                ..State::default()
+            },
+        )
+        .unwrap();
+        heal_from(&paths, &agents, &PanicSource).unwrap();
+        assert_eq!(bundle::installed(&app).as_ref(), Some(&new_id));
+        assert_eq!(bundle::package_manager(&app).as_deref(), Some("deb"));
     }
 }

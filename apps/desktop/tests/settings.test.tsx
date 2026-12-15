@@ -347,6 +347,34 @@ it('saves the title bar’s warp name, on by default, and hides the toggle for a
   expect(toggle()).toBeUndefined();
 });
 
+it('saves sidebar idle folding, on by default, and hides the toggle for a host that cannot store it', async () => {
+  await go('Appearance');
+  const toggle = () =>
+    [...container.querySelectorAll('label')]
+      .find((label) => label.textContent === 'Fold idle threads in the thread list')
+      ?.querySelector('input');
+  expect(toggle()!.checked).toBe(true);
+  await act(async () => toggle()!.click());
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { sidebar: { foldIdle: false } },
+  });
+  await act(async () =>
+    root.render(
+      <Settings
+        config={{ ...defaultConfig, sidebar: undefined }}
+        configPath="/fixture/config.toml"
+        updates={updates}
+        chatgpt={{ status: null, phase: null, error: '', act: vi.fn() }}
+        section="general"
+        close={close}
+        fail={fail}
+      />,
+    ),
+  );
+  expect(toggle()).toBeUndefined();
+});
+
 it('does not offer unsupported chat patches to an older daemon', async () => {
   await act(async () =>
     root.render(

@@ -4536,10 +4536,13 @@ a.pr-status-token:hover {
   line-height: 1.4;
   cursor: pointer;
 }
-.reader-action:hover,
-.reader-action:focus-visible {
+.reader-action:hover:not(:disabled),
+.reader-action:focus-visible:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+.reader-action:disabled:hover {
+  background: var(--surface);
 }
 .document-reader-shell {
   position: relative;

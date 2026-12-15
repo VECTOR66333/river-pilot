@@ -2394,6 +2394,103 @@ fn warp_send_to_a_thread_with_an_open_question_delivers_requests_and_events() ->
     Ok(())
 }
 
+#[test]
+fn warp_send_review_is_an_advisory_message_older_builds_still_read() -> Result<()> {
+    use std::sync::Arc;
+
+    use crate::app::{Core, Events, Install, NoopPlatform, State};
+
+    struct Silent;
+    impl Events for Silent {
+        fn emit(&self, _: &str, _: serde_json::Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    #[expect(dead_code)]
+    struct OlderPeerEvent {
+        id: String,
+        from: String,
+        request_id: Option<String>,
+        kind: PeerKind,
+        text: String,
+        at: String,
+        #[serde(default)]
+        delegate: bool,
+    }
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let reviewer = thread(&mut store)?;
+    store.set_delegate(&reviewer, true)?;
+    let worker = thread(&mut store)?;
+    let retired = thread(&mut store)?;
+    let warp = store.create_warp("Crew")?;
+    for id in [&reviewer, &worker, &retired] {
+        store.assign_warp(id, Some(&warp.id))?;
+    }
+    store.patch(json!({"id":retired,"placement":"retired"}))?;
+    let install = Install {
+        root: root.path().to_path_buf(),
+        resource_dir: root.path().to_path_buf(),
+        system_config_dir: root.path().to_path_buf(),
+        version: "test".to_owned(),
+    };
+    let state = Arc::new(State::new(
+        install,
+        store,
+        crate::config::Config::default(),
+        None,
+    )?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let core =
+        runtime.block_on(async { Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform)) });
+    let send =
+        |input: serde_json::Value| runtime.block_on(crate::warps::execute(&core, &reviewer, input));
+    let delivered =
+        send(json!({"op":"send","thread":worker,"text":"Findings: x","kind":"review"}))?;
+    assert_eq!(delivered["delivery"], "event", "{delivered}");
+    let refused =
+        send(json!({"op":"send","thread":retired,"text":"Findings","kind":"review"})).unwrap_err();
+    assert!(format!("{refused:#}").contains("retired"), "{refused:#}");
+
+    let mut store = core.state.store.lock();
+    let stored: String = store.conn.query_row(
+        "SELECT body FROM peer_inbox WHERE recipient=?1",
+        [&worker],
+        |row| row.get(0),
+    )?;
+    let stored: serde_json::Value = serde_json::from_str(&stored)?;
+    assert_eq!(stored["kind"], "message");
+    assert_eq!(stored["review"], true);
+    let older: OlderPeerEvent = serde_json::from_value(stored)?;
+    assert_eq!(older.kind, PeerKind::Message);
+    assert!(!older.delegate);
+    let page = store.transcript_page(&worker, None)?;
+    let item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == delivered["event"])
+        .unwrap();
+    assert_eq!(item["peer"], json!({"kind": "message", "review": true}));
+    let older: crate::model::PeerDelivery = serde_json::from_value(json!({"kind": "message"}))?;
+    assert!(!older.review);
+
+    let (events, model_item) = store.take_peers(&worker, None)?;
+    assert!(events[0].review);
+    let prompt = serde_json::to_string(&model_item.unwrap())?;
+    assert!(prompt.contains("Events marked review are independent peer reviews"));
+    assert!(!prompt.contains("Events marked delegate"));
+    drop(store);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
 fn mutually_waiting_pair(store: &mut Store) -> Result<(String, String, String, String)> {
     let a = thread(store)?;
     let b = thread(store)?;

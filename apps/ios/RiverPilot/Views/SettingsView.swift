@@ -105,10 +105,19 @@ struct SettingsView: View {
                         Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to filter to it." : "Threads shows the list of the computer with the tick.")
                     }
                 }
-                Section("Appearance") {
+                Section {
                     Picker("Appearance", selection: $appearance) {
                         ForEach(Appearance.allCases) { Text($0.title).tag($0) }
                     }
+                    Toggle(
+                        "Fold idle threads",
+                        isOn: Binding(get: { model.foldIdleThreads }, set: { model.chooseFoldIdleThreads($0) })
+                    )
+                    .accessibilityIdentifier("fold-idle-threads")
+                } header: {
+                    Text("Appearance")
+                } footer: {
+                    Text("Hides quiet threads unused for an hour once a group has more than four.")
                 }
                 Section {
                     NavigationLink("Advanced") { AdvancedSettingsView(model: model) }

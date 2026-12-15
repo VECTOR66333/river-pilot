@@ -1214,6 +1214,7 @@ async fn outbox_deduplicates_watch_digests_and_does_not_stall_on_single_recipien
                     part: None,
                     parts: None,
                     delegate: false,
+                    review: false,
                     pr_status: None,
                 }
             }),
@@ -1233,6 +1234,7 @@ async fn outbox_deduplicates_watch_digests_and_does_not_stall_on_single_recipien
                     part: None,
                     parts: None,
                     delegate: false,
+                    review: false,
                     pr_status: None,
                 }
             }),

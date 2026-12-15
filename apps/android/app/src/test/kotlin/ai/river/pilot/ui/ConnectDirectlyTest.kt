@@ -11,12 +11,17 @@ import ai.river.pilot.kit.IrohOffer
 import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.PairingClaim
 import ai.river.pilot.kit.PairingLink
+import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RelayError
 import ai.river.pilot.kit.RelayRequest
 import ai.river.pilot.kit.RelayTiming
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.RiverPilotJson
+import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadGrouping
+import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.ThreadTriage
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.base64Url
 import android.app.Application
@@ -1005,5 +1010,283 @@ class ConnectDirectlyTest {
         assertEquals(AppModel.PairingState.Idle, model.pairingState)
         assertNull(model.notice)
         assertNull(model.store.error.value)
+    }
+
+    @Test
+    fun directUpgradeFromSingleHubSwitchesDefaultOrderingToAllComputersAndSurvivesHubOffline() {
+        // 1. Single paired hub with default orderingHost == hubId: upgrading linked VM switches to
+        // ALL_HOSTS so closing the hub keeps header, sidebar, and New Message working on the VM.
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+            .edit()
+            .putString("sidebarOrderingHost", hubId)
+            .commit()
+        val vmThread =
+            RiverPilotThread(
+                id = "t-vm-live",
+                title = "VM task created while laptop closed",
+                cwd = "/vm",
+                model = "m",
+                placement = Placement.Active,
+                position = 0,
+                status = ThreadStatus.Idle,
+                unread = false,
+            )
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to snap(true)),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val peerConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(peerId to "Build VM"),
+                snapshots =
+                    mapOf(
+                        peerId to
+                            Snapshot(
+                                threads = listOf(vmThread),
+                                items = emptyList(),
+                                queued = emptyList(),
+                                alerts = emptyMap(),
+                                capabilities = Capabilities(newThreads = true),
+                            )
+                    ),
+            )
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epPeer -> Admission(peerConn, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        assertEquals(hubId, model.orderingHost)
+
+        compose.runOnUiThread { model.connectDirectly(peerId) }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        settled { model.store.host(peerId)?.thread("t-vm-live") != null }
+
+        assertEquals(ThreadGrouping.ALL_HOSTS, model.orderingHost)
+        assertEquals(
+            ThreadGrouping.ALL_HOSTS,
+            app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+                .getString("sidebarOrderingHost", null),
+        )
+
+        // Hub closes: root header tracks All computers (null), VM thread stays visible in unified
+        // sections, and unifiedOrderingHost resolves to online Build VM.
+        hubConn.close()
+        settled { model.store.host(hubId)?.online == false }
+        val hosts = model.store.hosts.value
+        assertNull(resolveRootHostId(model.orderingHost, hosts, model.pairings))
+        assertEquals(peerId, model.unifiedOrderingHost(hosts))
+        val sections =
+            ThreadTriage.sections(
+                hosts,
+                null,
+                Placement.Active,
+                model.unifiedOrderingHost(hosts),
+                model.pairings.associate { it.hostId to it.hostName },
+            )
+        assertTrue(sections.flatMap { it.rows }.any { it.thread.id == "t-vm-live" })
+    }
+
+    @Test
+    fun directUpgradeFromMultiplePairingsPreservesExplicitHubFilter() {
+        val epThird =
+            RiverPilotAddress.Iroh(
+                "c".repeat(64),
+                listOf("https://relay.example/"),
+                Lookup.Public,
+                listOf("192.0.2.3:7842"),
+            )
+        val thirdId = "host-third"
+        val thirdPairing = DirectPairing(null, epThird, thirdId, "Second Mac", "dev-third")
+        PairingPreferences(app).saveAll(listOf(hubPairing, thirdPairing))
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+            .edit()
+            .putString("sidebarOrderingHost", hubId)
+            .commit()
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to snap(true)),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val thirdConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(thirdId to "Second Mac"),
+                snapshots = mapOf(thirdId to snap(null)),
+            )
+        val peerConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(peerId to "Build VM"),
+                snapshots = mapOf(peerId to snap(null)),
+            )
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epThird -> Admission(thirdConn, thirdPairing)
+                                    epPeer -> Admission(peerConn, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        assertEquals(hubId, model.orderingHost)
+
+        compose.runOnUiThread { model.connectDirectly(peerId) }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        assertEquals(hubId, model.orderingHost)
+    }
+
+    @Test
+    fun directUpgradeFromSingleHubPreservesOtherProxiedHostFilter() {
+        val otherId = "host-other"
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+            .edit()
+            .putString("sidebarOrderingHost", otherId)
+            .commit()
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM", otherId to "Other VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to snap(true), otherId to snap(null)),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val peerConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(peerId to "Build VM"),
+                snapshots = mapOf(peerId to snap(null)),
+            )
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epPeer -> Admission(peerConn, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled {
+            model.store.host(peerId)?.snapshot?.capabilities?.directPair == true &&
+                model.store.host(otherId) != null
+        }
+        assertEquals(otherId, model.orderingHost)
+
+        compose.runOnUiThread { model.connectDirectly(peerId) }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        assertEquals(otherId, model.orderingHost)
+    }
+
+    @Test
+    fun directUpgradeFromSingleHubSwitchesEmptyOrderingToAllComputers() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+            .edit()
+            .remove("sidebarOrderingHost")
+            .commit()
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to snap(true)),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val peerConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(peerId to "Build VM"),
+                snapshots = mapOf(peerId to snap(null)),
+            )
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epPeer -> Admission(peerConn, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.store.host(peerId)?.snapshot?.capabilities?.directPair == true }
+        assertEquals("", model.orderingHost)
+
+        compose.runOnUiThread { model.connectDirectly(peerId) }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        assertEquals(ThreadGrouping.ALL_HOSTS, model.orderingHost)
     }
 }

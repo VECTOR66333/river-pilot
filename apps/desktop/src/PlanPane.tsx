@@ -708,6 +708,7 @@ function PlanSession({
             host={thread.host}
             threadId={thread.id}
             threadFlags={thread.flags}
+            disabledReason={thread.deleted ? 'Deleted threads cannot be shared' : undefined}
             targetKind={latest.kind === 'brief' ? 'brief' : 'plan'}
             targetRef={latest.id}
             cwd={workspacePath(thread)}

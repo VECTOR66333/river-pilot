@@ -24,6 +24,8 @@ data class PairingConnectionStatus(
     val state: ConnectionState = ConnectionState.Connecting,
     val lastFailure: ConnectionFailure? = null,
     val suspended: Boolean = false,
+    /** Set after an offline failure; cleared on open, pause, or explicit user/foreground reconnect. */
+    val retrying: Boolean = false,
 )
 
 /**
@@ -103,6 +105,7 @@ class MultiRelay(
         var openUpdate: RelayUpdate.State? = null
         var lastFailure: ConnectionFailure? = null
         var suspended: Boolean = false
+        var retrying: Boolean = false
         var paused: Boolean = false
         var hosts: List<HostInfo> = emptyList()
         var reportedHosts: Boolean = false
@@ -223,6 +226,7 @@ class MultiRelay(
                     ConnectionState.Open -> {
                         slot.openUpdate = update
                         slot.suspended = false
+                        slot.retrying = false
                     }
                     ConnectionState.Connecting -> {
                         slot.openUpdate = null
@@ -235,6 +239,7 @@ class MultiRelay(
                     is ConnectionState.Offline -> {
                         slot.openUpdate = null
                         slot.lastFailure = ConnectionFailure(update.state.reason, now())
+                        slot.retrying = true
                         if (slot.hosts.isNotEmpty() || slot.reportedHosts) {
                             slot.hosts = emptyList()
                             slot.reportedHosts = false
@@ -268,6 +273,7 @@ class MultiRelay(
                     state = slot.state,
                     lastFailure = slot.lastFailure,
                     suspended = slot.suspended,
+                    retrying = slot.retrying,
                 )
             }
         val connections = LinkedHashMap<String, ConnectionState>()
@@ -435,6 +441,7 @@ class MultiRelay(
             var retired = false
             for (slot in slots.values) {
                 slot.suspended = false
+                slot.retrying = false
                 if (slot.paused) {
                     restartPausedSlot(slot)
                     retired = true
@@ -456,6 +463,7 @@ class MultiRelay(
             val slot = slots[hostId]
             if (slot != null) {
                 slot.suspended = false
+                slot.retrying = false
                 val result =
                     if (slot.paused) {
                         restartPausedSlot(slot)
@@ -497,6 +505,7 @@ class MultiRelay(
                                 slot.collector = null
                                 slot.openUpdate = null
                                 slot.state = ConnectionState.Connecting
+                                slot.retrying = false
                                 slot.hosts = emptyList()
                                 slot.reportedHosts = false
                                 slot.pairing.iroh?.endpointId?.let(irohIdle)
@@ -524,6 +533,7 @@ class MultiRelay(
             var restartedAny = false
             for (slot in slots.values) {
                 slot.suspended = false
+                slot.retrying = false
                 if (slot.paused) {
                     restartPausedSlot(slot)
                     restartedAny = true
@@ -540,6 +550,7 @@ class MultiRelay(
 
     private suspend fun restartPausedSlot(slot: Slot) {
         slot.paused = false
+        slot.retrying = false
         val client = RelayClient(url, slot.link, dispatcher, timing)
         slot.client = client
         slot.state = ConnectionState.Connecting

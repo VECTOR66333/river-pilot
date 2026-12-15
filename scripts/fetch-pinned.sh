@@ -19,8 +19,16 @@ esac
 [ ${#sha256} -eq 64 ] || { echo "fetch-pinned.sh: $sha256 is not a lowercase SHA-256" >&2; exit 64; }
 name=$(basename -- "$file")
 
+digest() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum -- "$1" | awk '{print $1}'
+  else
+    shasum -a 256 -- "$1" | awk '{print $1}'
+  fi
+}
+
 matches() {
-  [ -f "$1" ] && echo "$sha256  $1" | sha256sum --check --strict --status
+  [ -f "$1" ] && [ "$(digest "$1")" = "$sha256" ]
 }
 
 if matches "$file"; then
@@ -42,7 +50,7 @@ if ! curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$part" -- "$url
   exit 1
 fi
 if ! matches "$part"; then
-  echo "fetch-pinned.sh: $url does not have the SHA-256 $sha256; it has $(sha256sum -- "$part" | cut -d' ' -f1)" >&2
+  echo "fetch-pinned.sh: $url does not have the SHA-256 $sha256; it has $(digest "$part")" >&2
   rm -f -- "$part"
   exit 1
 fi

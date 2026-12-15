@@ -17,13 +17,17 @@ import {
   forgetRemovedProviderShares,
   isPrivateThread,
   isRemoteShareHost,
+  providerAudiences,
   refreshShareProviders,
   remoteHostDisplayName,
+  requestShareOpen,
   revokeArtifactShare,
   setArtifactShareLiveSync,
+  shareTargetKey,
   updateArtifactShare,
   useAllArtifactShares,
   useArtifactShare,
+  usePendingShare,
   useShareProviders,
   type ArtifactShare,
   type ShareAudienceKind,
@@ -31,7 +35,7 @@ import {
   type ShareTargetKind,
 } from './artifactShares';
 import { copyText } from './clipboard';
-import { OpenBrowserTab, OpenSettings, useDismiss } from './hooks';
+import { OpenBrowserTab, OpenSettings, SharedClient, useDismiss } from './hooks';
 import { KeyConfig } from './keys';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { errorText, reportUnscoped } from './report';
@@ -192,9 +196,11 @@ export function ShareTrigger({
   buttonClassName,
   onOpenSettings,
 }: ShareTriggerProps) {
+  const sharedClient = useContext(SharedClient);
   const remoteHost = isRemoteShareHost(host);
   const privateThread = isPrivateThread(threadFlags);
-  const blocked = privateThread || Boolean(disabledReason);
+  const blocked = Boolean(threadFlags?.length) || Boolean(disabledReason);
+  const openRequested = usePendingShare(shareTargetKey(targetKind, targetRef, cwd));
   const targetIdentity = `${host ?? ''}:${threadId ?? ''}:${targetKind}:${targetRef}:${cwd ?? ''}`;
   const [seenTarget, setSeenTarget] = useState(targetIdentity);
   const [openPortal, setOpenPortal] = useState<Element | null>(null);
@@ -219,13 +225,33 @@ export function ShareTrigger({
     targetRef,
     resolvedTargetRef,
     cwd,
-    enabled: !remoteHost && !blocked,
+    enabled: !sharedClient && !remoteHost && !blocked,
   });
 
   const close = useCallback((restoreFocus = true) => {
     setOpenPortal(null);
     if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
   }, []);
+
+  useEffect(() => {
+    if (!openRequested) return;
+    const button = triggerRef.current;
+    if (button?.closest('[hidden]')) return;
+    requestShareOpen(null);
+    if (
+      sharedClient ||
+      blocked ||
+      remoteHost ||
+      !button ||
+      button.closest('.app[data-right="hidden"]')
+    )
+      return;
+    setOpenPortal(
+      (current) => current ?? button.closest('dialog[open], .modal-backdrop') ?? document.body,
+    );
+  }, [blocked, openRequested, remoteHost, sharedClient]);
+
+  if (sharedClient) return null;
 
   if (blocked) {
     const className = buttonClassName
@@ -234,14 +260,20 @@ export function ShareTrigger({
     return (
       <span className="share-trigger-group">
         <button
+          ref={triggerRef}
           type="button"
           className={className}
           disabled
           data-share-disabled={privateThread ? 'private' : 'unavailable'}
           aria-label="Share"
-          title={privateThread ? 'Private threads cannot be shared' : disabledReason}
+          title={
+            privateThread
+              ? 'Private threads cannot be shared'
+              : (disabledReason ?? 'Restricted threads cannot be shared')
+          }
         >
           <ShareIcon />
+          <span>Share</span>
         </button>
       </span>
     );
@@ -272,10 +304,10 @@ export function ShareTrigger({
     : isPendingPublish
       ? 'Publishing shared link…'
       : isLive
-        ? 'Shared (Live sync on)'
+        ? 'Shared (Live sync on) — copy or manage'
         : isActive
-          ? 'Shared link'
-          : 'Share';
+          ? 'Shared link — copy or manage'
+          : `Share ${targetKind} link`;
 
   return (
     <span className="share-trigger-group">
@@ -291,6 +323,7 @@ export function ShareTrigger({
         onClick={toggle}
       >
         <ShareIcon />
+        <span>Share</span>
       </button>
       {openPortal && (
         <SharePopover
@@ -378,6 +411,7 @@ export function SharePopover({
   }, [onRefreshShare, remoteHost]);
 
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
+  const [selectedAudienceKind, setSelectedAudienceKind] = useState<ShareAudienceKind | null>(null);
   const [liveSyncDraft, setLiveSyncDraft] = useState(false);
   const [emailsDraft, setEmailsDraft] = useState('');
   const [creating, setCreating] = useState(false);
@@ -448,6 +482,11 @@ export function SharePopover({
   }, [anchorRef]);
 
   const effectiveProvider = pickDefaultProvider(providers, selectedProviderId);
+  const effectiveAudiences = effectiveProvider ? providerAudiences(effectiveProvider) : [];
+  const effectiveAudience =
+    effectiveAudiences.find((a) => a.kind === selectedAudienceKind) ??
+    effectiveAudiences.find((a) => a.kind === effectiveProvider?.audienceKind) ??
+    effectiveAudiences[0];
   const unconfiguredProviders = providers.filter(
     (provider) => provider.status.kind === 'unconfigured',
   );
@@ -517,16 +556,21 @@ export function SharePopover({
 
   const handleCreate = () => {
     if (!effectiveProvider || effectiveProvider.status.kind !== 'ready' || creating) return;
-    setError('');
-    setRevokedNotice(false);
-    setCreating(true);
+    const audienceKind = effectiveAudience?.kind ?? effectiveProvider.audienceKind;
     const audienceEmails =
-      effectiveProvider.audienceKind === 'emails' && effectiveProvider.capabilities.supportsEmailAcl
+      audienceKind === 'emails' && effectiveProvider.capabilities.supportsEmailAcl
         ? emailsDraft
-            .split(/[,\s]+/)
+            .split(/[,;\s]+/)
             .map((entry) => entry.trim())
             .filter(Boolean)
         : undefined;
+    if (audienceKind === 'emails' && !audienceEmails?.length) {
+      setError('Enter at least one recipient email address.');
+      return;
+    }
+    setError('');
+    setRevokedNotice(false);
+    setCreating(true);
     const liveSync = effectiveProvider.capabilities.liveUpdates ? liveSyncDraft : false;
     void createArtifactShare({
       host,
@@ -537,7 +581,7 @@ export function SharePopover({
       cwd,
       title,
       liveSync,
-      audienceKind: effectiveProvider.audienceKind,
+      audienceKind,
       audienceEmails,
     })
       .then((created) => {
@@ -806,8 +850,11 @@ export function SharePopover({
               <select
                 aria-label="Share provider"
                 value={effectiveProvider.id}
+                disabled={creating}
                 onChange={(event) => {
                   setSelectedProviderId(event.target.value);
+                  setSelectedAudienceKind(null);
+                  setEmailsDraft('');
                   setError('');
                   setSignInMessage('');
                 }}
@@ -869,22 +916,42 @@ export function SharePopover({
             </>
           )}
 
-          {effectiveProvider && effectiveProvider.status.kind === 'ready' && (
+          {effectiveProvider && effectiveProvider.status.kind === 'ready' && effectiveAudience && (
             <>
               <div className="share-meta-row">
                 <span className="share-provider-name">{effectiveProvider.label}</span>
                 <AudienceBadge
-                  audienceKind={effectiveProvider.audienceKind}
-                  audienceLabel={effectiveProvider.audienceLabel}
+                  audienceKind={effectiveAudience.kind}
+                  audienceLabel={effectiveAudience.label}
                 />
               </div>
-              {effectiveProvider.audienceKind === 'anyone_with_link' && (
+              {effectiveAudiences.length > 1 && (
+                <label className="share-field">
+                  <span>Audience</span>
+                  <select
+                    aria-label="Share audience"
+                    value={effectiveAudience.kind}
+                    disabled={creating}
+                    onChange={(event) => {
+                      setSelectedAudienceKind(event.target.value as ShareAudienceKind);
+                      setError('');
+                    }}
+                  >
+                    {effectiveAudiences.map((audience) => (
+                      <option key={audience.kind} value={audience.kind}>
+                        {displayAudienceLabel(audience.kind, audience.label)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {effectiveAudience.kind === 'anyone_with_link' && (
                 <p className="share-audience-note">
                   Anyone with the link can view this artifact without signing in.
                 </p>
               )}
 
-              {effectiveProvider.audienceKind === 'emails' &&
+              {effectiveAudience.kind === 'emails' &&
                 effectiveProvider.capabilities.supportsEmailAcl && (
                   <label className="share-field">
                     <span>Recipient emails</span>
@@ -893,7 +960,10 @@ export function SharePopover({
                       placeholder="name@example.com, …"
                       value={emailsDraft}
                       disabled={creating}
-                      onChange={(event) => setEmailsDraft(event.target.value)}
+                      onChange={(event) => {
+                        setEmailsDraft(event.target.value);
+                        if (error) setError('');
+                      }}
                     />
                   </label>
                 )}
@@ -943,7 +1013,13 @@ export function SharePopover({
 }
 
 /** Settings → Sharing → Active Shares section. */
-export function ActiveSharesSettings({ fail }: { fail(error: unknown): void }) {
+export function ActiveSharesSettings({
+  fail,
+  hiddenProviderIds,
+}: {
+  fail(error: unknown): void;
+  hiddenProviderIds?: ReadonlySet<string>;
+}) {
   const config = useContext(KeyConfig);
   const { shares, loaded, loading } = useAllArtifactShares(true);
   const { providers } = useShareProviders({ enabled: true });
@@ -971,7 +1047,9 @@ export function ActiveSharesSettings({ fail }: { fail(error: unknown): void }) {
     };
   }, [clearCopiedTimer]);
 
-  const setupProviders = providers.filter((provider) => provider.status.kind !== 'ready');
+  const visibleProviders = hiddenProviderIds?.size
+    ? providers.filter((provider) => !hiddenProviderIds.has(provider.id))
+    : providers;
   const removedProviderShares = shares.filter((share) => share.providerMissing === true);
   const removedProviderIds = [...new Set(removedProviderShares.map((share) => share.provider))];
 
@@ -1063,12 +1141,25 @@ export function ActiveSharesSettings({ fail }: { fail(error: unknown): void }) {
 
   return (
     <div className="active-shares-section" data-search="sharing shared links live sync revoke">
-      {setupProviders.length > 0 && (
+      {visibleProviders.length > 0 && (
         <div className="active-shares-providers">
-          {setupProviders.map((provider) => (
-            <div key={provider.id} className="active-shares-provider-row">
+          {visibleProviders.map((provider) => (
+            <div
+              key={provider.id}
+              className="active-shares-provider-row"
+              data-share-provider={provider.id}
+            >
               <div className="active-shares-provider-info">
                 <span className="share-setup-label">{provider.label}</span>
+                <div className="active-share-meta">
+                  {providerAudiences(provider).map((audience) => (
+                    <AudienceBadge
+                      key={audience.kind}
+                      audienceKind={audience.kind}
+                      audienceLabel={audience.label}
+                    />
+                  ))}
+                </div>
                 {provider.status.kind === 'unconfigured' && (
                   <p className="share-setup-hint">{provider.status.hint}</p>
                 )}
@@ -1078,6 +1169,9 @@ export function ActiveSharesSettings({ fail }: { fail(error: unknown): void }) {
                   </p>
                 )}
               </div>
+              {provider.status.kind === 'ready' && (
+                <span className="share-status-note">Ready</span>
+              )}
               {provider.status.kind === 'sign_in_required' && (
                 <button
                   type="button"

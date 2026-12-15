@@ -34,7 +34,8 @@ mod state;
 mod systemd;
 
 pub use bundle::{
-    build as bundle_build, build_timestamp as bundle_build_timestamp, bundle_of, info_string,
+    PACKAGE_MANAGER_KEY, build as bundle_build, build_timestamp as bundle_build_timestamp,
+    bundle_of, info_string, package_manager,
 };
 pub use cli::{main, main_with};
 pub use decide::{Decision, Facts, decide};

@@ -297,6 +297,7 @@ impl Store {
                 part: None,
                 parts: None,
                 delegate: watched[0].delegate,
+                review: false,
                 pr_status: None,
             };
             tx.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.kind')='watch'", params![subscriber, from])?;

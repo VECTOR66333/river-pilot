@@ -1,10 +1,12 @@
 import { memo, useLayoutEffect, useRef } from 'react';
-import { copyShownRichText, CopyIcon } from './contentActions';
+import { isHtmlBrief } from './briefHtml';
+import { copyShownRichText, CopyIcon, SaveIcon } from './contentActions';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { DocumentReaderLayout } from './DocumentOutline';
+import { hostName, hostOf, hostOffline, useHosts } from './hosts';
 import { Markdown } from './Markdown';
 import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
-import { useReaderDocument } from './readerStore';
+import { saveReaderAsBrief, useReaderDocument, useReaderSaving } from './readerStore';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { ThreadReference } from './ThreadReference';
 import { Timestamp } from './Timestamp';
@@ -22,6 +24,8 @@ export const DocumentReader = memo(function DocumentReader({
   at,
   openDocument,
   onBackToChat,
+  canSaveBrief = false,
+  ownerHost,
   quoteTarget,
 }: {
   threadId: string;
@@ -31,9 +35,13 @@ export const DocumentReader = memo(function DocumentReader({
   at?: string;
   openDocument(path: string): void;
   onBackToChat?(): void;
+  canSaveBrief?: boolean;
+  ownerHost?: string;
   quoteTarget?: QuoteTarget;
 }) {
   const doc = useReaderDocument(threadId, itemId);
+  const saving = useReaderSaving(threadId, itemId);
+  const hosts = useHosts();
   const scroller = useRef<HTMLDivElement>(null);
   const contentMenu = useRef<ContentContextMenuHandle>(null);
   const copyButton = useRef<HTMLButtonElement>(null);
@@ -59,6 +67,18 @@ export const DocumentReader = memo(function DocumentReader({
 
   const shownRecipient = doc.recipientId ?? recipientId;
   const shownAt = doc.at ?? at;
+  const hostRef = ownerHost || doc.host ? { host: ownerHost ?? doc.host! } : undefined;
+  const ownerLink = hostRef ? hostOf(hostRef, hosts) : null;
+  const unavailableReason =
+    hostRef && hostOffline(ownerLink)
+      ? `${hostName(hostRef, hosts)} is offline`
+      : hostRef && hosts.self.id && hostRef.host !== hosts.self.id && !ownerLink
+        ? 'The owning computer is not linked'
+        : !doc.text.trim()
+          ? 'Nothing to save'
+          : isHtmlBrief(doc.text)
+            ? 'Replies starting with raw HTML cannot be saved as a Markdown brief'
+            : undefined;
 
   const copyReply = (anchor: HTMLElement | null = copyButton.current) => {
     const text = docTextRef.current;
@@ -88,6 +108,19 @@ export const DocumentReader = memo(function DocumentReader({
           )}
         </div>
         <div className="reader-header-actions">
+          {canSaveBrief && (
+            <button
+              type="button"
+              className="reader-action"
+              disabled={saving || Boolean(unavailableReason)}
+              aria-busy={saving || undefined}
+              title={unavailableReason ?? 'Save reply as a brief'}
+              onClick={() => !unavailableReason && saveReaderAsBrief(doc, fallbackTitle)}
+            >
+              <SaveIcon size={13} />
+              <span>{saving ? 'Saving…' : 'Save as Brief'}</span>
+            </button>
+          )}
           <button
             ref={copyButton}
             type="button"

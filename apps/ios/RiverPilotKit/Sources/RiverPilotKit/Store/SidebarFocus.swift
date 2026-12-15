@@ -110,7 +110,7 @@ public enum SidebarFocus {
     /// pressing first under Needs you, where the order holds within each
     /// level. The open thread's family is always drawn.
     public static func arrange(
-        _ families: [ThreadFamily], focus: ThreadFocus, unfolded: Bool, settledBefore: Date?, selected: String? = nil
+        _ families: [ThreadFamily], focus: ThreadFocus, unfolded: Bool, settledBefore: Date?, selected: String? = nil, foldsIdle: Bool = true
     ) -> ArrangedFamilies {
         var ranked = families.enumerated().map { (index: $0.offset, family: $0.element, urgency: $0.element.urgency) }
         if focus != .all {
@@ -120,9 +120,9 @@ public enum SidebarFocus {
         func folds(_ entry: (index: Int, family: ThreadFamily, urgency: Urgency)) -> Bool {
             entry.urgency == .quiet && !entry.family.used(since: settledBefore)
         }
-        let quiet = ranked.filter(folds).count
+        let quiet = foldsIdle ? ranked.filter(folds).count : 0
         // A group of nothing but quiet threads stays open: folding it would leave it empty.
-        let folded = !unfolded && quiet > foldAfter && quiet < ranked.count
+        let folded = foldsIdle && !unfolded && quiet > foldAfter && quiet < ranked.count
         let shown = ranked.filter { entry in
             let drawn = focus == .needsYou ? entry.urgency <= .failed : !(folded && folds(entry))
             return drawn || entry.family.holds(selected)

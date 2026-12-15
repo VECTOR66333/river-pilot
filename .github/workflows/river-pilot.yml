@@ -331,6 +331,7 @@ jobs:
           python3 scripts/test_fetch_pinned.py
           python3 scripts/test_cache_saves.py
           python3 scripts/test_linux_checks.py
+          python3 scripts/test_linux_packages.py
           ruby apps/ios/fastlane/test/testflight_groups_test.rb
 
   # A required check that is skipped counts as passed, so it runs whatever
@@ -613,8 +614,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu 22.04 sets the oldest glibc (2.35) and WebKitGTK 4.1 the
-          # bundles run with.
+          # Ubuntu 22.04 sets the oldest glibc (2.35) and WebKitGTK 4.1 floor
+          # (Ubuntu 22.04/24.04+, Debian 12/13+, Fedora 38+, openSUSE Leap
+          # 15.6+/Tumbleweed, RHEL/Rocky/AlmaLinux 10 with EPEL 10).
           - arch: aarch64
             runner: ubuntu-22.04-arm
           - arch: x86_64
@@ -677,9 +679,15 @@ jobs:
           # macos-release bundles the file beside them.
           python3 scripts/third-party-notices.py "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
           export RIVER_PILOT_THIRD_PARTY_NOTICES="$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          tauri_cfg() {
+            jq -cn --arg version "$1" '{
+              version: $version,
+              identifier: "ai.river.pilot",
+              bundle: {icon: ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]}
+            }'
+          }
           (cd apps/desktop && "${pnpm[@]}" run build \
-            && "${pnpm[@]}" exec tauri build --no-bundle \
-              --config "$(jq -cn --arg version "$version" '{version: $version, identifier: "ai.river.pilot"}')")
+            && "${pnpm[@]}" exec tauri build --no-bundle --config "$(tauri_cfg "$version")")
           cargo build --release --locked -p river-pilot-installer
           [ "$(uname -m)" = "$ARCH" ] || { echo "Built on $(uname -m), not $ARCH" >&2; exit 1; }
           target/release/river-pilot --river-pilot-launch-check
@@ -698,8 +706,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/river-pilot-desktop-linux-$ARCH.tar.gz" -C target/release river-pilot river-pilot-installer build.json
           if [ "$AUTO_RELEASE" = true ]; then
             release_version=$(python3 scripts/build-metadata.py --channel release | jq -er .version)
-            (cd apps/desktop && "${pnpm[@]}" exec tauri build --no-bundle \
-              --config "$(jq -cn --arg version "$release_version" '{version: $version, identifier: "ai.river.pilot"}')")
+            (cd apps/desktop && "${pnpm[@]}" exec tauri build --no-bundle --config "$(tauri_cfg "$release_version")")
             target/release/river-pilot --river-pilot-launch-check
             grep -aqF 'THIRD-PARTY SOFTWARE IN THIS BUILD' target/release/river-pilot || { echo "target/release/river-pilot embeds no third-party notices" >&2; exit 1; }
             grep -aqF "$release_version" target/release/river-pilot || { echo "target/release/river-pilot does not embed $release_version" >&2; exit 1; }
@@ -720,6 +727,101 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  # Advisory Linux .deb + .rpm build and multi-distro install smoke check
+  # (Ubuntu host apt-get install + Fedora & AlmaLinux 10 container dnf install)
+  # for both x86_64 and aarch64. Kept outside `linux-part` so branch protection's
+  # 7-part matrix stays unchanged until the new check proves itself.
+  linux-package-check:
+    name: "Linux packages (.deb & .rpm, ${{ matrix.arch }})"
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install WebKitGTK and desktop validator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            build-essential desktop-file-utils file
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+
+      - name: Restore the Cargo cache, saved on main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-desktop-linux-release-${{ matrix.arch }}
+          save-if: false
+
+      - uses: ./.github/actions/cargo-about
+      - uses: ./.github/actions/nfpm
+
+      - name: Build binaries, package .deb/.rpm, and run multi-distro smoke tests
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          meta=$(python3 scripts/build-metadata.py --channel release)
+          version=$(jq -er .version <<< "$meta")
+          deb_version=$(jq -er .deb_version <<< "$meta")
+          rpm_version=$(jq -er .rpm_version <<< "$meta")
+          rpm_release=$(jq -er .rpm_release <<< "$meta")
+          pnpm=(npx --yes "$(node -p 'require("./apps/desktop/package.json").packageManager')")
+          (cd apps/desktop && "${pnpm[@]}" install --frozen-lockfile && "${pnpm[@]}" run build)
+          python3 scripts/third-party-notices.py "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          export RIVER_PILOT_THIRD_PARTY_NOTICES="$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          tauri_cfg=$(jq -cn --arg version "$version" '{
+            version: $version,
+            identifier: "ai.river.pilot",
+            bundle: {icon: ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]}
+          }')
+          (cd apps/desktop && "${pnpm[@]}" exec tauri build --no-bundle --config "$tauri_cfg")
+          cargo build --release --locked -p river-pilot-installer
+          mkdir -p "$RUNNER_TEMP/daemons/linux-x86_64" "$RUNNER_TEMP/daemons/linux-aarch64"
+          # Stub remote daemon binaries for layout/packaging verification in the PR check.
+          for p in linux-x86_64 linux-aarch64; do
+            printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/daemons/$p/river-pilot-daemon"
+            chmod 0755 "$RUNNER_TEMP/daemons/$p/river-pilot-daemon"
+          done
+          scripts/linux-bundle.sh \
+            --river-pilot target/release/river-pilot \
+            --installer target/release/river-pilot-installer \
+            --version "$version" \
+            --daemons "$RUNNER_TEMP/daemons" \
+            --notices "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" \
+            --icon apps/desktop/src-tauri/icons/128x128@2x.png \
+            --out "$RUNNER_TEMP/River-Pilot-linux-desktop-$ARCH.tar.gz"
+          scripts/linux-packages.sh \
+            --bundle-tar "$RUNNER_TEMP/River-Pilot-linux-desktop-$ARCH.tar.gz" \
+            --arch "$ARCH" \
+            --deb-version "$deb_version" \
+            --rpm-version "$rpm_version" \
+            --rpm-release "$rpm_release" \
+            --icons-dir apps/desktop/src-tauri/icons \
+            --license LICENSE \
+            --out-dir "$RUNNER_TEMP/pkgs"
+          scripts/linux-package-smoke.sh \
+            --deb "$RUNNER_TEMP/pkgs/River-Pilot-linux-$ARCH.deb" \
+            --rpm "$RUNNER_TEMP/pkgs/River-Pilot-linux-$ARCH.rpm" \
+            --arch "$ARCH" \
+            --version "$version"
 
   # Advisory Windows x86_64 check: clippy, unit/integration tests, Tauri NSIS/MSI
   # bundle build, and live Windows Named Pipe daemon + side-by-side smoke test.
@@ -1182,12 +1284,29 @@ jobs:
       - name: Resolve build identity
         run: |
           python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" > "$RUNNER_TEMP/river-pilot-build.json"
-          # Export build_timestamp when present so builds embed monotonic UTC epoch seconds while older rollback revisions still pass.
-          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha, (if .build_timestamp != null then "RIVER_PILOT_BUILD_TIMESTAMP=" + (.build_timestamp | tostring) else empty end)' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
+          # Export build_timestamp and Linux package versions when present so builds embed monotonic metadata while older rollback revisions still pass.
+          jq -er '
+            "RIVER_PILOT_BUILD_ID=" + .build_id,
+            "RIVER_PILOT_VERSION=" + .version,
+            "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version,
+            "RIVER_PILOT_COMMIT_SHA=" + .commit_sha,
+            (if .build_timestamp != null then "RIVER_PILOT_BUILD_TIMESTAMP=" + (.build_timestamp | tostring) else empty end),
+            (if .deb_version != null then "RIVER_PILOT_DEB_VERSION=" + .deb_version else empty end),
+            (if .rpm_version != null then "RIVER_PILOT_RPM_VERSION=" + .rpm_version else empty end),
+            (if .rpm_release != null then "RIVER_PILOT_RPM_RELEASE=" + .rpm_release else empty end)
+          ' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
           if [ "$AUTO_RELEASE" = true ]; then
             python3 scripts/build-metadata.py --channel release > "$RUNNER_TEMP/river-pilot-build-release.json"
-            jq -er '"AUTO_RELEASE_VERSION=" + .version' "$RUNNER_TEMP/river-pilot-build-release.json" >> "$GITHUB_ENV"
+            jq -er '
+              "AUTO_RELEASE_VERSION=" + .version,
+              (if .deb_version != null then "AUTO_RELEASE_DEB_VERSION=" + .deb_version else empty end),
+              (if .rpm_version != null then "AUTO_RELEASE_RPM_VERSION=" + .rpm_version else empty end),
+              (if .rpm_release != null then "AUTO_RELEASE_RPM_RELEASE=" + .rpm_release else empty end)
+            ' "$RUNNER_TEMP/river-pilot-build-release.json" >> "$GITHUB_ENV"
           fi
+
+      - uses: ./.github/actions/nfpm
+        if: env.RELEASE_MODE != 'unsigned'
 
       - name: Install release tools
         if: env.RELEASE_MODE != 'unsigned'
@@ -1235,6 +1354,9 @@ jobs:
 
       - name: Bundle the Linux desktops
         if: env.RELEASE_MODE != 'unsigned'
+        env:
+          LINUX_PACKAGE_GPG_PRIVATE_KEY: ${{ secrets.LINUX_PACKAGE_GPG_PRIVATE_KEY }}
+          LINUX_PACKAGE_GPG_PASSPHRASE: ${{ secrets.LINUX_PACKAGE_GPG_PASSPHRASE }}
         run: |
           # An older revision (a rollback) has no Linux desktop bundles: its
           # installer expects the macOS layout. It publishes without them.
@@ -1244,8 +1366,28 @@ jobs:
             echo "::notice::This revision predates Linux desktop bundles; publishing without them"
             exit 0
           fi
+          gpg_key_file=""
+          gpg_args=()
+          trap 'if [ -n "${gpg_key_file:-}" ]; then rm -f "$gpg_key_file"; fi' EXIT
+          if [ -n "${LINUX_PACKAGE_GPG_PRIVATE_KEY:-}" ]; then
+            gpg_key_file="$RUNNER_TEMP/river-pilot-linux-gpg.asc"
+            (
+              umask 077
+              printf '%s' "$LINUX_PACKAGE_GPG_PRIVATE_KEY" | base64 -d > "$gpg_key_file"
+            )
+            [ -s "$gpg_key_file" ] || { echo "Decoded LINUX_PACKAGE_GPG_PRIVATE_KEY is empty" >&2; exit 1; }
+            gpg_args=(--gpg-key-file "$gpg_key_file")
+            if [ -n "${LINUX_PACKAGE_GPG_PASSPHRASE:-}" ]; then
+              export NFPM_RPM_PASSPHRASE="$LINUX_PACKAGE_GPG_PASSPHRASE"
+            fi
+          elif [ -n "${LINUX_PACKAGE_GPG_PASSPHRASE:-}" ]; then
+            echo "LINUX_PACKAGE_GPG_PASSPHRASE is set without LINUX_PACKAGE_GPG_PRIVATE_KEY" >&2
+            exit 1
+          else
+            echo "::notice title=Linux RPM GPG signing skipped::LINUX_PACKAGE_GPG_PRIVATE_KEY is not set in the release environment; .deb/.rpm remain minisign-signed, SHA256SUMS-verified, and SLSA-attested (docs/releasing.md)."
+          fi
           bundle_desktops() {
-            local suffix=$1 version=$2 app=$3 dest=$4 arch build binaries
+            local suffix=$1 version=$2 app=$3 dest=$4 deb_ver=$5 rpm_ver=$6 rpm_rel=$7 arch build binaries
             for arch in aarch64 x86_64; do
               build="$RUNNER_TEMP/river-pilot-desktop-linux/river-pilot-desktop-linux-$arch$suffix.tar.gz"
               [ -f "$build" ] || { echo "::warning::No Linux desktop $arch build ($version); this release leaves Linux desktops on $arch where they are"; continue; }
@@ -1262,11 +1404,25 @@ jobs:
                 --version "$version" --daemons "$app/Contents/Resources/daemon" \
                 --notices "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt" \
                 --icon apps/desktop/src-tauri/icons/128x128@2x.png --out "$dest/River-Pilot-linux-desktop-$arch.tar.gz"
+              if [ -e scripts/linux-packages.sh ] && [ -n "$deb_ver" ] && [ -n "$rpm_ver" ] && [ -n "$rpm_rel" ]; then
+                scripts/linux-packages.sh \
+                  --bundle-tar "$dest/River-Pilot-linux-desktop-$arch.tar.gz" \
+                  --arch "$arch" \
+                  --deb-version "$deb_ver" \
+                  --rpm-version "$rpm_ver" \
+                  --rpm-release "$rpm_rel" \
+                  --icons-dir apps/desktop/src-tauri/icons \
+                  --license LICENSE \
+                  --out-dir "$dest" \
+                  ${gpg_args[@]+"${gpg_args[@]}"}
+              fi
             done
           }
-          bundle_desktops "" "$RIVER_PILOT_VERSION" "$APP" "$LINUX_ASSETS"
+          bundle_desktops "" "$RIVER_PILOT_VERSION" "$APP" "$LINUX_ASSETS" \
+            "${RIVER_PILOT_DEB_VERSION:-}" "${RIVER_PILOT_RPM_VERSION:-}" "${RIVER_PILOT_RPM_RELEASE:-}"
           if [ "$AUTO_RELEASE" = true ]; then
-            bundle_desktops "-release" "$AUTO_RELEASE_VERSION" "$AUTO_RELEASE_APP" "$AUTO_RELEASE_LINUX_ASSETS"
+            bundle_desktops "-release" "$AUTO_RELEASE_VERSION" "$AUTO_RELEASE_APP" "$AUTO_RELEASE_LINUX_ASSETS" \
+              "${AUTO_RELEASE_DEB_VERSION:-}" "${AUTO_RELEASE_RPM_VERSION:-}" "${AUTO_RELEASE_RPM_RELEASE:-}"
           fi
 
       - name: Fetch the Windows desktop build
@@ -1379,6 +1535,10 @@ jobs:
             ${{ env.RELEASE_DIR }}/river-pilot-installer-linux-*
             ${{ env.RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz
             ${{ env.RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz.sig
+            ${{ env.RELEASE_DIR }}/River-Pilot-linux-*.deb
+            ${{ env.RELEASE_DIR }}/River-Pilot-linux-*.deb.sig
+            ${{ env.RELEASE_DIR }}/River-Pilot-linux-*.rpm
+            ${{ env.RELEASE_DIR }}/River-Pilot-linux-*.rpm.sig
             ${{ env.RELEASE_DIR }}/River-Pilot-windows-*
             ${{ env.RELEASE_DIR }}/latest.json
             ${{ env.RELEASE_DIR }}/SHA256SUMS
@@ -1406,6 +1566,10 @@ jobs:
             ${{ env.AUTO_RELEASE_DIR }}/river-pilot-installer-linux-*
             ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz
             ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz.sig
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-*.deb
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-*.deb.sig
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-*.rpm
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-*.rpm.sig
             ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-windows-*
             ${{ env.AUTO_RELEASE_DIR }}/latest.json
             ${{ env.AUTO_RELEASE_DIR }}/SHA256SUMS
@@ -1421,6 +1585,7 @@ jobs:
       - name: Remove release credentials
         if: always() && env.RELEASE_MODE != 'unsigned'
         run: |
+          rm -f "$RUNNER_TEMP/river-pilot-linux-gpg.asc"
           for keychain in "${SIGNING_KEYCHAIN:-}" "$RUNNER_TEMP"/river-pilot-release.*/signing.keychain-db; do
             if [ -n "$keychain" ] && [ -f "$keychain" ]; then
               security delete-keychain "$keychain" || true

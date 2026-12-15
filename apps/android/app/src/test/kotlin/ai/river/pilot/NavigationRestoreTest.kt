@@ -82,4 +82,33 @@ class NavigationRestoreTest {
             runBlocking { restored.close() }
         }
     }
+
+    @Test
+    fun foldIdleThreadsSettingDefaultsOnAndPersistsAcrossModelRecreation() {
+        val application = RuntimeEnvironment.getApplication() as Application
+        val first = AppModel(application)
+        try {
+            assertTrue(first.foldIdleThreads)
+            first.chooseFoldIdleThreads(false)
+            assertFalse(first.foldIdleThreads)
+        } finally {
+            runBlocking { first.close() }
+        }
+
+        val second = AppModel(application)
+        try {
+            assertFalse(second.foldIdleThreads)
+            second.chooseFoldIdleThreads(true)
+            assertTrue(second.foldIdleThreads)
+        } finally {
+            runBlocking { second.close() }
+        }
+
+        val third = AppModel(application)
+        try {
+            assertTrue(third.foldIdleThreads)
+        } finally {
+            runBlocking { third.close() }
+        }
+    }
 }

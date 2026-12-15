@@ -348,6 +348,7 @@ import {
   OpenSettings,
   OpenThread,
   OpenWarp,
+  SharedClient,
   ThreadDirectory,
   ThreadTitles,
   DecisionBriefs,
@@ -537,7 +538,7 @@ const EMPTY_REQUESTS: OutstandingRequest[] = [];
 /**
  * Fills required provider configuration omitted by a slightly older daemon
  * while preserving absent optional capability fields (such as `chat`,
- * `chatTables`, `titleBar`, or `signIns`) that Settings uses to hide
+ * `chatTables`, `titleBar`, `sidebar`, or `signIns`) that Settings uses to hide
  * unsupported controls.
  */
 function mergeConfig(incoming: Partial<Config> | undefined): Config {
@@ -618,12 +619,6 @@ export function App() {
   const [warps, setWarps] = useState<Warp[]>([]);
   const [closable, setClosable] = useState<ReadonlySet<string>>(() => new Set());
   const [focus, setFocus] = useState<SidebarFocus>(savedFocus);
-  // The fold weighs how long a thread has sat unused, so it looks again each minute.
-  const [foldClock, setFoldClock] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setFoldClock(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
   /** Groups whose quiet threads the user unfolded, by warp ID, or '' for threads outside any warp. */
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const [collapsedWarps, setCollapsedWarps] = useState(
@@ -696,6 +691,21 @@ export function App() {
     startupTranscript.current = undefined;
   }, [initialized]);
   const [config, setConfig] = useState<Config>(defaultConfig);
+  const foldIdle = config.sidebar?.foldIdle ?? true;
+  // The fold weighs how long a thread has sat unused, so it looks again each minute.
+  const [foldClock, setFoldClock] = useState(() => Date.now());
+  const foldIdleWas = useRef(foldIdle);
+  useEffect(() => {
+    const reenabled = foldIdle && !foldIdleWas.current;
+    foldIdleWas.current = foldIdle;
+    if (!foldIdle) return;
+    const sync = reenabled ? setTimeout(() => setFoldClock(Date.now()), 0) : undefined;
+    const timer = setInterval(() => setFoldClock(Date.now()), 60_000);
+    return () => {
+      if (sync !== undefined) clearTimeout(sync);
+      clearInterval(timer);
+    };
+  }, [foldIdle]);
   const [extensionMetadata, setExtensionMetadata] = useState<ExtensionMetadata | null>(null);
   const pigeons = useRef(false);
   useEffect(() => {
@@ -4885,7 +4895,7 @@ export function App() {
         ].map((segment) => {
           const group = segment.warp?.id ?? '';
           const arranged = sorting
-            ? arrange(segment.branches, context, focus, unfolded.has(group), selected)
+            ? arrange(segment.branches, context, focus, unfolded.has(group), selected, foldIdle)
             : undefined;
           if (arranged && focus === 'needs' && !arranged.shown.length) return null;
           const fold = arranged &&
@@ -5271,6 +5281,7 @@ export function App() {
         <PaneIcon side={side} />
       </button>
     );
+  const sharedClient = Boolean(attach.clientOnly || updates.status?.clientOnly);
   const content = (
     <div
       className="app"
@@ -5666,6 +5677,7 @@ export function App() {
             updates.status &&
             !updates.status.development &&
             !updates.status.renamedInstance &&
+            !updates.status.packageManager &&
             !updates.status.clientOnly
               ? () => void updates.check()
               : undefined
@@ -5929,6 +5941,7 @@ export function App() {
           !!updates.status &&
             !updates.status.development &&
             !updates.status.renamedInstance &&
+            !updates.status.packageManager &&
             !updates.status.clientOnly,
           config.updates,
         )}
@@ -6069,7 +6082,7 @@ export function App() {
           chatgpt={chatgpt}
           section={settings}
           threads={state.threads}
-          sharedClient={Boolean(attach.clientOnly || updates.status?.clientOnly)}
+          sharedClient={sharedClient}
           close={() => setSettings(false)}
           fail={fail}
         />
@@ -6271,7 +6284,9 @@ export function App() {
                       <NeedsShown value={reportNeedsShown}>
                         <RepoUrls value={state.repoUrls ?? noRepoUrls}>
                           <SetupBack value={offerSetupBack}>
-                            <SetupPresets value={presets}>{content}</SetupPresets>
+                            <SetupPresets value={presets}>
+                              <SharedClient value={sharedClient}>{content}</SharedClient>
+                            </SetupPresets>
                           </SetupBack>
                         </RepoUrls>
                       </NeedsShown>

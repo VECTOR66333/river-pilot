@@ -300,7 +300,7 @@ fn protocol(
 
 fn loopback_settings(port: u16) -> Connections {
     Connections {
-        phones: true,
+        phones: Some(true),
         relays: Relays::None,
         lookup: None,
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -1907,6 +1907,112 @@ async fn two_endpoints_connect_over_ssh_alpn_while_phone_alpn_is_also_registered
     ssh_conn.close(0u32.into(), b"done");
     phone_conn.close(0u32.into(), b"done");
     within(client.shut(Close::restarting())).await;
+    within(server.shut(Close::restarting())).await;
+}
+
+#[tokio::test]
+async fn add_protocol_registers_phone_alpn_live_without_dropping_existing_host_link() {
+    const PHONE_ALPN: &[u8] = b"river-pilot/phone/1";
+    let (link_proto, mut link_events) = protocol(LINK_ALPN, Mode::Hold);
+    let server = within(Endpoint::bind(
+        Options::new(loopback_settings(0), SecretKey::generate()).protocol(link_proto.clone()),
+    ))
+    .await
+    .expect("server binds with link protocol only");
+    let server_addr = EndpointAddr::new(server.id())
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, server.port())));
+
+    let peer = within(Endpoint::bind(Options::new(
+        loopback_settings(0),
+        SecretKey::generate(),
+    )))
+    .await
+    .expect("peer binds");
+    link_proto.known.lock().insert(peer.id());
+
+    // Open an active host-link QUIC connection and an active bidirectional stream.
+    let host_conn = within(peer.connect(server_addr.clone(), LINK_ALPN))
+        .await
+        .expect("peer connects over river-pilot/link/1");
+    match within(link_events.recv()).await {
+        Some(Event::Held { decide, .. }) => {
+            decide.send(Decision::Echo).ok().expect("echo decision");
+        }
+        _ => panic!("expected held link connection"),
+    }
+    match within(link_events.recv()).await {
+        Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, LINK_ALPN),
+        _ => panic!("expected welcomed link connection"),
+    }
+    let (mut host_send, mut host_recv) = within(host_conn.open_bi()).await.expect("open link bidi");
+    round_trip(&mut host_send, &mut host_recv, b"before-live-add").await;
+
+    // Before adding PhoneProtocol, dialing river-pilot/phone/1 fails with alpn_unserved.
+    let phone_dialer = within(Endpoint::bind(Options::new(
+        loopback_settings(0),
+        SecretKey::generate(),
+    )))
+    .await
+    .expect("phone dialer binds");
+    let before_err = within(phone_dialer.connect(server_addr.clone(), PHONE_ALPN))
+        .await
+        .expect_err("phone ALPN must be unserved before add_protocol");
+    assert!(alpn_unserved(&before_err), "{before_err:#}");
+
+    // Register PhoneProtocol LIVE on the running endpoint.
+    let (phone_proto, mut phone_events) = protocol(PHONE_ALPN, Mode::Hello);
+    server
+        .add_protocol(phone_proto.clone())
+        .expect("add_protocol succeeds on running endpoint");
+    // Duplicate ALPN is rejected without disturbing existing protocols.
+    assert!(
+        server.add_protocol(phone_proto).is_err(),
+        "duplicate ALPN must be rejected"
+    );
+
+    // Existing host-link QUIC connection and stream stay alive uninterrupted!
+    assert!(
+        host_conn.close_reason().is_none(),
+        "existing host-link connection must not close on live add_protocol"
+    );
+    round_trip(
+        &mut host_send,
+        &mut host_recv,
+        b"after-live-add-same-stream",
+    )
+    .await;
+    let (mut host_send2, mut host_recv2) = within(host_conn.open_bi())
+        .await
+        .expect("new stream on existing host-link connection after add_protocol");
+    round_trip(
+        &mut host_send2,
+        &mut host_recv2,
+        b"after-live-add-new-stream",
+    )
+    .await;
+
+    // New incoming phone connection over river-pilot/phone/1 succeeds immediately!
+    let phone_conn = within(phone_dialer.connect(server_addr, PHONE_ALPN))
+        .await
+        .expect("phone connects over newly added river-pilot/phone/1");
+    let (mut p_send, mut p_recv) = hello(&phone_conn).await;
+    match within(phone_events.recv()).await {
+        Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, PHONE_ALPN),
+        _ => panic!("expected welcomed phone connection"),
+    }
+    round_trip(&mut p_send, &mut p_recv, b"live-phone-frame").await;
+
+    drop((host_send, host_recv, host_send2, host_recv2, p_send, p_recv));
+    host_conn.close(0u32.into(), b"done");
+    phone_conn.close(0u32.into(), b"done");
+    within(peer.shut(Close::restarting())).await;
+    within(phone_dialer.shut(Close::restarting())).await;
+    within(server.close(Close::restarting())).await;
+    let (late_proto, _late_events) = protocol(OTHER_ALPN, Mode::Hello);
+    assert!(
+        server.add_protocol(late_proto).is_err(),
+        "add_protocol must refuse a closed endpoint"
+    );
     within(server.shut(Close::restarting())).await;
 }
 

@@ -817,6 +817,110 @@ struct MultiRelayTests {
         #expect(lastHosts.map(\.id) == ["hB"], "cancelling A's collector under backpressure must never suppress B's host announcement")
         await multi.close()
     }
+
+    @Test func slotRetryingStaysSetAcrossBackgroundRetryAndClearsOnOpenOrReconnect() async throws {
+        let clock = ManualClock()
+        let attempts = OSAllocatedBox(0)
+        let secondDialEntered = AsyncGate()
+        let releaseSecondDial = AsyncGate()
+        let thirdDialEntered = AsyncGate()
+        let releaseThirdDial = AsyncGate()
+        let liveSocket = ScriptedSocket()
+        let connector = GatedRetryingConnector {
+            let n: Int = {
+                var current = 0
+                attempts.mutate {
+                    $0 += 1
+                    current = $0
+                }
+                return current
+            }()
+            switch n {
+            case 1:
+                throw RelayError.connectTimedOut(seconds: 1)
+            case 2:
+                secondDialEntered.open()
+                await releaseSecondDial.wait()
+                throw RelayError.connectTimedOut(seconds: 1)
+            default:
+                thirdDialEntered.open()
+                await releaseThirdDial.wait()
+                return liveSocket
+            }
+        }
+        let allocator = SlotTokenAllocator()
+        let multi = MultiRelay(
+            timing: fastTiming,
+            sleep: { try await clock.sleep(for: $0) },
+            clock: { clock.instant },
+            allocator: allocator,
+            initialSlots: [
+                InitialSlotSpec(
+                    token: allocator.allocate(hostId: "hA", endpointId: "epA"),
+                    hostId: "hA", endpointId: "epA", connector: connector)
+            ])
+        var statuses = multi.statusUpdates.makeAsyncIterator()
+        func waitStatus(_ match: (PairingConnectionStatus) -> Bool) async throws -> PairingConnectionStatus {
+            while let next = await statuses.next() {
+                if let status = next.slotStates["hA"], match(status) { return status }
+            }
+            throw RelayError.closed
+        }
+        defer {
+            releaseSecondDial.open()
+            releaseThirdDial.open()
+        }
+
+        await multi.start()
+        // 1st dial fails -> .offline with retrying == true while backoff waits on `clock`.
+        let failed = try await waitStatus {
+            if case .offline = $0.state { return true }
+            return false
+        }
+        #expect(failed.retrying == true)
+
+        // Automatic backoff retry enters .connecting while keeping retrying == true so
+        // SyncBanner never oscillates back to a spinner.
+        try #require(await eventually { clock.sleeping.contains { $0 <= fastTiming.maxBackoff } })
+        clock.advance(by: fastTiming.maxBackoff)
+        await secondDialEntered.wait()
+        let retryingConnect = try await waitStatus { $0.state == .connecting }
+        #expect(retryingConnect.retrying == true)
+
+        // Explicit reconnectHost clears retrying immediately while the dial is still connecting.
+        await multi.reconnectHost("hA")
+        let cleared = try #require(await statuses.next()?.slotStates["hA"])
+        #expect(cleared.state == .connecting)
+        #expect(cleared.retrying == false)
+
+        // Let dial 2 fail, advance backoff to dial 3, and open cleanly -> state == .open, retrying == false.
+        releaseSecondDial.open()
+        _ = try await waitStatus {
+            if case .offline = $0.state { return $0.retrying }
+            return false
+        }
+        try #require(await eventually { clock.sleeping.contains { $0 <= fastTiming.maxBackoff } })
+        clock.advance(by: fastTiming.maxBackoff)
+        await thirdDialEntered.wait()
+        releaseThirdDial.open()
+        let opened = try await waitStatus { $0.state == .open }
+        #expect(opened.retrying == false)
+
+        await multi.close()
+    }
+}
+
+private final class GatedRetryingConnector: RiverPilotConnector, @unchecked Sendable {
+    let liveness: Liveness = .transport
+    private let onConnect: @Sendable () async throws -> any RiverPilotConnection
+
+    init(_ onConnect: @escaping @Sendable () async throws -> any RiverPilotConnection) {
+        self.onConnect = onConnect
+    }
+
+    func connect() async throws -> any RiverPilotConnection {
+        try await onConnect()
+    }
 }
 
 /// Test double whose `shutdown()` discards queued inbox events (matching Rust `Session::shutdown`)

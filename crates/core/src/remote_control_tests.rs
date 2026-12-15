@@ -3547,6 +3547,102 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     assert_eq!(new_snap["capabilities"]["directPair"], json!(true));
     assert_eq!(new_snap["capabilities"]["questionBatches"], json!(true));
     assert_eq!(new_snap["capabilities"]["commands"], json!(true));
+    // 1b. Truthful directPair across tri-state connections.phones, phones_moving, and shared config:
+    //     - unset (connections = None, verified above) -> true
+    //     - unset (connections.toml present without `phones` key) -> true
+    //     - phones = Some(true) -> true
+    //     - phones = Some(false) (explicitly disabled) -> false
+    //     - phones_moving = Some(...) (pending migration) -> false
+    //     - peer config sharedDaemon.enabled = true -> false
+    new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: None,
+        ..Default::default()
+    });
+    let unset_file_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(
+        unset_file_snap["capabilities"]["directPair"],
+        json!(true),
+        "connections.toml with unset phones must advertise directPair: true"
+    );
+    new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: Some(true),
+        ..Default::default()
+    });
+    let on_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(on_snap["capabilities"]["directPair"], json!(true));
+    new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: Some(false),
+        ..Default::default()
+    });
+    let off_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(
+        off_snap["capabilities"]["directPair"],
+        json!(false),
+        "explicit phones = false must advertise directPair: false"
+    );
+    {
+        let mut cfg = new_peer_core.state.config.lock();
+        cfg.connections = None;
+        cfg.phones_moving = Some("old.invalid".into());
+    }
+    let moving_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(
+        moving_snap["capabilities"]["directPair"],
+        json!(false),
+        "pending phones_moving migration must advertise directPair: false"
+    );
+    {
+        let mut cfg = new_peer_core.state.config.lock();
+        cfg.phones_moving = None;
+        cfg.shared_daemon.enabled = true;
+    }
+    let shared_cfg_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &new_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(
+        shared_cfg_snap["capabilities"]["directPair"],
+        json!(false),
+        "peer with sharedDaemon.enabled in snapshot config must advertise directPair: false"
+    );
+    new_peer_core.state.config.lock().shared_daemon.enabled = false;
     // 2. New hub + old peer -> directPair: false and direct_pair refused cleanly without calling peer.
     let old_snap = crate::remote_control::answer_for_host(
         &hub,
@@ -3682,7 +3778,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
 
     // Layer 3 (Peer P): prepare P with phones enabled and ready reach, then test every rejection.
     new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
-        phones: true,
+        phones: Some(true),
         ..Default::default()
     });
     let fake_ready = || {
@@ -4028,7 +4124,7 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         "refused PhonePairOffer must never enable connections.phones"
     );
     p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
-        phones: false,
+        phones: Some(false),
         ..Default::default()
     });
     assert!(
@@ -4041,13 +4137,14 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         )
         .is_err()
     );
-    assert!(
-        !p1.state.config.lock().connections.as_ref().unwrap().phones,
+    assert_eq!(
+        p1.state.config.lock().connections.as_ref().unwrap().phones,
+        Some(false),
         "connections.phones must remain false"
     );
     // With phones = true but endpoint not ready -> refused cleanly.
     p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
-        phones: true,
+        phones: Some(true),
         ..Default::default()
     });
     assert!(

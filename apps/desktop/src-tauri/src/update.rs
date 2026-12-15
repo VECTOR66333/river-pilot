@@ -127,6 +127,10 @@ pub struct Status {
     /// are disabled so the main installation cannot be overwritten.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     renamed_instance: bool,
+    /// System package manager owning this installation (for example `"deb"` or
+    /// `"rpm"`), omitted for self-updating bundles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package_manager: Option<String>,
     installed_channel: &'static str,
     channel: Channel,
     available: Option<Available>,
@@ -162,11 +166,20 @@ fn isolated_profile() -> bool {
         || river_pilot_core::instance::is_renamed()
 }
 
+/// System package manager owning the running bundle (`RiverPilotPackageManager`
+/// in `bundle.json`), or `None` for self-updating bundles and dev builds.
+fn package_manager() -> Option<String> {
+    let executable = std::env::current_exe().ok()?;
+    let bundle = river_pilot_installer::bundle_of(&executable).ok()?;
+    river_pilot_installer::package_manager(&bundle)
+}
+
 fn enabled(app: &AppHandle) -> bool {
     signed(app).is_some()
         && !river_pilot_core::agent::hands_off()
         && !isolated_profile()
         && !crate::hub::client_only()
+        && package_manager().is_none()
 }
 
 /// The `river-pilot-installer` beside this executable. Every run of the installer
@@ -353,7 +366,11 @@ pub struct LaunchRecord(Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
 
 /// Records this launch in the background before it can be marked healthy.
 pub fn record_launch() -> LaunchRecord {
-    if crate::hub::client_only() || river_pilot_core::agent::hands_off() || isolated_profile() {
+    if crate::hub::client_only()
+        || river_pilot_core::agent::hands_off()
+        || isolated_profile()
+        || package_manager().is_some()
+    {
         return LaunchRecord(Mutex::new(None));
     }
     LaunchRecord::spawn(|| {
@@ -582,7 +599,11 @@ fn selected_channel(app: &AppHandle, state: &river_pilot_installer::State) -> Ch
 }
 
 fn installer_state(app: &AppHandle) -> Result<river_pilot_installer::State> {
-    if crate::hub::client_only() || signed(app).is_none() || isolated_profile() {
+    if crate::hub::client_only()
+        || signed(app).is_none()
+        || isolated_profile()
+        || package_manager().is_some()
+    {
         return Ok(river_pilot_installer::State::default());
     }
     river_pilot_installer::read_state(&Paths::from_env()?)
@@ -617,13 +638,15 @@ pub fn status(app: &AppHandle) -> Result<Status> {
     let channel = selected_channel(app, &state);
     let current = signed(app);
     let client_only = crate::hub::client_only();
-    let staged_at = if client_only || current.is_none() || isolated_profile() {
-        None
-    } else {
-        Paths::from_env()
-            .ok()
-            .and_then(|paths| staged_at(&paths, &state))
-    };
+    let package_manager = package_manager();
+    let staged_at =
+        if client_only || current.is_none() || isolated_profile() || package_manager.is_some() {
+            None
+        } else {
+            Paths::from_env()
+                .ok()
+                .and_then(|paths| staged_at(&paths, &state))
+        };
     let go_back = state.go_back.clone();
     let available = state
         .staged
@@ -666,6 +689,7 @@ pub fn status(app: &AppHandle) -> Result<Status> {
         client_only,
         instance_name: instance.as_ref().map(|i| i.display_name.clone()),
         renamed_instance: instance.is_some(),
+        package_manager,
         installed_channel: current.map_or("dev", |build| build.channel.name()),
         channel,
         available,
@@ -1344,6 +1368,9 @@ fn ensure_local_installation() -> Result<()> {
         !river_pilot_core::instance::is_renamed(),
         "Updates are disabled on renamed side-by-side instances so they cannot overwrite the main installation"
     );
+    if let Some(pm) = package_manager() {
+        bail!("Updates are managed by the system package manager ({pm})");
+    }
     Ok(())
 }
 

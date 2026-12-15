@@ -160,8 +160,10 @@ silently.
 A spawned thread inherits neither the conversation nor standing
 permissions. Its brief names the goal, its worktree and branch, owned
 files, forbidden actions, acceptance criteria, validation, report shape,
-and the user's grant it acts under, quoted. Give each writing worker its
-own worktree; `create_worktree` starts from the fetched default branch.
+and the user's grant it acts under, quoted. State the grant's scope in the
+brief and link its source as `[label](item:<id>)` from your own thread or
+`[label](item:<thread_id>/<item_id>)` from another, so the worker also
+reads the exact words. Give each writing worker its own worktree; `create_worktree` starts from the fetched default branch.
 
 `warp spawn` defaults to a child you accept with `warp finish` after
 reading its result. `relationship: "top_level"` makes an independent

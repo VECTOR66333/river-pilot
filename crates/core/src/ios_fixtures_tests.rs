@@ -201,6 +201,8 @@ fn populate(store: &mut Store) -> Result<()> {
             multiple: false,
             recommendation: None,
             recommendations: Vec::new(),
+            blocked_on: None,
+            context: None,
             answer: None,
         }],
         skip_reason: None,

@@ -2762,6 +2762,7 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "chat",
     "chatTables",
     "titleBar",
+    "sidebar",
     "webLinks",
     "statusBar",
     "composer",
@@ -3936,12 +3937,7 @@ pub(crate) async fn handle_in_with_session_policy(
             let Actor::Peer(from) = actor else {
                 bail!("phone_pair_offer is only for a directly linked personal peer");
             };
-            let core = core.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::phones::pair_for_peer(&core, &from, &public_key)
-            })
-            .await
-            .context("phone_pair_offer task ended")?
+            crate::phones::pair_for_peer(core, &from, &public_key).await
         }
         Request::Backend { method, params } => {
             let flag_seq_before = crate::store::current_flag_enable_seq();

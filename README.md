@@ -13,6 +13,8 @@
 </p>
 
 <p align="center">
+  Linux .deb (<a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.deb">x86_64</a> / <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.deb">ARM64</a>) ·
+  Linux .rpm (<a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.rpm">x86_64</a> / <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.rpm">ARM64</a>) ·
   <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-desktop-aarch64.tar.gz">Linux ARM64 (.tar.gz)</a> ·
   <a href="docs/install.md#the-linux-desktop">Linux install.sh</a> ·
   <a href="https://github.com/riverai-org/river-pilot/releases/latest">Windows MSI / ZIP &amp; All releases</a>
@@ -111,8 +113,23 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
   GitHub SLSA build provenance attestations. If an installer is not Authenticode-signed,
   Windows SmartScreen may display an "Unknown publisher" prompt on first launch; verify
   the download against `SHA256SUMS` or `gh attestation verify` before proceeding.
-- **Linux** (x86_64 or aarch64, glibc 2.35 and WebKitGTK 4.1, such as
-  Ubuntu 22.04 or newer): in a desktop session, run `install.sh`:
+- **Linux** (x86_64 or aarch64, glibc 2.35 and WebKitGTK 4.1 — Ubuntu 22.04/24.04+,
+  Debian 12/13+, Fedora 38+, openSUSE Leap 15.6+ / Tumbleweed, and
+  RHEL/Rocky/AlmaLinux 10 with EPEL 10): download the native package for your distribution from the
+  [latest release](https://github.com/riverai-org/river-pilot/releases/latest)
+  (**`River-Pilot-linux-x86_64.deb`** / **`River-Pilot-linux-aarch64.deb`** for
+  Debian/Ubuntu, or **`River-Pilot-linux-x86_64.rpm`** /
+  **`River-Pilot-linux-aarch64.rpm`** for Fedora/openSUSE/RHEL/Rocky/AlmaLinux 10):
+
+  ```sh
+  # Debian / Ubuntu (replace x86_64 with aarch64 on ARM64)
+  sudo apt install ./River-Pilot-linux-x86_64.deb
+
+  # Fedora / RHEL 10 / Rocky 10 / AlmaLinux 10 (with EPEL 10)
+  sudo dnf install ./River-Pilot-linux-x86_64.rpm
+  ```
+
+  Or, for a rootless per-user self-updating install from a graphical session, run `install.sh`:
 
   ```sh
   sudo apt-get install -y curl jq minisign libwebkit2gtk-4.1-0 libayatana-appindicator3-1
@@ -122,8 +139,10 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
   On a Mac, the same command installs the app from a terminal (after
   `brew install minisign`).
 
-Installed builds update themselves directly over HTTPS from GitHub releases (no
-GitHub CLI required); see [Updates](docs/updates.md).
+Self-updating installs (macOS, Windows, and Linux `install.sh`) update themselves
+directly over HTTPS from GitHub releases (no GitHub CLI required); `.deb` and
+`.rpm` installs are upgraded through your system package manager. See
+[Updates](docs/updates.md).
 
 ### Linux daemon
 

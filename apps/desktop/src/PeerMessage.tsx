@@ -11,7 +11,7 @@ import { PrStatus } from './PrStatus';
 import {
   exchangeRow,
   peerExcerpt,
-  peerKindLabel,
+  peerLabel,
   peerText,
   scriptName,
   type PeerRow,
@@ -158,7 +158,7 @@ export const PeerMessage = memo(function PeerMessage({
 
   const kinds = row.exchange
     ? [row.exchange]
-    : [...new Set(row.items.flatMap((item) => (item.peer ? [peerKindLabel[item.peer.kind]] : [])))];
+    : [...new Set(row.items.flatMap((item) => (item.peer ? [peerLabel(item.peer)] : [])))];
   return (
     <article
       className={`message peer${row.exchange ? ` peer-${row.exchange}` : ''}`}
@@ -190,7 +190,7 @@ export const PeerMessage = memo(function PeerMessage({
                 <ul className="peer-arrivals">
                   {row.items.map((item) => (
                     <li key={item.id}>
-                      {item.peer ? peerKindLabel[item.peer.kind] : 'message'}
+                      {item.peer ? peerLabel(item.peer) : 'message'}
                       {item.peer?.requestId ? ` · request ${item.peer.requestId}` : ''}
                     </li>
                   ))}

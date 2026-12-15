@@ -123,4 +123,14 @@ describe('prepared updates', () => {
       }),
     ).rejects.toThrow('Swap failed');
   });
+
+  it('refuses in-app updates when managed by a system package manager', async () => {
+    const flush = vi.fn();
+    const install = vi.fn();
+    await expect(
+      installReviewedUpdate({ ...ready, packageManager: 'deb' }, { flush, install }),
+    ).rejects.toThrow(/system package manager \(deb\)/);
+    expect(flush).not.toHaveBeenCalled();
+    expect(install).not.toHaveBeenCalled();
+  });
 });

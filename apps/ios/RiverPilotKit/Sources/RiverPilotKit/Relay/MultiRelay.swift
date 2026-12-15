@@ -16,11 +16,19 @@ public struct PairingConnectionStatus: Sendable, Equatable {
     public var state: ConnectionState
     public var lastFailure: ConnectionFailure?
     public var suspended: Bool
+    /// Set after an offline failure; cleared on open, pause, or explicit user/foreground reconnect.
+    public var retrying: Bool
 
-    public init(state: ConnectionState = .connecting, lastFailure: ConnectionFailure? = nil, suspended: Bool = false) {
+    public init(
+        state: ConnectionState = .connecting,
+        lastFailure: ConnectionFailure? = nil,
+        suspended: Bool = false,
+        retrying: Bool = false
+    ) {
         self.state = state
         self.lastFailure = lastFailure
         self.suspended = suspended
+        self.retrying = retrying
     }
 }
 
@@ -210,6 +218,7 @@ public actor MultiRelay: RelayTransport {
         var openGeneration: UInt64 = 0
         var lastFailure: ConnectionFailure?
         var suspended = false
+        var retrying = false
         var paused = false
         var hosts: [HostInfo] = []
         var reportedHosts = false
@@ -398,6 +407,7 @@ public actor MultiRelay: RelayTransport {
         for id in slotOrder {
             guard let slot = slots[id] else { continue }
             slot.suspended = false
+            slot.retrying = false
             if slot.paused {
                 await restartPausedSlot(slot)
             } else {
@@ -427,6 +437,7 @@ public actor MultiRelay: RelayTransport {
         guard !stopped else { return }
         if let slot = slots[hostId] {
             slot.suspended = false
+            slot.retrying = false
             if slot.paused {
                 await restartPausedSlot(slot)
             } else {
@@ -513,6 +524,7 @@ public actor MultiRelay: RelayTransport {
             await collector?.value
             slot.collector = nil
             slot.state = .connecting
+            slot.retrying = false
             slot.hosts = []
             slot.reportedHosts = false
             if let endpointId = slot.endpointId {
@@ -532,8 +544,9 @@ public actor MultiRelay: RelayTransport {
         var changed = false
         for id in slotOrder {
             guard let slot = slots[id] else { continue }
-            if slot.suspended {
+            if slot.suspended || slot.retrying {
                 slot.suspended = false
+                slot.retrying = false
                 changed = true
             }
             if slot.paused {
@@ -551,6 +564,7 @@ public actor MultiRelay: RelayTransport {
 
     private func restartPausedSlot(_ slot: Slot) async {
         slot.paused = false
+        slot.retrying = false
         let client = RelayClient(
             connector: slot.connector, timing: timing, sleep: sleep, now: clock, jitter: jitter)
         slot.client = client
@@ -766,6 +780,7 @@ public actor MultiRelay: RelayTransport {
             case .open:
                 slot.openGeneration += 1
                 slot.suspended = false
+                slot.retrying = false
             case .connecting:
                 if !slot.hosts.isEmpty || slot.reportedHosts {
                     slot.hosts = []
@@ -774,6 +789,7 @@ public actor MultiRelay: RelayTransport {
                 }
             case .offline(let reason):
                 slot.lastFailure = ConnectionFailure(reason: reason, at: now())
+                slot.retrying = true
                 if !slot.hosts.isEmpty || slot.reportedHosts {
                     slot.hosts = []
                     slot.reportedHosts = false
@@ -903,7 +919,7 @@ public actor MultiRelay: RelayTransport {
         for id in slotOrder {
             guard let slot = slots[id] else { continue }
             slotStates[id] = PairingConnectionStatus(
-                state: slot.state, lastFailure: slot.lastFailure, suspended: slot.suspended)
+                state: slot.state, lastFailure: slot.lastFailure, suspended: slot.suspended, retrying: slot.retrying)
         }
         // Populate active routes first so a host whose direct slot is offline still reports `.open`
         // while reachable through another paired computer's open proxy.

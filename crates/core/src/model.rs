@@ -743,6 +743,9 @@ pub struct PeerDelivery {
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_status: Option<String>,
+    /// The event is an advisory peer review (`PeerEvent::review`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -892,6 +895,13 @@ pub struct Question {
     pub recommendation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommendations: Vec<String>,
+    /// What the user had to do or provide, as the asking thread wrote it.
+    #[serde(default, rename = "blockedOn", skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
+    /// The situation and proposal the user decided from, as the asking
+    /// thread wrote it: the scope an answer approves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<crate::questions::Answer>,
 }

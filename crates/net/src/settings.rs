@@ -36,9 +36,12 @@ pub const DEFAULT_PORT_MAPPING: bool = false;
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Connections {
-    /// Whether phones may connect. While it is off, and no host is linked
-    /// over Iroh, the daemon runs no endpoint and contacts no relay.
-    pub phones: bool,
+    /// Whether phones may connect. Absent (`None`) means unset: phones stay
+    /// off on an unlinked computer, and a directly linked personal computer
+    /// may enable them on demand for direct phone pairing. Explicit `false`
+    /// (`Some(false)`) keeps phones off until turned on locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phones: Option<bool>,
     pub relays: Relays,
     /// Absent: [`Lookup::Public`] with public relays, [`Lookup::None`]
     /// otherwise ([`Connections::lookup`]).
@@ -59,6 +62,11 @@ pub struct Connections {
 }
 
 impl Connections {
+    /// Whether phones are currently allowed to connect (`phones = true`).
+    pub fn phones_enabled(&self) -> bool {
+        self.phones == Some(true)
+    }
+
     /// The lookup service in effect: the one set, or the default that goes
     /// with the relays.
     pub fn lookup(&self) -> Lookup {

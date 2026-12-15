@@ -12,6 +12,7 @@ import { latestPeerReplyId } from '../src/peerRows';
 import {
   deleteReaderDocument,
   getReaderDocument,
+  readerSummary,
   readerTitle,
   setReaderDocument,
   shouldOfferReader,
@@ -74,6 +75,32 @@ it('detects structured or long replies while ignoring fenced code comments (LF a
     'Design Review',
   );
   expect(readerTitle('Plain paragraph with no headings.', 'Design Review')).toBe('Design Review');
+
+  expect(
+    readerSummary(
+      [
+        '## Architecture',
+        '',
+        '```ts',
+        'const ignored = true;',
+        '```',
+        '',
+        '---',
+        '| A | B |',
+        '| --- | --- |',
+        '',
+        '- **Primary** finding for `__init__` with snake_case_id, [spec](https://example.com), and *emphasis*.',
+      ].join('\n'),
+      'Architecture',
+    ),
+  ).toBe('Primary finding for __init__ with snake_case_id, spec, and emphasis.');
+  expect(readerSummary('## Only Heading\n\n```sh\necho hi\n```', 'Fallback Title')).toBe(
+    'Fallback Title',
+  );
+  const longEmoji = `🚀 ${'a'.repeat(160)}`;
+  const truncated = readerSummary(longEmoji, 'Fallback');
+  expect(Array.from(truncated)).toHaveLength(140);
+  expect(truncated.endsWith('…')).toBe(true);
 });
 
 it('finds the newest visible outgoing peer reply and ignores collapsed spans', () => {

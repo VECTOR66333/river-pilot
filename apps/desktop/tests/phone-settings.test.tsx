@@ -272,6 +272,16 @@ it('is off by default, contacts no relay, and turns on with one switch', async (
   expect(setConnection).toHaveBeenCalledWith('phones', true, expect.any(Function));
 });
 
+it('turning off "Allow phones to connect" saves explicit false (never null/unset)', async () => {
+  await render({ ...DEFAULT_CONNECTIONS, phones: true });
+  const allow = container.querySelector<HTMLInputElement>(
+    '[data-search="connections.phones"] input',
+  )!;
+  expect(allow.checked).toBe(true);
+  await act(async () => allow.click());
+  expect(setConnection).toHaveBeenCalledWith('phones', false, expect.any(Function));
+});
+
 it('offers public relays, your own relay, or none, and checks your own as https', async () => {
   await render();
   expect(radio('Public relays (n0.computer)').checked).toBe(true);

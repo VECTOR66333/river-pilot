@@ -17,6 +17,8 @@ export type UpdateStatus = {
   instanceName?: string;
   /** True when running as a renamed side-by-side instance with updates disabled. */
   renamedInstance?: boolean;
+  /** System package manager owning this installation (e.g. `"deb"` or `"rpm"`), omitted for self-updating builds. */
+  packageManager?: string;
   installedChannel?: InstalledChannel;
   channel?: UpdateChannel;
   available: {
@@ -46,9 +48,12 @@ export type UpdateStatus = {
   failed?: 'check' | 'download' | 'restart' | 'install' | null;
 };
 
-/** The staged build a restart is for, by channel and build id; none in a development or renamed build. */
+/** The staged build a restart is for, by channel and build id; none in a development, renamed, or package-managed build. */
 export function stagedKey(status: UpdateStatus | null) {
-  const staged = status?.development || status?.renamedInstance ? null : status?.available;
+  const staged =
+    status?.development || status?.renamedInstance || status?.packageManager
+      ? null
+      : status?.available;
   return staged ? `${staged.channel ?? 'release'} ${staged.buildId}` : null;
 }
 
@@ -78,6 +83,8 @@ export async function installReviewedUpdate(
   if (status.clientOnly) throw new Error('Client-only windows do not install updates.');
   if (status.renamedInstance)
     throw new Error('Updates are disabled on renamed side-by-side instances.');
+  if (status.packageManager)
+    throw new Error(`Updates are managed by the system package manager (${status.packageManager}).`);
   if (status.development || status.installedChannel === 'dev')
     throw new Error('Development builds do not install updates.');
   if (status.phase !== 'ready' || !status.available)

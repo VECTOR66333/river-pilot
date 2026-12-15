@@ -248,6 +248,14 @@ pub enum ShareAudienceKind {
 }
 
 impl ShareAudienceKind {
+    pub const ALL: [Self; 5] = [
+        Self::Org,
+        Self::Emails,
+        Self::RepoAccess,
+        Self::AnyoneWithLink,
+        Self::Custom,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Org => "org",
@@ -635,6 +643,14 @@ pub struct ShareRecord {
     pub upload_uncertain: bool,
 }
 
+/// One audience choice advertised by a [`ShareProvider`] in `share_providers`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareAudienceOption {
+    pub kind: ShareAudienceKind,
+    pub label: String,
+}
+
 /// Wire view of one registered provider returned by `share_providers`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -643,6 +659,8 @@ pub struct ShareProviderInfo {
     pub label: String,
     pub audience_kind: ShareAudienceKind,
     pub audience_label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_audiences: Vec<ShareAudienceOption>,
     pub capabilities: ShareCapabilities,
     pub status: ShareProviderStatus,
 }
@@ -5633,6 +5651,50 @@ async fn load_share_for_caller(
     Ok(row)
 }
 
+fn ensure_provider_audience(
+    provider: &dyn ShareProvider,
+    caps: ShareCapabilities,
+    kind: ShareAudienceKind,
+) -> Result<()> {
+    ensure!(
+        provider.supports_audience(kind),
+        "Share provider {} does not support audience {}",
+        provider.label(),
+        kind.as_str()
+    );
+    ensure!(
+        kind != ShareAudienceKind::Emails || caps.supports_email_acl,
+        "Share provider {} does not support per-recipient email ACLs",
+        provider.label()
+    );
+    Ok(())
+}
+
+fn supported_audiences(
+    provider: &dyn ShareProvider,
+    default_kind: ShareAudienceKind,
+    caps: ShareCapabilities,
+) -> Vec<ShareAudienceOption> {
+    let opt = |kind| ShareAudienceOption {
+        kind,
+        label: provider.audience_label(kind, &[]),
+    };
+    let out: Vec<_> = std::iter::once(default_kind)
+        .chain(
+            ShareAudienceKind::ALL
+                .into_iter()
+                .filter(|&k| k != default_kind),
+        )
+        .filter(|&k| ensure_provider_audience(provider, caps, k).is_ok())
+        .map(opt)
+        .collect();
+    if out.is_empty() {
+        vec![opt(default_kind)]
+    } else {
+        out
+    }
+}
+
 pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
     let registered = providers(core);
     let statuses = join_all(registered.iter().map(|provider| provider.status(core))).await;
@@ -5640,12 +5702,16 @@ pub(crate) async fn share_providers_workflow(core: &Core) -> Result<Value> {
     for (provider, status) in registered.into_iter().zip(statuses) {
         let audience_kind = provider.default_audience_kind();
         let audience_label = provider.audience_label(audience_kind, &[]);
+        let capabilities = provider.capabilities();
+        let supported_audiences =
+            supported_audiences(provider.as_ref(), audience_kind, capabilities);
         out.push(ShareProviderInfo {
             id: provider.id().to_owned(),
             label: provider.label().to_owned(),
             audience_kind,
             audience_label,
-            capabilities: provider.capabilities(),
+            supported_audiences,
+            capabilities,
             status,
         });
     }
@@ -5950,12 +6016,7 @@ pub(crate) async fn share_create_workflow(
         Some(raw) if !raw.is_empty() => ShareAudienceKind::parse(raw)?,
         _ => provider.default_audience_kind(),
     };
-    ensure!(
-        provider.supports_audience(audience_kind),
-        "Share provider {} does not support audience {}",
-        provider.label(),
-        audience_kind.as_str()
-    );
+    ensure_provider_audience(provider.as_ref(), caps, audience_kind)?;
     let audience_emails: Option<Vec<String>> = input
         .get("audienceEmails")
         .filter(|v| !v.is_null())
@@ -5963,11 +6024,6 @@ pub(crate) async fn share_create_workflow(
         .transpose()?;
     let audience_emails = normalize_emails(audience_emails)?;
     if audience_kind == ShareAudienceKind::Emails {
-        ensure!(
-            caps.supports_email_acl,
-            "Share provider {} does not support per-recipient email ACLs",
-            provider.label()
-        );
         ensure!(
             !audience_emails.is_empty(),
             "At least one recipient email is required when audienceKind is emails"
@@ -6943,7 +6999,9 @@ pub(crate) async fn enrich_approval_arguments(
                 } else {
                     "Updates an existing share".to_owned()
                 };
-                if !provider.supports_audience(new_kind) {
+                if ensure_provider_audience(provider.as_ref(), provider.capabilities(), new_kind)
+                    .is_err()
+                {
                     out.insert("unsupportedAudience".into(), json!(true));
                     note.push_str(&format!("; unsupported audience {}", new_kind.as_str()));
                 } else if widens {

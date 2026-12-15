@@ -82,6 +82,7 @@ it('matches every word in any order, and marks where each sits', () => {
 it('finds a command by the menu it is under and a setting by its page', () => {
   expect(titles(group({ query: 'thr prs' }, 'commands')!.rows)).toEqual(['Open PRs']);
   expect(titles(group({ query: 'agent perm' }, 'settings')!.rows)).toEqual(['Permissions']);
+  expect(titles(group({ query: 'fold idle' }, 'settings')!.rows)).toEqual(['Appearance']);
 });
 
 it('lists a suggested command once', () => {

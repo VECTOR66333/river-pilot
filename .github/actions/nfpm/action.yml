@@ -1,0 +1,70 @@
+name: The pinned nFPM packager
+description: >-
+  Puts nFPM on PATH, pinned to a version and checked against the SHA-256 its
+  release publishes (goreleaser/nfpm checksums.txt) for Linux and macOS on
+  x86_64 and arm64. The archive is cached under a key of its version, SHA-256,
+  runner OS and architecture, and verified again on a cache hit
+  (scripts/fetch-pinned.sh). On a miss it is saved only when the calling
+  workflow's CACHE_SAVE is 'true'. Requires checkout.
+inputs:
+  scripts-dir:
+    description: Path to the River Pilot scripts directory containing fetch-pinned.sh.
+    required: false
+    default: scripts
+runs:
+  using: composite
+  steps:
+    - name: Restore nFPM
+      id: nfpm
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/river-pilot-nfpm
+        key: nfpm-2.49.0-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Install nFPM
+      shell: bash
+      env:
+        SCRIPTS_DIR: ${{ inputs.scripts-dir }}
+        NFPM_VERSION: "2.49.0"
+      run: |
+        set -euo pipefail
+        os=$(uname -s)
+        arch=$(uname -m)
+        case "$os:$arch" in
+          Linux:x86_64)
+            asset="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+            sha256="2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
+            ;;
+          Linux:aarch64|Linux:arm64)
+            asset="nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz"
+            sha256="d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c"
+            ;;
+          Darwin:x86_64)
+            asset="nfpm_${NFPM_VERSION}_Darwin_x86_64.tar.gz"
+            sha256="182ba6c5ded85c87bf276dd80c0ecfd8a2f8b25f7db6ac5fb999557c5b4258ce"
+            ;;
+          Darwin:arm64|Darwin:aarch64)
+            asset="nfpm_${NFPM_VERSION}_Darwin_arm64.tar.gz"
+            sha256="27728af45782962ab59a8ff13ae041c7d955fe51dd94ab7883d9c5966a233f5d"
+            ;;
+          *)
+            echo "Unsupported platform for nFPM: $os/$arch" >&2
+            exit 1
+            ;;
+        esac
+        fetch="$GITHUB_WORKSPACE/$SCRIPTS_DIR/fetch-pinned.sh"
+        cache="$HOME/.cache/river-pilot-nfpm"
+        mkdir -p "$RUNNER_TEMP/nfpm-bin" "$RUNNER_TEMP/nfpm-unpack"
+        "$fetch" "$cache/$asset" "$sha256" \
+          "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${asset}"
+        tar -xzf "$cache/$asset" -C "$RUNNER_TEMP/nfpm-unpack" nfpm
+        install -m 0755 "$RUNNER_TEMP/nfpm-unpack/nfpm" "$RUNNER_TEMP/nfpm-bin/nfpm"
+        "$RUNNER_TEMP/nfpm-bin/nfpm" --version
+        echo "$RUNNER_TEMP/nfpm-bin" >> "$GITHUB_PATH"
+
+    - name: Keep nFPM for the next run
+      if: ${{ env.CACHE_SAVE == 'true' && steps.nfpm.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/river-pilot-nfpm
+        key: ${{ steps.nfpm.outputs.cache-primary-key }}

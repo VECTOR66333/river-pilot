@@ -267,7 +267,15 @@ one.
 `Request::PhonePairOffer` on the peer, capability `phone_pair_offer`): a phone
 already paired with a personal hub can request a short-lived (120 s),
 single-use, device-key-bound `v=2` offer from a directly linked personal peer
-that has `"Allow phones to connect"` turned on. The hub looks up the caller's
+unless `"Allow phones to connect"` was explicitly turned off there (`phones =
+false`, written by turning the switch off in Settings → Phones, by
+`river-pilot-daemon phones disable` including on a fresh install, or by an
+earlier build that saved `connections.toml` while phones were off). When
+`connections.phones` is unset (no `connections.toml` or no `phones` key) and
+every guard passes, the peer enables phones on demand, registers
+`river-pilot/phone/1` live on any running host-link endpoint without dropping
+existing host links, and issues the offer; an unlinked computer with phones
+unset still exposes no phone listener. The hub looks up the caller's
 live `paired_phones` row and sends only that validated P-256 public key (never
 trusting phone-supplied keys or hosts); the peer keeps key-bound offers in a
 dedicated pool (16 global, 4 per calling peer, deduplicated per `(peer, key)`)

@@ -10,7 +10,8 @@ fn parse(text: &str) -> Result<Connections, String> {
 fn an_empty_file_is_a_fresh_install() {
     let fresh = parse("").unwrap();
     assert_eq!(fresh, Connections::default());
-    assert!(!fresh.phones, "phones are off by default");
+    assert!(!fresh.phones_enabled(), "phones are off by default");
+    assert_eq!(fresh.phones, None, "phones are unset by default");
     assert_eq!(fresh.relays, Relays::Public);
     assert_eq!(fresh.lookup(), Lookup::Public);
     assert_eq!(fresh.listen, Listen::All);
@@ -195,4 +196,37 @@ fn router_port_mapping_only_while_listening_everywhere() {
             .contains("portMapping"),
         "absent stays absent"
     );
+}
+
+#[test]
+fn phones_tri_state_stays_distinct_across_load_and_save() {
+    let unset = parse("relays = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n").unwrap();
+    assert_eq!(unset.phones, None);
+    assert!(!unset.phones_enabled());
+    let unset_written = toml::to_string(&unset).unwrap();
+    assert!(
+        !unset_written.contains("phones"),
+        "unset phones must stay omitted when saved: {unset_written}"
+    );
+    assert_eq!(parse(&unset_written).unwrap().phones, None);
+
+    let explicit_off =
+        parse("phones = false\nrelays = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n").unwrap();
+    assert_eq!(explicit_off.phones, Some(false));
+    assert!(!explicit_off.phones_enabled());
+    let off_written = toml::to_string(&explicit_off).unwrap();
+    assert!(
+        off_written.contains("phones = false"),
+        "explicit phones = false must stay explicit when saved: {off_written}"
+    );
+    assert_eq!(parse(&off_written).unwrap().phones, Some(false));
+    assert_ne!(unset, explicit_off);
+
+    let on =
+        parse("phones = true\nrelays = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n").unwrap();
+    assert_eq!(on.phones, Some(true));
+    assert!(on.phones_enabled());
+    let on_written = toml::to_string(&on).unwrap();
+    assert!(on_written.contains("phones = true"), "{on_written}");
+    assert_eq!(parse(&on_written).unwrap().phones, Some(true));
 }

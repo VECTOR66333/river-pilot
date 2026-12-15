@@ -375,11 +375,16 @@ pub fn queued_prompt(store: &Store, queued: &crate::queue::QueuedMessage) -> Res
     let message = match &queued.message {
         Some(message) => message.clone(),
         None if queued.answer_to.is_some() => {
-            return crate::mentions::with_mentioned_context(
-                store,
-                &queued.thread_id,
-                &queued.prompt,
-            );
+            let sender = queued.from.as_deref().unwrap_or(&queued.thread_id);
+            return Ok(format!(
+                "{}{}",
+                queued.prompt,
+                crate::mentions::referenced_context(
+                    store,
+                    &queued.thread_id,
+                    &[(sender, &queued.prompt)],
+                )?
+            ));
         }
         None => Message::Text {
             text: queued.prompt.clone(),
@@ -397,7 +402,8 @@ pub fn queued_prompt(store: &Store, queued: &crate::queue::QueuedMessage) -> Res
 
 /// The text the model reads for `message`, request `request` of `thread`
 /// on behalf of caller `from` (a thread, or the user when `None`): its body
-/// with any mentioned threads' context, framed by who it is from.
+/// with the context of the threads and items it links to, framed by who it
+/// is from. A short `item:<id>` link names an item of the sender's thread.
 pub fn prompt(
     store: &Store,
     thread: &str,
@@ -411,7 +417,9 @@ pub fn prompt(
     let body = if matches!(message, Message::Text { page: Some(_), .. }) {
         body
     } else {
-        crate::mentions::with_mentioned_context(store, thread, &body)?
+        let referenced =
+            crate::mentions::referenced_context(store, thread, &[(from.unwrap_or(thread), &body)])?;
+        format!("{body}{referenced}")
     };
     Ok(match (message, from) {
         (Message::Answer { .. }, _) => body,

@@ -90,6 +90,15 @@ def main() -> None:
                 )
     date = datetime.fromtimestamp(build_timestamp, timezone.utc)
     build_id = f"{date:%y%m%d}-{commit_sha[:8]}"
+    short_sha = commit_sha[:8]
+    pkg_ts = f"{date:%Y%m%d}.{date:%H%M%S}"
+    rpm_version = f"0.0.0.{pkg_ts}"
+    if args.channel == "main":
+        deb_version = f"0.0.0.{pkg_ts}+main.g{short_sha}-1"
+        rpm_release = f"1.main.g{short_sha}"
+    else:
+        deb_version = f"0.0.0.{pkg_ts}+g{short_sha}-1"
+        rpm_release = f"1.g{short_sha}"
     sys.stdout.write(
         json.dumps(
             {
@@ -100,6 +109,9 @@ def main() -> None:
                 "bundle_version": f"{date.year}.{date.month}.{date.day}",
                 "commit_sha": commit_sha,
                 "build_timestamp": build_timestamp,
+                "deb_version": deb_version,
+                "rpm_version": rpm_version,
+                "rpm_release": rpm_release,
             }
         )
         + "\n"

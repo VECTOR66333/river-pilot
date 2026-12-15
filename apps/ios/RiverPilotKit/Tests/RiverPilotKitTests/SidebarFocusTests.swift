@@ -55,6 +55,23 @@ struct SidebarFocusTests {
         #expect(SidebarFocus.arrange(families(many), focus: .all, unfolded: true, settledBefore: nil).shown.count == many.count)
     }
 
+    @Test func showsAllQuietThreadsWithoutFoldingWhenFoldIdleIsOff() {
+        let quiet = (0..<(SidebarFocus.foldAfter + 2)).map { row("q\($0)") }
+        let rows = quiet + [row("working", .running), row("asking", .waiting), row("failed", .failed)]
+        let all = SidebarFocus.arrange(families(rows), focus: .all, unfolded: false, settledBefore: nil, foldsIdle: false)
+        #expect(!all.folded)
+        #expect(all.quiet == 0)
+        #expect(ids(all.shown) == rows.map(\.thread.id))
+        let unfolded = SidebarFocus.arrange(families(rows), focus: .all, unfolded: true, settledBefore: nil, foldsIdle: false)
+        #expect(!unfolded.folded)
+        #expect(unfolded.quiet == 0)
+        // Needs you still filters out quiet and working threads when foldsIdle is off.
+        let needs = SidebarFocus.arrange(families(rows), focus: .needsYou, unfolded: false, settledBefore: nil, foldsIdle: false)
+        #expect(!needs.folded)
+        #expect(needs.quiet == 0)
+        #expect(ids(needs.shown) == ["asking", "failed"])
+    }
+
     @Test func keepsAQuietThreadUsedWithinTheHourInTheList() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let old = (0...SidebarFocus.foldAfter).map { row("old\($0)", lastUsed: now.addingTimeInterval(-90 * 60)) }

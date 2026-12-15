@@ -13,6 +13,7 @@ export const SETTINGS_INDEX = [
     page: 'appearance',
     label: 'Appearance',
     groups: ['Theme', 'Your own themes', 'Mode', 'Layout', 'Text', 'Editor'],
+    also: 'sidebar fold idle collapse',
   },
   {
     page: 'agent',

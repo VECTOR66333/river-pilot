@@ -54,7 +54,7 @@ fn nothing_listens_until_phones_are_on_and_an_address_is_chosen() {
         "off in connections.toml"
     );
     let allowed = river_pilot_net::settings::Connections {
-        phones: true,
+        phones: Some(true),
         ..Default::default()
     };
     assert_eq!(wanted(&on, Some(&allowed), true), Some(listen.clone()));

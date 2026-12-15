@@ -472,9 +472,21 @@ fn is_shared_hub(core: &Core) -> bool {
 /// capabilities where relevant, with `models`/`modelSettings`, `sidebarOrder`,
 /// `sync`/`turns`/`items`, `dashboard`, `documents`, and `newThreads` disabled
 /// on the proxy route.
-fn proxied_phone_capabilities(core: &Core, peer: &Peer) -> Value {
-    let direct_pair =
-        !is_shared_hub(core) && !peer.is_shared() && peer.runs(crate::link::PHONE_PAIR_OFFER);
+fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Value {
+    let direct_pair = !is_shared_hub(core)
+        && !peer.is_shared()
+        && snapshot
+            .pointer("/config/sharedDaemon/enabled")
+            .and_then(Value::as_bool)
+            != Some(true)
+        && peer.runs(crate::link::PHONE_PAIR_OFFER)
+        && snapshot
+            .pointer("/config/connections/phones")
+            .and_then(Value::as_bool)
+            != Some(false)
+        && snapshot
+            .pointer("/config/phonesMoving")
+            .is_none_or(Value::is_null);
     json!({
         "questionBatches": true,
         "questionDismiss": peer.runs(crate::link::DISMISS_QUESTION),
@@ -1000,10 +1012,11 @@ async fn answer_peer(
         "snapshot" => {
             let args = serde_json::from_value::<Option<SnapshotArgs>>(args)?.unwrap_or_default();
             let snapshot = peer.call(Request::Snapshot).await?;
+            let capabilities = proxied_phone_capabilities(core, peer, &snapshot);
             Ok(phone_snapshot_from_peer(
                 snapshot,
                 &peer.host,
-                proxied_phone_capabilities(core, peer),
+                capabilities,
                 args,
             ))
         }

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
+import { requestShareOpen, useActiveShareKey } from './artifactShares';
 import { buildCommands, suggestedCommands } from './commands';
 import { highlight } from './FilePicker';
 import { fileHost } from './hosts';
-import { claimEscape, onBackdropClick, useEscape } from './hooks';
+import { claimEscape, onBackdropClick, SharedClient, useEscape } from './hooks';
 import { imeKey } from './keys';
 import {
   SCOPES,
@@ -142,6 +143,8 @@ export function CommandPalette({
     return () => previous?.focus({ preventScroll: true });
   }, []);
 
+  const sharedClient = useContext(SharedClient);
+  const activeShareKey = useActiveShareKey();
   const commands = useMemo(
     () =>
       buildCommands({
@@ -150,6 +153,8 @@ export function CommandPalette({
         split,
         refreshThread,
         refreshAll,
+        shareArtifact:
+          !sharedClient && activeShareKey ? () => requestShareOpen(activeShareKey) : undefined,
         devDebug,
         openNextMessageDebug,
         toggleInlineTabStatus,
@@ -160,6 +165,8 @@ export function CommandPalette({
       split,
       refreshThread,
       refreshAll,
+      sharedClient,
+      activeShareKey,
       devDebug,
       openNextMessageDebug,
       toggleInlineTabStatus,

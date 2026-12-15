@@ -4695,6 +4695,26 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "UsageState should remain readable: {usage_state:?}"
     );
 
+    // Non-admin UI preference `sidebar.foldIdle` is permitted for a shared-daemon client.
+    let sidebar_ok = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"sidebar": {"foldIdle": false}}),
+            },
+        },
+        None,
+        shared_policy.clone(),
+        true,
+    )
+    .await;
+    assert!(
+        sidebar_ok.is_ok(),
+        "shared_client should permit SetConfig sidebar.foldIdle: {sidebar_ok:?}"
+    );
+    assert!(!core.state.config.lock().sidebar.fold_idle);
+
     for patch in [
         json!({"sharedDaemon": {"enabled": false}}),
         json!({"phones": {"enabled": true}}),

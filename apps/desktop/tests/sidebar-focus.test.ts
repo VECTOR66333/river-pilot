@@ -79,6 +79,38 @@ describe('sidebar focus', () => {
     expect(arrange(many, context(), 'all', true, null).shown).toHaveLength(many.length);
   });
 
+  it('shows all idle threads without a fold row when idle folding is turned off', () => {
+    const quiet = Array.from({ length: FOLD_AFTER + 2 }, (_, index) => branch(`q${index}`));
+    const branches = [...quiet, branch('working', { status: 'running' })];
+    // Turning off folding keeps every thread in user order and clears quiet/folded so no fold button renders.
+    const all = arrange(branches, context(), 'all', false, null, false);
+    expect(all).toMatchObject({ folded: false, quiet: 0 });
+    expect(ids(all.shown)).toEqual([...quiet.map((entry) => entry.thread.id), 'working']);
+    // Even if a group had been manually unfolded earlier, quiet stays 0 so "Hide idle" never renders.
+    const previouslyUnfolded = arrange(branches, context(), 'all', true, null, false);
+    expect(previouslyUnfolded).toMatchObject({ folded: false, quiet: 0 });
+    expect(ids(previouslyUnfolded.shown)).toEqual(ids(all.shown));
+  });
+
+  it('keeps Needs you filtering intact when idle folding is turned off', () => {
+    const quiet = Array.from({ length: FOLD_AFTER + 2 }, (_, index) => branch(`q${index}`));
+    const branches = [
+      ...quiet,
+      branch('working', { status: 'running' }),
+      branch('asking', { status: 'waiting' }),
+      branch('failed', { status: 'failed' }),
+    ];
+    const needs = arrange(branches, context(), 'needs', false, null, false);
+    expect(ids(needs.shown)).toEqual(['asking', 'failed']);
+    expect(needs).toMatchObject({ folded: false, quiet: 0 });
+    // Selected quiet thread still stays visible under Needs you.
+    expect(ids(arrange(branches, context(), 'needs', false, 'q2', false).shown)).toEqual([
+      'asking',
+      'failed',
+      'q2',
+    ]);
+  });
+
   it('keeps a quiet thread used within the hour in the list', () => {
     const now = Date.parse('2026-11-19T12:00:00Z');
     const at = (minutes: number) => ({

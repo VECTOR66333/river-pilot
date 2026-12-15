@@ -163,7 +163,7 @@ impl Daemon {
             sessions,
         );
         let settings = Connections {
-            phones: true,
+            phones: Some(true),
             relays: Relays::None,
             lookup: None,
             listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),

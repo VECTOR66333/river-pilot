@@ -1554,6 +1554,16 @@ impl Store {
         self.writable(id)?;
         let thread = self.thread(id)?;
         self.require_lease(&thread)?;
+        let prompt = match &caller {
+            crate::delegation::Caller::Thread { thread } => crate::mentions::with_linked_items(
+                self,
+                thread,
+                Some(id),
+                &prompt,
+                crate::mentions::REFERENCED_BYTES,
+            )?,
+            _ => prompt,
+        };
         let attachments: Vec<Attachment> = attachments
             .into_iter()
             .map(|attachment| Attachment {

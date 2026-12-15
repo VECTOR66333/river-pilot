@@ -57,6 +57,22 @@ class ThreadTriageTest {
         assertEquals(listOf("recent", "root", "child"), folded.members.map { it.row.thread.id })
         assertEquals(group.rows, ThreadTriage.fold(group.rows, true, now).members.map { it.row })
         assertEquals(quiet.size, ThreadTriage.fold(group.rows.take(quiet.size), false, now).members.size)
+
+        // Turning idle folding off shows every family and clears quiet so no fold control renders.
+        val disabled = ThreadTriage.fold(group.rows, expanded = false, now = now, foldIdle = false)
+        assertEquals(0, disabled.quiet)
+        assertEquals(group.rows, disabled.members.map { it.row })
+        val disabledExpanded = ThreadTriage.fold(group.rows, expanded = true, now = now, foldIdle = false)
+        assertEquals(0, disabledExpanded.quiet)
+        assertEquals(group.rows, disabledExpanded.members.map { it.row })
+
+        // Needs-only filtering stays intact when idle folding is off.
+        val waiting = thread("waiting", position = 9, status = ThreadStatus.Waiting)
+        val mixed = host("mac", fixture.copy(threads = quiet + listOf(recent, root, child, waiting), items = emptyList(), sidebarThreads = null, alerts = emptyMap()))
+        val mixedGroup = ThreadTriage.sections(listOf(mixed), "mac", Placement.Active).single()
+        val needs = ThreadTriage.fold(mixedGroup.rows, expanded = false, now = now, needsOnly = true, foldIdle = false)
+        assertEquals(0, needs.quiet)
+        assertEquals(listOf("waiting"), needs.members.map { it.row.thread.id })
     }
 
     @Test

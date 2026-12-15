@@ -38,7 +38,7 @@ use iroh::{
         QuicTransportConfig, RecvStream, SendStream, Side, TransportErrorCode, VarInt, presets,
     },
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::{
     io::{AsyncRead, ReadBuf},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch},
@@ -338,7 +338,7 @@ fn after_welcome(connection: &Connection, bidi: u32, uni: u32) {
 
 /// What the endpoint, its handshake hook and its connections share.
 struct Shared {
-    protocols: HashMap<Vec<u8>, Arc<dyn Protocol>>,
+    protocols: RwLock<HashMap<Vec<u8>, Arc<dyn Protocol>>>,
     sources: Arc<Mutex<Sources>>,
     pools: Arc<Mutex<Pools>>,
     handshakes: Arc<Semaphore>,
@@ -505,7 +505,7 @@ fn apply(connection: &Connection, applied: &Applied, close: &Close) {
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")
-            .field("protocols", &self.protocols.len())
+            .field("protocols", &self.protocols.read().len())
             .finish_non_exhaustive()
     }
 }
@@ -554,7 +554,7 @@ impl Sorter {
             };
         }
         let id = connection.remote_id();
-        let Some(protocol) = self.0.protocols.get(connection.alpn()) else {
+        let Some(protocol) = self.0.protocols.read().get(connection.alpn()).cloned() else {
             return refuse("no such protocol");
         };
         let pool = if protocol.knows(&id) {
@@ -621,6 +621,7 @@ fn classify(shared: &Shared, incoming: &Incoming) -> Option<Class> {
                 id: endpoint_id,
                 known: shared
                     .protocols
+                    .read()
                     .values()
                     .any(|protocol| protocol.knows(&endpoint_id)),
             })
@@ -1032,7 +1033,7 @@ impl Endpoint {
         }
         let alpns = by_alpn.keys().cloned().collect();
         let shared = Arc::new(Shared {
-            protocols: by_alpn,
+            protocols: RwLock::new(by_alpn),
             sources: Arc::default(),
             pools: Arc::default(),
             handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
@@ -1168,6 +1169,26 @@ impl Endpoint {
     #[cfg(feature = "test-support")]
     pub fn maps_router_port(&self) -> bool {
         self.maps_router_port
+    }
+
+    /// Registers `protocol` on its ALPN for new incoming connections without
+    /// restarting the endpoint or closing existing connections.
+    pub fn add_protocol(&self, protocol: Arc<dyn Protocol>) -> Result<()> {
+        let alpn = protocol.alpn().to_vec();
+        let mut protocols = self.shared.protocols.write();
+        if self.inner.is_closed() || self.shared.closing.borrow().is_some() {
+            bail!("the endpoint is closed");
+        }
+        if protocols.contains_key(&alpn) {
+            bail!(
+                "two protocols share the ALPN {}",
+                String::from_utf8_lossy(&alpn)
+            );
+        }
+        protocols.insert(alpn, protocol);
+        let alpns = protocols.keys().cloned().collect();
+        self.inner.set_alpns(alpns);
+        Ok(())
     }
 
     /// Sockets the settings asked for that the endpoint could not bind,
@@ -1794,7 +1815,7 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
         .lock()
         .insert(connection.remote_id(), arrived);
     end_earlier_handshakes(&shared, connection.remote_id(), arrived);
-    let Some(protocol) = shared.protocols.get(connection.alpn()).cloned() else {
+    let Some(protocol) = shared.protocols.read().get(connection.alpn()).cloned() else {
         Close::new(CloseCode::RETRY, "no such protocol").apply(&connection);
         return;
     };

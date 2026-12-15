@@ -10733,3 +10733,145 @@ async fn recover_pending_revokes_concurrent_notify_providers_changed_before_park
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_providers_exposes_supported_audiences_matching_create_gate_and_old_daemon_compat()
+-> Result<()> {
+    // 1. Exhaustiveness guard: adding a `ShareAudienceKind` variant fails to compile here
+    //    until both this match and `ShareAudienceKind::ALL` include it.
+    const EXPECTED_KINDS: usize = 5;
+    assert_eq!(ShareAudienceKind::ALL.len(), EXPECTED_KINDS);
+    let mut covered = [false; EXPECTED_KINDS];
+    for kind in ShareAudienceKind::ALL {
+        let slot = match kind {
+            ShareAudienceKind::Org => 0,
+            ShareAudienceKind::Emails => 1,
+            ShareAudienceKind::RepoAccess => 2,
+            ShareAudienceKind::AnyoneWithLink => 3,
+            ShareAudienceKind::Custom => 4,
+        };
+        assert!(
+            !covered[slot],
+            "duplicate variant in ShareAudienceKind::ALL"
+        );
+        covered[slot] = true;
+        assert_eq!(ShareAudienceKind::parse(kind.as_str())?, kind);
+    }
+    assert!(covered.into_iter().all(|ok| ok));
+
+    // 2. Older-daemon `ShareProviderInfo` JSON without `supportedAudiences` deserializes cleanly.
+    let legacy: crate::artifact_shares::ShareProviderInfo = serde_json::from_value(json!({
+        "id": "legacy",
+        "label": "Legacy",
+        "audienceKind": "org",
+        "audienceLabel": "Org",
+        "capabilities": {
+            "browserUrl": true,
+            "authGated": true,
+            "liveUpdates": false,
+            "offlineDurable": true,
+            "supportsEmailAcl": false
+        },
+        "status": { "kind": "ready" }
+    }))?;
+    assert!(legacy.supported_audiences.is_empty());
+
+    // 3. `share_providers` advertises exactly what `share_create` accepts:
+    //    - `GitHubGistShareProvider` -> single `anyone_with_link`
+    //    - `GatedProvider` (`supports_email_acl = false`) -> omits `emails`, and `share_create` refuses `emails`.
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    fs_err::write(ws.path().join("doc.md"), "# Doc\n")?;
+    let (core, _events) = make_core(root.path())?;
+    let no_email_acl = GatedProvider::new("no-email-acl");
+    let gist = Arc::new(crate::share_github::GitHubGistShareProvider::new());
+    core.state
+        .shares
+        .set_test_providers(vec![no_email_acl.clone(), gist]);
+
+    let provs = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    let list = provs["providers"].as_array().expect("providers array");
+    let no_acl_entry = list.iter().find(|p| p["id"] == "no-email-acl").unwrap();
+    let no_acl_kinds: Vec<&str> = no_acl_entry["supportedAudiences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(no_acl_kinds[0], "org");
+    assert!(
+        !no_acl_kinds.contains(&"emails"),
+        "provider with supports_email_acl=false must not advertise emails: {no_acl_kinds:?}"
+    );
+    let gist_entry = list.iter().find(|p| p["id"] == "github-gist").unwrap();
+    assert_eq!(
+        gist_entry["supportedAudiences"],
+        json!([{ "kind": "anyone_with_link", "label": "Anyone with the link" }])
+    );
+
+    // 4. `HttpByoShareProvider` advertises only its single effective audience (using MemorySecrets).
+    let byo_cfg = crate::share_byo::HttpProviderConfig {
+        id: "team-http".into(),
+        label: "Team HTTP".into(),
+        url: "https://share.example.test".into(),
+        auth_header: "Authorization".into(),
+        auth_scheme: "Bearer".into(),
+        auth_gated: true,
+        audience_label: Some("Team members".into()),
+        extra: toml::Table::new(),
+    };
+    let byo_path = root.path().join("share-providers.toml");
+    let byo = Arc::new(crate::share_byo::HttpByoShareProvider::new(
+        byo_cfg,
+        byo_path,
+        Arc::new(crate::api_keys::MemorySecrets::default()),
+    )?);
+    core.state.shares.set_test_providers(vec![byo]);
+    let byo_provs = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    assert_eq!(
+        byo_provs["providers"][0]["supportedAudiences"],
+        json!([{ "kind": "custom", "label": "Team members" }])
+    );
+    core.state.shares.set_test_providers(vec![no_email_acl]);
+
+    let tid = create_thread(&core, "Audience Gate Thread", ws.path())?;
+    let err = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid,
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "no-email-acl",
+                "targetKind": "file",
+                "targetRef": "doc.md",
+                "audienceKind": "emails",
+                "audienceEmails": ["teammate@example.com"],
+            })),
+        },
+    )
+    .await
+    .expect_err("emails must be rejected when supports_email_acl is false");
+    assert!(err.to_string().contains("per-recipient email ACLs"));
+
+    core.state.agent.shutdown();
+    Ok(())
+}

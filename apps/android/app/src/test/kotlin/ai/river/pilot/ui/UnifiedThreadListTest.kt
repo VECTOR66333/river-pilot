@@ -4,6 +4,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.PairingPreferences
 import ai.river.pilot.kit.Admission
 import ai.river.pilot.kit.Capabilities
+import ai.river.pilot.kit.ConnectionFailure
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRoute
@@ -1265,5 +1266,195 @@ class UnifiedThreadListTest {
                 .fetchSemanticsNodes()
                 .isNotEmpty()
         }
+    }
+
+    @Test
+    fun syncBannerAndEmptyStateStayOfflineDuringBackgroundRetriesInsteadOfSpinning() {
+        val offlineHub = HostState(macId, "Studio Mac", online = false, lastSeen = 100L)
+        val onlineVm =
+            HostState(
+                vmId,
+                "Build VM",
+                online = true,
+                lastSeen = 200L,
+                snapshot = Snapshot(emptyList(), emptyList(), emptyList(), emptyMap()),
+                syncGeneration = 1,
+                syncing = false,
+            )
+        val retryingStatuses =
+            mapOf(
+                macId to
+                    PairingConnectionStatus(
+                        state = ConnectionState.Connecting,
+                        lastFailure = ConnectionFailure("unreachable", 150L),
+                        retrying = true,
+                    ),
+                vmId to PairingConnectionStatus(state = ConnectionState.Open),
+            )
+        val hostConns = mapOf(macId to ConnectionState.Connecting, vmId to ConnectionState.Open)
+
+        // While offlineHub is background-retrying (state == Connecting, retrying == true),
+        // unified SyncBanner calmly reports Offline with no busy spinner.
+        val banner =
+            resolveSyncBannerState(
+                hosts = listOf(offlineHub, onlineVm),
+                connection = ConnectionState.Open,
+                hostConnections = hostConns,
+                pairingStatuses = retryingStatuses,
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Empty,
+            )
+        assertEquals(
+            SyncBannerState.HostStatus(SyncBannerState.Kind.Offline, "Studio Mac", 1),
+            banner,
+        )
+        assertEquals(false, banner?.isBusy)
+
+        // Initial connect or explicit Retry (retrying == false) shows Connecting with busy spinner.
+        val freshStatuses =
+            mapOf(
+                macId to PairingConnectionStatus(state = ConnectionState.Connecting, retrying = false),
+                vmId to PairingConnectionStatus(state = ConnectionState.Open),
+            )
+        val freshBanner =
+            resolveSyncBannerState(
+                hosts = listOf(offlineHub, onlineVm),
+                connection = ConnectionState.Open,
+                hostConnections = hostConns,
+                pairingStatuses = freshStatuses,
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Empty,
+            )
+        assertEquals(
+            SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, "Studio Mac", 1),
+            freshBanner,
+        )
+        assertEquals(true, freshBanner?.isBusy)
+
+        // Single-host empty state stays Offline (keeping Retry button) during background retries
+        // and flips to Connecting on a fresh attempt.
+        assertEquals(
+            ThreadListEmptyState.Offline(macId),
+            resolveThreadListEmptyState(
+                hosts = listOf(offlineHub),
+                connection = ConnectionState.Connecting,
+                hostConnections = mapOf(macId to ConnectionState.Connecting),
+                pairingStatuses = retryingStatuses,
+                hasPairings = true,
+                fallbackHostId = macId,
+            ),
+        )
+        assertEquals(
+            ThreadListEmptyState.Offline(macId),
+            resolveThreadListEmptyState(
+                hosts = emptyList(),
+                connection = ConnectionState.Connecting,
+                hostConnections = mapOf(macId to ConnectionState.Connecting),
+                pairingStatuses = retryingStatuses,
+                hasPairings = true,
+                fallbackHostId = macId,
+            ),
+        )
+        assertEquals(
+            ThreadListEmptyState.Connecting,
+            resolveThreadListEmptyState(
+                hosts = listOf(offlineHub),
+                connection = ConnectionState.Connecting,
+                hostConnections = mapOf(macId to ConnectionState.Connecting),
+                pairingStatuses = freshStatuses,
+                hasPairings = true,
+                fallbackHostId = macId,
+            ),
+        )
+    }
+
+    @Test
+    fun proxiedHostStaysOfflineDuringHubBackgroundRetriesInsteadOfSpinning() {
+        val offlineHub = HostState(macId, "Studio Mac", online = false, lastSeen = 100L)
+        val offlineProxiedVm = HostState(vmId, "Build VM", online = false, lastSeen = 100L)
+        // Only the hub is directly paired; once it drops, proxied vmId is absent from both
+        // pairingStatuses and hostConnections and falls back to the aggregate connection.
+        val hubRetrying =
+            mapOf(
+                macId to
+                    PairingConnectionStatus(
+                        state = ConnectionState.Connecting,
+                        lastFailure = ConnectionFailure("unreachable", 150L),
+                        retrying = true,
+                    ),
+            )
+        val hubConns = mapOf(macId to ConnectionState.Connecting)
+
+        val multiBanner =
+            resolveSyncBannerState(
+                hosts = listOf(offlineHub, offlineProxiedVm),
+                connection = ConnectionState.Connecting,
+                hostConnections = hubConns,
+                pairingStatuses = hubRetrying,
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Empty,
+            )
+        assertEquals(SyncBannerState.HostStatus(SyncBannerState.Kind.Offline, null, 2), multiBanner)
+        assertEquals(false, multiBanner?.isBusy)
+
+        assertEquals(
+            null,
+            resolveSyncBannerState(
+                hosts = listOf(offlineProxiedVm),
+                connection = ConnectionState.Connecting,
+                hostConnections = hubConns,
+                pairingStatuses = hubRetrying,
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Empty,
+            ),
+        )
+        assertEquals(
+            ThreadListEmptyState.Offline(vmId),
+            resolveThreadListEmptyState(
+                hosts = listOf(offlineProxiedVm),
+                connection = ConnectionState.Connecting,
+                hostConnections = hubConns,
+                pairingStatuses = hubRetrying,
+                hasPairings = true,
+                fallbackHostId = macId,
+            ),
+        )
+        assertEquals(
+            ThreadListEmptyState.Offline(null),
+            resolveThreadListEmptyState(
+                hosts = emptyList(),
+                connection = ConnectionState.Connecting,
+                hostConnections = hubConns,
+                pairingStatuses = hubRetrying,
+                hasPairings = true,
+                fallbackHostId = null,
+            ),
+        )
+
+        // When the hub starts a fresh connect / explicit retry (retrying == false), proxied
+        // computers reflect Connecting again.
+        val hubFresh = mapOf(macId to PairingConnectionStatus(state = ConnectionState.Connecting, retrying = false))
+        val freshMultiBanner =
+            resolveSyncBannerState(
+                hosts = listOf(offlineHub, offlineProxiedVm),
+                connection = ConnectionState.Connecting,
+                hostConnections = hubConns,
+                pairingStatuses = hubFresh,
+                hasRows = true,
+                emptyState = ThreadListEmptyState.Empty,
+            )
+        assertEquals(SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, null, 2), freshMultiBanner)
+        assertEquals(true, freshMultiBanner?.isBusy)
+        assertEquals(
+            ThreadListEmptyState.Connecting,
+            resolveThreadListEmptyState(
+                hosts = listOf(offlineProxiedVm),
+                connection = ConnectionState.Connecting,
+                hostConnections = hubConns,
+                pairingStatuses = hubFresh,
+                hasPairings = true,
+                fallbackHostId = macId,
+            ),
+        )
     }
 }

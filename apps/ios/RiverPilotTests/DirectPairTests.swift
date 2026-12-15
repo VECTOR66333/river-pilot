@@ -999,4 +999,185 @@ struct DirectPairTests {
         #expect(await dpUntil { model.isDirectlyPaired("hVM") && model.directPairingHostId == nil })
         #expect(!hubClient.isClosed)
     }
+
+    @Test func directUpgradeFromSingleHubSwitchesDefaultOrderingToAllComputersAndSurvivesHubOffline() async throws {
+        // 1. Single paired hub with default orderingHost == "hHub": direct upgrade to hVM must
+        // switch orderingHost to All computers so closing the hub keeps header, sidebar, and New
+        // Message working seamlessly on the VM.
+        let harness = try await makeProxiedHarness { frame in
+            guard let id = frame["id"], let host = frame["host"] else { return nil }
+            return [
+                "type": "result", "host": host, "id": id,
+                "result": ["link": .string(dpVmLink), "host": "hVM", "name": "Build VM"],
+            ]
+        }
+        let model = harness.model
+        model.chooseOrderingHost("hHub")
+        #expect(model.orderingHost == "hHub")
+
+        model.connectDirectly(hostId: "hVM")
+        #expect(await dpUntil { harness.endpoints.count == 2 })
+        var vmDials = try #require(harness.endpoints.client(1)).dials.makeAsyncIterator()
+        let pairDial = try #require(await vmDials.next())
+        pairDial.give(
+            .welcomed(
+                session: FakeSession(),
+                welcome: IrohWelcome(
+                    device: "dev-vm", hostId: "hVM", hostName: "Build VM",
+                    relays: [], lookup: .none, addrs: dpVmDaemon.addrs, wss: nil)))
+
+        #expect(await dpUntil { model.isDirectlyPaired("hVM") && model.directPairingHostId == nil })
+        #expect(model.orderingHost == ThreadGrouping.allHosts)
+        #expect(harness.defaults.string(forKey: "sidebarOrderingHost") == ThreadGrouping.allHosts)
+
+        // Establish hVM's direct session carrying a live thread created while the laptop is closed.
+        let storeDial = try #require(await vmDials.next())
+        let vmSession = FakeSession()
+        vmSession.responder = { frame in
+            guard frame["type"]?.stringValue == "call", let id = frame["id"], let host = frame["host"] else { return nil }
+            if frame["call"]?.stringValue == "snapshot" {
+                return [
+                    "type": "result", "host": host, "id": id,
+                    "result": [
+                        "threads": [[
+                            "id": "t-vm-live", "title": "VM task while laptop closed",
+                            "cwd": "/vm", "model": "m", "placement": "active", "position": 0,
+                            "status": "idle", "unread": false,
+                        ]],
+                        "items": [], "queued": [], "alerts": [:],
+                        "capabilities": ["newThreads": true],
+                    ],
+                ]
+            }
+            return ["type": "result", "host": host, "id": id, "result": ["via": "direct"]]
+        }
+        storeDial.give(
+            .welcomed(
+                session: vmSession,
+                welcome: IrohWelcome(
+                    device: "dev-vm", hostId: "hVM", hostName: "Build VM",
+                    relays: [], lookup: .none, addrs: dpVmDaemon.addrs, wss: nil)))
+        vmSession.deliver(.frame(dpHostsJSON([(id: "hVM", name: "Build VM")])))
+        #expect(await dpUntil { model.store.host("hVM")?.thread("t-vm-live") != nil })
+
+        // Close the desktop hub (lid closed): header tracks All computers (connected via hVM),
+        // selectedHost resolves to online hVM (for New Message), and live hVM thread stays visible.
+        harness.hubSession.end(.unreachable("laptop closed"))
+        #expect(await dpUntil { model.store.host("hHub")?.online == false })
+        #expect(model.isShowingAllComputers)
+        #expect(model.selectedHost?.id == "hVM")
+        let hostButton = HostButton(model: model)
+        #expect(hostButton.displayName == "All computers")
+        #expect(hostButton.available)
+        #expect(hostButton.isConnected)
+        let sections = ThreadGrouping.byWarp(
+            hosts: model.store.hosts, orderingHost: ThreadGrouping.allHosts,
+            placement: .active, preferredOrderingHost: model.unifiedOrderingHost)
+        #expect(sections.flatMap(\.rows).contains { $0.thread.id == "t-vm-live" })
+    }
+
+    @Test func directUpgradeFromMultiplePairingsPreservesExplicitHubFilter() async throws {
+        let peerEp = "c93ffe93d0477008ac738d8fdac4772e96a30f34521aa5ad8bcfb200a099a773"
+        let peerDaemon = IrohDaemonAddress(endpointId: peerEp, relays: [], lookup: .none, addrs: ["192.0.2.30:7842"])
+        let endpoints2 = DPEndpoints()
+        let pairings2 = InMemoryDirectPairingStore([
+            DirectPairing(iroh: dpHubDaemon, wss: nil, hostId: "hHub", hostName: "Desktop Hub", device: "dev-hub"),
+            DirectPairing(iroh: peerDaemon, wss: nil, hostId: "hPeer", hostName: "Second Mac", device: "dev-peer"),
+        ])
+        let transportKeys2 = InMemoryTransportKeyStore()
+        try transportKeys2.save(Data(repeating: 0x11, count: 32), endpointId: dpHubEp)
+        try transportKeys2.save(Data(repeating: 0x22, count: 32), endpointId: peerEp)
+        let core2 = PhoneCore(
+            parseLink: { _ in .v2(IrohPairingLink(daemon: dpVmDaemon, code: dpVmCode, host: "hVM", name: "Build VM")) },
+            newTransportSecret: { endpoints2.nextSecret() },
+            makeClient: { secret, _, _ in endpoints2.makeClient(secret) })
+        let defaults2 = UserDefaults(suiteName: "ai.river.pilot.direct-pair-tests.\(UUID().uuidString)")!
+        defaults2.set("hHub", forKey: "sidebarOrderingHost")
+        let model2 = AppModel(
+            keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
+            pairings: pairings2,
+            transportKeys: transportKeys2,
+            removals: InMemoryPendingRemovalStore(),
+            core: core2,
+            device: dpDevice,
+            defaults: defaults2)
+        model2.start()
+        #expect(await dpUntil { endpoints2.count == 2 })
+        var hubDials2 = try #require(endpoints2.client(0)).dials.makeAsyncIterator()
+        let hubSession2 = FakeSession()
+        hubSession2.responder = { frame in
+            guard frame["type"]?.stringValue == "call", let id = frame["id"], let host = frame["host"] else { return nil }
+            if frame["call"]?.stringValue == "snapshot" {
+                return [
+                    "type": "result", "host": host, "id": id,
+                    "result": ["threads": [], "items": [], "queued": [], "alerts": [:], "capabilities": ["directPair": true]],
+                ]
+            }
+            return [
+                "type": "result", "host": host, "id": id,
+                "result": ["link": .string(dpVmLink), "host": "hVM", "name": "Build VM"],
+            ]
+        }
+        try #require(await hubDials2.next()).give(
+            .welcomed(
+                session: hubSession2,
+                welcome: IrohWelcome(
+                    device: "dev-hub", hostId: "hHub", hostName: "Desktop Hub",
+                    relays: [], lookup: .none, addrs: dpHubDaemon.addrs, wss: nil)))
+        hubSession2.deliver(.frame(dpHostsJSON([(id: "hHub", name: "Desktop Hub"), (id: "hVM", name: "Build VM")])))
+        #expect(await dpUntil { model2.store.host("hVM")?.snapshot?.capabilities?.directPair == true })
+        #expect(model2.orderingHost == "hHub")
+
+        model2.connectDirectly(hostId: "hVM")
+        #expect(await dpUntil { endpoints2.count == 3 })
+        var vmDials2 = try #require(endpoints2.client(2)).dials.makeAsyncIterator()
+        try #require(await vmDials2.next()).give(
+            .welcomed(
+                session: FakeSession(),
+                welcome: IrohWelcome(
+                    device: "dev-vm", hostId: "hVM", hostName: "Build VM",
+                    relays: [], lookup: .none, addrs: dpVmDaemon.addrs, wss: nil)))
+        #expect(await dpUntil { model2.isDirectlyPaired("hVM") && model2.directPairingHostId == nil })
+        #expect(model2.orderingHost == "hHub", "3rd-computer upgrade must preserve explicit multi-computer filter")
+    }
+
+    @Test func directUpgradeWithEmptyOrderingAndManualQrUpgradeOfKnownProxiedHostSwitchToAllComputers() async throws {
+        // 1. Empty orderingHost on 1->2 direct upgrade switches to All computers.
+        let harness1 = try await makeProxiedHarness { frame in
+            guard let id = frame["id"], let host = frame["host"] else { return nil }
+            return [
+                "type": "result", "host": host, "id": id,
+                "result": ["link": .string(dpVmLink), "host": "hVM", "name": "Build VM"],
+            ]
+        }
+        #expect(harness1.model.orderingHost == "")
+        harness1.model.connectDirectly(hostId: "hVM")
+        #expect(await dpUntil { harness1.endpoints.count == 2 })
+        var vmDials1 = try #require(harness1.endpoints.client(1)).dials.makeAsyncIterator()
+        try #require(await vmDials1.next()).give(
+            .welcomed(
+                session: FakeSession(),
+                welcome: IrohWelcome(
+                    device: "dev-vm", hostId: "hVM", hostName: "Build VM",
+                    relays: [], lookup: .none, addrs: dpVmDaemon.addrs, wss: nil)))
+        #expect(await dpUntil { harness1.model.isDirectlyPaired("hVM") && harness1.model.directPairingHostId == nil })
+        #expect(harness1.model.orderingHost == ThreadGrouping.allHosts)
+
+        // 2. Manual QR pairing of a computer already known via the hub while on default hHub
+        // switches to All computers as well (matching Android's QR path).
+        let harness2 = try await makeProxiedHarness { _ in nil }
+        harness2.model.chooseOrderingHost("hHub")
+        #expect(harness2.model.orderingHost == "hHub")
+        harness2.model.pair(link: dpVmLink)
+        #expect(await dpUntil { harness2.endpoints.count == 2 })
+        var vmDials2 = try #require(harness2.endpoints.client(1)).dials.makeAsyncIterator()
+        try #require(await vmDials2.next()).give(
+            .welcomed(
+                session: FakeSession(),
+                welcome: IrohWelcome(
+                    device: "dev-vm", hostId: "hVM", hostName: "Build VM",
+                    relays: [], lookup: .none, addrs: dpVmDaemon.addrs, wss: nil)))
+        #expect(await dpUntil { harness2.model.isDirectlyPaired("hVM") && harness2.model.pairingState == .idle })
+        #expect(harness2.model.orderingHost == ThreadGrouping.allHosts)
+    }
 }

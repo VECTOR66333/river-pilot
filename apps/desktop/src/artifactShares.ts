@@ -6,6 +6,7 @@ import { reportUnscoped } from './report';
 import type {
   ArtifactShare,
   ShareAudienceKind,
+  ShareAudienceOption,
   ShareProviderCapabilities,
   ShareProviderInfo,
   ShareProviderStatus,
@@ -15,6 +16,7 @@ import type {
 export type {
   ArtifactShare,
   ShareAudienceKind,
+  ShareAudienceOption,
   ShareProviderCapabilities,
   ShareProviderInfo,
   ShareProviderStatus,
@@ -71,6 +73,21 @@ export function isPrivateThread(flags?: readonly string[]): boolean {
   return Boolean(flags?.includes('private'));
 }
 
+/** Stable key matching a `ShareTrigger` target across `RecordPane` and `SharePopover`. */
+export const shareTargetKey = (kind: ShareTargetKind, ref: string, cwd?: string): string =>
+  kind === 'file' ? `file:${cwd ?? ''}:${ref}` : `${kind}:${ref}`;
+
+/** Whether an artifact can be shared from this desktop window (matches `SharePopover`). */
+export const canShareArtifact = (
+  host?: string,
+  owner?: { flags?: readonly string[]; deleted?: boolean },
+  requireOwner = false,
+): boolean =>
+  !isRemoteShareHost(host) &&
+  (!requireOwner || Boolean(owner)) &&
+  !owner?.deleted &&
+  !owner?.flags?.length;
+
 const RAW_AUDIENCE_KIND_TOKENS = new Set([
   'org',
   'emails',
@@ -107,6 +124,18 @@ export function displayAudienceLabel(
     default:
       return audienceKind || 'Restricted';
   }
+}
+
+/** Deduplicated audiences accepted by `provider`; falls back to its default for older daemons. */
+export function providerAudiences(provider: ShareProviderInfo): ShareAudienceOption[] {
+  const seen = new Set<ShareAudienceKind>();
+  const out = (provider.supportedAudiences ?? []).filter((entry) => {
+    if (!entry?.kind || seen.has(entry.kind)) return false;
+    if (entry.kind === 'emails' && !provider.capabilities.supportsEmailAcl) return false;
+    seen.add(entry.kind);
+    return true;
+  });
+  return out.length > 0 ? out : [{ kind: provider.audienceKind, label: provider.audienceLabel }];
 }
 
 function runWorkflow<T>(threadId: string, operation: string, input: object = {}): Promise<T> {
@@ -161,6 +190,38 @@ const mutationChains = new Map<string, Promise<void>>();
 const activeProviderHosts = new Map<string, { threadId?: string; count: number }>();
 const activeTargetQueries = new Map<string, ActiveTargetRegistration>();
 let activeAllSharesCount = 0;
+let activeShareKey: string | null = null;
+let pendingShareKey: string | null = null;
+const shareUiListeners = new Set<() => void>();
+const subscribeShareUi = (listener: () => void) => {
+  shareUiListeners.add(listener);
+  return () => shareUiListeners.delete(listener);
+};
+const bumpShareUi = () => {
+  for (const listener of shareUiListeners) listener();
+};
+
+/** Updates the open workspace artifact's share key (for ⌘K) and clears stale open requests. */
+export function setActiveShareKey(key: string | null) {
+  const clearPending = pendingShareKey !== null && pendingShareKey !== key;
+  if (activeShareKey === key && !clearPending) return;
+  activeShareKey = key;
+  if (clearPending) pendingShareKey = null;
+  bumpShareUi();
+}
+
+/** Requests the visible `ShareTrigger` matching `key` to open its `SharePopover`, or clears it. */
+export function requestShareOpen(key: string | null) {
+  if (pendingShareKey === key) return;
+  pendingShareKey = key;
+  bumpShareUi();
+}
+
+export const useActiveShareKey = (): string | null =>
+  useSyncExternalStore(subscribeShareUi, () => activeShareKey);
+
+export const usePendingShare = (key: string): boolean =>
+  useSyncExternalStore(subscribeShareUi, () => pendingShareKey === key);
 
 let unlisteners: Promise<UnlistenFn>[] | null = null;
 let eventEpoch = 0;
@@ -1040,6 +1101,9 @@ export function resetArtifactSharesForTest() {
   activeProviderHosts.clear();
   activeTargetQueries.clear();
   activeAllSharesCount = 0;
+  activeShareKey = null;
+  pendingShareKey = null;
+  shareUiListeners.clear();
   storeVersion = 0;
   providerEventSeq = 0;
 }

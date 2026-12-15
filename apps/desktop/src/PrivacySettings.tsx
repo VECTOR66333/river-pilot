@@ -13,6 +13,7 @@ export function PrivacySettings({
   updates,
   selfUpdating,
   renamedInstance,
+  packageManager,
   configPath,
   archiveDirectory,
   archive,
@@ -29,6 +30,8 @@ export function PrivacySettings({
   selfUpdating: boolean;
   /** Display name of a renamed side-by-side instance where updates are disabled. */
   renamedInstance?: string;
+  /** System package manager owning this installation (e.g. `"deb"` or `"rpm"`). */
+  packageManager?: string;
   configPath: string;
   /** `archiveDirectory` from config.toml; empty for the data directory's own. */
   archiveDirectory: string;
@@ -73,6 +76,11 @@ export function PrivacySettings({
           <p className="muted">
             Updates are disabled on the renamed side-by-side instance “{renamedInstance}” so it
             cannot overwrite the main River Pilot installation.
+          </p>
+        ) : packageManager ? (
+          <p className="muted">
+            Managed by system package manager ({packageManager}). Automatic and in-app updates are
+            disabled; upgrade River Pilot through your system package manager.
           </p>
         ) : selfUpdating && updates ? (
           <>

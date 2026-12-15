@@ -1,9 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { UpdateDialog, type Updates } from '../src/UpdateControls';
-import type { UpdatePhase } from '../src/updateInstall';
+import { stagedKey, type UpdatePhase, type UpdateStatus } from '../src/updateInstall';
 
-function render(phase: UpdatePhase) {
+function render(phase: UpdatePhase, overrides?: Partial<UpdateStatus>) {
   const updates: Updates = {
     status: {
       currentBuildId: '260929-deadbeef',
@@ -13,6 +13,7 @@ function render(phase: UpdatePhase) {
       received: 50,
       total: 100,
       error: null,
+      ...overrides,
     },
     phase,
     progress: 50,
@@ -60,5 +61,25 @@ describe('background update dialog', () => {
   it('cannot be closed while the restart is handed over', () => {
     expect(render('installing')).toMatch(/<button disabled="">Close<\/button>/);
     expect(render('installing')).toContain('Restarting…');
+  });
+  it('quietly disables in-app updates for package-manager installs', () => {
+    const html = render('ready', { packageManager: 'rpm', error: 'ignored' });
+    expect(html).toContain('Installed build: 260929-deadbeef');
+    expect(html).toContain('Managed by system package manager (rpm)');
+    expect(html).not.toContain('Check for updates');
+    expect(html).not.toContain('Restart');
+    expect(html).not.toContain('ignored');
+    expect(
+      stagedKey({
+        currentBuildId: '260929-deadbeef',
+        development: false,
+        packageManager: 'deb',
+        available: { buildId: '260929-abcdef01', notes: null },
+        phase: 'ready',
+        received: 0,
+        total: null,
+        error: null,
+      }),
+    ).toBeNull();
   });
 });

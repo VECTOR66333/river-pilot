@@ -127,7 +127,7 @@ pub enum WarpOp {
         thread: String,
         /// send: the message.
         text: String,
-        /// request starts work with an automatic result. message/blocker are reliable events. progress replaces pending progress for the same request.
+        /// request starts work with an automatic result. message/blocker are reliable events. review is a reliable event carrying an advisory peer review: non-binding findings the recipient weighs and adopts, adapts, or rejects at its discretion. progress replaces pending progress for the same request.
         #[serde(default)]
         kind: SendKind,
         /// Request ID for progress. Omit to use this thread's active request from the recipient.
@@ -168,6 +168,7 @@ pub enum SendKind {
     Message,
     Progress,
     Blocker,
+    Review,
 }
 
 impl Store {
@@ -1662,7 +1663,24 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
         let id = thread.as_deref().unwrap_or(caller);
         return assign_and_raise(core, caller, id, warp.as_deref(), host).await;
     }
-    if let Some((host, input)) = foreign_target(core, caller, &op, input.clone())? {
+    if let Some((host, mut input)) = foreign_target(core, caller, &op, input.clone())? {
+        let field = match op {
+            WarpOp::Spawn { .. } => Some("prompt"),
+            WarpOp::Send { .. } => Some("text"),
+            _ => None,
+        };
+        if let Some(field) = field
+            && let Some(text) = input[field].as_str()
+        {
+            let quoted = crate::mentions::with_linked_items(
+                &core.state.reader.lock(),
+                caller,
+                None,
+                text,
+                crate::mentions::REFERENCED_BYTES,
+            )?;
+            input[field] = json!(quoted);
+        }
         return crate::peers::forward(
             core,
             &host,
@@ -2057,6 +2075,7 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                 )?;
                 return Ok(json!({"thread":thread,"delivery":"request","requestId":request}));
             }
+            let review = matches!(kind, SendKind::Review);
             let kind = match kind {
                 SendKind::Progress => PeerKind::Progress,
                 SendKind::Blocker => PeerKind::Blocker,
@@ -2070,7 +2089,7 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                     Some(request) => Some(request),
                     None => store.requests(caller, RequestState::Active)?.into_iter().rev().find(|request| matches!(&request.caller, crate::delegation::Caller::Thread { thread: recipient } if recipient == &thread)).map(|request| request.id),
                 };
-                store.post_peer(&thread, caller, request.as_deref(), kind, &text)?
+                store.post_peer_as(&thread, caller, request.as_deref(), kind, review, &text)?
             };
             crate::delegation::emit_peers(core, &thread, std::slice::from_ref(&event));
             state.agent.wake_peer(core, &thread)?;

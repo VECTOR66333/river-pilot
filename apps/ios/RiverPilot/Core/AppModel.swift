@@ -29,6 +29,8 @@ final class AppModel {
     private(set) var connectionPaths: [String: IrohPath] = [:]
     /// The computer whose sidebar order Threads shows; persisted in `UserDefaults`.
     private(set) var orderingHost: String
+    /// Whether quiet threads unused for an hour fold away in Threads; persisted in `UserDefaults`.
+    private(set) var foldIdleThreads: Bool
     var selectedTab = AppTab.threads
     /// Each tab's stack of pushed pages; a tab with none shows its root and the tab bar.
     var paths: [AppTab: [Route]] = [:]
@@ -199,6 +201,12 @@ final class AppModel {
         }
     }
 
+    func chooseFoldIdleThreads(_ fold: Bool) {
+        guard foldIdleThreads != fold else { return }
+        foldIdleThreads = fold
+        defaults.set(fold, forKey: Self.foldIdleThreadsKey)
+    }
+
     /// Per-pairing connection, move, and suspension state owned by `AppModel`.
     @MainActor
     private final class PairingSession {
@@ -301,6 +309,7 @@ final class AppModel {
     private(set) var refusalsHandled = 0
 
     private static let orderingHostKey = "sidebarOrderingHost"
+    private static let foldIdleThreadsKey = "foldIdleThreads"
 
     init(
         keys: any DeviceKeyStore = KeychainDeviceKeyStore(),
@@ -331,6 +340,7 @@ final class AppModel {
         self.backgroundPauseDelay = backgroundPauseDelay
         self.onForgetTransportKey = onForgetTransportKey
         self.orderingHost = defaults.string(forKey: Self.orderingHostKey) ?? ""
+        self.foldIdleThreads = defaults.object(forKey: Self.foldIdleThreadsKey) as? Bool ?? true
 
         let defaultFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("river-pilot-sync", isDirectory: true)
@@ -1530,6 +1540,7 @@ final class AppModel {
         }
 
         let previousCount = pairings.count
+        let previousOnly = previousCount == 1 ? pairings[0].hostId : nil
         let replacedPairing = pairing(for: paired.hostId)
         let oldEndpointClient: (any IrohClient)?
         if let adoptedClient, let welcomedEndpoint {
@@ -1584,7 +1595,7 @@ final class AppModel {
         let upgradingKnownHost = isDirectUpgrade || store.host(paired.hostId) != nil
         let keepExplicitFilter = !isUnifiedSidebar && (
             orderingHost == paired.hostId
-                || ((previousCount > 1 || upgradingKnownHost)
+                || ((previousCount > 1 || (upgradingKnownHost && orderingHost != previousOnly))
                     && (isDirectlyPaired(orderingHost) || store.host(orderingHost) != nil))
         )
         if replacedPairing == nil, pairings.count > 1 {

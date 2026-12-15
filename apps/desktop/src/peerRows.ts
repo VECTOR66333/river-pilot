@@ -60,7 +60,7 @@ export function scriptName(from: string): string | undefined {
   return from.startsWith(prefix) ? `Script ${from.slice(prefix.length)}` : undefined;
 }
 
-export const peerKindLabel: Record<PeerKind, string> = {
+const peerKindLabel: Record<PeerKind, string> = {
   message: 'message',
   progress: 'progress',
   blocker: 'blocker',
@@ -68,6 +68,11 @@ export const peerKindLabel: Record<PeerKind, string> = {
   failure: 'failure',
   watch: 'digest',
 };
+
+/** The label a peer item shows: `review` for an advisory review, else its kind's. */
+export function peerLabel(peer: NonNullable<Item['peer']>): string {
+  return peer.review ? 'review' : peerKindLabel[peer.kind];
+}
 
 /** The text a peer item reports, with a watch digest's framing removed so its
  * excerpt compares against the reply it excerpts. */

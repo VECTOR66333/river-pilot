@@ -1719,6 +1719,77 @@ class DistributionTests(unittest.TestCase):
         names = {asset["name"] for asset in self.state()["releases"][TAG]["assets"]}
         assert "River-Pilot-linux-desktop-aarch64.tar.gz" not in names
 
+    def add_linux_packages(self, arch, *, deb=True, rpm=True):
+        if deb:
+            (self.linux_assets / f"River-Pilot-linux-{arch}.deb").write_bytes(
+                f"deb package {arch}".encode()
+            )
+        if rpm:
+            (self.linux_assets / f"River-Pilot-linux-{arch}.rpm").write_bytes(
+                f"rpm package {arch}".encode()
+            )
+
+    def test_linux_deb_and_rpm_packages_are_signed_checksummed_and_published(self):
+        for arch in ("x86_64", "aarch64"):
+            self.add_linux_desktop(arch)
+            self.add_linux_packages(arch)
+        self.run_script("scripts/release.sh")
+        names = {asset["name"] for asset in self.state()["releases"][TAG]["assets"]}
+        expected_pkgs = {
+            "River-Pilot-linux-x86_64.deb",
+            "River-Pilot-linux-x86_64.rpm",
+            "River-Pilot-linux-aarch64.deb",
+            "River-Pilot-linux-aarch64.rpm",
+        }
+        for pkg in expected_pkgs:
+            assert pkg in names, f"missing {pkg}"
+            assert f"{pkg}.sig" in names, f"missing {pkg}.sig"
+        manifest = json.loads(self.asset_bytes("latest.json"))
+        for key in manifest["platforms"]:
+            assert not key.endswith((".deb", ".rpm")), f"packages do not belong in latest.json: {key}"
+        checksums = self.asset_bytes("SHA256SUMS").decode().splitlines()
+        checksum_map = dict(line.split("  ", 1)[::-1] for line in checksums)
+        for pkg in expected_pkgs:
+            assert pkg in checksum_map, f"missing {pkg} in SHA256SUMS"
+            assert checksum_map[pkg] == hashlib.sha256(self.asset_bytes(pkg)).hexdigest()
+
+    def test_release_rejects_partial_linux_deb_rpm_packages(self):
+        # .deb without .rpm
+        self.add_linux_desktop("x86_64")
+        self.add_linux_packages("x86_64", deb=True, rpm=False)
+        res = self.run_script("scripts/release.sh", expected=1, mode="validate")
+        assert "Incomplete Linux packages for x86_64" in res.stderr
+        assert not any(call[0] == "gh" for call in self.state()["calls"])
+
+        # .rpm without .deb
+        (self.linux_assets / "River-Pilot-linux-x86_64.deb").unlink()
+        self.add_linux_packages("x86_64", deb=False, rpm=True)
+        res = self.run_script("scripts/release.sh", expected=1, mode="validate")
+        assert "Incomplete Linux packages for x86_64" in res.stderr
+
+        # packages without companion desktop tarball
+        (self.linux_assets / "River-Pilot-linux-desktop-x86_64.tar.gz").unlink()
+        self.add_linux_packages("x86_64", deb=True, rpm=True)
+        res = self.run_script("scripts/release.sh", expected=1, mode="validate")
+        assert "require River-Pilot-linux-desktop-x86_64.tar.gz" in res.stderr
+
+    def test_a_retry_recovers_and_verifies_linux_deb_and_rpm_packages(self):
+        self.seed_channel()
+        self.add_linux_desktop("x86_64")
+        self.add_linux_packages("x86_64")
+        self.run_script("scripts/release.sh", expected=1, FAIL_PROMOTION="1")
+        deb_bytes = self.asset_bytes("River-Pilot-linux-x86_64.deb")
+        rpm_bytes = self.asset_bytes("River-Pilot-linux-x86_64.rpm")
+        for name in (
+            "River-Pilot-linux-desktop-x86_64.tar.gz",
+            "River-Pilot-linux-x86_64.deb",
+            "River-Pilot-linux-x86_64.rpm",
+        ):
+            (self.linux_assets / name).unlink()
+        self.run_script("scripts/release.sh", APP="", TAURI_SIGNING_PRIVATE_KEY="")
+        assert self.asset_bytes("River-Pilot-linux-x86_64.deb") == deb_bytes
+        assert self.asset_bytes("River-Pilot-linux-x86_64.rpm") == rpm_bytes
+
     def test_linux_bundles_package_both_channels_versions(self):
         script = SCRIPTS / "linux-bundle.sh"
         for binary in ("river-pilot", "river-pilot-installer"):

@@ -411,7 +411,7 @@ async fn fresh_install_keeps_endpoint_off_and_ssh_allow_never_exposes_phone_alpn
     // Loopback-only connections.toml with phones = false so no external network
     // is ever touched and phones remain off.
     let connections = Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -423,7 +423,7 @@ async fn fresh_install_keeps_endpoint_off_and_ssh_allow_never_exposes_phone_alpn
     // Allow a client computer via RPC -> starts endpoint serving river-pilot/ssh/1 ONLY.
     let client = Endpoint::bind(Options::new(
         Connections {
-            phones: false,
+            phones: Some(false),
             relays: Relays::None,
             lookup: Some(Lookup::None),
             listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -529,7 +529,7 @@ async fn endpoint_shut_drops_pooled_outbound_connections_and_frees_port_on_resta
     drop(probe_udp);
 
     core.state.config.lock().connections = Some(Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -564,7 +564,7 @@ async fn endpoint_shut_drops_pooled_outbound_connections_and_frees_port_on_resta
     let remote = Endpoint::bind(
         Options::new(
             Connections {
-                phones: false,
+                phones: Some(false),
                 relays: Relays::None,
                 lookup: Some(Lookup::None),
                 listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -649,7 +649,7 @@ async fn host_iroh_reach_leaves_config_untouched_when_probe_fails() -> Result<()
     let dir = tempfile::tempdir()?;
     let core = test_core(dir.path())?;
     core.state.config.lock().connections = Some(Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -671,7 +671,7 @@ async fn host_iroh_reach_leaves_config_untouched_when_probe_fails() -> Result<()
     let remote = Endpoint::bind(
         Options::new(
             Connections {
-                phones: false,
+                phones: Some(false),
                 relays: Relays::None,
                 lookup: Some(Lookup::None),
                 listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -783,7 +783,7 @@ async fn host_iroh_reach_leaves_config_and_pool_clean_when_ssh_verification_fail
     let remote = Endpoint::bind(
         Options::new(
             Connections {
-                phones: false,
+                phones: Some(false),
                 relays: Relays::None,
                 lookup: Some(Lookup::None),
                 listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -1404,7 +1404,7 @@ async fn endpoint_restarts_cleanly_on_fixed_port_while_outbound_ssh_stream_is_li
     drop(probe_udp);
 
     core.state.config.lock().connections = Some(Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -1435,7 +1435,7 @@ async fn endpoint_restarts_cleanly_on_fixed_port_while_outbound_ssh_stream_is_li
     let remote = Endpoint::bind(
         Options::new(
             Connections {
-                phones: false,
+                phones: Some(false),
                 relays: Relays::None,
                 lookup: Some(Lookup::None),
                 listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -1516,7 +1516,7 @@ async fn sync_allowed_from_disk_revokes_removed_peer_and_failed_save_preserves_m
     let dir = tempfile::tempdir()?;
     let core = test_core(dir.path())?;
     core.state.config.lock().connections = Some(Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -1527,7 +1527,7 @@ async fn sync_allowed_from_disk_revokes_removed_peer_and_failed_save_preserves_m
 
     let client = Endpoint::bind(Options::new(
         Connections {
-            phones: false,
+            phones: Some(false),
             relays: Relays::None,
             lookup: Some(Lookup::None),
             listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
@@ -2402,7 +2402,7 @@ done
 
 fn loopback_only(port: u16) -> Connections {
     Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),

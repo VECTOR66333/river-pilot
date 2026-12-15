@@ -1162,4 +1162,84 @@ class MultiRelayTest {
                 storeScope.cancel()
             }
         }
+
+    @Test
+    fun slotRetryingStaysSetAcrossBackgroundRetryAndClearsOnOpenOrReconnect(): Unit = runBlocking {
+        val attempts = AtomicInteger(0)
+        val secondDialEntered = CompletableDeferred<Unit>()
+        val releaseSecondDial = CompletableDeferred<Unit>()
+        val thirdDialEntered = CompletableDeferred<Unit>()
+        val releaseThirdDial = CompletableDeferred<Unit>()
+        val connA = FakeConn()
+        val relay =
+            MultiRelay(
+                url = "wss://river-pilot.invalid/client",
+                initialPairings = listOf(pairingA),
+                routes = {
+                    object : DirectRoute {
+                        override val hasConnectDeadline = false
+
+                        override suspend fun admit(
+                            request: RelayRequest,
+                            claim: PairingClaim?,
+                            confirm: (digits: String) -> Unit,
+                        ): Admission =
+                            when (attempts.incrementAndGet()) {
+                                1 -> throw IOException("laptop closed")
+                                2 -> {
+                                    secondDialEntered.complete(Unit)
+                                    releaseSecondDial.await()
+                                    throw IOException("still closed")
+                                }
+                                else -> {
+                                    thirdDialEntered.complete(Unit)
+                                    releaseThirdDial.await()
+                                    Admission(connA, pairingA)
+                                }
+                            }
+                    }
+                },
+                dispatcher = Dispatchers.Default.limitedParallelism(1),
+                timing = timing().copy(firstBackoff = 250, maxBackoff = 250),
+            )
+        try {
+            assertEquals(false, relay.slotStates.value["host-a"]?.retrying)
+            relay.start()
+
+            // First dial fails -> Offline with retrying == true; automatic retry enters Connecting
+            // while keeping retrying == true so SyncBanner never oscillates back to a spinner.
+            withTimeout(5_000) {
+                while (relay.slotStates.value["host-a"]?.state !is ConnectionState.Offline) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            assertEquals(true, relay.slotStates.value["host-a"]?.retrying)
+            withTimeout(5_000) { secondDialEntered.await() }
+            withTimeout(5_000) {
+                while (relay.slotStates.value["host-a"]?.state != ConnectionState.Connecting) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            assertEquals(true, relay.slotStates.value["host-a"]?.retrying)
+
+            // Explicit reconnect (e.g. user Retry or foreground resume) clears retrying.
+            relay.reconnectHost("host-a", fresh = true)
+            withTimeout(5_000) { thirdDialEntered.await() }
+            assertEquals(false, relay.slotStates.value["host-a"]?.retrying)
+
+            // Once connected, state is Open and retrying stays false.
+            releaseSecondDial.complete(Unit)
+            releaseThirdDial.complete(Unit)
+            withTimeout(5_000) {
+                while (relay.slotStates.value["host-a"]?.state != ConnectionState.Open) {
+                    kotlinx.coroutines.delay(5)
+                }
+            }
+            assertEquals(false, relay.slotStates.value["host-a"]?.retrying)
+        } finally {
+            releaseSecondDial.complete(Unit)
+            releaseThirdDial.complete(Unit)
+            relay.close()
+        }
+    }
 }

@@ -34,7 +34,7 @@ const WAIT: Duration = Duration::from_secs(15);
 
 fn loopback_connections(port: u16) -> Connections {
     Connections {
-        phones: false,
+        phones: Some(false),
         relays: Relays::None,
         lookup: Some(Lookup::None),
         listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),

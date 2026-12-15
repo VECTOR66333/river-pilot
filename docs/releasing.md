@@ -44,6 +44,41 @@ cp ~/river-pilot-updater.key.pub ../../crates/installer/src/updater.pub
 A new updater key means a desktop built with the old one never updates to a
 build signed with the new one: its users reinstall once with `install.sh`.
 
+#### Linux package GPG signing (optional)
+
+Every Linux `.deb` and `.rpm` is already signed with the minisign updater key
+(`*.sig`), listed in `SHA256SUMS`, and covered by GitHub SLSA attestations. To
+also embed a native OpenPGP signature inside published `.rpm` packages (matching
+`rpm --checksig` and enterprise `localpkg_gpgcheck=1`), generate a dedicated
+RSA-4096 GPG keypair offline, keep a copy and revocation certificate in your
+password manager, and store the private key in the `release` environment:
+
+```sh
+export GNUPGHOME=$(mktemp -d)
+chmod 700 "$GNUPGHOME"
+gpg --batch --full-generate-key <<'EOF'
+Key-Type: RSA
+Key-Length: 4096
+Subkey-Type: RSA
+Subkey-Length: 4096
+Name-Real: River Pilot Package Signing
+Name-Email: river-pilot@users.noreply.github.com
+Expire-Date: 3y
+%commit
+EOF
+
+gpg --export-secret-keys --armor | base64 | gh secret set LINUX_PACKAGE_GPG_PRIVATE_KEY --env release --repo <owner>/<repo>
+# If you protected the key with a passphrase, also set:
+# gh secret set LINUX_PACKAGE_GPG_PASSPHRASE --env release --repo <owner>/<repo>
+```
+
+When `LINUX_PACKAGE_GPG_PRIVATE_KEY` is unset, the workflow logs a notice and
+continues without embedded RPM GPG signatures; setting only
+`LINUX_PACKAGE_GPG_PASSPHRASE` fails closed. `scripts/linux-packages.sh` also
+supports optional `--gpg-public-key-gpg` + `--apt-repo-url` and
+`--gpg-public-key-asc` + `--rpm-repo-url` flags for self-registering APT/RPM
+repositories once static repo hosting is provisioned.
+
 ### Repository secrets and variables
 
 The signing jobs run in two GitHub environments with the same protection:
@@ -109,6 +144,8 @@ workflow builds nothing.
 | `APPLE_NOTARY_PASSWORD` | secret in `release` | river-pilot.yml | That Apple ID's app-specific password. |
 | `TAURI_SIGNING_PRIVATE_KEY` | secret in `release` | river-pilot.yml | The updater's minisign private key. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret in `release` | river-pilot.yml | Its password, if it has one. |
+| `LINUX_PACKAGE_GPG_PRIVATE_KEY` | secret in `release` | river-pilot.yml | Optional base64-encoded ASCII-armored RSA-4096 OpenPGP private key used by nFPM to embed GPG signatures in `.rpm` packages. Unset, `.deb`/`.rpm` still ship minisign-signed, `SHA256SUMS`-verified, and SLSA-attested. |
+| `LINUX_PACKAGE_GPG_PASSPHRASE` | secret in `release` | river-pilot.yml | Optional passphrase for `LINUX_PACKAGE_GPG_PRIVATE_KEY`. Fails closed if set without `LINUX_PACKAGE_GPG_PRIVATE_KEY`. |
 | `IOS_APP_STORE_CONNECT_KEY_ID`, `IOS_APP_STORE_CONNECT_ISSUER_ID`, `IOS_APP_STORE_CONNECT_API_KEY` | secrets in `mobile-release` | iOS workflows | An App Store Connect API key. |
 | `FASTLANE_MATCH_PASSWORD` | secret in `mobile-release` | iOS workflows | The passphrase of the match repository. |
 | `IOS_MATCH_GIT_URL` | secret in `mobile-release` | iOS workflows | The private repository fastlane match keeps the iOS certificate and profile in. |
@@ -211,10 +248,14 @@ before, including a `.env.local` beside an existing `.env`, run
   complete ancestor release (or fails loudly if none exists) so direct
   downloads never keep serving the withdrawn build.
 - The same run builds the Linux desktop for x86_64 and aarch64 on
-  GitHub-hosted Ubuntu 22.04 runners (`ubuntu-22.04`, `ubuntu-22.04-arm`); the
-  macOS release job bundles them and signs `River-Pilot-linux-desktop-<arch>.tar.gz` with
-  `TAURI_SIGNING_PRIVATE_KEY`, the updater key that signs the other assets.
-  They need no other secret. A failed Linux build leaves that architecture out
+  GitHub-hosted Ubuntu 22.04 runners (`ubuntu-22.04`, `ubuntu-22.04-arm`,
+  setting a glibc 2.35 + WebKitGTK 4.1 floor); the macOS release job bundles
+  `River-Pilot-linux-desktop-<arch>.tar.gz` (`scripts/linux-bundle.sh`),
+  packages `River-Pilot-linux-<arch>.deb` and `River-Pilot-linux-<arch>.rpm`
+  using pinned nFPM (`scripts/linux-packages.sh`), and signs all of them with
+  `TAURI_SIGNING_PRIVATE_KEY`, includes them in `SHA256SUMS`, and attests their
+  provenance. They need no other secret. A failed Linux build leaves that
+  architecture out
   of the release, and its desktops on the build they have.
 - The same run builds the Windows x86_64 desktop and local daemon on
   GitHub-hosted `windows-latest` (`scripts/build-windows-app.ps1`) with
@@ -273,13 +314,16 @@ not for a push to `main`, and TestFlight uploads skip with a notice when their
 secrets are missing.
 
 A push to `main` that builds, a `release-*` tag, or a **Publish** or
-**Validate only** dispatch, also builds the Linux desktop's window and installer natively, one **Linux desktop release
-build** job per architecture on Ubuntu 22.04 (the oldest glibc the bundles
-support), beside the macOS build. **macOS release** waits for both,
-packages each with the daemon builds and the third-party notices from
-`River Pilot.app` (`scripts/linux-bundle.sh`), and `release.sh` signs
-`River-Pilot-linux-desktop-<arch>.tar.gz` with the updater key that signs the other
-assets and publishes it under `linux-desktop-<arch>` in the manifest. The
+**Validate only** dispatch, also builds the Linux desktop's window and installer
+natively, one **Linux desktop release build** job per architecture on Ubuntu
+22.04 (setting the glibc 2.35 + WebKitGTK 4.1 floor), beside the macOS build.
+**macOS release** waits for both, packages each with the daemon builds and the
+third-party notices from `River Pilot.app` (`scripts/linux-bundle.sh`) and
+builds the companion `River-Pilot-linux-<arch>.deb` and
+`River-Pilot-linux-<arch>.rpm` installers (`scripts/linux-packages.sh`), and
+`release.sh` signs `River-Pilot-linux-desktop-<arch>.tar.gz` and the `.deb`/`.rpm`
+packages with the updater key that signs the other assets and publishes the
+updater tarball under `linux-desktop-<arch>` in the manifest. The
 Linux jobs are advisory: when one fails the release goes out without that
 architecture, and its desktops stay on the build they have. **macOS release**
 bundles only Linux builds that record the commit and version it publishes.

@@ -72,7 +72,11 @@ function NoteRow({ note, onRetry }: { note: RowNote; onRetry?: () => void }) {
 }
 
 /** Settings → Sharing → Custom Share Destinations (BYO HTTP endpoints). */
-export function ByoShareSettings() {
+export function ByoShareSettings({
+  onProviderIdsChange,
+}: {
+  onProviderIdsChange?(ids: ReadonlySet<string>): void;
+} = {}) {
   const [providers, setProviders] = useState<View[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [loadTick, setLoadTick] = useState(0);
@@ -117,6 +121,10 @@ export function ByoShareSettings() {
       for (const k of Object.keys(seqs)) seqs[k] = (seqs[k] ?? 0) + 1;
     };
   }, []);
+  useEffect(() => {
+    onProviderIdsChange?.(loadError ? new Set() : new Set((providers ?? []).map((p) => p.id)));
+  }, [providers, loadError, onProviderIdsChange]);
+  useEffect(() => () => onProviderIdsChange?.(new Set()), [onProviderIdsChange]);
   useEffect(() => {
     if (err?.field === 'id' && !saving) idRef.current?.focus();
   }, [err, saving, form?.editing]);

@@ -131,7 +131,13 @@ object ThreadTriage {
     data class Fold(val members: List<Member>, val quiet: Int)
 
     /** Rows already follow family order. Keep the whole family of a request, including its quiet parents. */
-    fun fold(rows: List<ThreadRow>, expanded: Boolean, now: Instant, needsOnly: Boolean = false): Fold {
+    fun fold(
+        rows: List<ThreadRow>,
+        expanded: Boolean,
+        now: Instant,
+        needsOnly: Boolean = false,
+        foldIdle: Boolean = true,
+    ): Fold {
         val parents = if (rows.all { it.parentResolved }) null else ParentLookup(rows.map { it.key })
         val depthByKey = mutableMapOf<ThreadKey, Int>()
         val families = mutableListOf<MutableList<Member>>()
@@ -149,6 +155,7 @@ object ThreadTriage {
                 .sortedBy { family -> if (family.any { it.row.mark == ThreadMark.Waiting }) 0 else 1 }
             return Fold(urgent.flatten(), 0)
         }
+        if (!foldIdle) return Fold(families.flatten(), 0)
         val cutoff = now.minusSeconds(3_600)
         val quiet = families.filter { family ->
             family.all { member ->

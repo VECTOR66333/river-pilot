@@ -51,7 +51,8 @@ import { MilestoneEditor } from './MilestoneEditor';
 import { ContextMenu } from './ContextMenu';
 import { ActionMenu, below, belowEnd, type MenuAction, type MenuPlace } from './ActionMenu';
 import { DeleteMenuItem } from './DeleteDialog';
-import { DaemonCapabilities, OpenBrief, useDismiss } from './hooks';
+import { DaemonCapabilities, OpenBrief, SharedClient, useDismiss } from './hooks';
+import * as artifactShares from './artifactShares';
 import { ownerSupports } from './HostChip';
 import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageBridge';
 import { FilePicker } from './FilePicker';
@@ -67,7 +68,12 @@ import { act, type ThreadPatch, workflow } from './api';
 import { useWaitOwner } from './afterConfirmed';
 import { confirmedLatest } from './provisional';
 import { isMissingDocument } from './missingDocument';
-import { OPEN_READER_DOCUMENT, type ReaderDocument } from './readerStore';
+import {
+  OPEN_READER_DOCUMENT,
+  readerKey,
+  useSavedReaderBriefs,
+  type ReaderDocument,
+} from './readerStore';
 import { report } from './report';
 import {
   browserTab,
@@ -1557,16 +1563,59 @@ export function RecordPane({
       (activeTab.kind === 'file' &&
         (/\.(md|markdown|html?)$/i.test(activeTab.path) || Boolean(activeTab.alternateHost)))),
   );
+  const sharedClient = useContext(SharedClient);
   const activeThreadFileHost = thread ? (fileHost(thread) ?? null) : null;
-  const activeTabFileHost =
-    activeTab?.kind === 'file' && activeTab.host
-      ? (fileHost({ host: activeTab.host }) ?? null)
-      : null;
+  const fileTabHost = (tab: Extract<WorkspaceTab, { kind: 'file' }>) =>
+    tab.host ? (fileHost({ host: tab.host }) ?? null) : null;
+  const activeTabFileHost = activeTab?.kind === 'file' ? fileTabHost(activeTab) : null;
   const activeFileRoutable =
     activeTab?.kind === 'file' &&
     (activeTabFileHost === null || (Boolean(thread) && activeTabFileHost === activeThreadFileHost));
-  const activeFileCanShare = activeFileRoutable;
+  const activeFileCanShare = activeFileRoutable && !sharedClient;
   const hasDocumentActions = Boolean(hasViewActions || activeFile || activeFileCanShare);
+  const shareKeyForTab = (tab: WorkspaceTab): string | undefined => {
+    if (sharedClient) return undefined;
+    if (tab.kind === 'file') {
+      const tabHost = fileTabHost(tab);
+      const sameHost = Boolean(thread) && tabHost === activeThreadFileHost;
+      return (tabHost === null || sameHost) &&
+        artifactShares.canShareArtifact(tabHost ?? undefined, sameHost ? thread : undefined)
+        ? artifactShares.shareTargetKey('file', tab.path, tab.cwd)
+        : undefined;
+    }
+    const isBrief = tab.kind === 'briefs' || (tab.kind === 'plan' && artifactKind(tab) === 'brief');
+    const id =
+      tab.kind === 'briefs'
+        ? thread
+          ? tab.briefId
+          : undefined
+        : tab.kind === 'plan'
+          ? tab.artifactId
+          : undefined;
+    const meta = id ? artifactMetadata(id) : undefined;
+    const doc = id ? (isBrief ? meta : openPlans.plan(id).plan) : undefined;
+    if (!doc || doc.trashed || meta?.trashed || doc.kind !== (isBrief ? 'brief' : 'plan'))
+      return undefined;
+    const { owner } = resolveTabOwner(tab, meta ?? doc);
+    return artifactShares.canShareArtifact(
+      isBrief ? (doc.host ?? owner?.host) : owner?.host,
+      owner,
+      true,
+    )
+      ? artifactShares.shareTargetKey(doc.kind, doc.id)
+      : undefined;
+  };
+  const activeShareKey = visible && activeTab ? (shareKeyForTab(activeTab) ?? null) : null;
+  useEffect(() => artifactShares.setActiveShareKey(activeShareKey), [activeShareKey]);
+  useEffect(() => () => artifactShares.setActiveShareKey(null), []);
+  const shareTabClicked = (tab: WorkspaceTab) => {
+    const key = shareKeyForTab(tab);
+    if (!key) return;
+    if (!visible) reveal();
+    if (latestWorkspace.current.active !== tab.id)
+      change((state) => ({ ...state, active: tab.id }));
+    artifactShares.requestShareOpen(key);
+  };
   // Automatically mark a brief read only once its body is loaded at the current revision and visible.
   useEffect(() => {
     if (!visible || !activeBriefLoaded || activeBriefLoaded.kind !== 'brief') return;
@@ -2012,6 +2061,30 @@ export function RecordPane({
       at: doc.at,
     });
   });
+  const savedBriefs = useSavedReaderBriefs();
+  const replaceSavedReaders = useEffectEvent(() => {
+    const onDestination = Boolean(navigation?.history.getState().current.location.destination);
+    for (const tab of latestWorkspace.current.tabs) {
+      if (tab.kind !== 'reader' || tab.threadId !== thread?.id) continue;
+      const brief = savedBriefs.get(readerKey(tab.threadId, tab.itemId));
+      if (!brief) continue;
+      const savedTab: WorkspaceTab = {
+        id: `plan:${brief.id}`,
+        kind: 'plan',
+        artifactId: brief.id,
+        threadId: brief.threadId,
+        artifactKind: 'brief',
+      };
+      if (visible && !onDestination && latestWorkspace.current.active === tab.id) {
+        change((state) => replaceTab(state, tab.id, savedTab), true);
+      } else {
+        const next = settled(replaceTab(latestWorkspace.current, tab.id, savedTab));
+        latestWorkspace.current = next;
+        setWorkspace(next);
+      }
+    }
+  });
+  useEffect(() => replaceSavedReaders(), [workspace.tabs, thread?.id, savedBriefs]);
   useEffect(() => {
     const open = (event: Event) =>
       openDocument((event as CustomEvent<WorkspaceDocumentRequest>).detail);
@@ -3695,6 +3768,8 @@ export function RecordPane({
                     at={tab.at}
                     openDocument={stableOpenReaderLink}
                     onBackToChat={takeover ? showChat : inSheet ? revealChat : undefined}
+                    canSaveBrief={Boolean(owner && !owner.provisional && !owner.deleted)}
+                    ownerHost={owner?.host}
                     quoteTarget={quoteTarget}
                   />
                 )}
@@ -3765,6 +3840,7 @@ export function RecordPane({
                       fileActions={workspace.active === tab.id ? documentIcons : null}
                       threadId={tabFileSameHost ? thread?.id : undefined}
                       threadFlags={tabFileSameHost ? thread?.flags : undefined}
+                      threadDeleted={tabFileSameHost ? Boolean(thread?.deleted) : false}
                       openDocument={(path) =>
                         void view(path, thread, tab.cwd, tabMachine(tab)).catch(fail)
                       }
@@ -3849,6 +3925,7 @@ export function RecordPane({
         {tabMenu &&
           (() => {
             const menuTab = tabs.find((item) => item.id === tabMenu.tab.id) ?? tabMenu.tab;
+            const menuShareKey = shareKeyForTab(menuTab);
             const hasOtherClosableTabs = tabs.some(
               (item) => !(item.id in closingTabs) && !item.pinned && item.id !== menuTab.id,
             );
@@ -3910,6 +3987,17 @@ export function RecordPane({
                     }}
                   >
                     Reveal in Finder
+                  </button>
+                )}
+                {menuShareKey && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setTabMenu(undefined);
+                      shareTabClicked(menuTab);
+                    }}
+                  >
+                    Share
                   </button>
                 )}
                 {tabMenuCommands && (

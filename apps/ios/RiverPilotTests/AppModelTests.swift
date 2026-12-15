@@ -481,4 +481,28 @@ struct AppModelTests {
         #expect(try pairings.load() == nil)
         #expect(!model.connects)
     }
+
+    @Test func foldIdleThreadsDefaultsOnAndPersistsAcrossModelRecreation() {
+        let suite = "ai.river.pilot.foldIdle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = AppModel(
+            keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore(),
+            defaults: defaults)
+        #expect(first.foldIdleThreads)
+
+        first.chooseFoldIdleThreads(false)
+        #expect(!first.foldIdleThreads)
+
+        let second = AppModel(
+            keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore(),
+            defaults: defaults)
+        #expect(!second.foldIdleThreads)
+
+        second.chooseFoldIdleThreads(true)
+        #expect(second.foldIdleThreads)
+    }
 }

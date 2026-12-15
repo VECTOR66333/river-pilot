@@ -998,3 +998,29 @@ it('keeps watcher counts balanced across duplicate tab IDs ([A] -> [A, A] -> [] 
   );
   expect(output().textContent).toBe('2');
 });
+
+it('preserves pending invalidations when rememberSavedPlan runs during an in-flight fetch', async () => {
+  function RevProbe({ id }: { id: string }) {
+    const open = store.usePlans([id]);
+    return <output>{open.plan(id).plan?.revision ?? 'empty'}</output>;
+  }
+
+  await act(async () => root.render(<RevProbe id="race-plan" />));
+  await act(async () => planRequests[0].resolve(plan(1, 'race-plan', 'owner')));
+  expect(output().textContent).toBe('1');
+
+  // Start a revision-2 refresh, then another writer commits revision 3 while it is in flight.
+  await act(async () => changed('owner', 1, 'race-plan'));
+  expect(planRequests).toHaveLength(2);
+  await act(async () => changed('owner', 2, 'race-plan'));
+
+  // Local save response for revision 2 arrives before the in-flight fetch finishes:
+  // it must NOT clear `stale`, so the trailing refresh still fetches revision 3.
+  await act(async () => store.rememberSavedPlan(plan(2, 'race-plan', 'owner')));
+  expect(output().textContent).toBe('2');
+
+  await act(async () => planRequests[1].resolve(plan(2, 'race-plan', 'owner')));
+  expect(planRequests).toHaveLength(3);
+  await act(async () => planRequests[2].resolve(plan(3, 'race-plan', 'owner')));
+  expect(output().textContent).toBe('3');
+});

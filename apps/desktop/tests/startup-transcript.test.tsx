@@ -210,6 +210,7 @@ function startup(providerReady = false) {
     warps: { id: string; name: string; color: number }[] = [],
     /** `null`: a daemon from before the list, which sends none. */
     closableTables: string[] | null = CLOSABLE_TABLES,
+    configPatch: Partial<Config> = {},
   ) => {
     rows.resolve({
       entries: [
@@ -221,7 +222,7 @@ function startup(providerReady = false) {
     snapshot.resolve({
       warps: [],
       welcome,
-      config: { ...defaultConfig, defaultWorkspace },
+      config: { ...defaultConfig, defaultWorkspace, ...configPatch },
       configPath: '/tmp/config.toml',
       home: '/tmp',
       project: null,
@@ -1879,6 +1880,93 @@ it('keeps an old idle thread with an unanswered non-blocking decision unfolded a
   expect(
     container.querySelector('[data-warp="infra"] .warp-header .thread-needs-human')?.textContent,
   ).toBe('1');
+});
+
+it('shows all idle threads without any fold button when sidebar.foldIdle is off, keeps Needs you working, and respects saved config on remount', async () => {
+  const old = '2026-01-01T00:00:00Z';
+  const threads = [
+    { ...thread('selected'), title: 'Selected', warp: 'other' },
+    { ...thread('running'), title: 'Running', status: 'running' as const, warp: 'infra' },
+    { ...thread('waiting'), title: 'Waiting', status: 'waiting' as const, warp: 'infra' },
+    ...Array.from({ length: 6 }, (_, index) => ({
+      ...thread(`idle-${index}`),
+      title: `Idle ${index}`,
+      lastUsedAt: old,
+      warp: 'infra',
+    })),
+  ];
+  const warps = [
+    { id: 'other', name: 'Other', color: 1 },
+    { id: 'infra', name: 'Infra', color: 2 },
+  ];
+
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete(undefined, undefined, threads, warps));
+
+  // Default (foldIdle: true): 6 old idle threads fold behind the "6 idle" button.
+  expect(container.querySelector('[data-warp="infra"] .thread-fold')?.textContent).toBe('6 idle');
+  expect(container.querySelector('[data-thread="idle-0"]')).toBeNull();
+
+  // Clicking the fold button expands them and shows "Hide idle".
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-warp="infra"] .thread-fold')!.click(),
+  );
+  expect(container.querySelector('[data-warp="infra"] .thread-fold')?.textContent).toBe(
+    'Hide idle',
+  );
+  expect(container.querySelector('[data-thread="idle-0"]')).not.toBeNull();
+
+  // Turning sidebar.foldIdle off hides even the "Hide idle" button while keeping every idle thread shown.
+  await act(async () =>
+    native.listeners.get('river-pilot-config')!({
+      payload: { ...defaultConfig, sidebar: { foldIdle: false } },
+    }),
+  );
+  expect(container.querySelectorAll('.thread-fold')).toHaveLength(0);
+  for (let i = 0; i < 6; i++) {
+    expect(container.querySelector(`[data-thread="idle-${i}"]`)).not.toBeNull();
+  }
+
+  // Needs you still filters out idle and running threads when foldIdle is off.
+  const needsTab = [...container.querySelectorAll<HTMLButtonElement>('.sidebar-focus button')].find(
+    (button) => button.textContent?.startsWith('Needs you'),
+  )!;
+  await act(async () => needsTab.click());
+  expect(container.querySelector('[data-thread="waiting"]')).not.toBeNull();
+  expect(container.querySelector('[data-thread="idle-0"]')).toBeNull();
+  expect(container.querySelector('[data-thread="running"]')).toBeNull();
+  expect(container.querySelectorAll('.thread-fold')).toHaveLength(0);
+
+  // Switch back to All before remounting so persisted sidebar.foldIdle: false is verified on fresh mount.
+  const allTab = [...container.querySelectorAll<HTMLButtonElement>('.sidebar-focus button')].find(
+    (button) => button.textContent?.startsWith('All'),
+  )!;
+  await act(async () => allTab.click());
+
+  // Remounting from a saved sidebar.foldIdle = false snapshot starts unfolded with zero fold buttons.
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  const reloaded = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    reloaded.complete(undefined, undefined, threads, warps, CLOSABLE_TABLES, {
+      sidebar: { foldIdle: false },
+    }),
+  );
+  expect(container.querySelectorAll('.thread-fold')).toHaveLength(0);
+  for (let i = 0; i < 6; i++) {
+    expect(container.querySelector(`[data-thread="idle-${i}"]`)).not.toBeNull();
+  }
+
+  // An older daemon omitting `sidebar` falls back to folding as before.
+  await act(async () =>
+    native.listeners.get('river-pilot-config')!({
+      payload: { ...defaultConfig, sidebar: undefined },
+    }),
+  );
+  expect(container.querySelector('[data-warp="infra"] .thread-fold')?.textContent).toBe('6 idle');
+  expect(container.querySelector('[data-thread="idle-0"]')).toBeNull();
 });
 
 it('docks a decision a peer sync lists in the open thread before Needs you lists it, without leaving the thread', async () => {

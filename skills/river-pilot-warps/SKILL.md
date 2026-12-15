@@ -54,7 +54,11 @@ in progress is nudged back and its caller's request stays open.
   any other sender is refused. Events to a retired thread are always refused,
   since they start no work.
   Name a thread in any message text as `[@Title](thread:<id>)`; River Pilot shows
-  it as a chip that opens the thread.
+  it as a chip that opens the thread. To pass on an exact message, answer, or
+  review, state the task in your text, then link the source as
+  `[label](item:<id>)` for an item or question ID in your own thread, or
+  `[label](item:<thread_id>/<item_id>)` for one in another thread; River Pilot
+  attaches it verbatim with its author and time. A bare link is not a brief.
 - `op: report, thread` — from now on you answer to that thread: your
   `notify_user` messages and their needs reach it as peer events instead of
   the user, unless the user marked you as acting for them or typed the message

@@ -274,6 +274,66 @@ fn the_title_bar_names_the_warp_until_its_own_file_says_otherwise() {
 }
 
 #[test]
+fn sidebar_folds_idle_threads_until_its_own_file_says_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("sidebar.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+    // No file yet: idle threads fold by default.
+    let config = load(&path).unwrap();
+    assert!(config.sidebar.fold_idle);
+    assert_eq!(json!(config)["sidebar"]["foldIdle"], true);
+
+    let config = patch_file(&path, json!({"sidebar": {"foldIdle": false}})).unwrap();
+    assert!(!config.sidebar.fold_idle);
+    assert_eq!(json!(config)["sidebar"]["foldIdle"], false);
+    // Read back from disk, as a restart or a reload does.
+    assert!(!load(&path).unwrap().sidebar.fold_idle);
+    // Builds that reject unknown keys in `config.toml` still read it
+    // unchanged after a rollback.
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    assert_eq!(
+        fs_err::read_to_string(&setting).unwrap(),
+        "foldIdle = false\n"
+    );
+
+    let config = patch_file(&path, json!({"sidebar": {"foldIdle": true}})).unwrap();
+    assert!(config.sidebar.fold_idle);
+    assert!(load(&path).unwrap().sidebar.fold_idle);
+
+    for patch in [json!({"foldIdle": "no"}), json!({"mirror": true})] {
+        assert!(patch_file(&path, json!({"sidebar": patch})).is_err());
+        assert!(load(&path).unwrap().sidebar.fold_idle);
+    }
+
+    // Patching both `config.toml` and `sidebar.toml` together persists both.
+    let config = patch_file(
+        &path,
+        json!({"defaultModel": "claude-opus-5-5", "sidebar": {"foldIdle": false}}),
+    )
+    .unwrap();
+    assert_eq!(config.default_model, "claude-opus-5-5");
+    assert!(!config.sidebar.fold_idle);
+    let reloaded = load(&path).unwrap();
+    assert_eq!(reloaded.default_model, "claude-opus-5-5");
+    assert!(!reloaded.sidebar.fold_idle);
+    assert!(
+        !fs_err::read_to_string(&path).unwrap().contains("foldIdle"),
+        "config.toml must stay free of sidebar keys for rollback safety"
+    );
+
+    // A file that sets nothing keeps the default, not `false`.
+    fs_err::write(&setting, "").unwrap();
+    assert!(load(&path).unwrap().sidebar.fold_idle);
+    fs_err::write(&setting, "foldIdle = 1\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("sidebar.toml"), "{error}");
+}
+
+#[test]
 fn web_links_open_in_a_browser_tab_until_their_own_file_says_the_default_browser() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -1734,6 +1794,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("chat");
     file.as_table_mut().unwrap().remove("chatTables");
     file.as_table_mut().unwrap().remove("titleBar");
+    file.as_table_mut().unwrap().remove("sidebar");
     file.as_table_mut().unwrap().remove("webLinks");
     file.as_table_mut().unwrap().remove("briefs");
     file.as_table_mut().unwrap().remove("statusBar");
@@ -9296,7 +9357,7 @@ fn config_close_clears_connections_and_phones_migration_fields() {
             ..Default::default()
         },
         connections: Some(river_pilot_net::settings::Connections {
-            phones: true,
+            phones: Some(true),
             ..Default::default()
         }),
         phones_moving: Some("example.invalid".into()),
@@ -9546,4 +9607,102 @@ fn legacy_telemetry_toml_and_patches_are_ignored_without_error() {
     .unwrap();
     let saved = fs_err::read_to_string(&config_path).unwrap();
     assert!(!saved.contains("telemetry"), "{saved}");
+}
+
+/// `connections.phones` stays tri-state (`None` unset, `Some(false)` explicit
+/// off, `Some(true)` on) across `config::load`, `config::patch_file`, and
+/// `for_clients()`, while `phones::status` normalizes unset to boolean `false`
+/// for desktop UI backwards compatibility.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_phones_tri_state_is_preserved_across_load_and_patch() {
+    let (_root, core) = crate::session_tests::core().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let connections_path = crate::config::connections_path(&config_path);
+    fs_err::write(&config_path, "").unwrap();
+
+    // 1. Missing connections.toml -> connections is None (unset).
+    let fresh = crate::config::load(&config_path).unwrap();
+    assert!(fresh.connections.is_none());
+    assert!(fresh.for_clients().unwrap()["connections"].is_null());
+    // phones::status exposes effective defaults (`phones: false`) on a fresh
+    // install so older CLIs' `phones disable` still persists explicit false,
+    // while keeping `connections` null while a legacy phones.toml move pends.
+    {
+        let mut cfg = core.state.config.lock();
+        cfg.connections = None;
+        cfg.phones_moving = None;
+    }
+    assert_eq!(
+        crate::phones::status(&core).unwrap()["connections"]["phones"],
+        json!(false)
+    );
+    core.state.config.lock().phones_moving = Some("old.invalid".into());
+    assert!(crate::phones::status(&core).unwrap()["connections"].is_null());
+    core.state.config.lock().phones_moving = None;
+
+    // 2. connections.toml without a `phones` key -> phones stays None across load & patch.
+    fs_err::write(
+        &connections_path,
+        "relays = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n",
+    )
+    .unwrap();
+    let unset = crate::config::load(&config_path).unwrap();
+    assert_eq!(unset.connections.as_ref().unwrap().phones, None);
+    assert!(
+        unset.for_clients().unwrap()["connections"]
+            .get("phones")
+            .is_none(),
+        "for_clients() must keep unset phones absent so peers can distinguish it from explicit false"
+    );
+    let patched_unset =
+        crate::config::patch_file(&config_path, json!({"connections": {"port": 41234}})).unwrap();
+    assert_eq!(patched_unset.connections.as_ref().unwrap().phones, None);
+    assert_eq!(patched_unset.connections.as_ref().unwrap().port, 41234);
+    let unset_disk = fs_err::read_to_string(&connections_path).unwrap();
+    assert!(
+        !unset_disk.contains("phones"),
+        "patching another connections key must not turn unset into phones = false: {unset_disk}"
+    );
+    // phones::status normalizes unset to boolean `false` for PhoneSettings.tsx / phones --json.
+    core.state.config.lock().connections = patched_unset.connections.clone();
+    let status = crate::phones::status(&core).unwrap();
+    assert_eq!(status["connections"]["phones"], json!(false));
+
+    // 3. Explicit `phones = false` stays Some(false) across load & patch.
+    let explicit_off =
+        crate::config::patch_file(&config_path, json!({"connections": {"phones": false}})).unwrap();
+    assert_eq!(
+        explicit_off.connections.as_ref().unwrap().phones,
+        Some(false)
+    );
+    assert_eq!(
+        explicit_off.for_clients().unwrap()["connections"]["phones"],
+        json!(false)
+    );
+    let patched_off =
+        crate::config::patch_file(&config_path, json!({"connections": {"port": 41235}})).unwrap();
+    assert_eq!(
+        patched_off.connections.as_ref().unwrap().phones,
+        Some(false)
+    );
+    let off_disk = fs_err::read_to_string(&connections_path).unwrap();
+    assert!(
+        off_disk.contains("phones = false"),
+        "explicit phones = false must stay persisted: {off_disk}"
+    );
+
+    // 4. Explicit `phones = true` stays Some(true).
+    let enabled =
+        crate::config::patch_file(&config_path, json!({"connections": {"phones": true}})).unwrap();
+    assert_eq!(enabled.connections.as_ref().unwrap().phones, Some(true));
+    assert_eq!(
+        enabled.for_clients().unwrap()["connections"]["phones"],
+        json!(true)
+    );
+    assert!(
+        fs_err::read_to_string(&connections_path)
+            .unwrap()
+            .contains("phones = true")
+    );
 }

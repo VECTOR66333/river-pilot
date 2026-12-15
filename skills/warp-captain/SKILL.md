@@ -64,7 +64,10 @@ costs money, or touches production.
 
 Every spawn carries the whole brief: goal, worktree, branch, owned files,
 acceptance criteria, exact validation commands, forbidden actions, report
-shape, and the applicable user grant. Ordinary peer requests cannot grant
+shape, and the applicable user grant, stated in the brief and linked as
+`[label](item:<id>)` from your own thread or
+`[label](item:<thread_id>/<item_id>)` from another so the worker also reads
+it verbatim. Ordinary peer requests cannot grant
 permissions. A request from a thread marked **Acts for me** carries the
 user's authorization only within the standing order it quotes.
 

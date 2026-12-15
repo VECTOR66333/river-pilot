@@ -859,6 +859,8 @@ export interface Item {
     requestId?: string;
     /** River Pilot's status block for the PRs the text names, read from GitHub. */
     prStatus?: string;
+    /** An advisory peer review the sender sent with `kind: "review"`; `kind` stays `message`. */
+    review?: boolean;
   };
 }
 
@@ -1461,6 +1463,11 @@ export interface Config {
   /** Absent on older daemons: name the warp ahead of the title and do not offer the setting. */
   titleBar?: { warpName: boolean };
   /**
+   * Sidebar list preferences (`sidebar.toml`). Absent on older daemons: fold idle threads as
+   * before and do not offer the setting.
+   */
+  sidebar?: { foldIdle: boolean };
+  /**
    * Whether a web link the user opens goes to the default browser instead of a browser tab
    * (`web-links.toml`). Absent on older daemons: links open in a browser tab, and Settings does
    * not offer the setting.
@@ -1823,6 +1830,7 @@ export const defaultConfig: Config = {
   chat: { fontSize: 14 },
   chatTables: { fullWidth: true },
   titleBar: { warpName: true },
+  sidebar: { foldIdle: true },
   webLinks: { defaultBrowser: false },
   briefs: { richHtml: false },
   statusBar: {},
@@ -2266,12 +2274,19 @@ export type ShareProviderStatus =
   | { kind: 'sign_in_required'; account: string; label: string }
   | { kind: 'unconfigured'; hint: string };
 
+/** One audience choice advertised by a sharing provider (`share_providers`). */
+export interface ShareAudienceOption {
+  kind: ShareAudienceKind;
+  label: string;
+}
+
 /** Metadata and current readiness of one sharing provider (`share_providers`). */
 export interface ShareProviderInfo {
   id: string;
   label: string;
   audienceKind: ShareAudienceKind;
   audienceLabel: string;
+  supportedAudiences?: ShareAudienceOption[];
   capabilities: ShareProviderCapabilities;
   status: ShareProviderStatus;
 }

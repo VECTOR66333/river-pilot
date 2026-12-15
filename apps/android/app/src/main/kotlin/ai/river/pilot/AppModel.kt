@@ -416,6 +416,14 @@ class AppModel(
         preferences.edit { putBoolean("sidebarNeedsYou", needsYou) }
     }
 
+    var foldIdleThreads by mutableStateOf(preferences.getBoolean(FOLD_IDLE_THREADS, true))
+        private set
+
+    fun chooseFoldIdleThreads(fold: Boolean) {
+        foldIdleThreads = fold
+        preferences.edit { putBoolean(FOLD_IDLE_THREADS, fold) }
+    }
+
     private var started = false
     private var backgrounded = false
     private var pauseJob: Job? = null
@@ -816,7 +824,11 @@ class AppModel(
             val welcomedEndpoint = event.pairing.iroh?.endpointId
             if (welcomedEndpoint != null) deferredForgottenEndpoints.remove(welcomedEndpoint)
             directPairErrors.remove(event.pairing.hostId)
-            upsertPairing(event.pairing, switchOrdering = isCurrentAttempt && !isDirectPair)
+            upsertPairing(
+                event.pairing,
+                switchOrdering = isCurrentAttempt && !isDirectPair,
+                isDirectPair = isDirectPair,
+            )
             if (isCurrentAttempt) {
                 val previousEndpoint = pendingPairingEndpoint
                 pendingPairingEndpoint = null
@@ -928,9 +940,11 @@ class AppModel(
     private fun upsertPairing(
         welcomed: DirectPairing,
         switchOrdering: Boolean,
+        isDirectPair: Boolean = false,
     ) {
         removals.drop { it.sameRiverPilotAs(welcomed) }
         val previousSize = pairings.size
+        val previousOnly = pairings.singleOrNull()?.hostId
         val replaced = pairings.firstOrNull { it.hostId == welcomed.hostId }
         val next =
             if (replaced != null) {
@@ -945,7 +959,15 @@ class AppModel(
                 if (before != welcomed) stopUsing(before, next)
             }
         }
-        if (switchOrdering) {
+        if (isDirectPair) {
+            val isExplicitFilter =
+                !isUnifiedSidebar &&
+                    (orderingHost == welcomed.hostId ||
+                        (orderingHost != previousOnly && store.host(orderingHost) != null))
+            if (replaced == null && previousSize == 1 && !isExplicitFilter && orderingHost != ThreadGrouping.ALL_HOSTS) {
+                chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
+            }
+        } else if (switchOrdering) {
             val keepExplicitFilter = !isUnifiedSidebar && (previousSize > 1 || orderingHost == welcomed.hostId) && next.any { it.hostId == orderingHost }
             if (replaced == null && next.size > 1) {
                 if (!keepExplicitFilter) chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
@@ -1227,6 +1249,7 @@ class AppModel(
     private companion object {
         const val UNPAIRED_URL = "wss://river-pilot.invalid/client"
         const val ORDERING_HOST = "sidebarOrderingHost"
+        const val FOLD_IDLE_THREADS = "foldIdleThreads"
         const val STALE_AFTER_MILLIS = 5_000L
         const val REPLACED_RECENTLY_MILLIS = 30_000L
         const val BACKGROUND_PAUSE_MILLIS = 15_000L

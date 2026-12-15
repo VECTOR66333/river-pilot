@@ -428,9 +428,9 @@ impl DeclaredNeed {
                 .context("A decision requires a question the user can answer")?,
             options: self.options.clone(),
             multiple: self.multiple,
-            blocked_on: None,
+            blocked_on: self.blocked_on.clone(),
             about: None,
-            context: None,
+            context: self.context.clone(),
             recommendation: recommendations
                 .first()
                 .cloned()

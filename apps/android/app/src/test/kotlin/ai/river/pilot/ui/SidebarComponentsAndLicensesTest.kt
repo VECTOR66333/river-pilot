@@ -1,9 +1,12 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.AppModel
 import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RelayClient
+import ai.river.pilot.kit.RiverPilotJson
 import ai.river.pilot.kit.RiverPilotThread
+import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadStore
@@ -15,12 +18,17 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onParent
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -35,6 +44,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -321,6 +331,144 @@ class SidebarComponentsAndLicensesTest {
         } finally {
             runBlocking { relay.close() }
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun foldIdleThreadsSettingControlsThreadListFoldingAndKeepsNeedsYouWorking() {
+        val old = "2026-01-01T00:00:00Z"
+        val threads =
+            listOf(
+                RiverPilotThread(
+                    id = "waiting",
+                    title = "Needs input",
+                    cwd = "/repo",
+                    model = "",
+                    placement = Placement.Active,
+                    position = 0,
+                    status = ThreadStatus.Waiting,
+                    unread = false,
+                )
+            ) +
+                (0 until 6).map { index ->
+                    RiverPilotThread(
+                        id = "idle-$index",
+                        title = "Quiet thread $index",
+                        cwd = "/repo",
+                        model = "",
+                        placement = Placement.Active,
+                        position = index + 1,
+                        lastUsedAt = old,
+                        status = ThreadStatus.Idle,
+                        unread = false,
+                    )
+                }
+        val snapshotJson =
+            RiverPilotJson.encodeToString(
+                Snapshot(
+                    threads = threads,
+                    items = emptyList(),
+                    queued = emptyList(),
+                    alerts = emptyMap(),
+                )
+            )
+        val frames = Channel<String>(Channel.UNLIMITED)
+        val socket =
+            object : WebSocketConnection {
+                override suspend fun send(text: String) {
+                    val frame = RiverPilotJson.parseToJsonElement(text).jsonObject
+                    val call = frame["call"]?.jsonPrimitive?.content ?: return
+                    val host = frame["host"]?.jsonPrimitive?.content ?: return
+                    val id = frame["id"] ?: return
+                    val result = if (call == "snapshot") snapshotJson else "{}"
+                    frames.trySend("""{"type":"result","host":"$host","id":$id,"result":$result}""")
+                }
+
+                override suspend fun receive(): String = frames.receive()
+
+                override suspend fun ping() = Unit
+
+                override fun close() {
+                    frames.close()
+                }
+            }
+
+        val app = RuntimeEnvironment.getApplication() as Application
+        val relay =
+            RelayClient(
+                "wss://fold.invalid/client",
+                { socket },
+                Dispatchers.Default.limitedParallelism(1),
+            )
+        val model = AppModel(app, relay)
+        try {
+            assertTrue(model.foldIdleThreads)
+            model.chooseOrderingHost("mac")
+            compose.runOnUiThread { model.store.start() }
+            frames.trySend(
+                """{"type":"hosts","hosts":[{"id":"mac","name":"Workstation","protocol":1,"version":"1.0"}]}"""
+            )
+            compose.setContent {
+                RiverPilotTheme {
+                    if (model.showSettings) {
+                        SettingsScreen(model, onDone = { model.showSettings = false })
+                    } else {
+                        ThreadListScreen(
+                            model = model,
+                            placement = Placement.Active,
+                            fleet = emptyList(),
+                            waitingCount = 1,
+                            bottomClearance = 0.dp,
+                            onHeaderScrolled = {},
+                        )
+                    }
+                }
+            }
+            compose.waitUntil(5_000) {
+                ShadowLooper.idleMainLooper()
+                model.store.host("mac")?.hasCurrentSnapshot == true
+            }
+            compose.waitForIdle()
+
+            // Default ON: the 6 quiet threads fold behind the fold control.
+            val foldControl = compose.onNodeWithTag("fold-quiet-mac/active/waiting")
+            compose.onNodeWithText("Needs input").assertIsDisplayed()
+            foldControl.assertIsDisplayed()
+            assertTrue(compose.onAllNodesWithText("Quiet thread 0").fetchSemanticsNodes().isEmpty())
+
+            // Expanding via the fold control reveals quiet threads while keeping the control for collapsing.
+            foldControl.performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("Quiet thread 0").assertIsDisplayed()
+            foldControl.assertIsDisplayed()
+
+            // Open Settings and turn Fold idle threads OFF.
+            compose.runOnUiThread { model.showSettings = true }
+            compose.waitForIdle()
+            compose
+                .onNodeWithTag("fold-idle-threads")
+                .performScrollTo()
+                .assertIsOn()
+                .performClick()
+                .assertIsOff()
+            assertFalse(model.foldIdleThreads)
+
+            // Return to ThreadListScreen: all quiet threads stay visible and the fold control is gone.
+            compose.runOnUiThread { model.showSettings = false }
+            compose.waitForIdle()
+            compose.onNodeWithText("Quiet thread 0").assertIsDisplayed()
+            foldControl.assertDoesNotExist()
+
+            // Needs you still filters out quiet threads when idle folding is off.
+            compose.runOnUiThread { model.filterSidebar(true) }
+            compose.waitForIdle()
+            compose.onNodeWithText("Needs input").assertIsDisplayed()
+            assertTrue(compose.onAllNodesWithText("Quiet thread 0").fetchSemanticsNodes().isEmpty())
+        } finally {
+            runBlocking {
+                model.close()
+                relay.close()
+            }
         }
     }
 }

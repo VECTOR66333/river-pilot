@@ -605,16 +605,17 @@ pub fn phones(dirs: &Dirs, args: PhonesArgs) -> Result<()> {
         PhonesCommand::Disable => {
             // Before the move to connections.toml has run (`moving` is set),
             // phones are turned off where they were turned on, in phones.toml;
-            // the move then runs with phones off. On a fresh install where
-            // neither `moving` nor `connections` exists, phones are already
-            // off so nothing is written.
+            // the move then runs with phones off. Otherwise — including on a
+            // fresh install where `connections.toml` does not exist yet — write
+            // explicit `phones = false` so a linked computer will not enable
+            // phones on demand.
             let status = daemon.backend("phones", json!({}))?;
             if !status["moving"].is_null() {
                 daemon.call(
                     json!({"request": "act", "action": {"action": "set_config", "patch": {"phones": {"enabled": false}}}}),
                     "phones",
                 )?;
-            } else if !status["connections"].is_null() {
+            } else {
                 daemon.set(json!({"phones": false}))?;
             }
             match daemon.settle(|status| {

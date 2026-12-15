@@ -86,9 +86,10 @@ struct ThreadListView: View {
             }
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
                 let arranged = SidebarFocus.arrange(
-                    families[index], focus: focus, unfolded: unfolded.contains(section.id), settledBefore: settled)
+                    families[index], focus: focus, unfolded: unfolded.contains(section.id), settledBefore: settled,
+                    foldsIdle: model.foldIdleThreads)
                 if focus == .all || !arranged.shown.isEmpty {
-                    let refolds = unfolded.contains(section.id) && arranged.quiet > SidebarFocus.foldAfter
+                    let refolds = model.foldIdleThreads && unfolded.contains(section.id) && arranged.quiet > SidebarFocus.foldAfter
                     Section {
                         // Threads in no warp are one plain card, as on the desktop; only a warp has a header.
                         if section.warpId != nil {
@@ -572,6 +573,25 @@ enum ThreadListEmptyState: Equatable {
         store.hostConnections[hostId] ?? pairingStatuses[hostId]?.state ?? store.connection
     }
 
+    /// Whether `hostId`'s `.connecting` state comes solely from automatic background retries rather
+    /// than an initial connect or an explicit user/foreground reconnect. Proxied computers have no
+    /// direct slot entry, so once their hub drops from `hostConnections` they fall back to the
+    /// aggregate connection and inherit retrying from the active pairing slots.
+    @MainActor
+    fileprivate static func isBackgroundRetrying(
+        for hostId: String?,
+        store: ThreadStore,
+        pairingStatuses: [String: PairingConnectionStatus]
+    ) -> Bool {
+        if let hostId {
+            if let status = pairingStatuses[hostId] { return status.retrying }
+            if store.hostConnections[hostId] != nil { return false }
+        }
+        let connecting = pairingStatuses.values.filter { $0.state == .connecting }
+        if !connecting.isEmpty { return connecting.allSatisfy(\.retrying) }
+        return !pairingStatuses.isEmpty && pairingStatuses.values.allSatisfy(\.retrying)
+    }
+
     @MainActor
     static func resolve(
         hosts: [HostState],
@@ -584,13 +604,14 @@ enum ThreadListEmptyState: Equatable {
             let state = fallbackHostId.map {
                 effectiveConnection(for: $0, store: store, pairingStatuses: pairingStatuses)
             } ?? store.connection
-            if state == .connecting { return .connecting }
+            let retrying = isBackgroundRetrying(for: fallbackHostId, store: store, pairingStatuses: pairingStatuses)
+            if state == .connecting && !retrying { return .connecting }
             if hasPairings { return .offline(retryHostId: fallbackHostId) }
             if case .offline = state { return .offline(retryHostId: fallbackHostId) }
             return .empty
         }
         if hosts.contains(where: { effectiveConnection(for: $0.id, store: store, pairingStatuses: pairingStatuses) == .open && $0.online && $0.error == nil && (store.isSyncing(host: $0.id) || $0.snapshot == nil) }) { return .syncing }
-        if hosts.contains(where: { $0.snapshot == nil && $0.error == nil && effectiveConnection(for: $0.id, store: store, pairingStatuses: pairingStatuses) == .connecting }) { return .connecting }
+        if hosts.contains(where: { $0.snapshot == nil && $0.error == nil && effectiveConnection(for: $0.id, store: store, pairingStatuses: pairingStatuses) == .connecting && !isBackgroundRetrying(for: $0.id, store: store, pairingStatuses: pairingStatuses) }) { return .connecting }
         let anySnapshot = hosts.contains { $0.snapshot != nil && $0.error == nil }
         let errored = hosts.filter { $0.error != nil }
         if !anySnapshot, !errored.isEmpty { return .unavailable(retryHostId: errored.count == 1 ? errored[0].id : nil) }
@@ -666,7 +687,7 @@ struct SyncBanner: View {
     }
 
     private var connectingHosts: [HostState] {
-        hosts.filter { !$0.online && $0.error == nil && activeConnection(for: $0) == .connecting }
+        hosts.filter { !$0.online && $0.error == nil && activeConnection(for: $0) == .connecting && !ThreadListEmptyState.isBackgroundRetrying(for: $0.id, store: store, pairingStatuses: pairingStatuses) }
     }
 
     var syncLabel: String {

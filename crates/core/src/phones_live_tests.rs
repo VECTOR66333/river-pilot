@@ -613,7 +613,7 @@ async fn migrating_phones_toml_keeps_every_row_and_turns_public_relays_on() -> R
     assert_eq!(
         migrated,
         Some(river_pilot_net::settings::Connections {
-            phones: true,
+            phones: Some(true),
             relays: river_pilot_net::settings::Relays::Public,
             lookup: Some(river_pilot_net::settings::Lookup::Public),
             listen: river_pilot_net::settings::Listen::Addresses(vec!["127.0.0.1".parse()?]),
@@ -676,7 +676,7 @@ async fn a_computer_listening_everywhere_migrates_to_every_interface_and_one_off
         .connections
         .clone()
         .context("migrated")?;
-    assert!(!migrated.phones, "phones stay off");
+    assert_eq!(migrated.phones, Some(false), "phones stay off");
     assert_eq!(migrated.listen, river_pilot_net::settings::Listen::All);
     assert_eq!(migrated.port, 9000);
     // The older path never asked the router for anything: the moved
@@ -1269,7 +1269,7 @@ async fn a_connections_change_is_refused_while_the_move_waits_and_older_phones_s
     assert_eq!(
         moved,
         Some(river_pilot_net::settings::Connections {
-            phones: true,
+            phones: Some(true),
             relays: river_pilot_net::settings::Relays::Public,
             lookup: Some(river_pilot_net::settings::Lookup::Public),
             listen: river_pilot_net::settings::Listen::Addresses(vec!["127.0.0.1".parse()?]),
@@ -1509,7 +1509,7 @@ async fn phone_migrate_moves_now_with_the_chosen_listen_and_port_mapping_off() -
     assert_eq!(
         moved,
         Some(river_pilot_net::settings::Connections {
-            phones: true,
+            phones: Some(true),
             relays: river_pilot_net::settings::Relays::Public,
             lookup: Some(river_pilot_net::settings::Lookup::Public),
             listen: river_pilot_net::settings::Listen::All,
@@ -1633,7 +1633,7 @@ async fn an_older_window_turning_phones_off_ends_iroh_too() -> Result<()> {
             .lock()
             .connections
             .as_ref()
-            .map(|connections| connections.phones)
+            .and_then(|connections| connections.phones)
     };
     assert_eq!(iroh_on(&live), Some(false));
     crate::config::patch(&live.core, json!({"phones": {"enabled": true}})).await?;
@@ -1731,7 +1731,11 @@ async fn the_move_takes_phones_toml_as_it_is_when_it_writes() -> Result<()> {
         .connections
         .clone()
         .context("moved")?;
-    assert!(!moved.phones, "off, as phones.toml says as the move writes");
+    assert_eq!(
+        moved.phones,
+        Some(false),
+        "off, as phones.toml says as the move writes"
+    );
     assert_eq!(moved.port, port);
 
     let file = crate::config::connections_path(&crate::config::file());
@@ -1764,7 +1768,7 @@ async fn phones_on_at_no_address_move_with_phones_off() -> Result<()> {
         .connections
         .clone()
         .context("moved")?;
-    assert!(!moved.phones);
+    assert_eq!(moved.phones, Some(false));
     assert_eq!(moved.listen, river_pilot_net::settings::Listen::All);
     assert_eq!(moved.port_mapping, Some(false));
     assert!(
@@ -3064,7 +3068,7 @@ async fn river_pilot_running_closed_starts_no_phones_and_writes_nothing_for_them
         closed
             .connections
             .as_ref()
-            .is_none_or(|connections| !connections.phones)
+            .is_none_or(|connections| !connections.phones_enabled())
     );
     assert!(!closed.phones_moved);
     Ok(())
@@ -4674,6 +4678,958 @@ async fn direct_pair_retry_waits_for_initial_fallback_provisioning() -> Result<(
     assert!(
         welcome2.fallback.is_some(),
         "retry Welcome must include rollback fallback URL and pin"
+    );
+
+    supervise.abort();
+    Ok(())
+}
+
+/// On-demand phone enablement from a directly linked personal peer when
+/// `connections.phones` is unset (`None`), with an active host-link QUIC
+/// connection already serving on the unified Iroh endpoint:
+/// - Before any valid request, `river-pilot/phone/1` is NOT served and every
+///   rejected request (revoked phone, shared caller, shared self, invalid key,
+///   closed mode) fails BEFORE enabling, leaving `phones` unset and off.
+/// - A valid `direct_pair` request enables `phones = true`, persists it (with
+///   the bound port) to `connections.toml`, adds `PhoneProtocol` LIVE without
+///   rebinding (`START_ATTEMPTS` stays 1) or dropping the active host-link QUIC
+///   connection, reports `endpoint.state == "ready"` and `connections.phones == true`
+///   in `phones::status`, and returns a working key-bound `v=2` link redeemed
+///   over live Iroh.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pair_auto_enables_phones_live_without_dropping_host_link_and_respects_all_guards()
+-> Result<()> {
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::Ordering;
+
+    struct PeerLink {
+        target: Core,
+        caller: String,
+        shared: bool,
+    }
+    impl crate::peers::Session for PeerLink {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let target = self.target.clone();
+            let caller = self.caller.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &target,
+                    crate::action::Actor::Peer(caller),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn is_shared(&self) -> bool {
+            self.shared
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "shared": self.shared,
+                    "capabilities": if self.shared { Vec::<&str>::new() } else { vec![crate::link::PHONE_PAIR_OFFER] },
+                },
+            })
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+
+    let peer_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let shared_caller_root = tempfile::tempdir()?;
+    let statuses = Arc::new(Statuses::default());
+    let peer_core = core_with(peer_root.path(), statuses)?;
+    let hub_core = crate::projector_tests::core(hub_root.path())?;
+    let shared_caller_core = crate::projector_tests::core(shared_caller_root.path())?;
+
+    // Write connections.toml WITHOUT a `phones` key (unset) on loopback.
+    let connections_file = crate::config::connections_path(&crate::config::file());
+    fs_err::create_dir_all(connections_file.parent().context("config dir")?)?;
+    fs_err::write(
+        &connections_file,
+        "relays = \"none\"\nlookup = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\nportMapping = false\n",
+    )?;
+    crate::config::reload(&peer_core);
+    assert_eq!(
+        peer_core
+            .state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        None
+    );
+
+    let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
+
+    // Start host-link-only endpoint by allowing a client computer over Iroh.
+    let host_client = river_pilot_net::Endpoint::bind(river_pilot_net::Options::new(
+        river_pilot_net::Connections {
+            phones: Some(false),
+            relays: river_pilot_net::settings::Relays::None,
+            lookup: Some(river_pilot_net::settings::Lookup::None),
+            listen: river_pilot_net::settings::Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
+            port: 0,
+            port_mapping: Some(false),
+        },
+        river_pilot_net::SecretKey::generate(),
+    ))
+    .await?;
+    let allowed = crate::session::handle_in(
+        &peer_core,
+        crate::action::Actor::User,
+        crate::session::Request::Backend {
+            method: "host_iroh_allow".into(),
+            params: json!({ "endpoint": host_client.id().to_string(), "name": "Laptop" }),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(allowed["endpoint"]["state"], "ready");
+    let server_id: river_pilot_net::EndpointId =
+        allowed["endpoint"]["id"].as_str().context("id")?.parse()?;
+    let server_port = allowed["endpoint"]["port"].as_u64().context("port")? as u16;
+    let server_addr = river_pilot_net::EndpointAddr::new(server_id)
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, server_port)));
+
+    // Establish an active host-link QUIC connection on `river-pilot/ssh/1`.
+    let ssh_conn = timeout(
+        WAIT,
+        host_client.connect(server_addr.clone(), crate::ssh_iroh::ALPN),
+    )
+    .await??;
+    wait_until(|| crate::ssh_iroh::lines().live_count(&host_client.id()) > 0).await?;
+    let starts_before = crate::phone_endpoint::START_ATTEMPTS.load(Ordering::SeqCst);
+    assert_eq!(starts_before, 1);
+
+    // Unset host MUST NOT expose `river-pilot/phone/1` yet, and `phones::status` reports off.
+    let before_status = crate::phones::status(&peer_core)?;
+    assert_eq!(before_status["endpoint"]["state"], "off");
+    assert_eq!(before_status["connections"]["phones"], json!(false));
+    assert!(crate::phone_endpoint::ready_for_pairing().is_none());
+    let phone_alpn_err = timeout(
+        WAIT,
+        host_client.connect(server_addr, river_pilot_relay_protocol::phone::ALPN),
+    )
+    .await?
+    .unwrap_err();
+    assert!(
+        river_pilot_net::alpn_unserved(&phone_alpn_err),
+        "river-pilot/phone/1 must stay unserved while phones is unset: {phone_alpn_err:#}"
+    );
+
+    // Link Hub <-> Peer mutually as personal peers, plus a shared caller on Peer.
+    hub_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: peer_core.clone(),
+                caller: hub_core.state.host.clone(),
+                shared: false,
+            }),
+        )))?;
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+                shared: false,
+            }),
+        )))?;
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            shared_caller_core.state.host.clone(),
+            "SharedHub".into(),
+            Arc::new(PeerLink {
+                target: shared_caller_core.clone(),
+                caller: peer_core.state.host.clone(),
+                shared: true,
+            }),
+        )))?;
+
+    let phone = Arc::new(Phone::new()?);
+    let revoked_phone = Arc::new(Phone::new()?);
+    for (p, label) in [(&phone, "My Phone"), (&revoked_phone, "Revoked Phone")] {
+        hub_core.state.store.lock().pair_phone(&PairedPhone {
+            id: p.id(),
+            name: label.into(),
+            platform: Platform::Ios,
+            public_key: URL_SAFE_NO_PAD.encode(p.public_key()),
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            ..PairedPhone::default()
+        })?;
+    }
+    // Durably revoke `revoked_phone` on peer_core before any pairing attempt.
+    {
+        let store = peer_core.state.store.lock();
+        store.pair_phone(&PairedPhone {
+            id: revoked_phone.id(),
+            name: "Revoked Phone".into(),
+            platform: Platform::Ios,
+            public_key: URL_SAFE_NO_PAD.encode(revoked_phone.public_key()),
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            ..PairedPhone::default()
+        })?;
+        assert!(store.revoke_phone(&revoked_phone.id())?);
+        assert!(store.is_direct_pair_revoked(&revoked_phone.id())?);
+    }
+
+    let assert_still_unset = || -> Result<()> {
+        assert_eq!(
+            peer_core
+                .state
+                .config
+                .lock()
+                .connections
+                .as_ref()
+                .and_then(|c| c.phones),
+            None,
+            "refused request must leave connections.phones unset"
+        );
+        let disk = fs_err::read_to_string(&connections_file)?;
+        assert!(
+            !disk.contains("phones"),
+            "refused request must not write `phones` to connections.toml: {disk}"
+        );
+        assert!(crate::phone_endpoint::ready_for_pairing().is_none());
+        assert_eq!(
+            crate::phones::status(&peer_core)?["endpoint"]["state"],
+            "off"
+        );
+        Ok(())
+    };
+
+    // Guard 1: Revoked phone refused BEFORE enabling.
+    let revoked_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &revoked_phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{revoked_err:#}").contains("revoked"),
+        "{revoked_err:#}"
+    );
+    assert_still_unset()?;
+
+    // Guard 2: Shared caller refused BEFORE enabling.
+    let shared_caller_err = crate::phones::pair_for_peer(
+        &peer_core,
+        &shared_caller_core.state.host,
+        &URL_SAFE_NO_PAD.encode(phone.public_key()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{shared_caller_err:#}").contains("Shared host"),
+        "{shared_caller_err:#}"
+    );
+    assert_still_unset()?;
+
+    // Guard 3: Shared self (config & peers flag) refused BEFORE enabling.
+    peer_core.state.config.lock().shared_daemon.enabled = true;
+    assert!(
+        crate::phones::pair_for_peer(
+            &peer_core,
+            &hub_core.state.host,
+            &URL_SAFE_NO_PAD.encode(phone.public_key()),
+        )
+        .await
+        .is_err()
+    );
+    peer_core.state.config.lock().shared_daemon.enabled = false;
+    assert_still_unset()?;
+
+    peer_core.state.peers.set_shared(true);
+    assert!(
+        crate::phones::pair_for_peer(
+            &peer_core,
+            &hub_core.state.host,
+            &URL_SAFE_NO_PAD.encode(phone.public_key()),
+        )
+        .await
+        .is_err()
+    );
+    peer_core.state.peers.set_shared(false);
+    // `set_shared(true)` drops active peer links; re-register the personal hub.
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+                shared: false,
+            }),
+        )))?;
+    assert_still_unset()?;
+
+    // Guard 4: Invalid P-256 key refused BEFORE enabling.
+    assert!(
+        crate::phones::pair_for_peer(&peer_core, &hub_core.state.host, "not!valid!key")
+            .await
+            .is_err()
+    );
+    assert_still_unset()?;
+
+    // Guard 5: Closed mode refused BEFORE enabling.
+    peer_core
+        .state
+        .settings_closed
+        .store(true, Ordering::SeqCst);
+    assert!(
+        crate::phones::pair_for_peer(
+            &peer_core,
+            &hub_core.state.host,
+            &URL_SAFE_NO_PAD.encode(phone.public_key()),
+        )
+        .await
+        .is_err()
+    );
+    peer_core
+        .state
+        .settings_closed
+        .store(false, Ordering::SeqCst);
+    assert_still_unset()?;
+
+    // Guard 6: Recording explicit `phones = false` (and clearing back to unset)
+    // on a running host-link-only endpoint must NOT restart the endpoint or drop
+    // active host links, and must refuse direct_pair while `phones = false`.
+    crate::config::patch(&peer_core, json!({"connections": {"phones": false}})).await?;
+    assert_eq!(
+        crate::phone_endpoint::START_ATTEMPTS.load(Ordering::SeqCst),
+        starts_before,
+        "recording explicit phones = false must not restart a host-link endpoint"
+    );
+    assert!(
+        ssh_conn.close_reason().is_none(),
+        "recording explicit phones = false must not drop active host-link QUIC connections"
+    );
+    assert_eq!(crate::ssh_iroh::lines().live_count(&host_client.id()), 1);
+    let explicit_off_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{explicit_off_err:#}").contains("Allow phones to connect"),
+        "{explicit_off_err:#}"
+    );
+    crate::config::patch(&peer_core, json!({"connections": {"phones": null}})).await?;
+    assert_eq!(
+        crate::phone_endpoint::START_ATTEMPTS.load(Ordering::SeqCst),
+        starts_before,
+        "clearing phones back to unset must not restart a host-link endpoint"
+    );
+    assert!(ssh_conn.close_reason().is_none());
+    assert_still_unset()?;
+
+    // Happy path: Hub requests `direct_pair` for valid unpaired phone -> auto-enables
+    // phones LIVE on the existing endpoint without dropping `ssh_conn`!
+    let offer_res = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+
+    // Zero-downtime live protocol addition: NO rebind, existing host link untouched!
+    assert_eq!(
+        crate::phone_endpoint::START_ATTEMPTS.load(Ordering::SeqCst),
+        starts_before,
+        "enabling phones on demand must add PhoneProtocol live without rebinding"
+    );
+    assert!(
+        ssh_conn.close_reason().is_none(),
+        "existing host-link QUIC connection must survive live PhoneProtocol addition"
+    );
+    assert_eq!(crate::ssh_iroh::lines().live_count(&host_client.id()), 1);
+
+    // Persisted in connections.toml (with saved port) and visible in `phones::status` (`phones --json`).
+    let disk_after = fs_err::read_to_string(&connections_file)?;
+    assert!(disk_after.contains("phones = true"), "{disk_after}");
+    assert!(
+        disk_after.contains(&format!("port = {server_port}")),
+        "live transition must persist bound port {server_port}: {disk_after}"
+    );
+    let after_status = crate::phones::status(&peer_core)?;
+    assert_eq!(after_status["endpoint"]["state"], "ready");
+    assert_eq!(after_status["connections"]["phones"], json!(true));
+    assert_eq!(after_status["endpoint"]["port"], json!(server_port));
+
+    // Redeem returned key-bound v=2 offer over live Iroh -> Welcome immediately!
+    let river_pilot_phone_client::PairingLink::V2 { daemon, code, .. } =
+        river_pilot_phone_client::parse_pairing_link(
+            offer_res["link"].as_str().context("offer link")?,
+        )?
+    else {
+        bail!("expected v=2 link");
+    };
+    let phone_app = app(&phone)?;
+    let dial = phone_app.connect(
+        daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code,
+            name: "My Phone".into(),
+        }),
+    );
+    let DialEvent::Welcomed { session, .. } = timeout(WAIT, dial.next()).await?? else {
+        bail!("expected immediate Welcome on key-bound direct pair offer");
+    };
+    let snap_call = json!({
+        "type": "call",
+        "host": peer_core.state.host,
+        "id": 1,
+        "call": "snapshot",
+        "args": {"retired": false},
+    });
+    let reply = answered_on_iroh(&session, snap_call).await?;
+    assert!(reply["result"]["threads"].is_array());
+    // Host-link connection is STILL open after live phone connection and RPC!
+    assert!(ssh_conn.close_reason().is_none());
+
+    drop(session);
+    phone_app.shutdown();
+    ssh_conn.close(0u32.into(), b"done");
+    host_client.shut(river_pilot_net::Close::restarting()).await;
+    supervise.abort();
+    Ok(())
+}
+
+/// On-demand enablement from a fresh install (`connections.toml` absent):
+/// - Pending `phones.toml` migration (`phones_moving`) refuses without creating
+///   `connections.toml`.
+/// - Already-paired phone refuses BEFORE creating `connections.toml` or starting
+///   the endpoint.
+/// - Valid unpaired phone auto-enables `phones = true`, creates `connections.toml`,
+///   starts the endpoint from `Off` to `Ready`, and issues a working `v=2` offer.
+/// - Explicitly setting `phones = false` refuses subsequent `PhonePairOffer`
+///   requests and NEVER auto-enables.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pair_auto_enables_from_absent_connections_respects_migration_and_explicit_false()
+-> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    struct PeerLink {
+        target: Core,
+        caller: String,
+    }
+    impl crate::peers::Session for PeerLink {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let target = self.target.clone();
+            let caller = self.caller.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &target,
+                    crate::action::Actor::Peer(caller),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"shared": false, "capabilities": [crate::link::PHONE_PAIR_OFFER]},
+            })
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    crate::phones::HOLD_MIGRATION.store(true, Ordering::SeqCst);
+
+    let peer_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let statuses = Arc::new(Statuses::default());
+    let peer_core = core_with(peer_root.path(), statuses)?;
+    let hub_core = crate::projector_tests::core(hub_root.path())?;
+
+    hub_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: peer_core.clone(),
+                caller: hub_core.state.host.clone(),
+            }),
+        )))?;
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+            }),
+        )))?;
+
+    let already_paired = Arc::new(Phone::new()?);
+    let phone1 = Arc::new(Phone::new()?);
+    let phone2 = Arc::new(Phone::new()?);
+    for (p, label) in [
+        (&already_paired, "Already"),
+        (&phone1, "Phone One"),
+        (&phone2, "Phone Two"),
+    ] {
+        hub_core.state.store.lock().pair_phone(&PairedPhone {
+            id: p.id(),
+            name: label.into(),
+            platform: Platform::Ios,
+            public_key: URL_SAFE_NO_PAD.encode(p.public_key()),
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            ..PairedPhone::default()
+        })?;
+    }
+
+    let config_file = crate::config::file();
+    let connections_file = crate::config::connections_path(&config_file);
+    let phones_file = crate::config::Phones::path(&config_file);
+    assert!(!connections_file.exists());
+
+    // 1. Pending phones.toml migration (`phones_moving`) -> refused without creating connections.toml.
+    fs_err::create_dir_all(phones_file.parent().context("config dir")?)?;
+    fs_err::write(
+        &phones_file,
+        "enabled = false\naddress = \"missing.invalid\"\nport = 8722\n",
+    )?;
+    crate::config::reload(&peer_core);
+    assert!(peer_core.state.config.lock().phones_moving.is_some());
+    let moving_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone1.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{moving_err:#}").contains("still moving"),
+        "expected migration refusal: {moving_err:#}"
+    );
+    assert!(!connections_file.exists());
+
+    // Clear phones.toml so peer is a fresh install (connections = None, endpoint Off).
+    fs_err::remove_file(&phones_file)?;
+    crate::phones::HOLD_MIGRATION.store(false, Ordering::SeqCst);
+    crate::config::reload(&peer_core);
+    assert!(peer_core.state.config.lock().connections.is_none());
+    let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
+    assert_eq!(
+        crate::phones::status(&peer_core)?["endpoint"]["state"],
+        "off"
+    );
+
+    // 2. Already-paired phone -> refused BEFORE creating connections.toml or starting endpoint.
+    peer_core.state.store.lock().pair_phone(&PairedPhone {
+        id: already_paired.id(),
+        name: "Already".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(already_paired.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        ..PairedPhone::default()
+    })?;
+    let already_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &already_paired.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{already_err:#}").contains("already paired"),
+        "{already_err:#}"
+    );
+    assert!(!connections_file.exists());
+    assert_eq!(
+        crate::phones::status(&peer_core)?["endpoint"]["state"],
+        "off"
+    );
+
+    // 3. Valid unpaired phone -> auto-enables from Off to Ready, creates connections.toml,
+    //    and issues a working key-bound v=2 offer.
+    let offer_res = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone1.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await?;
+    assert!(connections_file.exists());
+    let disk = fs_err::read_to_string(&connections_file)?;
+    assert!(disk.contains("phones = true"), "{disk}");
+    let st = crate::phones::status(&peer_core)?;
+    assert_eq!(st["endpoint"]["state"], "ready");
+    assert_eq!(st["connections"]["phones"], json!(true));
+    let river_pilot_phone_client::PairingLink::V2 { daemon, code, .. } =
+        river_pilot_phone_client::parse_pairing_link(
+            offer_res["link"].as_str().context("offer link")?,
+        )?
+    else {
+        bail!("expected v=2 link");
+    };
+    let phone1_app = app(&phone1)?;
+    let dial = phone1_app.connect(
+        daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code,
+            name: "Phone One".into(),
+        }),
+    );
+    let DialEvent::Welcomed { session, .. } = timeout(WAIT, dial.next()).await?? else {
+        bail!("expected immediate Welcome");
+    };
+    drop(session);
+    phone1_app.shutdown();
+
+    // 4. Explicit `phones = false` -> refuses direct_pair and NEVER auto-enables.
+    crate::config::patch(&peer_core, json!({"connections": {"phones": false}})).await?;
+    wait_until(|| crate::phones::status(&peer_core).is_ok_and(|s| s["endpoint"]["state"] == "off"))
+        .await?;
+    let off_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone2.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{off_err:#}").contains("Allow phones to connect"),
+        "expected explicit-false refusal: {off_err:#}"
+    );
+    assert_eq!(
+        peer_core
+            .state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        Some(false)
+    );
+    assert_eq!(
+        crate::phones::status(&peer_core)?["endpoint"]["state"],
+        "off"
+    );
+    assert!(
+        fs_err::read_to_string(&connections_file)?.contains("phones = false"),
+        "connections.toml must stay phones = false"
+    );
+
+    supervise.abort();
+    Ok(())
+}
+
+/// Every user-initiated "off" path from an unset state must persist explicit
+/// `phones = false` so a subsequent linked-peer `direct_pair` cannot re-enable
+/// phones, and both the on-disk race guard and device-id collision check must
+/// refuse without mutating `connections.toml`.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_pair_is_refused_after_every_explicit_off_path_from_unset() -> Result<()> {
+    use std::sync::atomic::Ordering;
+
+    struct PeerLink {
+        target: Core,
+        caller: String,
+    }
+    impl crate::peers::Session for PeerLink {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let target = self.target.clone();
+            let caller = self.caller.clone();
+            Box::pin(async move {
+                crate::session::handle_in(
+                    &target,
+                    crate::action::Actor::Peer(caller),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"shared": false, "capabilities": [crate::link::PHONE_PAIR_OFFER]},
+            })
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+
+    let peer_root = tempfile::tempdir()?;
+    let hub_root = tempfile::tempdir()?;
+    let peer_core = core_with(peer_root.path(), Arc::new(Statuses::default()))?;
+    let hub_core = crate::projector_tests::core(hub_root.path())?;
+    hub_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(PeerLink {
+                target: peer_core.clone(),
+                caller: hub_core.state.host.clone(),
+            }),
+        )))?;
+    peer_core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            hub_core.state.host.clone(),
+            "Laptop".into(),
+            Arc::new(PeerLink {
+                target: hub_core.clone(),
+                caller: peer_core.state.host.clone(),
+            }),
+        )))?;
+
+    let phone = Arc::new(Phone::new()?);
+    let other_phone = Arc::new(Phone::new()?);
+    hub_core.state.store.lock().pair_phone(&PairedPhone {
+        id: phone.id(),
+        name: "My Phone".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(phone.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        ..PairedPhone::default()
+    })?;
+
+    let config_file = crate::config::file();
+    let connections_file = crate::config::connections_path(&config_file);
+    let phones_file = crate::config::Phones::path(&config_file);
+    let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
+
+    let assert_refused_and_explicit_off = |label: &str| {
+        let hub_core = hub_core.clone();
+        let peer_core = peer_core.clone();
+        let phone_id = phone.id();
+        let connections_file = connections_file.clone();
+        let label = label.to_owned();
+        async move {
+            let err = crate::remote_control::answer_for_host(
+                &hub_core,
+                &hub_core.state.host,
+                &peer_core.state.host,
+                &phone_id,
+                "direct_pair",
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Allow phones to connect"),
+                "{label}: expected explicit-off refusal, got {err:#}"
+            );
+            assert_eq!(
+                peer_core
+                    .state
+                    .config
+                    .lock()
+                    .connections
+                    .as_ref()
+                    .and_then(|c| c.phones),
+                Some(false),
+                "{label}: connections.phones must stay Some(false)"
+            );
+            assert!(
+                fs_err::read_to_string(&connections_file)?.contains("phones = false"),
+                "{label}: connections.toml must persist phones = false"
+            );
+            assert_eq!(
+                crate::phones::status(&peer_core)?["endpoint"]["state"],
+                "off",
+                "{label}: endpoint must stay off"
+            );
+            Ok::<(), anyhow::Error>(())
+        }
+    };
+
+    // Path 1: Fresh install (no connections.toml) -> Action::SetConfig({"connections":{"phones":false}})
+    // (used by CLI `phones disable`, desktop Settings -> Phones toggle, and API callers).
+    assert!(!connections_file.exists());
+    crate::session::handle_in(
+        &peer_core,
+        crate::action::Actor::User,
+        crate::session::Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"connections": {"phones": false}}),
+            },
+        },
+        None,
+    )
+    .await?;
+    assert_refused_and_explicit_off("fresh install SetConfig connections.phones=false").await?;
+
+    // Path 2: connections.toml present with unset `phones` -> Action::SetConfig({"connections":{"phones":false}}).
+    fs_err::write(
+        &connections_file,
+        "relays = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n",
+    )?;
+    crate::config::reload(&peer_core);
+    assert_eq!(
+        peer_core
+            .state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .and_then(|c| c.phones),
+        None
+    );
+    crate::session::handle_in(
+        &peer_core,
+        crate::action::Actor::User,
+        crate::session::Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"connections": {"phones": false}}),
+            },
+        },
+        None,
+    )
+    .await?;
+    assert_refused_and_explicit_off("unset file SetConfig connections.phones=false").await?;
+
+    // Path 3: connections.toml present with unset `phones` -> legacy Action::SetConfig({"phones":{"enabled":false}}).
+    fs_err::write(
+        &connections_file,
+        "relays = \"none\"\nlisten = [\"127.0.0.1\"]\nport = 0\n",
+    )?;
+    crate::config::reload(&peer_core);
+    crate::session::handle_in(
+        &peer_core,
+        crate::action::Actor::User,
+        crate::session::Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"phones": {"enabled": false}}),
+            },
+        },
+        None,
+    )
+    .await?;
+    assert_refused_and_explicit_off("unset file legacy SetConfig phones.enabled=false").await?;
+    let _ = fs_err::remove_file(&phones_file);
+
+    // Path 4: Disk-race guard: in-memory config still has `phones = None`, while
+    // `connections.toml` on disk already holds explicit `phones = false`.
+    // `patch_where_sync`'s `holds(&disk)` must decline and refuse without overwriting disk.
+    peer_core.state.config.lock().connections = Some(river_pilot_net::Connections {
+        phones: None,
+        ..Default::default()
+    });
+    let race_err = crate::phones::pair_for_peer(
+        &peer_core,
+        &hub_core.state.host,
+        &URL_SAFE_NO_PAD.encode(phone.public_key()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{race_err:#}").contains("Allow phones to connect"),
+        "disk-race guard must refuse: {race_err:#}"
+    );
+    assert!(
+        fs_err::read_to_string(&connections_file)?.contains("phones = false"),
+        "disk-race guard must not overwrite phones = false on disk"
+    );
+
+    // Path 5: Device-id collision on unset host is refused BEFORE enabling phones.
+    fs_err::remove_file(&connections_file)?;
+    crate::config::reload(&peer_core);
+    assert!(peer_core.state.config.lock().connections.is_none());
+    peer_core.state.store.lock().pair_phone(&PairedPhone {
+        id: phone.id(),
+        name: "Other Key".into(),
+        platform: Platform::Ios,
+        public_key: URL_SAFE_NO_PAD.encode(other_phone.public_key()),
+        paired_at: "2026-12-12T00:00:00.000Z".into(),
+        ..PairedPhone::default()
+    })?;
+    let collide_err = crate::remote_control::answer_for_host(
+        &hub_core,
+        &hub_core.state.host,
+        &peer_core.state.host,
+        &phone.id(),
+        "direct_pair",
+        json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{collide_err:#}").contains("Another phone is already paired"),
+        "device-id collision must refuse: {collide_err:#}"
+    );
+    assert!(
+        !connections_file.exists(),
+        "device-id collision must refuse before creating connections.toml"
+    );
+    assert_eq!(
+        crate::phones::status(&peer_core)?["endpoint"]["state"],
+        "off"
     );
 
     supervise.abort();

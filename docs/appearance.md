@@ -290,6 +290,20 @@ with live reload. It has its own file because older builds reject unknown keys
 in `chat.toml`. A desktop attached to a daemon without this setting hides the
 control and keeps tables in the column.
 
+## Folding idle threads
+
+In each sidebar group, quiet threads unused for an hour fold behind an **idle**
+row once the group holds more than four of them alongside other threads.
+**Settings → Appearance → Layout → Fold idle threads in the thread list**
+(`foldIdle` in `sidebar.toml`, on by default) turns this folding off so every
+thread stays listed with no fold row. **Needs you** filtering is unchanged.
+
+The setting is saved as `foldIdle` in `sidebar.toml` beside `config.toml`, with
+live reload. Older builds ignore the separate file on rollback; a desktop
+attached to a daemon without this setting hides the control and keeps folding
+idle threads. The Android and iOS apps offer the same toggle under **Settings →
+Appearance**, saved locally on each phone.
+
 ## Status bar widgets
 
 The status bar is composed of widgets split into a `left` section and a `right`

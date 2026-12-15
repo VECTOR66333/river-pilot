@@ -597,20 +597,8 @@ pub(crate) fn want(core: &Core, needs: Option<EndpointNeeds>) {
                 (Some(old), Some(new))
                     if old.phones == new.phones && old.ssh_inbound == new.ssh_inbound =>
                 {
-                    if old.settings == new.settings {
-                        // Only `ssh_outbound` toggled while endpoint already runs:
-                        // no socket or ALPN change required!
-                        true
-                    } else if old.settings.port == 0 && new.settings.port != 0 {
-                        let active = CONTROL.active_port.load(Ordering::Acquire);
-                        active == new.settings.port
-                            && (Connections {
-                                port: new.settings.port,
-                                ..old.settings.clone()
-                            }) == new.settings
-                    } else {
-                        false
-                    }
+                    let active = CONTROL.active_port.load(Ordering::Acquire);
+                    same_runtime_settings(&old.settings, &new.settings, active)
                 }
                 _ => false,
             };
@@ -1206,6 +1194,43 @@ pub(crate) fn ready_for_pairing() -> Option<(String, Reach)> {
     Some((id.clone(), CONTROL.reach.borrow().clone()))
 }
 
+/// Waits up to `wait` for the endpoint to be `Ready` and serving phones for
+/// the latest wanted revision, failing immediately if phones settle to
+/// `Failed` or `Off`.
+pub(crate) async fn wait_for_pairing_ready(wait: Duration) -> Result<(String, Reach)> {
+    let mut host_rx = CONTROL.host_state.subscribe();
+    let mut wanted_rx = CONTROL.wanted.subscribe();
+    let waiting = async {
+        loop {
+            if let Some(ready) = ready_for_pairing() {
+                return Ok(ready);
+            }
+            let (state, wanted_rev, slot_rev) = snapshot();
+            if slot_rev == wanted_rev {
+                match state {
+                    EndpointState::Failed { error, .. } => bail!("{error}"),
+                    EndpointState::Off => bail!("phones are turned off"),
+                    EndpointState::Starting | EndpointState::Ready { .. } => {}
+                }
+            }
+            tokio::select! {
+                changed = host_rx.changed() => if changed.is_err() {
+                    return ready_for_pairing().context("endpoint stopped");
+                },
+                changed = wanted_rx.changed() => if changed.is_err() {
+                    return ready_for_pairing().context("endpoint stopped");
+                },
+            }
+        }
+    };
+    timeout(wait, waiting).await.map_err(|_| {
+        anyhow!(
+            "timed out after {}s waiting for phones connection",
+            wait.as_secs()
+        )
+    })?
+}
+
 /// Clears the endpoint's relays, lookup, and direct addresses from `reach`
 /// (preserving `wss` and `fallback`, which belong to the `wss://` path and
 /// rollback state).
@@ -1321,7 +1346,7 @@ pub(crate) async fn supervise(core: Core) {
             }
             continue;
         };
-        let rev = wanted_now.revision;
+        let mut rev = wanted_now.revision;
         let started_generation = halt_state.generation;
         // Increment active count BEFORE start() so a halt() arriving mid-start()
         // waits until the in-flight bind finishes and shuts down. Dropping this
@@ -1454,7 +1479,7 @@ pub(crate) async fn supervise(core: Core) {
                 &core,
                 &endpoint,
                 effective,
-                rev,
+                &mut rev,
                 &mut wanted,
                 &mut halt,
                 started_generation,
@@ -1637,6 +1662,88 @@ pub(crate) static DIRECT_ONLY: std::sync::atomic::AtomicBool =
 pub(crate) static TEST_RELAY_ROOT: parking_lot::Mutex<Option<Vec<u8>>> =
     parking_lot::Mutex::new(None);
 
+fn effective_settings(settings: &Connections) -> Connections {
+    #[cfg(test)]
+    if DIRECT_ONLY.load(Ordering::SeqCst) {
+        return Connections {
+            relays: river_pilot_net::settings::Relays::None,
+            lookup: Some(Lookup::None),
+            ..settings.clone()
+        };
+    }
+    settings.clone()
+}
+
+fn build_phone_protocol(core: &Core) -> Arc<PhoneProtocol> {
+    let host = crate::phones::host_info(core);
+    PhoneProtocol::new(
+        core.clone(),
+        crate::phones::offers(),
+        crate::phones::transports(),
+        crate::phones::lines(),
+        host.clone(),
+        CONTROL.reach.subscribe(),
+        Arc::new(Served {
+            core: core.clone(),
+            feed: core.state.phone_feed.clone(),
+            host,
+        }),
+    )
+}
+
+async fn save_picked_port(core: &Core, settings: &Connections, bound: u16, revision: u64) {
+    let Some(port) = settings.port_to_save(bound) else {
+        return;
+    };
+    if CONTROL.wanted.borrow().revision != revision {
+        return;
+    }
+    let (core, expected) = (core.clone(), settings.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        crate::config::patch_where_sync(
+            &core,
+            serde_json::json!({"connections": {"port": port}}),
+            |config| config.connections.as_ref() == Some(&expected),
+        )
+    })
+    .await
+    .context("joining port save")
+    .and_then(|r| r);
+    if let Err(error) = res {
+        warn!(port, error = %format!("{error:#}"), "saving the phones' port");
+    }
+}
+
+fn set_phone_reach(effective: &Connections, addrs: Vec<String>, revision: u64) -> bool {
+    let _slot = CONTROL.state.lock();
+    if CONTROL.wanted.borrow().revision != revision {
+        return false;
+    }
+    CONTROL.reach.send_modify(|reach| {
+        reach.relays = relays_of(effective);
+        reach.lookup = lookup_of(effective);
+        reach.addrs = addrs;
+    });
+    true
+}
+
+fn same_runtime_settings(old: &Connections, new: &Connections, active_port: u16) -> bool {
+    let same_port =
+        new.port == old.port || (old.port == 0 && active_port != 0 && new.port == active_port);
+    old.relays == new.relays
+        && old.lookup == new.lookup
+        && old.listen == new.listen
+        && same_port
+        && old.port_mapping == new.port_mapping
+}
+
+fn can_add_phones_live(old: &EndpointNeeds, new: &EndpointNeeds, bound_port: u16) -> bool {
+    !old.phones
+        && new.phones
+        && old.ssh_inbound == new.ssh_inbound
+        && same_runtime_settings(&old.settings, &new.settings, bound_port)
+}
+
 /// Binds the unified endpoint for `needs` at `revision`, with this daemon's
 /// key, registering `river-pilot/phone/1` ONLY when `needs.phones`, and
 /// `river-pilot/ssh/1` and `river-pilot/link/1` ONLY when `needs.ssh_inbound`.
@@ -1644,21 +1751,7 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     #[cfg(test)]
     START_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     let settings = &needs.settings;
-    #[cfg(test)]
-    let direct;
-    #[cfg(test)]
-    let effective = if DIRECT_ONLY.load(Ordering::SeqCst) {
-        direct = Connections {
-            relays: river_pilot_net::settings::Relays::None,
-            lookup: Some(Lookup::None),
-            ..settings.clone()
-        };
-        &direct
-    } else {
-        settings
-    };
-    #[cfg(not(test))]
-    let effective = settings;
+    let effective = effective_settings(settings);
     let root = core.state.root.clone();
     let this_host = core.state.store.lock().host.clone();
     let key =
@@ -1677,31 +1770,8 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     }
     let mut options = Options::new(effective.clone(), secret_key);
     if needs.phones {
-        let host = crate::phones::host_info(core);
-        {
-            let _slot = CONTROL.state.lock();
-            if CONTROL.wanted.borrow().revision == revision {
-                CONTROL.reach.send_modify(|reach| {
-                    reach.relays = relays_of(effective);
-                    reach.lookup = lookup_of(effective);
-                    reach.addrs.clear();
-                });
-            }
-        }
-        let protocol = PhoneProtocol::new(
-            core.clone(),
-            crate::phones::offers(),
-            crate::phones::transports(),
-            crate::phones::lines(),
-            host.clone(),
-            CONTROL.reach.subscribe(),
-            Arc::new(Served {
-                core: core.clone(),
-                feed: core.state.phone_feed.clone(),
-                host,
-            }),
-        );
-        options = options.protocol(protocol);
+        set_phone_reach(&effective, Vec::new(), revision);
+        options = options.protocol(build_phone_protocol(core));
     }
     if needs.ssh_inbound {
         let ssh_protocol = SshProtocol::new(crate::ssh_iroh::allowed(), crate::ssh_iroh::lines());
@@ -1734,35 +1804,25 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     // Only persist a freshly picked port into `connections.toml` when phones
     // are on, so host-link-only usage leaves fresh installs without
     // `connections.toml` untouched.
-    if needs.phones
-        && let Some(port) = settings.port_to_save(endpoint.port())
-        && CONTROL.wanted.borrow().revision == revision
-    {
-        // The first start's pick, kept from now on: only while the saved
-        // settings still match this `start()`'s `port = 0` settings, so an
-        // obsolete start never writes its port into a newer `port = 0`
-        // reconfigure.
-        if let Err(error) = crate::config::patch_where(
-            core,
-            serde_json::json!({"connections": {"port": port}}),
-            |config| config.connections.as_ref() == Some(settings),
-        )
-        .await
-        {
-            warn!(port, error = %format!("{error:#}"), "saving the phones' port");
-        }
+    if needs.phones {
+        save_picked_port(core, settings, endpoint.port(), revision).await;
     }
     Ok(endpoint)
 }
 
 /// Handles a `wanted` change observed while serving `needs` at `revision`:
-/// returns `None` when `now` is still the same revision (e.g. saving the
-/// picked port or toggling `ssh_outbound` while already serving), or
-/// `Some(close)` after pushing `DaemonControl::Settings` to connected phones
-/// when `relays`/`lookup` changed.
+/// returns `None` when the running endpoint stays up (same revision, or adding
+/// `PhoneProtocol` live with unchanged network settings), or `Some(close)` to
+/// restart or stop it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one wanted transition's live endpoint context"
+)]
 async fn handle_wanted_change(
+    core: &Core,
+    endpoint: &Endpoint,
     now: Wanted,
-    revision: u64,
+    revision: &mut u64,
     needs: &mut EndpointNeeds,
     direct_addrs: impl FnOnce() -> Vec<String>,
     halt: &mut watch::Receiver<HaltState>,
@@ -1780,8 +1840,33 @@ async fn handle_wanted_change(
     };
     // Same revision (e.g. picked port saved, or ssh_outbound toggled while
     // already serving): keep the running endpoint as is.
-    if now.revision == revision {
+    if now.revision == *revision {
         *needs = now_needs;
+        return None;
+    }
+    // Adding `river-pilot/phone/1` to an already-running host-link endpoint
+    // with unchanged network settings: register `PhoneProtocol` live via
+    // `set_alpns` so active host links never drop.
+    if can_add_phones_live(needs, &now_needs, endpoint.port()) {
+        let state = halt.borrow_and_update().clone();
+        if state.close.is_some() || state.generation != started_generation {
+            return Some(state.close.unwrap_or_else(Close::restarting));
+        }
+        let effective = effective_settings(&now_needs.settings);
+        if !set_phone_reach(&effective, direct_addrs(), now.revision) {
+            return None;
+        }
+        if let Err(error) = endpoint.add_protocol(build_phone_protocol(core)) {
+            warn!(error = %format!("{error:#}"), "adding PhoneProtocol live failed; restarting endpoint");
+            return Some(Close::restarting());
+        }
+        *revision = now.revision;
+        *needs = now_needs;
+        save_picked_port(core, &needs.settings, endpoint.port(), *revision).await;
+        let state = halt.borrow_and_update().clone();
+        if state.close.is_some() || state.generation != started_generation {
+            return Some(state.close.unwrap_or_else(Close::restarting));
+        }
         return None;
     }
     // Phones turning off while host links keep the endpoint running: tell
@@ -1863,7 +1948,7 @@ async fn serve(
     core: &Core,
     endpoint: &Endpoint,
     mut needs: EndpointNeeds,
-    revision: u64,
+    revision: &mut u64,
     wanted: &mut watch::Receiver<Wanted>,
     halt: &mut watch::Receiver<HaltState>,
     started_generation: u64,
@@ -1880,17 +1965,15 @@ async fn serve(
     let mut relay_status = endpoint.relay_status();
     let mut reports = endpoint.net_report();
     let (mut relays_followed, mut reports_followed) = (true, true);
-    // Said once, as the endpoint first becomes ready: from then on a phone
-    // can pair (`phones::pair` takes `Ready`) or a host link can dial.
-    let mut announced = false;
+    // Said once as the endpoint first becomes ready, and again if phones are
+    // added live onto a running host-link endpoint.
+    let (mut announced, mut announced_phones) = (false, false);
     loop {
-        let pending = {
-            let current = wanted.borrow();
-            (current.revision != revision).then(|| current.clone())
-        };
-        if let Some(now) = pending {
-            let _ = wanted.borrow_and_update();
+        while wanted.borrow().revision != *revision {
+            let now = wanted.borrow_and_update().clone();
             if let Some(close) = handle_wanted_change(
+                core,
+                endpoint,
                 now,
                 revision,
                 &mut needs,
@@ -1910,7 +1993,7 @@ async fn serve(
         let home_relay = addr.relay_urls().next().map(ToString::to_string);
         let published = publish_ready(
             core,
-            revision,
+            *revision,
             needs.phones,
             needs.uses_ssh(),
             &id,
@@ -1925,10 +2008,11 @@ async fn serve(
                 network,
             },
         );
-        if !announced && published {
-            if needs.phones {
+        if published {
+            if needs.phones && !announced_phones {
                 info!(id = %endpoint.id().fmt_short(), port, "phones may connect over Iroh");
-            } else {
+                announced_phones = true;
+            } else if !announced && !needs.phones {
                 info!(
                     id = %endpoint.id().fmt_short(),
                     port,
@@ -1937,10 +2021,12 @@ async fn serve(
                     "host links Iroh endpoint ready"
                 );
             }
-            if needs.uses_ssh() {
-                crate::peers::heal_iroh_fallbacks(core);
+            if !announced {
+                if needs.uses_ssh() {
+                    crate::peers::heal_iroh_fallbacks(core);
+                }
+                announced = true;
             }
-            announced = true;
         }
         // Every arm is a change iroh reports: no timer reads them.
         tokio::select! {
@@ -1973,6 +2059,8 @@ async fn serve(
                 }
                 let now = wanted.borrow_and_update().clone();
                 if let Some(close) = handle_wanted_change(
+                    core,
+                    endpoint,
                     now,
                     revision,
                     &mut needs,

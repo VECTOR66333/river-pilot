@@ -115,6 +115,7 @@ export function arrange(
   focus: SidebarFocus,
   unfolded: boolean,
   selected: string | null | undefined,
+  foldIdle = true,
 ): Arranged {
   const ranked = branches.map((branch) => ({ branch, rank: familyAttention(branch, context) }));
   // All keeps the user's own order, so a row stays where they drag it.
@@ -122,9 +123,9 @@ export function arrange(
   // A quiet thread used within the hour stays in the list.
   const folds = ({ branch, rank }: (typeof ranked)[number]) =>
     rank === Attention.Quiet && !usedSince(branch, context.settledBefore);
-  const quiet = ranked.filter(folds).length;
+  const quiet = foldIdle ? ranked.filter(folds).length : 0;
   // A group of nothing but quiet threads stays open: folding it would leave it empty.
-  const folded = !unfolded && quiet > FOLD_AFTER && quiet < ranked.length;
+  const folded = foldIdle && !unfolded && quiet > FOLD_AFTER && quiet < ranked.length;
   const drawn = (entry: (typeof ranked)[number]) =>
     focus === 'needs' ? entry.rank <= Attention.Failed : !(folded && folds(entry));
   return {

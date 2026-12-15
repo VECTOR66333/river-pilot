@@ -79,6 +79,11 @@ pub struct Config {
     /// the rest after a rollback.
     #[serde(skip_deserializing)]
     pub title_bar: TitleBar,
+    /// Sidebar list preferences, from `sidebar.toml`: its own file, so builds
+    /// that reject unknown keys in `config.toml` still read the rest after a
+    /// rollback.
+    #[serde(skip_deserializing)]
+    pub sidebar: Sidebar,
     /// Where a web link the user opens goes, from `web-links.toml`: its own
     /// file, so builds that reject unknown keys in `config.toml` still read
     /// the rest after a rollback.
@@ -1220,6 +1225,35 @@ impl TitleBar {
     }
 }
 
+/// Sidebar list preferences, from `sidebar.toml`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Sidebar {
+    /// Fold quiet threads unused for an hour behind an idle row once a
+    /// sidebar group has more than four. On by default.
+    pub fold_idle: bool,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self { fold_idle: true }
+    }
+}
+
+impl Sidebar {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("sidebar.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    fn patch(config_path: &Path, patch: Value) -> Result<()> {
+        patch_side_file::<Self>(&Self::path(config_path), patch, "sidebar")
+    }
+}
+
 /// Where a web link the user opens goes, from `web-links.toml`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -1772,6 +1806,7 @@ impl Default for Config {
             chat: Chat::default(),
             chat_tables: ChatTables::default(),
             title_bar: TitleBar::default(),
+            sidebar: Sidebar::default(),
             web_links: WebLinks::default(),
             briefs: Briefs::default(),
             status_bar: StatusBar::default(),
@@ -2313,6 +2348,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.chat = Chat::load(path)?;
     config.chat_tables = ChatTables::load(path)?;
     config.title_bar = TitleBar::load(path)?;
+    config.sidebar = Sidebar::load(path)?;
     config.web_links = WebLinks::load(path)?;
     config.briefs = Briefs::load(path)?;
     config.status_bar = StatusBar::load(path)?;
@@ -2382,6 +2418,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("chat");
     root.remove("chatTables");
     root.remove("titleBar");
+    root.remove("sidebar");
     root.remove("webLinks");
     root.remove("briefs");
     root.remove("statusBar");
@@ -4386,6 +4423,7 @@ impl WatchedSettings {
                 Chat::path(path),
                 ChatTables::path(path),
                 TitleBar::path(path),
+                Sidebar::path(path),
                 WebLinks::path(path),
                 Briefs::path(path),
                 StatusBar::path(path),
@@ -4848,32 +4886,40 @@ pub async fn patch_where(
     patch: Value,
     holds: impl FnOnce(&Config) -> bool,
 ) -> Result<bool> {
-    {
-        // Read, written and applied under the lock every apply takes.
-        let _publish = lock_publish();
-        let path = file();
-        let save = lock_saves();
-        if !holds(&load_locked(&path)?) {
-            return Ok(false);
-        }
-        let mut stored_api_keys = Vec::new();
-        let config = match patch_locked(
-            &crate::api_keys::SystemSecrets::for_config(&path),
-            &path,
-            patch,
-            save,
-            &mut stored_api_keys,
-        ) {
-            Ok(config) => config,
-            Err(error) => {
-                invalidate_written_api_keys(core, &stored_api_keys);
-                return Err(error);
-            }
-        };
-        if let Err(error) = apply_published_with(core, &path, config, &stored_api_keys) {
+    patch_where_sync(core, patch, holds)
+}
+
+/// Synchronous core of [`patch_where`], for callers running inside
+/// `spawn_blocking`.
+pub(crate) fn patch_where_sync(
+    core: &Core,
+    patch: Value,
+    holds: impl FnOnce(&Config) -> bool,
+) -> Result<bool> {
+    // Read, written and applied under the lock every apply takes.
+    let _publish = lock_publish();
+    let path = file();
+    let save = lock_saves();
+    if !holds(&load_locked(&path)?) {
+        return Ok(false);
+    }
+    let mut stored_api_keys = Vec::new();
+    let config = match patch_locked(
+        &crate::api_keys::SystemSecrets::for_config(&path),
+        &path,
+        patch,
+        save,
+        &mut stored_api_keys,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
             invalidate_written_api_keys(core, &stored_api_keys);
             return Err(error);
         }
+    };
+    if let Err(error) = apply_published_with(core, &path, config, &stored_api_keys) {
+        invalidate_written_api_keys(core, &stored_api_keys);
+        return Err(error);
     }
     Ok(true)
 }
@@ -5263,6 +5309,12 @@ fn patch_locked(
     }
     if let Some(setting) = patch
         .as_object_mut()
+        .and_then(|root| root.remove("sidebar"))
+    {
+        Sidebar::patch(path, setting)?;
+    }
+    if let Some(setting) = patch
+        .as_object_mut()
         .and_then(|root| root.remove("webLinks"))
     {
         WebLinks::patch(path, setting)?;
@@ -5391,6 +5443,7 @@ fn patch_locked(
     config.chat = Chat::load(path)?;
     config.chat_tables = ChatTables::load(path)?;
     config.title_bar = TitleBar::load(path)?;
+    config.sidebar = Sidebar::load(path)?;
     config.web_links = WebLinks::load(path)?;
     config.briefs = Briefs::load(path)?;
     config.status_bar = StatusBar::load(path)?;

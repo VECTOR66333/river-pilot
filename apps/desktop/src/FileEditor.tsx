@@ -94,6 +94,7 @@ export default function FileEditor({
   fileActions = null,
   threadId,
   threadFlags,
+  threadDeleted = false,
   openDocument,
   quoteTarget,
   pageReplies = false,
@@ -118,6 +119,8 @@ export default function FileEditor({
   threadId?: string;
   /** Owning thread flags (e.g. `private`) used to gate sharing on private threads. */
   threadFlags?: readonly string[];
+  /** Whether the owning thread is deleted, which disallows sharing. */
+  threadDeleted?: boolean;
   openDocument(path: string): void;
   /** Where text selected in the Markdown or HTML preview quotes to; absent with no chat to quote in. */
   quoteTarget?: QuoteTarget;
@@ -567,6 +570,7 @@ export default function FileEditor({
             host={normalizedFileHost ?? undefined}
             threadId={effectiveThreadId}
             threadFlags={threadFlags}
+            disabledReason={threadDeleted ? 'Deleted threads cannot be shared' : undefined}
             targetKind="file"
             targetRef={path}
             resolvedTargetRef={buffer?.base.path}

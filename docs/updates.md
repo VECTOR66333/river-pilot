@@ -219,6 +219,16 @@ as a failed check.
 on. Older installs migrate on their first update: the new build's first healthy
 launch records itself and schedules the agent.
 
+### System package manager installs (`.deb` / `.rpm`)
+
+Linux installations from the official `.deb` and `.rpm` packages mark
+`"RiverPilotPackageManager": "deb"` or `"rpm"` in `/usr/lib/river-pilot/bundle.json`.
+River Pilot quietly disables background update checks, in-app self-updates, and
+the hourly `river-pilot-desktop-heal.timer` for these builds so `dpkg`/`rpm`
+retains ownership of `/usr/lib/river-pilot`, and **Settings → About** shows that
+updates are managed by the system package manager. Upgrade by installing a newer
+`.deb` or `.rpm` from GitHub Releases.
+
 ## Signing
 
 The workflow's signing secrets and variables are listed in

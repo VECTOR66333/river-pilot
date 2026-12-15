@@ -867,4 +867,169 @@ struct UnifiedListAndStopAllTests {
         #expect(createCalls.all.map(\.host) == [macId, macId])
         #expect(createCalls.all.map(\.action) == [attempt.id, attempt.id])
     }
+
+    @Test func syncBannerAndEmptyStateStayOfflineDuringBackgroundRetriesInsteadOfSpinning() async throws {
+        let endpoints = UnifiedEndpoints()
+        let cache = try tempDir("retrying-banner")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let core = PhoneCore(
+            parseLink: { try .v1(PairingLink(parsing: $0)) },
+            newTransportSecret: { endpoints.nextSecret() },
+            makeClient: { _, _, _ in endpoints.makeClient() })
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
+            pairings: InMemoryDirectPairingStore([
+                DirectPairing(iroh: uDaemonMac, wss: nil, hostId: macId, hostName: "Studio Mac", device: "dev-mac"),
+                DirectPairing(iroh: uDaemonVm, wss: nil, hostId: vmId, hostName: "Build VM", device: "dev-vm"),
+            ]),
+            transportKeys: InMemoryTransportKeyStore(),
+            removals: InMemoryPendingRemovalStore(),
+            core: core,
+            device: uDeviceInfo,
+            defaults: UserDefaults(suiteName: "ai.river.pilot.unified.retrying.\(UUID().uuidString)")!,
+            cacheDirectory: cache)
+        model.start()
+        #expect(await waitFor { endpoints.count >= 2 })
+
+        // Build VM opens and syncs live while Studio Mac stays on its initial dial (retrying == false).
+        var macDials = try #require(endpoints.client(0)).dials.makeAsyncIterator()
+        var vmDials = try #require(endpoints.client(1)).dials.makeAsyncIterator()
+        let macFirstDial = try #require(await macDials.next())
+        let vmDial = try #require(await vmDials.next())
+        let vmSession = FakeSession()
+        defer { vmSession.shutdown() }
+        vmSession.responder = { frame in
+            guard frame["type"]?.stringValue == "call", let id = frame["id"], let host = frame["host"] else { return nil }
+            if frame["call"]?.stringValue == "snapshot" {
+                return ["type": "result", "host": host, "id": id, "result": ["threads": [], "items": [], "queued": [], "alerts": [:]]]
+            }
+            return ["type": "result", "host": host, "id": id, "result": [:]]
+        }
+        vmDial.give(.welcomed(session: vmSession, welcome: IrohWelcome(device: "dev-vm", hostId: vmId, hostName: "Build VM", relays: [], lookup: .none, addrs: uDaemonVm.addrs, wss: nil)))
+        vmSession.deliver(.frame(hostsFrame([(id: vmId, name: "Build VM")])))
+        #expect(await waitFor { model.store.isSynced(host: self.vmId) })
+
+        let offlineHub = HostState(
+            id: macId, name: "Studio Mac", online: false, lastSeen: .distantPast,
+            snapshot: nil, warps: [], questionBatches: false, error: nil, syncGeneration: 0)
+        let syncedVm = try #require(model.store.host(vmId))
+
+        // Initial connect (retrying == false) shows busy "Connecting to Studio Mac…" and .connecting empty state.
+        #expect(model.pairingStatuses[macId]?.state == .connecting)
+        #expect(model.pairingStatuses[macId]?.retrying == false)
+        let freshBanner = SyncBanner(
+            store: model.store, hosts: [offlineHub, syncedVm], pairingStatuses: model.pairingStatuses)
+        #expect(freshBanner.isBusy == true)
+        #expect(freshBanner.syncLabel == "Connecting to Studio Mac…")
+        #expect(
+            ThreadListEmptyState.resolve(
+                hosts: [offlineHub], store: model.store, pairingStatuses: model.pairingStatuses,
+                fallbackHostId: macId, hasPairings: true) == .connecting)
+
+        // Fail Studio Mac's initial dial and wait for automatic backoff to enter its 2nd dial (.connecting):
+        // retrying stays true so SyncBanner calmly reports "Studio Mac offline" with no spinner, and
+        // single-host empty state stays .offline (keeping Retry visible).
+        macFirstDial.fail(.unreachable("laptop lid closed"))
+        let macSecondDial = try #require(await macDials.next())
+        _ = macSecondDial
+        #expect(await waitFor {
+            model.pairingStatuses[self.macId]?.state == .connecting
+                && model.pairingStatuses[self.macId]?.retrying == true
+        })
+        let retryingBanner = SyncBanner(
+            store: model.store, hosts: [offlineHub, syncedVm], pairingStatuses: model.pairingStatuses)
+        #expect(retryingBanner.isBusy == false)
+        #expect(retryingBanner.syncLabel == "Studio Mac offline")
+        #expect(
+            ThreadListEmptyState.resolve(
+                hosts: [offlineHub], store: model.store, pairingStatuses: model.pairingStatuses,
+                fallbackHostId: macId, hasPairings: true) == .offline(retryHostId: macId))
+        #expect(
+            ThreadListEmptyState.resolve(
+                hosts: [], store: model.store, pairingStatuses: model.pairingStatuses,
+                fallbackHostId: macId, hasPairings: true) == .offline(retryHostId: macId))
+
+        // Explicit Retry clears retrying back to false so the user sees immediate Connecting feedback.
+        model.reconnect(hostId: macId)
+        #expect(await waitFor { model.pairingStatuses[self.macId]?.retrying == false })
+        let retryClickBanner = SyncBanner(
+            store: model.store, hosts: [offlineHub, syncedVm], pairingStatuses: model.pairingStatuses)
+        #expect(retryClickBanner.isBusy == true)
+        #expect(retryClickBanner.syncLabel == "Connecting to Studio Mac…")
+    }
+
+    @Test func proxiedHostStaysOfflineDuringHubBackgroundRetriesInsteadOfSpinning() async throws {
+        let endpoints = UnifiedEndpoints()
+        let cache = try tempDir("retrying-proxied-banner")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        let core = PhoneCore(
+            parseLink: { try .v1(PairingLink(parsing: $0)) },
+            newTransportSecret: { endpoints.nextSecret() },
+            makeClient: { _, _, _ in endpoints.makeClient() })
+        // Only Studio Mac is directly paired; Build VM is a proxied host absent from pairingStatuses.
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(key: SoftwareDeviceKey()),
+            pairings: InMemoryDirectPairingStore([
+                DirectPairing(iroh: uDaemonMac, wss: nil, hostId: macId, hostName: "Studio Mac", device: "dev-mac"),
+            ]),
+            transportKeys: InMemoryTransportKeyStore(),
+            removals: InMemoryPendingRemovalStore(),
+            core: core,
+            device: uDeviceInfo,
+            defaults: UserDefaults(suiteName: "ai.river.pilot.unified.retrying-proxied.\(UUID().uuidString)")!,
+            cacheDirectory: cache)
+        model.start()
+        #expect(await waitFor { endpoints.count >= 1 })
+
+        var macDials = try #require(endpoints.client(0)).dials.makeAsyncIterator()
+        let macFirstDial = try #require(await macDials.next())
+        let offlineHub = HostState(
+            id: macId, name: "Studio Mac", online: false, lastSeen: .distantPast,
+            snapshot: nil, warps: [], questionBatches: false, error: nil, syncGeneration: 0)
+        let offlineProxiedVm = HostState(
+            id: vmId, name: "Build VM", online: false, lastSeen: .distantPast,
+            snapshot: nil, warps: [], questionBatches: false, error: nil, syncGeneration: 0)
+
+        // Fail Studio Mac's first dial and wait for background backoff retry to enter .connecting
+        // with retrying == true (and aggregate store.connection == .connecting).
+        macFirstDial.fail(.unreachable("laptop lid closed"))
+        let macSecondDial = try #require(await macDials.next())
+        _ = macSecondDial
+        #expect(await waitFor {
+            model.pairingStatuses[self.macId]?.state == .connecting
+                && model.pairingStatuses[self.macId]?.retrying == true
+                && model.store.connection == .connecting
+        })
+        #expect(model.pairingStatuses[vmId] == nil)
+        #expect(model.store.hostConnections[vmId] == nil)
+
+        let proxiedMultiBanner = SyncBanner(
+            store: model.store, hosts: [offlineHub, offlineProxiedVm], pairingStatuses: model.pairingStatuses)
+        #expect(proxiedMultiBanner.isBusy == false)
+        #expect(proxiedMultiBanner.syncLabel == "Offline")
+        let proxiedSingleBanner = SyncBanner(
+            store: model.store, hosts: [offlineProxiedVm], pairingStatuses: model.pairingStatuses)
+        #expect(proxiedSingleBanner.isBusy == false)
+        #expect(proxiedSingleBanner.syncLabel == "Offline")
+        #expect(
+            ThreadListEmptyState.resolve(
+                hosts: [offlineProxiedVm], store: model.store, pairingStatuses: model.pairingStatuses,
+                fallbackHostId: macId, hasPairings: true) == .offline(retryHostId: vmId))
+        #expect(
+            ThreadListEmptyState.resolve(
+                hosts: [], store: model.store, pairingStatuses: model.pairingStatuses,
+                fallbackHostId: nil, hasPairings: true) == .offline(retryHostId: nil))
+
+        // Explicit Retry on the hub clears retrying so proxied views show Connecting again.
+        model.reconnect(hostId: macId)
+        #expect(await waitFor { model.pairingStatuses[self.macId]?.retrying == false })
+        let retryBanner = SyncBanner(
+            store: model.store, hosts: [offlineProxiedVm], pairingStatuses: model.pairingStatuses)
+        #expect(retryBanner.isBusy == true)
+        #expect(retryBanner.syncLabel == "Connecting…")
+        #expect(
+            ThreadListEmptyState.resolve(
+                hosts: [offlineProxiedVm], store: model.store, pairingStatuses: model.pairingStatuses,
+                fallbackHostId: macId, hasPairings: true) == .connecting)
+    }
 }

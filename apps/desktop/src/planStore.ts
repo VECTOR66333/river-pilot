@@ -1054,14 +1054,21 @@ export function patchBriefSummaries(
   if (changed) publish();
 }
 
-/** Updates the cached artifact immediately once the editor confirms a save. */
+/** Updates the cached artifact immediately once the editor or host confirms a save. */
 export function rememberSavedPlan(plan: Artifact): void {
   indexBriefSearchBody(plan);
-  const open = plans.get(plan.id);
-  if (open && (!open.value || plan.revision >= open.value.revision)) {
+  const existing = plans.get(plan.id);
+  const open = existing ?? entry(plan.id);
+  if (!open.value || plan.revision >= open.value.revision) {
+    if (!existing && !planLoads.has(plan.id) && (summaryRevision(plan.id) ?? 0) <= plan.revision) {
+      open.error = '';
+      open.offline = false;
+      open.stale = false;
+    }
     open.value = plan;
     touchEntry(plan.id, open);
     remember(plan);
+    pruneMemoryCache();
     publish();
   }
 }

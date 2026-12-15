@@ -458,6 +458,7 @@ export function Settings({
   );
   const capabilities = useContext(DaemonCapabilities);
   const isSharedClient = sharedClient ?? Boolean(updates.status?.clientOnly);
+  const [byoProviderIds, setByoProviderIds] = useState<ReadonlySet<string>>(() => new Set());
   const reportOverComposer = useReportOverComposer();
   const openDevServers = useOpenDevServers();
   const suggestNext = suggestMyNextMessage.use();
@@ -578,6 +579,7 @@ export function Settings({
                   <span className="count">{results.pages[id]}</span>
                 ) : id === 'about' &&
                   !updates.status?.renamedInstance &&
+                  !updates.status?.packageManager &&
                   updates.status?.available ? (
                   <span className="settings-nav-dot" aria-label="Update available" />
                 ) : null}
@@ -758,6 +760,30 @@ export function Settings({
                           void set(['layout', 'mirror'], mirror);
                         }}
                       />
+                      {config.sidebar && (
+                        <>
+                          <label
+                            className="check"
+                            data-search="sidebar.foldIdle sidebar collapse hide quiet"
+                          >
+                            <input
+                              type="checkbox"
+                              aria-describedby="sidebar-fold-idle-help"
+                              checked={Boolean(
+                                edits.get('sidebar.foldIdle')?.value ?? config.sidebar.foldIdle,
+                              )}
+                              onChange={(event) => {
+                                void set(['sidebar', 'foldIdle'], event.target.checked);
+                              }}
+                            />
+                            <span>Fold idle threads in the thread list</span>
+                          </label>
+                          <p className="muted" id="sidebar-fold-idle-help">
+                            Hides quiet threads unused for an hour behind an “idle” row once a group
+                            has more than four. Off shows every thread in the list.
+                          </p>
+                        </>
+                      )}
                       {config.titleBar && (
                         <>
                           {check(
@@ -1178,14 +1204,14 @@ export function Settings({
                   title="Active Shares"
                   data-search-also="sharing shared links live sync"
                 >
-                  <ActiveSharesSettings fail={fail} />
+                  <ActiveSharesSettings fail={fail} hiddenProviderIds={byoProviderIds} />
                 </SettingsGroup>
                 {!isSharedClient && (
                   <SettingsGroup
                     title="Custom Share Destinations"
                     data-search-also="custom share destination http byo"
                   >
-                    <ByoShareSettings />
+                    <ByoShareSettings onProviderIdsChange={setByoProviderIds} />
                   </SettingsGroup>
                 )}
               </SettingsPage>
@@ -1204,11 +1230,13 @@ export function Settings({
                     !!updates.status &&
                     !updates.status.development &&
                     !updates.status.renamedInstance &&
+                    !updates.status.packageManager &&
                     !updates.status.clientOnly
                   }
                   renamedInstance={
                     updates.status?.renamedInstance ? updates.status.instanceName : undefined
                   }
+                  packageManager={updates.status?.packageManager}
                   configPath={configPath}
                   archiveDirectory={config.archiveDirectory}
                   shared={<SharedWithProviders />}
@@ -1365,17 +1393,25 @@ export function Settings({
                     <button
                       type="button"
                       className={
-                        !updates.status?.renamedInstance && updates.status?.available
+                        !updates.status?.renamedInstance &&
+                        !updates.status?.packageManager &&
+                        updates.status?.available
                           ? 'primary'
                           : undefined
                       }
-                      disabled={updates.phase === 'installing' || !!updates.status?.renamedInstance}
+                      disabled={
+                        updates.phase === 'installing' ||
+                        !!updates.status?.renamedInstance ||
+                        !!updates.status?.packageManager
+                      }
                       onClick={() => {
                         if (updates.status?.available) updates.setOpen(true);
                         else void updates.check();
                       }}
                     >
-                      {!updates.status?.renamedInstance && updates.status?.available
+                      {!updates.status?.renamedInstance &&
+                      !updates.status?.packageManager &&
+                      updates.status?.available
                         ? 'Update available'
                         : 'Check for updates'}
                     </button>
@@ -1386,6 +1422,12 @@ export function Settings({
                       {updates.status.instanceName ?? 'River Pilot'}”) with isolated settings, data,
                       and daemon. Automatic and in-app updates are disabled so this copy cannot
                       overwrite the main River Pilot installation.
+                    </p>
+                  )}
+                  {!updates.status?.renamedInstance && updates.status?.packageManager && (
+                    <p className="muted">
+                      Managed by system package manager ({updates.status.packageManager}). Upgrade
+                      River Pilot using your system package manager.
                     </p>
                   )}
                   {getFrontendExtensions().flatMap((ext) =>

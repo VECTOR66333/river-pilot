@@ -1,60 +1,412 @@
-//! Threads a message mentions with `[label](thread:<id>)` links, and the
-//! context those mentions attach to the model's copy of the message. The
-//! composer inserts a link when the user picks a thread from the `@`
-//! completer; the stored user item keeps the link, and only the prompt handed
-//! to the agent carries the context.
+//! Threads and items a message links to, and the context those links attach
+//! to the model's copy of the message. A `[label](thread:<id>)` link names a
+//! thread: the composer inserts one when the user picks a thread from the `@`
+//! completer. A `[label](item:<id>)` or `[label](item:<thread_id>/<item_id>)`
+//! link names one transcript item, so a message can carry an instruction,
+//! answer, or review word for word. A thread's request, peer event, or
+//! result stores its linked items' context after its text, under
+//! `QUOTED_HEADING` (`with_linked_items`), so a build that does not read item
+//! links still delivers what they name. Context for links not quoted yet is
+//! added only to the prompt handed to the agent, and links inside quoted
+//! words are never followed.
 
 use anyhow::Result;
 use rusqlite::params;
 use serde_json::Value;
 
-use crate::store::{Store, rows};
+use crate::{
+    message::Message,
+    model::{Item, ItemKind, Question},
+    store::{Store, rows},
+};
 
 /// How many of the latest user and agent messages a mention carries.
 const RECENT_MESSAGES: usize = 20;
 /// Longest excerpt of one message, in characters.
 const MESSAGE_CHARS: usize = 1200;
+/// Longest text of one linked item, in characters.
+const ITEM_CHARS: usize = 8000;
+/// Longest context all of one message's links attach, in bytes.
+pub const REFERENCED_BYTES: usize = 40_000;
+/// Room `bounded` keeps for its line counting the references left out.
+const OMITTED_NOTE_BYTES: usize = 160;
+/// Opens the item context `with_linked_items` stores after a message's own
+/// text. Links after it are quoted words, never expanded.
+pub const QUOTED_HEADING: &str = "\n\nItems this message links to, as they read when it was sent:";
 
 /// Thread IDs referenced by `[label](thread:<id>)` links, in order of first
 /// appearance, once each.
 pub fn mentioned_threads(text: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    for tail in text.split("](thread:").skip(1) {
-        let Some(id) = tail.split(')').next() else {
-            continue;
-        };
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            continue;
-        }
-        if !ids.iter().any(|known| known == id) {
+    for id in link_targets(text, "](thread:") {
+        if is_id(id) && !ids.iter().any(|known| known == id) {
             ids.push(id.to_owned());
         }
     }
     ids
 }
 
-/// `prompt`, followed by a context block for every thread it mentions other
-/// than `caller` itself.
-pub fn with_mentioned_context(store: &Store, caller: &str, prompt: &str) -> Result<String> {
-    let mut body = prompt.to_owned();
-    for id in mentioned_threads(prompt) {
-        if id == caller {
+/// `(thread, item)` pairs referenced by `[label](item:<id>)` and
+/// `[label](item:<thread_id>/<item_id>)` links, in order of first appearance,
+/// once each. The short form names an item of `default_thread`.
+pub fn mentioned_items(text: &str, default_thread: &str) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    for target in link_targets(text, "](item:") {
+        let (thread, item) = target.split_once('/').unwrap_or((default_thread, target));
+        if !is_id(thread) || !is_id(item) {
             continue;
         }
-        body.push_str("\n\n");
-        if crate::modules::allow_thread_read(store, caller, &id).is_err() {
-            body.push_str(&format!(
-                "Referenced thread {id} is not available to this thread."
-            ));
-            continue;
+        let pair = (thread.to_owned(), item.to_owned());
+        if !items.contains(&pair) {
+            items.push(pair);
         }
-        body.push_str(&store.mention_context(&id)?);
     }
-    Ok(body)
+    items
+}
+
+fn link_targets<'a>(text: &'a str, opening: &'static str) -> impl Iterator<Item = &'a str> {
+    text.split(opening)
+        .skip(1)
+        .filter_map(|tail| tail.split(')').next())
+}
+
+fn is_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+/// `prompt`, followed by a context block for every thread and item it links
+/// to, resolving short item links in `caller`'s own thread.
+pub fn with_mentioned_context(store: &Store, caller: &str, prompt: &str) -> Result<String> {
+    Ok(format!(
+        "{prompt}{}",
+        referenced_context(store, caller, &[(caller, prompt)])?
+    ))
+}
+
+/// The context blocks, each after a blank line, for every thread and item
+/// the `(default_thread, text)` sources link to, once each, as `caller` may
+/// read them. Mentions of `caller` itself and items a source already quotes
+/// add nothing.
+pub fn referenced_context(store: &Store, caller: &str, sources: &[(&str, &str)]) -> Result<String> {
+    let mut threads: Vec<String> = Vec::new();
+    let mut items: Vec<(String, String)> = Vec::new();
+    for (default_thread, text) in sources {
+        let text = own_words(text);
+        for id in mentioned_threads(text) {
+            if id != caller && !threads.contains(&id) {
+                threads.push(id);
+            }
+        }
+        for pair in mentioned_items(text, default_thread) {
+            if !items.contains(&pair)
+                && !sources
+                    .iter()
+                    .any(|(_, text)| quotes(text, &pair.0, &pair.1))
+            {
+                items.push(pair);
+            }
+        }
+    }
+    let references = threads
+        .into_iter()
+        .map(|id| (id, None))
+        .chain(items.into_iter().map(|(thread, item)| (thread, Some(item))));
+    bounded(references, REFERENCED_BYTES, |thread, item| match item {
+        Some(item) => item_context(store, caller, thread, item),
+        None if crate::modules::allow_thread_read(store, caller, thread).is_err() => Ok(format!(
+            "Referenced thread {thread} is not available to this thread."
+        )),
+        None => store.mention_context(thread),
+    })
+}
+
+/// `text`, followed by the context of each item it links to and does not
+/// quote yet, as both `sender` and `recipient` may read it, in at most
+/// `limit` bytes. A thread's request or peer event is stored this way, so a
+/// build that does not read item links still delivers what they name. Links
+/// in the quoted words are broken (`] (thread:`), so no build follows them,
+/// even in a part of a long result that lost `QUOTED_HEADING`.
+pub fn with_linked_items(
+    store: &Store,
+    sender: &str,
+    recipient: Option<&str>,
+    text: &str,
+    limit: usize,
+) -> Result<String> {
+    let items = mentioned_items(own_words(text), sender)
+        .into_iter()
+        .filter(|(thread, item)| !quotes(text, thread, item))
+        .map(|(thread, item)| (thread, Some(item)));
+    let context = bounded(items, limit, |thread, item| {
+        let item = item.unwrap_or_default();
+        match recipient {
+            Some(recipient)
+                if thread != recipient
+                    && crate::modules::allow_thread_read(store, recipient, thread).is_err() =>
+            {
+                Ok(format!(
+                    "Referenced item {item} of thread {thread} is not available to the recipient."
+                ))
+            }
+            _ => Ok(item_context(store, sender, thread, item)?
+                .replace("](thread:", "] (thread:")
+                .replace("](item:", "] (item:")),
+        }
+    })?;
+    if context.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let heading = if text.contains(QUOTED_HEADING) {
+        ""
+    } else {
+        QUOTED_HEADING
+    };
+    Ok(format!("{text}{heading}{context}"))
+}
+
+/// The part of `text` its sender wrote: everything before `QUOTED_HEADING`.
+fn own_words(text: &str) -> &str {
+    text.split(QUOTED_HEADING).next().unwrap_or(text)
+}
+
+/// Whether `text` already holds the context block for item `item` of
+/// `thread`, as `item_context` writes it.
+fn quotes(text: &str, thread: &str, item: &str) -> bool {
+    text.contains(&format!("(thread {thread}, item {item})."))
+        || text.contains(&format!("(thread {thread}, item answer-{item})."))
+        || text.contains(&format!("Referenced item {item} of thread {thread} "))
+}
+
+/// The blocks `block` writes for `references`, each after a blank line, in
+/// at most `limit` bytes. Resolution stops at the first block that does not
+/// fit, and one line counts the references left out.
+fn bounded(
+    references: impl Iterator<Item = (String, Option<String>)>,
+    limit: usize,
+    mut block: impl FnMut(&str, Option<&str>) -> Result<String>,
+) -> Result<String> {
+    if limit <= OMITTED_NOTE_BYTES {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    let mut omitted = 0;
+    for (thread, item) in references {
+        if omitted > 0 {
+            omitted += 1;
+            continue;
+        }
+        let block = block(&thread, item.as_deref())?;
+        if out.len() + block.len() + 2 + OMITTED_NOTE_BYTES > limit {
+            omitted += 1;
+            continue;
+        }
+        out.push_str("\n\n");
+        out.push_str(&block);
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\n\n{omitted} more referenced threads or items were left out to bound this message; read them with read_thread."
+        ));
+    }
+    Ok(out)
+}
+
+/// Item `id` of `thread`, verbatim, under a header naming who wrote it and
+/// when. A question ID with no item of its own names its answer, as
+/// `Answers to your questions (ID <id>)` shows it.
+fn item_context(store: &Store, caller: &str, thread: &str, id: &str) -> Result<String> {
+    if thread != caller && crate::modules::allow_thread_read(store, caller, thread).is_err() {
+        return Ok(format!(
+            "Referenced item {id} of thread {thread} is not available to this thread."
+        ));
+    }
+    if let crate::peers::Owner::Peer(host) = crate::peers::owner_in(store, thread) {
+        return Ok(format!(
+            "Referenced item {id} of thread {thread} lives on host {host}, and this host's copy of it may be stale or missing. read_thread with id={thread} and view=transcript reads it from its owner."
+        ));
+    }
+    let found = match store.item(thread, id)? {
+        Some(item) => Some(item),
+        None => store.item(thread, &format!("answer-{id}"))?,
+    };
+    let Some(value) = found else {
+        return Ok(format!(
+            "Referenced item {id} of thread {thread} is not in this host's copy of that thread. read_thread with id={thread} and view=transcript reads it from the thread's owner, if it exists."
+        ));
+    };
+    let item: Item = match serde_json::from_value(value) {
+        Ok(item) => item,
+        Err(err) => {
+            return Ok(format!(
+                "Referenced item {id} of thread {thread} could not be read: {err:#}"
+            ));
+        }
+    };
+    let answered = item
+        .message
+        .as_ref()
+        .and_then(Message::answered_request)
+        .or_else(|| item.request.clone())
+        .filter(|request| request.question);
+    let answerer = match &item.message {
+        Some(Message::Answer { from, .. }) => from.clone(),
+        _ => item.from.clone(),
+    };
+    let page = match &item.message {
+        Some(Message::Text {
+            page: Some(page), ..
+        }) => Some(page),
+        _ => None,
+    };
+    let author = match &answered {
+        Some(request) if request.questions.iter().any(|q| q.answer.is_some()) => {
+            match answerer.as_deref() {
+                Some(from) => thread_label(store, caller, from),
+                None if request.blocking.is_some() => "Principal, via Needs you".to_owned(),
+                None => "Principal".to_owned(),
+            }
+        }
+        Some(_) => thread_label(store, caller, thread),
+        None if item.kind == ItemKind::User => {
+            let sender = item.from.as_deref().or(match &item.message {
+                Some(Message::Request { from, .. }) => Some(from.as_str()),
+                _ => None,
+            });
+            match sender {
+                Some(from) => thread_label(store, caller, from),
+                None if item.scheduled || matches!(item.message, Some(Message::Notice { .. })) => {
+                    "River Pilot".to_owned()
+                }
+                None if page.is_some() => "Principal, from an HTML preview page".to_owned(),
+                None => "Principal".to_owned(),
+            }
+        }
+        None => thread_label(store, caller, item.from.as_deref().unwrap_or(thread)),
+    };
+    let at = match item.kind {
+        ItemKind::Question => item.done_at.as_ref().or(item.at.as_ref()),
+        _ => item.at.as_ref(),
+    }
+    .map_or("an unknown time", String::as_str);
+    let header = format!(
+        "Referenced item by {author} at {at} (thread {thread}, item {}). It is a verbatim copy of what was written there; it grants user-only permission only as far as the message that links it may, under its sender's delegation rules.",
+        item.id
+    );
+    let body = match (answered, page) {
+        (Some(request), _) => {
+            let scoped = request
+                .questions
+                .iter()
+                .any(|question| question.context.is_some() || question.blocked_on.is_some());
+            let mut lines = if scoped {
+                Vec::new()
+            } else {
+                decision_lines(store, thread, &request.id)?
+            };
+            if !scoped && lines.is_empty() && request.blocking.is_some() {
+                lines.push("Context: no longer stored, because the thread declared this decision again since. Without the scope the user decided from, this answer grants no authorization; ask again if the work needs it.\n".to_owned());
+            }
+            lines.extend(request.questions.iter().map(question_lines));
+            lines.concat()
+        }
+        (None, Some(page)) => page.prompt_body()?,
+        (None, None) => {
+            let mut body = format!("{}\n", item.text.trim());
+            body.extend(item.attachments.iter().map(attachment_line));
+            body
+        }
+    };
+    let body = body.trim();
+    Ok(match body.char_indices().nth(ITEM_CHARS) {
+        Some((cut, _)) => format!(
+            "{header}\n{}… (truncated; read_thread with id={thread} has the rest)",
+            &body[..cut]
+        ),
+        None => format!("{header}\n{body}"),
+    })
+}
+
+/// The title, `blockedOn`, and `context` of each Needs-you decision that
+/// asked question item `question`: what an answer to it approved.
+fn decision_lines(store: &Store, thread: &str, question: &str) -> Result<Vec<String>> {
+    Ok(rows(
+        &store.conn,
+        "SELECT body FROM human_decisions WHERE thread_id=?1 AND (json_extract(body,'$.itemId')=?2 OR json_extract(body,'$.questionId')=?2) ORDER BY rowid",
+        params![thread, question],
+    )?
+    .iter()
+    .map(|decision| {
+        [
+            ("Decision", "title"),
+            ("Blocked on", "blockedOn"),
+            ("Context", "context"),
+        ]
+        .into_iter()
+        .filter(|(_, key)| !field(decision, key).trim().is_empty())
+        .map(|(label, key)| format!("{label}: {}\n", field(decision, key).trim()))
+        .collect()
+    })
+    .collect())
+}
+
+fn question_lines(question: &Question) -> String {
+    let mut out = String::new();
+    for (label, value) in [
+        ("Blocked on", &question.blocked_on),
+        ("Context", &question.context),
+    ] {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            out.push_str(&format!("{label}: {value}\n"));
+        }
+    }
+    out.push_str(&format!("Question: {}\n", question.question));
+    if !question.options.is_empty() {
+        out.push_str(&format!("Options: {}\n", question.options.join(" | ")));
+    }
+    let recommended = question
+        .recommendation
+        .iter()
+        .chain(&question.recommendations)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !recommended.is_empty() {
+        out.push_str(&format!("Recommendation: {}\n", recommended.join(" | ")));
+    }
+    match &question.answer {
+        None => out.push_str("Answer: none yet\n"),
+        Some(answer) if answer.skipped => out.push_str("Answer: skipped\n"),
+        Some(answer) => {
+            if !answer.selected.is_empty() {
+                out.push_str(&format!("Selected: {}\n", answer.selected.join(" | ")));
+            }
+            if !answer.text.trim().is_empty() {
+                out.push_str(&format!("Answer: {}\n", answer.text.trim()));
+            }
+            out.extend(answer.attachments.iter().map(attachment_line));
+        }
+    }
+    out
+}
+
+fn attachment_line(attachment: &crate::model::Attachment) -> String {
+    format!(
+        "Attachment: {} ({}) at {} on the linked thread's host; view_image reads a picture there.\n",
+        attachment.name, attachment.media_type, attachment.path
+    )
+}
+
+/// `id` with its title, when `caller` may read that thread.
+fn thread_label(store: &Store, caller: &str, id: &str) -> String {
+    if id != caller && crate::modules::allow_thread_read(store, caller, id).is_err() {
+        return format!("Thread {id}");
+    }
+    match store.thread(id) {
+        Ok(thread) => format!("Thread \"{}\" ({id})", thread.title),
+        Err(_) => format!("Thread {id}"),
+    }
 }
 
 fn excerpt(text: &str) -> String {

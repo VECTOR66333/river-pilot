@@ -29,6 +29,10 @@ const TEAM: Option<&str> = option_env!("RIVER_PILOT_APPLE_TEAM_ID");
 /// What a Linux bundle records about itself, as `Info.plist` does in a
 /// macOS one, under the same keys.
 pub const LINUX_INFO: &str = "bundle.json";
+/// Bundle metadata key naming the system package manager (for example `"deb"`
+/// or `"rpm"`) that owns this installation. When set, the in-app updater and
+/// `river-pilot-installer` leave the bundle alone so `dpkg`/`rpm` owns upgrades.
+pub const PACKAGE_MANAGER_KEY: &str = "RiverPilotPackageManager";
 
 /// The bundle's window executable: `Contents/MacOS/river-pilot` in a macOS
 /// `.app`, `river-pilot.exe` on Windows, or `river-pilot` at the top of a
@@ -534,6 +538,17 @@ pub fn foreign(app: &Path) -> Option<String> {
 /// The bundle's build, or `None` when nothing readable is there.
 pub fn installed(app: &Path) -> Option<BuildId> {
     build(app).ok()
+}
+
+/// The system package manager that owns `bundle` (for example `"deb"` or
+/// `"rpm"`), read from `RiverPilotPackageManager` in `bundle.json` (or
+/// `Info.plist` on macOS). `None` for self-updating tarball/DMG/NSIS installs.
+pub fn package_manager(bundle: &Path) -> Option<String> {
+    info_string(bundle, PACKAGE_MANAGER_KEY)
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 /// A string the bundle records about itself under `key`: from
@@ -1734,5 +1749,42 @@ mod tests {
             "foreign data",
             "foreign staging directory must never be deleted"
         );
+    }
+
+    #[test]
+    fn package_manager_reads_marker_and_ignores_missing_or_blank() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("river-pilot");
+        if cfg!(target_os = "macos") {
+            fs_err::create_dir_all(bundle.join("Contents")).unwrap();
+            assert_eq!(package_manager(&bundle), None);
+            fs_err::write(
+                bundle.join("Contents/Info.plist"),
+                "<dict>\n\t<key>RiverPilotPackageManager</key>\n\t<string>   </string>\n</dict>",
+            )
+            .unwrap();
+            assert_eq!(package_manager(&bundle), None);
+            fs_err::write(
+                bundle.join("Contents/Info.plist"),
+                "<dict>\n\t<key>RiverPilotPackageManager</key>\n\t<string>deb</string>\n</dict>",
+            )
+            .unwrap();
+            assert_eq!(package_manager(&bundle).as_deref(), Some("deb"));
+        } else {
+            fs_err::create_dir_all(&bundle).unwrap();
+            assert_eq!(package_manager(&bundle), None);
+            fs_err::write(
+                bundle.join(LINUX_INFO),
+                r#"{"CFBundleIdentifier":"ai.river.pilot","RiverPilotPackageManager":"   "}"#,
+            )
+            .unwrap();
+            assert_eq!(package_manager(&bundle), None);
+            fs_err::write(
+                bundle.join(LINUX_INFO),
+                r#"{"CFBundleIdentifier":"ai.river.pilot","RiverPilotPackageManager":"rpm"}"#,
+            )
+            .unwrap();
+            assert_eq!(package_manager(&bundle).as_deref(), Some("rpm"));
+        }
     }
 }

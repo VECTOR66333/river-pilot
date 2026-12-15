@@ -148,6 +148,26 @@ internal sealed interface ThreadListEmptyState {
     data object Empty : ThreadListEmptyState
 }
 
+/**
+ * Whether `hostId`'s `Connecting` state comes solely from automatic background retries rather than
+ * an initial connect or an explicit user/foreground reconnect. Proxied computers have no direct
+ * slot entry, so once their hub drops from `hostConnections` they fall back to the aggregate
+ * connection and inherit retrying from the active pairing slots.
+ */
+private fun isBackgroundRetrying(
+    hostId: String?,
+    hostConnections: Map<String, ConnectionState>,
+    pairingStatuses: Map<String, PairingConnectionStatus>,
+): Boolean {
+    hostId?.let { id ->
+        pairingStatuses[id]?.let { return it.retrying }
+        if (hostConnections[id] != null) return false
+    }
+    val connecting = pairingStatuses.values.filter { it.state == ConnectionState.Connecting }
+    return if (connecting.isNotEmpty()) connecting.all { it.retrying }
+    else pairingStatuses.isNotEmpty() && pairingStatuses.values.all { it.retrying }
+}
+
 /** Never claims "No threads" while the host has no snapshot and is connecting, syncing, or offline. */
 internal fun resolveThreadListEmptyState(
     hosts: List<HostState>,
@@ -161,14 +181,15 @@ internal fun resolveThreadListEmptyState(
         val state =
             fallbackHostId?.let { effectiveHostConnection(it, connection, hostConnections, pairingStatuses) }
                 ?: connection
+        val retrying = isBackgroundRetrying(fallbackHostId, hostConnections, pairingStatuses)
         return when {
-            state == ConnectionState.Connecting -> ThreadListEmptyState.Connecting
+            state == ConnectionState.Connecting && !retrying -> ThreadListEmptyState.Connecting
             hasPairings || state is ConnectionState.Offline -> ThreadListEmptyState.Offline(fallbackHostId)
             else -> ThreadListEmptyState.Empty
         }
     }
     if (hosts.any { isHostSyncing(it, connection, hostConnections, pairingStatuses) }) return ThreadListEmptyState.Syncing
-    if (hosts.any { it.snapshot == null && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting }) {
+    if (hosts.any { it.snapshot == null && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting && !isBackgroundRetrying(it.id, hostConnections, pairingStatuses) }) {
         return ThreadListEmptyState.Connecting
     }
     val anySnapshot = hosts.any { it.snapshot != null && it.error == null }
@@ -198,7 +219,7 @@ internal fun resolveSyncBannerState(
     val multi = hosts.size > 1
     val syncing = hosts.filter { isHostSyncing(it, connection, hostConnections, pairingStatuses) }
     if (syncing.isNotEmpty()) return if (!multi) SyncBannerState.Syncing else SyncBannerState.HostStatus(SyncBannerState.Kind.Syncing, cleanHostDisplayName(syncing.singleOrNull()?.name), syncing.size)
-    val connecting = hosts.filter { !it.online && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting }
+    val connecting = hosts.filter { !it.online && it.error == null && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting && !isBackgroundRetrying(it.id, hostConnections, pairingStatuses) }
     if (connecting.isNotEmpty()) return if (!multi) SyncBannerState.Connecting else SyncBannerState.HostStatus(SyncBannerState.Kind.Connecting, cleanHostDisplayName(connecting.singleOrNull()?.name), connecting.size)
     val errored = hosts.filter { it.error != null }
     if (errored.isNotEmpty()) return if (!multi) SyncBannerState.SyncError(errored[0].id) else SyncBannerState.SyncError(errored.singleOrNull()?.id, cleanHostDisplayName(errored.singleOrNull()?.name), errored.size)
@@ -295,9 +316,10 @@ fun ThreadListScreen(
     var confirmingMove by remember(selected, placement) { mutableStateOf<Pair<String, PlacementConfirmation>?>(null) }
     val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
     var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
-    val folds = remember(sections, needsOnly, expandedVersion) {
+    val foldIdle = model.foldIdleThreads
+    val folds = remember(sections, needsOnly, foldIdle, expandedVersion) {
         val now = Instant.now()
-        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, needsOnly) }
+        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, needsOnly, foldIdle) }
     }
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
@@ -413,7 +435,10 @@ fun ThreadListScreen(
                     }
                     if (fold.quiet > 0) item(key = "fold/${section.id}") {
                         SectionSurface(section.color, first = false, last = true) {
-                            TextButton(onClick = { expanded[section.id] = expanded[section.id] != true; expandedVersion++ }) {
+                            TextButton(
+                                onClick = { expanded[section.id] = expanded[section.id] != true; expandedVersion++ },
+                                modifier = Modifier.testTag("fold-quiet-${section.id}"),
+                            ) {
                                 Text(if (expanded[section.id] == true) "Hide quiet threads" else "Show ${fold.quiet} quiet families")
                             }
                         }

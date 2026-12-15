@@ -85,11 +85,28 @@ linux_installer_aarch64="$out/river-pilot-installer-linux-aarch64"
 linux_installer_x86_64="$out/river-pilot-installer-linux-x86_64"
 checksums="$out/SHA256SUMS"
 # The Linux desktop bundles the Linux desktop builds produced, when they did;
-# without one, Linux desktops stay on the build they have.
+# without one, Linux desktops stay on the build they have. When .deb or .rpm
+# packages are present for an architecture, both must be present alongside its
+# desktop tarball so releases never publish a partial Linux package set.
 desktop_archives=()
+linux_packages=()
 for arch in aarch64 x86_64; do
+  has_deb=false
+  has_rpm=false
+  [ -f "${LINUX_ASSETS:-}/River-Pilot-linux-$arch.deb" ] && has_deb=true
+  [ -f "${LINUX_ASSETS:-}/River-Pilot-linux-$arch.rpm" ] && has_rpm=true
   if [ -f "${LINUX_ASSETS:-}/River-Pilot-linux-desktop-$arch.tar.gz" ]; then
     desktop_archives+=("$out/River-Pilot-linux-desktop-$arch.tar.gz")
+    if [ "$has_deb" = true ] || [ "$has_rpm" = true ]; then
+      if [ "$has_deb" != true ] || [ "$has_rpm" != true ]; then
+        echo "Incomplete Linux packages for $arch in ${LINUX_ASSETS}: both River-Pilot-linux-$arch.deb and River-Pilot-linux-$arch.rpm are required" >&2
+        exit 1
+      fi
+      linux_packages+=("$out/River-Pilot-linux-$arch.deb" "$out/River-Pilot-linux-$arch.rpm")
+    fi
+  elif [ "$has_deb" = true ] || [ "$has_rpm" = true ]; then
+    echo "Linux packages for $arch require River-Pilot-linux-desktop-$arch.tar.gz alongside them" >&2
+    exit 1
   else
     echo "No Linux desktop $arch bundle; this build does not update Linux desktops on $arch" >&2
   fi
@@ -1012,6 +1029,7 @@ checksum_names() {
     "$linux_installer_aarch64" \
     "$linux_installer_x86_64" \
     ${desktop_archives[@]+"${desktop_archives[@]}"} \
+    ${linux_packages[@]+"${linux_packages[@]}"} \
     ${windows_downloads[@]+"${windows_downloads[@]}"} \
     "$out/latest.json"; do
     if [ -f "$candidate" ]; then
@@ -1068,7 +1086,10 @@ if [ "$mode" = validate ]; then
     copy_linux_asset "$asset"
     sign_update "$asset"
   done
-  for asset in ${desktop_archives[@]+"${desktop_archives[@]}"} ${windows_downloads[@]+"${windows_downloads[@]}"}; do
+  for asset in \
+    ${desktop_archives[@]+"${desktop_archives[@]}"} \
+    ${linux_packages[@]+"${linux_packages[@]}"} \
+    ${windows_downloads[@]+"${windows_downloads[@]}"}; do
     copy_desktop_asset "$asset"
     sign_update "$asset"
   done
@@ -1162,6 +1183,10 @@ if jq -e '.assets[] | select(.name == "latest.json" and .state == "uploaded")' "
   while IFS= read -r name; do
     windows_downloads+=("$out/$name")
   done < <(jq -r '.assets[] | select(.state == "uploaded") | .name | select(test("^River-Pilot-windows-[a-z0-9_]+(-setup\\.exe|\\.msi|\\.zip)$"))' "$out/release.json")
+  linux_packages=()
+  while IFS= read -r name; do
+    linux_packages+=("$out/$name")
+  done < <(jq -r '.assets[] | select(.state == "uploaded") | .name | select(test("^River-Pilot-linux-(aarch64|x86_64)\\.(deb|rpm)$"))' "$out/release.json")
 else
   while IFS= read -r name; do
     case " ${desktop_archives[*]+"${desktop_archives[*]}"} " in *"/$name "*) ;; *) desktop_archives+=("$out/$name") ;; esac
@@ -1169,7 +1194,29 @@ else
   while IFS= read -r name; do
     case " ${windows_downloads[*]+"${windows_downloads[*]}"} " in *"/$name "*) ;; *) windows_downloads+=("$out/$name") ;; esac
   done < <(jq -r '.assets[] | select(.state == "uploaded") | .name | select(test("^River-Pilot-windows-[a-z0-9_]+(-setup\\.exe|\\.msi|\\.zip)$"))' "$out/release.json")
+  while IFS= read -r name; do
+    case " ${linux_packages[*]+"${linux_packages[*]}"} " in *"/$name "*) ;; *) linux_packages+=("$out/$name") ;; esac
+  done < <(jq -r '.assets[] | select(.state == "uploaded") | .name | select(test("^River-Pilot-linux-(aarch64|x86_64)\\.(deb|rpm)$"))' "$out/release.json")
 fi
+
+# Whenever a Linux package (.deb or .rpm) is part of this release (fresh or
+# recovered from an interrupted draft), require both companion formats for that
+# architecture so retries never publish an incomplete pair.
+for file in ${linux_packages[@]+"${linux_packages[@]}"}; do
+  base=$(basename "$file")
+  case "$base" in
+    River-Pilot-linux-*.deb|River-Pilot-linux-*.rpm)
+      pkg_prefix="${base%.*}"
+      for pkg_ext in .deb .rpm; do
+        pkg_name="${pkg_prefix}${pkg_ext}"
+        case " ${linux_packages[*]+"${linux_packages[*]}"} " in
+          *"/$pkg_name "*) ;;
+          *) linux_packages+=("$out/$pkg_name") ;;
+        esac
+      done
+      ;;
+  esac
+done
 
 # Whenever a Windows updater archive is part of this release (fresh or recovered
 # from an interrupted draft), require all three companion installers so retries
@@ -1197,7 +1244,10 @@ assets=(
   river-pilot-installer-linux-aarch64
   river-pilot-installer-linux-x86_64
 )
-for file in ${desktop_archives[@]+"${desktop_archives[@]}"} ${windows_downloads[@]+"${windows_downloads[@]}"}; do
+for file in \
+  ${desktop_archives[@]+"${desktop_archives[@]}"} \
+  ${linux_packages[@]+"${linux_packages[@]}"} \
+  ${windows_downloads[@]+"${windows_downloads[@]}"}; do
   assets+=("$(basename "$file")")
 done
 for asset in "${assets[@]}" "${assets[@]/%/.sig}" latest.json; do
@@ -1244,7 +1294,10 @@ publish_signed "$daemon_archive_aarch64" copy_linux_asset
 publish_signed "$daemon_archive_x86_64" copy_linux_asset
 publish_signed "$linux_installer_aarch64" copy_linux_asset
 publish_signed "$linux_installer_x86_64" copy_linux_asset
-for file in ${desktop_archives[@]+"${desktop_archives[@]}"} ${windows_downloads[@]+"${windows_downloads[@]}"}; do
+for file in \
+  ${desktop_archives[@]+"${desktop_archives[@]}"} \
+  ${linux_packages[@]+"${linux_packages[@]}"} \
+  ${windows_downloads[@]+"${windows_downloads[@]}"}; do
   publish_signed "$file" copy_desktop_asset
 done
 refresh_release

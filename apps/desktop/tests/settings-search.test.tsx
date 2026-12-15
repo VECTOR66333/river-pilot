@@ -300,6 +300,8 @@ it('finds controls by the config keys they save', async () => {
   for (const [query, label] of [
     ['defaultWorkspace', 'Default working folder'],
     ['worktrees.branchPrefix', 'Branch prefix for new worktrees'],
+    ['sidebar.foldIdle', 'Fold idle threads in the thread list'],
+    ['collapse idle', 'Fold idle threads in the thread list'],
   ]) {
     await search(query);
     expect(shown()).toEqual([label]);

@@ -87,6 +87,7 @@ fn event(from: &str) -> PeerEvent {
         part: None,
         parts: None,
         delegate: false,
+        review: false,
         pr_status: None,
     }
 }

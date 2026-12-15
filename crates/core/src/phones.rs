@@ -194,7 +194,7 @@ pub(crate) fn wanted(
     let address = phones.address.trim();
     let allowed = match connections {
         None => true,
-        Some(connections) => moved && connections.phones,
+        Some(connections) => moved && connections.phones_enabled(),
     };
     (allowed && phones.enabled && !address.is_empty() && phones.port != 0).then(|| Listen {
         address: address.to_owned(),
@@ -253,7 +253,9 @@ pub fn configure(core: &Core) {
     }
     #[cfg(not(test))]
     core.runtime().clone().spawn(after_settings(core.clone()));
-    let phones_on = connections.as_ref().is_some_and(|c| c.phones);
+    let phones_on = connections
+        .as_ref()
+        .is_some_and(Connections::phones_enabled);
     let ssh_inbound = !iroh_hosts.allow.is_empty();
     let ssh_outbound =
         !shared_daemon && (!iroh_hosts.dial.is_empty() || crate::phone_endpoint::has_probe_lease());
@@ -539,7 +541,7 @@ pub(crate) async fn write_move(core: &Core, address: &str, listen: Listen_) -> R
                     return Ok(None);
                 }
                 let moved = Connections {
-                    phones: moved_on(phones),
+                    phones: Some(moved_on(phones)),
                     relays: Relays::Public,
                     lookup: Some(Lookup::Public),
                     listen,
@@ -768,7 +770,7 @@ async fn provision(core: &Core, why: Provide) -> Result<Option<WssDetails>> {
         .await
         .context("joining the phone TLS key")??;
     let provided = crate::config::Phones {
-        enabled: connections.phones,
+        enabled: connections.phones_enabled(),
         address: address.clone(),
         port: connections.port,
     };
@@ -1300,9 +1302,26 @@ pub fn phones(core: &Core) -> Result<Vec<Phone>> {
 pub fn status(core: &Core) -> Result<Value> {
     let (setting, connections, moving) = {
         let config = core.state.config.lock();
+        let connections = match (&config.connections, &config.phones_moving) {
+            (Some(c), _) => Some(Connections {
+                phones: Some(c.phones_enabled()),
+                ..c.clone()
+            }),
+            // Keep `connections` null while a legacy `phones.toml` move is
+            // still pending so CLI/UI migration guards wait for the move. On a
+            // fresh install with no pending move, report effective defaults
+            // (`phones: false`) so older CLIs' `phones disable` (which skips
+            // writing when `status["connections"]` is null) still persist
+            // explicit `phones = false`.
+            (None, Some(_)) => None,
+            (None, None) => Some(Connections {
+                phones: Some(false),
+                ..Connections::default()
+            }),
+        };
         (
             config.phones.clone(),
-            config.connections.clone(),
+            connections,
             config.phones_moving.clone(),
         )
     };
@@ -1609,23 +1628,22 @@ pub(crate) async fn lock_fallback_for_test() -> tokio::sync::MutexGuard<'static,
     FALLBACK_LOCK.lock().await
 }
 
-pub(crate) fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> Result<Value> {
-    let ready = crate::phone_endpoint::ready_for_pairing();
-    pair_for_peer_with(core, &CONTROL.offers, ready, from, public_key)
-}
-
-pub(crate) fn pair_for_peer_with(
+fn validate_peer_offer(
     core: &Core,
-    offers: &Offers,
-    ready: Option<(String, crate::phone_iroh::Reach)>,
     from: &str,
     public_key: &str,
-) -> Result<Value> {
-    let (shared, phones_on) = {
+) -> Result<(
+    String,
+    crate::phone_pairing::ValidatedP256Key,
+    String,
+    Option<bool>,
+)> {
+    refuse_while_closed(core)?;
+    let (shared, phones_setting) = {
         let cfg = core.state.config.lock();
         (
             cfg.shared_daemon.enabled,
-            cfg.connections.as_ref().is_some_and(|c| c.phones),
+            cfg.connections.as_ref().and_then(|c| c.phones),
         )
     };
     anyhow::ensure!(
@@ -1664,14 +1682,26 @@ pub(crate) fn pair_for_peer_with(
         }
     }
     anyhow::ensure!(
-        phones_on,
+        phones_setting != Some(false),
         "Turn on \"Allow phones to connect\" on {name} before direct pairing"
     );
+    let via = crate::phone_pairing::clean_text(&caller.name);
+    let via = if via.is_empty() { from.into() } else { via };
+    Ok((via, key, name, phones_setting))
+}
+
+fn mint_peer_offer(
+    core: &Core,
+    offers: &Offers,
+    ready: Option<(String, crate::phone_iroh::Reach)>,
+    from: &str,
+    via: String,
+    key: crate::phone_pairing::ValidatedP256Key,
+    name: String,
+) -> Result<Value> {
     let (id, reach) = ready.with_context(|| {
         format!("Phones cannot connect to {name} yet; wait until its connection is ready")
     })?;
-    let via = crate::phone_pairing::clean_text(&caller.name);
-    let via = if via.is_empty() { from.into() } else { via };
     let offer = offers.open_for_device_if(from, via, key, || {
         !(core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled)
     })?;
@@ -1690,6 +1720,92 @@ pub(crate) fn pair_for_peer_with(
         name,
         expires_at: offer.expires_at,
     })?)
+}
+
+pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> Result<Value> {
+    let (c, f, k) = (core.clone(), from.to_owned(), public_key.to_owned());
+    let name = match tokio::task::spawn_blocking(move || -> Result<Result<Value, String>> {
+        let (via, key, name, phones) = validate_peer_offer(&c, &f, &k)?;
+        if phones == Some(true)
+            && let Some(ready) = crate::phone_endpoint::ready_for_pairing()
+        {
+            return Ok(Ok(mint_peer_offer(
+                &c,
+                &CONTROL.offers,
+                Some(ready),
+                &f,
+                via,
+                key,
+                name,
+            )?));
+        }
+        if phones.is_none() {
+            let device = key.device_id();
+            let enabled = crate::config::patch_where_sync(
+                &c,
+                json!({"connections": {"phones": true}}),
+                |disk| {
+                    !crate::config::is_closed(&c)
+                        && !c.state.peers.is_shared()
+                        && !disk.shared_daemon.enabled
+                        && disk.connections.as_ref().is_none_or(|n| n.phones.is_none())
+                        && c.state.peers.get(&f).is_some_and(|p| !p.is_shared())
+                        && {
+                            let store = c.state.store.lock();
+                            store.is_direct_pair_revoked(&device).is_ok_and(|r| !r)
+                                && store.paired_phone(&device).is_ok_and(|p| p.is_none())
+                        }
+                },
+            )?;
+            if enabled {
+                info!(
+                    peer = %f,
+                    peer_name = %via,
+                    "enabled phones on demand for direct pairing from a linked personal computer"
+                );
+            } else {
+                let (_, _, _, phones_now) = validate_peer_offer(&c, &f, &k)?;
+                anyhow::ensure!(
+                    phones_now == Some(true),
+                    "Turn on \"Allow phones to connect\" on {name} before direct pairing"
+                );
+            }
+        }
+        Ok(Err(name))
+    })
+    .await
+    .context("phone_pair_offer task ended")??
+    {
+        Ok(offer) => return Ok(offer),
+        Err(name) => name,
+    };
+    let ready =
+        crate::phone_endpoint::wait_for_pairing_ready(river_pilot_net::endpoint::STEP_DEADLINE)
+            .await
+            .with_context(|| {
+                format!("Phones cannot connect to {name} yet; wait until its connection is ready")
+            })?;
+    let (c, f, k) = (core.clone(), from.to_owned(), public_key.to_owned());
+    tokio::task::spawn_blocking(move || {
+        pair_for_peer_with(&c, &CONTROL.offers, Some(ready), &f, &k)
+    })
+    .await
+    .context("phone_pair_offer task ended")?
+}
+
+pub(crate) fn pair_for_peer_with(
+    core: &Core,
+    offers: &Offers,
+    ready: Option<(String, crate::phone_iroh::Reach)>,
+    from: &str,
+    public_key: &str,
+) -> Result<Value> {
+    let (via, key, name, phones_setting) = validate_peer_offer(core, from, public_key)?;
+    anyhow::ensure!(
+        phones_setting == Some(true),
+        "Turn on \"Allow phones to connect\" on {name} before direct pairing"
+    );
+    mint_peer_offer(core, offers, ready, from, via, key, name)
 }
 
 /// Opens a pairing code and the link a phone scans, with its QR code as SVG

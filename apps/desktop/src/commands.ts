@@ -27,6 +27,8 @@ export interface CommandContext {
   split: boolean;
   refreshThread(): void;
   refreshAll(): void;
+  /** Opens SharePopover for the active brief, plan, or file when sharing is available. */
+  shareArtifact?(): void;
   /** True only in dev builds; exposes Debug commands in the palette. */
   devDebug?: boolean;
   openNextMessageDebug?(): void;
@@ -202,6 +204,16 @@ export function buildCommands(context: CommandContext): Command[] {
         },
       ]
     : [];
+  if (context.shareArtifact) {
+    actions.push({
+      id: 'share_artifact',
+      title: 'Share',
+      group: 'File',
+      shortcut: '',
+      enabled: true,
+      run: context.shareArtifact,
+    });
+  }
   return [...actions, ...themes, ...modes, ...debugCommands];
 }
 

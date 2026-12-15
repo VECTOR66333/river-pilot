@@ -18,6 +18,8 @@ fn question(id: &str, answer: Option<Answer>) -> Question {
         multiple: false,
         recommendation: None,
         recommendations: Vec::new(),
+        blocked_on: None,
+        context: None,
         answer,
     }
 }
@@ -634,5 +636,38 @@ fn tick_text_with_a_custom_prompt_parses_back_to_its_notice() -> Result<()> {
         },
     )?;
     assert_eq!(parsed, tick);
+    Ok(())
+}
+
+/// A short item link names an item of whoever sent the message: the sending
+/// thread for a work request, this thread for the user's own text.
+#[test]
+fn short_item_links_resolve_in_the_senders_thread() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let owner = create(&mut store, root.path())?;
+    let sender = create(&mut store, root.path())?;
+    user_item(
+        &mut store,
+        &sender,
+        "order",
+        json!({"text":"Sender's order","at":"2026-01-01T00:00:00Z"}),
+    )?;
+    user_item(&mut store, &owner, "order", json!({"text":"Owner's order"}))?;
+    let text = "Follow [this](item:order).".to_owned();
+
+    let request = Message::Request {
+        from: sender.clone(),
+        text: text.clone(),
+    };
+    let model = prompt(&store, &owner, "req-1", Some(&sender), &request)?;
+    assert!(model.contains(&format!("(thread {sender}, item order)")));
+    assert!(model.contains("\nSender's order"));
+    assert!(!model.contains("Owner's order"));
+
+    let own = Message::Text { text, page: None };
+    let model = prompt(&store, &owner, "req-2", None, &own)?;
+    assert!(model.contains(&format!("(thread {owner}, item order)")));
+    assert!(model.contains("\nOwner's order"));
     Ok(())
 }

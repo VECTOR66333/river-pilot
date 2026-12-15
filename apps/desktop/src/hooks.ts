@@ -165,6 +165,8 @@ export const ThreadDirectory = createContext<readonly MentionCandidate[]>([]);
 export const DaemonCapabilities = createContext<readonly string[]>([]);
 /** Whether the open thread's host has stopped answering: its live counters hold still. */
 export const OwnerSilent = createContext(false);
+/** Whether this window is an isolated shared-client window (`SHARED_CLIENT`), where sharing is unavailable. */
+export const SharedClient = createContext(false);
 
 export const RunningCalls = createContext<
   { running: ReadonlySet<string>; stop(call: string): Promise<void> } | undefined

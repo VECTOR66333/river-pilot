@@ -323,7 +323,11 @@ export function BriefBar({
             threadId={brief.threadId}
             threadFlags={owner?.flags}
             disabledReason={
-              brief.threadId && !owner ? 'Waiting for thread details before sharing' : undefined
+              owner?.deleted
+                ? 'Deleted threads cannot be shared'
+                : brief.threadId && !owner
+                  ? 'Waiting for thread details before sharing'
+                  : undefined
             }
             targetKind="brief"
             targetRef={brief.id}
