@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use crate::{
     config::Phones,
-    phones::{Kind, classify, link, parse_tailscale, private, qr_svg, qr_text, wanted},
+    phones::{Kind, classify, link, link_v2, parse_tailscale, private, qr_svg, qr_text, wanted},
 };
 
 fn ip(text: &str) -> IpAddr {
@@ -157,6 +157,156 @@ fn a_pairing_link_fits_a_qr_code_for_the_screen_and_the_terminal() {
     assert!(svg.starts_with("<?xml") && svg.contains("<svg"), "{svg}");
     let text = qr_text(&pairing).unwrap();
     assert!(text.lines().count() > 10, "{text}");
+}
+
+#[test]
+fn styled_qr_svg_matches_encoder_matrix_and_bounds_center_clearance_and_fallbacks() {
+    let circle_re =
+        regex::Regex::new(r#"<circle cx="([0-9.]+)" cy="([0-9.]+)" r="([0-9.]+)""#).unwrap();
+    let align_re =
+        regex::Regex::new(r#"<rect x="([0-9]+)" y="([0-9]+)" width="8" height="8""#).unwrap();
+
+    for (sample, ec, expect_badge) in [
+        // Short input (Version 1-Q, w = 21 < 29): unbadged, zero data modules omitted.
+        ("hi".to_owned(), qrcode::EcLevel::Q, false),
+        // Standard v=2 Iroh pairing link: badged under EcLevel::Q.
+        (
+            link_v2(
+                "a3f1c9e27b5d4c08e6f2a7b19d3c5e8f0a2b4c6d8e1f3a5b7c9d0e2f4a6b8c0d",
+                &["https://relay-b.example./".into()],
+                "public",
+                &["192.168.1.20:41641".into(), "100.101.102.103:41641".into()],
+                "XFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw",
+                "7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f",
+                "Ada's MacBook Pro",
+            ),
+            qrcode::EcLevel::Q,
+            true,
+        ),
+        // Dense multi-relay + IPv6 v=2 pairing link: badged under EcLevel::Q.
+        (
+            link_v2(
+                "a3f1c9e27b5d4c08e6f2a7b19d3c5e8f0a2b4c6d8e1f3a5b7c9d0e2f4a6b8c0d",
+                &[
+                    "https://use1-1.relay.n0.iroh.link./".into(),
+                    "https://euw1-1.relay.n0.iroh.link./".into(),
+                ],
+                "public",
+                &[
+                    "192.168.1.20:41641".into(),
+                    "100.101.102.103:41641".into(),
+                    "[fd7a:115c:a1e0::1]:41641".into(),
+                    "[2001:db8:85a3::8a2e:370:7334]:41641".into(),
+                ],
+                "XFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw",
+                "7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f",
+                "Desktop Pro",
+            ),
+            qrcode::EcLevel::Q,
+            true,
+        ),
+        // Payload larger than Version 40-Q capacity (1,663 bytes): falls back to EcLevel::M, unbadged.
+        ("a".repeat(1700), qrcode::EcLevel::M, false),
+    ] {
+        let code = qrcode::QrCode::with_error_correction_level(&sample, ec).unwrap();
+        let w = code.width();
+        let pad = 4usize;
+        let center = (w + pad * 2) as f64;
+        let medallion_r = ((w * 2) as f64 * 0.098).min(14.6);
+        let clear_r = medallion_r + 1.8 + 0.90;
+
+        let svg = qr_svg(&sample).unwrap();
+        assert!(svg.starts_with("<?xml") && svg.ends_with("</svg>"));
+        assert_eq!(svg.contains("pilot-qr-bg"), expect_badge);
+
+        let group = svg
+            .split_once(r##"<g fill="#0f0f0f">"##)
+            .and_then(|(_, rest)| rest.split_once("</g>"))
+            .map(|(inner, _)| inner)
+            .expect("module group");
+
+        let finder_rings = group.matches(r#"width="12" height="12""#).count();
+        assert_eq!(finder_rings, 3, "three rounded corner finder rings");
+
+        let align_centers: Vec<(usize, usize)> = align_re
+            .captures_iter(group)
+            .map(|cap| {
+                let x: usize = cap[1].parse().unwrap();
+                let y: usize = cap[2].parse().unwrap();
+                // Rect starts at (ax - 2 + pad) * 2 + 1.
+                ((x - 1) / 2 - pad + 2, (y - 1) / 2 - pad + 2)
+            })
+            .collect();
+
+        let mut rendered_dots = std::collections::HashSet::new();
+        for cap in circle_re.captures_iter(group) {
+            let cx: f64 = cap[1].parse().unwrap();
+            let cy: f64 = cap[2].parse().unwrap();
+            let r: f64 = cap[3].parse().unwrap();
+            let mx = ((cx - 1.0) / 2.0) as usize - pad;
+            let my = ((cy - 1.0) / 2.0) as usize - pad;
+            assert!(
+                !((mx < 7 && my < 7) || (mx >= w - 7 && my < 7) || (mx < 7 && my >= w - 7)),
+                "dot inside finder eye at ({mx}, {my})"
+            );
+            if expect_badge {
+                let dist = ((cx - center).powi(2) + (cy - center).powi(2)).sqrt();
+                assert!(
+                    dist >= medallion_r + r,
+                    "dot at ({cx}, {cy}) overlaps center medallion (dist={dist}, medallion_r={medallion_r})"
+                );
+            }
+            rendered_dots.insert((mx, my));
+        }
+
+        let in_finder =
+            |x: usize, y: usize| (x < 7 && y < 7) || (x >= w - 7 && y < 7) || (x < 7 && y >= w - 7);
+        let in_rendered_align = |x: usize, y: usize| {
+            align_centers
+                .iter()
+                .any(|&(ax, ay)| x + 2 >= ax && x <= ax + 2 && y + 2 >= ay && y <= ay + 2)
+        };
+
+        let mut omitted_data_modules = 0usize;
+        for y in 0..w {
+            for x in 0..w {
+                if in_finder(x, y) || in_rendered_align(x, y) {
+                    continue;
+                }
+                let present = rendered_dots.contains(&(x, y));
+                if code[(x, y)] == qrcode::Color::Light {
+                    assert!(!present, "light module rendered at ({x}, {y})");
+                    continue;
+                }
+                let dx = ((x + pad) * 2 + 1) as f64 - center;
+                let dy = ((y + pad) * 2 + 1) as f64 - center;
+                let in_center_clearance = expect_badge && dx * dx + dy * dy < clear_r * clear_r;
+                if !in_center_clearance && !code.is_functional(x, y) {
+                    assert!(
+                        present,
+                        "dark data module missing outside center clearance at ({x}, {y})"
+                    );
+                } else if !present && !code.is_functional(x, y) {
+                    omitted_data_modules += 1;
+                }
+            }
+        }
+
+        if expect_badge {
+            // Even in the worst case where every omitted module flips a distinct 8-bit codeword,
+            // omitted dark data modules stay strictly below max_allowed_errors.
+            assert!(
+                omitted_data_modules < code.max_allowed_errors(),
+                "omitted_data_modules={omitted_data_modules}, max_allowed_errors={}",
+                code.max_allowed_errors()
+            );
+        } else {
+            assert_eq!(
+                omitted_data_modules, 0,
+                "unbadged QR must omit zero data modules"
+            );
+        }
+    }
 }
 
 #[test]

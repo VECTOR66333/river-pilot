@@ -674,7 +674,7 @@ pub(crate) async fn execute_for_peer(
     out: &mut PeerExecOut,
 ) -> Result<Value> {
     if crate::artifact_shares::is_share_workflow_op(operation) {
-        bail!("Not available on this host");
+        crate::artifact_shares::authorize_workflow_session(core, peer_actor, operation, false)?;
     }
     Box::pin(execute_inner(
         core,
@@ -3665,6 +3665,7 @@ async fn execute_inner(
                 agent,
                 shared_client,
                 peer_policy,
+                snapshot_withheld,
             )
             .await?
         }

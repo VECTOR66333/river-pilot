@@ -3468,18 +3468,29 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         atomic::{AtomicUsize, Ordering},
     };
 
-    // Layer 1: PHONE_PAIR_OFFER is in DIAL_CAPABILITIES and PEER_ONLY_CAPABILITIES
-    // (so shared daemon links strip it automatically on both hello and client).
+    // Layer 1: PHONE_PAIR_OFFER and PHONE_PAIR_REISSUE are in DIAL_CAPABILITIES and
+    // PEER_ONLY_CAPABILITIES (so shared daemon links strip both on hello and client).
     assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::PHONE_PAIR_OFFER));
     assert!(crate::link::PEER_ONLY_CAPABILITIES.contains(&crate::link::PHONE_PAIR_OFFER));
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::PHONE_PAIR_REISSUE));
+    assert!(
+        crate::peers::dial_capabilities()
+            .iter()
+            .any(|cap| cap == crate::link::PHONE_PAIR_REISSUE)
+    );
+    assert!(crate::link::PEER_ONLY_CAPABILITIES.contains(&crate::link::PHONE_PAIR_REISSUE));
 
     let hub_root = tempfile::tempdir()?;
     let new_peer_root = tempfile::tempdir()?;
+    let offer_only_peer_root = tempfile::tempdir()?;
+    let reissue_only_peer_root = tempfile::tempdir()?;
     let old_peer_root = tempfile::tempdir()?;
     let shared_peer_root = tempfile::tempdir()?;
     let state_shared_root = tempfile::tempdir()?;
     let hub = crate::projector_tests::core(hub_root.path())?;
     let new_peer_core = crate::projector_tests::core(new_peer_root.path())?;
+    let offer_only_peer_core = crate::projector_tests::core(offer_only_peer_root.path())?;
+    let reissue_only_peer_core = crate::projector_tests::core(reissue_only_peer_root.path())?;
     let old_peer_core = crate::projector_tests::core(old_peer_root.path())?;
     let shared_peer_core = crate::projector_tests::core(shared_peer_root.path())?;
     let state_shared_core = crate::projector_tests::core(state_shared_root.path())?;
@@ -3489,6 +3500,7 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     register_paired_phone(&hub, &phone)?;
 
     let new_calls = Arc::new(AtomicUsize::new(0));
+    let reissue_only_calls = Arc::new(AtomicUsize::new(0));
     let old_calls = Arc::new(AtomicUsize::new(0));
     let shared_calls = Arc::new(AtomicUsize::new(0));
     let state_shared_calls = Arc::new(AtomicUsize::new(0));
@@ -3502,8 +3514,33 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         vec![
             crate::link::DISMISS_QUESTION.into(),
             crate::link::PHONE_PAIR_OFFER.into(),
+            crate::link::PHONE_PAIR_REISSUE.into(),
         ],
         new_calls.clone(),
+    ))?;
+    hub.state.peers.register(stub_peer(
+        "offer-only-vm",
+        offer_only_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        vec![
+            crate::link::DISMISS_QUESTION.into(),
+            crate::link::PHONE_PAIR_OFFER.into(),
+        ],
+        Arc::new(AtomicUsize::new(0)),
+    ))?;
+    hub.state.peers.register(stub_peer(
+        "reissue-only-vm",
+        reissue_only_peer_core.clone(),
+        hub.state.host.clone(),
+        false,
+        false,
+        vec![
+            crate::link::DISMISS_QUESTION.into(),
+            crate::link::PHONE_PAIR_REISSUE.into(),
+        ],
+        reissue_only_calls.clone(),
     ))?;
     hub.state.peers.register(stub_peer(
         "old-vm",
@@ -3520,7 +3557,10 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         hub.state.host.clone(),
         true,
         false,
-        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        vec![
+            crate::link::PHONE_PAIR_OFFER.into(),
+            crate::link::PHONE_PAIR_REISSUE.into(),
+        ],
         shared_calls.clone(),
     ))?;
     hub.state.peers.register(stub_peer(
@@ -3529,12 +3569,15 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         hub.state.host.clone(),
         false,
         true,
-        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        vec![
+            crate::link::PHONE_PAIR_OFFER.into(),
+            crate::link::PHONE_PAIR_REISSUE.into(),
+        ],
         state_shared_calls.clone(),
     ))?;
 
     // Capability matrix:
-    // 1. New hub + new peer -> directPair: true (and old-phone known keys stay intact).
+    // 1. New hub + new peer -> directPair: true, directPairRecoverable: true.
     let new_snap = crate::remote_control::answer_for_host(
         &hub,
         &hub.state.host,
@@ -3545,15 +3588,73 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     )
     .await?;
     assert_eq!(new_snap["capabilities"]["directPair"], json!(true));
+    assert_eq!(
+        new_snap["capabilities"]["directPairRecoverable"],
+        json!(true)
+    );
     assert_eq!(new_snap["capabilities"]["questionBatches"], json!(true));
     assert_eq!(new_snap["capabilities"]["commands"], json!(true));
-    // 1b. Truthful directPair across tri-state connections.phones, phones_moving, and shared config:
-    //     - unset (connections = None, verified above) -> true
-    //     - unset (connections.toml present without `phones` key) -> true
-    //     - phones = Some(true) -> true
-    //     - phones = Some(false) (explicitly disabled) -> false
-    //     - phones_moving = Some(...) (pending migration) -> false
-    //     - peer config sharedDaemon.enabled = true -> false
+    // 1a. Peer with PHONE_PAIR_OFFER but lacking PHONE_PAIR_REISSUE (older/rolled-back peer)
+    //     -> directPair: true, directPairRecoverable: false.
+    let offer_only_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &offer_only_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(offer_only_snap["capabilities"]["directPair"], json!(true));
+    assert_eq!(
+        offer_only_snap["capabilities"]["directPairRecoverable"],
+        json!(false),
+        "peer without PHONE_PAIR_REISSUE must advertise directPairRecoverable: false"
+    );
+    // Peer advertising PHONE_PAIR_REISSUE without PHONE_PAIR_OFFER -> both false.
+    let reissue_only_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &reissue_only_peer_core.state.host,
+        &phone.id(),
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(
+        reissue_only_snap["capabilities"]["directPair"],
+        json!(false)
+    );
+    assert_eq!(
+        reissue_only_snap["capabilities"]["directPairRecoverable"],
+        json!(false),
+        "directPairRecoverable must stay false whenever directPair is false"
+    );
+    let before_reissue_only = reissue_only_calls.load(Ordering::SeqCst);
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &reissue_only_peer_core.state.host,
+            &phone.id(),
+            "direct_pair",
+            json!({}),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        reissue_only_calls.load(Ordering::SeqCst),
+        before_reissue_only
+    );
+    // 1b. Truthful directPair & directPairRecoverable across tri-state connections.phones,
+    //     phones_moving, and shared config:
+    //     - unset (connections = None, verified above) -> true / true
+    //     - unset (connections.toml present without `phones` key) -> true / true
+    //     - phones = Some(true) -> true / true
+    //     - phones = Some(false) (explicitly disabled) -> false / false
+    //     - phones_moving = Some(...) (pending migration) -> false / false
+    //     - peer config sharedDaemon.enabled = true -> false / false
     new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
         phones: None,
         ..Default::default()
@@ -3572,6 +3673,10 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         json!(true),
         "connections.toml with unset phones must advertise directPair: true"
     );
+    assert_eq!(
+        unset_file_snap["capabilities"]["directPairRecoverable"],
+        json!(true)
+    );
     new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
         phones: Some(true),
         ..Default::default()
@@ -3586,6 +3691,10 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     )
     .await?;
     assert_eq!(on_snap["capabilities"]["directPair"], json!(true));
+    assert_eq!(
+        on_snap["capabilities"]["directPairRecoverable"],
+        json!(true)
+    );
     new_peer_core.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
         phones: Some(false),
         ..Default::default()
@@ -3603,6 +3712,11 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         off_snap["capabilities"]["directPair"],
         json!(false),
         "explicit phones = false must advertise directPair: false"
+    );
+    assert_eq!(
+        off_snap["capabilities"]["directPairRecoverable"],
+        json!(false),
+        "explicit phones = false must advertise directPairRecoverable: false"
     );
     {
         let mut cfg = new_peer_core.state.config.lock();
@@ -3623,6 +3737,11 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         json!(false),
         "pending phones_moving migration must advertise directPair: false"
     );
+    assert_eq!(
+        moving_snap["capabilities"]["directPairRecoverable"],
+        json!(false),
+        "pending phones_moving migration must advertise directPairRecoverable: false"
+    );
     {
         let mut cfg = new_peer_core.state.config.lock();
         cfg.phones_moving = None;
@@ -3642,8 +3761,14 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
         json!(false),
         "peer with sharedDaemon.enabled in snapshot config must advertise directPair: false"
     );
+    assert_eq!(
+        shared_cfg_snap["capabilities"]["directPairRecoverable"],
+        json!(false),
+        "peer with sharedDaemon.enabled in snapshot config must advertise directPairRecoverable: false"
+    );
     new_peer_core.state.config.lock().shared_daemon.enabled = false;
-    // 2. New hub + old peer -> directPair: false and direct_pair refused cleanly without calling peer.
+    // 2. New hub + old peer -> directPair: false, directPairRecoverable: false, and direct_pair
+    //    refused cleanly without calling peer.
     let old_snap = crate::remote_control::answer_for_host(
         &hub,
         &hub.state.host,
@@ -3654,6 +3779,10 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     )
     .await?;
     assert_eq!(old_snap["capabilities"]["directPair"], json!(false));
+    assert_eq!(
+        old_snap["capabilities"]["directPairRecoverable"],
+        json!(false)
+    );
     let before_old = old_calls.load(Ordering::SeqCst);
     let old_err = crate::remote_control::answer_for_host(
         &hub,
@@ -3681,6 +3810,11 @@ async fn direct_pair_enforces_three_layer_shared_exclusion_and_capability_matrix
     )
     .await?;
     assert!(own_snap["capabilities"].get("directPair").is_none());
+    assert!(
+        own_snap["capabilities"]
+            .get("directPairRecoverable")
+            .is_none()
+    );
     // 4. Old hub + new peer: normal QR offer still transitions to AwaitingApproval.
     let qr_offers = crate::phone_pairing::Offers::default();
     let qr = qr_offers.open()?;
@@ -4166,8 +4300,8 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
     }
     assert!(offers.inner.lock().device_open.is_empty());
 
-    // P2 #2: pair_for_peer_with refuses cleanly if the phone is already paired on P1,
-    // without touching the offer pool or overwriting P1's existing paired_phones row.
+    // Already-paired same key: pair_for_peer_with re-issues a key-bound offer without
+    // modifying P1's existing paired_phones row, while still enforcing every security guard.
     register_paired_phone(&p1, &phone)?;
     assert!(
         p1.state
@@ -4175,30 +4309,155 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
             .lock()
             .rename_phone(&phone.id(), "Renamed on P1")?
     );
-    let already_err = crate::phones::pair_for_peer_with(
+    let before_reissue = p1
+        .state
+        .store
+        .lock()
+        .paired_phone(&phone.id())?
+        .expect("paired on P1");
+    let reissued = crate::phones::pair_for_peer_with(
         &p1,
         &offers,
         ready_stub(),
         &hub.state.host,
         &pub_key_b64,
+    )?;
+    assert_eq!(reissued["host"], json!(p1.state.host));
+    assert_eq!(offers.inner.lock().device_open.len(), 1);
+    assert_eq!(
+        p1.state.store.lock().paired_phone(&phone.id())?.unwrap(),
+        before_reissue
+    );
+
+    // Every guard still refuses the already-paired same key:
+    // - Closed mode
+    p1.state
+        .settings_closed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    p1.state
+        .settings_closed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // - Shared self (config and peers flag)
+    p1.state.config.lock().shared_daemon.enabled = true;
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    p1.state.config.lock().shared_daemon.enabled = false;
+    p1.state.peers.set_shared(true);
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    p1.state.peers.set_shared(false);
+    // Re-register personal hub and a shared caller after `set_shared(true)` cleared peer links.
+    p1.state.peers.register(stub_peer(
+        "Laptop",
+        hub.clone(),
+        p1.state.host.clone(),
+        false,
+        false,
+        vec![crate::link::PHONE_PAIR_OFFER.into()],
+        Arc::new(AtomicUsize::new(0)),
+    ))?;
+    p1.state.peers.register(stub_peer(
+        "SharedHub",
+        s.clone(),
+        p1.state.host.clone(),
+        true,
+        false,
+        Vec::new(),
+        Arc::new(AtomicUsize::new(0)),
+    ))?;
+    // - Shared caller and unlinked caller
+    assert!(
+        crate::phones::pair_for_peer_with(&p1, &offers, ready_stub(), &s.state.host, &pub_key_b64,)
+            .is_err()
+    );
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            "unlinked-host",
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    // - Explicit connections.phones = false
+    p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: Some(false),
+        ..Default::default()
+    });
+    assert!(
+        crate::phones::pair_for_peer_with(
+            &p1,
+            &offers,
+            ready_stub(),
+            &hub.state.host,
+            &pub_key_b64,
+        )
+        .is_err()
+    );
+    p1.state.config.lock().connections = Some(river_pilot_net::settings::Connections {
+        phones: Some(true),
+        ..Default::default()
+    });
+    // - Different key colliding on an already-paired device_id
+    p1.state
+        .store
+        .lock()
+        .pair_phone(&crate::phone_pairing::PairedPhone {
+            id: attacker.id(),
+            name: "Existing Victim".into(),
+            platform: river_pilot_relay_protocol::direct::Platform::Ios,
+            public_key: pub_key_b64.clone(),
+            paired_at: "2026-12-12T00:00:00.000Z".into(),
+            ..Default::default()
+        })?;
+    let collide_err = crate::phones::pair_for_peer_with(
+        &p1,
+        &offers,
+        ready_stub(),
+        &hub.state.host,
+        &attacker_key_b64,
     )
     .unwrap_err();
     assert!(
-        format!("{already_err:#}").contains("already paired"),
-        "expected already-paired refusal: {already_err:#}"
+        format!("{collide_err:#}").contains("Another phone is already paired"),
+        "expected device-id collision refusal: {collide_err:#}"
     );
-    assert!(offers.inner.lock().device_open.is_empty());
-    assert_eq!(
+    assert!(
         p1.state
             .store
             .lock()
-            .paired_phone(&phone.id())?
-            .unwrap()
-            .name,
-        "Renamed on P1"
+            .revoke_pairing(&attacker.id(), "2026-12-12T00:00:00.000Z")?
     );
 
-    // P1: revoking phone on P1 blocks future direct_pair offers on P1 until manual QR Allow.
+    // P1: revoking phone on P1 drops pending offers and blocks future direct_pair offers
+    // on P1 until manual QR Allow.
     let transports = crate::phone_approval::Transports::default();
     assert!(crate::phone_approval::revoke(
         &p1.state.store.lock(),
@@ -4206,6 +4465,7 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         &transports,
         &phone.id(),
     )?);
+    assert!(offers.inner.lock().device_open.is_empty());
     let revoked_err = crate::phones::pair_for_peer_with(
         &p1,
         &offers,
@@ -4219,6 +4479,7 @@ async fn direct_pair_enforces_strict_one_hop_live_phone_check_consent_and_redact
         "expected P-side revocation block: {revoked_err:#}"
     );
     assert!(offers.inner.lock().device_open.is_empty());
+    assert!(p1.state.store.lock().is_direct_pair_revoked(&phone.id())?);
 
     // Condition 1a: phones::phones resolves pairedVia to the live peer name, falling back to stored name.
     p1.state

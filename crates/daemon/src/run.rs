@@ -258,6 +258,10 @@ async fn run_daemon_inner(
         // for the socket once it accepts). A daemon starting meanwhile then
         // waits for this one rather than failing (`take_store`).
         let _stopping = StoppingOnExit(lock.clone());
+        // Before this run opens what it serves: the limit on open files a
+        // launcher starts a process with is too small for a host running
+        // many tool commands at once (`open_files`).
+        river_pilot_core::open_files::raise();
         // Settings that do not load start River Pilot closed rather than stop it
         // (`config::degrade`): the window opens and names the file to fix.
         // A deletion of local history still waits for settings that read.

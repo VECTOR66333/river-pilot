@@ -45,21 +45,70 @@ pub const MAX_SHARE_BYTES: usize = 50_000_000;
 /// raster image files in v1 (text-only release).
 pub const UNSUPPORTED_BINARY_SHARE_ERROR: &str = "Sharing binary, archive, and image files isn't supported yet — only text files, Markdown, HTML, SVG, briefs, and plans can be shared in v1.";
 
-/// Whether `operation` is an artifact-sharing workflow op (local-user-only in v1;
-/// peers and shared-daemon clients are refused before any SQLite lookup).
+/// Whether `operation` is any artifact-sharing workflow op (local-user or peer).
 pub(crate) fn is_share_workflow_op(operation: &str) -> bool {
+    is_peer_share_workflow_op(operation)
+        || matches!(
+            operation,
+            "share_update"
+                | "share_set_live_sync"
+                | "share_forget_removed_provider"
+                | "share_byo"
+                | crate::tools::SHARE_ARTIFACT
+        )
+}
+
+/// Whether `operation` may be forwarded from a directly linked personal peer
+/// to the owning computer (`link::PEER_ARTIFACT_SHARES`).
+///
+/// Peer ops never run preflight against an existing share: `share_create` creates
+/// new shares only, and `share_update`, `share_set_live_sync`, `share_byo`,
+/// `share_forget_removed_provider`, and `share_artifact` remain strictly local
+/// to the owning computer.
+pub(crate) fn is_peer_share_workflow_op(operation: &str) -> bool {
     matches!(
         operation,
-        "share_providers"
-            | "share_list"
-            | "share_create"
-            | "share_update"
-            | "share_set_live_sync"
-            | "share_revoke"
-            | "share_forget_removed_provider"
-            | "share_byo"
-            | crate::tools::SHARE_ARTIFACT
+        "share_providers" | "share_list" | "share_create" | "share_revoke"
     )
+}
+
+/// Central session/actor authorization gate enforced on the owning computer
+/// before any SQLite lookup for artifact-sharing workflow operations.
+/// Refuses shared-daemon clients, shared owning daemons, live or remembered
+/// shared peers, unadmitted peers, phones, and local-only share operations
+/// from peers.
+pub(crate) fn authorize_workflow_session(
+    core: &Core,
+    actor: &Actor,
+    operation: &str,
+    shared_client: bool,
+) -> Result<()> {
+    if shared_client {
+        bail!("Not available on this host");
+    }
+    match actor {
+        Actor::User => Ok(()),
+        Actor::Peer(from)
+            if is_peer_share_workflow_op(operation)
+                && !core.state.peers.is_shared()
+                && !core.state.config.lock().shared_daemon.enabled
+                && !crate::peers::is_shared_host(core, from)
+                && !core
+                    .state
+                    .reader
+                    .lock()
+                    .remembered_shared(from)
+                    .unwrap_or(true)
+                && core
+                    .state
+                    .peers
+                    .get(from)
+                    .is_some_and(|peer| !peer.is_shared()) =>
+        {
+            Ok(())
+        }
+        _ => bail!("Not available on this host"),
+    }
 }
 
 /// Default debounce window for file live-sync updates.
@@ -701,13 +750,18 @@ pub struct PrivacyWatermark {
 }
 
 /// Caller context enforced inside the single [`preflight_share`] choke point
-/// and [`authorize_share_for_caller`]. In v1, sharing is strictly local-user-only
-/// (plus in-turn agents on the owning host); peers and shared-daemon clients are
-/// refused before any SQLite lookup.
+/// and [`authorize_share_for_caller`]. Shared-daemon clients, shared hosts,
+/// phones, and unadmitted peers are refused before any SQLite lookup via
+/// [`authorize_workflow_session`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShareCaller<'a> {
     /// Local user connected to a personal (non-shared) daemon.
     LocalUser,
+    /// Directly linked personal peer daemon acting on visible owned threads.
+    Peer {
+        actor: &'a Actor,
+        policy: &'a CallPolicy,
+    },
     /// In-turn agent calling `share_artifact`.
     Agent { caller_thread_id: &'a str },
 }
@@ -880,6 +934,8 @@ pub struct Shares {
     before_park_revoke_hook: SharesMutex<Option<GateHook>>,
     #[cfg(test)]
     before_live_sync_preflight_hook: SharesMutex<Option<GateHook>>,
+    #[cfg(test)]
+    before_list_revalidate_hook: SharesMutex<Option<GateHook>>,
 }
 
 impl Default for Shares {
@@ -914,6 +970,8 @@ impl Default for Shares {
             before_park_revoke_hook: SharesMutex::default(),
             #[cfg(test)]
             before_live_sync_preflight_hook: SharesMutex::default(),
+            #[cfg(test)]
+            before_list_revalidate_hook: SharesMutex::default(),
         }
     }
 }
@@ -1185,6 +1243,16 @@ impl Shares {
         tokio::sync::oneshot::Sender<()>,
     ) {
         Self::arm_gate_hook(&self.before_park_revoke_hook)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_before_list_revalidate_hook(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate_hook(&self.before_list_revalidate_hook)
     }
 
     #[cfg(test)]
@@ -1601,12 +1669,14 @@ impl WithheldSnapshot {
     }
 }
 
-/// Collects every thread ID on this store that is isolated, private, or carries
-/// restricted/unrecognized flags, together with their `>= 4`-char titles and PR URL keys.
+/// Collects every thread ID on this store that is isolated, private, carries
+/// restricted/unrecognized flags, or (for peer callers) is withheld from that
+/// peer by `CallPolicy`, together with their `>= 4`-char titles and PR URL keys.
 fn collect_withheld_for_sharing(
     reader: &Store,
     host: &str,
     start_flag_seq: u64,
+    peer_policy: Option<(&Actor, &CallPolicy)>,
 ) -> Result<WithheldSnapshot> {
     let mut withheld_ids = HashSet::new();
     for (tid, _host, flags) in reader.flagged_threads()? {
@@ -1616,6 +1686,10 @@ fn collect_withheld_for_sharing(
         if blocked {
             withheld_ids.insert(tid);
         }
+    }
+    if let Some((peer_actor, policy)) = peer_policy {
+        let (peer_ids, _) = crate::session::peer_withheld_threads(reader, peer_actor, policy)?;
+        withheld_ids.extend(peer_ids);
     }
     withheld_ids.extend(crate::store::threads_flagged_since(
         host,
@@ -2580,26 +2654,44 @@ pub(crate) async fn preflight_share_classified(
         .map(str::to_owned);
     let expected_canonical_owned = expected_canonical_path.map(Path::to_path_buf);
 
-    let (thread_id_owned, cwd_owned, must_confine_to_workspace, agent_caller_tid) = match caller {
-        ShareCaller::Agent { caller_thread_id } => {
-            if let Some(ref requested) = thread_id_owned
-                && requested != caller_thread_id
-            {
-                return Err(PreflightError::CallerUnauthorized(anyhow!(
-                    "Agents may only share artifacts from the current thread"
-                )));
+    let (thread_id_owned, cwd_owned, must_confine_to_workspace, agent_caller_tid, peer_ctx) =
+        match caller {
+            ShareCaller::Agent { caller_thread_id } => {
+                if let Some(ref requested) = thread_id_owned
+                    && requested != caller_thread_id
+                {
+                    return Err(PreflightError::CallerUnauthorized(anyhow!(
+                        "Agents may only share artifacts from the current thread"
+                    )));
+                }
+                // Pin strictly to `caller_thread_id` and its own workspace root (never trust
+                // caller-supplied `cwd` or foreign `threadId` from an agent).
+                (
+                    Some(caller_thread_id.to_owned()),
+                    None,
+                    true,
+                    Some(caller_thread_id.to_owned()),
+                    None,
+                )
             }
-            // Pin strictly to `caller_thread_id` and its own workspace root (never trust
-            // caller-supplied `cwd` or foreign `threadId` from an agent).
-            (
-                Some(caller_thread_id.to_owned()),
-                None,
-                true,
-                Some(caller_thread_id.to_owned()),
-            )
-        }
-        ShareCaller::LocalUser => (thread_id_owned, cwd_owned, false, None),
-    };
+            ShareCaller::Peer { actor, policy } => {
+                if thread_id_owned.is_none() {
+                    return Err(PreflightError::CallerUnauthorized(anyhow!(
+                        "A thread is required for peer artifact sharing"
+                    )));
+                }
+                // Reuse the `Agent` confinement path: ignore caller-supplied `cwd` (use the
+                // thread's own workspace root) and enforce `must_confine_to_workspace = true`.
+                (
+                    thread_id_owned,
+                    None,
+                    true,
+                    None,
+                    Some((actor.clone(), policy.clone())),
+                )
+            }
+            ShareCaller::LocalUser => (thread_id_owned, cwd_owned, false, None, None),
+        };
 
     let core = core.clone();
     tokio::task::spawn_blocking(move || {
@@ -2613,6 +2705,7 @@ pub(crate) async fn preflight_share_classified(
             expected_canonical_owned.as_deref(),
             must_confine_to_workspace,
             agent_caller_tid.as_deref(),
+            peer_ctx.as_ref().map(|(a, p)| (a, p)),
         )
     })
     .await
@@ -2630,6 +2723,7 @@ fn preflight_share_blocking(
     expected_canonical_path: Option<&Path>,
     must_confine_to_workspace: bool,
     agent_caller_tid: Option<&str>,
+    peer_policy: Option<(&Actor, &CallPolicy)>,
 ) -> std::result::Result<PreflightArtifact, PreflightError> {
     // Phase 1 (short reader lock): read privacy watermark, thread metadata, artifact JSON (for
     // brief/plan), and withheld snapshot, then DROP the lock before any disk I/O or heavy scanning.
@@ -2639,15 +2733,29 @@ fn preflight_share_blocking(
             deletion_seq: reader.privacy_epoch().map_err(PreflightError::Transient)?,
             flag_enable_seq: crate::store::current_flag_enable_seq(),
         };
+        let phase1_err = |msg: String| {
+            if peer_policy.is_some() {
+                PreflightError::CallerUnauthorized(anyhow!("Not available on this host"))
+            } else {
+                PreflightError::SecurityOrPrivacy(anyhow!(msg))
+            }
+        };
         let thread_cwd = if let Some(tid) = thread_id {
             let Some(thread) = reader.find_thread(tid).map_err(PreflightError::Transient)? else {
-                return Err(PreflightError::SecurityOrPrivacy(anyhow!(
+                return Err(phase1_err(format!(
                     "Thread {tid} is unavailable for sharing"
                 )));
             };
             if thread.deleted || is_thread_blocked_for_sharing(&thread) {
-                return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                    "Private or restricted threads cannot be shared"
+                return Err(phase1_err(
+                    "Private or restricted threads cannot be shared".into(),
+                ));
+            }
+            if let Some((peer_actor, policy)) = peer_policy
+                && !peer_may_access_thread(&core.state.host, &thread, peer_actor, policy)
+            {
+                return Err(PreflightError::CallerUnauthorized(anyhow!(
+                    "Not available on this host"
                 )));
             }
             (!thread.cwd.is_empty()).then_some(thread.cwd)
@@ -2660,45 +2768,44 @@ fn preflight_share_blocking(
             ShareTargetKind::Brief | ShareTargetKind::Plan => {
                 let artifact = reader.plan(target_ref).map_err(PreflightError::Transient)?;
                 if artifact.is_null() {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                        "Artifact {target_ref} not found"
-                    )));
+                    return Err(phase1_err(format!("Artifact {target_ref} not found")));
                 }
                 let Some(owner_tid) = artifact["threadId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                 else {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                        "Artifact is missing its owning thread"
-                    )));
+                    return Err(phase1_err("Artifact is missing its owning thread".into()));
                 };
                 let Some(owner_thread) = reader
                     .find_thread(&owner_tid)
                     .map_err(PreflightError::Transient)?
                 else {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                        "Artifact's owning thread is unavailable for sharing"
-                    )));
+                    return Err(phase1_err(
+                        "Artifact's owning thread is unavailable for sharing".into(),
+                    ));
                 };
                 if owner_thread.deleted || is_thread_blocked_for_sharing(&owner_thread) {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                        "Private or restricted threads cannot be shared"
-                    )));
+                    return Err(phase1_err(
+                        "Private or restricted threads cannot be shared".into(),
+                    ));
                 }
                 if !reader.owns(&owner_thread) {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                        "Share it from the host that owns it"
+                    return Err(phase1_err("Share it from the host that owns it".into()));
+                }
+                if let Some((peer_actor, policy)) = peer_policy
+                    && !peer_may_access_thread(&core.state.host, &owner_thread, peer_actor, policy)
+                {
+                    return Err(PreflightError::CallerUnauthorized(anyhow!(
+                        "Not available on this host"
                     )));
                 }
                 if artifact["trashed"] == true {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
-                        "Trashed artifacts cannot be shared"
-                    )));
+                    return Err(phase1_err("Trashed artifacts cannot be shared".into()));
                 }
                 let expected_kind = target_kind.as_str();
                 if artifact["kind"].as_str() != Some(expected_kind) {
-                    return Err(PreflightError::SecurityOrPrivacy(anyhow!(
+                    return Err(phase1_err(format!(
                         "Artifact {target_ref} is not a {expected_kind}"
                     )));
                 }
@@ -2726,6 +2833,7 @@ fn preflight_share_blocking(
             &reader,
             &core.state.host,
             start_watermark.flag_enable_seq,
+            peer_policy,
         )
         .map_err(PreflightError::Transient)?;
         (start_watermark, thread_cwd, artifact_value, withheld)
@@ -5598,20 +5706,74 @@ pub(crate) fn on_artifact_updated(
 // Workflow & Agent Tool Execution
 // ---------------------------------------------------------------------------
 
-/// Central authorization choke point enforced for local and agent share
-/// operations (`share_list`, `share_create` updating existing rows,
+fn peer_may_access_thread(
+    core_host: &str,
+    thread: &Thread,
+    actor: &Actor,
+    policy: &CallPolicy,
+) -> bool {
+    thread.host == core_host
+        && !thread.deleted
+        && !is_thread_blocked_for_sharing(thread)
+        && policy.allows_thread_flags(actor, &thread.flags)
+}
+
+/// Verifies that `thread_id` names an owned, non-deleted, non-blocked thread
+/// allowed by `policy` for `actor`, with a uniform refusal (no ID oracle).
+fn verify_peer_thread(
+    core_host: &str,
+    store: &Store,
+    thread_id: &str,
+    actor: &Actor,
+    policy: &CallPolicy,
+) -> Result<()> {
+    let ok = store
+        .find_thread(thread_id)?
+        .is_some_and(|t| peer_may_access_thread(core_host, &t, actor, policy));
+    ensure!(ok, "Not available on this host");
+    Ok(())
+}
+
+fn verify_peer_list_targets(
+    core_host: &str,
+    store: &Store,
+    workflow_thread_id: &str,
+    explicit_thread_id: Option<&str>,
+    actor: &Actor,
+    policy: &CallPolicy,
+) -> Result<()> {
+    if !workflow_thread_id.is_empty() {
+        verify_peer_thread(core_host, store, workflow_thread_id, actor, policy)?;
+    }
+    if let Some(tid) = explicit_thread_id {
+        verify_peer_thread(core_host, store, tid, actor, policy)?;
+    }
+    Ok(())
+}
+
+/// Central authorization choke point enforced for local, personal-peer, and
+/// agent share operations (`share_list`, `share_create` updating existing rows,
 /// `share_update`, `share_set_live_sync`, `share_revoke`, `share_artifact`).
 ///
-/// In v1, artifact sharing is strictly local-user-only (plus in-turn agents on
-/// the owning host); peers and shared-daemon clients are refused before any
-/// SQLite lookup in `session.rs`, `workflow.rs`, and `execute_workflow`.
+/// Unthreaded shares are invisible to peers; peers may only access shares tied
+/// to an owned, non-deleted, non-blocked thread allowed by `policy`.
 fn authorize_share_for_caller(
+    core_host: &str,
     row: &ShareRecord,
     caller: ShareCaller<'_>,
     owner_thread: Option<&Thread>,
 ) -> Result<()> {
     match caller {
         ShareCaller::LocalUser => Ok(()),
+        ShareCaller::Peer { actor, policy } => {
+            if row.thread_id.as_deref().is_none_or(str::is_empty)
+                || !owner_thread
+                    .is_some_and(|t| peer_may_access_thread(core_host, t, actor, policy))
+            {
+                bail!("Not available on this host");
+            }
+            Ok(())
+        }
         ShareCaller::Agent { caller_thread_id } => {
             let Some(tid) = row.thread_id.as_deref().filter(|s| !s.is_empty()) else {
                 bail!("Agents may only access shares belonging to the current thread");
@@ -5639,6 +5801,9 @@ async fn load_share_for_caller(
     let (row, owner_thread) = {
         let reader = core.state.reader.lock();
         let Some(row) = get_share(&reader, id)? else {
+            if matches!(caller, ShareCaller::Peer { .. }) {
+                bail!("Not available on this host");
+            }
             bail!("Share not found");
         };
         let owner_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
@@ -5647,7 +5812,7 @@ async fn load_share_for_caller(
         };
         (row, owner_thread)
     };
-    authorize_share_for_caller(&row, caller, owner_thread.as_ref())?;
+    authorize_share_for_caller(&core.state.host, &row, caller, owner_thread.as_ref())?;
     Ok(row)
 }
 
@@ -5723,6 +5888,7 @@ pub(crate) async fn share_list_workflow(
     workflow_thread_id: &str,
     input: &Value,
     caller: ShareCaller<'_>,
+    snapshot_withheld: Option<&mut Option<HashSet<String>>>,
 ) -> Result<Value> {
     let target_kind = match input.get("targetKind").and_then(Value::as_str) {
         Some(raw) if !raw.is_empty() => Some(ShareTargetKind::parse(raw)?),
@@ -5731,7 +5897,14 @@ pub(crate) async fn share_list_workflow(
     let explicit_thread_id = input
         .get("threadId")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let ShareCaller::Peer { actor, policy } = caller
+        && let Some(tid) = explicit_thread_id
+    {
+        let reader = core.state.reader.lock();
+        verify_peer_thread(&core.state.host, &reader, tid, actor, policy)?;
+    }
     let thread_filter = explicit_thread_id
         .or_else(|| {
             if target_kind == Some(ShareTargetKind::File) {
@@ -5761,7 +5934,7 @@ pub(crate) async fn share_list_workflow(
     let (canonical_ref, query_cwd) = if target_kind == Some(ShareTargetKind::File)
         && let Some(ref tref) = target_ref
     {
-        let fallback_cwd = if input_cwd.is_some() {
+        let fallback_cwd = if input_cwd.is_some() && !matches!(caller, ShareCaller::Peer { .. }) {
             input_cwd.clone()
         } else {
             let cwd_tid = thread_filter
@@ -5803,8 +5976,27 @@ pub(crate) async fn share_list_workflow(
         (None, None)
     };
 
-    let (records, owner_threads, artifact_snapshots) = {
+    let (records, artifact_snapshots, captured_withheld) = {
         let reader = core.state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
+        let captured = match caller {
+            ShareCaller::Peer { actor, policy } => {
+                verify_peer_list_targets(
+                    &core.state.host,
+                    &reader,
+                    workflow_thread_id,
+                    explicit_thread_id,
+                    actor,
+                    policy,
+                )?;
+                Some(crate::session::peer_withheld_threads(&reader, actor, policy)?.0)
+            }
+            _ => None,
+        };
         let rows = list_shares_from_store(
             &reader,
             thread_filter.as_deref(),
@@ -5822,8 +6014,21 @@ pub(crate) async fn share_list_workflow(
                 owners.insert(tid.to_owned(), reader.find_thread(tid)?);
             }
         }
+        // Enforce the central authorization choke point BEFORE reading artifacts or hashing files.
+        let authorized_rows: Vec<ShareRecord> = rows
+            .into_iter()
+            .filter(|row| {
+                let owner = row
+                    .thread_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|tid| owners.get(tid))
+                    .and_then(|opt| opt.as_ref());
+                authorize_share_for_caller(&core.state.host, row, caller, owner).is_ok()
+            })
+            .collect();
         let mut artifact_map: HashMap<String, Value> = HashMap::new();
-        for row in &rows {
+        for row in &authorized_rows {
             if row.state == ShareState::Active
                 && matches!(
                     row.target_kind,
@@ -5836,35 +6041,17 @@ pub(crate) async fn share_list_workflow(
                 artifact_map.insert(row.target_ref.clone(), val);
             }
         }
-        (rows, owners, artifact_map)
+        (authorized_rows, artifact_map, captured)
     };
+    if let (Some(slot), Some(w)) = (snapshot_withheld, captured_withheld) {
+        *slot = Some(w);
+    }
 
-    let agent_caller_tid = match caller {
-        ShareCaller::Agent { caller_thread_id } => Some(caller_thread_id.to_owned()),
-        _ => None,
-    };
-
-    // Enforce the central authorization choke point BEFORE hashing or returning rows.
     let core_for_hash = core.clone();
-    let views = tokio::task::spawn_blocking(move || -> Vec<ShareView> {
+    let mut views = tokio::task::spawn_blocking(move || -> Vec<ShareView> {
         let available = providers(&core_for_hash);
-        let caller_ref = match agent_caller_tid.as_deref() {
-            Some(tid) => ShareCaller::Agent {
-                caller_thread_id: tid,
-            },
-            None => ShareCaller::LocalUser,
-        };
         records
             .into_iter()
-            .filter(|row| {
-                let owner = row
-                    .thread_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|tid| owner_threads.get(tid))
-                    .and_then(|opt| opt.as_ref());
-                authorize_share_for_caller(row, caller_ref, owner).is_ok()
-            })
             .map(|row| {
                 let changed = if row.state == ShareState::Active {
                     let current = match row.target_kind {
@@ -5893,6 +6080,40 @@ pub(crate) async fn share_list_workflow(
     })
     .await
     .context("Joining share list hashing task")?;
+
+    #[cfg(test)]
+    pass_gate_hook(&core.state.shares.before_list_revalidate_hook).await;
+
+    // Always revalidate against blocked/private/deleted transitions that occurred while
+    // off-lock file hashing ran (even when the peer supports `private` so session
+    // withheld-flag checks would not catch the transition, or on unflagged deletions).
+    if let ShareCaller::Peer { actor, policy } = caller {
+        let reader = core.state.reader.lock();
+        verify_peer_list_targets(
+            &core.state.host,
+            &reader,
+            workflow_thread_id,
+            explicit_thread_id,
+            actor,
+            policy,
+        )?;
+        let mut allowed_cache: HashMap<String, bool> = HashMap::new();
+        views.retain_mut(|view| {
+            let Ok(Some(current)) = get_share(&reader, &view.id) else {
+                return false;
+            };
+            let Some(tid) = current.thread_id.as_deref().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            let allowed = *allowed_cache.entry(tid.to_owned()).or_insert_with(|| {
+                verify_peer_thread(&core.state.host, &reader, tid, actor, policy).is_ok()
+            });
+            if allowed {
+                view.thread_id = current.thread_id;
+            }
+            allowed
+        });
+    }
 
     Ok(json!({ "shares": views }))
 }
@@ -5990,6 +6211,23 @@ pub(crate) async fn share_create_workflow(
             // Pin strictly to `caller_thread_id` and its own workspace root: never
             // trust agent-supplied `threadId` or `cwd`.
             (Some(caller_thread_id), None)
+        }
+        ShareCaller::Peer { .. } => {
+            let wf_tid = (!workflow_thread_id.is_empty()).then_some(workflow_thread_id);
+            let inp_tid = input
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(wf), Some(inp)) = (wf_tid, inp_tid)
+                && wf != inp
+            {
+                bail!("Conflicting threadId in peer share request");
+            }
+            let tid = wf_tid
+                .or(inp_tid)
+                .context("A thread is required for peer artifact sharing")?;
+            (Some(tid), None)
         }
         ShareCaller::LocalUser => (
             input
@@ -6113,6 +6351,10 @@ pub(crate) async fn share_create_workflow(
                     if t.deleted || is_thread_blocked_for_sharing(&t) {
                         bail!("Private or restricted threads cannot be shared");
                     }
+                    if let ShareCaller::Peer { actor, policy } = caller {
+                        ensure!(store.owns(&t), "Share it from the host that owns it");
+                        policy.require_thread_flags(actor, &t.flags)?;
+                    }
                 }
                 if is_target_artifact_unavailable(
                     store,
@@ -6131,6 +6373,9 @@ pub(crate) async fn share_create_workflow(
                 let existing = find_active_by_source(store, provider.id(), &source_key)?;
                 match existing {
                     Some(row) => {
+                        if matches!(caller, ShareCaller::Peer { .. }) {
+                            bail!("Not available on this host");
+                        }
                         let orig_thread = match row.thread_id.as_deref().filter(|s| !s.is_empty()) {
                             Some(orig_tid) => {
                                 let Some(orig) = store.find_thread(orig_tid)? else {
@@ -6143,7 +6388,12 @@ pub(crate) async fn share_create_workflow(
                             }
                             None => None,
                         };
-                        authorize_share_for_caller(&row, caller, orig_thread.as_ref())?;
+                        authorize_share_for_caller(
+                            &core.state.host,
+                            &row,
+                            caller,
+                            orig_thread.as_ref(),
+                        )?;
                         if let ShareCaller::Agent { caller_thread_id } = caller
                             && row.thread_id.as_deref() != Some(caller_thread_id)
                         {
@@ -6855,10 +7105,10 @@ pub(crate) async fn share_revoke_workflow(
     if let Some(done_rx) = enqueue_pending_revoke_worker(core, id.to_owned(), true, None) {
         let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
     }
-    let updated = {
-        let reader = core.state.reader.lock();
-        get_share(&reader, id)?.context("Share not found")?
-    };
+    // Re-authorize the reloaded share before returning its metadata (if its thread became
+    // private, deleted, or withheld during the wait, refuse without leaking URL/title/audience
+    // while the durable pending_revoke worker continues uninterrupted).
+    let updated = load_share_for_caller(core, id, caller).await?;
     Ok(json!({ "share": to_share_view(core, &providers(core), updated, false) }))
 }
 
@@ -7063,7 +7313,7 @@ pub(crate) async fn share_artifact_tool(
                 "targetRef": args.target_ref,
                 "includeRevoked": args.include_revoked.unwrap_or(false),
             });
-            share_list_workflow(core, thread_id, &list_input, caller).await
+            share_list_workflow(core, thread_id, &list_input, caller, None).await
         }
         ShareToolOp::Revoke => {
             let share_id = args
@@ -7238,21 +7488,34 @@ pub(crate) fn execute_workflow<'a>(
     agent: bool,
     shared_client: bool,
     peer_policy: Option<(&'a Actor, &'a CallPolicy)>,
+    snapshot_withheld: Option<&'a mut Option<HashSet<String>>>,
 ) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
-        if peer_policy.is_some() || shared_client {
+        if shared_client {
             bail!("Not available on this host");
         }
-        let caller = if agent {
+        let thread_id = thread_id.trim();
+        let caller = if let Some((actor, policy)) = peer_policy {
+            ensure!(!agent, "Not available on this host");
+            authorize_workflow_session(core, actor, operation, shared_client)?;
+            if !thread_id.is_empty() {
+                let reader = core.state.reader.lock();
+                verify_peer_thread(&core.state.host, &reader, thread_id, actor, policy)?;
+            }
+            ShareCaller::Peer { actor, policy }
+        } else if agent {
             ShareCaller::Agent {
                 caller_thread_id: thread_id,
             }
         } else {
+            authorize_workflow_session(core, &Actor::User, operation, shared_client)?;
             ShareCaller::LocalUser
         };
         match operation {
             "share_providers" => share_providers_workflow(core).await,
-            "share_list" => share_list_workflow(core, thread_id, &input, caller).await,
+            "share_list" => {
+                share_list_workflow(core, thread_id, &input, caller, snapshot_withheld).await
+            }
             "share_create" => share_create_workflow(core, thread_id, &input, caller).await,
             "share_update" => share_update_workflow(core, &input, caller).await,
             "share_set_live_sync" => share_set_live_sync_workflow(core, &input, caller).await,

@@ -2040,7 +2040,6 @@ export function ThreadChat({
                   ? `${unavailable.reason ?? `No provider ${modelHost ? `on ${hostName(thread, hosts)}` : 'here'} serves ${model}.`} Choose a model with ${label(config, 'model_palette')}.`
                   : `Choose model with ${label(config, 'model_palette')}`
               }
-              disabled={busy}
               onClick={() => {
                 openPalette();
               }}

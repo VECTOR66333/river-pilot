@@ -232,14 +232,14 @@ private fun ComputersSection(
                         }
                     }
                 }
-                val connecting = model.directPairingHost == host.id
+                val connecting = model.directPairingHost == host.id && !model.directPairIsAutomatic
                 val offerDirect = model.canConnectDirectly(host) || connecting
                 val directError = model.directPairErrors[host.id]?.takeIf { !direct }
                 if (offerDirect || directError != null) {
                     Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 16.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         if (offerDirect) {
                             Text("Pairs this phone directly with this computer so it works even when your desktop is off.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            val busy = model.directPairingHost != null || model.pairingState is AppModel.PairingState.Pairing
+                            val busy = (model.directPairingHost != null && !model.directPairIsAutomatic) || model.pairingState is AppModel.PairingState.Pairing
                             TextButton(
                                 onClick = { model.connectDirectly(host.id) },
                                 enabled = !connecting && !busy,

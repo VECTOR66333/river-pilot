@@ -529,14 +529,30 @@ pub const ONE_WAY_SHARED_HOST: &str = "one_way_shared_host";
 /// (`Request::PhonePairOffer`). Withheld from shared-daemon links.
 pub const PHONE_PAIR_OFFER: &str = "phone_pair_offer";
 
+/// A daemon capability: `Request::PhonePairOffer` also re-issues a key-bound
+/// `v=2` offer when the requesting phone's exact device key is already paired
+/// (preserving the existing row and live sessions). Withheld from
+/// shared-daemon links.
+pub const PHONE_PAIR_REISSUE: &str = "phone_pair_reissue";
+
+/// A daemon capability: a directly linked personal peer may run the
+/// peer-callable artifact-sharing workflows (`share_providers`, `share_list`,
+/// `share_create` for new shares only, and `share_revoke`) for visible owned
+/// threads on this daemon. Withheld from shared-daemon links; `share_update`,
+/// `share_set_live_sync`, `share_byo`, `share_forget_removed_provider`, and
+/// `share_artifact` remain local-only on the owning computer.
+pub const PEER_ARTIFACT_SHARES: &str = "peer_artifact_shares";
+
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 5] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 7] = [
     HOST_RUN,
     THREAD_HANDOFF,
     PEER_ANSWER,
     PEER_AGENT_READS,
     PHONE_PAIR_OFFER,
+    PHONE_PAIR_REISSUE,
+    PEER_ARTIFACT_SHARES,
 ];
 
 /// A client capability: this window was launched in isolated shared-client

@@ -248,7 +248,7 @@ class DirectRoutesTest {
             assertEquals(
                 listOf(
                     DirectLink.Event.Confirm("418207"),
-                    DirectLink.Event.PairingFailed(said, restored = false),
+                    DirectLink.Event.PairingFailed(said, restored = false, code = refusal.code),
                 ),
                 events,
                 "a refusal, not a drop: no Confirm(null), and the attempt ends",

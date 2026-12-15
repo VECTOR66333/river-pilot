@@ -1628,6 +1628,14 @@ pub(crate) async fn lock_fallback_for_test() -> tokio::sync::MutexGuard<'static,
     FALLBACK_LOCK.lock().await
 }
 
+fn same_phone_key(existing: &PairedPhone, key: &crate::phone_pairing::ValidatedP256Key) -> bool {
+    base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        &existing.public_key,
+    )
+    .is_ok_and(|stored| crate::phone_pairing::ct_eq(&stored, key.as_bytes()))
+}
+
 fn validate_peer_offer(
     core: &Core,
     from: &str,
@@ -1670,15 +1678,10 @@ fn validate_peer_offer(
             "This phone was revoked on {name}; pair it again from its Settings → Phones"
         );
         if let Some(existing) = store.paired_phone(&device)? {
-            let same = base64::Engine::decode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                &existing.public_key,
-            )
-            .is_ok_and(|stored| crate::phone_pairing::ct_eq(&stored, key.as_bytes()));
-            if same {
-                bail!("This phone is already paired directly with {name}");
-            }
-            bail!("Another phone is already paired on {name} under this key's id");
+            anyhow::ensure!(
+                same_phone_key(&existing, &key),
+                "Another phone is already paired on {name} under this key's id"
+            );
         }
     }
     anyhow::ensure!(
@@ -1753,7 +1756,9 @@ pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> 
                         && {
                             let store = c.state.store.lock();
                             store.is_direct_pair_revoked(&device).is_ok_and(|r| !r)
-                                && store.paired_phone(&device).is_ok_and(|p| p.is_none())
+                                && store
+                                    .paired_phone(&device)
+                                    .is_ok_and(|p| p.is_none_or(|e| same_phone_key(&e, &key)))
                         }
                 },
             )?;
@@ -1890,15 +1895,174 @@ pub fn link(address: &str, port: u16, pin: &str, code: &str, host: &str, name: &
     )
 }
 
-/// `link` as an SVG QR code.
+const PILOT_MARK_CHEVRON: &str = "M128.2,267.7 Q117.0,253.5 131.2,242.4 L243.6,154.0 Q256,144.3 268.4,154.0 L395.0,253.5 L380.2,272.3 Q369.0,286.5 354.9,275.4 L256,197.7 L143.0,286.5 L128.2,267.7Z";
+const PILOT_MARK_WAVE: &str = "M135,340.8Q135,322.8 152.9,314.8L160.8,312.0L168.5,309.7L176.0,307.9L183.3,306.6L190.3,305.8L197.2,305.4L203.9,305.5L212.4,306.1L218.6,307.0L224.5,308.2L235.6,311.1L247.5,315.1L271.9,324.4L283.6,328.1L289.5,329.5L295.6,330.6L301.9,331.3L308.6,331.6L315.8,331.5L321.5,331.0L329.7,329.8L336.3,328.5L343.3,326.8L350.7,324.5L358.7,321.8L367.1,318.6Q375,315.4 375,315.4L375,342.5Q375,360.5 357.4,366.4L348.4,368.8L339.7,370.6L331.4,372.0L323.3,373.0L315.6,373.5L308.1,373.6L300.9,373.3L293.9,372.6L287.3,371.7L280.9,370.5L274.8,369.1L267.1,367.0L254.6,362.8L230.1,353.5L219.4,350.1L214.2,348.9L210.3,348.2L205.0,347.6L201.0,347.4L195.3,347.5L189.3,348.1L182.8,349.4L175.7,351.3L168.0,354.0L161.7,356.6L152.6,360.9L145.2,364.8Q135,370.4 135,370.4Z";
+
+/// ISO/IEC 18004 Table E.1 alignment pattern center coordinates for `version`.
+fn qr_alignment_coords(version: qrcode::Version) -> Vec<usize> {
+    let qrcode::Version::Normal(v) = version else {
+        return Vec::new();
+    };
+    if v <= 1 {
+        return Vec::new();
+    }
+    let v_usize = v as usize;
+    let w = v_usize * 4 + 17;
+    let count = v_usize / 7 + 2;
+    if count == 2 {
+        return vec![6, w - 7];
+    }
+    let last = w - 7;
+    let span = last - 6;
+    let mut step = (span * 2 + (count - 1)) / (2 * (count - 1));
+    if step % 2 == 1 {
+        step += 1;
+    }
+    let mut coords = Vec::with_capacity(count);
+    coords.push(6);
+    for i in (1..count).rev() {
+        coords.push(last - (i - 1) * step);
+    }
+    coords.sort_unstable();
+    coords
+}
+
+/// `link` as a styled SVG QR code: concentric rounded card and finder eyes,
+/// rounded alignment rings, circular data dots, and a centered River Pilot
+/// medallion cleared within quartile Reed-Solomon error correction.
 pub fn qr_svg(link: &str) -> Result<String> {
-    let code = qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::M)
-        .context("making the pairing QR code")?;
-    Ok(code
-        .render::<qrcode::render::svg::Color<'_>>()
-        .min_dimensions(240, 240)
-        .quiet_zone(true)
-        .build())
+    use std::fmt::Write as _;
+
+    let (code, badged) = match qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::Q)
+    {
+        Ok(code) => {
+            let width = code.width();
+            (code, width >= 29)
+        }
+        Err(_) => (
+            qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::M)
+                .context("making the pairing QR code")?,
+            false,
+        ),
+    };
+
+    let w = code.width();
+    let pad = 4usize;
+    // Scale coordinates by 2 so every module center (2 * (x + pad) + 1) is an integer.
+    let total = (w + pad * 2) * 2;
+    let center = total as f64 * 0.5;
+    let card_rx = ((pad as f64 + 1.95) * 2.0).min(total as f64 * 0.085);
+
+    let n2 = (w * 2) as f64;
+    let medallion_r = (n2 * 0.098).min(14.6);
+    let dot_r = 0.90_f64;
+    let clear_r = medallion_r + 1.8 + dot_r;
+    let clear_r2 = clear_r * clear_r;
+
+    let ac = qr_alignment_coords(code.version());
+    let mut all_aligns = Vec::new();
+    let mut kept_aligns = Vec::new();
+    for &ay in &ac {
+        for &ax in &ac {
+            if (ax < 8 && ay < 8) || (ax >= w - 8 && ay < 8) || (ax < 8 && ay >= w - 8) {
+                continue;
+            }
+            all_aligns.push((ax, ay));
+            let x0 = ((ax - 2 + pad) * 2) as f64;
+            let x1 = ((ax + 3 + pad) * 2) as f64;
+            let y0 = ((ay - 2 + pad) * 2) as f64;
+            let y1 = ((ay + 3 + pad) * 2) as f64;
+            let nx = center.clamp(x0, x1) - center;
+            let ny = center.clamp(y0, y1) - center;
+            if !badged || (nx * nx + ny * ny >= (medallion_r + 1.2).powi(2)) {
+                kept_aligns.push((ax, ay));
+            }
+        }
+    }
+
+    let mut svg = String::with_capacity(w * w * 18 + 2048);
+    let _ = write!(
+        svg,
+        r#"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="264" height="264" viewBox="0 0 {total} {total}">"#
+    );
+    if badged {
+        svg.push_str(
+            r##"<defs><linearGradient id="pilot-qr-bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2B6CB0"/><stop offset="1" stop-color="#1E4E8C"/></linearGradient></defs>"##,
+        );
+    }
+    let _ = write!(
+        svg,
+        r##"<rect width="{total}" height="{total}" rx="{card_rx:.2}" fill="#ffffff"/>"##
+    );
+
+    svg.push_str(r##"<g fill="#0f0f0f">"##);
+    for y in 0..w {
+        for x in 0..w {
+            if code[(x, y)] != qrcode::Color::Dark {
+                continue;
+            }
+            if (x < 7 && y < 7) || (x >= w - 7 && y < 7) || (x < 7 && y >= w - 7) {
+                continue;
+            }
+            if all_aligns
+                .iter()
+                .any(|&(ax, ay)| x + 2 >= ax && x <= ax + 2 && y + 2 >= ay && y <= ay + 2)
+            {
+                continue;
+            }
+            let cx = (x + pad) * 2 + 1;
+            let cy = (y + pad) * 2 + 1;
+            if badged {
+                let dx = cx as f64 - center;
+                let dy = cy as f64 - center;
+                if dx * dx + dy * dy < clear_r2 {
+                    continue;
+                }
+            }
+            let r = if code.is_functional(x, y) {
+                0.96
+            } else {
+                dot_r
+            };
+            let _ = write!(svg, r#"<circle cx="{cx}" cy="{cy}" r="{r}"/>"#);
+        }
+    }
+    for &(ax, ay) in &kept_aligns {
+        let ox = (ax - 2 + pad) * 2;
+        let oy = (ay - 2 + pad) * 2;
+        let _ = write!(
+            svg,
+            r##"<rect x="{}" y="{}" width="8" height="8" rx="2.2" fill="none" stroke="#0f0f0f" stroke-width="1.7"/><circle cx="{}" cy="{}" r="0.95"/>"##,
+            ox + 1,
+            oy + 1,
+            ox + 5,
+            oy + 5,
+        );
+    }
+    for (fx, fy) in [(0, 0), (w - 7, 0), (0, w - 7)] {
+        let ox = (fx + pad) * 2;
+        let oy = (fy + pad) * 2;
+        let _ = write!(
+            svg,
+            r##"<rect x="{}" y="{}" width="12" height="12" rx="2.9" fill="none" stroke="#0f0f0f" stroke-width="2"/><rect x="{}" y="{}" width="6" height="6" rx="1.5"/>"##,
+            ox + 1,
+            oy + 1,
+            ox + 4,
+            oy + 4,
+        );
+    }
+    svg.push_str("</g>");
+
+    if badged {
+        let mark_scale = medallion_r * 0.003685;
+        let _ = write!(
+            svg,
+            r##"<circle cx="{center:.1}" cy="{center:.1}" r="{medallion_r:.2}" fill="url(#pilot-qr-bg)"/><g fill="#ffffff" transform="translate({center:.1} {center:.1}) scale({mark_scale:.5}) translate(-256 -258.95)"><path d="{PILOT_MARK_CHEVRON}"/><path d="{PILOT_MARK_WAVE}"/></g>"##
+        );
+    }
+
+    svg.push_str("</svg>");
+    Ok(svg)
 }
 
 /// `link` as a QR code for a terminal, two rows of modules per line.

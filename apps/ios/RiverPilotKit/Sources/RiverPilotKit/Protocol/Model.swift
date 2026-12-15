@@ -330,6 +330,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var documents: Bool?
     /// The host accepts `direct_pair` through a paired hub to issue a key-bound `v=2` link.
     public var directPair: Bool?
+    /// The host re-issues `direct_pair` offers idempotently for an already-paired phone key.
+    public var directPairRecoverable: Bool?
 }
 
 /// The `snapshot` result: everything the thread list needs, plus the control

@@ -534,8 +534,8 @@ function PairingBody({
       <img
         alt="Pairing code: scan it with the River Pilot app"
         src={`data:image/svg+xml;utf8,${encodeURIComponent(secret.svg)}`}
-        width={240}
-        height={240}
+        width={264}
+        height={264}
       />
       <p className="phone-once">
         <strong>Works once, for 10 minutes</strong>

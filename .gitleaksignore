@@ -1,0 +1,2 @@
+# The Linux packaging test put only the word "fake" inside PGP armor.
+f9ea202605b65d64d7b1d850fbe969c06abef862:scripts/test_linux_packages.py:private-key:404

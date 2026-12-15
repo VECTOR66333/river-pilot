@@ -1147,6 +1147,21 @@ pub fn is_shared_host(core: &Core, host: &str) -> bool {
 
 /// Sends `request` to the daemon that owns `host`'s threads.
 pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value> {
+    if let Request::Workflow { operation, .. } = &request
+        && crate::artifact_shares::is_share_workflow_op(operation)
+        && (!crate::artifact_shares::is_peer_share_workflow_op(operation)
+            || core.state.peers.is_shared()
+            || core.state.config.lock().shared_daemon.enabled
+            || is_shared_host(core, host)
+            || core
+                .state
+                .reader
+                .lock()
+                .remembered_shared(host)
+                .unwrap_or(true))
+    {
+        bail!("Not available on this host");
+    }
     if is_shared_host(core, host)
         && matches!(
             request,
@@ -1168,6 +1183,19 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
             link::LINK_ERROR
         );
     };
+    if let Request::Workflow { operation, .. } = &request
+        && crate::artifact_shares::is_peer_share_workflow_op(operation)
+    {
+        if !peer.session.connected() {
+            bail!("{}{} is offline", link::LINK_ERROR, peer.name);
+        }
+        if !peer.runs(link::PEER_ARTIFACT_SHARES) {
+            bail!(
+                "{} does not support remote artifact sharing yet; update River Pilot there",
+                peer.name
+            );
+        }
+    }
     let created = matches!(&request, Request::Workflow { operation, .. } if operation == "create");
     let forked = matches!(
         &request,
@@ -1221,6 +1249,9 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
                         ids.push(id.to_owned());
                     }
                     if let Some(t) = inp["thread"].as_str() {
+                        ids.push(t.to_owned());
+                    }
+                    if let Some(t) = inp["threadId"].as_str() {
                         ids.push(t.to_owned());
                     }
                 }
@@ -1954,6 +1985,8 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::RICH_HTML_BRIEFS,
     link::PEER_ANSWER,
     link::PHONE_PAIR_OFFER,
+    link::PHONE_PAIR_REISSUE,
+    link::PEER_ARTIFACT_SHARES,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).
     link::ONE_WAY_SHARED_HOST,
@@ -2980,6 +3013,23 @@ pub fn receive(core: &Core, host: &str, event: &str, payload: &Value) -> Result<
         "river-pilot-chatgpt" | "river-pilot-config" => host_models_changed(core, host),
         // A peer's phones status and Needs-you notices belong to that host alone.
         "river-pilot-phones" | "river-pilot-notices" => Ok(()),
+        crate::artifact_shares::EVENT => {
+            if is_shared_host(core, host) {
+                return Ok(());
+            }
+            // Stamp the authoritative sender host so a peer cannot spoof another host's event.
+            let mut clean = json!({ "host": host });
+            if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
+                clean["threadId"] = json!(tid);
+            }
+            if let Some(sid) = payload["shareId"].as_str().filter(|s| !s.is_empty()) {
+                clean["shareId"] = json!(sid);
+            }
+            if let Some(pid) = payload["providerId"].as_str().filter(|s| !s.is_empty()) {
+                clean["providerId"] = json!(pid);
+            }
+            core.emit_from(host, event, clean)
+        }
         _ => {
             for effective in resolve_live_event(core, host, event, payload.clone()) {
                 replica::apply(core, host, event, &effective)?;

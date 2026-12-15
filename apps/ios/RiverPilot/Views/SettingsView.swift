@@ -35,7 +35,7 @@ struct SettingsView: View {
                         let direct = model.isDirectlyPaired(host.id)
                         let status = model.pairingStatuses[host.id]
                         let canDirect = model.canDirectPair(host)
-                        let connecting = model.directPairingHostId == host.id
+                        let connecting = model.directPairingHostId == host.id && !model.directPairIsAutomatic
                         let directError = direct ? nil : model.directPairErrors[host.id]
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 10) {
@@ -80,7 +80,7 @@ struct SettingsView: View {
                                     Button("Connect directly") { model.connectDirectly(hostId: host.id) }
                                         .buttonStyle(.borderless)
                                         .font(.footnote.weight(.medium))
-                                        .disabled(model.directPairingHostId != nil || model.pairingState.isPairing)
+                                        .disabled((model.directPairingHostId != nil && !model.directPairIsAutomatic) || model.pairingState.isPairing)
                                         .accessibilityIdentifier("connect-directly-\(host.id)")
                                 }
                             }

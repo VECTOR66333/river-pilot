@@ -487,10 +487,12 @@ fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Val
         && snapshot
             .pointer("/config/phonesMoving")
             .is_none_or(Value::is_null);
+    let direct_pair_recoverable = direct_pair && peer.runs(crate::link::PHONE_PAIR_REISSUE);
     json!({
         "questionBatches": true,
         "questionDismiss": peer.runs(crate::link::DISMISS_QUESTION),
         "directPair": direct_pair,
+        "directPairRecoverable": direct_pair_recoverable,
         "models": false,
         "sidebarOrder": false,
         "dashboard": false,

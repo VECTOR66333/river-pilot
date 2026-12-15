@@ -264,7 +264,9 @@ before with 4001. A late `unpair` from a forgotten pairing never removes a new
 one.
 
 **Direct pairing via a linked personal computer** (`direct_pair` on the hub,
-`Request::PhonePairOffer` on the peer, capability `phone_pair_offer`): a phone
+`Request::PhonePairOffer` on the peer, capabilities `phone_pair_offer` and
+`phone_pair_reissue`, surfaced on proxied snapshots as `directPair` and
+`directPairRecoverable`): a phone
 already paired with a personal hub can request a short-lived (120 s),
 single-use, device-key-bound `v=2` offer from a directly linked personal peer
 unless `"Allow phones to connect"` was explicitly turned off there (`phones =
@@ -284,12 +286,14 @@ device public key against the bound key in constant time, verifies its live
 TLS-exporter P-256 signature, and welcomes immediately without clicking Allow,
 recording `pairedVia` (resolved to the peer's current name in Settings →
 Phones). Any key mismatch permanently closes the offer as `leaked`. If the phone
-is already paired with the peer, `direct_pair` refuses cleanly and a raced
-redemption preserves the existing row and live session untouched. Shared daemons
-are excluded at all three layers (`phone_pair_offer` is in
-`PEER_ONLY_CAPABILITIES`, hubs refuse shared hubs and shared targets, and peers
-refuse shared self or shared callers), and offers are strictly single-hop (never
-routed or forwarded).
+is already paired with the peer under the same device key (for instance, when it
+missed `Welcome` before saving the pairing), `direct_pair` runs every guard and
+re-issues a key-bound offer whose redemption preserves the existing row and live
+sessions untouched; a different key colliding with that device id is refused. Shared daemons
+are excluded at all three layers (`phone_pair_offer` and `phone_pair_reissue`
+are in `PEER_ONLY_CAPABILITIES`, hubs refuse shared hubs and shared targets, and
+peers refuse shared self or shared callers), and offers are strictly single-hop
+(never routed or forwarded).
 
 **Independent revocation across computers:** each computer owns its own
 `paired_phones` row so direct connections work while other computers are

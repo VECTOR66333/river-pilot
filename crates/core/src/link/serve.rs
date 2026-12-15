@@ -411,6 +411,12 @@ pub(crate) fn allow_platform_frame(shared_daemon: bool, line: &str) -> bool {
         && !line.starts_with(r#"{"platform":"open_url""#)
 }
 
+/// Suppresses `river-pilot-shares-changed` broadcast events on shared daemons
+/// and `shared_client` sessions (which cannot use artifact sharing).
+pub(crate) fn allow_share_event(shared: bool, line: &str) -> bool {
+    !shared || !line.starts_with(r#"{"event":"river-pilot-shares-changed""#)
+}
+
 /// Only the frame's own `from` says where it came from; a payload with a
 /// `from` of its own (a peer message names its sender) is this daemon's
 /// event like any other.
@@ -1733,6 +1739,7 @@ where
             let selected = move |thread: &str| selected(thread) || shown.shows(&client, thread);
             let mut encoder = Encoder::new(inbound.delta_rev, inbound.delta_tool);
             let audience = inbound.audience;
+            let shared_client = inbound.shared_client;
             let is_peer = audience == Audience::Peer || matches!(inbound.actor, Actor::Peer(_));
             let peer_supports_flags = inbound.peer_supports_thread_flags;
             let peer_supported_flags = inbound.peer_supported_flags.clone();
@@ -1741,8 +1748,10 @@ where
             let mut flag_filter = PeerFlagFilter::new(core.state.host.clone());
             tokio::spawn(async move {
                 forward_events(events, frames, selected, move |line| {
+                    let suppress_share = shared_client || (is_peer && core.state.peers.is_shared());
                     if !wanted(&line, audience)
                         || !allow_platform_frame(core.state.peers.is_shared(), &line)
+                        || !allow_share_event(suppress_share, &line)
                         || (peer_tail
                             && tails.load(std::sync::atomic::Ordering::Acquire)
                             && !tail_peer_wants(&line, &shows))
@@ -1784,6 +1793,7 @@ where
             turns,
             inbound.delta_rev,
             inbound.delta_tool,
+            inbound.shared_client,
         )),
     };
     let mut calls = tokio::task::JoinSet::new();
@@ -2759,7 +2769,10 @@ impl PeerFlagFilter {
         peer_supports_flags: bool,
         peer_supported_flags: &std::collections::BTreeSet<String>,
     ) -> Option<Arc<str>> {
-        if !crate::store::host_has_flagged_threads(&self.host) && !line.contains(r#""flags":"#) {
+        if !crate::store::host_has_flagged_threads(&self.host)
+            && !line.contains(r#""flags":"#)
+            && !line.starts_with(r#"{"event":"river-pilot-shares-changed""#)
+        {
             return Some(line);
         }
         let Ok(frame) = serde_json::from_str::<Frame>(&line) else {
@@ -2904,9 +2917,13 @@ impl PeerFlagFilter {
                     Some(line)
                 }
                 crate::artifact_shares::EVENT => {
-                    if let Some(thread_id) = payload["threadId"].as_str()
-                        && !thread_allowed(thread_id, None)
+                    if let Some(thread_id) = payload["threadId"].as_str().filter(|s| !s.is_empty())
                     {
+                        if !thread_allowed(thread_id, None) {
+                            return None;
+                        }
+                    } else if payload["shareId"].as_str().is_some_and(|s| !s.is_empty()) {
+                        // Unthreaded shares are local-only and invisible to peers.
                         return None;
                     }
                     Some(line)

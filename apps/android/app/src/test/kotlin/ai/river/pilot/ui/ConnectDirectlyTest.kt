@@ -5,7 +5,11 @@ import ai.river.pilot.DirectPairOffer
 import ai.river.pilot.PairingPreferences
 import ai.river.pilot.kit.Admission
 import ai.river.pilot.kit.Capabilities
+import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.Delivery
+import ai.river.pilot.kit.Direct
 import ai.river.pilot.kit.DirectPairing
+import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
 import ai.river.pilot.kit.IrohOffer
 import ai.river.pilot.kit.Lookup
@@ -27,11 +31,13 @@ import ai.river.pilot.kit.base64Url
 import android.app.Application
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -112,6 +118,7 @@ class ConnectDirectlyTest {
     private class ScriptedConnection(
         advertisedHosts: List<Pair<String, String>>,
         private val snapshots: Map<String, Snapshot>,
+        private val onSnapshot: (suspend (host: String) -> Snapshot?)? = null,
         private val onDirectPair:
             (suspend (host: String, id: Long, args: JsonElement?) -> String?)? =
             null,
@@ -119,7 +126,9 @@ class ConnectDirectlyTest {
         val incoming = Channel<String>(Channel.UNLIMITED)
         val directPairCalls = mutableListOf<Pair<String, JsonElement?>>()
         val snapshotCalls = mutableListOf<String>()
+        val calls = mutableListOf<Triple<String, String, JsonElement?>>()
         @Volatile var closed = false
+        @Volatile private var closeFailure: Exception? = null
         override val keepsItselfAlive: Boolean = true
 
         init {
@@ -146,11 +155,14 @@ class ConnectDirectlyTest {
             val host = obj["host"]?.jsonPrimitive?.content ?: return
             val id = obj["id"]?.jsonPrimitive?.long ?: return
             val call = obj["call"]?.jsonPrimitive?.content ?: return
+            val args = obj["args"]
+            synchronized(calls) { calls.add(Triple(host, call, args)) }
             when (call) {
                 "snapshot" -> {
                     synchronized(snapshotCalls) { snapshotCalls.add(host) }
                     val snap =
-                        snapshots[host]
+                        onSnapshot?.invoke(host)
+                            ?: snapshots[host]
                             ?: Snapshot(emptyList(), emptyList(), emptyList(), emptyMap())
                     val reply = buildJsonObject {
                         put("type", "result")
@@ -164,7 +176,6 @@ class ConnectDirectlyTest {
                     incoming.trySend(reply.toString())
                 }
                 "direct_pair" -> {
-                    val args = obj["args"]
                     synchronized(directPairCalls) { directPairCalls.add(host to args) }
                     onDirectPair?.invoke(host, id, args)?.let { incoming.trySend(it) }
                 }
@@ -181,9 +192,14 @@ class ConnectDirectlyTest {
         }
 
         override suspend fun receive(): String =
-            incoming.receiveCatching().getOrNull() ?: throw IOException("closed")
+            incoming.receiveCatching().getOrNull() ?: throw (closeFailure ?: IOException("closed"))
 
         override suspend fun ping() = Unit
+
+        fun closeWith(failure: Exception) {
+            closeFailure = failure
+            close()
+        }
 
         override fun close() {
             closed = true
@@ -217,14 +233,16 @@ class ConnectDirectlyTest {
             }
             .toString()
 
-    private fun snap(directPair: Boolean?): Snapshot =
+    private fun snap(directPair: Boolean?, recoverable: Boolean? = null): Snapshot =
         Snapshot(
             threads = emptyList(),
             items = emptyList(),
             queued = emptyList(),
             alerts = emptyMap(),
-            capabilities = Capabilities(directPair = directPair),
+            capabilities = Capabilities(directPair = directPair, directPairRecoverable = recoverable),
         )
+
+    private fun autoSnap(): Snapshot = snap(directPair = true, recoverable = true)
 
     @Test
     fun happyPathTapConnectDirectlyPromotesToDirectAndSavesStandardPairing() {
@@ -273,6 +291,7 @@ class ConnectDirectlyTest {
                         validPeerLink
                     },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -384,6 +403,7 @@ class ConnectDirectlyTest {
                         }
                     },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -441,6 +461,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { nextParsedLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -545,6 +566,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -612,6 +634,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -704,6 +727,7 @@ class ConnectDirectlyTest {
                         }
                     },
                     timing = fastTimeoutTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -785,6 +809,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -850,6 +875,7 @@ class ConnectDirectlyTest {
                         }
                     },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -960,6 +986,7 @@ class ConnectDirectlyTest {
                     parseLink = { validPeerLink },
                     backgroundPauseDelayMillis = 100L,
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -1077,6 +1104,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -1169,6 +1197,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -1223,6 +1252,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -1279,6 +1309,7 @@ class ConnectDirectlyTest {
                     },
                     parseLink = { validPeerLink },
                     timing = fastRelayTiming,
+                    autoDirectPair = false,
                 )
             )
         compose.runOnUiThread { model.store.start() }
@@ -1288,5 +1319,1518 @@ class ConnectDirectlyTest {
         compose.runOnUiThread { model.connectDirectly(peerId) }
         settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
         assertEquals(ThreadGrouping.ALL_HOSTS, model.orderingHost)
+    }
+
+    @Test
+    fun autoDirectPairEndToEndFailoverWhenLaptopOfflineKeepsVmInteractiveAndCalmBanner() {
+        // 1. Phone paired ONLY with laptop hub, default orderingHost == hubId, autoDirectPair = true (default).
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+            .edit()
+            .putString("sidebarOrderingHost", hubId)
+            .commit()
+        val vmThread =
+            RiverPilotThread(
+                id = "t-vm-live",
+                title = "VM build running independently",
+                cwd = "/vm",
+                model = "m",
+                placement = Placement.Active,
+                position = 0,
+                status = ThreadStatus.Running,
+                unread = false,
+            )
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val peerConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(peerId to "Build VM"),
+                snapshots =
+                    mapOf(
+                        peerId to
+                            Snapshot(
+                                threads = listOf(vmThread),
+                                items = emptyList(),
+                                queued = emptyList(),
+                                alerts = emptyMap(),
+                                capabilities = Capabilities(newThreads = true),
+                            )
+                    ),
+            )
+        val hubDialCount = AtomicInteger(0)
+        val holdHubRetry = CompletableDeferred<Unit>()
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> {
+                                        val attempt = hubDialCount.incrementAndGet()
+                                        if (attempt == 1) Admission(hubConn, hubPairing)
+                                        else {
+                                            holdHubRetry.await()
+                                            throw RelayError.NoPath("laptop asleep")
+                                        }
+                                    }
+                                    epPeer -> Admission(peerConn, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        val completionsBefore = model.pairingCompletions
+        compose.runOnUiThread { model.store.start() }
+
+        // 2. Phone automatically direct-pairs with VM silently (zero taps) and switches to All computers.
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        settled { model.store.host(peerId)?.thread("t-vm-live") != null }
+        assertEquals(listOf(hubPairing, peerPairing), model.pairings)
+        assertEquals(ThreadGrouping.ALL_HOSTS, model.orderingHost)
+        assertEquals(AppModel.PairingState.Idle, model.pairingState)
+        assertEquals(completionsBefore, model.pairingCompletions)
+        assertNull(model.notice)
+        assertNull(model.store.error.value)
+        assertTrue(model.directPairErrors.isEmpty())
+
+        // 3. Laptop hub closes and enters automatic background retry (retrying == true, state == Connecting).
+        hubConn.close()
+        settled {
+            model.store.host(hubId)?.online == false &&
+                hubDialCount.get() >= 2 &&
+                model.pairingStatuses.value[hubId]?.let {
+                    it.retrying && it.state == ConnectionState.Connecting
+                } == true
+        }
+
+        // 4. Header stays All computers (connected), VM live thread renders, retrying laptop shows calm offline banner (no spinner).
+        val hosts = model.store.hosts.value
+        assertNull(resolveRootHostId(model.orderingHost, hosts, model.pairings))
+        assertEquals(peerId, model.unifiedOrderingHost(hosts))
+        val sections =
+            ThreadTriage.sections(
+                hosts,
+                null,
+                Placement.Active,
+                model.unifiedOrderingHost(hosts),
+                model.pairings.associate { it.hostId to it.hostName },
+            )
+        assertTrue(sections.flatMap { it.rows }.any { it.thread.id == "t-vm-live" })
+        val emptyState =
+            resolveThreadListEmptyState(
+                hosts,
+                model.store.connection.value,
+                model.store.hostConnections.value,
+                model.pairingStatuses.value,
+                hasPairings = model.pairings.isNotEmpty(),
+                fallbackHostId = null,
+            )
+        val banner =
+            resolveSyncBannerState(
+                hosts,
+                model.store.connection.value,
+                model.store.hostConnections.value,
+                model.pairingStatuses.value,
+                hasRows = true,
+                emptyState = emptyState,
+            )
+        assertEquals(SyncBannerState.HostStatus(SyncBannerState.Kind.Offline, "Hub Desktop", 1), banner)
+        assertFalse(banner!!.isBusy)
+
+        // 5. Phone stays directly connected to VM and can send, steer, and create_thread directly on VM.
+        compose.runOnUiThread {
+            model.store.send(peerId, "t-vm-live", "queued follow-up", request = "req-send", delivery = Delivery.Queue)
+            model.store.send(peerId, "t-vm-live", "urgent steer", request = "req-steer", delivery = Delivery.Steer)
+        }
+        val createdKey = runBlocking {
+            model.store.startThread(peerId, "t-vm-new", "req-new", "Start task while laptop closed")
+        }
+        assertEquals(peerId, createdKey.host)
+        settled {
+            synchronized(peerConn.calls) {
+                peerConn.calls.count { it.first == peerId && it.second == "act" } >= 2 &&
+                    peerConn.calls.any { it.first == peerId && it.second == "create_thread" }
+            }
+        }
+        val peerActs = synchronized(peerConn.calls) {
+            peerConn.calls.filter { it.first == peerId && it.second == "act" }.map { it.third.toString() }
+        }
+        assertTrue(peerActs.any { it.contains("req-send") })
+        assertTrue(peerActs.any { it.contains("req-steer") })
+        assertFalse(
+            synchronized(hubConn.calls) {
+                hubConn.calls.any { it.first == peerId && (it.second == "act" || it.second == "create_thread") }
+            }
+        )
+        holdHubRetry.complete(Unit)
+    }
+
+    @Test
+    fun autoDirectPairSerializesMultipleVmsInSortedOrderAndContinuesAfterQuietFailure() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val epA =
+            RiverPilotAddress.Iroh("c".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.3:7842"))
+        val epB =
+            RiverPilotAddress.Iroh("d".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.4:7842"))
+        val epGate =
+            RiverPilotAddress.Iroh("e".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.5:7842"))
+        val vmA = "host-vm-a"
+        val vmB = "host-vm-b"
+        val linkA = PairingLink(epA, secretCode, vmA, "VM A")
+        val linkB = PairingLink(epB, secretCode, vmB, "VM B")
+        val linkGate = PairingLink(epGate, secretCode, "host-gate", "Gate")
+        val pairingB = DirectPairing(null, epB, vmB, "VM B", "dev-b")
+        val snapGate = CompletableDeferred<Unit>()
+        val rpcGateA = CompletableDeferred<Unit>()
+        val rpcStartedA = CompletableDeferred<Unit>()
+        val hubConn =
+            ScriptedConnection(
+                // Advertise B before A to prove deterministic sorted ID order when both are eligible.
+                advertisedHosts = listOf(hubId to "Hub Desktop", vmB to "VM B", vmA to "VM A"),
+                snapshots = mapOf(hubId to snap(null), vmA to autoSnap(), vmB to autoSnap()),
+                onSnapshot = { host ->
+                    if (host == vmA || host == vmB) snapGate.await()
+                    if (host == hubId) snap(null) else autoSnap()
+                },
+                onDirectPair = { host, id, _ ->
+                    when (host) {
+                        vmA -> {
+                            rpcStartedA.complete(Unit)
+                            rpcGateA.await()
+                            directPairError(host, id, "VM A temporarily busy")
+                        }
+                        vmB -> directPairResult(host, id, replyHost = vmB, link = "link-b")
+                        else -> error("unexpected host $host")
+                    }
+                },
+            )
+        val connB = ScriptedConnection(advertisedHosts = listOf(vmB to "VM B"), snapshots = mapOf(vmB to snap(null)))
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epB -> Admission(connB, pairingB)
+                                    epGate -> awaitCancellation()
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { if (it == "link-a") linkA else linkB },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.store.host(hubId)?.syncGeneration == 1 }
+        // Hold auto scheduling with an active manual pairing while both VM snapshots land so
+        // scheduleAutoDirectPair sees both current snapshots together.
+        compose.runOnUiThread { model.pair(linkGate) }
+        settled { model.pairingState is AppModel.PairingState.Pairing }
+        snapGate.complete(Unit)
+        settled {
+            model.store.host(vmA)?.hasCurrentSnapshot == true &&
+                model.store.host(vmB)?.hasCurrentSnapshot == true
+        }
+        assertTrue(synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.isEmpty() })
+
+        // Cancelling the manual pairing runs scheduleAutoDirectPair: vmA first (sorted ID), serialized.
+        compose.runOnUiThread { model.cancelPairing() }
+        settled { rpcStartedA.isCompleted && model.directPairingHost == vmA && model.directPairIsAutomatic }
+        assertEquals(listOf(vmA), synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.map { it.first } })
+
+        // Quiet failure on vmA leaves zero errors and automatically proceeds to vmB.
+        rpcGateA.complete(Unit)
+        settled { model.isDirectlyPaired(vmB) && model.directPairingHost == null }
+        assertEquals(listOf(vmA, vmB), synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.map { it.first } })
+        assertFalse(model.isDirectlyPaired(vmA))
+        assertTrue(model.directPairErrors.isEmpty())
+        assertNull(model.store.error.value)
+        assertNull(model.notice)
+        assertEquals(AppModel.PairingState.Idle, model.pairingState)
+    }
+
+    @Test
+    fun autoDirectPairSkipsUnsupportedAndDiskCachedSnapshotsUntilLiveSync() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        // Step 1: Populate disk-cached sidebar with peerId having directPair + directPairRecoverable = true.
+        val seedHub =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+            )
+        val first =
+            track(
+                AppModel(
+                    app,
+                    routes = {
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission = Admission(seedHub, hubPairing)
+                        }
+                    },
+                    timing = fastRelayTiming,
+                    autoDirectPair = false,
+                )
+            )
+        compose.runOnUiThread { first.store.start() }
+        settled { first.store.host(peerId)?.hasCurrentSnapshot == true }
+        val storageRoot = File(app.noBackupFilesDir, "river-pilot-mobile")
+        settled {
+            ShadowLooper.idleMainLooper(600, TimeUnit.MILLISECONDS)
+            storageRoot.walkTopDown().any {
+                it.isFile && it.parentFile?.name == "sidebar" && it.length() > 0L
+            }
+        }
+        runBlocking { first.close() }
+        models.remove(first)
+
+        // Step 2: Restart with default autoDirectPair = true, holding peerId's live snapshot behind a gate,
+        // alongside hosts that must NOT auto-pair (directPair false/omitted, directPairRecoverable
+        // missing/false, or directPair false with directPairRecoverable true).
+        val epRecoverOmitted =
+            RiverPilotAddress.Iroh("c".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.3:7842"))
+        val epRecoverFalse =
+            RiverPilotAddress.Iroh("d".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.4:7842"))
+        val recoverOmittedId = "host-recover-omitted"
+        val recoverFalseId = "host-recover-false"
+        val recoverOmittedLink = PairingLink(epRecoverOmitted, secretCode, recoverOmittedId, "Older VM")
+        val recoverFalseLink = PairingLink(epRecoverFalse, secretCode, recoverFalseId, "No-Reissue VM")
+        val recoverOmittedPairing = DirectPairing(null, epRecoverOmitted, recoverOmittedId, "Older VM", "dev-ro")
+        val recoverFalsePairing = DirectPairing(null, epRecoverFalse, recoverFalseId, "No-Reissue VM", "dev-rf")
+        val liveSnapGate = CompletableDeferred<Unit>()
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts =
+                    listOf(
+                        hubId to "Hub Desktop",
+                        "host-false" to "False VM",
+                        "host-omitted" to "Legacy VM",
+                        "host-pair-false" to "Pair-False VM",
+                        recoverOmittedId to "Older VM",
+                        recoverFalseId to "No-Reissue VM",
+                        peerId to "Build VM",
+                    ),
+                snapshots =
+                    mapOf(
+                        hubId to snap(null),
+                        "host-false" to snap(false),
+                        "host-omitted" to snap(null),
+                        "host-pair-false" to snap(directPair = false, recoverable = true),
+                        recoverOmittedId to snap(directPair = true, recoverable = null),
+                        recoverFalseId to snap(directPair = true, recoverable = false),
+                        peerId to autoSnap(),
+                    ),
+                onSnapshot = { host ->
+                    if (host == peerId) liveSnapGate.await()
+                    when (host) {
+                        "host-false" -> snap(false)
+                        "host-pair-false" -> snap(directPair = false, recoverable = true)
+                        recoverOmittedId -> snap(directPair = true, recoverable = null)
+                        recoverFalseId -> snap(directPair = true, recoverable = false)
+                        peerId -> autoSnap()
+                        else -> snap(null)
+                    }
+                },
+                onDirectPair = { host, id, _ ->
+                    when (host) {
+                        peerId -> directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                        recoverOmittedId -> directPairResult(host, id, replyHost = recoverOmittedId, link = "link-ro")
+                        recoverFalseId -> directPairResult(host, id, replyHost = recoverFalseId, link = "link-rf")
+                        else -> error("unexpected direct_pair for $host")
+                    }
+                },
+            )
+        val peerConn = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val roConn = ScriptedConnection(advertisedHosts = listOf(recoverOmittedId to "Older VM"), snapshots = mapOf(recoverOmittedId to snap(null)))
+        val rfConn = ScriptedConnection(advertisedHosts = listOf(recoverFalseId to "No-Reissue VM"), snapshots = mapOf(recoverFalseId to snap(null)))
+        val second =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epPeer -> Admission(peerConn, peerPairing)
+                                    epRecoverOmitted -> Admission(roConn, recoverOmittedPairing)
+                                    epRecoverFalse -> Admission(rfConn, recoverFalsePairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = {
+                        when (it) {
+                            "link-ro" -> recoverOmittedLink
+                            "link-rf" -> recoverFalseLink
+                            else -> validPeerLink
+                        }
+                    },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { second.store.start() }
+        settled {
+            second.store.host(hubId)?.syncGeneration == 1 &&
+                second.store.host("host-false")?.syncGeneration == 1 &&
+                second.store.host("host-omitted")?.syncGeneration == 1 &&
+                second.store.host("host-pair-false")?.syncGeneration == 1 &&
+                second.store.host(recoverOmittedId)?.syncGeneration == 1 &&
+                second.store.host(recoverFalseId)?.syncGeneration == 1 &&
+                second.store.host(peerId)?.let {
+                    it.online &&
+                        it.syncGeneration == 0 &&
+                        it.snapshot?.capabilities?.directPair == true &&
+                        it.snapshot?.capabilities?.directPairRecoverable == true
+                } == true
+        }
+        // Disk-cached capabilities (syncGeneration == 0) and hosts missing directPairRecoverable == true
+        // must trigger ZERO auto calls, even across foregrounded().
+        val hubGenBefore = second.store.host(hubId)!!.syncGeneration
+        compose.runOnUiThread {
+            second.foregrounded()
+            second.store.resync()
+        }
+        settled { (second.store.host(hubId)?.syncGeneration ?: 0) > hubGenBefore }
+        runBlocking { second.store.call(recoverOmittedId, "ping") }
+        assertNull(second.directPairingHost)
+        assertTrue(synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.isEmpty() })
+
+        // Release live snapshot for peerId -> syncGeneration > 0 triggers auto direct-pair for peerId ONLY.
+        liveSnapGate.complete(Unit)
+        settled { second.isDirectlyPaired(peerId) && second.directPairingHost == null }
+        assertEquals(listOf(peerId), synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.map { it.first } })
+
+        // Manual "Connect directly" stays gated on directPair == true alone and still succeeds on
+        // hosts whose directPairRecoverable is missing or false.
+        assertTrue(second.canConnectDirectly(second.store.host(recoverOmittedId)!!))
+        assertTrue(second.canConnectDirectly(second.store.host(recoverFalseId)!!))
+        compose.runOnUiThread { second.connectDirectly(recoverOmittedId) }
+        settled { second.isDirectlyPaired(recoverOmittedId) && second.directPairingHost == null }
+        compose.runOnUiThread { second.connectDirectly(recoverFalseId) }
+        settled { second.isDirectlyPaired(recoverFalseId) && second.directPairingHost == null }
+        assertEquals(
+            listOf(peerId, recoverOmittedId, recoverFalseId),
+            synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.map { it.first } },
+        )
+    }
+
+    @Test
+    fun autoDirectPairForgetHardStopSurvivesRestartAndClearsOnlyOnManualSuccess() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        var rpcMode = "ok"
+        fun makeHub() =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    if (rpcMode == "error") directPairError(host, id, "Manual attempt failed")
+                    else directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val hub1 = makeHub()
+        val peer1 = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val first =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hub1, hubPairing)
+                                    epPeer -> Admission(peer1, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { first.store.start() }
+        settled { first.isDirectlyPaired(peerId) && first.directPairingHost == null }
+        assertEquals(1, synchronized(hub1.directPairCalls) { hub1.directPairCalls.size })
+
+        // User forgets VM -> hard stop in same session even when hub resyncs VM.
+        compose.runOnUiThread { first.forget(peerId) }
+        settled { !first.isDirectlyPaired(peerId) }
+        settled { first.store.host(peerId)?.let { it.online && it.syncGeneration > 0 } == true }
+        val genBefore = first.store.host(peerId)!!.syncGeneration
+        compose.runOnUiThread { first.store.resync() }
+        settled { (first.store.host(peerId)?.syncGeneration ?: 0) > genBefore }
+        assertNull(first.directPairingHost)
+        assertEquals(1, synchronized(hub1.directPairCalls) { hub1.directPairCalls.size })
+        assertFalse(first.isDirectlyPaired(peerId))
+        runBlocking { first.close() }
+        models.remove(first)
+
+        // Simulate app restart (new AppModel with same SharedPreferences) -> STILL never auto-re-paired.
+        val hub2 = makeHub()
+        val peer2 = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val second =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hub2, hubPairing)
+                                    epPeer -> Admission(peer2, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { second.store.start() }
+        settled { second.store.host(peerId)?.syncGeneration == 1 }
+        assertNull(second.directPairingHost)
+        assertTrue(synchronized(hub2.directPairCalls) { hub2.directPairCalls.isEmpty() })
+        assertFalse(second.isDirectlyPaired(peerId))
+
+        // Manual "Connect directly" failure keeps opt-out intact.
+        rpcMode = "error"
+        compose.runOnUiThread { second.connectDirectly(peerId) }
+        settled { second.directPairingHost == null && second.directPairErrors[peerId] != null }
+        val prefs = app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+        assertTrue(peerId in prefs.getStringSet("directPairOptOut", emptySet()).orEmpty())
+
+        // Manual "Connect directly" success clears persisted opt-out.
+        rpcMode = "ok"
+        compose.runOnUiThread { second.connectDirectly(peerId) }
+        settled { second.isDirectlyPaired(peerId) && second.directPairingHost == null }
+        assertFalse(peerId in prefs.getStringSet("directPairOptOut", emptySet()).orEmpty())
+
+        // Forget again, then verify manual QR pairing success also clears persisted opt-out.
+        compose.runOnUiThread { second.forget(peerId) }
+        settled { !second.isDirectlyPaired(peerId) }
+        assertTrue(peerId in prefs.getStringSet("directPairOptOut", emptySet()).orEmpty())
+        compose.runOnUiThread { second.pair(validPeerLink) }
+        settled { second.isDirectlyPaired(peerId) && second.pairingState == AppModel.PairingState.Idle }
+        assertFalse(peerId in prefs.getStringSet("directPairOptOut", emptySet()).orEmpty())
+    }
+
+    @Test
+    fun autoDirectPairDaemon4001LiveRemovalAndHandshakeRefusalSurviveRestart() {
+        // (a) Live 4001 removal on a directly paired VM persists opt-out across restart.
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val hub1 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val peer1 = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val first =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hub1, hubPairing)
+                                    epPeer -> Admission(peer1, peerPairing)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { first.store.start() }
+        settled { first.isDirectlyPaired(peerId) && first.store.host(peerId)?.syncGeneration?.let { it >= 1 } == true }
+        settled { synchronized(peer1.snapshotCalls) { peerId in peer1.snapshotCalls } }
+
+        peer1.closeWith(DirectRefusal(Direct.CLOSE_NOT_PAIRED, "Removed."))
+        settled { !first.isDirectlyPaired(peerId) && first.notice != null }
+        assertEquals(1, synchronized(hub1.directPairCalls) { hub1.directPairCalls.size })
+        runBlocking { first.close() }
+        models.remove(first)
+
+        // Restart: live-revoked VM is NOT auto-re-paired.
+        val hub2 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val second =
+            track(
+                AppModel(
+                    app,
+                    routes = {
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission = Admission(hub2, hubPairing)
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { second.store.start() }
+        settled { second.store.host(peerId)?.syncGeneration == 1 }
+        assertNull(second.directPairingHost)
+        assertTrue(synchronized(hub2.directPairCalls) { hub2.directPairCalls.isEmpty() })
+        runBlocking { second.close() }
+        models.remove(second)
+
+        // (b) 4001 refusal during direct_pair Iroh handshake persists opt-out silently across restart.
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE).edit().clear().commit()
+        val peerDials = AtomicInteger(0)
+        val hub3 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val third =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hub3, hubPairing)
+                                    epPeer -> {
+                                        peerDials.incrementAndGet()
+                                        throw DirectRefusal(Direct.CLOSE_NOT_PAIRED, "revoked")
+                                    }
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { third.store.start() }
+        settled { peerDials.get() == 1 && third.directPairingHost == null }
+        assertFalse(third.isDirectlyPaired(peerId))
+        assertNull(third.directPairErrors[peerId])
+        assertNull(third.store.error.value)
+        assertNull(third.notice)
+        runBlocking { third.close() }
+        models.remove(third)
+
+        // Restart: 4001 handshake refusal persisted opt-out -> zero direct_pair calls on restart.
+        val hub4 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val fourth =
+            track(
+                AppModel(
+                    app,
+                    routes = {
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission = Admission(hub4, hubPairing)
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { fourth.store.start() }
+        settled { fourth.store.host(peerId)?.syncGeneration == 1 }
+        assertNull(fourth.directPairingHost)
+        assertTrue(synchronized(hub4.directPairCalls) { hub4.directPairCalls.isEmpty() })
+    }
+
+    @Test
+    fun autoDirectPairSkipsHostWithPendingRemovalMark() {
+        // (a) Pre-seed a pending removal mark left by an earlier app version (empty directPairOptOut):
+        // while unpair fails (peer offline), the mark stays and blocks auto direct-pairing.
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        PairingPreferences(app).removing.save(listOf(peerPairing))
+        var peerReachable = false
+        val hubConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                },
+            )
+        val peerUnpairConn =
+            ScriptedConnection(
+                advertisedHosts = listOf(peerId to "Build VM"),
+                snapshots = mapOf(peerId to snap(null)),
+            )
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn, hubPairing)
+                                    epPeer ->
+                                        if (peerReachable) Admission(peerUnpairConn, peerPairing)
+                                        else throw RelayError.NoPath("peer offline")
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.store.host(peerId)?.syncGeneration == 1 }
+        assertNull(model.directPairingHost)
+        assertTrue(synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.isEmpty() })
+        assertFalse(model.isDirectlyPaired(peerId))
+
+        // (b) Once the peer comes back and pending-removal unpair succeeds, the mark is dropped and
+        // directPairOptOut is persisted so subsequent live resyncs never auto-re-pair it.
+        peerReachable = true
+        val genBefore = model.store.host(peerId)!!.syncGeneration
+        compose.runOnUiThread { model.foregrounded() }
+        settled {
+            PairingPreferences(app).removing.load().isEmpty() &&
+                peerId in app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
+                    .getStringSet("directPairOptOut", emptySet()).orEmpty()
+        }
+        compose.runOnUiThread { model.store.resync() }
+        settled { (model.store.host(peerId)?.syncGeneration ?: 0) > genBefore }
+        runBlocking { model.store.call(peerId, "ping") }
+        assertNull(model.directPairingHost)
+        assertTrue(synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.isEmpty() })
+        assertFalse(model.isDirectlyPaired(peerId))
+    }
+
+    @Test
+    fun autoDirectPairFailuresStayQuietKeepProxyAndDoNotRetryOnResyncOrForeground() {
+        // Test RPC error, RPC timeout, and Iroh NoPath: each fails quietly, keeps proxy, and never
+        // retries on snapshot resync or foregrounded().
+        val fastTimeoutTiming =
+            RelayTiming(
+                connectTimeout = 200,
+                firstBackoff = 20,
+                maxBackoff = 50,
+                pingEvery = 60_000,
+                pongTimeout = 10_000,
+                stableConnection = 60_000,
+            )
+        for (mode in listOf("rpc_error", "rpc_timeout", "iroh_no_path")) {
+            app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE).edit().clear().commit()
+            PairingPreferences(app).saveAll(listOf(hubPairing))
+            val peerDials = AtomicInteger(0)
+            val rpcCalled = CompletableDeferred<Unit>()
+            val hubConn =
+                ScriptedConnection(
+                    advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                    snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                    onDirectPair = { host, id, _ ->
+                        rpcCalled.complete(Unit)
+                        when (mode) {
+                            "rpc_error" -> directPairError(host, id, "Phones are turned off")
+                            "rpc_timeout" -> null
+                            else -> directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                        }
+                    },
+                )
+            val model =
+                track(
+                    AppModel(
+                        app,
+                        routes = { addr ->
+                            object : DirectRoute {
+                                override val hasConnectDeadline = false
+
+                                override suspend fun admit(
+                                    request: RelayRequest,
+                                    claim: PairingClaim?,
+                                    confirm: (digits: String) -> Unit,
+                                ): Admission =
+                                    when (addr) {
+                                        epHub -> Admission(hubConn, hubPairing)
+                                        epPeer -> {
+                                            peerDials.incrementAndGet()
+                                            throw RelayError.NoPath("no route")
+                                        }
+                                        else -> error("unexpected $addr")
+                                    }
+                            }
+                        },
+                        parseLink = { validPeerLink },
+                        timing = fastTimeoutTiming,
+                    )
+                )
+            compose.runOnUiThread { model.store.start() }
+            settled { rpcCalled.isCompleted }
+            if (mode == "rpc_timeout") {
+                ShadowLooper.idleMainLooper(250, TimeUnit.MILLISECONDS)
+            }
+            settled {
+                model.directPairingHost == null &&
+                    (mode != "iroh_no_path" || peerDials.get() == 1)
+            }
+
+            assertFalse(mode, model.isDirectlyPaired(peerId))
+            assertNull(mode, model.directPairErrors[peerId])
+            assertNull(mode, model.store.error.value)
+            assertNull(mode, model.notice)
+            assertEquals(mode, AppModel.PairingState.Idle, model.pairingState)
+            assertFalse(mode, hubConn.closed)
+            assertTrue(mode, model.store.host(peerId)?.online == true)
+            assertEquals(mode, 1, synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.size })
+
+            // Resync and foregrounded() must NOT retry the already-attempted host in this session.
+            val genBefore = model.store.host(peerId)!!.syncGeneration
+            compose.runOnUiThread {
+                model.foregrounded()
+                model.store.resync()
+            }
+            settled { (model.store.host(peerId)?.syncGeneration ?: 0) > genBefore }
+            runBlocking { model.store.call(peerId, "ping") }
+            assertNull(mode, model.directPairingHost)
+            assertEquals(mode, 1, synchronized(hubConn.directPairCalls) { hubConn.directPairCalls.size })
+
+            runBlocking { model.close() }
+            models.remove(model)
+        }
+    }
+
+    @Test
+    fun autoDirectPairBackgroundCancelsCleanlyAllowsPauseAndForegroundCompletes() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val hubConnections = mutableListOf<ScriptedConnection>()
+        val dialStarted = CompletableDeferred<Unit>()
+        val dialCancelled = AtomicBoolean(false)
+        val allowPeer = AtomicBoolean(false)
+        val peerConn = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> {
+                                        val conn =
+                                            ScriptedConnection(
+                                                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                                                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                                                onDirectPair = { host, id, _ ->
+                                                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                                                },
+                                            )
+                                        synchronized(hubConnections) { hubConnections.add(conn) }
+                                        Admission(conn, hubPairing)
+                                    }
+                                    epPeer -> {
+                                        if (!allowPeer.get()) {
+                                            dialStarted.complete(Unit)
+                                            try {
+                                                awaitCancellation()
+                                            } catch (e: CancellationException) {
+                                                dialCancelled.set(true)
+                                                throw e
+                                            }
+                                        }
+                                        Admission(peerConn, peerPairing)
+                                    }
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    backgroundPauseDelayMillis = 100L,
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { dialStarted.isCompleted && model.directPairingHost == peerId && model.directPairIsAutomatic }
+        val firstHub = synchronized(hubConnections) { hubConnections.single() }
+
+        // Backgrounding mid-auto cancels cleanly, leaves zero errors, and lets pause() close hub.
+        compose.runOnUiThread { model.backgrounded() }
+        assertNull(model.directPairingHost)
+        assertFalse(model.directPairIsAutomatic)
+        ShadowLooper.idleMainLooper(150, TimeUnit.MILLISECONDS)
+        settled { dialCancelled.get() && firstHub.closed }
+        assertTrue(model.directPairErrors.isEmpty())
+        assertNull(model.notice)
+        assertNull(model.store.error.value)
+        assertFalse(model.isDirectlyPaired(peerId))
+
+        // Foregrounding resumes hub and completes the auto-upgrade for the previously interrupted host.
+        allowPeer.set(true)
+        compose.runOnUiThread { model.foregrounded() }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        assertTrue(model.directPairErrors.isEmpty())
+        assertNull(model.notice)
+    }
+
+    @Test
+    fun autoDirectPairManualPriorityPromotesSameHostSupersedesOtherAndQrQuietly() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val epA =
+            RiverPilotAddress.Iroh("c".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.3:7842"))
+        val epB =
+            RiverPilotAddress.Iroh("d".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.4:7842"))
+        val epQr =
+            RiverPilotAddress.Iroh("e".repeat(64), listOf("https://relay.example/"), Lookup.Public, listOf("192.0.2.5:7842"))
+        val vmA = "host-vm-a"
+        val vmB = "host-vm-b"
+        val qrId = "host-qr"
+        val linkA = PairingLink(epA, secretCode, vmA, "VM A")
+        val linkB = PairingLink(epB, secretCode, vmB, "VM B")
+        val linkQr = PairingLink(epQr, secretCode, qrId, "QR Mac")
+        val pairingA = DirectPairing(null, epA, vmA, "VM A", "dev-a")
+        val pairingB = DirectPairing(null, epB, vmB, "VM B", "dev-b")
+        val pairingQr = DirectPairing(null, epQr, qrId, "QR Mac", "dev-qr")
+
+        // (a) Manual "Connect directly" on SAME host promotes in-flight auto without re-sending RPC.
+        val rpcStartedA1 = CompletableDeferred<Unit>()
+        val rpcGateA1 = CompletableDeferred<Unit>()
+        val hub1 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", vmA to "VM A"),
+                snapshots = mapOf(hubId to snap(null), vmA to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    rpcStartedA1.complete(Unit)
+                    rpcGateA1.await()
+                    directPairResult(host, id, replyHost = vmA, link = "link-a")
+                },
+            )
+        val connA1 = ScriptedConnection(advertisedHosts = listOf(vmA to "VM A"), snapshots = mapOf(vmA to snap(null)))
+        val model1 =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hub1, hubPairing)
+                                    epA -> Admission(connA1, pairingA)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { linkA },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model1.store.start() }
+        compose.setContent { RiverPilotTheme { SettingsScreen(model1, onDone = {}) } }
+        settled { rpcStartedA1.isCompleted && model1.directPairingHost == vmA && model1.directPairIsAutomatic }
+        compose.waitForIdle()
+        // Background auto does NOT disable or turn the manual button into a spinner.
+        compose.onNodeWithTag("connect-directly-$vmA").assertIsEnabled()
+        compose.onNodeWithText("Connect directly").assertIsDisplayed()
+
+        // Tapping manual button on same host promotes in-flight auto to manual with zero extra RPCs.
+        compose.onNodeWithTag("connect-directly-$vmA").performClick()
+        settled { model1.directPairingHost == vmA && !model1.directPairIsAutomatic }
+        compose.waitForIdle()
+        compose.onNodeWithText("Connecting…").assertIsDisplayed()
+        compose.onNodeWithTag("connect-directly-$vmA").assertIsNotEnabled()
+        assertEquals(1, synchronized(hub1.directPairCalls) { hub1.directPairCalls.size })
+        rpcGateA1.complete(Unit)
+        settled { model1.isDirectlyPaired(vmA) && model1.directPairingHost == null }
+        assertEquals(1, synchronized(hub1.directPairCalls) { hub1.directPairCalls.size })
+        runBlocking { model1.close() }
+        models.remove(model1)
+
+        // (b) Manual "Connect directly" on DIFFERENT host supersedes auto quietly and resumes auto afterward,
+        // and (c) manual QR pairing supersedes auto quietly (zero error text) and resumes auto afterward.
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE).edit().clear().commit()
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val snapGateB2 = CompletableDeferred<Unit>()
+        val rpcStartedA2 = CompletableDeferred<Unit>()
+        val rpcStartedA2Second = CompletableDeferred<Unit>()
+        val rpcCountA2 = AtomicInteger(0)
+        val allowQr = CompletableDeferred<Admission>()
+        val hub2 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", vmA to "VM A", vmB to "VM B"),
+                snapshots = mapOf(hubId to snap(null), vmA to autoSnap(), vmB to autoSnap()),
+                onSnapshot = { host ->
+                    if (host == vmB) snapGateB2.await()
+                    if (host == hubId) snap(null) else autoSnap()
+                },
+                onDirectPair = { host, id, _ ->
+                    when (host) {
+                        vmA -> {
+                            when (rpcCountA2.incrementAndGet()) {
+                                1 -> {
+                                    rpcStartedA2.complete(Unit)
+                                    null
+                                }
+                                2 -> {
+                                    rpcStartedA2Second.complete(Unit)
+                                    null
+                                }
+                                else -> directPairResult(host, id, replyHost = vmA, link = "link-a")
+                            }
+                        }
+                        vmB -> directPairResult(host, id, replyHost = vmB, link = "link-b")
+                        else -> error("unexpected $host")
+                    }
+                },
+            )
+        val connA2 = ScriptedConnection(advertisedHosts = listOf(vmA to "VM A"), snapshots = mapOf(vmA to snap(null)))
+        val connB2 = ScriptedConnection(advertisedHosts = listOf(vmB to "VM B"), snapshots = mapOf(vmB to snap(null)))
+        val connQr = ScriptedConnection(advertisedHosts = listOf(qrId to "QR Mac"), snapshots = mapOf(qrId to snap(null)))
+        val model2 =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hub2, hubPairing)
+                                    epA -> Admission(connA2, pairingA)
+                                    epB -> Admission(connB2, pairingB)
+                                    epQr -> if (claim != null) allowQr.await() else Admission(connQr, pairingQr)
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { if (it == "link-a") linkA else linkB },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model2.store.start() }
+        settled { rpcStartedA2.isCompleted && model2.directPairingHost == vmA && model2.directPairIsAutomatic }
+        snapGateB2.complete(Unit)
+        settled { model2.store.host(vmB)?.hasCurrentSnapshot == true }
+
+        // Supersede auto vmA with manual connectDirectly(vmB).
+        compose.runOnUiThread { model2.connectDirectly(vmB) }
+        settled { model2.isDirectlyPaired(vmB) }
+        assertNull(model2.directPairErrors[vmA])
+        // After vmB finishes, auto resumes vmA (held open on call #2).
+        settled { rpcStartedA2Second.isCompleted && model2.directPairingHost == vmA && model2.directPairIsAutomatic }
+
+        // Supersede auto vmA with manual QR pair(linkQr): must cancel vmA quietly (zero error) and resume after QR!
+        compose.runOnUiThread { model2.pair(linkQr) }
+        settled { model2.directPairingHost == null && model2.pairingState is AppModel.PairingState.Pairing }
+        assertNull(model2.directPairErrors[vmA])
+        allowQr.complete(Admission(connQr, pairingQr))
+        settled { model2.isDirectlyPaired(qrId) && model2.isDirectlyPaired(vmA) && model2.directPairingHost == null }
+        assertTrue(model2.directPairErrors.isEmpty())
+        assertNull(model2.store.error.value)
+        assertNull(model2.notice)
+
+        // (d) Manual failure on an unattempted host must not trigger an immediate silent auto-retry.
+        runBlocking { model2.close() }
+        models.remove(model2)
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE).edit().clear().commit()
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val snapGate3 = CompletableDeferred<Unit>()
+        val rpcStartedZ = CompletableDeferred<Unit>()
+        val vmZ = "host-vm-z"
+        val hub3 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", vmA to "VM A", vmZ to "VM Z"),
+                snapshots = mapOf(hubId to snap(null), vmA to autoSnap(), vmZ to autoSnap()),
+                onSnapshot = { host ->
+                    if (host == vmA) snapGate3.await()
+                    if (host == hubId) snap(null) else autoSnap()
+                },
+                onDirectPair = { host, id, _ ->
+                    when (host) {
+                        vmZ -> {
+                            rpcStartedZ.complete(Unit)
+                            null
+                        }
+                        vmA -> directPairError(host, id, "VM A manual error")
+                        else -> error("unexpected $host")
+                    }
+                },
+            )
+        val model3 =
+            track(
+                AppModel(
+                    app,
+                    routes = {
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission = Admission(hub3, hubPairing)
+                        }
+                    },
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model3.store.start() }
+        settled { rpcStartedZ.isCompleted && model3.directPairingHost == vmZ && model3.directPairIsAutomatic }
+        snapGate3.complete(Unit)
+        settled { model3.store.host(vmA)?.syncGeneration == 1 }
+        // User taps manual "Connect directly" on vmA (which sorts before vmZ) and it fails:
+        // vmA stays errored and is NOT silently auto-retried; auto resumes vmZ instead.
+        compose.runOnUiThread { model3.connectDirectly(vmA) }
+        settled {
+            model3.directPairErrors[vmA] == "VM A manual error" &&
+                model3.directPairingHost == vmZ &&
+                model3.directPairIsAutomatic
+        }
+        assertEquals(1, synchronized(hub3.directPairCalls) { hub3.directPairCalls.count { it.first == vmA } })
+    }
+
+    @Test
+    fun autoDirectPairCancelsWhenIssuingHubForgottenOrRevokedAndRejectsDelayedWelcome() {
+        for (revokeHub in listOf(false, true)) {
+            app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE).edit().clear().commit()
+            PairingPreferences(app).saveAll(listOf(hubPairing))
+            val dialStarted = CompletableDeferred<Unit>()
+            val dialCancelled = AtomicBoolean(false)
+            val hubConn =
+                ScriptedConnection(
+                    advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                    snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                    onDirectPair = { host, id, _ ->
+                        directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                    },
+                )
+            val model =
+                track(
+                    AppModel(
+                        app,
+                        routes = { addr ->
+                            object : DirectRoute {
+                                override val hasConnectDeadline = false
+
+                                override suspend fun admit(
+                                    request: RelayRequest,
+                                    claim: PairingClaim?,
+                                    confirm: (digits: String) -> Unit,
+                                ): Admission =
+                                    when (addr) {
+                                        epHub -> Admission(hubConn, hubPairing)
+                                        epPeer -> {
+                                            dialStarted.complete(Unit)
+                                            try {
+                                                awaitCancellation()
+                                            } catch (e: CancellationException) {
+                                                dialCancelled.set(true)
+                                                throw e
+                                            }
+                                        }
+                                        else -> error("unexpected $addr")
+                                    }
+                            }
+                        },
+                        parseLink = { validPeerLink },
+                        timing = fastRelayTiming,
+                    )
+                )
+            compose.runOnUiThread { model.store.start() }
+            settled { dialStarted.isCompleted && model.directPairingHost == peerId && model.directPairIsAutomatic }
+
+            if (revokeHub) {
+                hubConn.closeWith(DirectRefusal(Direct.CLOSE_NOT_PAIRED, "Removed."))
+            } else {
+                compose.runOnUiThread { model.forget(hubId) }
+            }
+            settled { model.pairings.isEmpty() && model.directPairingHost == null && dialCancelled.get() }
+            assertFalse(model.isDirectlyPaired(peerId))
+            assertTrue(PairingPreferences(app).loadAll().isEmpty())
+            runBlocking { model.close() }
+            models.remove(model)
+        }
+    }
+
+    @Test
+    fun autoDirectPairRetriesWithFreshOfferAfterCancelAndHandlesOlderDaemonRefusalQuietly() {
+        // (a) Updated daemon: after backgrounded() cancels an auto dial whose key the daemon
+        // already persisted, foregrounded() requests a fresh direct_pair offer and completes
+        // direct pairing idempotently.
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val freshCode = ByteArray(32) { 7 }.base64Url()
+        val freshLinkText = "river-pilot://pair?v=2&code=$freshCode&host=$peerId"
+        val freshLink = PairingLink(epPeer, freshCode, peerId, "Build VM")
+        val daemonCommitted = AtomicBoolean(false)
+        val dialStarted = CompletableDeferred<Unit>()
+        val dialCancelled = AtomicBoolean(false)
+        val offerCount = AtomicInteger(0)
+        val peerConn = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val hubConnections = mutableListOf<ScriptedConnection>()
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> {
+                                        val conn =
+                                            ScriptedConnection(
+                                                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                                                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                                                onDirectPair = { host, id, _ ->
+                                                    val link = if (offerCount.incrementAndGet() == 1) validPeerLinkText else freshLinkText
+                                                    directPairResult(host, id, replyHost = peerId, link = link)
+                                                },
+                                            )
+                                        synchronized(hubConnections) { hubConnections.add(conn) }
+                                        Admission(conn, hubPairing)
+                                    }
+                                    epPeer -> {
+                                        if (claim?.code == secretCode) {
+                                            daemonCommitted.set(true)
+                                            dialStarted.complete(Unit)
+                                            try {
+                                                awaitCancellation()
+                                            } catch (e: CancellationException) {
+                                                dialCancelled.set(true)
+                                                throw e
+                                            }
+                                        }
+                                        assertEquals(freshCode, claim?.code)
+                                        assertTrue(daemonCommitted.get())
+                                        Admission(peerConn, peerPairing)
+                                    }
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { if (it == freshLinkText) freshLink else validPeerLink },
+                    backgroundPauseDelayMillis = 100L,
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { dialStarted.isCompleted && daemonCommitted.get() && model.directPairingHost == peerId }
+
+        compose.runOnUiThread { model.backgrounded() }
+        ShadowLooper.idleMainLooper(150, TimeUnit.MILLISECONDS)
+        settled { dialCancelled.get() && synchronized(hubConnections) { hubConnections.first().closed } }
+        assertFalse(model.isDirectlyPaired(peerId))
+        assertNull(model.directPairingHost)
+
+        compose.runOnUiThread { model.foregrounded() }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        assertEquals(2, offerCount.get())
+        assertTrue(model.directPairErrors.isEmpty())
+        assertNull(model.store.error.value)
+        assertNull(model.notice)
+        runBlocking { model.close() }
+        models.remove(model)
+
+        // (b) Older daemon: if direct_pair rejects a second offer for an already-paired device key,
+        // stay quietly on the desktop proxy (no error, no notice, no retry loop on resync/foreground).
+        app.getSharedPreferences("river-pilot", Context.MODE_PRIVATE).edit().clear().commit()
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val olderCommitted = AtomicBoolean(false)
+        val olderDialStarted = CompletableDeferred<Unit>()
+        val olderDialCancelled = AtomicBoolean(false)
+        val olderOffers = AtomicInteger(0)
+        val hubConn2 =
+            ScriptedConnection(
+                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                snapshots = mapOf(hubId to snap(null), peerId to autoSnap()),
+                onDirectPair = { host, id, _ ->
+                    olderOffers.incrementAndGet()
+                    if (olderCommitted.get()) {
+                        directPairError(host, id, "This phone is already paired directly with Build VM")
+                    } else {
+                        directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                    }
+                },
+            )
+        val model2 =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> Admission(hubConn2, hubPairing)
+                                    epPeer -> {
+                                        olderCommitted.set(true)
+                                        olderDialStarted.complete(Unit)
+                                        try {
+                                            awaitCancellation()
+                                        } catch (e: CancellationException) {
+                                            olderDialCancelled.set(true)
+                                            throw e
+                                        }
+                                    }
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    backgroundPauseDelayMillis = 60_000L,
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model2.store.start() }
+        settled { olderDialStarted.isCompleted && olderCommitted.get() && model2.directPairingHost == peerId }
+        compose.runOnUiThread { model2.backgrounded() }
+        settled { olderDialCancelled.get() && model2.directPairingHost == null }
+
+        compose.runOnUiThread { model2.foregrounded() }
+        settled { olderOffers.get() == 2 && model2.directPairingHost == null }
+        assertFalse(model2.isDirectlyPaired(peerId))
+        assertTrue(model2.directPairErrors.isEmpty())
+        assertNull(model2.store.error.value)
+        assertNull(model2.notice)
+        assertEquals(AppModel.PairingState.Idle, model2.pairingState)
+        assertFalse(hubConn2.closed)
+        assertTrue(model2.store.host(peerId)?.online == true)
+
+        val genBefore = model2.store.host(peerId)!!.syncGeneration
+        compose.runOnUiThread {
+            model2.foregrounded()
+            model2.store.resync()
+        }
+        settled { (model2.store.host(peerId)?.syncGeneration ?: 0) > genBefore }
+        runBlocking { model2.store.call(peerId, "ping") }
+        assertNull(model2.directPairingHost)
+        assertEquals(2, olderOffers.get())
+    }
+
+    @Test
+    fun autoDirectPairWaitsForCurrentSnapshotOnReconnectAfterRollback() {
+        PairingPreferences(app).saveAll(listOf(hubPairing))
+        val dialStarted = CompletableDeferred<Unit>()
+        val dialCancelled = AtomicBoolean(false)
+        val reconnectSnapGate = CompletableDeferred<Unit>()
+        val reconnectPeerSnapStarted = CompletableDeferred<Unit>()
+        val hubConnections = mutableListOf<ScriptedConnection>()
+        val peerConn = ScriptedConnection(advertisedHosts = listOf(peerId to "Build VM"), snapshots = mapOf(peerId to snap(null)))
+        val hubNumber = AtomicInteger(0)
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { addr ->
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
+
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                when (addr) {
+                                    epHub -> {
+                                        val connIndex = hubNumber.incrementAndGet()
+                                        val conn =
+                                            ScriptedConnection(
+                                                advertisedHosts = listOf(hubId to "Hub Desktop", peerId to "Build VM"),
+                                                snapshots =
+                                                    mapOf(
+                                                        hubId to snap(null),
+                                                        peerId to if (connIndex == 1) autoSnap() else snap(directPair = true, recoverable = null),
+                                                    ),
+                                                onSnapshot = { host ->
+                                                    if (connIndex >= 2 && host == peerId) {
+                                                        reconnectPeerSnapStarted.complete(Unit)
+                                                        reconnectSnapGate.await()
+                                                        snap(directPair = true, recoverable = null)
+                                                    } else if (host == peerId) {
+                                                        autoSnap()
+                                                    } else {
+                                                        snap(null)
+                                                    }
+                                                },
+                                                onDirectPair = { host, id, _ ->
+                                                    directPairResult(host, id, replyHost = peerId, link = validPeerLinkText)
+                                                },
+                                            )
+                                        synchronized(hubConnections) { hubConnections.add(conn) }
+                                        Admission(conn, hubPairing)
+                                    }
+                                    epPeer -> {
+                                        if (!dialStarted.isCompleted) {
+                                            dialStarted.complete(Unit)
+                                            try {
+                                                awaitCancellation()
+                                            } catch (e: CancellationException) {
+                                                dialCancelled.set(true)
+                                                throw e
+                                            }
+                                        }
+                                        Admission(peerConn, peerPairing)
+                                    }
+                                    else -> error("unexpected $addr")
+                                }
+                        }
+                    },
+                    parseLink = { validPeerLink },
+                    backgroundPauseDelayMillis = 100L,
+                    timing = fastRelayTiming,
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { dialStarted.isCompleted && model.directPairingHost == peerId && model.directPairIsAutomatic }
+
+        // Background cancels the auto dial and pauses the hub; peer retains stale syncGeneration == 1
+        // and stale directPairRecoverable == true from the closed connection.
+        compose.runOnUiThread { model.backgrounded() }
+        ShadowLooper.idleMainLooper(150, TimeUnit.MILLISECONDS)
+        settled { dialCancelled.get() && synchronized(hubConnections) { hubConnections.first().closed } }
+        assertNull(model.directPairingHost)
+
+        // Foreground reconnects hub: hub syncs immediately (firing onHostSynced -> scheduleAutoDirectPair)
+        // while peer's fresh snapshot (now rolled back without directPairRecoverable) is still delayed.
+        // Auto-pairing MUST NOT fire on the stale pre-disconnect snapshot.
+        compose.runOnUiThread { model.foregrounded() }
+        settled {
+            model.store.host(hubId)?.syncGeneration == 2 &&
+                reconnectPeerSnapStarted.isCompleted &&
+                model.store.host(peerId)?.let {
+                    it.online &&
+                        it.syncGeneration == 1 &&
+                        !it.hasCurrentSnapshot &&
+                        it.snapshot?.capabilities?.directPairRecoverable == true
+                } == true
+        }
+        assertNull(model.directPairingHost)
+        assertEquals(1, synchronized(hubConnections) { hubConnections.sumOf { it.directPairCalls.size } })
+
+        // Deliver the fresh rolled-back snapshot (directPair: true, directPairRecoverable: null):
+        // auto-pairing stays off, while manual "Connect directly" still succeeds.
+        reconnectSnapGate.complete(Unit)
+        settled { model.store.host(peerId)?.let { it.syncGeneration == 2 && it.hasCurrentSnapshot } == true }
+        assertNull(model.directPairingHost)
+        assertEquals(1, synchronized(hubConnections) { hubConnections.sumOf { it.directPairCalls.size } })
+        assertTrue(model.canConnectDirectly(model.store.host(peerId)!!))
+        compose.runOnUiThread { model.connectDirectly(peerId) }
+        settled { model.isDirectlyPaired(peerId) && model.directPairingHost == null }
+        assertEquals(2, synchronized(hubConnections) { hubConnections.sumOf { it.directPairCalls.size } })
     }
 }

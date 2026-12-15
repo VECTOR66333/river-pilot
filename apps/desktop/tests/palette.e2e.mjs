@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { browser, $, $$ } from '@wdio/globals';
 import { before, describe, it } from 'mocha';
 
@@ -275,5 +277,74 @@ describe('Model selection confirmation', () => {
     await browser.keys('Escape');
     await $('.palette').waitForExist({ reverse: true });
     assert.deepEqual(threadSettings((await snapshot()).threads[0]), initial);
+  });
+
+  it('opens the picker by shortcut and click mid-turn and applies the change to the next turn', async () => {
+    const gate = new globalThis.URL(
+      '/test/gates/trace-activity',
+      process.env.RIVER_PILOT_TEST_MODEL_URL,
+    );
+    await $('[aria-label="Message"]').setValue('trace activity fixture');
+    await $('[aria-label="Send"]').click();
+    await browser.waitUntil(async () => (await (await fetch(gate)).json()).waiting);
+    const initial = (await snapshot()).threads[0];
+    try {
+      assert.equal(initial.status, 'running');
+      await browser.keys(['Meta', '/']);
+      await search().waitForDisplayed();
+      await browser.keys('Escape');
+      await $('.palette').waitForExist({ reverse: true });
+      await $('[aria-label="Model"]').click();
+      await search().waitForDisplayed();
+      assert.deepEqual(threadSettings((await snapshot()).threads[0]), threadSettings(initial));
+
+      await $('.palette').$('strong=gpt-6-astra').click();
+      await $('[aria-label="Reasoning effort"]').$('button=medium').click();
+      await $('.palette-actions').$('button=Apply').click();
+      await $('.palette').waitForExist({ reverse: true });
+      const updated = (await snapshot()).threads[0];
+      assert.equal(updated.status, 'running');
+      assert.equal(updated.requestId, initial.requestId);
+      assert.deepEqual(threadSettings(updated), {
+        model: 'openai/gpt-6-astra',
+        effort: 'medium',
+        contextWindow: null,
+      });
+    } finally {
+      assert.equal((await fetch(gate, { method: 'POST' })).status, 204);
+    }
+    const idle = async () =>
+      (await snapshot()).threads.find((thread) => thread.id === initial.id)?.status === 'idle';
+    await browser.waitUntil(idle);
+    await $('[aria-label="Message"]').setValue('next turn');
+    await $('[aria-label="Send"]').click();
+    await browser.waitUntil(
+      async () =>
+        (await $$('.message.assistant [aria-label="Fork from this message"]')).length === 2,
+    );
+
+    // The assistant message can finish before the daemon records the provider call.
+    await browser.waitUntil(idle);
+    const db = new DatabaseSync(join(process.env.RIVER_PILOT_DATA_DIR, 'threads.sqlite'), {
+      readOnly: true,
+    });
+    try {
+      const calls = db
+        .prepare(
+          `SELECT json_extract(body, '$.routing.model') AS model,
+                  json_extract(body, '$.routing.effort') AS effort
+           FROM events WHERE thread_id = ? AND json_extract(body, '$.kind') = 'call' ORDER BY seq`,
+        )
+        .all(initial.id);
+      assert.deepEqual(
+        calls.map(({ model, effort }) => [model, effort]),
+        [
+          [initial.model.split('/').at(-1), initial.effort],
+          ['gpt-6-astra', 'medium'],
+        ],
+      );
+    } finally {
+      db.close();
+    }
   });
 });

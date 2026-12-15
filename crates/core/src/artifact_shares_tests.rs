@@ -10734,6 +10734,2183 @@ async fn recover_pending_revokes_concurrent_notify_providers_changed_before_park
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Peer Artifact Sharing: Forwarding, Refusal Matrix, Compatibility & Guarantees
+// ---------------------------------------------------------------------------
+
+struct ShareTestPeerSession {
+    peer_core: Option<Core>,
+    caller_host: String,
+    connected: Arc<AtomicBool>,
+    shared: bool,
+    state_shared: bool,
+    capabilities: Vec<String>,
+    policy: CallPolicy,
+    calls: Arc<AtomicUsize>,
+}
+
+impl crate::peers::Session for ShareTestPeerSession {
+    fn request(
+        &self,
+        request: Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let peer_core = self.peer_core.clone();
+        let caller_host = self.caller_host.clone();
+        let policy = self.policy.clone();
+        Box::pin(async move {
+            let Some(peer_core) = peer_core else {
+                bail!("stub peer has no backing core");
+            };
+            handle_in_with_policy(&peer_core, Actor::Peer(caller_host), request, None, policy).await
+        })
+    }
+
+    fn connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    fn state(&self) -> Value {
+        json!({
+            "state": if self.connected() { "connected" } else { "reconnecting" },
+            "daemon": {
+                "shared": self.state_shared,
+                "capabilities": self.capabilities,
+            }
+        })
+    }
+
+    fn is_shared(&self) -> bool {
+        self.shared
+    }
+}
+
+struct StubPeerOpts {
+    peer_core: Option<Core>,
+    shared: bool,
+    state_shared: bool,
+    connected: bool,
+    capabilities: Vec<String>,
+    policy: CallPolicy,
+}
+
+fn register_stub_peer(
+    core: &Core,
+    peer_host: &str,
+    peer_name: &str,
+    opts: StubPeerOpts,
+) -> Result<(Arc<AtomicUsize>, Arc<AtomicBool>)> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let conn = Arc::new(AtomicBool::new(opts.connected));
+    core.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_host.to_owned(),
+        peer_name.to_owned(),
+        Arc::new(ShareTestPeerSession {
+            peer_core: opts.peer_core,
+            caller_host: core.state.host.clone(),
+            connected: conn.clone(),
+            shared: opts.shared,
+            state_shared: opts.state_shared,
+            capabilities: opts.capabilities,
+            policy: opts.policy,
+            calls: calls.clone(),
+        }),
+    )))?;
+    Ok((calls, conn))
+}
+
+fn replicate_thread_to_hub(hub: &Core, owner: &Core, thread_id: &str) -> Result<()> {
+    let row = owner.state.store.lock().thread(thread_id)?;
+    let _ = hub
+        .state
+        .store
+        .lock()
+        .replica_receive(&serde_json::to_value(&row)?, false)?;
+    hub.state
+        .replicas
+        .lock()
+        .insert(thread_id.to_owned(), owner.state.host.clone());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_artifact_shares_end_to_end_forwards_all_four_ops_and_keeps_local_only_ops_refused()
+-> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let owner_root = tempfile::tempdir()?;
+    let owner_ws = tempfile::tempdir()?;
+    fs_err::write(owner_ws.path().join("notes.md"), "# Remote Notes v1\n")?;
+
+    let (hub, _hub_events) = make_core(hub_root.path())?;
+    let (owner, _owner_events) = make_core(owner_root.path())?;
+    // Providers live ONLY on the owning computer; hub has none.
+    hub.state.shares.set_test_providers(vec![]);
+    let owner_provider = MockShareProvider::new("owner-cloud", "Owner Cloud");
+    owner
+        .state
+        .shares
+        .set_test_providers(vec![owner_provider.clone()]);
+
+    let full_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    let (hub_to_owner_calls, _) = register_stub_peer(
+        &hub,
+        &owner.state.host,
+        "vm-owner",
+        StubPeerOpts {
+            peer_core: Some(owner.clone()),
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![
+                crate::link::PEER_ARTIFACT_SHARES.into(),
+                crate::link::THREAD_FLAGS.into(),
+                crate::link::thread_flag_capability("private"),
+            ],
+            policy: full_policy.clone(),
+        },
+    )?;
+    register_stub_peer(
+        &owner,
+        &hub.state.host,
+        "desktop-hub",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+
+    let vm_tid = create_thread(&owner, "VM Work Thread", owner_ws.path())?;
+    let brief = owner.state.store.lock().create_brief(
+        &vm_tid,
+        json!({"title": "VM Brief", "summary": "Summary", "text": "Body v1"}),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+    let plan = owner.state.store.lock().create_plan(
+        &vm_tid,
+        json!({"name": "VM Plan", "overview": "Overview", "plan": "Steps"}),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+    replicate_thread_to_hub(&hub, &owner, &vm_tid)?;
+
+    // Local unthreaded share on owner MUST stay invisible to peers.
+    let unthreaded_id = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "owner-cloud",
+                "targetKind": "file",
+                "targetRef": owner_ws.path().join("notes.md").to_string_lossy(),
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(owner_provider.upload_count(), 1);
+
+    // 1. `share_providers` routed by `input.host` (empty thread_id) and by `vm_tid`.
+    let prov_by_host = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_providers".into(),
+            input: Some(json!({ "host": owner.state.host })),
+        },
+    )
+    .await?;
+    assert_eq!(prov_by_host["providers"][0]["id"], "owner-cloud");
+    let prov_by_tid = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid.clone(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    assert_eq!(prov_by_tid["providers"][0]["id"], "owner-cloud");
+
+    // 2. `share_create` (new share only; liveSync may be chosen at creation) for brief, plan, and file.
+    let brief_share = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "host": owner.state.host,
+                "provider": "owner-cloud",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let brief_share_id = brief_share["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(brief_share["share"]["host"], owner.state.host);
+    assert_eq!(brief_share["share"]["liveSync"], true);
+
+    let plan_share = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "owner-cloud",
+                "targetKind": "plan",
+                "targetRef": plan_id,
+            })),
+        },
+    )
+    .await?;
+    let plan_share_id = plan_share["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(plan_share["share"]["host"], owner.state.host);
+
+    fs_err::write(owner_ws.path().join("other.md"), "# Other Remote File\n")?;
+    let file_share = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "owner-cloud",
+                "targetKind": "file",
+                "targetRef": "other.md",
+            })),
+        },
+    )
+    .await?;
+    let file_share_id = file_share["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(owner_provider.upload_count(), 4);
+
+    // Hub's own local ledger MUST remain completely empty (shares live strictly on owner).
+    let hub_local_count: i64 = hub.state.reader.lock().conn.query_row(
+        "SELECT COUNT(*) FROM artifact_shares",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(hub_local_count, 0);
+
+    // 3. Host-wide `share_list` via `input.host` returns all 3 threaded shares, omitting unthreaded.
+    let listed = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({ "host": owner.state.host })),
+        },
+    )
+    .await?;
+    let ids: Vec<&str> = listed["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(ids.contains(&brief_share_id.as_str()));
+    assert!(ids.contains(&plan_share_id.as_str()));
+    assert!(ids.contains(&file_share_id.as_str()));
+    assert!(
+        !ids.contains(&unthreaded_id.as_str()),
+        "unthreaded local share on owner must be filtered from peer share_list"
+    );
+
+    // 4. `share_create` from a peer is new-share-only: calling it for an already-shared
+    //    artifact is refused without updating or revoking the existing share.
+    let dup_err = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "host": owner.state.host,
+                "provider": "owner-cloud",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+            })),
+        },
+    )
+    .await
+    .expect_err("peer share_create must refuse updating an already-active share");
+    assert_eq!(format!("{dup_err:#}"), "Not available on this host");
+    assert_eq!(owner_provider.updates.lock().len(), 0);
+    assert_eq!(
+        get_share(&owner.state.store.lock(), &brief_share_id)?
+            .unwrap()
+            .state,
+        ShareState::Active
+    );
+
+    // 5. `share_revoke` routed by `input.host` revokes on owner's provider.
+    let revoked = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_revoke".into(),
+            input: Some(json!({
+                "host": owner.state.host,
+                "id": brief_share_id,
+            })),
+        },
+    )
+    .await?;
+    assert_eq!(revoked["share"]["state"], "revoked");
+    assert_eq!(owner_provider.revoke_calls().len(), 1);
+
+    // 6. Strictly local-only ops (`share_update`, `share_set_live_sync`, `share_byo`,
+    //    `share_forget_removed_provider`, `share_artifact`) MUST be refused both at hub
+    //    `forwardable` (0 peer calls) and directly on owner from the admitted personal peer
+    //    before any lookup, leaving existing shares Active with 0 revokes.
+    let calls_before = hub_to_owner_calls.load(Ordering::SeqCst);
+    for (op, payload) in [
+        (
+            "share_update",
+            json!({ "id": plan_share_id, "host": owner.state.host }),
+        ),
+        (
+            "share_set_live_sync",
+            json!({ "id": plan_share_id, "liveSync": true, "host": owner.state.host }),
+        ),
+        (
+            "share_byo",
+            json!({ "action": "list", "host": owner.state.host }),
+        ),
+        (
+            "share_forget_removed_provider",
+            json!({ "provider": "removed", "host": owner.state.host }),
+        ),
+        (
+            crate::tools::SHARE_ARTIFACT,
+            json!({ "op": "list", "host": owner.state.host }),
+        ),
+    ] {
+        let hub_err = handle(
+            &hub,
+            Actor::User,
+            Request::Workflow {
+                thread_id: vm_tid.clone(),
+                operation: op.into(),
+                input: Some(payload.clone()),
+            },
+        )
+        .await
+        .expect_err("local-only share op must never be forwarded by hub");
+        assert_eq!(format!("{hub_err:#}"), "Not available on this host", "{op}");
+
+        let direct_err = handle_in_with_policy(
+            &owner,
+            Actor::Peer(hub.state.host.clone()),
+            Request::Workflow {
+                thread_id: vm_tid.clone(),
+                operation: op.into(),
+                input: Some(payload),
+            },
+            None,
+            full_policy.clone(),
+        )
+        .await
+        .expect_err("local-only share op must be refused on owner from admitted personal peer");
+        assert_eq!(
+            format!("{direct_err:#}"),
+            "Not available on this host",
+            "{op}"
+        );
+    }
+    assert_eq!(
+        hub_to_owner_calls.load(Ordering::SeqCst),
+        calls_before,
+        "local-only ops must never reach the peer link"
+    );
+    assert_eq!(
+        get_share(&owner.state.store.lock(), &plan_share_id)?
+            .unwrap()
+            .state,
+        ShareState::Active
+    );
+    assert_eq!(owner_provider.updates.lock().len(), 0);
+    assert_eq!(owner_provider.revoke_calls().len(), 1);
+
+    hub.state.agent.shutdown();
+    owner.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let owner_root = tempfile::tempdir()?;
+    let third_root = tempfile::tempdir()?;
+    let owner_ws = tempfile::tempdir()?;
+    fs_err::write(owner_ws.path().join("pub.md"), "# Public\n")?;
+    fs_err::write(owner_ws.path().join("priv.md"), "# Private\n")?;
+    fs_err::write(
+        owner_ws.path().join("unthreaded.md"),
+        "# Unthreaded Local\n",
+    )?;
+
+    let (hub, _) = make_core(hub_root.path())?;
+    let (owner, _) = make_core(owner_root.path())?;
+    let (third, _) = make_core(third_root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud A");
+    owner
+        .state
+        .shares
+        .set_test_providers(vec![provider.clone()]);
+
+    let full_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    let no_flags_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: false,
+        peer_supported_flags: BTreeSet::new(),
+    };
+
+    // Admit personal peer `hub` on `owner`, plus live-shared and remembered-shared peers.
+    register_stub_peer(
+        &owner,
+        &hub.state.host,
+        "personal-peer",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+    register_stub_peer(
+        &owner,
+        "live-shared-peer",
+        "team-live",
+        StubPeerOpts {
+            peer_core: None,
+            shared: true,
+            state_shared: true,
+            connected: true,
+            capabilities: vec![],
+            policy: full_policy.clone(),
+        },
+    )?;
+    // Remembered-shared peer registered with `shared = false` (e.g. inbound spoofed hello).
+    owner.state.store.lock().remember_peer_mode(
+        "remembered-shared-peer",
+        "team-remembered",
+        &[],
+        true,
+    )?;
+    register_stub_peer(
+        &owner,
+        "remembered-shared-peer",
+        "team-remembered",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+
+    // Also link `owner` -> `third` to test transitive hop refusal (`hub -> owner -> third`).
+    let (owner_to_third_calls, _) = register_stub_peer(
+        &owner,
+        &third.state.host,
+        "third-host",
+        StubPeerOpts {
+            peer_core: Some(third.clone()),
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+    let (hub_to_owner_calls, _) = register_stub_peer(
+        &hub,
+        &owner.state.host,
+        "owner-host",
+        StubPeerOpts {
+            peer_core: Some(owner.clone()),
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+
+    let pub_tid = create_thread(&owner, "Public Thread", owner_ws.path())?;
+    let priv_tid = create_thread(&owner, "Secret Private Thread", owner_ws.path())?;
+    let priv_brief = owner.state.store.lock().create_brief(
+        &priv_tid,
+        json!({"title": "Top Secret Brief", "summary": "S", "text": "T"}),
+    )?;
+    let priv_brief_id = priv_brief["id"].as_str().unwrap().to_owned();
+    let priv_share_id = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: priv_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "priv.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&priv_tid, "private", true)?;
+
+    let pub_share_id = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "pub.md",
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unthreaded_id = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": owner_ws.path().join("unthreaded.md").to_string_lossy(),
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        get_share(&owner.state.store.lock(), &unthreaded_id)?
+            .unwrap()
+            .thread_id
+            .is_none(),
+        "unthreaded share must have thread_id = None"
+    );
+    let uploads_baseline = provider.upload_count();
+
+    // 1. `shared_client == true` refused for both Actor::User and admitted Actor::Peer.
+    for actor in [Actor::User, Actor::Peer(hub.state.host.clone())] {
+        let err = crate::session::handle_in_with_session_policy(
+            &owner,
+            actor,
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({})),
+            },
+            None,
+            full_policy.clone(),
+            true,
+        )
+        .await
+        .expect_err("shared_client must be refused on owning computer");
+        assert_eq!(format!("{err:#}"), "Not available on this host");
+    }
+
+    // 2. Owning host in shared mode (`config.shared_daemon.enabled`) refuses peer share ops
+    //    and `shared_client` while preserving local non-shared-client user/agent sharing.
+    owner.state.config.lock().shared_daemon.enabled = true;
+    let peer_shared_daemon_err = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await
+    .expect_err("shared owning daemon must refuse peer share ops");
+    assert_eq!(
+        format!("{peer_shared_daemon_err:#}"),
+        "Not available on this host"
+    );
+    let local_on_shared = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+    )
+    .await?;
+    assert_eq!(local_on_shared["providers"][0]["id"], "cloud-a");
+    owner.state.config.lock().shared_daemon.enabled = false;
+
+    // 3. Live-shared peer, remembered-shared peer, unadmitted peer, and phone (RemoteControl) refused.
+    for actor in [
+        Actor::Peer("live-shared-peer".into()),
+        Actor::Peer("remembered-shared-peer".into()),
+        Actor::Peer("unadmitted-stranger".into()),
+        Actor::RemoteControl,
+    ] {
+        let err = handle_in_with_policy(
+            &owner,
+            actor.clone(),
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_list".into(),
+                input: Some(json!({})),
+            },
+            None,
+            full_policy.clone(),
+        )
+        .await
+        .expect_err("disallowed actor must be refused on owning computer");
+        assert_eq!(
+            format!("{err:#}"),
+            "Not available on this host",
+            "actor={actor:?}"
+        );
+    }
+
+    // 4. Phone cannot forward share ops through hub (0 peer calls).
+    replicate_thread_to_hub(&hub, &owner, &pub_tid)?;
+    let phone_fwd_before = hub_to_owner_calls.load(Ordering::SeqCst);
+    let phone_fwd_err = handle(
+        &hub,
+        Actor::RemoteControl,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({ "host": owner.state.host })),
+        },
+    )
+    .await
+    .expect_err("phone must not forward share ops");
+    assert!(format!("{phone_fwd_err:#}").contains("may not forward"));
+    assert_eq!(hub_to_owner_calls.load(Ordering::SeqCst), phone_fwd_before);
+
+    // 5. Transitive peer forwarding (`hub -> owner -> third`) refused (0 calls to `third`).
+    let third_tid = create_thread(&third, "Third Thread", owner_ws.path())?;
+    replicate_thread_to_hub(&owner, &third, &third_tid)?;
+    let transitive_by_host = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({ "host": third.state.host })),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await
+    .expect_err("transitive peer forwarding by input.host must be refused");
+    assert!(format!("{transitive_by_host:#}").contains("may not forward"));
+    let transitive_by_tid = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: third_tid.clone(),
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await
+    .expect_err("transitive peer forwarding by thread_id must be refused");
+    assert!(format!("{transitive_by_tid:#}").contains("may not forward"));
+    assert_eq!(owner_to_third_calls.load(Ordering::SeqCst), 0);
+
+    // 6. Private, withheld, and nonexistent IDs (including whitespace-padded) ALL return
+    //    the identical `"Not available on this host"` error so peers have zero existence oracle.
+    let padded_priv_tid = format!("  {priv_tid}  ");
+    let padded_priv_brief = format!("  {priv_brief_id}  ");
+    let padded_priv_share = format!("  {priv_share_id}  ");
+    let missing_tid = Uuid::new_v4().to_string();
+    let missing_brief = Uuid::new_v4().to_string();
+    let missing_share = Uuid::new_v4().to_string();
+    for policy in [&full_policy, &no_flags_policy] {
+        for (op, tid_arg, input) in [
+            ("share_providers", padded_priv_tid.as_str(), json!({})),
+            ("share_providers", missing_tid.as_str(), json!({})),
+            ("share_list", padded_priv_tid.as_str(), json!({})),
+            ("share_list", missing_tid.as_str(), json!({})),
+            ("share_list", "", json!({ "threadId": padded_priv_tid })),
+            ("share_list", "", json!({ "threadId": missing_tid })),
+            (
+                "share_create",
+                padded_priv_tid.as_str(),
+                json!({ "provider": "cloud-a", "targetKind": "file", "targetRef": "priv.md" }),
+            ),
+            (
+                "share_create",
+                missing_tid.as_str(),
+                json!({ "provider": "cloud-a", "targetKind": "file", "targetRef": "pub.md" }),
+            ),
+            (
+                "share_create",
+                pub_tid.as_str(),
+                json!({ "provider": "cloud-a", "targetKind": "brief", "targetRef": padded_priv_brief }),
+            ),
+            (
+                "share_create",
+                pub_tid.as_str(),
+                json!({ "provider": "cloud-a", "targetKind": "brief", "targetRef": missing_brief }),
+            ),
+            ("share_update", "", json!({ "id": padded_priv_share })),
+            ("share_update", "", json!({ "id": missing_share })),
+            (
+                "share_set_live_sync",
+                "",
+                json!({ "id": padded_priv_share, "liveSync": true }),
+            ),
+            ("share_revoke", "", json!({ "id": padded_priv_share })),
+            ("share_revoke", "", json!({ "id": missing_share })),
+            (
+                "share_revoke",
+                pub_tid.as_str(),
+                json!({ "id": padded_priv_share }),
+            ),
+        ] {
+            let err = handle_in_with_policy(
+                &owner,
+                Actor::Peer(hub.state.host.clone()),
+                Request::Workflow {
+                    thread_id: tid_arg.to_owned(),
+                    operation: op.into(),
+                    input: Some(input),
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .expect_err("private/withheld/missing share op from peer must be refused");
+            assert_eq!(
+                format!("{err:#}"),
+                "Not available on this host",
+                "peer error must be uniform with zero ID oracle for {op}"
+            );
+        }
+    }
+
+    // 7. Missing or conflicting `threadId` on peer `share_create`, and unthreaded ID-based ops refused.
+    let missing_tid_err = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": owner_ws.path().join("pub.md").to_string_lossy(),
+            })),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await
+    .expect_err("peer share_create without thread_id must be refused");
+    assert!(format!("{missing_tid_err:#}").contains("thread is required"));
+
+    for (op, payload) in [
+        ("share_update", json!({ "id": unthreaded_id })),
+        (
+            "share_set_live_sync",
+            json!({ "id": unthreaded_id, "liveSync": true }),
+        ),
+        ("share_revoke", json!({ "id": unthreaded_id })),
+        (
+            "share_create",
+            json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "unthreaded.md",
+            }),
+        ),
+    ] {
+        let tid_for_op = if op == "share_create" {
+            pub_tid.clone()
+        } else {
+            String::new()
+        };
+        let err = handle_in_with_policy(
+            &owner,
+            Actor::Peer(hub.state.host.clone()),
+            Request::Workflow {
+                thread_id: tid_for_op,
+                operation: op.into(),
+                input: Some(payload),
+            },
+            None,
+            full_policy.clone(),
+        )
+        .await
+        .expect_err("peer op touching unthreaded share must be refused");
+        assert_eq!(format!("{err:#}"), "Not available on this host", "{op}");
+    }
+    assert_eq!(
+        get_share(&owner.state.store.lock(), &unthreaded_id)?
+            .unwrap()
+            .state,
+        ShareState::Active,
+        "unthreaded local share must remain untouched"
+    );
+
+    // 8. `share_list_workflow` populates `PeerExecOut::snapshot_withheld` inside its SQLite
+    //    snapshot, AND `session.rs`'s `is_subset` guard fails closed even when `flagged_deletions`
+    //    is unchanged (so reverting `*slot = Some(w)` fails both assertions immediately).
+    let mut direct_out = crate::workflow::PeerExecOut::default();
+    let _ = crate::workflow::execute_for_peer(
+        &owner,
+        "",
+        "share_list",
+        json!({}),
+        &Actor::Peer(hub.state.host.clone()),
+        &no_flags_policy,
+        &mut direct_out,
+    )
+    .await?;
+    let snap = direct_out
+        .snapshot_withheld
+        .as_ref()
+        .expect("peer share_list must capture snapshot_withheld");
+    assert!(snap.contains(&priv_tid));
+    assert!(!snap.contains(&pub_tid));
+
+    let flip_tid = create_thread(&owner, "Soon Withheld", owner_ws.path())?;
+    let del_seq_before = owner.state.reader.lock().max_flagged_deletion_seq()?;
+    let owner_for_hook = owner.clone();
+    let flip_for_hook = flip_tid.clone();
+    crate::session::set_peer_workflow_post_hook(
+        &owner.state.host,
+        Some(Box::new(move || {
+            let mut store = owner_for_hook.state.store.lock();
+            let _ = store.set_flag(&flip_for_hook, "private", true);
+            // Simulate a state without a deletion-seq bump (unreachable in production because
+            // the `threads` trigger writes `flagged_deletions`) specifically to isolate
+            // `PeerExecOut::snapshot_withheld` (`!withheld.is_subset(snap)`).
+            let _ = store.conn.execute(
+                "DELETE FROM flagged_deletions WHERE seq > ?1",
+                rusqlite::params![del_seq_before],
+            );
+        })),
+    );
+    let epoch_err = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({})),
+        },
+        None,
+        no_flags_policy.clone(),
+    )
+    .await
+    .expect_err(
+        "mid-read privacy flip during peer share_list must fail closed via snapshot_withheld",
+    );
+    assert_eq!(
+        owner.state.reader.lock().max_flagged_deletion_seq()?,
+        del_seq_before,
+        "deletion_seq stayed unchanged so only snapshot_withheld caught the flip"
+    );
+    assert!(
+        format!("{epoch_err:#}").contains("privacy changed"),
+        "expected privacy-changed retry error, got: {epoch_err:#}"
+    );
+
+    // 9. Artifact-filtered `share_list` (brief and plan) returns `{"shares":[]}` identically
+    //    for private/withheld artifacts AND nonexistent IDs (zero existence oracle).
+    let priv_plan = owner.state.store.lock().create_plan(
+        &priv_tid,
+        json!({"name": "Top Secret Plan", "overview": "O", "plan": "P"}),
+    )?;
+    let priv_plan_id = priv_plan["id"].as_str().unwrap().to_owned();
+    let missing_plan_id = Uuid::new_v4().to_string();
+    for policy in [&full_policy, &no_flags_policy] {
+        for (kind, tref) in [
+            ("brief", priv_brief_id.as_str()),
+            ("brief", missing_brief.as_str()),
+            ("plan", priv_plan_id.as_str()),
+            ("plan", missing_plan_id.as_str()),
+        ] {
+            let res = handle_in_with_policy(
+                &owner,
+                Actor::Peer(hub.state.host.clone()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_list".into(),
+                    input: Some(json!({ "targetKind": kind, "targetRef": tref })),
+                },
+                None,
+                policy.clone(),
+            )
+            .await?;
+            assert_eq!(
+                res["shares"],
+                json!([]),
+                "artifact-filtered share_list must be indistinguishable for {kind}/{tref}"
+            );
+        }
+    }
+
+    // 10. Post-hash revalidation in `share_list` for a flag-capable peer (`full_policy`
+    //     advertising `"private"` support): if a public thread flips `"private"` while file
+    //     hashing runs, both host-wide and thread-targeted `share_list` exclude/refuse it.
+    let race_tid = create_thread(&owner, "Post-Hash Private Race", owner_ws.path())?;
+    fs_err::write(owner_ws.path().join("race.md"), "# Post-Hash Race\n")?;
+    let race_share = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: race_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "race.md",
+            })),
+        },
+    )
+    .await?;
+    let race_share_id = race_share["share"]["id"].as_str().unwrap().to_owned();
+    let (entered_rx, release_tx) = owner.state.shares.arm_before_list_revalidate_hook();
+    let list_task = tokio::spawn({
+        let owner = owner.clone();
+        let hub_host = hub.state.host.clone();
+        let policy = full_policy.clone();
+        async move {
+            handle_in_with_policy(
+                &owner,
+                Actor::Peer(hub_host),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_list".into(),
+                    input: Some(json!({})),
+                },
+                None,
+                policy,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("timed out waiting for share_list post-hash gate")?;
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&race_tid, "private", true)?;
+    let _ = release_tx.send(());
+    let raced_list = list_task.await??;
+    let raced_ids: Vec<&str> = raced_list["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(
+        !raced_ids.contains(&race_share_id.as_str()),
+        "flag-capable peer share_list must drop thread that flipped private during hashing"
+    );
+
+    // 11. Peer workspace confinement (reusing `ShareCaller::Agent` path: `cwd = None`,
+    //     `must_confine_to_workspace = true`):
+    //     - Peer cannot share an outside-workspace file via absolute path OR forged `input.cwd`.
+    //     - Peer `share_update` / `share_set_live_sync` on a local user's existing threaded
+    //       outside-workspace share is refused and NEVER auto-revokes it.
+    let outside_dir = tempfile::tempdir()?;
+    let outside_file = outside_dir.path().join("confidential.txt");
+    fs_err::write(&outside_file, "confidential outside workspace\n")?;
+    for (input, expected_substr) in [
+        (
+            json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_file.to_string_lossy(),
+            }),
+            "outside the workspace",
+        ),
+        (
+            json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_file.to_string_lossy(),
+                "cwd": outside_dir.path().to_string_lossy(),
+            }),
+            "outside the workspace",
+        ),
+        (
+            json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "confidential.txt",
+                "cwd": outside_dir.path().to_string_lossy(),
+            }),
+            "no such file",
+        ),
+    ] {
+        let err = handle_in_with_policy(
+            &owner,
+            Actor::Peer(hub.state.host.clone()),
+            Request::Workflow {
+                thread_id: pub_tid.clone(),
+                operation: "share_create".into(),
+                input: Some(input),
+            },
+            None,
+            full_policy.clone(),
+        )
+        .await
+        .expect_err("admitted peer must not share file outside thread workspace");
+        assert!(
+            format!("{err:#}").contains(expected_substr),
+            "unexpected confinement error (wanted {expected_substr:?}): {err:#}"
+        );
+    }
+    let local_outside_share_id = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": outside_file.to_string_lossy(),
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Also verify a local relative-path share in an alternate directory (`outside_dir/pub.md`,
+    // matching a worktree/subdir switch) stays Active when a peer calls local-only `share_update`
+    // or `share_set_live_sync` (refused before any lookup, 0 revokes).
+    fs_err::write(outside_dir.path().join("pub.md"), "other dir pub.md\n")?;
+    let local_rel_other_cwd_share_id = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "pub.md",
+                "cwd": outside_dir.path().to_string_lossy(),
+            })),
+        },
+    )
+    .await?["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (op, payload) in [
+        ("share_update", json!({ "id": local_outside_share_id })),
+        (
+            "share_set_live_sync",
+            json!({ "id": local_outside_share_id, "liveSync": true }),
+        ),
+        (
+            "share_update",
+            json!({ "id": local_rel_other_cwd_share_id }),
+        ),
+        (
+            "share_set_live_sync",
+            json!({ "id": local_rel_other_cwd_share_id, "liveSync": true }),
+        ),
+    ] {
+        let err = handle_in_with_policy(
+            &owner,
+            Actor::Peer(hub.state.host.clone()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: op.into(),
+                input: Some(payload),
+            },
+            None,
+            full_policy.clone(),
+        )
+        .await
+        .expect_err("peer update/live-sync must be refused before any lookup");
+        assert_eq!(format!("{err:#}"), "Not available on this host", "{op}");
+    }
+    for sid in [&local_outside_share_id, &local_rel_other_cwd_share_id] {
+        assert_eq!(
+            get_share(&owner.state.store.lock(), sid)?.unwrap().state,
+            ShareState::Active,
+            "local-only update/live-sync refusal must never auto-revoke existing share"
+        );
+    }
+
+    // 12. Peer-withheld content scan: a non-isolating custom flag is shareable locally,
+    //     refused for a peer lacking that flag (`CallerUnauthorized`), and peer `share_update`
+    //     / `share_set_live_sync` NEVER auto-revokes the local user's valid share.
+    const TEST_PEER_ONLY_FLAG: &str = "test_share_peer_only";
+    static REGISTER_PEER_ONLY_FLAG: std::sync::Once = std::sync::Once::new();
+    struct TestPeerOnlyFlagModule;
+    impl ExtensionModule for TestPeerOnlyFlagModule {
+        fn id(&self) -> &'static str {
+            "test-share-peer-only-flag"
+        }
+        fn supported_thread_flags(&self) -> Vec<&'static str> {
+            vec![TEST_PEER_ONLY_FLAG]
+        }
+    }
+    REGISTER_PEER_ONLY_FLAG.call_once(|| {
+        let _ = crate::modules::register(Arc::new(TestPeerOnlyFlagModule));
+    });
+    let peer_hidden_tid = create_thread(&owner, "AlphaPeerOnlySecretTitle", owner_ws.path())?;
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&peer_hidden_tid, TEST_PEER_ONLY_FLAG, true)?;
+    let leak_brief = owner.state.store.lock().create_brief(
+        &pub_tid,
+        json!({
+            "title": "Public Summary",
+            "summary": "Summary",
+            "text": "References AlphaPeerOnlySecretTitle from another thread",
+        }),
+    )?;
+    let leak_brief_id = leak_brief["id"].as_str().unwrap().to_owned();
+    let peer_leak_err = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "brief",
+                "targetRef": leak_brief_id,
+            })),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await
+    .expect_err("peer lacking custom flag must not publish brief referencing withheld thread");
+    assert!(
+        format!("{peer_leak_err:#}").contains("private or withheld"),
+        "unexpected error: {peer_leak_err:#}"
+    );
+    // Same brief IS shareable by local user (confirming the flag is non-isolating locally).
+    let local_ok = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "brief",
+                "targetRef": leak_brief_id,
+            })),
+        },
+    )
+    .await?;
+    let local_peer_withheld_share_id = local_ok["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(local_ok["share"]["state"], "active");
+    // Peer `share_update` and `share_set_live_sync` on that valid local share must be refused
+    // WITHOUT auto-revoking the local user's share.
+    for (op, payload) in [
+        (
+            "share_update",
+            json!({ "id": local_peer_withheld_share_id }),
+        ),
+        (
+            "share_set_live_sync",
+            json!({ "id": local_peer_withheld_share_id, "liveSync": true }),
+        ),
+    ] {
+        let err = handle_in_with_policy(
+            &owner,
+            Actor::Peer(hub.state.host.clone()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: op.into(),
+                input: Some(payload),
+            },
+            None,
+            full_policy.clone(),
+        )
+        .await
+        .expect_err("peer update/live-sync hitting peer-only withheld scan must be refused");
+        assert_eq!(format!("{err:#}"), "Not available on this host", "{op}");
+    }
+    assert_eq!(
+        get_share(&owner.state.store.lock(), &local_peer_withheld_share_id)?
+            .unwrap()
+            .state,
+        ShareState::Active,
+        "peer-only withheld content match must never auto-revoke a valid local share"
+    );
+
+    // 13. `peers.set_shared(true)` on owning daemon refuses Peer (and drops links).
+    owner.state.peers.set_shared(true);
+    let err = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_providers".into(),
+            input: Some(json!({})),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await
+    .expect_err("peers.is_shared() owning daemon must refuse peer share ops");
+    assert_eq!(format!("{err:#}"), "Not available on this host");
+
+    // Only the four authorized local shares in steps 10, 11 (x2), 12 uploaded past baseline;
+    // zero peer calls uploaded or triggered any revoke on local shares in steps 11 or 12.
+    assert_eq!(provider.upload_count(), uploads_baseline + 4);
+    for r in provider.revoke_calls() {
+        assert!(
+            r.share_id == priv_share_id || r.share_id == race_share_id,
+            "unexpected revoke of share {}: expected only priv/race shares",
+            r.share_id
+        );
+    }
+    assert!(!pub_share_id.is_empty());
+
+    hub.state.agent.shutdown();
+    owner.state.agent.shutdown();
+    third.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_artifact_shares_compatibility_matrix_and_event_relay() -> Result<()> {
+    // 1. Capability registration & PEER_ONLY_CAPABILITIES exclusion.
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::PEER_ARTIFACT_SHARES));
+    assert!(crate::link::PEER_ONLY_CAPABILITIES.contains(&crate::link::PEER_ARTIFACT_SHARES));
+
+    let hub_root = tempfile::tempdir()?;
+    let (hub, hub_events) = make_core(hub_root.path())?;
+
+    let policy = CallPolicy::default();
+    let (old_calls, _) = register_stub_peer(
+        &hub,
+        "old-peer",
+        "old-box",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::DISMISS_QUESTION.into()],
+            policy: policy.clone(),
+        },
+    )?;
+    let (offline_calls, _) = register_stub_peer(
+        &hub,
+        "offline-peer",
+        "offline-box",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: false,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: policy.clone(),
+        },
+    )?;
+    let (shared_calls, _) = register_stub_peer(
+        &hub,
+        "shared-peer",
+        "team-box",
+        StubPeerOpts {
+            peer_core: None,
+            shared: true,
+            state_shared: true,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: policy.clone(),
+        },
+    )?;
+    let (state_shared_calls, _) = register_stub_peer(
+        &hub,
+        "state-shared-peer",
+        "team-state-box",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: true,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: policy.clone(),
+        },
+    )?;
+    hub.state
+        .store
+        .lock()
+        .remember_peer_mode("remembered-shared", "team-old", &[], true)?;
+    let (rem_shared_calls, _) = register_stub_peer(
+        &hub,
+        "remembered-shared",
+        "team-old",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy,
+        },
+    )?;
+
+    // 2. New hub + old peer (missing capability): refused before touching the link (0 calls).
+    for op in [
+        "share_providers",
+        "share_list",
+        "share_create",
+        "share_revoke",
+    ] {
+        let err = handle(
+            &hub,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: op.into(),
+                input: Some(json!({ "host": "old-peer" })),
+            },
+        )
+        .await
+        .expect_err("old peer lacking peer_artifact_shares must be refused before send");
+        assert!(
+            format!("{err:#}").contains("update River Pilot"),
+            "{op}: {err:#}"
+        );
+    }
+    assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+
+    // 3. New hub + offline peer: returns LINK_ERROR without calling peer.
+    let off_err = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_list".into(),
+            input: Some(json!({ "host": "offline-peer" })),
+        },
+    )
+    .await
+    .expect_err("offline peer must fail with LINK_ERROR");
+    assert!(
+        format!("{off_err:#}").contains(crate::link::LINK_ERROR),
+        "{off_err:#}"
+    );
+    assert_eq!(offline_calls.load(Ordering::SeqCst), 0);
+
+    // 4. New hub + shared host (live, hello-state, remembered-shared): refused with 0 peer calls.
+    for (host, calls) in [
+        ("shared-peer", &shared_calls),
+        ("state-shared-peer", &state_shared_calls),
+        ("remembered-shared", &rem_shared_calls),
+    ] {
+        let err = handle(
+            &hub,
+            Actor::User,
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "share_list".into(),
+                input: Some(json!({ "host": host })),
+            },
+        )
+        .await
+        .expect_err("shared host must never receive forwarded share workflow");
+        assert_eq!(format!("{err:#}"), "Not available on this host", "{host}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{host}");
+    }
+
+    // 5. Event relay: personal peer relayed with authoritative `host` overwriting spoofed `host`,
+    //    shared host dropped, and relayed `from` frame is NOT re-broadcast to third peers.
+    crate::peers::receive(
+        &hub,
+        "shared-peer",
+        crate::artifact_shares::EVENT,
+        &json!({ "host": "shared-peer", "shareId": "s-shared", "threadId": "t-shared" }),
+    )?;
+    assert_eq!(hub_events.count(crate::artifact_shares::EVENT), 0);
+
+    crate::peers::receive(
+        &hub,
+        "old-peer",
+        crate::artifact_shares::EVENT,
+        &json!({
+            "host": "spoofed-local-host",
+            "threadId": "t-1",
+            "shareId": "s-1",
+            "extra": "must-be-dropped",
+        }),
+    )?;
+    let relayed: Vec<Value> = hub_events
+        .events
+        .lock()
+        .iter()
+        .filter(|(name, _)| name == crate::artifact_shares::EVENT)
+        .map(|(_, payload)| payload.clone())
+        .collect();
+    assert_eq!(relayed.len(), 1);
+    assert_eq!(relayed[0]["host"], "old-peer");
+    assert_eq!(relayed[0]["threadId"], "t-1");
+    assert_eq!(relayed[0]["shareId"], "s-1");
+    assert!(relayed[0].get("extra").is_none());
+
+    // Relayed frame (`from: Some(...)`) passes to App and is dropped for Audience::Peer.
+    let relayed_line = serde_json::to_string(&crate::session::Frame::Event {
+        event: crate::artifact_shares::EVENT.into(),
+        payload: relayed[0].clone(),
+        from: Some("old-peer".into()),
+    })?;
+    assert!(crate::link::serve::wanted(
+        &relayed_line,
+        crate::link::serve::Audience::App
+    ));
+    assert!(!crate::link::serve::wanted(
+        &relayed_line,
+        crate::link::serve::Audience::Peer
+    ));
+
+    // 6. Owning-host `PeerFlagFilter` and `allow_share_event`:
+    //    - Drops unthreaded share events even when host has ZERO flagged threads.
+    //    - Passes provider-change events (no shareId/threadId).
+    //    - Drops withheld-thread share events and passes allowed-thread share events.
+    //    - `allow_share_event` suppresses on shared daemons / `shared_client` sessions.
+    let mut filter = crate::link::serve::PeerFlagFilter::new(hub.state.host.clone());
+    let unthreaded_line: Arc<str> = serde_json::to_string(&crate::session::Frame::Event {
+        event: crate::artifact_shares::EVENT.into(),
+        payload: json!({ "host": hub.state.host, "threadId": null, "shareId": "s-unthreaded" }),
+        from: None,
+    })?
+    .into();
+    assert!(
+        filter
+            .filter(unthreaded_line.clone(), true, &BTreeSet::new())
+            .is_none(),
+        "unthreaded share event must be dropped for peers even with zero flagged threads"
+    );
+    let provider_line: Arc<str> = serde_json::to_string(&crate::session::Frame::Event {
+        event: crate::artifact_shares::EVENT.into(),
+        payload: json!({ "host": hub.state.host, "providerId": "byo-1" }),
+        from: None,
+    })?
+    .into();
+    assert!(
+        filter
+            .filter(provider_line.clone(), true, &BTreeSet::new())
+            .is_some(),
+        "provider-change share event must pass to personal peers"
+    );
+    assert!(crate::link::serve::allow_share_event(false, &provider_line));
+    assert!(!crate::link::serve::allow_share_event(true, &provider_line));
+
+    let ws = tempfile::tempdir()?;
+    let priv_tid = create_thread(&hub, "Flagged Thread", ws.path())?;
+    hub.state
+        .store
+        .lock()
+        .set_flag(&priv_tid, "private", true)?;
+    let priv_event_line: Arc<str> = serde_json::to_string(&crate::session::Frame::Event {
+        event: crate::artifact_shares::EVENT.into(),
+        payload: json!({ "host": hub.state.host, "threadId": priv_tid, "shareId": "s-priv" }),
+        from: None,
+    })?
+    .into();
+    assert!(
+        filter
+            .filter(priv_event_line.clone(), false, &BTreeSet::new())
+            .is_none(),
+        "withheld-thread share event must be dropped for peer lacking flag"
+    );
+    assert!(
+        filter
+            .filter(
+                priv_event_line,
+                true,
+                &BTreeSet::from(["private".to_owned()])
+            )
+            .is_some(),
+        "flag-capable peer receives share-cleared event for replicated thread"
+    );
+
+    hub.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_created_shares_preserve_owning_computer_guarantees() -> Result<()> {
+    ensure_test_flag_module();
+    let hub_root = tempfile::tempdir()?;
+    let owner_root = tempfile::tempdir()?;
+    let owner_ws = tempfile::tempdir()?;
+    fs_err::write(owner_ws.path().join("doc.md"), "# Peer Shared Doc\n")?;
+    fs_err::write(owner_ws.path().join("cancel.md"), "# Cancel Fence Doc\n")?;
+
+    let (hub, _) = make_core(hub_root.path())?;
+    let (owner, owner_events) = make_core(owner_root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud A");
+    owner
+        .state
+        .shares
+        .set_test_providers(vec![provider.clone()]);
+
+    let full_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned(), TEST_ISOLATED_FLAG.to_owned()]),
+    };
+    register_stub_peer(
+        &hub,
+        &owner.state.host,
+        "vm-owner",
+        StubPeerOpts {
+            peer_core: Some(owner.clone()),
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![
+                crate::link::PEER_ARTIFACT_SHARES.into(),
+                crate::link::THREAD_FLAGS.into(),
+                crate::link::thread_flag_capability("private"),
+                crate::link::thread_flag_capability(TEST_ISOLATED_FLAG),
+            ],
+            policy: full_policy.clone(),
+        },
+    )?;
+    register_stub_peer(
+        &owner,
+        &hub.state.host,
+        "desktop-hub",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+
+    let tid = create_thread(&owner, "Auto Revoke Thread", owner_ws.path())?;
+    replicate_thread_to_hub(&hub, &owner, &tid)?;
+
+    // 1. Peer creates a live-synced share -> making the thread private/isolated auto-revokes it on owner.
+    let created = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "doc.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert!(owner.state.shares.is_watching(&share_id));
+
+    dispatch(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Action::SetFlag {
+            id: tid.clone(),
+            flag: TEST_ISOLATED_FLAG.into(),
+            enabled: true,
+        },
+    )
+    .await?;
+    owner_events
+        .wait_until(
+            "peer-created share revoked after thread marked private",
+            || {
+                !owner.state.shares.is_watching(&share_id)
+                    && get_share(&owner.state.store.lock(), &share_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.state == ShareState::Revoked)
+            },
+            || format!("{:?}", get_share(&owner.state.store.lock(), &share_id)),
+        )
+        .await;
+    assert_eq!(provider.revoke_calls().len(), 1);
+
+    // 2. Cancellation fence: dropping a peer `share_create` future mid-upload still runs
+    //    owner's detached privacy check and remote revoke when the thread flips private.
+    let cancel_tid = create_thread(&owner, "Cancel Fence Thread", owner_ws.path())?;
+    let gated_pub = GatedProvider::new("gated-pub");
+    let (pub_entered_rx, pub_release_tx) = gated_pub.arm_publish_gate();
+    owner
+        .state
+        .shares
+        .set_test_providers(vec![gated_pub.clone()]);
+
+    let peer_create = tokio::spawn({
+        let owner = owner.clone();
+        let hub_host = hub.state.host.clone();
+        let cancel_tid = cancel_tid.clone();
+        let policy = full_policy.clone();
+        async move {
+            handle_in_with_policy(
+                &owner,
+                Actor::Peer(hub_host),
+                Request::Workflow {
+                    thread_id: cancel_tid,
+                    operation: "share_create".into(),
+                    input: Some(json!({
+                        "provider": "gated-pub",
+                        "targetKind": "file",
+                        "targetRef": "cancel.md",
+                    })),
+                },
+                None,
+                policy,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), pub_entered_rx)
+        .await
+        .expect("timed out waiting for gated peer upload")?;
+    // Simulate link drop / caller cancellation while upload is in flight, then mark thread private.
+    peer_create.abort();
+    let _ = peer_create.await;
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&cancel_tid, "private", true)?;
+    let _ = pub_release_tx.send(());
+    owner_events
+        .wait_until(
+            "detached owner task revokes cancelled peer upload after private flip",
+            || !gated_pub.revokes.lock().is_empty(),
+            || format!("revokes={}", gated_pub.revokes.lock().len()),
+        )
+        .await;
+
+    // 3. Stalled revoke (removed provider) stays `pending_revoke` and peer cannot forget it.
+    let stall_tid = create_thread(&owner, "Stalled Revoke Thread", owner_ws.path())?;
+    let stall_provider = MockShareProvider::new("ephemeral-prov", "Ephemeral");
+    stall_provider.fail_revoke.store(true, Ordering::Release);
+    owner
+        .state
+        .shares
+        .set_test_providers(vec![stall_provider.clone()]);
+    let stalled = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: stall_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "ephemeral-prov",
+                "targetKind": "file",
+                "targetRef": "doc.md",
+            })),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await?;
+    let stalled_id = stalled["share"]["id"].as_str().unwrap().to_owned();
+    // Remove provider and trigger revoke via peer (dropped immediately): stays pending_revoke.
+    owner.state.shares.set_test_providers(vec![]);
+    let rev = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": stalled_id })),
+        },
+        None,
+        full_policy.clone(),
+    )
+    .await?;
+    assert_eq!(rev["share"]["state"], "pending_revoke");
+    let forget_err = handle_in_with_policy(
+        &owner,
+        Actor::Peer(hub.state.host.clone()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "share_forget_removed_provider".into(),
+            input: Some(json!({ "provider": "ephemeral-prov" })),
+        },
+        None,
+        full_policy,
+    )
+    .await
+    .expect_err("peer must never forget a stalled/parked revoke");
+    assert_eq!(format!("{forget_err:#}"), "Not available on this host");
+    assert_eq!(
+        get_share(&owner.state.store.lock(), &stalled_id)?
+            .unwrap()
+            .state,
+        ShareState::PendingRevoke
+    );
+
+    // 4. Command-receipt digest still strips `share_byo` `secret`.
+    let req_a = Request::Workflow {
+        thread_id: String::new(),
+        operation: "share_byo".into(),
+        input: Some(json!({ "action": "save", "config": { "id": "p" }, "secret": "tok-1" })),
+    };
+    let req_b = Request::Workflow {
+        thread_id: String::new(),
+        operation: "share_byo".into(),
+        input: Some(json!({ "action": "save", "config": { "id": "p" }, "secret": "tok-2" })),
+    };
+    assert_eq!(
+        crate::receipts::digest(&req_a)?,
+        crate::receipts::digest(&req_b)?,
+        "command-receipt digest must continue stripping share_byo secret"
+    );
+
+    hub.state.agent.shutdown();
+    owner.state.agent.shutdown();
+    Ok(())
+}
+
+/// Slow in-memory share provider used exclusively with a paused clock and zero sockets
+/// to verify forwarded `share_create` / `share_update` exceed the 30 s default peer deadline.
+struct SlowUploadProvider {
+    id: String,
+    delay: Duration,
+}
+
+impl ShareProvider for SlowUploadProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        "Slow Cloud"
+    }
+    fn default_audience_kind(&self) -> ShareAudienceKind {
+        ShareAudienceKind::Org
+    }
+    fn audience_label(&self, _kind: ShareAudienceKind, _emails: &[String]) -> String {
+        "Org".into()
+    }
+    fn capabilities(&self) -> ShareCapabilities {
+        ShareCapabilities {
+            browser_url: true,
+            auth_gated: true,
+            live_updates: true,
+            offline_durable: true,
+            supports_email_acl: false,
+        }
+    }
+    fn status<'a>(&'a self, _core: &'a Core) -> BoxFuture<'a, ShareProviderStatus> {
+        Box::pin(async { ShareProviderStatus::Ready })
+    }
+    fn publish<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(ShareRemoteResult {
+                remote_id: format!("slow-{}", req.share_id),
+                url: format!("https://shares.example.test/slow/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        _core: &'a Core,
+        req: ShareUpload,
+    ) -> BoxFuture<'a, Result<ShareRemoteResult>> {
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(ShareRemoteResult {
+                remote_id: req
+                    .remote_id
+                    .unwrap_or_else(|| format!("slow-{}", req.share_id)),
+                url: format!("https://shares.example.test/slow/{}", req.share_id),
+                revision: Some(req.revision),
+                audience_label: None,
+            })
+        })
+    }
+    fn revoke<'a>(&'a self, _core: &'a Core, _req: ShareRevoke) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_artifact_shares_upload_deadline_covers_slow_uploads_and_requires_capability()
+-> Result<()> {
+    // 1. `Request::requires()` contract: local share ops require None (backward compat with
+    //    older local daemons), while host-targeted peer share ops require `PEER_ARTIFACT_SHARES`.
+    for op in [
+        "share_providers",
+        "share_list",
+        "share_create",
+        "share_revoke",
+    ] {
+        let local_req = Request::Workflow {
+            thread_id: "t1".into(),
+            operation: op.into(),
+            input: Some(json!({})),
+        };
+        assert_eq!(
+            local_req.requires(),
+            None,
+            "local {op} must not require cap"
+        );
+        let empty_host_req = Request::Workflow {
+            thread_id: "t1".into(),
+            operation: op.into(),
+            input: Some(json!({ "host": "" })),
+        };
+        assert_eq!(empty_host_req.requires(), None, "empty host {op}");
+        let remote_req = Request::Workflow {
+            thread_id: "t1".into(),
+            operation: op.into(),
+            input: Some(json!({ "host": "vm-1" })),
+        };
+        assert_eq!(
+            remote_req.requires(),
+            Some(crate::link::PEER_ARTIFACT_SHARES),
+            "remote {op} must declare PEER_ARTIFACT_SHARES in Request::requires()"
+        );
+    }
+
+    // 2. Upload deadline covers two full 300 s cloud-provider upload attempts (conflict retry)
+    //    plus grant/commit/refresh API calls and BYO's 60 s upload budget.
+    let create_req = Request::Workflow {
+        thread_id: "t1".into(),
+        operation: "share_create".into(),
+        input: Some(json!({ "host": "vm-1" })),
+    };
+    let timeout = create_req
+        .peer_timeout()
+        .expect("share_create has peer timeout");
+    assert!(
+        timeout >= Duration::from_secs(720),
+        "share_create peer_timeout {timeout:?} must cover two 300 s upload attempts plus API slack"
+    );
+
+    // 3. Forwarded `share_create` completing after a two-attempt conflict retry (420 s: two
+    //    200 s uploads + 20 s retry overhead, exceeding both the 30 s default and a single-attempt
+    //    390 s deadline) succeeds end-to-end through `peers::forward`, AND routing by `thread_id`
+    //    (without `input.host`) stamps `input.host` so `requires()` holds.
+    struct RecordingPeerSession {
+        owner: Core,
+        caller_host: String,
+        policy: CallPolicy,
+        seen_requires: Arc<Mutex<Vec<Option<&'static str>>>>,
+    }
+    impl crate::peers::Session for RecordingPeerSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            self.seen_requires.lock().push(request.requires());
+            let owner = self.owner.clone();
+            let caller_host = self.caller_host.clone();
+            let policy = self.policy.clone();
+            Box::pin(async move {
+                handle_in_with_policy(&owner, Actor::Peer(caller_host), request, None, policy).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "shared": false,
+                    "capabilities": [crate::link::PEER_ARTIFACT_SHARES],
+                }
+            })
+        }
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let owner_root = tempfile::tempdir()?;
+    let owner_ws = tempfile::tempdir()?;
+    let (hub, _) = make_core(hub_root.path())?;
+    let (owner, _) = make_core(owner_root.path())?;
+    let slow = Arc::new(SlowUploadProvider {
+        id: "slow-cloud".into(),
+        delay: Duration::from_secs(420),
+    });
+    owner.state.shares.set_test_providers(vec![slow]);
+
+    let full_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    let seen_requires = Arc::new(Mutex::new(Vec::new()));
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        owner.state.host.clone(),
+        "slow-vm".into(),
+        Arc::new(RecordingPeerSession {
+            owner: owner.clone(),
+            caller_host: hub.state.host.clone(),
+            policy: full_policy.clone(),
+            seen_requires: seen_requires.clone(),
+        }),
+    )))?;
+    register_stub_peer(
+        &owner,
+        &hub.state.host,
+        "desktop-hub",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy,
+        },
+    )?;
+
+    let vm_tid = create_thread(&owner, "Slow Upload Thread", owner_ws.path())?;
+    let brief = owner.state.store.lock().create_brief(
+        &vm_tid,
+        json!({"title": "Big Brief", "summary": "S", "text": "v1"}),
+    )?;
+    let brief_id = brief["id"].as_str().unwrap().to_owned();
+    replicate_thread_to_hub(&hub, &owner, &vm_tid)?;
+
+    // Route by `thread_id` WITHOUT `input.host`; `routed_to` must stamp `host` for `requires()`.
+    let created = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "slow-cloud",
+                "targetKind": "brief",
+                "targetRef": brief_id,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["share"]["state"], "active");
+
+    let revoked = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: vm_tid,
+            operation: "share_revoke".into(),
+            input: Some(json!({ "id": share_id })),
+        },
+    )
+    .await?;
+    assert_eq!(revoked["share"]["state"], "revoked");
+    assert_eq!(
+        *seen_requires.lock(),
+        vec![
+            Some(crate::link::PEER_ARTIFACT_SHARES),
+            Some(crate::link::PEER_ARTIFACT_SHARES),
+        ],
+        "both thread-routed forwarded share workflows must carry PEER_ARTIFACT_SHARES in requires()"
+    );
+
+    hub.state.agent.shutdown();
+    owner.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_client_data_stream_suppresses_share_events_in_events_and_tail_modes() -> Result<()>
+{
+    use crate::link::{
+        Role,
+        serve::{self, Broadcast, Clients, Feed, Inbound},
+        wire::{ClientId, DataMsg, Hello, Line},
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let root = tempfile::tempdir()?;
+    let (core, _) = make_core(root.path())?;
+    let clients = Arc::new(Clients::default());
+
+    for (use_tail, shared_client) in [(false, true), (false, false), (true, true), (true, false)] {
+        let broadcast = Arc::new(Broadcast::default());
+        let events = broadcast.subscribe();
+        let (daemon_end, client_end) = tokio::io::duplex(64 * 1024);
+        let (daemon_read, daemon_write) = tokio::io::split(daemon_end);
+        let (client_read, mut client_write) = tokio::io::split(client_end);
+
+        let mut inbound = Inbound::app();
+        inbound.shared_client = shared_client;
+        let hello = Hello {
+            role: Role::Data,
+            client: ClientId::fresh(),
+            protocol: crate::link::wire::PROTOCOL,
+            host: core.state.host.clone(),
+            name: "test-daemon".into(),
+            version: "test".into(),
+            instance: crate::link::INSTANCE.clone(),
+            capabilities: Vec::new(),
+            link_level: crate::link::wire::LINK_LEVEL,
+            shared: false,
+            os: None,
+            home: None,
+        };
+        let core_clone = core.clone();
+        let clients_clone = clients.clone();
+        let server = tokio::spawn(async move {
+            let feed = if use_tail {
+                Feed::Tail { turns: false }
+            } else {
+                Feed::Events {
+                    selected: |_: &str| false,
+                }
+            };
+            serve::data(
+                BufReader::new(daemon_read).lines(),
+                daemon_write,
+                hello,
+                &core_clone,
+                &clients_clone,
+                &inbound,
+                events,
+                feed,
+                || {},
+            )
+            .await
+        });
+
+        let mut reader = BufReader::new(client_read).lines();
+        // Wait for daemon's Hello line before emitting broadcast frames.
+        let hello_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .expect("timed out waiting for data Hello")?
+            .expect("data stream closed before Hello");
+        assert!(hello_line.contains("\"hello\""), "{hello_line}");
+
+        if use_tail {
+            let tail_line = crate::link::wire::encode(&Line::Msg(DataMsg::Tail {
+                after: crate::log::Seq(0),
+                generation: String::new(),
+            }));
+            client_write
+                .write_all(format!("{tail_line}\n").as_bytes())
+                .await?;
+        }
+
+        // Emit `river-pilot-shares-changed` followed by a sentinel `river-pilot-config` event.
+        broadcast.emit(
+            crate::artifact_shares::EVENT,
+            json!({ "host": core.state.host, "shareId": "s-1", "threadId": "t-1" }),
+        )?;
+        broadcast.emit("river-pilot-config", json!({ "sentinel": true }))?;
+
+        let mut saw_share_event = false;
+        let mut saw_sentinel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Some(line) = tokio::time::timeout(remaining, reader.next_line())
+                .await
+                .expect("timed out waiting for sentinel event")?
+            else {
+                break;
+            };
+            let Ok(Line::Msg(DataMsg::Event { name, .. })) =
+                serde_json::from_str::<Line<DataMsg>>(&line)
+            else {
+                continue;
+            };
+            if name == crate::artifact_shares::EVENT {
+                saw_share_event = true;
+            } else if name == "river-pilot-config" {
+                saw_sentinel = true;
+                break;
+            }
+        }
+        drop(client_write);
+        server.abort();
+
+        assert!(
+            saw_sentinel,
+            "sentinel must arrive (use_tail={use_tail}, shared_client={shared_client})"
+        );
+        assert_eq!(
+            saw_share_event, !shared_client,
+            "share event delivery mismatch (use_tail={use_tail}, shared_client={shared_client})"
+        );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn share_providers_exposes_supported_audiences_matching_create_gate_and_old_daemon_compat()
 -> Result<()> {
@@ -10873,5 +13050,191 @@ async fn share_providers_exposes_supported_audiences_matching_create_gate_and_ol
     assert!(err.to_string().contains("per-recipient email ACLs"));
 
     core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_revoke_and_list_reauthorize_after_mid_flight_private_or_delegation_race() -> Result<()>
+{
+    let owner_root = tempfile::tempdir()?;
+    let owner_ws = tempfile::tempdir()?;
+    fs_err::write(owner_ws.path().join("doc.md"), "# Race Doc\n")?;
+
+    let (owner, owner_events) = make_core(owner_root.path())?;
+    let prov = GatedRevokeProvider::new("gated-rev");
+    owner.state.shares.set_test_providers(vec![prov.clone()]);
+
+    let full_policy = CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: BTreeSet::from(["private".to_owned()]),
+    };
+    register_stub_peer(
+        &owner,
+        "desktop-hub",
+        "desktop-hub",
+        StubPeerOpts {
+            peer_core: None,
+            shared: false,
+            state_shared: false,
+            connected: true,
+            capabilities: vec![crate::link::PEER_ARTIFACT_SHARES.into()],
+            policy: full_policy.clone(),
+        },
+    )?;
+
+    // 1. `share_revoke` mid-wait private flip for a `private`-capable peer:
+    //    must refuse with uniform `"Not available on this host"` (zero URL/title/audience leaked)
+    //    while the durable background revoke still completes cleanly.
+    let rev_tid = create_thread(&owner, "Revoke Race Thread", owner_ws.path())?;
+    let created = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: rev_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated-rev",
+                "targetKind": "file",
+                "targetRef": "doc.md",
+            })),
+        },
+    )
+    .await?;
+    let rev_share_id = created["share"]["id"].as_str().unwrap().to_owned();
+
+    let (rev_entered, rev_release) = prov.arm_revoke_gate();
+    let revoke_task = tokio::spawn({
+        let owner = owner.clone();
+        let rev_share_id = rev_share_id.clone();
+        let policy = full_policy.clone();
+        async move {
+            handle_in_with_policy(
+                &owner,
+                Actor::Peer("desktop-hub".into()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_revoke".into(),
+                    input: Some(json!({ "id": rev_share_id })),
+                },
+                None,
+                policy,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rev_entered)
+        .await
+        .expect("timed out waiting for gated revoke")?;
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&rev_tid, "private", true)?;
+    let _ = rev_release.send(());
+
+    let rev_err = revoke_task
+        .await?
+        .expect_err("peer share_revoke must reauthorize after wait when thread flips private");
+    assert_eq!(format!("{rev_err:#}"), "Not available on this host");
+    owner_events
+        .wait_until(
+            "background revoke completes after peer revoke response refused",
+            || {
+                get_share(&owner.state.store.lock(), &rev_share_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.state == ShareState::Revoked)
+            },
+            || format!("{:?}", get_share(&owner.state.store.lock(), &rev_share_id)),
+        )
+        .await;
+
+    // 2. `share_list` mid-hash plan delegation (public thread A -> thread B, then B flips private)
+    //    for a `private`-capable peer: post-hash revalidation must reload the share's CURRENT owner
+    //    (`thread_b`) and drop the share even though thread A remains public.
+    let thread_a = create_thread(&owner, "Public Source Plan Thread", owner_ws.path())?;
+    let plan = owner.state.store.lock().create_plan(
+        &thread_a,
+        json!({"name": "Delegated Plan", "overview": "O", "plan": "Steps"}),
+    )?;
+    let plan_id = plan["id"].as_str().unwrap().to_owned();
+    let plan_share = handle(
+        &owner,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread_a.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "gated-rev",
+                "targetKind": "plan",
+                "targetRef": plan_id,
+            })),
+        },
+    )
+    .await?;
+    let delegated_share_id = plan_share["share"]["id"].as_str().unwrap().to_owned();
+
+    let (list_entered, list_release) = owner.state.shares.arm_before_list_revalidate_hook();
+    let list_task = tokio::spawn({
+        let owner = owner.clone();
+        let policy = full_policy.clone();
+        async move {
+            handle_in_with_policy(
+                &owner,
+                Actor::Peer("desktop-hub".into()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "share_list".into(),
+                    input: Some(json!({})),
+                },
+                None,
+                policy,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), list_entered)
+        .await
+        .expect("timed out waiting for share_list post-hash gate")?;
+    let delegated = owner.state.store.lock().delegate_plan(
+        &thread_a,
+        serde_json::from_value(json!({
+            "plan": plan_id,
+            "revision": 1,
+            "prompt": "Continue plan",
+            "relationship": "child",
+        }))?,
+    )?;
+    let thread_b = delegated["thread"]["id"].as_str().unwrap().to_owned();
+    owner
+        .state
+        .store
+        .lock()
+        .set_flag(&thread_b, "private", true)?;
+    let _ = list_release.send(());
+
+    let listed = list_task.await??;
+    let listed_ids: Vec<&str> = listed["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(
+        !listed_ids.contains(&delegated_share_id.as_str()),
+        "share_list post-hash revalidation must authorize the share's current delegated owner"
+    );
+    assert!(
+        owner
+            .state
+            .reader
+            .lock()
+            .find_thread(&thread_a)?
+            .is_some_and(|t| t.flags.is_empty()),
+        "source thread A stayed public, proving revalidation checked current owner thread B"
+    );
+
+    owner.state.agent.shutdown();
     Ok(())
 }

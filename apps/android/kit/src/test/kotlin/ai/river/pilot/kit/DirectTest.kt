@@ -330,7 +330,7 @@ class DirectTest {
                 )
             link.pair(link(), "Pixel")
             assertEquals(Direct.CLOSE_CODE_REFUSED, assertFailsWith<DirectRefusal> { link.open(request) }.code)
-            assertEquals(DirectLink.Event.PairingFailed("This code expired.", restored = false), events.single())
+            assertEquals(DirectLink.Event.PairingFailed("This code expired.", restored = false, code = Direct.CLOSE_CODE_REFUSED), events.single())
             assertEquals(1, left.size, "no other socket was opened")
         }
 
@@ -346,7 +346,7 @@ class DirectTest {
             link.pair(link(), "Pixel")
             assertFailsWith<IOException> { link.open(request) }
             assertEquals(Direct.CLOSE_CODE_REFUSED, assertFailsWith<DirectRefusal> { link.open(request) }.code)
-            assertEquals(DirectLink.Event.PairingFailed("This code was already used.", restored = false), events.single())
+            assertEquals(DirectLink.Event.PairingFailed("This code was already used.", restored = false, code = Direct.CLOSE_CODE_REFUSED), events.single())
             assertTrue(left.isEmpty())
             assertFalse(link.pairing)
         }
@@ -369,7 +369,7 @@ class DirectTest {
             link.pair(link(), "Pixel")
             val refused = assertFailsWith<PairingRefused> { link.open(request) }
             assertEquals(Direct.CLOSE_CODE_REFUSED, refused.refusal.code, "not final: the next connect goes to the River Pilot from before")
-            assertEquals(DirectLink.Event.PairingFailed("This code expired.", restored = true), events.single())
+            assertEquals(DirectLink.Event.PairingFailed("This code expired.", restored = true, code = Direct.CLOSE_CODE_REFUSED), events.single())
             assertFalse(link.pairing)
             link.open(request)
             assertEquals(listOf("wss://ada-mac.tail1234.ts.net:8722/client", "wss://old.example:8722/client"), urls)
@@ -650,7 +650,7 @@ class DirectTest {
                     opened,
                     "the client went back to the River Pilot from before by itself",
                 )
-                assertEquals(DirectLink.Event.PairingFailed("Phones are off here.", restored = true), events[0])
+                assertEquals(DirectLink.Event.PairingFailed("Phones are off here.", restored = true, code = Direct.CLOSE_OFF), events[0])
                 assertTrue(events[1] is DirectLink.Event.Suspended, "that River Pilot's phones-off is its own, and final")
                 advanceTimeBy(10_000)
                 runCurrent()

@@ -693,6 +693,8 @@ class DirectLink(
             val reason: String,
             /** Whether a River Pilot paired before is used again. */
             val restored: Boolean,
+            /** Structured close code from a daemon refusal, when available (e.g. `Direct.CLOSE_NOT_PAIRED`). */
+            val code: Int? = null,
         ) : Event
 
         /**
@@ -1232,7 +1234,7 @@ class DirectLink(
         synchronized(lock) {
             if (target !== chosen) return refusal
             change(chosen.previous)
-            events(Event.PairingFailed(refusal.pairingMessage(chosen.name), chosen.previous != null))
+            events(Event.PairingFailed(refusal.pairingMessage(chosen.name), chosen.previous != null, refusal.code))
             return if (chosen.previous != null) PairingRefused(refusal) else refusal
         }
     }

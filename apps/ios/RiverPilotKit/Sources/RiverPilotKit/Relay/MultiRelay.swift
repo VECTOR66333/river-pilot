@@ -95,6 +95,7 @@ final class MultiRelayOwnershipState: @unchecked Sendable {
     private var settledEndpoints: [String: String] = [:]
     private var promotingByToken: [UInt64: String] = [:]
     private var pairingAttemptEndpoint: String?
+    private var proxyHubs: [String: String] = [:]
 
     func reserve(hostId: String, endpointId: String?, markPromoting: Bool) -> UInt64 {
         lock.withLock {
@@ -171,12 +172,21 @@ final class MultiRelayOwnershipState: @unchecked Sendable {
         }
     }
 
+    func setProxyHubs(_ hubs: [String: String]) {
+        lock.withLock { proxyHubs = hubs }
+    }
+
+    func proxyHub(for hostId: String) -> String? {
+        lock.withLock { proxyHubs[hostId] }
+    }
+
     func clearAll() {
         lock.withLock {
             activeSlotTokens.removeAll()
             settledEndpoints.removeAll()
             promotingByToken.removeAll()
             pairingAttemptEndpoint = nil
+            proxyHubs.removeAll()
         }
     }
 }
@@ -697,10 +707,18 @@ public actor MultiRelay: RelayTransport {
         return hub
     }
 
+    public nonisolated func proxyHub(for hostId: String) -> String? {
+        ownership.proxyHub(for: hostId)
+    }
+
     /// Invokes `direct_pair` (`args: {}`) strictly through the open hub slot proxying `host`.
     /// When `waitForRoute` is true (e.g. after awaiting an in-flight background pause drain),
     /// waits until an open proxying hub advertises `host` before sending the call.
-    public func requestDirectPair(host: String, waitForRoute: Bool = false) async throws -> JSONValue {
+    public func requestDirectPair(
+        host: String,
+        waitForRoute: Bool = false,
+        onHub: (@Sendable (String) -> Void)? = nil
+    ) async throws -> JSONValue {
         if waitForRoute {
             await pauseDrain?.value
             if openProxyHub(for: host) == nil {
@@ -710,6 +728,7 @@ public actor MultiRelay: RelayTransport {
         guard let hub = openProxyHub(for: host) else {
             throw RelayError.notConnected(call: "direct_pair", host: host)
         }
+        onHub?(hub.hostId)
         return try await hub.client.call(host: host, "direct_pair", args: [:])
     }
 
@@ -905,6 +924,11 @@ public actor MultiRelay: RelayTransport {
     }
 
     private func publishStatus() {
+        var hubs: [String: String] = [:]
+        for hostId in hostRoute.keys {
+            if let hub = openProxyHub(for: hostId) { hubs[hostId] = hub.hostId }
+        }
+        ownership.setProxyHubs(hubs)
         let status = Self.makeStatus(slots: slots, slotOrder: slotOrder, hostRoute: hostRoute)
         hostConnectionsContinuation.yield(status.hostConnections)
         statusContinuation.yield(status)

@@ -344,6 +344,8 @@ class ThreadStore(
     /** The Send now, Delete or edit in flight for each queued message, by the message's id. */
     val queuedChanges: StateFlow<Map<String, QueuedChange>> = queuedChangesFlow
     val dashboardRevision: StateFlow<Int> = revisionFlow
+    /** Invoked on the store's dispatcher whenever a host finishes loading a live snapshot. */
+    var onHostSynced: ((String) -> Unit)? = null
     val error = MutableStateFlow<String?>(null)
 
     private val lastFailureFlow = MutableStateFlow<ConnectionFailure?>(null)
@@ -799,6 +801,13 @@ class ThreadStore(
                         syncGeneration = host.syncGeneration + 1,
                         syncing = false,
                     )
+                }
+                try {
+                    onHostSynced?.invoke(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Never mark a loaded snapshot as failed because a post-sync listener threw.
                 }
                 reconcilePending(id, decoded, snapshot)
                 for (key in loads.keys.toList()) if (key.host == id) cancelTranscriptLoad(key)

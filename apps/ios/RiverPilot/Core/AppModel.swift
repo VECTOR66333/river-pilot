@@ -47,8 +47,10 @@ final class AppModel {
     private(set) var stopAllBusy = false
     /// Completion summary from Stop All / Resume, held on `AppModel` across navigation.
     private(set) var stopAllNotice: String?
-    /// Proxied computer currently running a manual "Connect directly" upgrade, if any.
+    /// Proxied computer currently running a "Connect directly" upgrade, if any.
     private(set) var directPairingHostId: String?
+    /// Whether the in-flight direct-pair upgrade was started automatically in the background.
+    private(set) var directPairIsAutomatic = false
     /// Inline error message per proxied computer when manual "Connect directly" fails.
     private(set) var directPairErrors: [String: String] = [:]
 
@@ -254,6 +256,10 @@ final class AppModel {
     /// How a pairing attempt or background pause waits; a test's own clock in tests.
     private let sleep: @Sendable (Duration) async throws -> Void
     private let defaults: UserDefaults
+    private let autoDirectPair: Bool
+    private var directPairOptOut: Set<String>
+    private var autoDirectPairAttempted: Set<String> = []
+    private var isBackgrounded = false
     private let backgroundPauseDelay: Duration
     private let onForgetTransportKey: (@Sendable (String) -> Void)?
     private let caches: URL?
@@ -279,6 +285,7 @@ final class AppModel {
     /// The task spending a pairing code, until its River Pilot welcomes it.
     private var pairingTask: Task<Void, Never>?
     private var directPairTimeout: Task<Void, Never>?
+    private var directPairHubId: String?
     /// The endpoint of a pairing over Iroh under way, with its new transport key; adopted into
     /// `irohEndpoints` once the River Pilot welcomes it.
     private var pairingClient: (any IrohClient)?
@@ -310,6 +317,7 @@ final class AppModel {
 
     private static let orderingHostKey = "sidebarOrderingHost"
     private static let foldIdleThreadsKey = "foldIdleThreads"
+    private static let directPairOptOutKey = "directPairOptOut"
 
     init(
         keys: any DeviceKeyStore = KeychainDeviceKeyStore(),
@@ -325,7 +333,8 @@ final class AppModel {
         backgroundPauseDelay: Duration = .seconds(5),
         cacheDirectory: URL? = nil,
         legacyCacheDirectory: URL? = nil,
-        onForgetTransportKey: (@Sendable (String) -> Void)? = nil
+        onForgetTransportKey: (@Sendable (String) -> Void)? = nil,
+        autoDirectPair: Bool = true
     ) {
         self.keys = keys
         self.pairingsStore = pairings
@@ -337,6 +346,8 @@ final class AppModel {
         self.pairingTiming = pairingTiming
         self.sleep = sleep
         self.defaults = defaults
+        self.autoDirectPair = autoDirectPair
+        self.directPairOptOut = Set(defaults.stringArray(forKey: Self.directPairOptOutKey) ?? [])
         self.backgroundPauseDelay = backgroundPauseDelay
         self.onForgetTransportKey = onForgetTransportKey
         self.orderingHost = defaults.string(forKey: Self.orderingHostKey) ?? ""
@@ -429,6 +440,7 @@ final class AppModel {
         self.store.onHostSynced = { [weak self] hostId in
             self?.seenHostIds.insert(hostId)
             self?.pruneUnownedCacheIfSettled()
+            self?.scheduleAutoDirectPair()
         }
         syncLegacyTransportKey()
     }
@@ -943,6 +955,8 @@ final class AppModel {
     /// and draining buffered frames before releasing their Iroh endpoints. Active pairing attempts
     /// waiting for Allow stay under way: only the user's Cancel ends them.
     func backgrounded() {
+        isBackgrounded = true
+        if directPairIsAutomatic { cancelDirectPair(requeueAuto: true) }
         store.saveSidebars()
         _ = cancelPendingPauseAndReturnActiveCleanup()
         guard connects else { return }
@@ -1047,6 +1061,7 @@ final class AppModel {
     }
 
     func foregrounded() {
+        isBackgrounded = false
         let pendingCleanup = cancelPendingPauseAndReturnActiveCleanup()
         let resumeEpoch = backgroundEpoch
         tellForgottenRiverPilots()
@@ -1065,6 +1080,7 @@ final class AppModel {
             if self.store.connection == .open {
                 self.store.resync()
             }
+            self.scheduleAutoDirectPair()
         }
     }
 
@@ -1150,29 +1166,102 @@ final class AppModel {
         var customMirror: Mirror { Mirror(self, children: ["host": host, "link": "<redacted>"], displayStyle: .struct) }
     }
 
+    private func optOutAutoDirectPair(_ hostId: String) {
+        if directPairOptOut.insert(hostId).inserted {
+            defaults.set(directPairOptOut.sorted(), forKey: Self.directPairOptOutKey)
+        }
+    }
+
+    private func clearAutoDirectPairOptOut(_ hostId: String) {
+        if directPairOptOut.remove(hostId) != nil {
+            defaults.set(directPairOptOut.sorted(), forKey: Self.directPairOptOutKey)
+        }
+    }
+
+    private func hasPendingRemoval(_ hostId: String) -> Bool {
+        guard let marks = try? removals.load() else { return true }
+        return marks.contains { $0.pairing.hostId == hostId }
+    }
+
+    private func canAutoDirectPair(_ host: HostState) -> Bool {
+        autoDirectPair
+            && !isDirectlyPaired(host.id)
+            && store.hasCurrentSnapshot(host.id)
+            && host.snapshot?.capabilities?.directPair == true
+            && host.snapshot?.capabilities?.directPairRecoverable == true
+            && !directPairOptOut.contains(host.id)
+            && !autoDirectPairAttempted.contains(host.id)
+            && multiRelay.proxyHub(for: host.id) != nil
+            && !hasPendingRemoval(host.id)
+    }
+
+    private func scheduleAutoDirectPair() {
+        guard autoDirectPair, !isBackgrounded, activePauseCleanup == nil,
+            directPairingHostId == nil, !pairingState.isPairing
+        else { return }
+        guard let next = store.hosts.filter(canAutoDirectPair).min(by: { $0.id < $1.id }) else { return }
+        connectDirectly(hostId: next.id, automatic: true)
+    }
+
+    private func cancelDirectPair(requeueAuto: Bool = false) {
+        guard let cancelled = directPairingHostId else { return }
+        let wasAuto = directPairIsAutomatic
+        let previousEndpoint = pendingPairingEndpoint
+        pendingPairingEndpoint = nil
+        multiRelay.setPairingAttemptEndpoint(nil)
+        endPairingAttempt()
+        attempt += 1
+        directPairingHostId = nil
+        directPairIsAutomatic = false
+        directPairHubId = nil
+        if requeueAuto, wasAuto { autoDirectPairAttempted.remove(cancelled) }
+        finishPairingEndpoint(previousEndpoint)
+    }
+
     /// Requests a key-bound `v=2` pairing link for proxied `hostId` from its hub and feeds it
     /// into the existing Iroh pairing flow (single attempt, no retries or backoff).
-    func connectDirectly(hostId: String) {
-        guard !isDirectlyPaired(hostId), directPairingHostId == nil, !pairingState.isPairing,
+    func connectDirectly(hostId: String, automatic: Bool = false) {
+        guard !isDirectlyPaired(hostId), !pairingState.isPairing,
             store.host(hostId)?.snapshot?.capabilities?.directPair == true
         else { return }
-        if pauseTask != nil { _ = cancelPendingPauseAndReturnActiveCleanup() }
+        if let active = directPairingHostId {
+            if automatic || !directPairIsAutomatic { return }
+            if active == hostId {
+                directPairIsAutomatic = false
+                directPairErrors[hostId] = nil
+                return
+            }
+            cancelDirectPair(requeueAuto: true)
+        }
+        if !automatic, pauseTask != nil { _ = cancelPendingPauseAndReturnActiveCleanup() }
         let pendingCleanup = activePauseCleanup
+        if automatic, pendingCleanup != nil { return }
         endPairingAttempt()
-        directPairErrors[hostId] = nil
+        if !automatic { directPairErrors[hostId] = nil }
+        autoDirectPairAttempted.insert(hostId)
         directPairingHostId = hostId
+        directPairIsAutomatic = automatic
+        directPairHubId = multiRelay.proxyHub(for: hostId)
         attempt += 1
         let attempt = self.attempt
         startDirectPairTimeout(hostId: hostId, attempt: attempt)
         let relay = multiRelay
+        let hubBox = Shared<String?>(directPairHubId)
         pairingTask = Task { @MainActor [weak self] in
             do {
                 if let pendingCleanup {
                     await pendingCleanup.value
                     guard !Task.isCancelled, let self, self.attempt == attempt else { return }
                 }
-                let raw = try await relay.requestDirectPair(host: hostId, waitForRoute: pendingCleanup != nil)
+                let raw = try await relay.requestDirectPair(
+                    host: hostId, waitForRoute: pendingCleanup != nil,
+                    onHub: { hubBox.value = $0 })
                 guard !Task.isCancelled, let self, self.attempt == attempt else { return }
+                guard let resolvedHub = hubBox.value ?? self.directPairHubId, self.isDirectlyPaired(resolvedHub) else {
+                    self.failPairing("Lost connection to the paired computer.", attempt: attempt, expectedHostId: hostId)
+                    return
+                }
+                self.directPairHubId = resolvedHub
                 guard let reply = try? raw.decode(DirectPairReply.self), reply.host == hostId else {
                     self.failPairing("This computer returned an invalid pairing offer.", attempt: attempt, expectedHostId: hostId)
                     return
@@ -1202,7 +1291,7 @@ final class AppModel {
         }
     }
 
-    private func failPairing(_ message: String, attempt: Int, expectedHostId: String?) {
+    private func failPairing(_ message: String, attempt: Int, expectedHostId: String?, refusalCode: Int? = nil) {
         guard attempt == self.attempt else { return }
         if expectedHostId != nil { self.attempt += 1 }
         let previousEndpoint = pendingPairingEndpoint
@@ -1211,20 +1300,36 @@ final class AppModel {
         endPairingAttempt()
         finishPairingEndpoint(previousEndpoint)
         if let expectedHostId {
-            if directPairingHostId == expectedHostId { directPairingHostId = nil }
-            directPairErrors[expectedHostId] = message
+            let wasAuto = directPairingHostId == expectedHostId && directPairIsAutomatic
+            if directPairingHostId == expectedHostId {
+                directPairingHostId = nil
+                directPairIsAutomatic = false
+                directPairHubId = nil
+            }
+            if refusalCode == Direct.closeNotPaired { optOutAutoDirectPair(expectedHostId) }
+            if !wasAuto { directPairErrors[expectedHostId] = message }
         } else {
             pairingState = .failed(message)
         }
+        scheduleAutoDirectPair()
     }
 
     private func pair(link: AnyPairingLink, expectedHostId: String? = nil) {
-        if pauseTask != nil { _ = cancelPendingPauseAndReturnActiveCleanup() }
+        if (expectedHostId == nil || !directPairIsAutomatic), pauseTask != nil {
+            _ = cancelPendingPauseAndReturnActiveCleanup()
+        }
         endPairingAttempt()
         if expectedHostId == nil {
             if let superseded = directPairingHostId {
+                let wasAuto = directPairIsAutomatic
                 directPairingHostId = nil
-                directPairErrors[superseded] = "Direct connection cancelled."
+                directPairIsAutomatic = false
+                directPairHubId = nil
+                if wasAuto {
+                    autoDirectPairAttempted.remove(superseded)
+                } else {
+                    directPairErrors[superseded] = "Direct connection cancelled."
+                }
             }
             notice = nil
         }
@@ -1433,14 +1538,21 @@ final class AppModel {
 
     /// Stops pairing from a link without disturbing already-paired computers.
     func cancelPairing() {
+        let wasAuto = directPairIsAutomatic
         let previousEndpoint = pendingPairingEndpoint
         pendingPairingEndpoint = nil
         multiRelay.setPairingAttemptEndpoint(nil)
         endPairingAttempt()
         attempt += 1
+        if wasAuto, let hostId = directPairingHostId {
+            autoDirectPairAttempted.remove(hostId)
+        }
         directPairingHostId = nil
+        directPairIsAutomatic = false
+        directPairHubId = nil
         pairingState = .idle
         finishPairingEndpoint(previousEndpoint)
+        if !wasAuto { scheduleAutoDirectPair() }
     }
 
     /// Clears a pairing attempt's failure once the user has read it.
@@ -1452,7 +1564,7 @@ final class AppModel {
         let message = refusal.code == Direct.closeDenied && refusal.reason == Direct.Reason.denied
             ? "Refused on \(name)."
             : refusal.errorDescription ?? "\(name) refused the code."
-        failPairing(message, attempt: attempt, expectedHostId: expectedHostId)
+        failPairing(message, attempt: attempt, expectedHostId: expectedHostId, refusalCode: refusal.code)
     }
 
     private func pairingOffline(_ error: any Error, name: String, attempt: Int) -> Bool {
@@ -1493,7 +1605,12 @@ final class AppModel {
             return
         }
         directPairTimeout?.cancel(); directPairTimeout = nil
-        if let expectedHostId, directPairingHostId == expectedHostId { directPairingHostId = nil }
+        let wasAuto = expectedHostId != nil && directPairingHostId == expectedHostId && directPairIsAutomatic
+        if let expectedHostId, directPairingHostId == expectedHostId {
+            directPairingHostId = nil
+            directPairIsAutomatic = false
+            directPairHubId = nil
+        }
         let previousPending = pendingPairingEndpoint
         pendingPairingEndpoint = nil
         multiRelay.setPairingAttemptEndpoint(nil)
@@ -1511,7 +1628,8 @@ final class AppModel {
         _ = supersedeRemovals(hostId: paired.hostId, endpointId: link.daemon.endpointId, pin: welcome.wss?.pin)
         promotePairedComputer(
             paired, adoptedClient: client, secret: secret,
-            previousPendingEndpoint: previousPending, isDirectUpgrade: expectedHostId != nil)
+            previousPendingEndpoint: previousPending, isDirectUpgrade: expectedHostId != nil,
+            isAutomaticUpgrade: wasAuto)
     }
 
     /// Shared non-disruptive promotion for both `v=1` and `v=2` pairings:
@@ -1523,7 +1641,8 @@ final class AppModel {
         adoptedClient: (any IrohClient)?,
         secret: Data?,
         previousPendingEndpoint: String?,
-        isDirectUpgrade: Bool = false
+        isDirectUpgrade: Bool = false,
+        isAutomaticUpgrade: Bool = false
     ) {
         let welcomedEndpoint = paired.iroh?.endpointId
         let token = multiRelay.reserveSlotToken(for: paired.hostId, endpointId: welcomedEndpoint)
@@ -1583,6 +1702,8 @@ final class AppModel {
                 pairingState = .idle
                 notice = nil
             }
+            if !isAutomaticUpgrade { clearAutoDirectPairOptOut(paired.hostId) }
+            scheduleAutoDirectPair()
             return
         }
 
@@ -1592,6 +1713,7 @@ final class AppModel {
             notice = nil
         }
         directPairErrors.removeValue(forKey: paired.hostId)
+        if !isAutomaticUpgrade { clearAutoDirectPairOptOut(paired.hostId) }
         let upgradingKnownHost = isDirectUpgrade || store.host(paired.hostId) != nil
         let keepExplicitFilter = !isUnifiedSidebar && (
             orderingHost == paired.hostId
@@ -1638,6 +1760,7 @@ final class AppModel {
                 }
             }
         }
+        scheduleAutoDirectPair()
     }
 
     /// Rebuilds sessions for any saved pairings that could not be created at launch (e.g. Keychain
@@ -1857,7 +1980,10 @@ final class AppModel {
 
     private func removalEnded(host: String, told: Bool) {
         removalAttempts[host] = nil
-        if told { dropRemovals { $0.pairing.hostId == host } }
+        if told {
+            dropRemovals { $0.pairing.hostId == host }
+            if !isDirectlyPaired(host) { optOutAutoDirectPair(host) }
+        }
     }
 
     private func supersedeRemovals(hostId: String, endpointId: String?, pin: Data?) -> [Task<Void, Never>] {
@@ -1888,6 +2014,8 @@ final class AppModel {
     private func forgetLocally(hostId: String, expectedToken: UInt64?) {
         guard let removed = pairing(for: hostId) else { return }
         if let expectedToken, let activeSession = sessions[hostId], activeSession.token != expectedToken { return }
+        optOutAutoDirectPair(hostId)
+        directPairErrors.removeValue(forKey: hostId)
         sessions.removeValue(forKey: hostId)?.cancelMove()
         failedSessionHostIds.remove(hostId)
         connectionPaths.removeValue(forKey: hostId)
@@ -1896,6 +2024,9 @@ final class AppModel {
         }
         pairings.removeAll { $0.hostId == hostId }
         try? pairingsStore.saveAll(pairings)
+        if hostId == directPairHubId || hostId == directPairingHostId || pairings.isEmpty {
+            cancelDirectPair(requeueAuto: hostId != directPairingHostId)
+        }
         if pairings.isEmpty {
             showingSettings = false
             closeAddComputer()

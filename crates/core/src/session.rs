@@ -505,6 +505,11 @@ fn action_replay(action: &Action) -> Replay {
     }
 }
 
+/// Covers the longest owning-host share upload workflow including a second
+/// conflict-retry attempt (two 300 s uploads + grant/commit/refresh API calls +
+/// preflight/link margin; BYO uploads use 60 s).
+const SHARE_UPLOAD_PEER_DEADLINE_SECS: u64 = 780;
+
 /// What a linked host's model list is waited for beyond the host's own
 /// listing budget (`providers::LISTING_TIMEOUT`): the link's round trip and
 /// the host's work around its listings. Approved by the maintainer,
@@ -541,6 +546,9 @@ impl Request {
             Self::Act {
                 action: crate::action::Action::ForkToHost { .. },
             } => 330,
+            Self::Workflow { operation, .. } if operation == "share_create" => {
+                SHARE_UPLOAD_PEER_DEADLINE_SECS
+            }
             Self::HostRun { timeout_secs, .. } => {
                 return std::time::Duration::from_secs(*timeout_secs)
                     + crate::host_exec::ANSWER_SLACK;
@@ -724,6 +732,18 @@ impl Request {
             }
             Request::Workflow { operation, .. } if operation == "github_commits" => {
                 Some(crate::link::GITHUB_COMMITS)
+            }
+            // Only remote-targeted share workflows (carrying a non-empty `host`) require
+            // `PEER_ARTIFACT_SHARES`, matching `HOST_MODELS`, so a new window talking to an
+            // older local daemon keeps local sharing working.
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if crate::artifact_shares::is_peer_share_workflow_op(operation)
+                && input["host"].as_str().is_some_and(|h| !h.is_empty()) =>
+            {
+                Some(crate::link::PEER_ARTIFACT_SHARES)
             }
             Request::Act {
                 action:
@@ -1762,7 +1782,7 @@ struct PeerErrorContext<'a> {
     operation: &'a str,
     is_mutation: bool,
     watermark: PeerPrivacyWatermark,
-    target_threads: [&'a str; 3],
+    target_threads: Vec<&'a str>,
     target_url: Option<&'a str>,
     pre: Result<PeerErrorSnapshot>,
 }
@@ -3448,13 +3468,13 @@ pub(crate) async fn handle_in_with_session_policy(
                 obj.insert("local".into(), json!(true));
             }
             let flag_seq_before = crate::store::current_flag_enable_seq();
-            if operation == "share_byo" && (actor != Actor::User || shared_client) {
-                bail!("Not available on this host");
-            }
-            if (matches!(actor, Actor::Peer(_)) || shared_client)
-                && crate::artifact_shares::is_share_workflow_op(&operation)
-            {
-                bail!("Not available on this host");
+            if crate::artifact_shares::is_share_workflow_op(&operation) {
+                crate::artifact_shares::authorize_workflow_session(
+                    core,
+                    &actor,
+                    &operation,
+                    shared_client,
+                )?;
             }
             if !matches!(actor, Actor::Peer(_)) {
                 return Box::pin(crate::workflow::execute_for_session(
@@ -3475,10 +3495,16 @@ pub(crate) async fn handle_in_with_session_policy(
             let pre_error_snapshot = capture_peer_error_snapshot(core, &actor, &policy, watermark);
             let input_id = input["id"].as_str().map(str::to_owned);
             let input_thread = input["thread"].as_str().map(str::to_owned);
+            let input_thread_id = input["threadId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let trimmed_thread_id = thread_id.trim();
             let input_url = input["url"].as_str().map(str::to_owned);
             let is_mutation = is_mutating_workflow_op(&operation, &input);
+            let mut batch_threads: Vec<String> = Vec::new();
             let peer_result: Result<Value> = async {
-                let mut batch_threads: Vec<String> = Vec::new();
                 #[cfg(test)]
                 if let Some(injector) = PEER_WORKFLOW_ERROR_INJECTORS
                     .lock()
@@ -3486,8 +3512,11 @@ pub(crate) async fn handle_in_with_session_policy(
                 {
                     return Err(injector());
                 }
-                require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
+                require_peer_thread_allowed(core, &actor, &policy, trimmed_thread_id)?;
                 if let Some(ref tid) = input_thread {
+                    require_peer_thread_allowed(core, &actor, &policy, tid)?;
+                }
+                if let Some(ref tid) = input_thread_id {
                     require_peer_thread_allowed(core, &actor, &policy, tid)?;
                 }
                 if matches!(
@@ -3519,8 +3548,38 @@ pub(crate) async fn handle_in_with_session_policy(
                         {
                             policy.require_thread_flags(&actor, &owner_thread.flags)?;
                         }
+                    } else if operation == "share_revoke" {
+                        let reader = core.state.reader.lock();
+                        if let Ok(Some(share)) =
+                            crate::artifact_shares::get_share(&reader, id_arg.trim())
+                            && let Some(owner_tid) =
+                                share.thread_id.as_deref().filter(|s| !s.is_empty())
+                        {
+                            batch_threads.push(owner_tid.to_owned());
+                            if let Some(owner_thread) = reader.find_thread(owner_tid)? {
+                                policy.require_thread_flags(&actor, &owner_thread.flags)?;
+                            }
+                        }
                     } else {
                         require_peer_thread_allowed(core, &actor, &policy, id_arg)?;
+                    }
+                }
+                if operation == "share_create"
+                    && matches!(input["targetKind"].as_str(), Some("brief" | "plan"))
+                    && let Some(tref) = input["targetRef"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let reader = core.state.reader.lock();
+                    if let Ok(plan) = reader.plan(tref)
+                        && let Some(owner_tid) =
+                            plan["threadId"].as_str().filter(|s| !s.is_empty())
+                    {
+                        batch_threads.push(owner_tid.to_owned());
+                        if let Some(owner_thread) = reader.find_thread(owner_tid)? {
+                            policy.require_thread_flags(&actor, &owner_thread.flags)?;
+                        }
                     }
                 }
                 if operation == "set_brief_states"
@@ -3665,10 +3724,15 @@ pub(crate) async fn handle_in_with_session_policy(
                     }
                     if !withheld.is_empty() && !PEER_NO_THREAD_DATA_OPS.contains(&operation.as_str())
                     {
-                        if !thread_id.is_empty() && withheld.contains(&thread_id) {
+                        if !trimmed_thread_id.is_empty() && withheld.contains(trimmed_thread_id) {
                             bail!("Peer does not support all flags on target thread");
                         }
                         if let Some(ref tid) = input_thread
+                            && withheld.contains(tid)
+                        {
+                            bail!("Peer does not support all flags on target thread");
+                        }
+                        if let Some(ref tid) = input_thread_id
                             && withheld.contains(tid)
                         {
                             bail!("Peer does not support all flags on target thread");
@@ -3853,13 +3917,18 @@ pub(crate) async fn handle_in_with_session_policy(
                                     "Peer thread privacy changed while reading {operation}; retry"
                                 );
                             }
-                            if (!thread_id.is_empty() && final_changed.contains(&thread_id))
+                            if (!trimmed_thread_id.is_empty()
+                                && final_changed.contains(trimmed_thread_id))
                                 || input_thread
+                                    .as_deref()
+                                    .is_some_and(|tid| final_changed.contains(tid))
+                                || input_thread_id
                                     .as_deref()
                                     .is_some_and(|tid| final_changed.contains(tid))
                                 || input_id
                                     .as_deref()
                                     .is_some_and(|tid| final_changed.contains(tid))
+                                || batch_threads.iter().any(|tid| final_changed.contains(tid))
                             {
                                 bail!("Peer does not support all flags on target thread");
                             }
@@ -3907,6 +3976,13 @@ pub(crate) async fn handle_in_with_session_policy(
             }
             .await;
             peer_result.map_err(|err| {
+                let mut target_threads: Vec<&str> = vec![
+                    trimmed_thread_id,
+                    input_thread.as_deref().unwrap_or(""),
+                    input_thread_id.as_deref().unwrap_or(""),
+                    input_id.as_deref().unwrap_or(""),
+                ];
+                target_threads.extend(batch_threads.iter().map(String::as_str));
                 sanitize_peer_workflow_error(
                     core,
                     &actor,
@@ -3915,11 +3991,7 @@ pub(crate) async fn handle_in_with_session_policy(
                         operation: &operation,
                         is_mutation,
                         watermark,
-                        target_threads: [
-                            thread_id.as_str(),
-                            input_thread.as_deref().unwrap_or(""),
-                            input_id.as_deref().unwrap_or(""),
-                        ],
+                        target_threads,
                         target_url: input_url.as_deref(),
                         pre: pre_error_snapshot,
                     },
@@ -4740,6 +4812,11 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
                 if host == own || host.is_empty() {
                     return Ok(None);
                 }
+                if crate::artifact_shares::is_share_workflow_op(operation)
+                    && crate::peers::is_shared_host(core, &host)
+                {
+                    bail!("Not available on this host");
+                }
                 let peer = linked(&host)?;
                 let mut input = input.clone().unwrap_or_default();
                 input["host"] = json!(peer.host);
@@ -4901,7 +4978,23 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
         _ => return Ok(None),
     };
     Ok(match crate::peers::owner(core, &thread_id) {
-        crate::peers::Owner::Peer(host) => Some((host, request)),
+        crate::peers::Owner::Peer(host) => {
+            let mut request = request;
+            if let Request::Workflow {
+                operation, input, ..
+            } = &mut request
+                && crate::artifact_shares::is_peer_share_workflow_op(operation)
+            {
+                let obj = input.get_or_insert_with(|| json!({}));
+                if obj.is_null() {
+                    *obj = json!({});
+                }
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("host".into(), json!(host));
+                }
+            }
+            Some((host, request))
+        }
         crate::peers::Owner::Here | crate::peers::Owner::Unknown => None,
     })
 }
@@ -5642,7 +5735,9 @@ fn forwardable(request: &Request) -> Result<()> {
         Request::Backend { method, .. } => declared_backend(method),
         Request::Workflow { operation, .. } => {
             crate::workflow::declared(operation)?;
-            if operation == "share_byo" {
+            if crate::artifact_shares::is_share_workflow_op(operation)
+                && !crate::artifact_shares::is_peer_share_workflow_op(operation)
+            {
                 bail!("Not available on this host");
             }
             Ok(())

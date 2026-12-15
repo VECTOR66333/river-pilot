@@ -401,7 +401,7 @@ class LinuxPackagesTests(unittest.TestCase):
 
     def test_optional_gpg_signing_and_self_registering_repo_flags(self) -> None:
         priv_key = self.root / "private.asc"
-        priv_key.write_text("-----BEGIN PGP PRIVATE KEY BLOCK-----\nfake\n-----END PGP PRIVATE KEY BLOCK-----\n")
+        priv_key.write_text("fake signing key\n")
         pub_gpg = self.root / "river-pilot.gpg"
         pub_gpg.write_bytes(b"\x99\x01fake-binary-keyring")
         pub_asc = self.root / "river-pilot.asc"

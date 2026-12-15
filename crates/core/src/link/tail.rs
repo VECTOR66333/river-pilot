@@ -155,6 +155,7 @@ pub struct Cursor {
 /// Feeds one app data connection until `frames` closes. `cursor` carries
 /// each `Tail` the app sends; nothing is read before the first. With
 /// `turns`, the tail carries `turns` rows (`TURNS`).
+#[allow(clippy::too_many_arguments)]
 pub async fn feed(
     core: Core,
     mut cursor: watch::Receiver<Option<Cursor>>,
@@ -163,6 +164,7 @@ pub async fn feed(
     turns: bool,
     delta_rev: bool,
     delta_tool: bool,
+    shared_client: bool,
 ) -> Result<()> {
     let mut out = Outgoing::default();
     let mut live = Live::default();
@@ -194,7 +196,8 @@ pub async fn feed(
                                 if super::serve::allow_platform_frame(
                                     core.state.peers.is_shared(),
                                     &line,
-                                ) {
+                                ) && super::serve::allow_share_event(shared_client, &line)
+                                {
                                     hear(
                                         &line,
                                         &host,
@@ -245,10 +248,9 @@ pub async fn feed(
             }
             received = events.recv() => match received {
                 Ok(line) => {
-                    if super::serve::allow_platform_frame(
-                        core.state.peers.is_shared(),
-                        &line,
-                    ) {
+                    if super::serve::allow_platform_frame(core.state.peers.is_shared(), &line)
+                        && super::serve::allow_share_event(shared_client, &line)
+                    {
                         let queued = out.queue.len();
                         hear(&line, &host, &mut out, &mut live, &mut totals, &mut peers)?;
                         stale |= at.is_some() && out.queue.len() > queued;

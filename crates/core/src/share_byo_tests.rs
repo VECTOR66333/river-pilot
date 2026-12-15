@@ -2994,6 +2994,7 @@ async fn share_byo_actor_gate_refuses_phone_peer_shared_client_and_agent_allows_
             true,
             false,
             None,
+            None,
         )
         .await
         .expect_err("artifact_shares::execute_workflow(agent=true) must refuse share_byo");
@@ -6194,6 +6195,7 @@ async fn share_byo_test_action_actor_gate_refuses_non_local_user_and_agent() -> 
             input.clone(),
             true,
             false,
+            None,
             None,
         )
         .await
