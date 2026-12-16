@@ -306,6 +306,10 @@ fn an_allow_after_the_code_expired_is_refused_as_expired() -> Result<()> {
         matches!(offers.state(&offer.id), OfferState::AwaitingApproval { .. }),
         "a waiting pairing outlives its code's lifetime until Allow is clicked"
     );
+    assert!(
+        !offers.is_open(&offer.id) && !offers.any_open(),
+        "it can pair nothing any more, so it keeps nothing running"
+    );
     assert!(matches!(
         offers.allow(&store, &transports, &attempt_id),
         Err(AllowError::Expired)

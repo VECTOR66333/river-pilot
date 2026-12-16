@@ -412,9 +412,9 @@
 .chief-hint {
   --hint: color-mix(in oklch, var(--accent) 20%, var(--sidebar));
   --hint-edge: color-mix(in oklch, var(--accent) 34%, var(--sidebar));
-  /* Over the window, placed under its mark by ChiefHint. */
+  /* Over the panes, placed under its mark by ChiefHint, and under every dialog's backdrop (10). */
   position: fixed;
-  z-index: 200;
+  z-index: 9;
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 10px 12px;

@@ -5461,11 +5461,15 @@ fn patch_locked(
     {
         // `phones.toml`'s switch follows, so a build from before Iroh that
         // reads only it after a rollback never turns on what the user
-        // turned off here. Validate and write connections.toml first so a
-        // rejected patch never mutates phones.toml.
+        // turned off here, nor what went off with no phone paired: unset is
+        // off too. Validate and write connections.toml first so a rejected
+        // patch never mutates phones.toml.
         let mirror_on = setting
             .get("phones")
-            .and_then(Value::as_bool)
+            .and_then(|phones| match phones {
+                Value::Null => Some(false),
+                other => other.as_bool(),
+            })
             .filter(|_| Phones::path(path).exists());
         patch_connections(path, setting)?;
         if let Some(on) = mirror_on {

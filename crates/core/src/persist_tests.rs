@@ -1947,8 +1947,8 @@ fn quota_exhausted_cools_down_until_reset_at_with_cap_and_no_watch_storm() -> Re
     // 1. First quota exhaustion with explicit `reset_at` 3h ahead: arms past
     //    `reset_at`, emits ONE `Settled::Failed` watch digest so CoS learns
     //    the worker is stalled, and suppresses subsequent repeat failure storms.
-    let reset = Utc::now() + chrono::Duration::hours(3);
-    let reset_rfc = reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let reset_rfc = (Utc::now() + chrono::Duration::hours(3))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let detail = format!(
         "5h trial limit reached.\n\n/v1/responses: HTTP 429: {{\"error\":{{\"code\":\"quota_exhausted\",\"type\":\"insufficient_quota\",\"reset_at\":\"{reset_rfc}\"}}}}"
     );
@@ -1965,11 +1965,12 @@ fn quota_exhausted_cools_down_until_reset_at_with_cap_and_no_watch_storm() -> Re
     let sleep = t.sleep.clone().expect("armed cooldown tick");
     assert!(sleep.tick);
     let until = DateTime::parse_from_rfc3339(&sleep.until)?.with_timezone(&Utc);
+    let reset = DateTime::parse_from_rfc3339(&reset_rfc)?.with_timezone(&Utc);
     let jitter = phase(&store.host, &worker, Duration::from_secs(10 * 60));
-    assert!(
-        until >= reset
-            && until <= reset + chrono::Duration::from_std(jitter)? + chrono::Duration::seconds(5),
-        "cooldown must target reset_at + phase, got {until} vs reset {reset}"
+    assert_eq!(
+        until,
+        reset + chrono::Duration::from_std(jitter)?,
+        "cooldown must target reset_at + phase"
     );
     assert!(t.persistent.as_ref().expect("p").retry_after.is_some());
 

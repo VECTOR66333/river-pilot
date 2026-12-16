@@ -4,7 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listen } from '@tauri-apps/api/event';
-import { backend } from '../src/api';
+import { act as action, backend } from '../src/api';
 import { MIGRATION_NOTICE, MOVING, PhoneSettings } from '../src/PhoneSettings';
 import {
   DEFAULT_CONNECTIONS,
@@ -17,7 +17,7 @@ import {
 } from '../src/types';
 
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
-vi.mock('../src/api', () => ({ backend: vi.fn() }));
+vi.mock('../src/api', () => ({ act: vi.fn(async () => {}), backend: vi.fn() }));
 vi.mock('../src/clipboard', () => ({ copyText: vi.fn(async () => {}) }));
 
 let container: HTMLDivElement;
@@ -141,6 +141,7 @@ beforeEach(() => {
     listener: { state: 'off' },
     notice: null,
     duplicateKey: false,
+    rests: true,
     phones: [],
   };
   offer = open(600);
@@ -188,9 +189,11 @@ beforeEach(() => {
   root = createRoot(container);
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
-  act(() => root.unmount());
+  // Closing the last sheet asks the daemon about phones: let that finish here.
+  await act(async () => root.unmount());
+  await act(async () => new Promise((done) => setTimeout(done)));
   container.remove();
   emitPhones = undefined;
   vi.unstubAllGlobals();
@@ -257,29 +260,164 @@ async function blurWith(input: HTMLInputElement, value: string) {
   });
 }
 
-it('is off by default, contacts no relay, and turns on with one switch', async () => {
-  status = { ...status, connections: null, endpoint: { state: 'off' } };
-  await render(DEFAULT_CONNECTIONS);
-  const allow = container.querySelector<HTMLInputElement>(
-    '[data-search="connections.phones"] input',
-  )!;
-  expect(allow.checked).toBe(false);
-  expect(statusText()).toBe('Phones can’t connect to this computer.');
-  // The relays picker shows once phones are allowed.
-  expect(container.querySelector('[data-search="connections.relays"]')).toBeNull();
-  expect(button('Pair a phone')!.disabled).toBe(true);
-  await act(async () => allow.click());
-  expect(setConnection).toHaveBeenCalledWith('phones', true, expect.any(Function));
+/** The daemon with no phone paired and none let in. */
+const none = (): PhoneStatus => ({ ...status, connections: null, endpoint: { state: 'off' } });
+const saves = () => vi.mocked(action).mock.calls.map(([asked]) => asked);
+const allowing = (phones: true) => ({
+  action: 'set_config',
+  patch: { connections: { phones } },
 });
 
-it('turning off "Allow phones to connect" saves explicit false (never null/unset)', async () => {
-  await render({ ...DEFAULT_CONNECTIONS, phones: true });
-  const allow = container.querySelector<HTMLInputElement>(
-    '[data-search="connections.phones"] input',
-  )!;
-  expect(allow.checked).toBe(true);
-  await act(async () => allow.click());
-  expect(setConnection).toHaveBeenCalledWith('phones', false, expect.any(Function));
+it('has no switch: nothing runs until Pair a phone, which lets phones connect and then shows the code', async () => {
+  fakeTimers();
+  status = none();
+  await render(DEFAULT_CONNECTIONS);
+  expect(container.querySelector('[data-search="connections.phones"] input')).toBeNull();
+  expect(container.textContent).not.toContain('Allow phones to connect');
+  expect(statusText()).toBe('No phone is paired, so nothing runs for phones.');
+  // The relay is chosen before anything contacts one.
+  expect(container.querySelector('[data-search="connections.relays"]')).not.toBeNull();
+  expect(saves()).toEqual([]);
+
+  vi.mocked(action).mockImplementationOnce(async () => {
+    status = { ...status, connections: on, endpoint: { state: 'starting' } };
+    return undefined as never;
+  });
+  await act(async () => button('Pair a phone')!.click());
+  expect(sheetText()).toBe('Making a code…');
+  expect(saves()).toEqual([allowing(true)]);
+  expect(calls('phone_pair')).toEqual([]);
+  // Ready only once the daemon says so.
+  status = { ...status, connections: on, endpoint: ready };
+  await act(async () => vi.advanceTimersByTime(400));
+  expect(calls('phone_pair')).toHaveLength(1);
+  expect(sheet()!.querySelector('img')).not.toBeNull();
+});
+
+it('leaves turning phones off to the daemon, after the code it closed', async () => {
+  const closing = deferred<unknown>();
+  answering('phone_pair_cancel', () => closing.promise);
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  // The daemon turns phones off again however this code ends.
+  expect(calls('phone_pair')).toEqual([['phone_pair', { rest: true }]]);
+  await act(async () => button('Cancel', sheet()!)!.click());
+  expect(calls('phone_rest')).toEqual([]);
+  await act(async () => closing.resolve({}));
+  expect(calls('phone_rest')).toEqual([['phone_rest', {}]]);
+  // Another window's code may still be open: this one never writes the setting.
+  expect(saves()).toEqual([]);
+});
+
+it('turns phones on again for a code the last one’s end got ahead of', async () => {
+  fakeTimers();
+  let refused = false;
+  const made = vi.mocked(backend).getMockImplementation()!;
+  answering('phone_pair', async (args) => {
+    if (refused) return made('phone_pair', args as never);
+    refused = true;
+    status = none();
+    throw new Error('Phones are turned off or not ready yet');
+  });
+  vi.mocked(action).mockImplementation(async () => {
+    status = { ...status, connections: on, endpoint: ready };
+    return undefined as never;
+  });
+  await render();
+  await act(async () => button('Pair a phone')!.click());
+  expect(saves()).toEqual([allowing(true)]);
+  expect(sheet()!.querySelector('img')).not.toBeNull();
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('asks for phones again when another window’s end turns them off while it waits', async () => {
+  fakeTimers();
+  status = none();
+  vi.mocked(action).mockImplementation(async () => {
+    status = { ...status, connections: on, endpoint: { state: 'starting' } };
+    return undefined as never;
+  });
+  await render(DEFAULT_CONNECTIONS);
+  await act(async () => button('Pair a phone')!.click());
+  expect(saves()).toHaveLength(1);
+  status = none();
+  await act(async () => vi.advanceTimersByTime(400));
+  expect(saves()).toEqual([allowing(true), allowing(true)]);
+  status = { ...status, endpoint: ready };
+  await act(async () => vi.advanceTimersByTime(400));
+  expect(sheet()!.querySelector('img')).not.toBeNull();
+});
+
+it('never lets phones in again once the sheet closed, whatever answer was on its way', async () => {
+  fakeTimers();
+  status = none();
+  await render(DEFAULT_CONNECTIONS);
+  const asked = deferred<PhoneStatus>();
+  answering('phones', () => asked.promise);
+  await act(async () => button('Pair a phone')!.click());
+  expect(saves()).toEqual([allowing(true)]);
+  await act(async () => button('Cancel', sheet()!)!.click());
+  expect(calls('phone_rest')).toHaveLength(1);
+  // The answer from before the rest, or after it: phones are off either way.
+  await act(async () => asked.resolve(none()));
+  await act(async () => vi.advanceTimersByTime(5000));
+  expect(saves()).toEqual([allowing(true)]);
+  expect(calls('phone_pair')).toEqual([]);
+});
+
+it('never lets phones in again for a refused code whose sheet closed, or whose window went away', async () => {
+  for (const leave of [
+    () => button('Cancel', sheet()!)!.click(),
+    () => window.dispatchEvent(new Event('pagehide')),
+  ]) {
+    const refused = deferred<unknown>();
+    answering('phone_pair', () => refused.promise);
+    await render();
+    await act(async () => button('Pair a phone')!.click());
+    await act(async () => leave());
+    status = none();
+    await act(async () => refused.reject(new Error('Phones are turned off or not ready yet')));
+    expect(saves()).toEqual([]);
+    status = { ...status, connections: on, endpoint: ready };
+  }
+});
+
+it('keeps the switch for a daemon that cannot turn phones off by itself, and leaves them to it', async () => {
+  status = { ...none(), rests: undefined };
+  await render(DEFAULT_CONNECTIONS);
+  const allow = () =>
+    [...container.querySelectorAll<HTMLLabelElement>('label.check')]
+      .find((label) => label.textContent === 'Allow phones to connect')!
+      .querySelector('input')!;
+  expect(allow().checked).toBe(false);
+  expect(button('Pair a phone')!.disabled).toBe(true);
+  expect(container.textContent).not.toContain('Nothing runs for phones until');
+  await act(async () => allow().click());
+  expect(saves()).toEqual([allowing(true)]);
+
+  status = { ...status, connections: on, endpoint: ready };
+  await act(async () => emitPhones!(status));
+  await render();
+  expect(allow().checked).toBe(true);
+  await act(async () => button('Pair a phone')!.click());
+  expect(calls('phone_pair')).toEqual([['phone_pair', {}]]);
+  await act(async () => button('Cancel', sheet()!)!.click());
+  expect(calls('phone_pair_cancel')).toHaveLength(1);
+  // It would refuse a call it does not know.
+  expect(calls('phone_rest')).toEqual([]);
+  await act(async () => allow().click());
+  expect(saves()).toEqual([
+    allowing(true),
+    { action: 'set_config', patch: { connections: { phones: false } } },
+  ]);
+});
+
+it('offers phones left off by an earlier switch one way back', async () => {
+  status = { ...none(), phones: [direct] };
+  await render({ ...on, phones: false });
+  expect(container.textContent).toContain('Your paired phones are turned off.');
+  await act(async () => button('Reconnect them')!.click());
+  expect(saves()).toEqual([allowing(true)]);
 });
 
 it('offers public relays, your own relay, or none, and checks your own as https', async () => {
@@ -401,7 +539,7 @@ it('offers no code for settings the daemon has not applied, and says it is apply
   await act(async () =>
     emitPhones!({ ...status, connections: { ...on, phones: false }, endpoint: { state: 'off' } }),
   );
-  expect(statusText()).toBe('Phones can’t connect to this computer.');
+  expect(statusText()).toBe('No phone is paired, so nothing runs for phones.');
 });
 
 it('says once that a migrated computer now uses public relays, and how to turn them off', async () => {
@@ -991,13 +1129,13 @@ it('revokes one phone only after saying only it goes and no key changes', async 
   status = { ...status, phones: [direct, relayed] };
   await render();
   const row = container.querySelector('[data-phone="d2"]')!;
-  await act(async () => button('Revoke', row)!.click());
+  await act(async () => button('Disconnect', row)!.click());
   const confirm = dialog()!;
-  expect(confirm.textContent).toContain('Revoke Pixel 10?');
-  expect(confirm.textContent).toContain('Only this phone is removed.');
+  expect(confirm.textContent).toContain('Disconnect Pixel 10?');
+  expect(confirm.textContent).toContain('Only this phone loses access, now.');
   expect(confirm.textContent).toContain('No key changes, and your other phones stay connected.');
   expect(confirm.textContent).toContain(
-    'This only unpairs from this computer. To remove it completely, also unpair it on each linked computer it is paired with.',
+    'This only disconnects it from this computer. To remove it completely, also disconnect it on each linked computer it is paired with.',
   );
   await act(async () => button('Cancel', confirm)!.click());
   expect(dialog()).toBeNull();
@@ -1007,12 +1145,12 @@ it('revokes one phone only after saying only it goes and no key changes', async 
   answering('phone_revoke', async () => {
     throw broken;
   });
-  await act(async () => button('Revoke', row)!.click());
-  await act(async () => button('Revoke', dialog()!)!.click());
+  await act(async () => button('Disconnect', row)!.click());
+  await act(async () => button('Disconnect', dialog()!)!.click());
   // Said in the dialog, which stays open.
   expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe('daemon unreachable');
   answering('phone_revoke', async () => ({}));
-  await act(async () => button('Revoke', dialog()!)!.click());
+  await act(async () => button('Disconnect', dialog()!)!.click());
   expect(calls('phone_revoke').at(-1)).toEqual(['phone_revoke', { id: 'd2' }]);
   expect(dialog()).toBeNull();
 });
@@ -1052,13 +1190,13 @@ it('renames a phone in place, and says why one did not save', async () => {
 it('unpairs every phone after a confirm that says the key stays', async () => {
   status = { ...status, phones: [direct, relayed] };
   await render();
-  await act(async () => button('Unpair every phone…')!.click());
+  await act(async () => button('Disconnect every phone…')!.click());
   expect(dialog()!.textContent).toContain('This computer’s connection key stays the same.');
   expect(dialog()!.textContent).toContain(
-    'This only unpairs from this computer. To remove them completely, also unpair them on each linked computer they are paired with.',
+    'This only disconnects them from this computer. To remove them completely, also disconnect them on each linked computer they are paired with.',
   );
   expect(calls('phone_unpair_all')).toEqual([]);
-  await act(async () => button('Unpair every phone', dialog()!)!.click());
+  await act(async () => button('Disconnect every phone', dialog()!)!.click());
   expect(calls('phone_unpair_all')).toEqual([['phone_unpair_all', {}]]);
   expect(calls('phone_reset')).toEqual([]);
 });
@@ -1069,11 +1207,11 @@ it('resets the connection key only after saying what it is for, and not for a lo
   const text = dialog()!.textContent;
   expect(text).toContain('Only for a suspected theft of this computer’s key file.');
   expect(text).toContain(
-    'This only unpairs from this computer. To remove them completely, also unpair them on each linked computer they are paired with.',
+    'This only disconnects them from this computer. To remove them completely, also disconnect them on each linked computer they are paired with.',
   );
   expect(text).toContain('unpairs every phone');
   expect(text).toContain(
-    'You never need this for a lost or stolen phone: revoke that phone instead.',
+    'You never need this for a lost or stolen phone: disconnect that phone instead.',
   );
   expect(calls('phone_reset')).toEqual([]);
   await act(async () => button('Reset connection key', dialog()!)!.click());
@@ -1288,8 +1426,8 @@ it('offers only the switch while the daemon still moves phones from wss://', asy
 
   // Revoking a lost phone never waits for the move: it touches only the pairings.
   const row = container.querySelector('[data-phone="d3"]')!;
-  await act(async () => button('Revoke', row)!.click());
-  await act(async () => button('Revoke', dialog()!)!.click());
+  await act(async () => button('Disconnect', row)!.click());
+  await act(async () => button('Disconnect', dialog()!)!.click());
   expect(calls('phone_revoke')).toEqual([['phone_revoke', { id: 'd3' }]]);
   expect(button('Rename', row)).toBeTruthy();
 });
@@ -1500,31 +1638,21 @@ it('says beside the settings why the daemon refused a change', async () => {
   expect(container.querySelector('.phone-warning[role="alert"]')).toBeNull();
 });
 
-it('on a daemon running closed, pairs nothing and says its refusal beside the switch', async () => {
+it('on a daemon running closed, pairs nothing and says its refusal in the sheet', async () => {
   // River Pilot's settings did not load, so the daemon runs closed:
   // it shows Config::closed()'s values (phones off, no connections.toml, no
   // move), runs no endpoint, and refuses a save of any setting it shows
   // closed, connections among them, so they never replace the user's.
   const closed =
     'River Pilot could not read its settings, so this one stays as you saved it. Fix the file River Pilot names and restart River Pilot to change it.';
-  setConnection.mockImplementation((_key, _value, failed?: (error: unknown) => void) =>
-    failed?.(new Error(closed)),
-  );
+  vi.mocked(action).mockRejectedValueOnce(new Error(closed));
   status = { ...status, connections: null, endpoint: { state: 'off' }, phones: [] };
   await render(DEFAULT_CONNECTIONS);
-  const allow = container.querySelector<HTMLInputElement>(
-    '[data-search="connections.phones"] input',
-  )!;
-  expect(allow.checked).toBe(false);
-  expect(button('Pair a phone')!.disabled).toBe(true);
-  await act(async () => allow.click());
-  expect(setConnection).toHaveBeenLastCalledWith('phones', true, expect.any(Function));
-  expect(container.querySelector('.phone-warning[role="alert"]')?.textContent).toBe(
-    `Couldn’t save that change: ${closed}`,
-  );
-  // Nothing the daemon refused is taken as saved: no relays, no pairing.
-  expect(container.querySelector('[data-search="connections.relays"]')).toBeNull();
-  expect(button('Pair a phone')!.disabled).toBe(true);
+  await act(async () => button('Pair a phone')!.click());
+  expect(saves()).toEqual([allowing(true)]);
+  expect(sheetText()).toBe(`Phones can’t connect to this computer yet: ${closed}.`);
+  expect(button('Try again', sheet()!)).toBeTruthy();
+  expect(calls('phone_pair')).toEqual([]);
 });
 
 it('says a daemon older than either connection is too old', async () => {

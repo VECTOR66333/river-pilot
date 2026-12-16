@@ -2164,3 +2164,206 @@ fn peer_never_reads_host_global_preview_cache_even_with_include_not_pr() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn thread_prs_carries_pr_body_while_index_header_and_journal_omit_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let now = Utc::now().to_rfc3339();
+    let owner = setup_thread(&mut store, "owner", Some("https://github.com/acme/app"))?;
+    let reader = setup_thread(&mut store, "reader", Some("https://github.com/acme/app"))?;
+
+    // Owned PR with a Markdown body, plus an owned PR with an explicit empty body, plus a legacy
+    // PR saved before the body field existed.
+    let url_with_body = "https://github.com/acme/app/pull/501";
+    let url_empty = "https://github.com/acme/app/pull/502";
+    let url_legacy = "https://github.com/acme/app/pull/503";
+    let url_cached_mention = "https://github.com/acme/app/pull/504";
+
+    store.save_pr(
+        &owner,
+        json!({
+            "id": url_with_body,
+            "url": url_with_body,
+            "number": 501,
+            "title": "With description",
+            "body": "<!-- bot -->\nFixes the poller race.",
+            "state": "OPEN",
+            "isDraft": false,
+            "lastCheckedAt": now,
+        }),
+    )?;
+    store.save_pr(
+        &owner,
+        json!({
+            "id": url_empty,
+            "url": url_empty,
+            "number": 502,
+            "title": "Empty description",
+            "body": "",
+            "state": "OPEN",
+            "isDraft": false,
+            "lastCheckedAt": now,
+        }),
+    )?;
+    store.save_pr(
+        &owner,
+        json!({
+            "id": url_legacy,
+            "url": url_legacy,
+            "number": 503,
+            "title": "Legacy row without body",
+            "state": "OPEN",
+            "isDraft": false,
+            "lastCheckedAt": now,
+        }),
+    )?;
+
+    // Cached mentioned PR with body in `pr_preview_cache`.
+    store.write_pr_preview_cache(
+        url_cached_mention,
+        "pr",
+        &json!({
+            "id": url_cached_mention,
+            "url": url_cached_mention,
+            "number": 504,
+            "title": "Mentioned with body",
+            "body": "Mentioned **Markdown** body.",
+            "state": "OPEN",
+            "isDraft": false,
+        }),
+        &now,
+    )?;
+    add_item(
+        &mut store,
+        &reader,
+        "m1",
+        "assistant",
+        "Tracking #501 and #504.",
+        &now,
+    )?;
+
+    // Owned PRs in `thread_prs` preserve body (including `""`) and omit it on legacy rows.
+    let owner_reply = store.thread_prs_with_context(
+        &owner,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+    )?;
+    let body_of = |entries: &[crate::pr_mentions::ThreadPrEntry], num: u64| {
+        entries
+            .iter()
+            .find(|e| e.number == num)
+            .and_then(|e| e.pr.as_ref())
+            .and_then(|pr| pr.get("body"))
+            .cloned()
+    };
+    assert_eq!(
+        body_of(&owner_reply.owned, 501),
+        Some(json!("<!-- bot -->\nFixes the poller race."))
+    );
+    assert_eq!(body_of(&owner_reply.owned, 502), Some(json!("")));
+    assert_eq!(body_of(&owner_reply.owned, 503), None);
+
+    // Mentioned PRs in `thread_prs` receive body both from cross-thread `prs` and `pr_preview_cache`.
+    let reader_reply = store.thread_prs_with_context(
+        &reader,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+    )?;
+    assert_eq!(
+        body_of(&reader_reply.mentioned, 501),
+        Some(json!("<!-- bot -->\nFixes the poller race."))
+    );
+    assert_eq!(
+        body_of(&reader_reply.mentioned, 504),
+        Some(json!("Mentioned **Markdown** body."))
+    );
+
+    // Compact summary surfaces (`pr_index`, `pr_index_page`, `header_details`, and `journal`) omit `body`.
+    let index = store.pr_index()?;
+    for pr in index["prs"].as_array().unwrap() {
+        assert!(pr.get("body").is_none(), "pr_index must omit body: {pr}");
+    }
+    let page = store.pr_index_page(false, None, 48 * 1024, &std::collections::HashSet::new())?;
+    for pr in page["prs"].as_array().unwrap() {
+        assert!(
+            pr.get("body").is_none(),
+            "pr_index_page must omit body: {pr}"
+        );
+    }
+    let header = store.header_details(&owner, true, None)?;
+    for pr in header["prs"].as_array().unwrap() {
+        assert!(
+            pr.get("body").is_none(),
+            "header_details must omit body: {pr}"
+        );
+    }
+    let journal_data: String = store.conn.query_row(
+        "SELECT data FROM journal WHERE thread_id=?1 AND kind='pr' LIMIT 1",
+        [&owner],
+        |row| row.get(0),
+    )?;
+    let parsed_journal: Value = serde_json::from_str(&journal_data)?;
+    assert!(
+        parsed_journal.get("body").is_none(),
+        "journal entry must omit body: {parsed_journal}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_with_cache_returns_and_caches_pr_body_and_handles_legacy_rows() -> Result<()> {
+    use crate::session_tests::{Origins, core_with};
+
+    let root = tempfile::tempdir()?;
+    let core = core_with(root.path(), std::sync::Arc::new(Origins::default()))?;
+
+    // Fresh poller snapshot with `body` -> returned by `pr_preview` and stored in `pr_preview_cache`.
+    let fresh_url = format!(
+        "https://github.com/acme/preview-body-test/pull/{}",
+        uuid::Uuid::new_v4().as_u128() % 900_000 + 100_000
+    );
+    let mut snap = crate::pr_tests::snapshot();
+    snap.url = fresh_url.clone();
+    snap.body = Some("## Summary\n\nLive **Markdown** preview.".into());
+    crate::pr_poller::pollers().publish(&fresh_url, snap, tokio::time::Instant::now());
+
+    let reply = crate::pr_mentions::preview_with_cache(&core, &fresh_url, false, true).await?;
+    assert_eq!(
+        reply["pr"]["body"],
+        json!("## Summary\n\nLive **Markdown** preview.")
+    );
+    let cached = core
+        .state
+        .reader
+        .lock()
+        .read_pr_preview_cache(&fresh_url)?
+        .expect("cached preview written");
+    assert_eq!(
+        cached.body["body"],
+        json!("## Summary\n\nLive **Markdown** preview.")
+    );
+
+    // Pre-upgrade cached entry without `body` -> returned cleanly with `body` absent.
+    let legacy_url = "https://github.com/acme/preview-body-test/pull/42";
+    core.state.store.lock().write_pr_preview_cache(
+        legacy_url,
+        "pr",
+        &json!({
+            "id": legacy_url,
+            "url": legacy_url,
+            "number": 42,
+            "title": "Legacy cached PR",
+            "state": "OPEN",
+            "isDraft": false,
+        }),
+        &Utc::now().to_rfc3339(),
+    )?;
+    let legacy_reply =
+        crate::pr_mentions::preview_with_cache(&core, legacy_url, false, true).await?;
+    assert_eq!(legacy_reply["pr"]["title"], json!("Legacy cached PR"));
+    assert!(legacy_reply["pr"].get("body").is_none());
+    Ok(())
+}

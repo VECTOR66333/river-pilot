@@ -298,6 +298,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         notice_url: String::new(),
         offer: None,
         icon: String::new(),
+        ios_app_url: String::new(),
         sharing: None,
         limits: None,
         wallet: Some(Wallet {

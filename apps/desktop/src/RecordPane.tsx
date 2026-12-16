@@ -3558,6 +3558,7 @@ export function RecordPane({
                     details={details}
                     active={visible && workspace.active === tab.id}
                     request={prRequest}
+                    openDocument={(path) => void view(path).catch(fail)}
                     onJumpToMention={(targetThreadId, itemId) => {
                       openNeed(targetThreadId, itemId);
                       if (takeover) showChat?.();

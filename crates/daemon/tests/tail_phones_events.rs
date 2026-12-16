@@ -616,7 +616,26 @@ async fn tail_mode_forwards_live_phones_disconnect_and_notices_and_isolates_peer
     .await
     .context("waiting for phone_reset to clear river-pilot-notices and river-pilot-phones")??;
 
-    // 5. Turning phones off emits live `endpoint.state == "off"` to tail mode.
+    // 5. The reset left no phone paired, which turned phones off already: turn
+    // them on again, as a new code does. Turning them off then emits live
+    // `endpoint.state == "off"` to tail mode.
+    call_id += 1;
+    control
+        .call(
+            call_id,
+            json!({
+                "request": "act",
+                "action": {
+                    "action": "set_config",
+                    "patch": {"connections": {"phones": true}},
+                },
+            }),
+        )
+        .await?;
+    data.wait_event("river-pilot-phones", |status| {
+        status["connections"]["phones"] == true && status["endpoint"]["state"] == "ready"
+    })
+    .await?;
     call_id += 1;
     control
         .call(

@@ -1421,27 +1421,22 @@ final class ComposerAttacher {
     var pickingPhotos = false
     var pickingFiles = false
     var selectedPhotos: [PhotosPickerItem] = []
-    var uploadingCount = 0
-    var error: String?
-
-    var isBusy: Bool { uploadingCount > 0 }
 
     func uploadPhotos(
         _ items: [PhotosPickerItem],
         host: String,
         store: ThreadStore,
-        onAttached: @escaping @MainActor (Attachment) -> Void
+        session: ComposerSession
     ) {
         guard !items.isEmpty else { return }
         selectedPhotos = []
-        error = nil
-        uploadingCount += items.count
+        guard let onAttached = session.beginUpload() else { return }
         Task {
+            defer { session.endUpload() }
             for (index, item) in items.enumerated() {
-                defer { uploadingCount = max(0, uploadingCount - 1) }
                 do {
                     guard let picked = try await item.loadTransferable(type: PickedPhotoAttachment.self) else {
-                        error = "Couldn’t read the selected media."
+                        session.uploadError = "Couldn’t read the selected media."
                         continue
                     }
                     defer { try? FileManager.default.removeItem(at: picked.tempFileURL) }
@@ -1483,7 +1478,7 @@ final class ComposerAttacher {
                 } catch is CancellationError {
                     return
                 } catch {
-                    self.error = error.localizedDescription
+                    session.uploadError = error.localizedDescription
                 }
             }
         }
@@ -1493,18 +1488,16 @@ final class ComposerAttacher {
         _ result: Result<[URL], any Error>,
         host: String,
         store: ThreadStore,
-        onAttached: @escaping @MainActor (Attachment) -> Void
+        session: ComposerSession
     ) {
         switch result {
         case .failure(let err):
-            error = err.localizedDescription
+            session.uploadError = err.localizedDescription
         case .success(let urls):
-            guard !urls.isEmpty else { return }
-            error = nil
-            uploadingCount += urls.count
+            guard !urls.isEmpty, let onAttached = session.beginUpload() else { return }
             Task {
+                defer { session.endUpload() }
                 for url in urls {
-                    defer { uploadingCount = max(0, uploadingCount - 1) }
                     do {
                         let accessed = url.startAccessingSecurityScopedResource()
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -1541,7 +1534,7 @@ final class ComposerAttacher {
                     } catch is CancellationError {
                         return
                     } catch {
-                        self.error = error.localizedDescription
+                        session.uploadError = error.localizedDescription
                     }
                 }
             }

@@ -273,7 +273,7 @@ it('keeps Settings search landing on Hosts and Phones for legacy "connections" a
 it('routes Privacy flow links and the Hosts Iroh cross-link directly to Hosts and Phones', async () => {
   await renderSettings({ page: 'privacy' });
   expect(container.textContent).toContain(
-    'Revoking a phone in Settings → Phones deletes its entry.',
+    'Disconnecting a phone in Settings → Phones deletes its entry.',
   );
   expect(container.textContent).not.toContain('Settings → Connections');
 

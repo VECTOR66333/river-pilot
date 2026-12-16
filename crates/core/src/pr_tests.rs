@@ -17,6 +17,7 @@ pub(crate) fn snapshot() -> Snapshot {
         node_id: "PR_kwDORiverPilot7".into(),
         number: 7,
         title: "Retry policy".into(),
+        body: None,
         state: "OPEN".into(),
         draft: false,
         head_branch: "ada/retry".into(),
@@ -1245,4 +1246,102 @@ fn native_changes_requested_on_current_head_counts_as_blocking_until_superseded(
         !snap.has_blocking_review_on_head(),
         "an APPROVED review by the same author on current head clears it"
     );
+}
+
+#[test]
+fn pr_body_parses_records_clips_and_leans_for_summary_vs_inspector() {
+    let url = "https://github.com/river-pilot/repo/pull/7";
+
+    // Present Markdown body -> preserved via view_from, Snapshot, record(), and lean_with_body(), stripped by lean().
+    let page = json!({
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "id": "PR_7",
+                    "url": url,
+                    "number": 7,
+                    "state": "OPEN",
+                    "title": "Add PR descriptions",
+                    "body": "## Summary\n\nAdds a collapsible **description** section.",
+                    "headRefOid": HEAD,
+                    "commits": {
+                        "nodes": [{
+                            "commit": {
+                                "statusCheckRollup": {
+                                    "contexts": {
+                                        "nodes": [
+                                            {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                            {"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}
+                                        ]
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    });
+    let view = crate::pr::view_from(std::slice::from_ref(&page)).expect("view_from");
+    let with_body = from_responses(url, 7, &view, &[page], &[]);
+    assert_eq!(
+        with_body.body.as_deref(),
+        Some("## Summary\n\nAdds a collapsible **description** section.")
+    );
+    let rec = with_body.record();
+    assert_eq!(
+        rec["body"],
+        json!("## Summary\n\nAdds a collapsible **description** section.")
+    );
+    let inspector_row = crate::pr::lean_with_body(rec.clone());
+    assert_eq!(inspector_row["body"], rec["body"]);
+    assert_eq!(inspector_row["checkDetails"].as_array().unwrap().len(), 1);
+    let summary_row = crate::pr::lean(rec);
+    assert!(
+        summary_row.get("body").is_none(),
+        "pr::lean must omit body from compact summary surfaces: {summary_row}"
+    );
+    assert_eq!(summary_row["checkDetails"].as_array().unwrap().len(), 1);
+
+    // Explicit empty body (`""`) -> preserved as Some("") and `"body": ""` so UI distinguishes
+    // an empty PR description from an older daemon response lacking the field.
+    let empty_body = from_responses(
+        url,
+        7,
+        &json!({"state": "OPEN", "title": "Empty", "body": "", "headRefOid": HEAD}),
+        &[],
+        &[],
+    );
+    assert_eq!(empty_body.body.as_deref(), Some(""));
+    assert_eq!(empty_body.record().get("body"), Some(&json!("")));
+
+    // Absent body (legacy fixture / older daemon) -> None and omitted from record() & Snapshot JSON.
+    let no_body = from_responses(
+        url,
+        7,
+        &json!({"state": "OPEN", "title": "Legacy", "headRefOid": HEAD}),
+        &[],
+        &[],
+    );
+    assert_eq!(no_body.body, None);
+    assert!(no_body.record().get("body").is_none());
+    assert!(
+        serde_json::to_value(&no_body)
+            .unwrap()
+            .get("body")
+            .is_none()
+    );
+
+    // Oversized multibyte UTF-8 body is clipped cleanly to <= 64 KiB on a char boundary.
+    let huge = "界".repeat(30_000); // 90,000 bytes
+    let clipped = from_responses(
+        url,
+        7,
+        &json!({"state": "OPEN", "title": "Huge", "body": huge, "headRefOid": HEAD}),
+        &[],
+        &[],
+    );
+    let body = clipped.body.as_deref().expect("clipped body present");
+    assert!(body.len() <= 64 * 1024, "body len {}", body.len());
+    assert!(body.ends_with('…'));
 }

@@ -605,7 +605,7 @@ function date(at: string | undefined) {
     : parsed.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-/** The phones paired with this host, each with Revoke. */
+/** The phones paired with this host, each with Disconnect. */
 function PairedPhones({
   phones,
   fail,
@@ -649,7 +649,7 @@ function PairedPhones({
                 .finally(() => settle(phone.id));
             }}
           >
-            {revoking.has(phone.id) ? 'Revoking…' : 'Revoke'}
+            {revoking.has(phone.id) ? 'Disconnecting…' : 'Disconnect'}
           </button>
         </li>
       ))}
@@ -665,7 +665,7 @@ function ResetPhones({ fail }: { fail(error: unknown): void }) {
     return (
       <p>
         <button type="button" className="link" onClick={() => setAsking(true)}>
-          Unpair every phone…
+          Disconnect every phone…
         </button>
       </p>
     );
@@ -683,7 +683,7 @@ function ResetPhones({ fail }: { fail(error: unknown): void }) {
             .finally(() => setResetting(false));
         }}
       >
-        {resetting ? 'Unpairing…' : 'Unpair every phone'}
+        {resetting ? 'Disconnecting…' : 'Disconnect every phone'}
       </button>{' '}
       <button type="button" disabled={resetting} onClick={() => setAsking(false)}>
         Keep them

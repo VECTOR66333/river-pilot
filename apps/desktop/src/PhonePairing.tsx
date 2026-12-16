@@ -11,7 +11,8 @@ import { copyText } from './clipboard';
 import { claimEscape } from './hooks';
 import { imeKey } from './keys';
 import { PLATFORMS } from './phoneText';
-import type { PhoneAttempt, PhoneOfferState, PhonePairing } from './types';
+import { allowPhones, restPhones } from './phonesSwitch';
+import type { PhoneAttempt, PhoneOfferState, PhonePairing, PhoneStatus } from './types';
 
 /** How a code ended, as the sheet says it. */
 export type Outcome =
@@ -22,6 +23,8 @@ export type Outcome =
   | { kind: 'cancelled'; name?: string }
   | { kind: 'replaced' }
   | { kind: 'closed' }
+  /** Phones could not be let in at all, so no code was made: why. */
+  | { kind: 'unready'; error: string }
   /** An Allow or Deny the daemon refused, after which the code closed: its word. */
   | { kind: 'failed'; choice: 'allow' | 'deny'; error: string };
 
@@ -49,10 +52,21 @@ interface Session {
 /** How often the sheet asks what became of its code; the countdown moves with the answers. */
 const POLL_MS = 1000;
 
+/** How often a code asked for before phones could connect looks whether they can now, and how long it waits. */
+const READY_POLL_MS = 400;
+const READY_WAIT_MS = 20_000;
+
 /** "418 207": the digits as both ends show them. */
 export function spaced(digits: string) {
   return digits.length === 6 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
 }
+
+/** Opens a code; with `rests`, the daemon turns phones off again once it ends, if none is paired. */
+const openCode = (rests: boolean) =>
+  backend<PhonePairing>('phone_pair', rests ? { rest: true } : {});
+
+/** Whether phones are off now, by the daemon's word. */
+const turnedOff = async () => !(await backend<PhoneStatus>('phones', {})).connections?.phones;
 
 /** An error's own words, never an object's dump. */
 function words(error: unknown) {
@@ -61,8 +75,8 @@ function words(error: unknown) {
 }
 
 /**
- * Pair a phone: opens a one-time code and shows it until a phone presents
- * it. Then it asks the user to Allow that phone, naming the exact attempt it
+ * Pair a phone: lets phones connect where they can't yet, opens a one-time
+ * code and shows it until a phone presents it. Then it asks the user to Allow that phone, naming the exact attempt it
  * answers, until it is allowed, denied, the sheet closes, or the code ends.
  * Whether the code has expired is the daemon's to say, by its own clock: the
  * window counts down only what the daemon tells it is left. Every call goes
@@ -71,10 +85,19 @@ function words(error: unknown) {
  */
 export function PairPhone({
   ready,
+  off = false,
+  rests,
   fallback,
   fail,
 }: {
   ready: boolean;
+  /** Phones can't connect until one is paired: a code lets them first. */
+  off?: boolean;
+  /**
+   * The daemon turns phones off by itself (`PhoneStatus.rests`). Where it
+   * doesn't, the user has the switch, and a code never turns phones on.
+   */
+  rests: boolean;
   /** Where focus goes when the sheet closes while Pair a phone is disabled. */
   fallback: RefObject<HTMLElement | null>;
   fail(error: unknown): void;
@@ -84,19 +107,25 @@ export function PairPhone({
   // The session that may still change what shows, and its code while that
   // code is still open, which closing, unmounting or the window going away
   // cancels. Replies for any other session are stale.
-  const current = useRef<{ id: number; offer?: string }>(undefined);
+  // One `left` behind as the window went away never asks for phones again.
+  const current = useRef<{ id: number; offer?: string; left?: boolean }>(undefined);
   const sessions = useRef(0);
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDialogElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const restore = useRef(false);
   const report = useRef(fail);
+  const resting = useRef(rests);
   useEffect(() => {
     report.current = fail;
-  }, [fail]);
+    resting.current = rests;
+  }, [fail, rests]);
 
+  const rest = (after?: Promise<unknown>) => {
+    if (resting.current) restPhones(after);
+  };
   const cancel = (offer: string) => {
-    void backend('phone_pair_cancel', { offer }).catch((error: unknown) => report.current(error));
+    rest(backend('phone_pair_cancel', { offer }).catch((error: unknown) => report.current(error)));
   };
   // A code left open when Settings goes away, or the window does, stops
   // working, and refuses a phone that waits on it. The window going away
@@ -104,8 +133,9 @@ export function PairPhone({
   useEffect(() => {
     const leave = () => {
       const open = current.current;
-      current.current = open && { id: open.id };
+      current.current = open && { id: open.id, left: true };
       if (open?.offer) cancel(open.offer);
+      else if (open) rest();
     };
     window.addEventListener('pagehide', leave);
     return () => {
@@ -113,6 +143,8 @@ export function PairPhone({
       leave();
       current.current = undefined;
     };
+    // `cancel` and `rest` read only refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /** Ends the session: its code is closed already, by the daemon or by this sheet. */
@@ -253,15 +285,57 @@ export function PairPhone({
       heading.current?.focus();
   }, [phase, fallback]);
 
+  /** Whether the session still wants its code: not closed, replaced or left. */
+  const wanted = (id: number) => current.current?.id === id && !current.current.left;
+
+  /**
+   * Lets phones connect, waits until they can, and opens the code; nothing
+   * where the sheet closed meanwhile. Why they can't is the daemon's word.
+   * A code closed in another window may turn phones off before this one
+   * opens, so it asks for them again whenever it finds them off. Never once
+   * the sheet closed, whose rest has been asked for already: each answer is
+   * followed by that check before anything turns phones on.
+   */
+  const openOnceReady = async (id: number): Promise<PhonePairing | undefined> => {
+    if (!wanted(id)) return undefined;
+    await allowPhones();
+    const until = Date.now() + READY_WAIT_MS;
+    for (;;) {
+      if (!wanted(id)) return undefined;
+      const { connections, endpoint } = await backend<PhoneStatus>('phones', {});
+      if (!wanted(id)) return undefined;
+      if (!connections?.phones) await allowPhones();
+      else if (endpoint.state === 'ready') {
+        try {
+          return await openCode(true);
+        } catch (error) {
+          if (!(await turnedOff())) throw error;
+        }
+      } else if (endpoint.state === 'failed') throw new Error(endpoint.error);
+      if (Date.now() > until) throw new Error('this computer is not ready for phones yet');
+      await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+    }
+  };
+
   const start = () => {
     const previous = current.current;
     if (previous?.offer) cancel(previous.offer);
     const id = ++sessions.current;
     current.current = { id };
     setSession({ id });
-    void backend<PhonePairing>('phone_pair', {})
+    let first = off;
+    const opening = off
+      ? openOnceReady(id)
+      : openCode(rests).catch(async (error: unknown) => {
+          // The last code's end turned them off since this window heard.
+          if (!rests || !(await turnedOff())) throw error;
+          first = true;
+          return openOnceReady(id);
+        });
+    void opening
       .then((opened) => {
-        if (current.current?.id !== id) {
+        if (!opened) return;
+        if (!wanted(id)) {
           // Closed, replaced or unmounted while it was made: it never shows.
           cancel(opened.offer);
           return;
@@ -275,6 +349,11 @@ export function PairPhone({
       })
       .catch((error: unknown) => {
         if (current.current?.id !== id) return;
+        if (first) {
+          end(id, { kind: 'unready', error: words(error) });
+          rest();
+          return;
+        }
         current.current = undefined;
         restore.current = true;
         setExpanded(false);
@@ -294,6 +373,7 @@ export function PairPhone({
     const open = current.current;
     current.current = undefined;
     if (open?.offer) cancel(open.offer);
+    else rest();
     restore.current = true;
     setExpanded(false);
     setSession(undefined);
@@ -376,8 +456,8 @@ export function PairPhone({
         <button
           ref={trigger}
           type="button"
-          disabled={!ready || session !== undefined}
-          title={ready ? undefined : 'Allow phones to connect, and wait until they can'}
+          disabled={(!ready && !off) || session !== undefined}
+          title={ready || off ? undefined : 'Wait until phones can connect'}
           onClick={pair}
         >
           Pair a phone
@@ -569,6 +649,8 @@ export function OutcomeText({ outcome }: { outcome: Outcome }): ReactNode {
       return 'A newer code replaced this one.';
     case 'closed':
       return 'This code no longer works. Make a new code.';
+    case 'unready':
+      return `Phones can’t connect to this computer yet: ${outcome.error}.`;
     case 'failed':
       return outcome.choice === 'allow'
         ? `Couldn’t pair the phone: ${outcome.error}. Make a new code to try again.`
@@ -605,7 +687,7 @@ function PairingBody({
         <div className="phone-pairing-actions">
           {outcome.kind !== 'paired' && (
             <button type="button" onClick={onNew}>
-              New code
+              {outcome.kind === 'unready' ? 'Try again' : 'New code'}
             </button>
           )}
           <button

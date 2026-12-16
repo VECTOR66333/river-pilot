@@ -512,6 +512,49 @@ impl Offers {
         Ok(new)
     }
 
+    /// Whether the code `id` may still pair a phone, one waiting for Allow
+    /// included, until it expires: an Allow after that is refused.
+    pub(crate) fn is_open(&self, id: &str) -> bool {
+        let mut inner = self.inner.lock();
+        let now = Instant::now();
+        inner.prune(now);
+        inner
+            .open
+            .iter()
+            .any(|offer| offer.id == id && offer.expires > now)
+    }
+
+    /// Whether any code may still pair a phone, a linked computer's
+    /// included, as [`Offers::is_open`] says.
+    pub(crate) fn any_open(&self) -> bool {
+        let mut inner = self.inner.lock();
+        let now = Instant::now();
+        inner.prune(now);
+        inner.open.iter().any(|offer| offer.expires > now) || !inner.device_open.is_empty()
+    }
+
+    /// Closes the expired codes a phone still waits on, as an Allow would
+    /// now: before phones go off, so both ends hear that the code expired,
+    /// not that phones were turned off.
+    pub(crate) fn end_expired(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        let (live, expired): (Vec<_>, Vec<_>) =
+            inner.open.drain(..).partition(|offer| offer.expires > now);
+        inner.open = live;
+        for offer in expired {
+            inner.close(
+                offer,
+                OfferState::Expired,
+                river_pilot_net::close::token::EXPIRED,
+                Some(crate::phone_approval::refused_code(
+                    river_pilot_net::close::token::EXPIRED,
+                )),
+                now,
+            );
+        }
+    }
+
     /// Closes an offer before it is used: the pairing sheet was closed. A
     /// phone waiting on it for Allow is refused as denied.
     pub fn cancel(&self, id: &str) {

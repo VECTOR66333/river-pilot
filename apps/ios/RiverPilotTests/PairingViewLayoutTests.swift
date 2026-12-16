@@ -9,11 +9,9 @@ import UIKit
 private let layoutV2Code = Data(repeating: 0x7E, count: 32).base64URL
 private let layoutV2Link = "river-pilot://pair?v=2&node=\(fakeDaemon.endpointId)&code=\(layoutV2Code)&host=h1&name=Ada%27s%20Mac"
 
-/// Hosts `PairingView` at iPhone 17 dimensions (402×874 pt) to guard against:
-/// - pairing progress, 6-digit approval + Cancel, or failure sections being
-///   pushed below the fold under the setup instructions;
-/// - a parent `Section` accessibility modifier clobbering child row identifiers
-///   (`pairing-digits`, `pairing-offline`) in UIKit's accessibility tree.
+/// The pairing wizard: an attempt under way fits an iPhone 17's screen
+/// (402×874 pt), the toy desktop walks its steps in order, and the scanner
+/// takes a code once.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct PairingViewLayoutTests {
@@ -39,43 +37,10 @@ struct PairingViewLayoutTests {
             sleep: { _ in try await Task.sleep(for: .seconds(3_600)) })
     }
 
-    private func mount(_ model: AppModel, adding: Bool = false) -> (UIWindow, UIHostingController<AnyView>) {
-        let host = UIHostingController(rootView: AnyView(NavigationStack { PairingView(model: model, adding: adding) }))
-        let window = UIWindow(frame: Self.viewport)
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-            window.windowScene = scene
-        }
-        // Apply viewport after attaching the windowScene so scene sizing cannot overwrite it.
-        window.frame = Self.viewport
-        window.rootViewController = host
-        window.isHidden = false
-        host.view.frame = window.bounds
-        host.view.layoutIfNeeded()
-        return (window, host)
-    }
-
-    private func foldLimit(for window: UIWindow) -> CGFloat {
-        min(Self.viewport.height, window.bounds.height) - Self.bottomInset
-    }
-
-    /// Pumps SwiftUI/UIKit layout and display until `condition` holds or the
-    /// bounded deadline expires.
-    @discardableResult
-    private func waitForLayout(
-        _ window: UIWindow, _ host: UIHostingController<AnyView>, until condition: () -> Bool
-    ) async -> Bool {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while true {
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
-            _ = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-            }
-            if condition() { return true }
-            guard ContinuousClock.now < deadline else { return false }
-            try? await Task.sleep(for: .milliseconds(20))
-            await Task.yield()
-        }
+    /// How tall an attempt's page stands at its least, its picture given no room.
+    private func progressHeight(_ model: AppModel) -> CGFloat {
+        UIHostingController(rootView: PairingProgress(model: model))
+            .sizeThatFits(in: CGSize(width: Self.viewport.width, height: 0)).height
     }
 
     private func waitUntil(_ condition: () -> Bool) async -> Bool {
@@ -88,216 +53,83 @@ struct PairingViewLayoutTests {
         return true
     }
 
-    private func findCollectionView(in view: UIView) -> UICollectionView? {
-        if let cv = view as? UICollectionView { return cv }
-        for sub in view.subviews {
-            if let found = findCollectionView(in: sub) { return found }
-        }
-        return nil
-    }
-
-    private func itemFrames(in cv: UICollectionView, section: Int, window: UIWindow) throws -> [CGRect] {
-        try #require(section < cv.numberOfSections, "expected section \(section) in \(cv.numberOfSections) sections")
-        return (0..<cv.numberOfItems(inSection: section)).compactMap { item in
-            guard let attrs = cv.layoutAttributesForItem(at: IndexPath(item: item, section: section)) else { return nil }
-            return cv.convert(attrs.frame, to: window)
-        }
-    }
-
-    /// Walks the SwiftUI value tree of `root` via `Mirror` and returns every
-    /// `ModifiedContent` modifier type applied directly to a `Section`.
-    /// A `Section`-level accessibility modifier clobbers child identifiers
-    /// (`pairing-digits`, `pairing-offline`) in UIKit's AX tree.
-    private static func sectionAccessibilityModifiers(in root: Any) -> [String] {
-        var offending: [String] = []
-        func walk(_ value: Any) {
-            let typeName = String(describing: type(of: value))
-            let mirror = Mirror(reflecting: value)
-            if typeName.hasPrefix("ModifiedContent<") {
-                var contentType: String?
-                var modifierType: String?
-                for child in mirror.children {
-                    if child.label == "content" { contentType = String(describing: type(of: child.value)) }
-                    if child.label == "modifier" { modifierType = String(describing: type(of: child.value)) }
-                }
-                if let contentType, let modifierType,
-                    contentType.hasPrefix("Section<"),
-                    modifierType.localizedCaseInsensitiveContains("Accessibility")
-                {
-                    offending.append("\(contentType) <- \(modifierType)")
-                }
-            }
-            for child in mirror.children { walk(child.value) }
-        }
-        walk(root)
-        return offending
-    }
-
-    private func expectAboveFold(_ frame: CGRect, limit: CGFloat, _ context: String) {
-        #expect(
-            frame.minY >= 0 && frame.height > 0 && frame.maxY < limit,
-            "\(context) must sit strictly above the fold [0, \(limit)) with positive height (frame=\(frame))")
-    }
-
-    @Test func approvalSectionRendersRightUnderHeaderAboveTheFoldAndDoesNotClobberChildIdentifiers() async throws {
+    /// The digits, what to do with them, and Cancel are on screen without scrolling.
+    @Test func anAttemptFitsOnScreenInEveryState() async throws {
         let client = FakeClient()
         let model = makeModel(client: client)
-        let (window, host) = mount(model)
-        defer {
-            model.cancelPairing()
-            window.isHidden = true
-            window.rootViewController = nil
-            window.windowScene = nil
-        }
-
-        let limit = foldLimit(for: window)
-        try #require(window.bounds.height >= 667, "unexpectedly tiny test viewport: \(window.bounds)")
-
-        // Idle: 3 sections (header, "On your computer" [3], "On this phone" [3]).
-        try #require(await waitForLayout(window, host) {
-            self.findCollectionView(in: host.view!)?.numberOfSections == 3
-        })
-        let cv = try #require(findCollectionView(in: host.view!), "Form is backed by UICollectionView")
-
-        // Simulate a user who scrolled down before pairing began; transitioning
-        // to awaitingApproval must bring the status section into view above the fold.
-        cv.setContentOffset(CGPoint(x: 0, y: 120), animated: false)
+        defer { model.cancelPairing() }
+        // Below the status bar and an inline navigation bar.
+        let room = Self.viewport.height - 116 - Self.bottomInset
 
         model.pair(link: layoutV2Link)
         var dials = client.dials.makeAsyncIterator()
-        let dial = try #require(await dials.next())
-        dial.give(.awaitingApproval(digits: "418207"))
-        try #require(await waitUntil { model.pairingState == .awaitingApproval(name: "Ada's Mac", digits: "418207") })
-
-        try #require(await waitForLayout(window, host) {
-            guard cv.numberOfSections == 4, cv.numberOfItems(inSection: 1) == 4 else { return false }
-            guard let frames = try? self.itemFrames(in: cv, section: 1, window: window), frames.count == 4 else { return false }
-            return frames.allSatisfy { $0.minY >= 0 && $0.height > 0 && $0.maxY < limit }
-        })
-
-        let frames = try itemFrames(in: cv, section: 1, window: window)
-        try #require(frames.count == 4)
-        for (index, frame) in frames.enumerated() {
-            expectAboveFold(frame, limit: limit, "approval row \(index)")
-        }
-
-        // Guard against a Section-level accessibility modifier clobbering `pairing-digits`.
-        let status = PairingView(model: model).statusSection
-        let clobbering = Self.sectionAccessibilityModifiers(in: status)
-        #expect(clobbering.isEmpty, "Section must not carry an accessibility modifier that clobbers child identifiers: \(clobbering)")
-    }
-
-    @Test func pairingProgressAndFailureSectionsRenderAboveTheFoldWithoutSectionAXClobbering() async throws {
-        let client = FakeClient()
-        let model = makeModel(client: client)
-        let (window, host) = mount(model)
-        defer {
-            model.cancelPairing()
-            window.isHidden = true
-            window.rootViewController = nil
-            window.windowScene = nil
-        }
-
-        let limit = foldLimit(for: window)
-        try #require(await waitForLayout(window, host) {
-            self.findCollectionView(in: host.view!)?.numberOfSections == 3
-        })
-        let cv = try #require(findCollectionView(in: host.view!))
-
-        // First: `.pairing(offline: nil)` has 2 rows (progress + Cancel) at section 1,
-        // proving section 1 is the pairing status section (not 3-row "On your computer").
-        model.pair(link: layoutV2Link)
-        var dials = client.dials.makeAsyncIterator()
-        let dial = try #require(await dials.next())
+        var dial = try #require(await dials.next())
         try #require(await waitUntil { model.pairingState == .pairing(name: "Ada's Mac", offline: nil) })
-        try #require(await waitForLayout(window, host) {
-            cv.numberOfSections == 4 && cv.numberOfItems(inSection: 1) == 2
-        })
-        let initialFrames = try itemFrames(in: cv, section: 1, window: window)
-        try #require(initialFrames.count == 2)
-        for (index, frame) in initialFrames.enumerated() {
-            expectAboveFold(frame, limit: limit, "initial progress row \(index)")
-        }
-        #expect(
-            Self.sectionAccessibilityModifiers(in: PairingView(model: model).statusSection).isEmpty,
-            "pairing progress Section must not clobber child identifiers")
+        #expect(progressHeight(model) < room)
 
-        // Next: `.pairing(offline: "No route")` adds the offline note (3 rows at section 1).
         dial.fail(.unreachable("No route"))
         try #require(await waitUntil {
             if case .pairing(_, let offline) = model.pairingState { return offline != nil }
             return false
         })
-        try #require(await waitForLayout(window, host) {
-            cv.numberOfSections == 4 && cv.numberOfItems(inSection: 1) == 3
-        })
-        let offlineFrames = try itemFrames(in: cv, section: 1, window: window)
-        try #require(offlineFrames.count == 3)
-        for (index, frame) in offlineFrames.enumerated() {
-            expectAboveFold(frame, limit: limit, "offline progress row \(index)")
-        }
-        #expect(
-            Self.sectionAccessibilityModifiers(in: PairingView(model: model).statusSection).isEmpty,
-            "offline pairing progress Section must not clobber pairing-offline")
+        #expect(progressHeight(model) < room)
 
-        // Finally: `.failed` renders 1 row (`pairing-error`) at section 1 strictly above the fold.
         model.cancelPairing()
-        model.pair(link: "not-a-river-pilot-link")
-        try #require(await waitUntil {
-            if case .failed = model.pairingState { return true }
-            return false
-        })
-        try #require(await waitForLayout(window, host) {
-            cv.numberOfSections == 4 && cv.numberOfItems(inSection: 1) == 1
-        })
-        let errorFrames = try itemFrames(in: cv, section: 1, window: window)
-        let errorFrame = try #require(errorFrames.first)
-        expectAboveFold(errorFrame, limit: limit, "pairing error row")
+        model.pair(link: layoutV2Link)
+        dial = try #require(await dials.next())
+        dial.give(.awaitingApproval(digits: "418207"))
+        try #require(await waitUntil { model.pairingState == .awaitingApproval(name: "Ada's Mac", digits: "418207") })
+        #expect(progressHeight(model) < room)
+        try render("pairing-confirm-small", PairingView(model: model), size: CGSize(width: 375, height: 667))
+        try render("pairing-confirm", PairingView(model: model))
     }
 
-    @Test func addingModeRendersApprovalAndFailureAtTopSectionAboveTheFold() async throws {
-        let client = FakeClient()
-        let model = makeModel(client: client)
-        let (window, host) = mount(model, adding: true)
-        defer {
-            model.cancelPairing()
-            window.isHidden = true
-            window.rootViewController = nil
-            window.windowScene = nil
+    @Test func everyPageRenders() throws {
+        let model = makeModel(client: FakeClient())
+        try render("pairing-welcome", PairingView(model: model))
+        try render("pairing-computer", PairingView(model: model, page: .computer))
+        try render("pairing-scan", PairingView(model: model, page: .scan))
+        let small = CGSize(width: 375, height: 667)
+        try render("pairing-welcome-small", PairingView(model: model), size: small)
+        try render("pairing-computer-small", PairingView(model: model, page: .computer), size: small)
+        try render("pairing-computer-large-text", PairingView(model: model, page: .computer), text: .accessibility3)
+        for beat in [PairingDemoBeat.phones, .pair, .code] {
+            try RenderPreview.write("pairing-demo-\(beat)") { PairingDesktopDemo(beat: beat).frame(width: 361, height: 372) }
         }
+    }
 
-        let limit = foldLimit(for: window)
-        // With replacing=true, header section is omitted: idle has 2 sections.
-        try #require(await waitForLayout(window, host) {
-            self.findCollectionView(in: host.view!)?.numberOfSections == 2
-        })
-        let cv = try #require(findCollectionView(in: host.view!))
-
-        model.pair(link: layoutV2Link)
-        var dials = client.dials.makeAsyncIterator()
-        let dial = try #require(await dials.next())
-        dial.give(.awaitingApproval(digits: "519204"))
-        try #require(await waitUntil { model.pairingState == .awaitingApproval(name: "Ada's Mac", digits: "519204") })
-
-        try #require(await waitForLayout(window, host) {
-            cv.numberOfSections == 3 && cv.numberOfItems(inSection: 0) == 4
-        })
-        let frames = try itemFrames(in: cv, section: 0, window: window)
-        try #require(frames.count == 4)
-        for (index, frame) in frames.enumerated() {
-            expectAboveFold(frame, limit: limit, "replacing approval row \(index)")
+    private func render(
+        _ name: String, _ view: PairingView, size: CGSize = Self.viewport.size, text: DynamicTypeSize = .large
+    ) throws {
+        try RenderPreview.write(name, width: size.width) {
+            NavigationStack { view }.dynamicTypeSize(text).frame(width: size.width, height: size.height).padding(-16)
         }
+    }
 
-        model.cancelPairing()
-        model.pair(link: "not-a-river-pilot-link")
-        try #require(await waitUntil {
-            if case .failed = model.pairingState { return true }
-            return false
-        })
-        try #require(await waitForLayout(window, host) {
-            cv.numberOfSections == 3 && cv.numberOfItems(inSection: 0) == 1
-        })
-        let errorFrame = try #require(try itemFrames(in: cv, section: 0, window: window).first)
-        expectAboveFold(errorFrame, limit: limit, "replacing error row")
+    /// The toy shows the steps in the list's order, then starts over.
+    @Test func theToyDesktopWalksTheStepsInOrder() {
+        var beat = PairingDemoBeat.start
+        var steps = [beat.step]
+        while beat.next != .start {
+            beat = beat.next
+            if beat.step != steps.last { steps.append(beat.step) }
+        }
+        #expect(steps == [1, 2])
+        #expect(beat == .code && beat.phonesOpen)
+        #expect(!PairingDemoBeat.toPhones.phonesOpen)
+    }
+
+    /// The camera reports a code many times a second; a link pairs once.
+    @Test func aCodeInViewIsTakenOnce() {
+        var scans = PairingScans()
+        #expect(scans.read("https://example.com") == .notPairing)
+        #expect(!scans.holdsLink)
+        #expect(scans.read(layoutV2Link) == .link(layoutV2Link))
+        #expect(scans.holdsLink)
+        #expect(scans.read(layoutV2Link) == .seen)
+        #expect(scans.read("RIVER-PILOT://pair?v=2") == .link("RIVER-PILOT://pair?v=2"))
+        scans.reset()
+        #expect(!scans.holdsLink)
+        #expect(scans.read(layoutV2Link) == .link(layoutV2Link))
     }
 }

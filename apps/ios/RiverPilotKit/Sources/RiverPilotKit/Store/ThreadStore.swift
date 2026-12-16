@@ -196,6 +196,22 @@ public final class ThreadStore {
     public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
     /// Pending or recently refused `set_model` requests per thread.
     public private(set) var modelChanges: [ThreadKey: ModelChangeState] = [:]
+    public private(set) var composers: [ThreadKey: ComposerSession] = [:]
+
+    public func needsDraftRecovery(_ key: ThreadKey) -> Bool {
+        guard composers[key]?.hasUnsentWork == true, let owner = host(key.host) else { return false }
+        if let row = owner.snapshot?.threads.first(where: { $0.id == key.thread }) { return row.placement == .retired }
+        return hasCurrentSnapshot(key.host) || isDeleted(key.thread) || owner.snapshot?.retiredTitles?[key.thread] != nil
+    }
+
+    public func editComposer(_ key: ThreadKey) -> ComposerSession {
+        if let session = composers[key] { return session }
+        let session = ComposerSession()
+        composers[key] = session
+        return session
+    }
+
+    public internal(set) var moving: Set<ThreadKey> = []
     public var error: String?
     public private(set) var dashboardRevision = 0
     /// Monotonic counter incremented when a host snapshot or `thread` event updates a thread row,
@@ -441,6 +457,7 @@ public final class ThreadStore {
         for key in Array(modelChanges.keys) where ids.contains(key.host) { modelChanges.removeValue(forKey: key) }
         for key in Array(threadEventEpochs.keys) where ids.contains(key.host) { threadEventEpochs.removeValue(forKey: key) }
         hosts.removeAll { ids.contains($0.id) }
+        composers = composers.filter { !ids.contains($0.key.host) }
         for key in Array(loads.keys) where ids.contains(key.host) { cancelTranscriptLoad(key) }
         for key in Array(activeTranscripts) where ids.contains(key.host) { activeTranscripts.remove(key) }
         for key in Array(transcripts.keys) where ids.contains(key.host) {
@@ -647,14 +664,26 @@ public final class ThreadStore {
             guard let snapshot = host.snapshot else { return }
             host.snapshot = SnapshotReducer.apply(snapshot, metadataEvent: runtime)
         }
-        if setupCleared { reloadTranscript(ThreadKey(host: id, thread: runtime.threadId)) }
-        prunePending(ThreadKey(host: id, thread: runtime.threadId))
+        let key = ThreadKey(host: id, thread: runtime.threadId)
+        if setupCleared { reloadTranscript(key) }
+        if runtime.item?.kind == .question || runtime.items != nil || runtime.discarded != nil,
+           let snapshot = host(id)?.snapshot { pruneAnswers(key, snapshot) }
+        prunePending(key)
+    }
+
+    private func pruneAnswers(_ key: ThreadKey, _ snapshot: Snapshot) {
+        guard let composer = composers[key], !needsDraftRecovery(key) else { return }
+        for id in composer.answers.keys where !snapshot.items.contains(where: { $0.threadId == key.thread && $0.id == id && $0.isPendingRequest }) {
+            composer.setAnswers([:], for: id)
+        }
     }
 
     /// Applies a batch of deletions, then saves each host's list they
     /// changed once.
     private func deleteThreads(_ ids: [String]) {
         var changed: Set<String> = []
+        // A draft or upload can start after a retirement request left the phone.
+        composers = composers.filter { !ids.contains($0.key.thread) || $0.value.hasUnsentWork }
         for id in ids where deletedThreads.insert(id).inserted {
             let deletion = RuntimeEvent(kind: "threadDeleted", threadId: id, deleted: true)
             for index in hosts.indices {
@@ -724,6 +753,7 @@ public final class ThreadStore {
                 reconcileUnconfirmedModelChanges(host: id, snapshot: snapshot)
                 if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: now()) }
                 onHostSynced?(id)
+                for key in composers.keys where key.host == id { pruneAnswers(key, snapshot) }
                 for key in pending.keys where key.host == id {
                     prunePending(key)
                 }
@@ -1497,7 +1527,7 @@ public final class ThreadStore {
     /// `HostState.hasCurrentSnapshot`: what a pending request's buttons need
     /// before an answer can reach the computer that asked.
     public func hasCurrentSnapshot(_ id: String) -> Bool {
-        guard connectionState(for: id) == .open, let host = host(id) else { return false }
+        guard !stopped, connectionState(for: id) == .open, let host = host(id) else { return false }
         return host.online && host.error == nil && host.syncGeneration > 0 && host.snapshot != nil && syncs[id]?.ready == true
     }
 

@@ -14,10 +14,18 @@ struct ThreadListView: View {
     @State private var arranging: WarpArrangement?
     @State private var scopePicker: (isStop: Bool, hosts: [HostState])?
     @State private var stopTargets: [HostState]?
+    @State private var confirming: PlacementEdit?
+    @State private var moveErrors: [ThreadKey: String] = [:]
 
     private var entries: [HostState] { model.knownComputerEntries }
     private var host: HostState? { model.isUnifiedSidebar ? nil : entries.first { $0.id == model.orderingHost } }
     private var shownHosts: [HostState] { model.isUnifiedSidebar ? entries : host.map { [$0] } ?? [] }
+
+    private var recoverableDrafts: [ThreadKey] {
+        let visible = Set(shownHosts.map(\.id))
+        return model.store.composers.keys.filter { visible.contains($0.host) && model.store.needsDraftRecovery($0) }
+            .sorted { ($0.host, $0.thread) < ($1.host, $1.thread) }
+    }
 
     private var fallbackHostId: String? {
         (!model.isUnifiedSidebar && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
@@ -39,6 +47,7 @@ struct ThreadListView: View {
         let sections = ThreadGrouping.byWarp(
             hosts: store.hosts, orderingHost: model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost,
             placement: placement, preferredOrderingHost: model.unifiedOrderingHost, pairedHostNames: pairedNames)
+        let edits = store.placementEdits
         let families = sections.map { SidebarFocus.families($0.rows) }
         let rows = sections.flatMap(\.rows)
         let showHost = Set(rows.map(\.hostId)).count > 1
@@ -81,6 +90,18 @@ struct ThreadListView: View {
             .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
+            ForEach(recoverableDrafts, id: \.self) { key in
+                if let editor = store.composers[key], let owner = store.host(key.host) {
+                    DisclosureGroup("Unsent draft · \(owner.name)") {
+                        if editor.isUploading { ProgressView("Attaching…") }
+                        if let error = editor.uploadError { Text(error).foregroundStyle(Theme.Palette.error) }
+                        if !editor.recoveryText.isEmpty {
+                            Text(verbatim: editor.recoveryText).textSelection(.enabled)
+                            Button("Copy draft", systemImage: "doc.on.doc") { UIPasteboard.general.string = editor.recoveryText }
+                        }
+                    }
+                }
+            }
             if sections.isEmpty {
                 emptyState(empty)
                     .listRowBackground(Color.clear)
@@ -106,7 +127,10 @@ struct ThreadListView: View {
                         }
                         ForEach(arranged.shown) { family in
                             ForEach(family.members, id: \.row.id) { member in
-                                ThreadRowButton(model: model, row: member.row, depth: member.depth, showHost: showHost)
+                                ThreadRowButton(model: model, row: member.row, depth: member.depth, showHost: showHost,
+                                                moveError: moveErrors[member.row.key])
+                                    .contextMenu { placementButtons(member.row, edits: edits[member.row.key] ?? []) }
+                                    .accessibilityActions { placementButtons(member.row, edits: edits[member.row.key] ?? []) }
                                     .listRowBackground(Theme.Palette.tint(section.color))
                             }
                         }
@@ -189,7 +213,42 @@ struct ThreadListView: View {
             }.accessibilityIdentifier("stop-all-confirm")
             Button("Cancel", role: .cancel) { stopTargets = nil }
         } message: { targets in Text(StopAllReport.confirmation(hosts: targets, allHosts: store.hosts, pairedHostNames: pairedNames, directHostIds: directHostIds)) }
-        .refreshable { store.resync(host: model.isUnifiedSidebar ? nil : host?.id) }
+        .alert(confirming?.to == .retired ? "Retire thread?" : "Move to Backlog?",
+               isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }), presenting: confirming) { edit in
+            Button("Cancel", role: .cancel) { confirming = nil }.keyboardShortcut(.defaultAction)
+            Button(edit.label, role: edit.to == .retired ? .destructive : nil) {
+                confirming = nil
+                submit(edit)
+            }
+        } message: { edit in Text(edit.confirmation ?? "") }
+        .onChange(of: placement) { moveErrors.removeAll() }
+        .refreshable {
+            moveErrors.removeAll()
+            store.resync(host: model.isUnifiedSidebar ? nil : host?.id)
+        }
+    }
+
+    @ViewBuilder
+    private func placementButtons(_ row: ThreadRow, edits: [PlacementEdit]) -> some View {
+        if row.thread.parent == nil, edits.first?.from == row.thread.placement {
+            ForEach(edits, id: \.to) { edit in
+                Button(edit.label, role: edit.to == .retired ? .destructive : nil) {
+                    if edit.confirmation == nil { submit(edit) }
+                    else { confirming = edit }
+                }
+            }
+        }
+    }
+
+    private func submit(_ edit: PlacementEdit) {
+        moveErrors[edit.key] = nil
+        Task {
+            do { try await model.store.applyPlacement(edit) }
+            catch is PlacementChanged { moveErrors[edit.key] = "The thread or connection changed. Check the list and try again." }
+            catch RelayError.hostError(_, _, let reason) { moveErrors[edit.key] = reason }
+            catch RelayError.notConnected { moveErrors[edit.key] = "Not sent. Reconnect and try again." }
+            catch { moveErrors[edit.key] = "Couldn’t confirm the move. Refresh the list before trying again." }
+        }
     }
 
     private func applyScope(isStop: Bool, targets: [HostState]) {
@@ -280,25 +339,44 @@ private struct FocusSwitch: View {
     let needsYou: Int
 
     var body: some View {
+        // Only Needs you carries a count, since the headline already counts every thread.
+        PillSwitch(selection: $focus, name: "focus", segments: [
+            .init(value: .all, title: "All"), .init(value: .needsYou, title: "Needs you", count: needsYou),
+        ])
+    }
+}
+
+/// A capsule of segments, one chosen: what a root page's list shows.
+/// Each is named `name-value` for tests.
+struct PillSwitch<Value: RawRepresentable<String> & Hashable>: View {
+    struct Segment {
+        let value: Value
+        let title: String
+        var count: Int?
+    }
+
+    @Binding var selection: Value
+    let name: String
+    let segments: [Segment]
+
+    var body: some View {
         HStack(spacing: 3) {
-            segment(.all, "All", nil)
-            segment(.needsYou, "Needs you", needsYou)
+            ForEach(segments, id: \.value) { segment($0) }
         }
         .padding(3)
         .background(Color.primary.opacity(0.07), in: Capsule())
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("focus")
+        .accessibilityIdentifier(name)
     }
 
-    /// A segment; only Needs you carries a count, since the headline already counts every thread.
-    private func segment(_ value: ThreadFocus, _ title: String, _ count: Int?) -> some View {
-        let selected = focus == value
+    private func segment(_ item: Segment) -> some View {
+        let selected = selection == item.value
         return Button {
-            withAnimation(.snappy(duration: 0.2)) { focus = value }
+            withAnimation(.snappy(duration: 0.2)) { selection = item.value }
         } label: {
             HStack(spacing: 6) {
-                Text(title).font(.subheadline.weight(selected ? .semibold : .medium))
-                if let count {
+                Text(item.title).font(.subheadline.weight(selected ? .semibold : .medium))
+                if let count = item.count {
                     Text("\(count)")
                         .font(.caption.weight(.bold))
                         .monospacedDigit()
@@ -316,9 +394,9 @@ private struct FocusSwitch: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(count.map { "\(title), \($0)" } ?? title)
+        .accessibilityLabel(item.count.map { "\(item.title), \($0)" } ?? item.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("focus-\(value.rawValue)")
+        .accessibilityIdentifier("\(name)-\(item.value.rawValue)")
     }
 }
 
@@ -384,6 +462,7 @@ struct ThreadRowButton: View {
     let row: ThreadRow
     let depth: Int
     let showHost: Bool
+    var moveError: String?
 
     var body: some View {
         let store = model.store
@@ -396,7 +475,8 @@ struct ThreadRowButton: View {
         let activity = ThreadActivity(
             thread: thread, requests: requests, alerts: alerts, runningChildren: running,
             toolNames: ThreadActivity.toolNames(items))
-        let detail = [activity.label, showHost && !row.hostName.isEmpty ? row.hostName : nil].compactMap { $0 }.joined(separator: " · ")
+        let activityText = [activity.label, showHost && !row.hostName.isEmpty ? row.hostName : nil].compactMap { $0 }.joined(separator: " · ")
+        let detail = store.moving.contains(row.key) ? "Moving…" : moveError ?? activityText
         let state = FleetState(thread, needsYou: row.attention == .waiting)
         Button {
             model.push(.thread(ThreadKey(host: row.hostId, thread: row.thread.id)))
@@ -410,7 +490,9 @@ struct ThreadRowButton: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     if !detail.isEmpty {
-                        Text(detail).font(Theme.Typeface.detail).foregroundStyle(Theme.Palette.muted).lineLimit(1)
+                        Text(detail).font(Theme.Typeface.detail)
+                            .foregroundStyle(moveError == nil ? Theme.Palette.muted : Theme.Palette.error)
+                            .lineLimit(moveError == nil ? 1 : nil)
                     }
                 }
                 Spacer(minLength: 8)

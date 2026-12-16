@@ -341,6 +341,28 @@ impl Live {
         Ok((socket, welcome))
     }
 
+    /// Whether phones are on, as saved.
+    fn on(&self) -> Option<bool> {
+        saved_phones_switch().ok().flatten()
+    }
+
+    /// Waits until phones went back to unset and nothing runs for them.
+    async fn rested(&self) -> Result<()> {
+        wait_until(|| self.on().is_none() && crate::phone_endpoint::state() == EndpointState::Off)
+            .await
+    }
+
+    /// Turns phones on, as a window does for a code, and waits until both
+    /// paths serve.
+    async fn turn_on(&self) -> Result<()> {
+        crate::config::patch(&self.core, json!({"connections": {"phones": true}})).await?;
+        wait_until(|| {
+            matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. })
+                && crate::phones::wss_identity().is_some()
+        })
+        .await
+    }
+
     fn endpoint_id(&self) -> Result<String> {
         match crate::phone_endpoint::state() {
             EndpointState::Ready { id, .. } => Ok(id),
@@ -865,6 +887,8 @@ async fn reset_connection_key_gives_new_keys_and_unpairs_every_phone_on_both_pat
     }
     assert_eq!(refused(&mut bob_wss).await?.0, CLOSE_NOT_PAIRED);
     assert!(live.core.state.store.lock().paired_phones()?.is_empty());
+    live.rested().await?;
+    live.turn_on().await?;
     wait_until(|| {
         matches!(crate::phone_endpoint::state(), EndpointState::Ready { id: ref now, .. } if *now != id)
             && crate::phones::wss_identity().is_some_and(|identity| *identity.pin() != live.pin)
@@ -893,10 +917,237 @@ async fn unpair_every_phone_closes_them_all_and_changes_no_key() -> Result<()> {
         other => bail!("the Iroh session ended {other:?}"),
     }
     assert!(live.core.state.store.lock().paired_phones()?.is_empty());
+    live.rested().await?;
+    live.turn_on().await?;
     assert_eq!(live.endpoint_id()?, id, "the endpoint key stays");
     let now = crate::phones::wss_identity().context("the wss:// listener")?;
     assert_eq!(*now.pin(), live.pin, "the certificate key stays");
     ada_app.shutdown();
+    Ok(())
+}
+
+/// The last phone to go turns phones off, with no window open: here on its
+/// own request, over each path. Until then, the others keep them on.
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_go_off_once_the_last_one_forgets_this_computer() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let ada = Arc::new(Phone::new()?);
+    let bob = Phone::new()?;
+    live.register(&ada, "Ada's iPhone")?;
+    live.register(&bob, "Bob's Pixel")?;
+    let (_wss, welcome) = live.old(&ada).await?;
+    let ada_app = app(&ada)?;
+    let (session, _) = welcomed(&ada_app, offered(&welcome)?).await?;
+    let (mut bob_wss, _) = live.old(&bob).await?;
+    let unpair = json!({"type": "call", "host": live.core.state.host, "id": 9, "call": "unpair", "args": {}});
+
+    send(&mut bob_wss, &unpair).await?;
+    wait_until(|| live.row(&bob).ok().flatten().is_none()).await?;
+    let answer = answered_on_iroh(&session, live.call(1)).await?;
+    assert_eq!(answer["type"], "result", "{answer}");
+    crate::phones::backend(&live.core, "phone_rest", &json!({})).await?;
+    assert_eq!(live.on(), Some(true), "Ada's iPhone is still paired");
+
+    // Answered, or cut off by its own unpair: either way, the row goes.
+    drop(answered_on_iroh(&session, unpair).await);
+    live.rested().await?;
+    assert!(live.row(&ada)?.is_none());
+    ada_app.shutdown();
+    Ok(())
+}
+
+/// Removing the last phone here turns phones off too, and not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_go_off_once_the_last_one_is_disconnected() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let (ada, bob) = (Phone::new()?, Phone::new()?);
+    live.register(&ada, "Ada's iPhone")?;
+    live.register(&bob, "Bob's Pixel")?;
+    crate::phones::backend(&live.core, "phone_revoke", &json!({"id": bob.id()})).await?;
+    assert_eq!(live.on(), Some(true));
+    crate::phones::backend(&live.core, "phone_revoke", &json!({"id": ada.id()})).await?;
+    assert_eq!(live.on(), None);
+    live.rested().await?;
+    // A build from before Iroh reads this file alone after a rollback.
+    let older = fs_err::read_to_string(crate::config::Phones::path(&crate::config::file()))?;
+    assert!(older.contains("enabled = false"), "{older}");
+    Ok(())
+}
+
+/// Passes the time of every code open now.
+fn expire_codes() {
+    let now = std::time::Instant::now();
+    let mut codes = crate::phones::offers_for_test().inner.lock();
+    for offer in &mut codes.open {
+        offer.expires = now;
+    }
+    for offer in &mut codes.device_open {
+        offer.expires = now;
+    }
+}
+
+/// A code whose phone waits for Allow keeps phones on only until it
+/// expires, also when the window that would close it is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_go_off_once_a_code_left_waiting_for_allow_expires() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let pair = crate::phones::backend(&live.core, "phone_pair", &json!({"rest": true})).await?;
+    let river_pilot_phone_client::PairingLink::V2 { daemon, code, .. } =
+        river_pilot_phone_client::parse_pairing_link(pair["link"].as_str().context("link")?)?
+    else {
+        bail!("expected v=2 link");
+    };
+    let app = app(&Arc::new(Phone::new()?))?;
+    let dial = app.connect(
+        daemon,
+        Some(river_pilot_phone_client::PairingClaim {
+            code,
+            name: "My Phone".into(),
+        }),
+    );
+    let DialEvent::AwaitingApproval { .. } = timeout(WAIT, dial.next()).await?? else {
+        bail!("expected to wait for Allow");
+    };
+    let state = || {
+        let offer = json!({"offer": pair["offer"]});
+        let core = live.core.clone();
+        async move { crate::phones::backend(&core, "phone_pair_state", &offer).await }
+    };
+    assert_eq!(state().await?["state"], "awaitingApproval");
+    crate::phones::backend(&live.core, "phone_rest", &json!({})).await?;
+    assert_eq!(live.on(), Some(true), "the code may still pair it");
+
+    expire_codes();
+    live.rested().await?;
+    assert_eq!(state().await?["state"], "expired");
+    match timeout(WAIT, dial.next()).await? {
+        Err(PhoneError::Closed { code, reason }) => {
+            assert_eq!((code, reason.as_str()), (4002, "expired"));
+        }
+        Err(other) => bail!("the waiting phone got {other:?}"),
+        Ok(_) => bail!("the waiting phone was let in"),
+    }
+    app.shutdown();
+    Ok(())
+}
+
+/// A linked computer's code keeps phones on while it is open, and they go
+/// off once it expires unused: whether it turned them on itself, or a
+/// window's code ended meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_go_off_once_a_linked_computers_code_expires() -> Result<()> {
+    struct Linked;
+    impl crate::peers::Session for Linked {
+        fn request(
+            &self,
+            _: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            Box::pin(async { bail!("nothing is asked of this computer") })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"shared": false, "capabilities": []}})
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    live.core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            "laptop-host".into(),
+            "Laptop".into(),
+            Arc::new(Linked),
+        )))?;
+    let key = URL_SAFE_NO_PAD.encode(Phone::new()?.public_key());
+
+    // Phones are on for a window's code, which ends first.
+    let pair = crate::phones::backend(&live.core, "phone_pair", &json!({"rest": true})).await?;
+    crate::phones::pair_for_peer(&live.core, "laptop-host", &key).await?;
+    crate::phones::backend(
+        &live.core,
+        "phone_pair_cancel",
+        &json!({"offer": pair["offer"]}),
+    )
+    .await?;
+    crate::phones::backend(&live.core, "phone_rest", &json!({})).await?;
+    assert_eq!(live.on(), Some(true), "the linked computer's code is open");
+    expire_codes();
+    live.rested().await?;
+
+    // The linked computer's request turns them on itself.
+    crate::phones::pair_for_peer(&live.core, "laptop-host", &key).await?;
+    assert_eq!(live.on(), Some(true));
+    expire_codes();
+    live.rested().await
+}
+
+/// One window closing its code leaves another window's working; phones go
+/// off once the last code ends, also with no window left to say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_go_off_only_once_every_code_has_ended() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let pair = json!({"rest": true});
+    let first = crate::phones::backend(&live.core, "phone_pair", &pair).await?;
+    let second = crate::phones::backend(&live.core, "phone_pair", &pair).await?;
+
+    crate::phones::backend(
+        &live.core,
+        "phone_pair_cancel",
+        &json!({"offer": first["offer"]}),
+    )
+    .await?;
+    crate::phones::backend(&live.core, "phone_rest", &json!({})).await?;
+    assert_eq!(live.on(), Some(true), "the second code is open");
+    let state = crate::phones::backend(
+        &live.core,
+        "phone_pair_state",
+        &json!({"offer": second["offer"]}),
+    )
+    .await?;
+    assert_eq!(state["state"], "open", "{state}");
+
+    crate::phones::backend(
+        &live.core,
+        "phone_pair_cancel",
+        &json!({"offer": second["offer"]}),
+    )
+    .await?;
+    live.rested().await?;
+    assert!(
+        crate::phones::backend(&live.core, "phone_pair", &pair)
+            .await
+            .is_err(),
+        "no code opens while phones are off"
+    );
+    Ok(())
+}
+
+/// `phones enable` on the command line keeps phones on for its own code's
+/// end, and an explicit off stays one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_from_the_command_line_and_an_explicit_off_change_nothing() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let offer = crate::phones::backend(&live.core, "phone_pair", &json!({})).await?;
+    crate::phones::backend(
+        &live.core,
+        "phone_pair_cancel",
+        &json!({"offer": offer["offer"]}),
+    )
+    .await?;
+    assert_eq!(live.on(), Some(true));
+    crate::config::patch(&live.core, json!({"connections": {"phones": false}})).await?;
+    crate::phones::backend(&live.core, "phone_rest", &json!({})).await?;
+    assert_eq!(live.on(), Some(false));
     Ok(())
 }
 
@@ -2138,6 +2389,8 @@ async fn reset_connection_key_clears_a_refused_key_left_by_an_older_reset() -> R
     );
 
     crate::phones::backend(&core, "phone_reset", &json!({})).await?;
+    // The reset left no phone paired, so phones are off until the next code.
+    crate::config::patch(&core, json!({"connections": {"phones": true}})).await?;
     wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. }))
         .await
         .with_context(|| format!("the endpoint is {:?}", crate::phone_endpoint::state()))?;
@@ -3192,6 +3445,8 @@ async fn a_phone_reset_during_endpoint_start_never_serves_the_old_key() -> Resul
     timeout(WAIT, reset)
         .await
         .context("phone_reset did not finish")???;
+    // The reset left no phone paired, so phones are off until the next code.
+    crate::config::patch(&core, json!({"connections": {"phones": true}})).await?;
 
     wait_until(|| matches!(crate::phone_endpoint::state(), EndpointState::Ready { .. })).await?;
     let new_key = crate::iroh_key::load_or_create(root.path(), &core.state.host)?;
@@ -3574,6 +3829,8 @@ async fn a_reconfiguring_endpoint_is_not_ready_and_refuses_pairing_while_shuttin
 
     go.notify_one();
     reset_task.await??;
+    // The reset left no phone paired, so phones are off until the next code.
+    crate::config::patch(&live.core, json!({"connections": {"phones": true}})).await?;
     wait_until(|| {
         matches!(crate::phone_endpoint::state(), EndpointState::Ready { id: ref now, .. } if *now != first_id)
     })
@@ -5099,7 +5356,7 @@ async fn direct_pair_auto_enables_phones_live_without_dropping_host_link_and_res
     .await
     .unwrap_err();
     assert!(
-        format!("{explicit_off_err:#}").contains("Allow phones to connect"),
+        format!("{explicit_off_err:#}").contains("Phones are turned off"),
         "{explicit_off_err:#}"
     );
     crate::config::patch(&peer_core, json!({"connections": {"phones": null}})).await?;
@@ -5480,7 +5737,7 @@ async fn direct_pair_auto_enables_from_absent_connections_respects_migration_and
         .await
         .unwrap_err();
         assert!(
-            format!("{off_err:#}").contains("Allow phones to connect"),
+            format!("{off_err:#}").contains("Phones are turned off"),
             "expected explicit-false refusal: {off_err:#}"
         );
     }
@@ -5612,7 +5869,7 @@ async fn direct_pair_is_refused_after_every_explicit_off_path_from_unset() -> Re
             .await
             .unwrap_err();
             assert!(
-                format!("{err:#}").contains("Allow phones to connect"),
+                format!("{err:#}").contains("Phones are turned off"),
                 "{label}: expected explicit-off refusal, got {err:#}"
             );
             assert_eq!(
@@ -5719,7 +5976,7 @@ async fn direct_pair_is_refused_after_every_explicit_off_path_from_unset() -> Re
     .await
     .unwrap_err();
     assert!(
-        format!("{race_err:#}").contains("Allow phones to connect"),
+        format!("{race_err:#}").contains("Phones are turned off"),
         "disk-race guard must refuse: {race_err:#}"
     );
     assert!(
@@ -6055,7 +6312,7 @@ async fn direct_pair_reissues_offer_for_already_paired_same_key_while_enforcing_
     .await
     .unwrap_err();
     assert!(
-        format!("{off_err:#}").contains("Allow phones to connect"),
+        format!("{off_err:#}").contains("Phones are turned off"),
         "explicit phones=false must refuse already-paired key: {off_err:#}"
     );
     assert_eq!(

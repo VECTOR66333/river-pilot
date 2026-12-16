@@ -154,8 +154,8 @@ public enum Fleet {
     }
 }
 
-enum ISODate {
-    static func parse(_ text: String?) -> Date? {
+public enum ISODate {
+    public static func parse(_ text: String?) -> Date? {
         guard let text, !text.isEmpty else { return nil }
         return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
             ?? (try? Date.ISO8601FormatStyle().parse(text))

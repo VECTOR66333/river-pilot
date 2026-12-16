@@ -56,6 +56,22 @@ enum Theme {
         }
     }
 
+    /// River Pilot's launch colours, behind the welcome and pairing pages in light
+    /// and dark alike: the ground and marks of the
+    /// hosted sign-in preset's launch card.
+    enum Launch {
+        static let ground = [
+            Color(red: 0x0A / 255, green: 0x14 / 255, blue: 0x33 / 255),
+            Color(red: 0x18 / 255, green: 0x35 / 255, blue: 0x84 / 255),
+            Color(red: 0x1F / 255, green: 0x41 / 255, blue: 0x96 / 255),
+        ]
+        static let mark = Color(red: 0xF0 / 255, green: 0xF4 / 255, blue: 1)
+        static let ink = Color.white
+        static let muted = Color(red: 0xDF / 255, green: 0xE7 / 255, blue: 1).opacity(0.82)
+        /// The headline's own shading, top to bottom.
+        static let headline = LinearGradient(colors: [.white, mark, Color(red: 0xCF / 255, green: 0xDC / 255, blue: 1)], startPoint: .top, endPoint: .bottom)
+    }
+
     enum Radius {
         /// Code and tool output.
         static let block: CGFloat = 10

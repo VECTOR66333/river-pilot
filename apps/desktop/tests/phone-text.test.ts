@@ -194,7 +194,7 @@ it('says whether phones can reach this computer, from where, or why not', () => 
     'Stopping… phones can still connect until this computer stops listening.',
   );
   expect(statusLine({ ...on, phones: false }, status({ state: 'off' }), true)).toBe(
-    'Phones can’t connect to this computer.',
+    'No phone is paired, so nothing runs for phones.',
   );
 });
 

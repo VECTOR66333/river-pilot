@@ -45,6 +45,7 @@ import { openWebUrl } from '../src/openLink';
 import { ProviderBillingCard } from '../src/ProviderBillingCard';
 import {
   canManageBillingPortal,
+  eligibleSwitchPlans,
   eligibleUpgradePlans,
   formatPlanPrice,
   formatSubscriptionSubtitle,
@@ -382,5 +383,356 @@ describe('ProviderBilling', () => {
       await refreshProviderBilling();
     });
     expect(host.textContent).toBe('none');
+  });
+
+  it('hides Switch plan when no eligible target plan exists and enforces subscribed product coverage', () => {
+    const pilotPro = {
+      planId: 'pilot_pro_private',
+      displayName: 'Pilot Pro',
+      priceKind: 'recurring',
+      unitAmountCents: 2000,
+      billingInterval: 'month',
+      products: ['hosted_pilot'],
+      includedCreditsMicroUsd: 0,
+      allowPaygOverage: true,
+      checkoutEnabled: true,
+    };
+    const pilotDiscounted = {
+      ...pilotPro,
+      planId: 'pilot_pro_discounted',
+      displayName: 'Pilot Pro (Shared)',
+      unitAmountCents: 1000,
+    };
+    const combinedPro = {
+      ...pilotPro,
+      planId: 'combined_pro',
+      displayName: 'Combined Pro',
+      unitAmountCents: 3500,
+      products: ['hosted_pilot', 'hosted_studio'],
+    };
+    const activeSub = {
+      id: 'sub_1',
+      planId: 'pilot_pro_private',
+      rail: 'stripe',
+      status: 'active',
+      currentPeriodEndMs: Date.UTC(2027, 0, 15),
+      cancelAtPeriodEnd: false,
+      products: ['hosted_pilot'],
+    };
+    const baseStripe: ProviderBillingSnapshot = {
+      ...UPGRADEABLE_SNAPSHOT,
+      plan: pilotPro,
+      subscription: activeSub,
+      canChangeSubscription: true,
+      availablePlans: [pilotPro],
+    };
+
+    // Only the current plan is available -> Switch plan section must NOT render.
+    expect(eligibleSwitchPlans(baseStripe)).toEqual([]);
+    render(<ProviderBillingCard billing={baseStripe} />);
+    expect(host.textContent).not.toContain('Switch plan');
+
+    // Combined subscription cannot switch down to single-product plans.
+    const combinedOnlySingle: ProviderBillingSnapshot = {
+      ...baseStripe,
+      plan: combinedPro,
+      subscription: {
+        ...activeSub,
+        planId: 'combined_pro',
+        products: ['hosted_pilot', 'hosted_studio'],
+      },
+      availablePlans: [pilotPro, pilotDiscounted, combinedPro],
+    };
+    expect(eligibleSwitchPlans(combinedOnlySingle)).toEqual([]);
+
+    // Overage paused, cancelAtPeriodEnd, admin_grant, missing capability, or unknown price all hide Switch plan.
+    const unknownPricePlan = {
+      ...pilotDiscounted,
+      planId: 'pilot_custom_unknown',
+      displayName: 'Custom Tier',
+      unitAmountCents: null,
+    };
+    const multiPlan: ProviderBillingSnapshot = {
+      ...baseStripe,
+      availablePlans: [pilotPro, pilotDiscounted, combinedPro, unknownPricePlan],
+    };
+    expect(eligibleSwitchPlans(multiPlan).map((p) => p.planId)).toEqual([
+      'pilot_pro_discounted',
+      'combined_pro',
+    ]);
+    expect(
+      eligibleSwitchPlans({
+        ...multiPlan,
+        subscription: { ...activeSub, cancelAtPeriodEnd: true },
+      }),
+    ).toEqual([]);
+    expect(
+      eligibleSwitchPlans({ ...multiPlan, credits: { ...multiPlan.credits, overagePaused: true } }),
+    ).toEqual([]);
+    expect(
+      eligibleSwitchPlans({ ...multiPlan, subscription: { ...activeSub, rail: 'admin_grant' } }),
+    ).toEqual([]);
+    expect(eligibleSwitchPlans({ ...multiPlan, canChangeSubscription: false })).toEqual([]);
+  });
+
+  it('requires inline confirmation with proration disclosure before switching and refreshes via useAccountBilling', async () => {
+    const pilotPro = {
+      planId: 'pilot_pro_private',
+      displayName: 'Pilot Pro',
+      priceKind: 'recurring',
+      unitAmountCents: 2000,
+      billingInterval: 'month',
+      products: ['hosted_pilot'],
+      includedCreditsMicroUsd: 0,
+      allowPaygOverage: true,
+      checkoutEnabled: true,
+    };
+    const pilotDiscounted = {
+      ...pilotPro,
+      planId: 'pilot_pro_discounted',
+      displayName: 'Pilot Pro (Shared)',
+      unitAmountCents: 1000,
+    };
+    const initialSnap: ProviderBillingSnapshot = {
+      ...UPGRADEABLE_SNAPSHOT,
+      plan: pilotPro,
+      subscription: {
+        id: 'sub_1',
+        planId: 'pilot_pro_private',
+        rail: 'stripe',
+        status: 'active',
+        currentPeriodEndMs: Date.UTC(2027, 0, 15),
+        cancelAtPeriodEnd: false,
+        products: ['hosted_pilot'],
+        planDisplayName: 'Pilot Pro',
+      },
+      canChangeSubscription: true,
+      availablePlans: [pilotPro, pilotDiscounted],
+    };
+    const switchedSnap: ProviderBillingSnapshot = {
+      ...initialSnap,
+      plan: pilotDiscounted,
+      subscription: {
+        ...initialSnap.subscription!,
+        planId: 'pilot_pro_discounted',
+        planDisplayName: 'Pilot Pro (Shared)',
+      },
+    };
+
+    let switched = false;
+    backendMock.mockImplementation((method: string) => {
+      if (method === 'provider_billing') {
+        return Promise.resolve({
+          accounts: ['hosted'],
+          billing: [switched ? switchedSnap : initialSnap],
+        });
+      }
+      if (method === 'provider_billing_change_subscription') {
+        switched = true;
+        return Promise.resolve({
+          id: 'sub_1',
+          planId: 'pilot_pro_discounted',
+          rail: 'stripe',
+          status: 'active',
+          cancelAtPeriodEnd: false,
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    function Harness() {
+      const b = useAccountBilling('hosted');
+      return b ? <ProviderBillingCard billing={b} /> : null;
+    }
+
+    render(<Harness />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('Switch plan');
+    expect(host.textContent).toContain('Pilot Pro (Shared)');
+
+    // First click opens inline confirmation with replaced-plan & proration disclosure without calling backend.
+    const switchBtn = host.querySelector(
+      'button[aria-label="Switch to Pilot Pro (Shared)"]',
+    ) as HTMLButtonElement | null;
+    expect(switchBtn).toBeTruthy();
+    backendMock.mockClear();
+    await act(async () => {
+      switchBtn?.click();
+    });
+    expect(backendMock).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Confirm switch');
+    expect(host.textContent).toContain(
+      'Switch from Pilot Pro to Pilot Pro (Shared) ($10/month) now? Changes take effect immediately: a lower price on the same billing period is credited to your next invoice, while upgrades and billing-period changes are invoiced now on your saved payment method.',
+    );
+
+    // Cancel closes confirmation cleanly.
+    const cancelBtn = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Cancel');
+    await act(async () => {
+      cancelBtn?.click();
+    });
+    expect(host.textContent).not.toContain('Confirm switch');
+
+    // Re-open and confirm calls provider_billing_change_subscription and triggers live provider_billing refresh.
+    const switchBtn2 = host.querySelector(
+      'button[aria-label="Switch to Pilot Pro (Shared)"]',
+    ) as HTMLButtonElement | null;
+    await act(async () => {
+      switchBtn2?.click();
+    });
+    const confirmBtn = [...host.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Confirm switch',
+    );
+    await act(async () => {
+      confirmBtn?.click();
+    });
+    expect(backendMock).toHaveBeenCalledWith('provider_billing_change_subscription', {
+      account: 'hosted',
+      signIn: 1,
+      planId: 'pilot_pro_discounted',
+      expectedUnitAmountCents: 1000,
+      expectedBillingInterval: 'month',
+      expectedQuantity: 1,
+    });
+    expect(backendMock).toHaveBeenCalledWith('provider_billing', {});
+    expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Pilot Pro (Shared)');
+    expect(host.textContent).toContain('Switched to Pilot Pro (Shared).');
+    expect(openWebUrlMock).not.toHaveBeenCalled();
+  });
+
+  it('leaves the displayed plan unchanged, refreshes state, and shows a plain error if switching fails', async () => {
+    const pilotPro = {
+      planId: 'pilot_pro_private',
+      displayName: 'Pilot Pro',
+      priceKind: 'recurring',
+      unitAmountCents: 2000,
+      billingInterval: 'month',
+      products: ['hosted_pilot'],
+      includedCreditsMicroUsd: 0,
+      allowPaygOverage: true,
+      checkoutEnabled: true,
+    };
+    const pilotDiscounted = {
+      ...pilotPro,
+      planId: 'pilot_pro_discounted',
+      displayName: 'Pilot Pro (Shared)',
+      unitAmountCents: 1000,
+    };
+    const snap: ProviderBillingSnapshot = {
+      ...UPGRADEABLE_SNAPSHOT,
+      plan: pilotPro,
+      subscription: {
+        id: 'sub_1',
+        planId: 'pilot_pro_private',
+        rail: 'stripe',
+        status: 'active',
+        currentPeriodEndMs: Date.UTC(2027, 0, 15),
+        cancelAtPeriodEnd: false,
+        products: ['hosted_pilot'],
+        planDisplayName: 'Pilot Pro',
+      },
+      canChangeSubscription: true,
+      availablePlans: [pilotPro, pilotDiscounted],
+    };
+
+    backendMock.mockImplementation((method: string) => {
+      if (method === 'provider_billing') {
+        return Promise.resolve({ accounts: ['hosted'], billing: [snap] });
+      }
+      if (method === 'provider_billing_change_subscription') {
+        return Promise.reject(
+          new Error('That plan does not cover all products on your current subscription.'),
+        );
+      }
+      return Promise.resolve({});
+    });
+
+    function Harness() {
+      const b = useAccountBilling('hosted');
+      return b ? <ProviderBillingCard billing={b} /> : null;
+    }
+
+    render(<Harness />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    backendMock.mockClear();
+
+    const switchBtn = host.querySelector(
+      'button[aria-label="Switch to Pilot Pro (Shared)"]',
+    ) as HTMLButtonElement | null;
+    await act(async () => {
+      switchBtn?.click();
+    });
+    const confirmBtn = host.querySelector(
+      'button[aria-label="Confirm switch to Pilot Pro (Shared)"]',
+    ) as HTMLButtonElement | null;
+    await act(async () => {
+      confirmBtn?.click();
+    });
+
+    expect(backendMock).toHaveBeenCalledWith('provider_billing_change_subscription', {
+      account: 'hosted',
+      signIn: 1,
+      planId: 'pilot_pro_discounted',
+      expectedUnitAmountCents: 1000,
+      expectedBillingInterval: 'month',
+      expectedQuantity: 1,
+    });
+    expect(backendMock).toHaveBeenCalledWith('provider_billing', {});
+    expect(host.querySelector('.billing-plan-name')?.textContent).toBe('Pilot Pro');
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      'That plan does not cover all products on your current subscription.',
+    );
+  });
+
+  it('discloses immediate invoicing on yearly-to-monthly billing-period changes even at a lower recurring amount', async () => {
+    const annualPlan = {
+      planId: 'pilot_pro_annual',
+      displayName: 'Pilot Pro Annual',
+      priceKind: 'recurring',
+      unitAmountCents: 24000,
+      billingInterval: 'year',
+      products: ['hosted_pilot'],
+      includedCreditsMicroUsd: 0,
+      allowPaygOverage: true,
+      checkoutEnabled: true,
+    };
+    const monthlyPlan = {
+      ...annualPlan,
+      planId: 'pilot_pro_monthly',
+      displayName: 'Pilot Pro Monthly',
+      unitAmountCents: 1000,
+      billingInterval: 'month',
+    };
+    const annualSnap: ProviderBillingSnapshot = {
+      ...UPGRADEABLE_SNAPSHOT,
+      plan: annualPlan,
+      subscription: {
+        id: 'sub_annual',
+        planId: 'pilot_pro_annual',
+        rail: 'stripe',
+        status: 'active',
+        currentPeriodEndMs: Date.UTC(2027, 11, 15),
+        cancelAtPeriodEnd: false,
+        products: ['hosted_pilot'],
+        planDisplayName: 'Pilot Pro Annual',
+      },
+      canChangeSubscription: true,
+      availablePlans: [annualPlan, monthlyPlan],
+    };
+
+    render(<ProviderBillingCard billing={annualSnap} />);
+    const switchBtn = host.querySelector(
+      'button[aria-label="Switch to Pilot Pro Monthly"]',
+    ) as HTMLButtonElement | null;
+    expect(switchBtn).toBeTruthy();
+    await act(async () => {
+      switchBtn?.click();
+    });
+    expect(host.textContent).toContain(
+      'Switch from Pilot Pro Annual to Pilot Pro Monthly ($10/month) now? Changes take effect immediately: a lower price on the same billing period is credited to your next invoice, while upgrades and billing-period changes are invoiced now on your saved payment method.',
+    );
   });
 });

@@ -20,7 +20,8 @@ struct RootView: View {
             }
         }
         .font(Theme.Typeface.body)
-        .preferredColorScheme(appearance.colorScheme)
+        // The welcome and pairing pages are navy in either appearance, under a light status bar.
+        .preferredColorScheme(model.connects ? appearance.colorScheme : .dark)
         .alert(
             model.offeredLink?.confirmationTitle ?? "Pair with this River Pilot?",
             isPresented: Binding(get: { model.offeredLink != nil }, set: { if !$0 { model.offeredLink = nil } }),

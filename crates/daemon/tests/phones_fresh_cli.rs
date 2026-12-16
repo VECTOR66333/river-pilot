@@ -207,7 +207,7 @@ async fn bare_phones_enable_and_disable_on_a_fresh_install_never_wedge_phones_to
             };
             match outcome {
                 Outcome::Refused(error) => ensure!(
-                    error.contains("Allow phones to connect"),
+                    error.contains("Phones are turned off"),
                     "expected explicit-disable refusal after fresh `phones disable`, got: {error}"
                 ),
                 Outcome::Ok(value) => {

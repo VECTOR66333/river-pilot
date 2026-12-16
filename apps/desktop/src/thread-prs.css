@@ -82,6 +82,148 @@
   margin-right: 4px;
 }
 
+.thread-prs-desc {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--canvas);
+  min-width: 0;
+}
+
+.thread-prs-desc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.thread-prs-desc-body {
+  position: relative;
+  min-width: 0;
+  color: var(--text);
+}
+
+.thread-prs-desc-body.markdown {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.thread-prs-desc-body.collapsed {
+  max-height: 2.9em;
+  overflow: hidden;
+}
+
+.thread-prs-desc-body.collapsed.is-overflowing {
+  cursor: pointer;
+}
+
+.thread-prs-desc-body.collapsed.is-overflowing::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.35em;
+  background: linear-gradient(to bottom, transparent, var(--canvas));
+  pointer-events: none;
+}
+
+.thread-prs-desc-inner {
+  min-width: 0;
+}
+
+.thread-prs-desc-body.markdown .thread-prs-desc-inner > :first-child {
+  margin-top: 0;
+}
+
+.thread-prs-desc-body.markdown .thread-prs-desc-inner > :last-child {
+  margin-bottom: 0;
+}
+
+.thread-prs-desc-body.markdown h1 {
+  font-size: 13px;
+  line-height: 1.35;
+  margin: 0.55em 0 0.25em;
+}
+
+.thread-prs-desc-body.markdown h2 {
+  font-size: 12.5px;
+  line-height: 1.35;
+  margin: 0.5em 0 0.25em;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.thread-prs-desc-body.markdown h3,
+.thread-prs-desc-body.markdown h4,
+.thread-prs-desc-body.markdown h5,
+.thread-prs-desc-body.markdown h6 {
+  font-size: 12px;
+  line-height: 1.35;
+  margin: 0.45em 0 0.2em;
+}
+
+.thread-prs-desc-body.markdown p {
+  margin: 0.45em 0;
+}
+
+.thread-prs-desc-body.markdown ul,
+.thread-prs-desc-body.markdown ol {
+  margin: 0.4em 0;
+  padding-left: 1.35em;
+}
+
+.thread-prs-desc-body.markdown li {
+  margin: 0.15em 0;
+}
+
+.thread-prs-desc-body.markdown blockquote {
+  margin: 0.45em 0;
+  padding-left: 10px;
+}
+
+.thread-prs-desc-body.markdown pre {
+  padding: 8px 10px;
+  font-size: 11px;
+  max-width: 100%;
+}
+
+.thread-prs-desc-body.markdown .markdown-code-block,
+.thread-prs-desc-body.markdown .markdown-table-block {
+  margin: 0.5em 0;
+}
+
+.thread-prs-desc-body.markdown hr {
+  margin: 0.6em 0;
+}
+
+.thread-prs-desc-body.markdown a,
+.thread-prs-desc-body.markdown button {
+  cursor: pointer;
+}
+
+.thread-prs-desc-toggle {
+  align-self: flex-start;
+  padding: 1px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.thread-prs-desc-toggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .thread-prs-dl {
   display: grid;
   grid-template-columns: 58px minmax(0, 1fr);
@@ -312,6 +454,7 @@
 .thread-prs-row:focus-visible,
 .thread-prs-mini:focus-visible,
 .thread-prs-refresh:focus-visible,
+.thread-prs-desc-toggle:focus-visible,
 .thread-prs-unavailable-toggle:focus-visible,
 .thread-prs-unavailable-retry:focus-visible {
   outline: 2px solid var(--accent);
@@ -772,6 +915,9 @@
 @container thread-prs-pane (max-width: 280px) {
   .thread-prs-inspector {
     padding: 8px;
+  }
+  .thread-prs-desc {
+    padding: 6px 8px;
   }
   .thread-prs-dl {
     grid-template-columns: 1fr;

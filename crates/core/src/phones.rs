@@ -166,6 +166,11 @@ pub(crate) fn lines() -> Arc<Lines> {
 
 /// The `wss://` path's connected phones, for a test's listener.
 #[cfg(test)]
+pub(crate) fn offers_for_test() -> &'static Offers {
+    &CONTROL.offers
+}
+
+#[cfg(test)]
 pub(crate) fn sockets() -> Arc<Sockets> {
     CONTROL.sockets.clone()
 }
@@ -1395,6 +1400,9 @@ pub fn status(core: &Core) -> Result<Value> {
         "listener": *CONTROL.listener.lock(),
         "notice": notice_path(core).exists().then_some("relays"),
         "duplicateKey": duplicate_key,
+        // This daemon turns phones off by itself once none is paired
+        // (`rest`). A window keeps the switch for one that does not say so.
+        "rests": true,
         "phones": phones(core)?,
     }))
 }
@@ -1451,6 +1459,96 @@ pub(crate) fn unpair(core: &Core, device: &str, generation: &str) -> Result<bool
 pub(crate) fn unpaired(core: &Core, device: &str) {
     hang_up(device, token::REVOKED);
     changed(core);
+    let resting = core.clone();
+    core.runtime().spawn_blocking(move || rest(&resting));
+}
+
+/// Takes `connections.phones` back to unset, its default, where phones are
+/// on with none paired and no code open, so nothing runs for them. Every way
+/// the last phone goes ends here, and so does a window's code.
+///
+/// Checked and written under the lock every settings change takes, which
+/// making a code takes too ([`while_on`]): no code, of any window, opens
+/// between the two. With a code still open, this runs again once none is. A
+/// failure is logged; what asked for this has succeeded.
+fn rest(core: &Core) {
+    let mut open = false;
+    let rested =
+        crate::config::patch_where_sync(core, json!({"connections": {"phones": null}}), |disk| {
+            if crate::config::is_closed(core)
+                || disk.connections.as_ref().and_then(|c| c.phones) != Some(true)
+            {
+                return false;
+            }
+            // An Allow pairs under the store's lock: it is seen as the code
+            // still open, or as the phone it paired.
+            let store = core.state.store.lock();
+            if !store.paired_phones().is_ok_and(|phones| phones.is_empty()) {
+                return false;
+            }
+            open = CONTROL.offers.any_open();
+            if !open {
+                CONTROL.offers.end_expired();
+            }
+            !open
+        });
+    match rested {
+        Ok(true) => info!("no phone is paired: phones are off until one is"),
+        Ok(false) if open => {
+            core.runtime().spawn(rest_once_idle(core.clone()));
+        }
+        Ok(false) => {}
+        Err(error) => warn!(%error, "turning phones off with none paired"),
+    }
+}
+
+/// [`rest`] once the code `offer` has ended, however it does: it paired a
+/// phone, expired, or was closed, also with every window gone. Codes have
+/// no timer of their own, so this asks, as often as the window showing the
+/// code does.
+async fn rest_after(core: Core, offer: String) {
+    rest_when(core, || !CONTROL.offers.is_open(&offer)).await;
+}
+
+/// [`rest`] once no code is open, a linked computer's included.
+async fn rest_once_idle(core: Core) {
+    rest_when(core, || !CONTROL.offers.any_open()).await;
+}
+
+async fn rest_when(core: Core, ended: impl Fn() -> bool) {
+    while !ended() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    if let Err(error) = tokio::task::spawn_blocking(move || rest(&core)).await {
+        warn!(%error, "joining the phones' rest");
+    }
+}
+
+/// Held while a linked computer's request, which turned phones on, makes its
+/// code. Dropped, however the request ends, also given up halfway, it has
+/// phones go off again once no code is open, unless one paired.
+struct RestLater(Core);
+
+impl Drop for RestLater {
+    fn drop(&mut self) {
+        self.0.runtime().spawn(rest_once_idle(self.0.clone()));
+    }
+}
+
+/// Runs `open`, which makes a pairing code, only while phones are on, and
+/// with no settings change in between, so [`rest`] never ends a new code.
+fn while_on<T>(core: &Core, open: impl FnOnce() -> Result<T>) -> Result<T> {
+    crate::config::with_apply_lock(|| {
+        let on = core
+            .state
+            .config
+            .lock()
+            .connections
+            .as_ref()
+            .is_some_and(Connections::phones_enabled);
+        anyhow::ensure!(on, "{PHONES_OFF}");
+        open()
+    })
 }
 
 /// Unpairs every phone and closes every phone on both paths with 4001 and
@@ -1549,7 +1647,24 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                 .context("joining the phones' status")?
         }
         "phone_addresses" => Ok(json!({"addresses": addresses().await})),
-        "phone_pair" => pair(core),
+        "phone_pair" => {
+            let offer = blocking(Box::new(pair)).await?;
+            // A window turns phones on for its code, and off again after it.
+            if params["rest"] == true
+                && let Some(id) = offer["offer"].as_str()
+            {
+                core.runtime()
+                    .spawn(rest_after(core.clone(), id.to_owned()));
+            }
+            Ok(offer)
+        }
+        "phone_rest" => {
+            blocking(Box::new(|core| {
+                rest(core);
+                Ok(json!({}))
+            }))
+            .await
+        }
         "phone_pair_state" => {
             let offer = text("offer", "An offer id")?;
             Ok(json!(CONTROL.offers.state(&offer)))
@@ -1582,6 +1697,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                 if !revoke(core, &device)? {
                     bail!("No phone with id {device} is paired with this River Pilot");
                 }
+                rest(core);
                 Ok(json!({}))
             }))
             .await
@@ -1593,7 +1709,9 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
         }
         "phone_unpair_all" => {
             blocking(Box::new(|core| {
-                Ok(json!({"unpaired": revoke_all(core, token::REVOKED)?}))
+                let unpaired = revoke_all(core, token::REVOKED)?;
+                rest(core);
+                Ok(json!({"unpaired": unpaired}))
             }))
             .await
         }
@@ -1739,7 +1857,7 @@ fn validate_peer_offer(
     }
     anyhow::ensure!(
         phones_setting != Some(false),
-        "Turn on \"Allow phones to connect\" on {name} before direct pairing"
+        "Phones are turned off on {name}: choose Pair a phone there first"
     );
     let via = crate::phone_pairing::clean_text(&caller.name);
     let via = if via.is_empty() { from.into() } else { via };
@@ -1758,8 +1876,10 @@ fn mint_peer_offer(
     let (id, reach) = ready.with_context(|| {
         format!("Phones cannot connect to {name} yet; wait until its connection is ready")
     })?;
-    let offer = offers.open_for_device_if(from, via, key, || {
-        !(core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled)
+    let offer = while_on(core, || {
+        offers.open_for_device_if(from, via, key, || {
+            !(core.state.peers.is_shared() || core.state.config.lock().shared_daemon.enabled)
+        })
     })?;
     let link = link_v2(
         &id,
@@ -1780,7 +1900,8 @@ fn mint_peer_offer(
 
 pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> Result<Value> {
     let (c, f, k) = (core.clone(), from.to_owned(), public_key.to_owned());
-    let name = match tokio::task::spawn_blocking(move || -> Result<Result<Value, String>> {
+    type Made = Result<Value, (String, Option<RestLater>)>;
+    let (name, rest_later) = match tokio::task::spawn_blocking(move || -> Result<Made> {
         let (via, key, name, phones) = validate_peer_offer(&c, &f, &k)?;
         if phones == Some(true)
             && let Some(ready) = crate::phone_endpoint::ready_for_pairing()
@@ -1795,6 +1916,7 @@ pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> 
                 name,
             )?));
         }
+        let mut rest_later = None;
         if phones.is_none() {
             let device = key.device_id();
             let enabled = crate::config::patch_where_sync(
@@ -1816,6 +1938,7 @@ pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> 
                 },
             )?;
             if enabled {
+                rest_later = Some(RestLater(c.clone()));
                 info!(
                     peer = %f,
                     peer_name = %via,
@@ -1825,17 +1948,17 @@ pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> 
                 let (_, _, _, phones_now) = validate_peer_offer(&c, &f, &k)?;
                 anyhow::ensure!(
                     phones_now == Some(true),
-                    "Turn on \"Allow phones to connect\" on {name} before direct pairing"
+                    "Phones are turned off on {name}: choose Pair a phone there first"
                 );
             }
         }
-        Ok(Err(name))
+        Ok(Err((name, rest_later)))
     })
     .await
     .context("phone_pair_offer task ended")??
     {
         Ok(offer) => return Ok(offer),
-        Err(name) => name,
+        Err(waits) => waits,
     };
     let ready =
         crate::phone_endpoint::wait_for_pairing_ready(river_pilot_net::endpoint::STEP_DEADLINE)
@@ -1845,6 +1968,8 @@ pub(crate) async fn pair_for_peer(core: &Core, from: &str, public_key: &str) -> 
             })?;
     let (c, f, k) = (core.clone(), from.to_owned(), public_key.to_owned());
     tokio::task::spawn_blocking(move || {
+        // Kept until the code is open, which then keeps phones on.
+        let _rest_later = rest_later;
         pair_for_peer_with(&c, &CONTROL.offers, Some(ready), &f, &k)
     })
     .await
@@ -1861,21 +1986,22 @@ pub(crate) fn pair_for_peer_with(
     let (via, key, name, phones_setting) = validate_peer_offer(core, from, public_key)?;
     anyhow::ensure!(
         phones_setting == Some(true),
-        "Turn on \"Allow phones to connect\" on {name} before direct pairing"
+        "Phones are turned off on {name}: choose Pair a phone there first"
     );
     mint_peer_offer(core, offers, ready, from, via, key, name)
 }
+
+/// Why no code is made now.
+const PHONES_OFF: &str = "Phones are turned off or not ready yet: run `river-pilot-daemon phones enable`, and wait until phones can connect";
 
 /// Opens a pairing code and the link a phone scans, with its QR code as SVG
 /// for a window and as text for a terminal. Only the Iroh path pairs: the
 /// link is a version 2 one, naming this computer's endpoint id.
 fn pair(core: &Core) -> Result<Value> {
     let Some((id, reach)) = crate::phone_endpoint::ready_for_pairing() else {
-        bail!(
-            "Turn on \"Allow phones to connect\" before pairing a phone, and wait until phones can connect"
-        );
+        bail!("{PHONES_OFF}");
     };
-    let offer = CONTROL.offers.open()?;
+    let offer = while_on(core, || CONTROL.offers.open())?;
     let link = link_v2(
         &id,
         &reach.relays,
@@ -2184,6 +2310,10 @@ async fn reset(core: &Core) -> Result<Value> {
     };
     let unpaired = outcome?;
     changed(core);
+    let resting = core.clone();
+    tokio::task::spawn_blocking(move || rest(&resting))
+        .await
+        .context("joining the phones' rest")?;
     Ok(json!({"unpaired": unpaired}))
 }
 

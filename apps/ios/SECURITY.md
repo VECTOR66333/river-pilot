@@ -26,14 +26,17 @@ path's protocol is in `crates/relay-protocol/src/direct.rs`, which
 
 ## How a phone is admitted
 
-1. **Off by default.** The daemon takes phones only after the user turns on
-   **Allow phones to connect**. Turning it off closes every phone's
-   connection, and ends a pairing waiting for Allow.
-2. **Pairing.** River Pilot's Settings → Phones (or `river-pilot-daemon pair`) shows a QR
+1. **Off by default.** The daemon takes phones only after the user chooses
+   **Pair a phone**, and stops once none is paired. `river-pilot-daemon phones
+   disable` closes every phone's connection, and ends a pairing waiting for Allow.
+2. **Pairing.** River Pilot's phone button or Settings → Phones (or `river-pilot-daemon pair`) shows a QR
    code for a `river-pilot://pair?v=2…` link. The link carries the daemon's
    endpoint id, a one-time code of 32 random bytes, the daemon's id and
-   name, and relay and address hints for the first dial only. The Camera app
-   opens the link in River Pilot, or the user pastes it. A link another app opens
+   name, and relay and address hints for the first dial only. The user
+   scans the code in River Pilot or pastes the link, either of which pairs at
+   once, or scans it with the Camera app, which opens the link in River Pilot.
+   The app's own scanner reads camera frames on the phone, keeps none, and
+   runs only while the scan step shows. A link another app opens
    (from a web page, say) pairs only after the user confirms a dialog naming
    the River Pilot and the start of its endpoint id. The app still takes a
    `v=1` link, a `wss://` address with its certificate pin, from a River Pilot
@@ -84,7 +87,7 @@ path's protocol is in `crates/relay-protocol/src/direct.rs`, which
    needs a valid signature from a key the daemon holds as paired now: it
    never sends or reuses the code, and a revoked phone's key is refused with
    4001, which shows the code's refusal and pairs nothing.
-8. **Revocation.** Settings → Phones lists paired phones; Revoke deletes the
+8. **Revocation.** Settings → Phones lists paired phones; Disconnect deletes the
    phone's row and closes its connections, on both paths, at once. **Forget**
    on a paired computer in **Settings → Computers** asks that daemon to remove
    this phone (`unpair`) and then forgets only that computer's pairing,
@@ -97,7 +100,7 @@ path's protocol is in `crates/relay-protocol/src/direct.rs`, which
    events, never for a timer. A new pairing with the same River Pilot drops its
    mark first, since that late `unpair` would remove the new pairing, which
    shares the device key. So the computer's list never keeps a phone that is
-   gone. "Unpair every phone" on the desktop closes every phone the same way;
+   gone. "Disconnect every phone" on the desktop closes every phone the same way;
    no key changes. "Reset connection key" makes a new endpoint key and unpairs
    every phone: they hear 4001 with the reason `reset`, forget that pairing and
    say "River Pilot on Ada's Mac reset its connection key. Pair again."
@@ -160,7 +163,7 @@ A phone paired before Iroh moves by itself, and nobody pairs again:
 - **A stolen transport key** (a jailbroken phone, a forensic copy) gets at
   most a few unwelcomed slots and no access: every connection also needs a
   signature from that phone's Secure Enclave.
-- **A stolen, unlocked phone** is still the user. Revoke it in Settings →
+- **A stolen, unlocked phone** is still the user. Disconnect it in Settings →
   Phones. Nothing in the app asks for Face ID.
 - **Turning phones off** closes every phone with 4004. The app suspends only
   that computer's slot and stops retrying it, also on network changes, until

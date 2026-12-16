@@ -16,7 +16,7 @@ use crate::{credentials::Operation, machine::Machine, workflow::gh_on};
 /// Every field River Pilot reads from a pull request. `reviewThreads` pages by 10
 /// because GitHub charges one request per thread for its nested comments,
 /// which keeps a batch of six PRs within one point.
-const PR_FIELDS: &str = "fragment pr on PullRequest{id url title number state isDraft headRefName headRefOid baseRefName reviewDecision mergeable mergeStateStatus isMergeQueueEnabled mergedAt closedAt commits(last:1) @include(if:$includeChecks){nodes{commit{statusCheckRollup{contexts(first:100,after:$checksAfter){pageInfo{hasNextPage endCursor} nodes{__typename ... on StatusContext{context state targetUrl createdAt description} ... on CheckRun{name checkSuite{workflowRun{workflow{name}}} status conclusion startedAt completedAt detailsUrl}}}}}}} autoMergeRequest{enabledAt enabledBy{login} mergeMethod} mergeQueueEntry{state position enqueuedAt} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on RemovedFromMergeQueueEvent{reason createdAt}}} reviews(last:50){nodes{author{login} state submittedAt commit{oid}}} comments(first:100,after:$commentsAfter) @include(if:$includeComments){pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt lastEditedAt url}} reviewThreads(first:10,after:$after) @include(if:$includeThreads){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated path line comments(last:50){nodes{author{login} body createdAt lastEditedAt url}}}}}";
+const PR_FIELDS: &str = "fragment pr on PullRequest{id url title body number state isDraft headRefName headRefOid baseRefName reviewDecision mergeable mergeStateStatus isMergeQueueEnabled mergedAt closedAt commits(last:1) @include(if:$includeChecks){nodes{commit{statusCheckRollup{contexts(first:100,after:$checksAfter){pageInfo{hasNextPage endCursor} nodes{__typename ... on StatusContext{context state targetUrl createdAt description} ... on CheckRun{name checkSuite{workflowRun{workflow{name}}} status conclusion startedAt completedAt detailsUrl}}}}}}} autoMergeRequest{enabledAt enabledBy{login} mergeMethod} mergeQueueEntry{state position enqueuedAt} timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on RemovedFromMergeQueueEvent{reason createdAt}}} reviews(last:50){nodes{author{login} state submittedAt commit{oid}}} comments(first:100,after:$commentsAfter) @include(if:$includeComments){pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt lastEditedAt url}} reviewThreads(first:10,after:$after) @include(if:$includeThreads){pageInfo{hasNextPage endCursor} nodes{isResolved isOutdated path line comments(last:50){nodes{author{login} body createdAt lastEditedAt url}}}}}";
 
 const PR_VARIABLES: &str = "$after:String,$commentsAfter:String,$checksAfter:String,$includeThreads:Boolean!,$includeComments:Boolean!,$includeChecks:Boolean!";
 
@@ -296,6 +296,9 @@ pub struct Snapshot {
     pub node_id: String,
     pub number: u64,
     pub title: String,
+    /// Pull request description in GitHub Markdown; absent from responses predating body fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     pub state: String,
     pub draft: bool,
     pub head_branch: String,
@@ -875,6 +878,7 @@ pub fn from_responses(
         node_id: text(&view["id"]),
         number,
         title: text(&view["title"]),
+        body: view.get("body").and_then(Value::as_str).map(clip_body),
         merge_queue: MergeQueue::parse(&state, first),
         merge_queue_enabled: view["isMergeQueueEnabled"].as_bool().unwrap_or(false),
         auto_merge: AutoMerge::parse(first),
@@ -939,10 +943,23 @@ pub fn from_responses(
     }
 }
 
-/// A PR row as a window shows it: `checkDetails` keeps only failing and
-/// pending checks on open PRs (and none on closed or merged PRs), the ones
-/// a window lists; `checks` summarizes the rest.
-pub fn lean(mut pr: Value) -> Value {
+/// Upper bound on a persisted PR description body (matches GitHub's 64 KiB limit
+/// while bounding pathological payloads in SQLite and sync batches).
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
+fn clip_body(raw: &str) -> String {
+    if raw.len() <= MAX_BODY_BYTES {
+        return raw.to_owned();
+    }
+    let ellipsis = "…";
+    let end = raw.floor_char_boundary(MAX_BODY_BYTES.saturating_sub(ellipsis.len()));
+    format!("{}{ellipsis}", &raw[..end])
+}
+
+/// A PR row with `checkDetails` trimmed to failing and pending checks on open
+/// PRs (and none on closed or merged PRs), keeping `body` for the PRs tab
+/// inspector and preview cache.
+pub fn lean_with_body(mut pr: Value) -> Value {
     let open = pr.get("state").and_then(Value::as_str) == Some("OPEN");
     if let Some(checks) = pr.get_mut("checkDetails").and_then(Value::as_array_mut) {
         if open {
@@ -950,6 +967,17 @@ pub fn lean(mut pr: Value) -> Value {
         } else {
             checks.clear();
         }
+    }
+    pr
+}
+
+/// A PR row as compact summary surfaces show it (`pr_index`, `header_details`,
+/// `needs_human`, `status_board`, `read_thread`): trims `checkDetails` via
+/// [`lean_with_body`] and omits `body` so index pages and headers stay small.
+pub fn lean(pr: Value) -> Value {
+    let mut pr = lean_with_body(pr);
+    if let Some(object) = pr.as_object_mut() {
+        object.remove("body");
     }
     pr
 }
@@ -1037,7 +1065,7 @@ impl Snapshot {
 
     /// The row persisted in the `prs` table.
     pub fn record(&self) -> Value {
-        json!({
+        let mut row = json!({
             "id": self.url,
             "url": self.url,
             "number": self.number,
@@ -1058,7 +1086,13 @@ impl Snapshot {
             "checks": self.checks_word(),
             "checkDetails": self.checks,
             "unresolvedReviews": self.threads.iter().filter(|thread| !thread.resolved).count(),
-        })
+        });
+        if let Some(body) = &self.body
+            && let Some(object) = row.as_object_mut()
+        {
+            object.insert("body".to_owned(), Value::String(body.clone()));
+        }
+        row
     }
 
     /// The automated review comment's finished verdict: what it decided, on

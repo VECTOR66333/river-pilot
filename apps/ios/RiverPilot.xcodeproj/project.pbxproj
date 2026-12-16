@@ -346,6 +346,7 @@
 				INFOPLIST_FILE = "RiverPilot-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "River Pilot";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSCameraUsageDescription = "River Pilot scans the pairing code your computer shows. The picture stays on this phone.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "River Pilot connects to your computer on your Wi-Fi or VPN, at the address you paired with.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
@@ -374,6 +375,7 @@
 				INFOPLIST_FILE = "RiverPilot-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "River Pilot";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_NSCameraUsageDescription = "River Pilot scans the pairing code your computer shows. The picture stays on this phone.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "River Pilot connects to your computer on your Wi-Fi or VPN, at the address you paired with.";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;

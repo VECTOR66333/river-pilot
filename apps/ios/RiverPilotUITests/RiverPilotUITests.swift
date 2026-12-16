@@ -946,6 +946,54 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertFalse(app.buttons["chief-card"].exists)
     }
 
+    /// Docs lists its documents before it has read any, reads each one its
+    /// grid shows once, and opens the one tapped.
+    @MainActor
+    func testDocsShowsAPageForEachDocumentAndOpensIt() throws {
+        try post("hold/plan")
+        let tab = app.buttons["tab-docs"].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let plan = app.buttons["plan-plan-steps"].firstMatch
+        XCTAssertTrue(plan.waitForExistence(timeout: 10), "the plan shows while its page is read")
+        XCTAssertTrue(plan.label.hasPrefix("Fix the loss spike, Fix loss spike, 1 of 3"), plan.label)
+        _ = try waitForCall("plan") { ($0["args"] as? [String: Any])?["id"] as? String == "plan-steps" }
+        add(named: "docs-plans-reading")
+        try post("release")
+        sleep(1)
+        add(named: "docs-plans")
+
+        app.buttons["Briefs"].firstMatch.tap()
+        let brief = app.buttons["brief-brief-text"].firstMatch
+        XCTAssertTrue(brief.waitForExistence(timeout: 5))
+        XCTAssertTrue(brief.label.hasPrefix("Why the loss spiked, Fix loss spike"), brief.label)
+        _ = try waitForCall("read_brief") { ($0["args"] as? [String: Any])?["id"] as? String == "brief-text" }
+        sleep(1)
+        add(named: "docs-briefs")
+
+        // A page already read shows again without being asked for.
+        app.buttons["Plans"].firstMatch.tap()
+        XCTAssertTrue(plan.waitForExistence(timeout: 5))
+        sleep(1)
+        XCTAssertEqual(try calls().filter { $0["call"] as? String == "plan" }.count, 1)
+        plan.tap()
+        // The host holds answers to `plan` until each is released.
+        let deadline = Date().addingTimeInterval(10)
+        while try calls().filter({ $0["call"] as? String == "plan" }).count < 2, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        try post("release")
+        XCTAssertTrue(app.staticTexts["Lower the warmup"].firstMatch.waitForExistence(timeout: 10), "the plan opens")
+    }
+
+    @MainActor
+    private func add(named name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     @MainActor
     func testLiveEventsUpdateTheList() throws {
         XCTAssertTrue(app.buttons["thread-\(Self.ship)"].firstMatch.waitForExistence(timeout: 10))
@@ -1153,7 +1201,10 @@ struct FakeHostPairing {
         // The app draws its own tab bar; the system's stays hidden.
         let tabs = app.buttons["tab-threads"].firstMatch
         let deadline = Date().addingTimeInterval(60)
+        // The welcome, step 1, and, where the simulator has a camera, the scanner stand before the link.
+        let onward = ["pairing-start", "pairing-next", "pairing-use-link"].map { app.buttons[$0].firstMatch }
         while !field.exists, !tabs.exists, Date() < deadline {
+            if let button = onward.first(where: { $0.exists && $0.isHittable }) { button.tap() }
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
         }
         guard field.exists, !tabs.exists else {

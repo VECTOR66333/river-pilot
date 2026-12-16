@@ -636,6 +636,8 @@ export interface PullRequest {
   via?: string;
   url: string;
   title: string;
+  /** PR description in GitHub Markdown; absent when returned by an older daemon. */
+  body?: string;
   number: number;
   state: string;
   isDraft: boolean;
@@ -1116,6 +1118,8 @@ export interface BillingSubscriptionView {
   status: string;
   currentPeriodEndMs?: number | null;
   cancelAtPeriodEnd: boolean;
+  products?: string[];
+  planDisplayName?: string | null;
 }
 export interface BillingCreditSummary {
   balanceMicroUsd: number;
@@ -1133,6 +1137,7 @@ export interface ProviderBillingSnapshot {
   credits: BillingCreditSummary;
   availablePlans?: BillingPlanView[];
   canCheckoutSubscription: boolean;
+  canChangeSubscription?: boolean;
   canCheckoutTopup: boolean;
   canOpenPortal: boolean;
 }
@@ -1386,6 +1391,8 @@ export interface ProviderPreset {
    * preset has none, nor does an older host's that predates its logo.
    */
   icon?: string;
+  /** Where its owner offers River Pilot's iPhone app. */
+  iosAppUrl?: string;
   /** Data sharing endpoint declared by a sign-in preset, when supported. */
   sharing?: { url: string };
   /** Usage limits endpoint declared by a sign-in preset, when supported. */
@@ -1397,6 +1404,7 @@ export interface ProviderPreset {
     accountUrl: string;
     plansUrl?: string;
     checkoutSubscriptionUrl?: string;
+    changeSubscriptionUrl?: string;
     checkoutTopupUrl?: string;
     portalUrl?: string;
     product?: string;
@@ -1733,6 +1741,11 @@ export interface PhoneStatus {
   notice?: 'relays' | null;
   /** Another endpoint with this computer's key is on the relay. */
   duplicateKey?: boolean;
+  /**
+   * The daemon turns phones off by itself once none is paired. One from
+   * before that leaves it out, and the user needs the switch.
+   */
+  rests?: boolean;
   phones: PairedPhone[];
 }
 

@@ -377,6 +377,7 @@ import { showToast, Toast } from './Toast';
 import { Settings } from './Settings';
 import type { SettingTarget } from './settingsIndex';
 import { AppliedThemeMode } from './AppliedThemeMode';
+import { PhonesButton } from './PhonesButton';
 import { CustomMenuBar } from './CustomMenuBar';
 import { WindowControls, useWindowMaximized } from './WindowControls';
 import { WindowResizeEdges } from './WindowResizeEdges';
@@ -2824,7 +2825,7 @@ export function App() {
     [createQuick],
   );
   const [startingChief, setStartingChief] = useState(false);
-  // Shown once: where the Chief of Staff is, or that one can be set up.
+  // Shown once, and never to a user who has had a Chief of Staff: that one can be set up.
   const [chiefHint, setChiefHint] = useState(() => localStorage.getItem(CHIEF_HINT_KEY) !== 'seen');
   // In state, not a ref: the hint places itself once the icon is in the page.
   const [chiefMark, setChiefMark] = useState<HTMLDivElement | null>(null);
@@ -2832,6 +2833,14 @@ export function App() {
     localStorage.setItem(CHIEF_HINT_KEY, 'seen');
     setChiefHint(false);
   }, []);
+  // A retired one counts: its user knows what it is.
+  const hadChief = state.threads.some((each) => each.delegate);
+  if (hadChief && chiefHint) setChiefHint(false);
+  useEffect(() => {
+    if (hadChief) localStorage.setItem(CHIEF_HINT_KEY, 'seen');
+  }, [hadChief]);
+  // Not before the threads are read: until then nothing says there is none.
+  const offerChief = chiefHint && loaded;
   // What waits on the user that they have looked at: by id, kept across launches. The Chief of
   // Staff's icon marks anything else, so a dot means something new, whatever its priority.
   const [seenNeeds, setSeenNeeds] = useState(readSeenNeeds);
@@ -5394,6 +5403,17 @@ export function App() {
           {/* The focused thread's find and menu buttons. */}
           <div className="workspace-chat-actions title-thread-actions" ref={setWorkspaceActions} />
           <AppliedThemeMode fail={fail} />
+          {/* Not during setup, nor in a window on someone else's daemon, nor for one from before Iroh. */}
+          {initialized && !settingUp && !sharedClient && config.connections !== undefined && (
+            <PhonesButton
+              connections={config.connections}
+              moving={config.phonesMoving ?? undefined}
+              movingOn={config.phones?.enabled}
+              iosApp={presets?.find((preset) => preset.iosAppUrl)}
+              openSettings={menuOpenSettings}
+              fail={fail}
+            />
+          )}
           {mirror && hiddenInbox}
           {mirror ? listButton('right') : paneButton('right')}
           {customHeader && (
@@ -5426,7 +5446,7 @@ export function App() {
               {/* The thread that acts for the user, one click away; or the way to start one. Its row is in the list. */}
               {initialized && !workspaceRequired && (
                 <div
-                  className={`chief-icon${chief && chief.id === thread?.id && !activity ? ' selected' : ''}${chiefHint ? ' hinted' : ''}`}
+                  className={`chief-icon${chief && chief.id === thread?.id && !activity ? ' selected' : ''}${offerChief ? ' hinted' : ''}`}
                   ref={setChiefMark}
                 >
                   <button
@@ -5455,20 +5475,16 @@ export function App() {
                     {chief && unseenNeeds && <span className="chief-new" />}
                   </button>
                   {/* Not during setup: one thing at a time. */}
-                  {chiefHint &&
+                  {offerChief &&
                     leftVisible &&
                     !workspaceRequired &&
                     !(welcome && !welcome.dismissed) && (
                       <ChiefHint anchor={chiefMark}>
                         <DelegateMark size={28} className="chief-hint-mark" />
                         <span className="chief-hint-text">
-                          <strong>
-                            {chief ? 'Your Chief of Staff is here' : 'Set up a Chief of Staff'}
-                          </strong>
+                          <strong>Set up a Chief of Staff</strong>
                           <span>
-                            {chief
-                              ? 'It runs your threads and brings you what needs a decision.'
-                              : 'It acts for you across your threads and asks only what needs you.'}
+                            It acts for you across your threads and asks only what needs you.
                           </span>
                         </span>
                         {label(config, 'open_chief') && (
@@ -5477,25 +5493,19 @@ export function App() {
                           </kbd>
                         )}
                         <span className="chief-hint-actions">
-                          {!chief && (
-                            <button
-                              type="button"
-                              className="primary"
-                              disabled={startingChief}
-                              onClick={() => {
-                                dismissChiefHint();
-                                openChief();
-                              }}
-                            >
-                              Set up
-                            </button>
-                          )}
                           <button
                             type="button"
-                            className={chief ? 'primary' : undefined}
-                            onClick={dismissChiefHint}
+                            className="primary"
+                            disabled={startingChief}
+                            onClick={() => {
+                              dismissChiefHint();
+                              openChief();
+                            }}
                           >
-                            {chief ? 'Got it' : 'Not now'}
+                            Set up
+                          </button>
+                          <button type="button" onClick={dismissChiefHint}>
+                            Not now
                           </button>
                         </span>
                       </ChiefHint>

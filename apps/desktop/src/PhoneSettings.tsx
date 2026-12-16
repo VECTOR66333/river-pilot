@@ -15,6 +15,7 @@ import {
   relayHost,
   sameUrl,
 } from './phoneText';
+import { allowPhones, switchPhones } from './phonesSwitch';
 import { SettingsMore } from './settingsSearch';
 import type {
   ConnectionsConfig,
@@ -206,6 +207,77 @@ function words(error: unknown) {
 export const MIGRATION_NOTICE =
   'Phones now connect with Iroh, and can reach this computer from anywhere through n0.computer’s public relays. The relays see addresses and timing, never content.';
 
+/** Phones are paired, but an earlier build or the command line turned them off. */
+export function leftOff(shown: ConnectionsConfig, status: PhoneStatus | undefined) {
+  return !shown.phones && !!status?.phones.length;
+}
+
+/** The way back for phones left off: they connect again by themselves. */
+export function TurnBackOn() {
+  const [refused, setRefused] = useState('');
+  const [asking, setAsking] = useState(false);
+  return (
+    <div className="phone-left-off">
+      <p className="phone-warning">Your paired phones are turned off.</p>
+      <button
+        type="button"
+        disabled={asking}
+        onClick={() => {
+          setRefused('');
+          setAsking(true);
+          void allowPhones()
+            .catch((error: unknown) => setRefused(words(error) || 'the daemon refused it'))
+            .finally(() => setAsking(false));
+        }}
+      >
+        {asking ? 'Reconnecting…' : 'Reconnect them'}
+      </button>
+      {refused && (
+        <p className="phone-warning" role="alert">
+          Couldn’t save that change: {refused}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** The daemon is from before it could turn phones off by itself, so the user has the switch. */
+export function keepsSwitch(status: PhoneStatus | undefined) {
+  return !!status && !status.rests;
+}
+
+/** That switch. */
+export function AllowPhones({ on }: { on: boolean }) {
+  const [refused, setRefused] = useState('');
+  // What was asked for, until the daemon answers.
+  const [asked, setAsked] = useState<boolean>();
+  return (
+    <>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={asked ?? on}
+          disabled={asked !== undefined}
+          onChange={(event) => {
+            const next = event.target.checked;
+            setRefused('');
+            setAsked(next);
+            void switchPhones(next)
+              .catch((error: unknown) => setRefused(words(error) || 'the daemon refused it'))
+              .finally(() => setAsked(undefined));
+          }}
+        />
+        <span>Allow phones to connect</span>
+      </label>
+      {refused && (
+        <p className="phone-warning" role="alert">
+          Couldn’t save that change: {refused}
+        </p>
+      )}
+    </>
+  );
+}
+
 function PhoneControls({
   shown,
   moved,
@@ -224,7 +296,9 @@ function PhoneControls({
     setRefused('');
     save(key, value, (error) => setRefused(words(error) || 'the daemon refused it'));
   };
-  const allow = useRef<HTMLInputElement>(null);
+  const line = useRef<HTMLParagraphElement>(null);
+  const manual = keepsSwitch(status);
+  const left = !manual && leftOff(shown, status);
   const [resetting, setResetting] = useState(false);
   // The notice, once dismissed here, goes at once; the daemon's marker
   // follows.
@@ -259,30 +333,21 @@ function PhoneControls({
           </button>
         </div>
       )}
-      <label className="check" data-search="connections.phones">
-        <input
-          ref={allow}
-          type="checkbox"
-          checked={shown.phones}
-          onChange={(e) => set('phones', e.target.checked)}
-        />
-        <span>Allow phones to connect</span>
-      </label>
+      {manual && <AllowPhones on={shown.phones} />}
       <p className="muted">
         Phones reach this computer over Iroh, encrypted end to end between keys only the two devices
         hold: directly when they can, otherwise through a relay. Each phone pairs once by scanning a
         code, and you allow it here.
+        {!manual && ' Nothing runs for phones until you pair one, or once none is paired.'}
       </p>
-      {shown.phones && (
-        <Relays
-          relays={shown.relays}
-          set={(relays) => {
-            if (notice) forget();
-            set('relays', relays);
-          }}
-        />
-      )}
-      <p className="muted" role="status">
+      <Relays
+        relays={shown.relays}
+        set={(relays) => {
+          if (notice) forget();
+          set('relays', relays);
+        }}
+      />
+      <p className="muted" role="status" data-search="connections.phones" tabIndex={-1} ref={line}>
         {describe(shown, status, saved)}
       </p>
       {refused && (
@@ -309,7 +374,14 @@ function PhoneControls({
         </div>
       )}
       <OlderPath listener={listener} />
-      <PairPhone ready={ready} fallback={allow} fail={fail} />
+      {left && <TurnBackOn />}
+      <PairPhone
+        ready={ready}
+        off={!manual && !shown.phones}
+        rests={!manual}
+        fallback={line}
+        fail={fail}
+      />
       <PhoneList phones={status?.phones} />
       <SettingsMore summary="Advanced" settings>
         <Lookup shown={shown} set={set} />
@@ -354,8 +426,8 @@ function PhoneControls({
             Phones that aren’t connected now see this computer as offline until they pair again.
           </p>
           <p>
-            You never need this for a lost or stolen phone: revoke that phone instead. Nothing else
-            changes, and your other phones stay connected.
+            You never need this for a lost or stolen phone: disconnect that phone instead. Nothing
+            else changes, and your other phones stay connected.
           </p>
           <p>{DIRECT_PAIR_NOTE_ALL}</p>
         </PhoneConfirm>

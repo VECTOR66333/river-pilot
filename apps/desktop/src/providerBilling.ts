@@ -55,6 +55,38 @@ export function eligibleUpgradePlans(billing: ProviderBillingSnapshot): BillingP
   );
 }
 
+/**
+ * Paid recurring plans eligible for an in-place Stripe subscription switch.
+ * Returns empty unless an active/trialing, non-canceling Stripe subscription
+ * exists, switching is enabled and not frozen, and at least one other eligible
+ * recurring plan with a known price and interval covers every product on the
+ * current subscription.
+ */
+export function eligibleSwitchPlans(billing: ProviderBillingSnapshot): BillingPlanView[] {
+  if (
+    !billing.checkoutEnabled ||
+    !billing.canChangeSubscription ||
+    billing.credits.overagePaused
+  ) {
+    return [];
+  }
+  const sub = billing.subscription;
+  if (!sub || sub.rail !== 'stripe' || sub.cancelAtPeriodEnd) return [];
+  if (sub.status !== 'active' && sub.status !== 'trialing') return [];
+  const currentProducts = sub.products ?? [];
+  if (currentProducts.length === 0) return [];
+  return (billing.availablePlans ?? []).filter(
+    (p) =>
+      p.checkoutEnabled &&
+      p.priceKind === 'recurring' &&
+      typeof p.unitAmountCents === 'number' &&
+      p.unitAmountCents > 0 &&
+      Boolean(p.billingInterval?.trim()) &&
+      p.planId !== sub.planId &&
+      currentProducts.every((prod) => (p.products ?? []).includes(prod)),
+  );
+}
+
 /** Whether the billing portal button should be offered for `billing`. */
 export function canManageBillingPortal(billing: ProviderBillingSnapshot): boolean {
   if (!billing.checkoutEnabled || !billing.canOpenPortal) return false;
@@ -121,6 +153,10 @@ function sanitizeSnapshot(raw: unknown): ProviderBillingSnapshot | null {
           status: str(s.status)!,
           currentPeriodEndMs: subEnd && subEnd > 0 ? subEnd : null,
           cancelAtPeriodEnd: Boolean(s.cancelAtPeriodEnd),
+          products: Array.isArray(s.products)
+            ? s.products.map(str).filter((p): p is string => !!p)
+            : [],
+          planDisplayName: str(s.planDisplayName),
         }
       : null;
   return {
@@ -140,6 +176,7 @@ function sanitizeSnapshot(raw: unknown): ProviderBillingSnapshot | null {
       ? c.availablePlans.map(sanitizePlan).filter((p): p is BillingPlanView => !!p)
       : [],
     canCheckoutSubscription: Boolean(c.canCheckoutSubscription),
+    canChangeSubscription: Boolean(c.canChangeSubscription),
     canCheckoutTopup: Boolean(c.canCheckoutTopup),
     canOpenPortal: Boolean(c.canOpenPortal),
   };
@@ -258,6 +295,22 @@ async function checkedRedirect(
 
 export const checkoutProviderSubscription = (account: string, signIn: number, planId: string) =>
   checkedRedirect('provider_billing_checkout_subscription', { account, signIn, planId });
+export const changeProviderSubscription = (
+  account: string,
+  signIn: number,
+  planId: string,
+  expectedUnitAmountCents: number,
+  expectedBillingInterval: string,
+  expectedQuantity: number,
+) =>
+  backend<BillingSubscriptionView>('provider_billing_change_subscription', {
+    account,
+    signIn,
+    planId,
+    expectedUnitAmountCents,
+    expectedBillingInterval,
+    expectedQuantity,
+  });
 export const checkoutProviderBillingTopup = (
   account: string,
   signIn: number,

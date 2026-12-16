@@ -19,7 +19,8 @@ const CARET = 12.8;
 
 /**
  * The one-time hint under the Chief of Staff's mark. It is drawn over the
- * window, not inside the sidebar, so the sidebar's edge never cuts it off.
+ * panes, not inside the sidebar, so the sidebar's edge never cuts it off, and
+ * under every dialog.
  */
 export function ChiefHint({
   anchor,

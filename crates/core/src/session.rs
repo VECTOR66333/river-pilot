@@ -616,6 +616,7 @@ impl Request {
                         | "provider_limits"
                         | "provider_billing"
                         | "provider_billing_checkout_subscription"
+                        | "provider_billing_change_subscription"
                         | "provider_billing_checkout_topup"
                         | "provider_billing_portal"
                         | "provider_wallets"
@@ -2918,6 +2919,7 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "provider_sharing_set"
                     | "provider_billing"
                     | "provider_billing_checkout_subscription"
+                    | "provider_billing_change_subscription"
                     | "provider_billing_checkout_topup"
                     | "provider_billing_portal"
                     | "provider_wallets"
@@ -5527,6 +5529,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("provider_limits", Replay::Unsafe),
     ("provider_billing", Replay::Unsafe),
     ("provider_billing_checkout_subscription", Replay::Unsafe),
+    ("provider_billing_change_subscription", Replay::Unsafe),
     ("provider_billing_checkout_topup", Replay::Unsafe),
     ("provider_billing_portal", Replay::Unsafe),
     ("provider_wallets", Replay::Unsafe),
@@ -5602,6 +5605,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("phone_pair", Replay::Unsafe),
     ("phone_pair_state", Replay::Unsafe),
     ("phone_pair_cancel", Replay::Unsafe),
+    ("phone_rest", Replay::Unsafe),
     ("phone_revoke", Replay::Unsafe),
     ("phone_reset", Replay::Unsafe),
     ("phone_allow", Replay::Unsafe),
@@ -5663,6 +5667,17 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     (
         "provider_billing_checkout_subscription",
         &["account", "signIn", "planId"],
+    ),
+    (
+        "provider_billing_change_subscription",
+        &[
+            "account",
+            "signIn",
+            "planId",
+            "expectedUnitAmountCents",
+            "expectedBillingInterval",
+            "expectedQuantity",
+        ],
     ),
     (
         "provider_billing_checkout_topup",
@@ -5856,6 +5871,7 @@ fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
                 method,
                 "provider_billing"
                     | "provider_billing_checkout_subscription"
+                    | "provider_billing_change_subscription"
                     | "provider_billing_checkout_topup"
                     | "provider_billing_portal"
             ) {
@@ -6298,6 +6314,24 @@ async fn backend_method(
             )
             .await?
         )),
+        "provider_billing_change_subscription" => Ok(json!(
+            crate::provider_billing::change_subscription(
+                core,
+                account(&params)?,
+                params["signIn"].as_u64().context("takes signIn")?,
+                params["planId"].as_str().context("takes planId")?,
+                params["expectedUnitAmountCents"]
+                    .as_i64()
+                    .context("takes expectedUnitAmountCents")?,
+                params["expectedBillingInterval"]
+                    .as_str()
+                    .context("takes expectedBillingInterval")?,
+                params["expectedQuantity"]
+                    .as_u64()
+                    .context("takes expectedQuantity")?,
+            )
+            .await?
+        )),
         "provider_billing_checkout_topup" => Ok(json!(
             crate::provider_billing::checkout_topup(
                 core,
@@ -6622,6 +6656,7 @@ async fn backend_method(
         | "phone_pair"
         | "phone_pair_state"
         | "phone_pair_cancel"
+        | "phone_rest"
         | "phone_revoke"
         | "phone_reset"
         | "phone_allow"

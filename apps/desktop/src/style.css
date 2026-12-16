@@ -6881,6 +6881,18 @@ body,
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
+.billing-switch-item {
+  display: grid;
+  gap: 4px;
+}
+.billing-switch-note {
+  margin: 0;
+}
+.billing-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .limit-meter {
   display: grid;
   gap: 5px;

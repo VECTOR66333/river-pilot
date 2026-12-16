@@ -122,7 +122,12 @@ internal class Dictation(
         var partial by mutableStateOf("")
             private set
 
-        var level by mutableFloatStateOf(0f)
+        // The meter samples this on the main thread. A missing callback must neither
+        // stop the animation nor leave a stale loud reading on screen.
+        private var levelAt = 0L
+        private var holdMillis = 150L
+        var level = 0f
+            get() = if (SystemClock.uptimeMillis() - levelAt < holdMillis) field else 0f
             private set
 
         private var append: ((String) -> Unit)? = null
@@ -176,6 +181,14 @@ internal class Dictation(
         override fun onBeginningOfSpeech() = onReadyForSpeech(null)
 
         override fun onRmsChanged(rmsdB: Float) {
+            if (!rmsdB.isFinite()) return
+            // Hold through the next expected sample with some room for jitter.
+            val now = SystemClock.uptimeMillis()
+            if (levelAt != 0L) {
+                val gap = now - levelAt
+                holdMillis = (gap + gap / 2).coerceIn(150L, 1200L)
+            }
+            levelAt = now
             level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         }
 

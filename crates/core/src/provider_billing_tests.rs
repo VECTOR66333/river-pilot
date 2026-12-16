@@ -24,7 +24,8 @@ use crate::{
     config::Config,
     provider::{Api, Billing, Connect, Preset, Provider},
     provider_billing::{
-        checkout_subscription_in, checkout_topup_in, create_portal_in, read_all_in,
+        change_subscription_in, checkout_subscription_in, checkout_topup_in, create_portal_in,
+        read_all_in,
     },
     store::Store,
 };
@@ -286,6 +287,7 @@ fn billing_preset(origin: &str) -> Preset {
         notice_url: String::new(),
         offer: None,
         icon: String::new(),
+        ios_app_url: String::new(),
         sharing: None,
         limits: None,
         wallet: None,
@@ -293,6 +295,7 @@ fn billing_preset(origin: &str) -> Preset {
             account_url: format!("{origin}/billing/v1/account"),
             plans_url: format!("{origin}/billing/v1/plans"),
             checkout_subscription_url: format!("{origin}/billing/v1/checkout/subscription"),
+            change_subscription_url: format!("{origin}/billing/v1/subscription/change"),
             checkout_topup_url: format!("{origin}/billing/v1/checkout/topup"),
             portal_url: format!("{origin}/billing/v1/portal"),
             product: "pilot".into(),
@@ -771,6 +774,17 @@ async fn only_this_computers_user_may_call_provider_billing_methods() -> Result<
             json!({ "account": "hosted", "signIn": 1, "planId": "pilot_pro" }),
         ),
         (
+            "provider_billing_change_subscription",
+            json!({
+                "account": "hosted",
+                "signIn": 1,
+                "planId": "pilot_pro",
+                "expectedUnitAmountCents": 2000,
+                "expectedBillingInterval": "month",
+                "expectedQuantity": 1
+            }),
+        ),
+        (
             "provider_billing_checkout_topup",
             json!({ "account": "hosted", "signIn": 1, "amountCents": 2500 }),
         ),
@@ -799,5 +813,265 @@ async fn only_this_computers_user_may_call_provider_billing_methods() -> Result<
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn change_subscription_posts_plan_id_populates_products_and_enforces_signin_binding()
+-> Result<()> {
+    let (origin, state) = spawn_mock_billing().await;
+    {
+        let mut g = state.lock().unwrap();
+        g.account_body = json!({
+            "checkout_enabled": true,
+            "subscription_change_price_binding": true,
+            "payg_eligible": true,
+            "min_topup_usd": 10,
+            "subscription": {
+                "id": "sub_local_1",
+                "plan_id": "pilot_pro_private",
+                "rail": "stripe",
+                "status": "active",
+                "current_period_end_ms": 1_800_000_000_000i64,
+                "cancel_at_period_end": false
+            },
+            "effective_plans": {
+                "pilot": {
+                    "plan_id": "pilot_pro_private",
+                    "display_name": "Pilot Pro",
+                    "price_kind": "recurring",
+                    "unit_amount_cents": 2000,
+                    "billing_interval": "month",
+                    "products": ["pilot"],
+                    "included_credits_micro_usd": 0,
+                    "allow_payg_overage": true,
+                    "checkout_enabled": true
+                }
+            },
+            "wallet": { "balance_micro_usd": 0, "overage_paused": false }
+        });
+        g.change_sub_body = json!({
+            "subscription": {
+                "id": "sub_local_1",
+                "plan_id": "pilot_pro_discounted",
+                "status": "active",
+                "current_period_end_ms": 1_800_000_000_000i64,
+                "cancel_at_period_end": false
+            }
+        });
+    }
+    let preset = billing_preset(&origin);
+    let root = tempfile::tempdir()?;
+    let core = core_for_billing(root.path(), &preset, true);
+    let presets = vec![preset];
+
+    let read = read_all_in(&core, &presets).await;
+    assert_eq!(read.billing.len(), 1);
+    let snap = &read.billing[0];
+    assert!(snap.can_change_subscription);
+    assert_eq!(
+        snap.subscription.as_ref().unwrap().products,
+        vec!["pilot".to_owned()]
+    );
+
+    let switched = change_subscription_in(
+        &core,
+        &presets,
+        "hosted",
+        snap.sign_in,
+        "pilot_pro_discounted",
+        1000,
+        "month",
+        1,
+    )
+    .await?;
+    assert_eq!(switched.plan_id, "pilot_pro_discounted");
+    assert_eq!(switched.rail, "stripe");
+    assert_eq!(switched.status, "active");
+
+    let hits = state.lock().unwrap().hits.clone();
+    assert!(hits.iter().any(|(req, body)| {
+        req == "POST /billing/v1/subscription/change"
+            && body.as_ref()
+                == Some(&json!({
+                    "plan_id": "pilot_pro_discounted",
+                    "expected_unit_amount_cents": 1000,
+                    "expected_billing_interval": "month",
+                    "expected_quantity": 1
+                }))
+    }));
+
+    // Stale signIn, invalid plan IDs, and malformed bindings are rejected before contacting the service.
+    let stale_err = change_subscription_in(
+        &core,
+        &presets,
+        "hosted",
+        snap.sign_in + 1,
+        "pilot_pro_discounted",
+        1000,
+        "month",
+        1,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(stale_err.contains("Sign-in changed"), "{stale_err}");
+
+    let bad_id_err = change_subscription_in(
+        &core,
+        &presets,
+        "hosted",
+        snap.sign_in,
+        "../bad plan",
+        1000,
+        "month",
+        1,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        bad_id_err.contains("Invalid plan identifier"),
+        "{bad_id_err}"
+    );
+    assert!(
+        change_subscription_in(
+            &core,
+            &presets,
+            "hosted",
+            snap.sign_in,
+            "pilot_pro_discounted",
+            0,
+            "month",
+            1,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        change_subscription_in(
+            &core,
+            &presets,
+            "hosted",
+            snap.sign_in,
+            "pilot_pro_discounted",
+            1000,
+            "  ",
+            1,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        change_subscription_in(
+            &core,
+            &presets,
+            "hosted",
+            snap.sign_in,
+            "pilot_pro_discounted",
+            1000,
+            "month",
+            0,
+        )
+        .await
+        .is_err()
+    );
+
+    // Mapped server error codes return clean user copy (coverage, repricing, multi-seat).
+    for (code, expected_substr) in [
+        (
+            "invalid_plan_change",
+            "does not cover all products on your current subscription",
+        ),
+        (
+            "plan_price_changed",
+            "price changed. Review the updated price",
+        ),
+        (
+            "subscription_quantity_mismatch",
+            "Multi-seat subscriptions cannot be switched here",
+        ),
+    ] {
+        {
+            let mut g = state.lock().unwrap();
+            g.change_sub_status = StatusCode::CONFLICT;
+            g.change_sub_body = json!({
+                "error": { "code": code, "message": "raw lowercase backend text" }
+            });
+        }
+        let srv_err = change_subscription_in(
+            &core,
+            &presets,
+            "hosted",
+            snap.sign_in,
+            "pilot_pro_private",
+            2000,
+            "month",
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(srv_err.contains(expected_substr), "{code}: {srv_err}");
+    }
+
+    // Missing endpoint (older server returning 404) produces a plain message.
+    {
+        let mut g = state.lock().unwrap();
+        g.change_sub_status = StatusCode::NOT_FOUND;
+        g.change_sub_body = json!({});
+    }
+    let missing_err = change_subscription_in(
+        &core,
+        &presets,
+        "hosted",
+        snap.sign_in,
+        "pilot_pro_discounted",
+        1000,
+        "month",
+        1,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        missing_err.contains("not available on this billing server yet"),
+        "{missing_err}"
+    );
+
+    // Older server omitting `subscription_change_price_binding` hides Switch plan fail-closed.
+    {
+        let mut g = state.lock().unwrap();
+        g.account_body
+            .as_object_mut()
+            .unwrap()
+            .remove("subscription_change_price_binding");
+    }
+    let read_legacy = read_all_in(&core, &presets).await;
+    assert!(!read_legacy.billing[0].can_change_subscription);
+
+    // Older server returning 404 on /billing/v1/plans leaves available_plans empty quietly.
+    {
+        let mut g = state.lock().unwrap();
+        g.plans_status = StatusCode::NOT_FOUND;
+    }
+    let read_old = read_all_in(&core, &presets).await;
+    assert_eq!(read_old.billing.len(), 1);
+    assert!(read_old.billing[0].available_plans.is_empty());
+
+    // Preset omitting change_subscription_url sets can_change_subscription = false even when server supports binding.
+    {
+        let mut g = state.lock().unwrap();
+        g.account_body["subscription_change_price_binding"] = json!(true);
+    }
+    let mut no_change = billing_preset(&origin);
+    no_change
+        .billing
+        .as_mut()
+        .unwrap()
+        .change_subscription_url
+        .clear();
+    let read_no_change = read_all_in(&core, &[no_change]).await;
+    assert!(!read_no_change.billing[0].can_change_subscription);
     Ok(())
 }

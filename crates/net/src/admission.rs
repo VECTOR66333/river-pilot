@@ -5,10 +5,16 @@
 //!
 //! 1. **QUIC handshakes in flight**, sorted before the handshake by what
 //!    is known of the peer then: a relayed connection names its endpoint id,
-//!    authenticated by the relay, so a paired phone's transport id gets a
-//!    share of its own, at most [`PAIRED_HANDSHAKES`] at once per id.
-//!    Everyone else shares [`HANDSHAKES`]. One more is refused at once,
-//!    never queued.
+//!    authenticated by the relay, so a paired device's transport id gets a
+//!    share of its own, at most [`PAIRED_HANDSHAKES`] at once per id, and a
+//!    known team peer's transport id uses a separate bounded team tier
+//!    ([`TEAM_HANDSHAKES`] overall, [`TEAM_HANDSHAKES_PER_ID`] per id).
+//!    Direct connections carry no authenticated peer id or ALPN before TLS
+//!    completes, so direct handshakes and relayed strangers share
+//!    [`HANDSHAKES`] (with relays configured, a direct dial that finds no
+//!    room is dropped unanswered so a dual-path paired device still gets in
+//!    through its relayed [`PAIRED_HANDSHAKES`] tier). One more is refused
+//!    at once, never queued.
 //! 2. **Direct sources**: a connection that comes straight from an IP
 //!    address counts against its source (an IPv4 address, or an IPv6 /64)
 //!    from its first packet until it is welcomed: at most
@@ -17,13 +23,18 @@
 //!    one comes from the relay's address, and the relay limits its own
 //!    clients.
 //! 3. **Pools**, sorted once the handshake has authenticated the peer's
-//!    endpoint id: a transport id a protocol already knows (a paired
-//!    phone's) waits in the paired pool, at most [`UNWELCOMED_PER_ID`] at
-//!    once per id; everyone else waits in the stranger pool, at most
-//!    [`STRANGERS`] at once. So strangers cannot crowd paired phones out.
+//!    endpoint id: a paired device's transport id waits in [`Pool::Paired`],
+//!    at most [`UNWELCOMED_PER_ID`] at once per id; a team connection waits
+//!    in [`Pool::Team`], bounded both while unwelcomed ([`TEAM_UNWELCOMED`]
+//!    overall, [`TEAM_UNWELCOMED_PER_ID`] per id) and across all concurrent
+//!    live team connections ([`TEAM_CONNECTIONS`] overall,
+//!    [`TEAM_CONNECTIONS_PER_ID`] per id); everyone else waits in
+//!    [`Pool::Stranger`], at most [`STRANGERS`] at once. So neither
+//!    strangers nor saturated team traffic can crowd paired devices out.
 //!
 //! Every place here is held by a guard, given back when the connection is
-//! welcomed or ends, whichever comes first.
+//! welcomed or ends, whichever comes first (with a team connection's active
+//! slot held until the connection itself ends).
 
 use std::{
     collections::HashMap,
@@ -107,6 +118,38 @@ pub const STRANGERS: usize = 16;
 /// Confirmed by the maintainer, 2026-11-28: a stolen transport key alone
 /// holds at most this many places, and no access.
 pub const UNWELCOMED_PER_ID: usize = 4;
+
+/// Relayed QUIC handshakes in flight at once across all known team peers,
+/// outside both [`HANDSHAKES`] and [`PAIRED_HANDSHAKES`], so team bursts
+/// cannot starve paired devices and strangers cannot crowd teammates out.
+pub const TEAM_HANDSHAKES: usize = 16;
+
+/// Relayed QUIC handshakes in flight at once from one known team peer,
+/// within [`TEAM_HANDSHAKES`], so one teammate cannot hold every team
+/// handshake place.
+pub const TEAM_HANDSHAKES_PER_ID: usize = 4;
+
+/// Connections in [`Pool::Team`] that have finished their handshake but are
+/// not yet welcomed, across all team peers. The next is closed with
+/// [`crate::CloseCode::RETRY`].
+pub const TEAM_UNWELCOMED: usize = 16;
+
+/// Connections in [`Pool::Team`] not yet welcomed from one team peer, within
+/// [`TEAM_UNWELCOMED`] and strictly below [`TEAM_CONNECTIONS_PER_ID`] so one
+/// peer cannot hold its whole connection budget in stalled hellos. The next
+/// is closed with [`crate::CloseCode::RETRY`].
+pub const TEAM_UNWELCOMED_PER_ID: usize = 2;
+
+/// Concurrent live connections (unwelcomed and welcomed combined) in
+/// [`Pool::Team`] across all team peers. The next is closed with
+/// [`crate::CloseCode::RETRY`]; [`Pool::Paired`] and [`Pool::Stranger`] are
+/// not affected.
+pub const TEAM_CONNECTIONS: usize = 64;
+
+/// Concurrent live connections (unwelcomed and welcomed combined) in
+/// [`Pool::Team`] from one team peer, within [`TEAM_CONNECTIONS`]. The next
+/// is closed with [`crate::CloseCode::RETRY`].
+pub const TEAM_CONNECTIONS_PER_ID: usize = 4;
 
 /// Where a connection comes from, for the per-source rule: an IPv4
 /// address, or an IPv6 /64, which one machine can rotate addresses within.
@@ -316,26 +359,136 @@ impl Drop for PairedHandshake {
     }
 }
 
+/// Relayed handshakes in flight from known team peers, bounded globally by
+/// [`TEAM_HANDSHAKES`] and per peer by [`TEAM_HANDSHAKES_PER_ID`].
+#[derive(Default)]
+pub(crate) struct TeamHandshakes {
+    total: usize,
+    by_id: HashMap<EndpointId, usize>,
+}
+
+impl TeamHandshakes {
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(&self, id: &EndpointId) -> usize {
+        self.by_id.get(id).copied().unwrap_or(0)
+    }
+}
+
+/// A known team peer's relayed handshake place, given back when dropped.
+pub(crate) struct TeamHandshake {
+    places: Arc<Mutex<TeamHandshakes>>,
+    id: EndpointId,
+}
+
+impl TeamHandshake {
+    /// Takes a team handshake place for `id`, if both [`TEAM_HANDSHAKES`]
+    /// and [`TEAM_HANDSHAKES_PER_ID`] have room.
+    pub(crate) fn take(places: &Arc<Mutex<TeamHandshakes>>, id: EndpointId) -> Option<Self> {
+        let mut guard = places.lock();
+        if guard.total >= TEAM_HANDSHAKES {
+            return None;
+        }
+        let held = guard.by_id.get(&id).copied().unwrap_or(0);
+        if held >= TEAM_HANDSHAKES_PER_ID {
+            return None;
+        }
+        guard.total += 1;
+        *guard.by_id.entry(id).or_default() += 1;
+        drop(guard);
+        Some(Self {
+            places: places.clone(),
+            id,
+        })
+    }
+}
+
+impl Drop for TeamHandshake {
+    fn drop(&mut self) {
+        let mut places = self.places.lock();
+        places.total = places.total.saturating_sub(1);
+        if let Some(held) = places.by_id.get_mut(&self.id) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                places.by_id.remove(&self.id);
+            }
+        }
+    }
+}
+
 /// Which pool a connection waits for its welcome in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
-    /// A transport id a protocol knows: a paired phone's.
+    /// A transport id a protocol knows as an owner's paired device or
+    /// personal linked host.
     Paired,
+    /// A team peer, isolated in its own bounded unwelcomed and concurrent
+    /// connection pool beside [`Pool::Paired`] and [`Pool::Stranger`].
+    Team,
     /// Anyone else.
     Stranger,
 }
 
-/// Connections waiting for their welcome, by pool.
+/// Connections waiting for their welcome, by pool, plus concurrent live
+/// [`Pool::Team`] connections.
 #[derive(Default)]
 pub(crate) struct Pools {
     paired: HashMap<EndpointId, usize>,
+    team_unwelcomed: usize,
+    team_unwelcomed_by_id: HashMap<EndpointId, usize>,
+    team_active: usize,
+    team_active_by_id: HashMap<EndpointId, usize>,
     strangers: usize,
 }
 
 impl Pools {
+    fn release_team_active(&mut self, id: &EndpointId) {
+        self.team_active = self.team_active.saturating_sub(1);
+        if let Some(count) = self.team_active_by_id.get_mut(id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.team_active_by_id.remove(id);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.paired.values().sum(), self.strangers)
+    }
+
+    /// `(unwelcomed, active)` counts in [`Pool::Team`].
+    #[cfg(test)]
+    pub(crate) fn team_counts(&self) -> (usize, usize) {
+        (self.team_unwelcomed, self.team_active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn team_active_of(&self, id: &EndpointId) -> usize {
+        self.team_active_by_id.get(id).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn team_unwelcomed_of(&self, id: &EndpointId) -> usize {
+        self.team_unwelcomed_by_id.get(id).copied().unwrap_or(0)
+    }
+}
+
+/// A welcomed [`Pool::Team`] connection's active slot in [`Pools`], held
+/// until the connection finishes so concurrent team connections stay bounded
+/// by [`TEAM_CONNECTIONS`] and [`TEAM_CONNECTIONS_PER_ID`].
+pub(crate) struct TeamConnection {
+    pools: Arc<Mutex<Pools>>,
+    id: EndpointId,
+}
+
+impl Drop for TeamConnection {
+    fn drop(&mut self) {
+        self.pools.lock().release_team_active(&self.id);
     }
 }
 
@@ -344,6 +497,10 @@ pub(crate) struct PoolPlace {
     pools: Arc<Mutex<Pools>>,
     pool: Pool,
     id: EndpointId,
+    /// For [`Pool::Team`], whether this place still owns the active
+    /// connection count (transferred to [`TeamConnection`] on
+    /// [`PoolPlace::welcome`]).
+    owns_team_active: bool,
 }
 
 impl PoolPlace {
@@ -352,11 +509,26 @@ impl PoolPlace {
         let mut guard = pools.lock();
         match pool {
             Pool::Paired => {
-                let waiting = guard.paired.entry(id).or_default();
-                if *waiting >= UNWELCOMED_PER_ID {
+                let waiting = guard.paired.get(&id).copied().unwrap_or(0);
+                if waiting >= UNWELCOMED_PER_ID {
                     return None;
                 }
-                *waiting += 1;
+                *guard.paired.entry(id).or_default() += 1;
+            }
+            Pool::Team => {
+                let unwelcomed_for_id = guard.team_unwelcomed_by_id.get(&id).copied().unwrap_or(0);
+                let active_for_id = guard.team_active_by_id.get(&id).copied().unwrap_or(0);
+                if guard.team_unwelcomed >= TEAM_UNWELCOMED
+                    || unwelcomed_for_id >= TEAM_UNWELCOMED_PER_ID
+                    || guard.team_active >= TEAM_CONNECTIONS
+                    || active_for_id >= TEAM_CONNECTIONS_PER_ID
+                {
+                    return None;
+                }
+                guard.team_unwelcomed += 1;
+                *guard.team_unwelcomed_by_id.entry(id).or_default() += 1;
+                guard.team_active += 1;
+                *guard.team_active_by_id.entry(id).or_default() += 1;
             }
             Pool::Stranger => {
                 if guard.strangers >= STRANGERS {
@@ -370,11 +542,27 @@ impl PoolPlace {
             pools: pools.clone(),
             pool,
             id,
+            owns_team_active: pool == Pool::Team,
         })
     }
 
     pub(crate) fn pool(&self) -> Pool {
         self.pool
+    }
+
+    /// Gives back the unwelcomed pool place on welcome. For [`Pool::Team`],
+    /// transfers the concurrent connection slot into a [`TeamConnection`]
+    /// guard held until the connection ends.
+    pub(crate) fn welcome(mut self) -> Option<TeamConnection> {
+        if self.pool == Pool::Team && self.owns_team_active {
+            self.owns_team_active = false;
+            Some(TeamConnection {
+                pools: self.pools.clone(),
+                id: self.id,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -388,6 +576,18 @@ impl Drop for PoolPlace {
                     if *count == 0 {
                         pools.paired.remove(&self.id);
                     }
+                }
+            }
+            Pool::Team => {
+                pools.team_unwelcomed = pools.team_unwelcomed.saturating_sub(1);
+                if let Some(count) = pools.team_unwelcomed_by_id.get_mut(&self.id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        pools.team_unwelcomed_by_id.remove(&self.id);
+                    }
+                }
+                if self.owns_team_active {
+                    pools.release_team_active(&self.id);
                 }
             }
             Pool::Stranger => pools.strangers = pools.strangers.saturating_sub(1),

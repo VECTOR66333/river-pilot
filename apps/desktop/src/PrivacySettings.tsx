@@ -155,8 +155,8 @@ export function PrivacySettings({
             gave, whether it is an iPhone or Android, the model, system and app version it reports,
             how and from what address it last connected, the public address it reports for itself,
             and when it paired and was last active. This list stays on this computer: it is never
-            sent to linked hosts or anywhere else. Revoking a phone in Settings → Phones deletes its
-            entry.
+            sent to linked hosts or anywhere else. Disconnecting a phone in Settings → Phones
+            deletes its entry.
           </p>
           <p className="muted">The Analytics page keeps 32 days of model calls in memory.</p>
         </SettingsMore>

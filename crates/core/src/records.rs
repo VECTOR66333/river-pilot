@@ -2116,6 +2116,9 @@ impl Store {
         )?;
         if let Some(text) = attached {
             let mut data = pr.clone();
+            if let Some(object) = data.as_object_mut() {
+                object.remove("body");
+            }
             data["actorKind"] = json!("thread");
             data["actorThread"] = json!(attacher);
             tx.execute(
@@ -2125,6 +2128,9 @@ impl Store {
         }
         if let Some(at) = pr["mergedAt"].as_str() {
             let mut data = pr.clone();
+            if let Some(object) = data.as_object_mut() {
+                object.remove("body");
+            }
             data["actorKind"] = json!("system");
             data["actorThread"] = Value::Null;
             tx.execute("INSERT OR IGNORE INTO journal(at,thread_id,kind,text,data,source) VALUES(?1,?2,'merged',?3,?4,?5)",params![at,owner,pr["title"].as_str().unwrap_or_default(),data.to_string(),format!("merge:{id}:{at}")])?;

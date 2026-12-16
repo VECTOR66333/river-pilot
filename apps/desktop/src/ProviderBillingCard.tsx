@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { openWebUrl } from './openLink';
 import {
   canManageBillingPortal,
+  changeProviderSubscription,
   checkoutProviderBillingTopup,
   checkoutProviderSubscription,
+  eligibleSwitchPlans,
   eligibleUpgradePlans,
   formatPlanPrice,
   formatSubscriptionSubtitle,
@@ -11,12 +13,16 @@ import {
   refreshProviderBilling,
 } from './providerBilling';
 import { formatMicroUsd, isSafeHttpsUrl, topupPresetsUsd } from './providerWallets';
-import type { ProviderBillingSnapshot } from './types';
+import type { BillingPlanView, ProviderBillingSnapshot } from './types';
 
 /** Plan, credit balance, and self-serve billing card shown inside Settings → Providers. */
 export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnapshot }) {
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const [confirmSwitch, setConfirmSwitch] = useState<{
+    subPlanId: string | null;
+    targetPlanId: string;
+  } | null>(null);
   const [showTopup, setShowTopup] = useState(false);
   const [customUsd, setCustomUsd] = useState('');
   const [notice, setNotice] = useState('');
@@ -33,12 +39,45 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
   }, []);
 
   const upgrades = useMemo(() => eligibleUpgradePlans(billing), [billing]);
+  const switches = useMemo(() => eligibleSwitchPlans(billing), [billing]);
   const showPortal = canManageBillingPortal(billing);
   const showTopupAction =
     billing.checkoutEnabled && billing.canCheckoutTopup && billing.paygEligible;
   const presets = useMemo(() => topupPresetsUsd(billing.minTopupUsd), [billing.minTopupUsd]);
   const sameId = (account: string, signIn: number) =>
     !disposed.current && idRef.current.account === account && idRef.current.signIn === signIn;
+
+  const runSwitch = async (plan: BillingPlanView) => {
+    const { account, signIn } = billing;
+    const expectedCents = plan.unitAmountCents;
+    const expectedInterval = plan.billingInterval?.trim();
+    if (typeof expectedCents !== 'number' || expectedCents <= 0 || !expectedInterval) return;
+    setBusy(`switch-${plan.planId}`);
+    setError('');
+    setNotice('');
+    setNoticeUrl(null);
+    try {
+      await changeProviderSubscription(
+        account,
+        signIn,
+        plan.planId,
+        expectedCents,
+        expectedInterval,
+        1,
+      );
+      if (!sameId(account, signIn)) return;
+      setConfirmSwitch(null);
+      setNotice(`Switched to ${plan.displayName}.`);
+      await refreshProviderBilling();
+    } catch (err) {
+      if (sameId(account, signIn)) {
+        setError(err instanceof Error ? err.message : String(err));
+        await refreshProviderBilling();
+      }
+    } finally {
+      if (sameId(account, signIn)) setBusy(null);
+    }
+  };
 
   const runRedirect = async (key: string, call: () => Promise<{ url: string }>, okText: string) => {
     const { account, signIn } = billing;
@@ -151,6 +190,80 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
               </button>
             </div>
           ))}
+        </div>
+      )}
+
+      {switches.length > 0 && (
+        <div className="billing-upgrade-list">
+          <span className="muted billing-sub">Switch plan</span>
+          {switches.map((plan) => {
+            const confirming =
+              confirmSwitch?.subPlanId === (billing.subscription?.planId ?? null) &&
+              confirmSwitch.targetPlanId === plan.planId;
+            const switching = busy === `switch-${plan.planId}`;
+            const replacedPlanName =
+              billing.subscription?.planDisplayName ||
+              (billing.plan?.planId === billing.subscription?.planId
+                ? billing.plan?.displayName
+                : null) ||
+              'your current subscription';
+            return (
+              <div key={plan.planId} className="billing-switch-item">
+                <div className="billing-row">
+                  <div className="billing-meta">
+                    <span>{plan.displayName}</span>
+                    <span className="muted billing-sub">{formatPlanPrice(plan)}</span>
+                  </div>
+                  {confirming ? (
+                    <div className="billing-confirm-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        aria-label={`Confirm switch to ${plan.displayName}`}
+                        disabled={busy !== null}
+                        onClick={() => void runSwitch(plan)}
+                      >
+                        {switching ? 'Switching…' : 'Confirm switch'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Cancel switch to ${plan.displayName}`}
+                        disabled={busy !== null}
+                        onClick={() => setConfirmSwitch(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`Switch to ${plan.displayName}`}
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setError('');
+                        setNotice('');
+                        setNoticeUrl(null);
+                        setConfirmSwitch({
+                          subPlanId: billing.subscription?.planId ?? null,
+                          targetPlanId: plan.planId,
+                        });
+                      }}
+                    >
+                      Switch
+                    </button>
+                  )}
+                </div>
+                {confirming && (
+                  <p className="muted billing-sub billing-switch-note">
+                    Switch from {replacedPlanName} to {plan.displayName} ({formatPlanPrice(plan)})
+                    now? Changes take effect immediately: a lower price on the same billing period
+                    is credited to your next invoice, while upgrades and billing-period changes are
+                    invoiced now on your saved payment method.
+                  </p>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

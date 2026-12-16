@@ -741,23 +741,22 @@ it('keeps the Chief of Staff asked for before a failed startup until the threads
   ).toBe('page');
 });
 
-it("holds the hint's Set up after a failed startup until the threads are read", async () => {
+it('offers no Chief of Staff after a failed startup, and holds its icon, until the threads are read', async () => {
   creatingQuietly();
   localStorage.setItem('river-pilot-selected', 'other');
   const pending = startup();
   await act(async () => root.render(<App />));
-  // The config arrives on its own, then the read fails: the window shows its icon and the hint,
-  // though it cannot yet tell whether a Chief of Staff exists.
+  // The config arrives on its own, then the read fails: the window shows its icon, though it
+  // cannot yet tell whether a Chief of Staff exists, so it does not offer one.
   await act(async () =>
     native.listeners.get('river-pilot-config')!({
       payload: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
     }),
   );
   await act(async () => pending.snapshot.reject(new Error('fixture bootstrap read failed')));
-  const setUp = [...document.querySelectorAll<HTMLButtonElement>('.chief-hint button')].find(
-    (button) => button.textContent === 'Set up',
-  )!;
-  await act(async () => setUp.click());
+  expect(document.querySelector('.chief-hint')).toBeNull();
+  const icon = container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button')!;
+  await act(async () => icon.click());
   expect(createsOf()).toHaveLength(0);
   // A bootstrap that reads the threads finds one: it opens, and none is started.
   const failed = native.invoke.getMockImplementation()!;
@@ -2293,6 +2292,17 @@ it('offers a Chief of Staff from the first icon when none acts for the user', as
   expect(container.querySelector('.sidebar-actions .chief-icon > button')).not.toBeNull();
 });
 
+it('offers no Chief of Staff to a user whose last one is retired', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true, placement: 'retired' });
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  // The icon can still set up another.
+  const mark = container.querySelector('.sidebar-actions .chief-icon > button');
+  expect(mark?.getAttribute('aria-label')).toBe('Set up a Chief of Staff');
+  expect(document.querySelector('.chief-hint')).toBeNull();
+});
+
 it('lists a Chief of Staff as a standard row, which the first icon opens', async () => {
   host({ ...thread('chief'), title: 'Chief of Staff', delegate: true, warp: 'staff' });
   host({ ...thread('worker'), title: 'Worker', parent: 'chief', warp: 'staff' });
@@ -2317,10 +2327,10 @@ it('lists a Chief of Staff as a standard row, which the first icon opens', async
 
   const mark = container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button')!;
   expect(mark.getAttribute('aria-label')).toBe('Chief of Staff');
-  // Once, a hint says where it is; opening it is seeing it.
-  expect(document.querySelector('.chief-hint')?.textContent).toContain(
-    'Your Chief of Staff is here',
-  );
+  // Nothing offers one to a user who has it, now or once it is gone.
+  expect(document.querySelector('.chief-hint')).toBeNull();
+  expect(container.querySelector('.chief-icon.hinted')).toBeNull();
+  expect(localStorage.getItem('river-pilot-chief-hint')).toBe('seen');
   // No count: what waits shows on its row and the Needs you tab.
   expect(mark.textContent).toBe('');
   expect(mark.querySelector('.chief-new')).toBeNull();

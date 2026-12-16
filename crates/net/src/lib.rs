@@ -34,6 +34,7 @@ mod log_filter_tests;
 #[cfg(test)]
 mod settings_tests;
 
+pub use admission::Pool;
 pub use close::{Close, CloseCode};
 pub use endpoint::{
     Dialer, Endpoint, LINK_ALPN, Options, Protocol, Unwelcomed, Welcomed, alpn_unserved,

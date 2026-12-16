@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 
 @testable import RiverPilotKit
@@ -29,6 +30,192 @@ struct ThreadStoreTests {
         socket.deliver(FakeHost.hostsFrame)
         #expect(await eventually { store.hosts.count == 2 })
         return (store, socket, opener)
+    }
+
+    private func placementStore(
+        _ threads: [RiverPilotThread], legacy: Bool = false, items: [Item] = [], sidebar: [SidebarThread]? = nil, retired: [String: String]? = nil
+    ) async throws -> (ThreadStore, ScriptedSocket) {
+        var snapshot = Snapshot(threads: threads, items: items, sidebarThreads: sidebar)
+        snapshot.retiredTitles = retired
+        if !legacy { snapshot.capabilities = try JSONValue.object(["placementEdits": true]).decode(Capabilities.self) }
+        let result = try JSONValue(encoding: snapshot)
+        let (store, socket, _) = try await connectedStore { frame in
+            guard frame["call"] == "snapshot", let id = frame["id"], let host = frame["host"] else { return nil }
+            return ["type": "result", "host": host, "id": id, "result": result]
+        }
+        #expect(await eventually { store.hasCurrentSnapshot(Fixtures.mac) })
+        return (store, socket)
+    }
+
+    @Test func placementRequiresAdvertisedSupport() async throws {
+        let (store, _) = try await placementStore([RiverPilotThread(id: "a", title: "Active")], legacy: true)
+        defer { store.stop() }
+        #expect(store.placementEdits.isEmpty)
+    }
+
+    @Test func placementConfirmsDeparturesAndOnlySendsOnceToTheOwner() async throws {
+        let key = ThreadKey(host: Fixtures.mac, thread: "a")
+        let (store, socket) = try await placementStore([
+            RiverPilotThread(id: "a", title: "Active"), RiverPilotThread(id: "b", title: "Backlog", placement: .backlog),
+            RiverPilotThread(id: "c", title: "Busy", status: .running), RiverPilotThread(id: "d", title: "Pinned", delegate: true),
+        ])
+        defer { store.stop() }
+        let active = try #require(store.placementEdits[key])
+        #expect(active.map(\.to) == [.backlog, .retired])
+        #expect(active.allSatisfy { $0.confirmation != nil })
+        let backlog = try #require(store.placementEdits[ThreadKey(host: key.host, thread: "b")])
+        #expect(backlog.map(\.to) == [.active, .retired])
+        #expect(backlog.first?.confirmation == nil && backlog.last?.confirmation != nil)
+        #expect(store.placementEdits[ThreadKey(host: key.host, thread: "c")]?.map(\.to) == [.backlog])
+        #expect(store.placementEdits[ThreadKey(host: key.host, thread: "d")] == nil)
+        let move = Task { try await store.applyPlacement(active[0]) }
+        #expect(await eventually { socket.sentFrames.contains { $0["call"] == "act" } })
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(active[0]) }
+        let calls = socket.sentFrames.filter { $0["call"] == "act" }
+        #expect(calls.count == 1)
+        #expect(calls.first?["host"]?.stringValue == key.host)
+        #expect(calls.first?["args"]?["action"] == ["action": "set_placement", "id": "a", "placement": "backlog"])
+        socket.deliver(["type": "result", "host": .string(key.host), "id": try #require(calls.first?["id"]), "result": [:]])
+        try await move.value
+        #expect(await eventually { store.hasCurrentSnapshot(key.host) })
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(active[0]) }
+        socket.drop()
+        #expect(await eventually { store.connection != .open && store.placementEdits.isEmpty })
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(active[1]) }
+    }
+
+    @Test func peerRequestsDoNotBlockRetirementOrCrossWireComputers() async throws {
+        let caller = ThreadKey(host: Fixtures.mac, thread: "caller")
+        let other = try #require(try Fixtures.hosts().first { $0.id != caller.host })
+        let recipient = ThreadKey(host: other.id, thread: "recipient")
+        // Both computers have a thread with the caller's ID. The request is
+        // reported by the recipient; its caller ID carries no computer ID.
+        let unrelated = ThreadKey(host: other.id, thread: caller.thread)
+        let (store, _) = try await placementStore([
+            RiverPilotThread(id: caller.thread, title: "Notes"),
+            RiverPilotThread(id: recipient.thread, title: "Review", status: .waiting),
+        ])
+        defer { store.stop() }
+        try #require(await eventually { store.hasCurrentSnapshot(recipient.host) })
+        let request = OutstandingRequest(id: "r", callerId: caller.thread, threadId: recipient.thread, state: "active", summary: "")
+        let event = RuntimeEvent(kind: "call", threadId: recipient.thread, outstandingRequests: [request])
+        store.apply(.event(host: recipient.host, event: "river-pilot-event", payload: try JSONValue(encoding: event)))
+        #expect(store.host(recipient.host)?.snapshot?.outstandingRequests == [request])
+        let edits = store.placementEdits
+        for key in [caller, recipient, unrelated] {
+            #expect(edits[key]?.map(\.to) == [.backlog, .retired])
+        }
+        store.editComposer(caller).draft.text = "Draft"
+        #expect(store.placementEdits[caller]?.map(\.to) == [.backlog])
+        #expect(store.placementEdits[unrelated] == edits[unrelated])
+        #expect(store.placementEdits[recipient] == edits[recipient])
+    }
+
+    @Test func draftStartedDuringRetirementSurvivesDeletion() async throws {
+        let key = ThreadKey(host: Fixtures.mac, thread: "a")
+        let (store, socket) = try await placementStore([RiverPilotThread(id: key.thread, title: "Empty")])
+        defer { store.stop() }
+        let retire = try #require(store.placementEdits[key]?.first { $0.to == .retired })
+        let move = Task { try await store.applyPlacement(retire) }
+        #expect(await eventually { socket.sentFrames.contains { $0["call"] == "act" } })
+        let id = try #require(socket.sentFrames.first { $0["call"] == "act" }?["id"])
+        let editor = store.editComposer(key)
+        editor.draft.text = "Still writing"
+        let finish = try #require(editor.beginUpload())
+        let deletion = RuntimeEvent(kind: "threadDeleted", threadId: key.thread, deleted: true)
+        socket.deliver(["type": "event", "host": .string(key.host), "event": "river-pilot-event", "payload": try JSONValue(encoding: deletion)])
+        #expect(await eventually { store.isDeleted(key.thread) })
+        socket.deliver(["type": "result", "host": .string(key.host), "id": id, "result": [:]])
+        try await move.value
+        let file = Attachment(path: "a", name: "a", mediaType: "text/plain")
+        finish(file)
+        editor.endUpload()
+        #expect(store.composers[key]?.draft.text == "Still writing")
+        #expect(store.composers[key]?.draft.attachments == [file])
+        #expect(store.needsDraftRecovery(key))
+        #expect(editor.recoveryText == "Still writing\na")
+    }
+
+    @Test func unfinishedAnswersBlockRetirementUntilTheRequestResolves() async throws {
+        let key = ThreadKey(host: Fixtures.mac, thread: "a")
+        var question = Item(id: "q", threadId: key.thread, kind: .question, text: "", state: .pending)
+        let (store, socket) = try await placementStore([RiverPilotThread(id: key.thread, title: "Waiting", status: .waiting)], items: [question])
+        defer { store.stop() }
+        let retire = try #require(store.placementEdits[key]?.last)
+        let draft = ["one": Answer(selected: ["A"]), "two": Answer(text: "Part")]
+        store.editComposer(key).setAnswers(draft, for: question.id)
+        #expect(store.editComposer(key).answers[question.id] == draft)
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(retire) }
+        question.state = .resolved
+        let change = RuntimeEvent(kind: "item", threadId: key.thread, item: question)
+        socket.deliver(["type": "event", "host": .string(key.host), "event": "river-pilot-event", "payload": try JSONValue(encoding: change)])
+        #expect(await eventually { store.placementEdits[key]?.last?.to == .retired })
+        #expect(store.composers[key]?.answers.isEmpty == true)
+    }
+
+    @Test func retiredTitleFromTheOwnerOverridesAnActiveChildReplica() async throws {
+        let root = RiverPilotThread(id: "root", title: "Parent")
+        let child = RiverPilotThread(id: "child", title: "Old", parent: root.id)
+        let stub = SidebarThread(thread: child, host: Fixtures.mac)
+        let (store, _) = try await placementStore([root], sidebar: [stub], retired: [child.id: child.title])
+        defer { store.stop() }
+        let edits = store.placementEdits
+        #expect(edits[ThreadKey(host: Fixtures.mac, thread: root.id)]?.map(\.to) == [.backlog, .retired])
+        #expect(edits[ThreadKey(host: Fixtures.mac, thread: child.id)] == nil)
+    }
+
+    @Test func pendingUploadSurvivesNavigationAndBelongsToItsOriginalDraft() async throws {
+        let key = ThreadKey(host: Fixtures.mac, thread: "a")
+        let (store, _) = try await placementStore([RiverPilotThread(id: key.thread, title: "Active")])
+        defer { store.stop() }
+        let retire = try #require(store.placementEdits[key]?.last)
+        let attach = try #require(store.editComposer(key).beginUpload())
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(retire) }
+        let reopened = store.editComposer(key)
+        #expect(reopened.isUploading && reopened.draft.isEmpty)
+        reopened.draft.text = "Answer"
+        reopened.draft.clearIfUnchanged(matchingTrimmed: "Answer")
+        let file = Attachment(path: "a", name: "a", mediaType: "text/plain")
+        attach(file)
+        #expect(reopened.draft.attachments == [file])
+        reopened.uploadError = "Another file failed"
+        reopened.draft.restore("New session")
+        #expect(reopened.uploadError == nil)
+        attach(file)
+        reopened.endUpload()
+        #expect(reopened.draft.attachments.isEmpty && !reopened.isUploading)
+        #expect(store.placementEdits[key]?.map(\.to) == [.backlog])
+    }
+
+    @Test func retirementRechecksTheFamilyAndUnsentDrafts() async throws {
+        let key = ThreadKey(host: Fixtures.mac, thread: "root")
+        let childKey = ThreadKey(host: key.host, thread: "child")
+        var root = RiverPilotThread(id: key.thread, title: "Parent", status: .waiting)
+        root.persistent = ["tickSecs": 600]
+        var child = RiverPilotThread(id: childKey.thread, title: "Child", parent: root.id)
+        child.delegation = "finished"
+        let (store, socket) = try await placementStore([root, child])
+        defer { store.stop() }
+        let retire = try #require(store.placementEdits[key]?.first { $0.to == .retired })
+        #expect(retire.persistent && retire.status == .waiting && retire.children == [childKey])
+        #expect(store.placementEdits[childKey] == nil)
+        let editor = store.editComposer(childKey)
+        editor.draft.text = "Draft"
+        #expect(store.placementEdits[key]?.map(\.to) == [.backlog])
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(retire) }
+        let changes = Changes()
+        _ = withObservationTracking({ store.placementEdits }, onChange: { changes.record() })
+        editor.draft.text.append("!")
+        #expect(changes.seen == 0)
+        editor.draft.clear()
+        #expect(changes.seen == 1)
+        // Older computers never supplied delegation. Absence is not acceptance.
+        child.delegation = nil
+        let change = RuntimeEvent(kind: "thread", threadId: child.id, thread: child)
+        socket.deliver(["type": "event", "host": .string(key.host), "event": "river-pilot-event", "payload": try JSONValue(encoding: change)])
+        #expect(await eventually { store.placementEdits[key]?.map(\.to) == [.backlog] })
+        await #expect(throws: PlacementChanged.self) { try await store.applyPlacement(retire) }
+        #expect(!socket.sentFrames.contains { $0["call"] == "act" })
     }
 
     /// A host that honors `retired: false` sends the fixture's retired

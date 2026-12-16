@@ -1148,7 +1148,7 @@ impl Store {
             .query_row(FRESHEST, [url], |r| r.get::<_, String>(0))
             .optional()?
             .and_then(|s| serde_json::from_str(&s).ok())
-            .map(crate::pr::lean);
+            .map(crate::pr::lean_with_body);
 
         let preview_pr = preview.filter(|e| e.kind == "pr");
         let chosen: Option<(Value, String, bool)> = match (preview_pr, stored_pr) {
@@ -1336,7 +1336,7 @@ impl Store {
             .prs(id)?
             .into_iter()
             .filter(|row| !is_withheld_pr(row))
-            .map(crate::pr::lean)
+            .map(crate::pr::lean_with_body)
             .collect();
         let pr_ctx = if self.has_withheld_pr_context(id, withheld)? {
             PrContext::Unknown
@@ -2007,7 +2007,7 @@ pub async fn preview_with_cache(
         .await
     {
         Ok(current) => {
-            let lean = crate::pr::lean(current.snapshot.record());
+            let lean = crate::pr::lean_with_body(current.snapshot.record());
             let checked_at = Utc::now().to_rfc3339();
             if classify_not_pr
                 && current.note.is_none()

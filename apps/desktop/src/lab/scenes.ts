@@ -9,6 +9,7 @@ import {
   movingStatus,
   phonesBackend,
   phonesConnections,
+  phonesStatus,
   waitingPhone,
 } from './fixtures/phones';
 import { CHIEF, crowdedScene, populatedScene, staffScene } from './fixtures/populated';
@@ -623,6 +624,49 @@ export const scenes = {
   phones: phonesScene(
     'Settings → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed. Phones is the sixth page.',
     { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
+  ),
+  'phones-button': scene(
+    'The title bar’s phone button, with one phone connected: click it for the popover that allows, pairs and lists phones.',
+    {
+      rows,
+      snapshot: { ...snapshot, config: { ...snapshot.config, connections: phonesConnections } },
+      selected: finishedFix,
+      backend: { ...recorded.backend, ...phonesBackend(waitingPhone) },
+    },
+  ),
+  'phones-button-off': scene(
+    'The title bar’s phone button before a phone is paired: its popover says what phones are for, and offers the iPhone app.',
+    {
+      rows,
+      snapshot: {
+        ...snapshot,
+        config: { ...snapshot.config, connections: { ...phonesConnections, phones: false } },
+      },
+      selected: finishedFix,
+      backend: {
+        ...recorded.backend,
+        ...phonesBackend(
+          { state: 'closed' },
+          { ...phonesStatus, connections: null, endpoint: { state: 'off' }, phones: [] },
+        ),
+        // A preset that says where the iPhone app is.
+        provider_presets: recorded.backend.provider_presets.map((preset, index) =>
+          index
+            ? preset
+            : {
+                ...preset,
+                iosAppUrl: 'https://example.com/ios',
+                icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+                offer: {
+                  badge: '',
+                  title: '',
+                  text: '',
+                  ground: ['#0a1433', '#183584', '#1f4196'],
+                },
+              },
+        ),
+      },
+    },
   ),
   'phones-allow': phonesScene(
     'Phones, with a phone waiting for Allow once Pair a phone is clicked: its name, its model and its six digits. Phones is the sixth page.',

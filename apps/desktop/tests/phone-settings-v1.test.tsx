@@ -296,9 +296,9 @@ it('shows a phone’s name whole, however long, with the row shortening it', asy
 
 it('unpairs every phone only after a second click', async () => {
   await render({ enabled: true, address: 'ada-mac.tail1234.ts.net', port: 8722 });
-  await act(async () => button('Unpair every phone…')!.click());
+  await act(async () => button('Disconnect every phone…')!.click());
   expect(calls('phone_reset')).toEqual([]);
-  await act(async () => button('Unpair every phone')!.click());
+  await act(async () => button('Disconnect every phone')!.click());
   expect(calls('phone_reset')).toEqual([['phone_reset', {}]]);
 });
 
@@ -474,7 +474,7 @@ it('keeps each revocation pending on its own, and copying shows at once', async 
   expect([revoke('d1').disabled, revoke('d2').disabled]).toEqual([true, true]);
   await act(async () => revokes.get('d2')!.resolve({}));
   expect([revoke('d1').disabled, revoke('d2').disabled]).toEqual([true, false]);
-  expect(revoke('d1').textContent).toBe('Revoking…');
+  expect(revoke('d1').textContent).toBe('Disconnecting…');
 
   const copied = deferred<void>();
   vi.mocked(copyText).mockImplementationOnce(() => copied.promise);

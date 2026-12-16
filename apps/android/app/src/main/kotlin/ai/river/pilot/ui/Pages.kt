@@ -704,9 +704,8 @@ private fun PairingInstructions(title: String) {
     ) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-            PairingStep(1, "In River Pilot, open ", "Settings → Phones")
-            PairingStep(2, "Turn on ", "Allow phones to connect")
-            PairingStep(3, "Choose ", "Pair a phone")
+            PairingStep(1, "At the top right of River Pilot, click the phone icon, or open ", "Settings → Phones")
+            PairingStep(2, "Choose ", "Pair a phone")
             HorizontalDivider(color = RiverPilotPalette.border)
             Caption(
                 "If asked, choose an address this phone can reach on the same Wi-Fi, Tailscale or WireGuard.",

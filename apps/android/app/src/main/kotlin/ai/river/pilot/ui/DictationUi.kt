@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +31,7 @@ import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -46,6 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 @Composable
@@ -198,22 +203,43 @@ internal fun DictationMeter(session: Dictation.Session) {
     val start = session.startedAt ?: return
     if (session.finishing || session.finalText != null) return
     val red = MaterialTheme.colorScheme.error
-    val scale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
+    val scale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+    var phase by remember(session) { mutableFloatStateOf(0f) }
+    var level by remember(session) { mutableFloatStateOf(0f) }
+    if (scale > 0f) {
+        LaunchedEffect(session, scale) {
+            var previous = withInfiniteAnimationFrameMillis { it }
+            while (true) {
+                withInfiniteAnimationFrameMillis { now ->
+                    val elapsed = (now - previous).toFloat()
+                    previous = now
+                    phase = (phase + elapsed / (900f * scale)) % 1f
+                    val target = session.level
+                    val response = if (target > level) 45f else 160f
+                    level += (target - level) * (1f - exp(-elapsed / response))
+                }
+            }
+        }
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Canvas(Modifier.size(8.dp)) { drawCircle(red) }
         ElapsedTime(start)
-        // RMS samples invalidate only the drawing, never the composer layout or transcript.
-        Canvas(Modifier.weight(1f).height(24.dp)) {
-            if (scale?.scaleFactor == 0f) return@Canvas
+        // Only this layer reads per-frame state. A small listening wave continues even
+        // on recognizers that never report RMS; speech increases its amplitude.
+        Canvas(Modifier.weight(1f).height(24.dp).graphicsLayer()) {
+            if (scale == 0f) return@Canvas
+            val angle = phase * 2 * PI
+            val speech = level
             val gap = 5.dp.toPx()
             val count = minOf(13, (size.width / gap).toInt())
             repeat(count) { bar ->
                 val x = (bar + 0.5f) * gap
-                val half =
-                    1.dp.toPx() + session.level * size.height * (0.16f + (bar * 3 % 5) * 0.07f)
+                val wave = 0.65f + 0.35f * sin(angle - bar * 0.8).toFloat()
+                val amplitude = 0.06f + speech * (0.22f + (bar * 3 % 5) * 0.03f)
+                val half = 1.dp.toPx() + size.height * amplitude * wave
                 drawLine(
                     red,
                     Offset(x, center.y - half),

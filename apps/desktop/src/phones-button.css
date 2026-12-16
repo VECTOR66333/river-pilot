@@ -1,0 +1,182 @@
+.phones-button {
+  position: relative;
+}
+.phones-dot {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 1.5px var(--sidebar);
+}
+.phones-popover {
+  position: fixed;
+  z-index: 60;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 56px);
+  overflow-y: auto;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--canvas);
+  color: var(--text);
+  box-shadow: 0 10px 30px var(--overlay);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.phones-popover:focus {
+  outline: none;
+}
+:root[data-theme='dark'] .phones-popover {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--border) 75%, var(--control) 25%);
+}
+.phones-popover > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.phones-popover h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.phones-popover > header > button {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  margin: -4px -6px -4px 0;
+  padding: 0;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.phones-popover > header > button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.phones-popover > p {
+  margin: 0;
+}
+.phones-popover > p.muted {
+  font-size: 12px;
+}
+.phones-popover > ul {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.phones-popover li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.phones-popover-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.2px var(--subtle);
+}
+li[data-connected='true'] > .phones-popover-dot {
+  background: var(--success);
+  box-shadow: none;
+}
+.phones-popover-phone {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.phones-popover-phone > strong {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phones-popover-phone > .muted {
+  font-size: 12px;
+}
+/* Pair a phone, the one thing to do here, across the popover. */
+.phones-popover > p > button {
+  width: 100%;
+}
+/* Where to get the iPhone app, until an iPhone is paired: a picture, the same in either theme. */
+.phone-app {
+  position: relative;
+  flex: none;
+  height: 166px;
+  margin-top: 4px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #16181d;
+  color: #fff;
+}
+.phone-app::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%);
+  content: '';
+  pointer-events: none;
+}
+.phone-app-marks {
+  position: absolute;
+  inset: 0;
+  opacity: 0.16;
+  mask-image: linear-gradient(150deg, transparent 35%, #000);
+}
+.phone-app > div {
+  position: absolute;
+  inset: 16px 130px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.phone-app h4 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+.phone-app p {
+  margin: 6px 0 0;
+  color: rgb(255 255 255 / 72%);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.phone-app button {
+  margin-top: auto;
+  padding: 5px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: #fff;
+  color: #0b1020;
+  font-size: 12px;
+  font-weight: 600;
+}
+.phone-app button:hover {
+  background: #e6eaf6;
+}
+.phone-app button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+.phone-app-phone {
+  position: absolute;
+  right: 12px;
+  bottom: 0;
+  filter: drop-shadow(0 8px 16px rgb(0 0 0 / 35%));
+}

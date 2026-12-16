@@ -210,7 +210,9 @@ export function describe(
   const { endpoint, listener } = status;
   if (!shown.phones)
     return endpoint.state === 'off' && listener.state === 'off'
-      ? 'Phones can’t connect to this computer.'
+      ? status.phones.length
+        ? 'Phones can’t connect to this computer.'
+        : 'No phone is paired, so nothing runs for phones.'
       : 'Stopping… phones can still connect until this computer stops listening.';
   if (!saved) return 'Applying…';
   switch (endpoint.state) {

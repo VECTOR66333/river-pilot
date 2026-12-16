@@ -102,8 +102,8 @@ files and its connection to the app.
 
 ## Phones
 
-Phones are off until you allow them in Settings → Phones.
-While they are off, River Pilot runs nothing for them and contacts no relay or
+Phones are off until you choose **Pair a phone**, and again once no phone is
+paired. While they are off, River Pilot runs nothing for them and contacts no relay or
 lookup service.
 
 While phones are allowed, the computer and its phones talk over Iroh,
@@ -168,7 +168,7 @@ Host links share the daemon's Iroh endpoint and relay and lookup settings with
 [Phones](#phones) (`connections.toml`). Computers connect directly when they
 can; otherwise their traffic goes through a relay (n0.computer's public relays
 by default, your own `iroh-relay`, or none, as configured in `connections.toml`,
-or in Settings → Phones when phones are allowed). A relay and
+or in Settings → Phones). A relay and
 anyone on the path see the same metadata as for phones — both computers' IP
 addresses and endpoint ids, connection timing, and packet sizes — never the
 link's or SSH stream's content. With lookup on, a computer with allowed inbound

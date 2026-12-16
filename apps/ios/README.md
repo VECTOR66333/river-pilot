@@ -43,9 +43,16 @@ threads and delegated families, each warp a card in its colour. Under All,
 activity and unread changes do not move rows, and quiet threads beyond four
 fold behind one row, as on the desktop; Needs you lists only what waits on
 you, most pressing first. Sidebar options selects the desktop and Active or
-Backlog. A thread's place is the desktop's to change. A long press on a
-warp's header opens a sheet that reorders and renames that computer's
-warps, with the desktop's own actions (`move_warp`, `update_warp`), on a
+Backlog. On computers with `placementEdits`, long press a top-level thread
+or use its VoiceOver actions to move it. Backlog and Retire ask first.
+Moving back to Active is immediate. Retiring an empty thread deletes it.
+You can restore saved threads on your computer. Unsent messages, uploads
+and answers stay in memory when you return to the list and prevent
+retirement. If a thread disappears while you’re writing, expand Unsent
+draft in the thread list to copy the text and attachment paths before
+closing the app. A long press on a warp's header opens a sheet
+that reorders and renames that computer's warps, with the desktop's own
+actions (`move_warp`, `update_warp`), on a
 host that advertises `warpEdits`. Opening a replicated thread still connects
 to its owner.
 
@@ -70,9 +77,9 @@ TestFlight is the release channel. After the Apple setup below, each dispatch
 of `river-pilot-ios.yml` on `main` builds and uploads to TestFlight.
 
 The app connects straight to your River Pilot computers over Iroh or a network you set up: the same Wi-Fi, Tailscale or WireGuard ([docs/phones.md](../../docs/phones.md)).
-To pair, open River Pilot's Settings → Phones on your computer, turn on **Allow
-phones to connect**, and choose **Pair a phone**. Scan the code with the Camera app and open it in
-River Pilot, or paste the link on the app's first screen. You can pair multiple computers at once
+To pair, click the phone icon at the top right of River Pilot on your computer (or open its Settings → Phones) and choose **Pair a phone**. On the phone, the app's welcome leads to a page
+that shows those clicks on a toy desktop, then to a scanner for the code; a link can be pasted there
+instead, and the Camera app still opens a scanned code in River Pilot. You can pair multiple computers at once
 from **Settings → Computers → Add a computer**; every paired computer connects simultaneously,
 while **Threads** follows the sidebar order of the selected computer. **Settings → Computers** lets
 you switch the selected computer or **Forget** any paired computer individually, and

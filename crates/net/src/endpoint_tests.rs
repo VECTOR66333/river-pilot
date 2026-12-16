@@ -23,12 +23,15 @@ use tokio::{
 
 use crate::{
     admission::{
-        HANDSHAKES, Pool, SOURCE_HANDSHAKES, STRANGERS, STRIKES, Source, UNWELCOMED_PER_ID,
+        HANDSHAKES, Pool, SOURCE_HANDSHAKES, STRANGERS, STRIKES, Source, TEAM_CONNECTIONS,
+        TEAM_CONNECTIONS_PER_ID, TEAM_HANDSHAKES, TEAM_UNWELCOMED, TeamHandshake,
+        UNWELCOMED_PER_ID,
     },
     close::{Close, CloseCode},
     endpoint::{
         BEFORE_WELCOME_WINDOW, Endpoint, LINK_ALPN, Metered, Options, Protocol,
-        RETRY_TOKEN_LIFETIME, Unwelcomed, Welcomed, alpn_unserved,
+        RETRY_TOKEN_LIFETIME, Unwelcomed, Welcomed, admit_error_exempt_from_strikes, alpn_unserved,
+        handshake_error_exempt_from_strikes, is_alpn_unserved,
     },
     frame::{read_frame, write_frame},
     paths::PathKind,
@@ -102,6 +105,7 @@ struct TestProtocol {
     alpn: &'static [u8],
     mode: Mode,
     known: Mutex<HashSet<EndpointId>>,
+    team_known: Mutex<HashSet<EndpointId>>,
     events: mpsc::UnboundedSender<Event>,
     stream_limits: Option<(u32, u32)>,
 }
@@ -113,6 +117,16 @@ impl Protocol for TestProtocol {
 
     fn knows(&self, id: &EndpointId) -> bool {
         self.known.lock().contains(id)
+    }
+
+    fn pool_for(&self, id: &EndpointId) -> Pool {
+        if self.knows(id) {
+            Pool::Paired
+        } else if self.team_known.lock().contains(id) {
+            Pool::Team
+        } else {
+            Pool::Stranger
+        }
     }
 
     fn after_welcome_bidi_streams(&self) -> u32 {
@@ -291,6 +305,7 @@ fn protocol(
             alpn,
             mode,
             known: Mutex::default(),
+            team_known: Mutex::default(),
             events,
             stream_limits: None,
         }),
@@ -1712,6 +1727,7 @@ async fn a_protocol_that_declares_one_stream_keeps_a_welcomed_peer_to_one_stream
         alpn: ALPN,
         mode: Mode::Hello,
         known: Mutex::default(),
+        team_known: Mutex::default(),
         events,
         stream_limits: Some((1, 0)),
     });
@@ -2435,4 +2451,780 @@ async fn the_relay_status_says_when_the_home_relay_is_connected() {
     assert_eq!(connected.len(), 1);
     assert_eq!(connected[0].url(), &url);
     assert!(connected[0].last_error().is_none());
+}
+
+#[test]
+fn team_close_codes_match_assigned_numbers_and_carry_no_tokens() {
+    assert_eq!(CloseCode::TEAM_REVOKED.get(), 4010);
+    assert_eq!(CloseCode::TEAM_OFF.get(), 4011);
+    assert!(!CloseCode::TEAM_REVOKED.carries_token());
+    assert!(!CloseCode::TEAM_OFF.carries_token());
+}
+
+#[tokio::test]
+async fn add_and_remove_protocol_live_closes_only_removed_alpn_without_interrupting_other_alpns() {
+    const TEAM_ALPN: &[u8] = b"river-pilot/team/1";
+
+    let (link_proto, mut link_events) = protocol(LINK_ALPN, Mode::Hold);
+    let server = within(Endpoint::bind(
+        Options::new(loopback_settings(0), SecretKey::generate()).protocol(link_proto.clone()),
+    ))
+    .await
+    .expect("server binds with link protocol");
+    let server_addr = EndpointAddr::new(server.id())
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, server.port())));
+
+    let host_peer = within(Endpoint::bind(Options::new(
+        loopback_settings(0),
+        SecretKey::generate(),
+    )))
+    .await
+    .expect("host peer binds");
+    link_proto.known.lock().insert(host_peer.id());
+
+    // Establish an active host-link connection on LINK_ALPN.
+    let host_conn = within(host_peer.connect(server_addr.clone(), LINK_ALPN))
+        .await
+        .expect("host peer connects on LINK_ALPN");
+    match within(link_events.recv()).await {
+        Some(Event::Held { decide, pool, .. }) => {
+            assert_eq!(pool, Pool::Paired);
+            decide.send(Decision::Echo).ok().expect("echo decision");
+        }
+        _ => panic!("expected held link connection"),
+    }
+    match within(link_events.recv()).await {
+        Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, LINK_ALPN),
+        _ => panic!("expected welcomed link connection"),
+    }
+    let (mut host_send, mut host_recv) = within(host_conn.open_bi()).await.expect("open link bidi");
+    round_trip(&mut host_send, &mut host_recv, b"before-team-add").await;
+
+    // Add TEAM_ALPN live without restarting the endpoint.
+    let (team_proto, mut team_events) = protocol(TEAM_ALPN, Mode::Hold);
+    let team_peer = within(Endpoint::bind(Options::new(
+        loopback_settings(0),
+        SecretKey::generate(),
+    )))
+    .await
+    .expect("team peer binds");
+    team_proto.team_known.lock().insert(team_peer.id());
+    server
+        .add_protocol(team_proto.clone())
+        .expect("add_protocol succeeds");
+
+    // Open one welcomed connection and one still-unwelcomed connection on TEAM_ALPN.
+    let team_welcomed = within(team_peer.connect(server_addr.clone(), TEAM_ALPN))
+        .await
+        .expect("team peer connects (welcomed)");
+    match within(team_events.recv()).await {
+        Some(Event::Held { decide, pool, .. }) => {
+            assert_eq!(pool, Pool::Team);
+            decide.send(Decision::Echo).ok().expect("welcome team conn");
+        }
+        _ => panic!("expected held team connection"),
+    }
+    match within(team_events.recv()).await {
+        Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, TEAM_ALPN),
+        _ => panic!("expected welcomed team connection"),
+    }
+    let (mut team_send, mut team_recv) = within(team_welcomed.open_bi())
+        .await
+        .expect("open team bidi");
+    round_trip(&mut team_send, &mut team_recv, b"team-live").await;
+
+    let team_unwelcomed = within(team_peer.connect(server_addr.clone(), TEAM_ALPN))
+        .await
+        .expect("team peer connects (unwelcomed)");
+    let _held_unwelcomed = match within(team_events.recv()).await {
+        Some(Event::Held { decide, pool, .. }) => {
+            assert_eq!(pool, Pool::Team);
+            decide
+        }
+        _ => panic!("expected second held team connection"),
+    };
+    assert_eq!(server.pools().lock().team_counts(), (1, 2));
+
+    // Remove TEAM_ALPN live with CloseCode::TEAM_OFF.
+    assert!(
+        server.remove_protocol(TEAM_ALPN, Close::new(CloseCode::TEAM_OFF, "team off")),
+        "remove_protocol returns true for a registered ALPN"
+    );
+    assert!(
+        !server.remove_protocol(TEAM_ALPN, Close::new(CloseCode::TEAM_OFF, "team off")),
+        "remove_protocol is idempotent once removed"
+    );
+
+    // (a) Both welcomed and unwelcomed TEAM_ALPN connections close immediately with TEAM_OFF.
+    assert_eq!(
+        closed_with(&team_welcomed).await,
+        Some(CloseCode::TEAM_OFF.get())
+    );
+    assert_eq!(
+        closed_with(&team_unwelcomed).await,
+        Some(CloseCode::TEAM_OFF.get())
+    );
+
+    // Wait for serve tasks to release team slots and verify zero false source strikes.
+    within(async {
+        while server.pools().lock().team_counts() != (0, 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        server.sources().lock().strikes(Daemon::loopback()),
+        0,
+        "server-side remove_protocol must not strike direct sources"
+    );
+
+    // (b) Subsequent dials to TEAM_ALPN fail cleanly with alpn_unserved, and
+    // repeated post-removal retries (> STRIKES) must NOT strike or cool off
+    // the direct source for other ALPNs such as LINK_ALPN.
+    for _ in 0..(STRIKES + 4) {
+        let after_err = within(team_peer.connect(server_addr.clone(), TEAM_ALPN))
+            .await
+            .expect_err("removed ALPN must be unserved");
+        assert!(alpn_unserved(&after_err), "{after_err:#}");
+    }
+    within(async {
+        while server.sources().lock().waiting(Daemon::loopback()) > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        server.sources().lock().strikes(Daemon::loopback()),
+        0,
+        "post-removal unserved-ALPN dials must not strike or cool off the direct source"
+    );
+    // A brand-new direct LINK_ALPN connection from the same source still succeeds.
+    let fresh_link = within(host_peer.connect(server_addr.clone(), LINK_ALPN))
+        .await
+        .expect("fresh LINK_ALPN dial from same source must not be cooled off");
+    match within(link_events.recv()).await {
+        Some(Event::Held { decide, pool, .. }) => {
+            assert_eq!(pool, Pool::Paired);
+            decide
+                .send(Decision::Echo)
+                .ok()
+                .expect("welcome fresh link");
+        }
+        _ => panic!("expected held fresh link connection"),
+    }
+    within(link_events.recv()).await;
+    let (mut fresh_send, mut fresh_recv) = within(fresh_link.open_bi())
+        .await
+        .expect("fresh link stream");
+    round_trip(
+        &mut fresh_send,
+        &mut fresh_recv,
+        b"fresh-link-after-retries",
+    )
+    .await;
+    drop((fresh_send, fresh_recv));
+    fresh_link.close(0u32.into(), b"done");
+
+    // (c) Existing connection on LINK_ALPN stays 100% alive and passes traffic.
+    assert!(
+        host_conn.close_reason().is_none(),
+        "existing LINK_ALPN connection must not close on remove_protocol"
+    );
+    round_trip(&mut host_send, &mut host_recv, b"after-team-remove-same").await;
+    let (mut host_send2, mut host_recv2) = within(host_conn.open_bi())
+        .await
+        .expect("new stream on LINK_ALPN after remove_protocol");
+    round_trip(&mut host_send2, &mut host_recv2, b"after-team-remove-new").await;
+
+    // Re-adding TEAM_ALPN live works symmetrically and serves connections again.
+    let (team_proto2, mut team_events2) = protocol(TEAM_ALPN, Mode::Hello);
+    team_proto2.team_known.lock().insert(team_peer.id());
+    server
+        .add_protocol(team_proto2)
+        .expect("re-adding removed ALPN succeeds");
+    let readded = within(team_peer.connect(server_addr, TEAM_ALPN))
+        .await
+        .expect("team peer connects after re-adding TEAM_ALPN");
+    let (mut r_send, mut r_recv) = hello(&readded).await;
+    match within(team_events2.recv()).await {
+        Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, TEAM_ALPN),
+        _ => panic!("expected welcomed connection after re-add"),
+    }
+    round_trip(&mut r_send, &mut r_recv, b"team-readded").await;
+
+    drop((
+        host_send, host_recv, host_send2, host_recv2, team_send, team_recv, r_send, r_recv,
+    ));
+    host_conn.close(0u32.into(), b"done");
+    readded.close(0u32.into(), b"done");
+    within(host_peer.shut(Close::restarting())).await;
+    within(team_peer.shut(Close::restarting())).await;
+    within(server.close(Close::restarting())).await;
+    assert!(
+        !server.remove_protocol(LINK_ALPN, Close::new(CloseCode::TEAM_OFF, "closed")),
+        "remove_protocol returns false on a closed endpoint"
+    );
+    within(server.shut(Close::restarting())).await;
+}
+
+#[tokio::test]
+async fn close_protocol_peer_revokes_only_target_peer_on_target_alpn() {
+    const TEAM_ALPN: &[u8] = b"river-pilot/team/1";
+
+    let (link_proto, mut link_events) = protocol(LINK_ALPN, Mode::Hello);
+    let (team_proto, mut team_events) = protocol(TEAM_ALPN, Mode::Hello);
+    let server = within(Endpoint::bind(
+        Options::new(loopback_settings(0), SecretKey::generate())
+            .protocol(link_proto.clone())
+            .protocol(team_proto.clone()),
+    ))
+    .await
+    .expect("server binds");
+    let server_addr = EndpointAddr::new(server.id())
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, server.port())));
+
+    let peer_a = within(Endpoint::bind(Options::new(
+        loopback_settings(0),
+        SecretKey::generate(),
+    )))
+    .await
+    .expect("peer A binds");
+    let peer_b = within(Endpoint::bind(Options::new(
+        loopback_settings(0),
+        SecretKey::generate(),
+    )))
+    .await
+    .expect("peer B binds");
+    link_proto.known.lock().insert(peer_a.id());
+    team_proto.team_known.lock().insert(peer_a.id());
+    team_proto.team_known.lock().insert(peer_b.id());
+
+    // Peer A opens two connections on TEAM_ALPN and one on LINK_ALPN.
+    let a_team_1 = within(peer_a.connect(server_addr.clone(), TEAM_ALPN))
+        .await
+        .expect("peer A team conn 1");
+    let (mut a1_send, mut a1_recv) = hello(&a_team_1).await;
+    within(team_events.recv()).await;
+    round_trip(&mut a1_send, &mut a1_recv, b"a1").await;
+
+    let a_team_2 = within(peer_a.connect(server_addr.clone(), TEAM_ALPN))
+        .await
+        .expect("peer A team conn 2");
+    let (mut a2_send, mut a2_recv) = hello(&a_team_2).await;
+    within(team_events.recv()).await;
+    round_trip(&mut a2_send, &mut a2_recv, b"a2").await;
+
+    let a_link = within(peer_a.connect(server_addr.clone(), LINK_ALPN))
+        .await
+        .expect("peer A link conn");
+    let (mut al_send, mut al_recv) = hello(&a_link).await;
+    within(link_events.recv()).await;
+    round_trip(&mut al_send, &mut al_recv, b"a-link").await;
+
+    // Peer B opens a connection on TEAM_ALPN.
+    let b_team = within(peer_b.connect(server_addr, TEAM_ALPN))
+        .await
+        .expect("peer B team conn");
+    let (mut b_send, mut b_recv) = hello(&b_team).await;
+    within(team_events.recv()).await;
+    round_trip(&mut b_send, &mut b_recv, b"b1").await;
+
+    // Revoke ONLY Peer A on TEAM_ALPN with CloseCode::TEAM_REVOKED.
+    let closed = server.close_protocol_peer(
+        TEAM_ALPN,
+        peer_a.id(),
+        Close::new(CloseCode::TEAM_REVOKED, "teammate revoked"),
+    );
+    assert_eq!(closed, 2, "both of Peer A's TEAM_ALPN connections close");
+    assert_eq!(
+        closed_with(&a_team_1).await,
+        Some(CloseCode::TEAM_REVOKED.get())
+    );
+    assert_eq!(
+        closed_with(&a_team_2).await,
+        Some(CloseCode::TEAM_REVOKED.get())
+    );
+
+    // Peer B on TEAM_ALPN and Peer A on LINK_ALPN stay completely untouched.
+    assert!(
+        b_team.close_reason().is_none(),
+        "Peer B on TEAM_ALPN must stay connected"
+    );
+    round_trip(&mut b_send, &mut b_recv, b"b-still-alive").await;
+
+    assert!(
+        a_link.close_reason().is_none(),
+        "Peer A on LINK_ALPN must stay connected"
+    );
+    round_trip(&mut al_send, &mut al_recv, b"a-link-still-alive").await;
+
+    // Calling close_protocol_peer for a peer with no connections on that ALPN returns 0.
+    assert_eq!(
+        server.close_protocol_peer(
+            TEAM_ALPN,
+            SecretKey::generate().public(),
+            Close::new(CloseCode::TEAM_REVOKED, "unknown"),
+        ),
+        0
+    );
+
+    drop((
+        a1_send, a1_recv, a2_send, a2_recv, al_send, al_recv, b_send, b_recv,
+    ));
+    a_link.close(0u32.into(), b"done");
+    b_team.close(0u32.into(), b"done");
+    within(peer_a.shut(Close::restarting())).await;
+    within(peer_b.shut(Close::restarting())).await;
+    within(server.shut(Close::restarting())).await;
+}
+
+#[tokio::test]
+async fn saturated_team_pool_and_handshakes_never_starve_paired_devices() {
+    const PHONE_ALPN: &[u8] = b"river-pilot/phone/1";
+    const TEAM_ALPN: &[u8] = b"river-pilot/team/1";
+
+    let (map, url, _relay_server) = relay().await;
+    let (link_proto, mut link_events) = protocol(LINK_ALPN, Mode::Hold);
+    let (phone_proto, mut phone_events) = protocol(PHONE_ALPN, Mode::Hold);
+    let (team_proto, mut team_events) = protocol(TEAM_ALPN, Mode::Hold);
+
+    let mut options = Options::new(
+        Connections {
+            relays: Relays::Custom(vec![url.clone()]),
+            ..loopback_settings(0)
+        },
+        SecretKey::generate(),
+    )
+    .protocol(link_proto.clone())
+    .protocol(phone_proto.clone())
+    .protocol(team_proto.clone());
+    options.test.insecure_relay_tls = true;
+    options.test.relay_only = true;
+    options.test.no_port_mapping = true;
+    let server = within(Endpoint::bind(options))
+        .await
+        .expect("relayed server binds");
+    within(server.online()).await;
+    let server_addr = EndpointAddr::new(server.id()).with_relay_url(url);
+
+    // Establish an existing Pool::Paired connection on LINK_ALPN before saturating Pool::Team.
+    let existing_paired = relayed_phone(&map).await;
+    link_proto.known.lock().insert(existing_paired.id());
+    let link_conn = within(existing_paired.connect(server_addr.clone(), LINK_ALPN))
+        .await
+        .expect("existing paired host connects");
+    match within(link_events.recv()).await {
+        Some(Event::Held { pool, decide, .. }) => {
+            assert_eq!(pool, Pool::Paired);
+            decide.send(Decision::Echo).ok().expect("welcome link");
+        }
+        _ => panic!("expected held link connection"),
+    }
+    within(link_events.recv()).await;
+    let (mut link_send, mut link_recv) = within(link_conn.open_bi()).await.expect("link stream");
+    round_trip(&mut link_send, &mut link_recv, b"paired-before-saturation").await;
+
+    // Spin up 16 team peers (TEAM_CONNECTIONS / TEAM_CONNECTIONS_PER_ID = 16)
+    // and saturate BOTH TEAM_UNWELCOMED (16) and TEAM_CONNECTIONS (64) at once:
+    // each peer opens 3 welcomed connections (48) + 1 held unwelcomed connection (16).
+    let peer_count = TEAM_CONNECTIONS / TEAM_CONNECTIONS_PER_ID;
+    assert_eq!(peer_count, TEAM_UNWELCOMED);
+    let mut team_peers = Vec::with_capacity(peer_count);
+    for _ in 0..peer_count {
+        let p = relayed_phone(&map).await;
+        team_proto.team_known.lock().insert(p.id());
+        team_peers.push(p);
+    }
+
+    let mut welcomed_team_conns = Vec::with_capacity(TEAM_CONNECTIONS);
+    let mut held_team_decisions = Vec::with_capacity(TEAM_UNWELCOMED);
+
+    // 1. Open (TEAM_CONNECTIONS_PER_ID - 1) welcomed connections per peer = 48 welcomed.
+    for peer in &team_peers {
+        for _ in 0..(TEAM_CONNECTIONS_PER_ID - 1) {
+            let conn = within(peer.connect(server_addr.clone(), TEAM_ALPN))
+                .await
+                .expect("team peer connects");
+            match within(team_events.recv()).await {
+                Some(Event::Held { pool, decide, .. }) => {
+                    assert_eq!(pool, Pool::Team);
+                    decide.send(Decision::Echo).ok().expect("welcome team");
+                }
+                _ => panic!("expected held team connection"),
+            }
+            match within(team_events.recv()).await {
+                Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, TEAM_ALPN),
+                _ => panic!("expected welcomed team connection"),
+            }
+            welcomed_team_conns.push(conn);
+        }
+    }
+    assert_eq!(
+        server.pools().lock().team_counts(),
+        (0, TEAM_CONNECTIONS - TEAM_UNWELCOMED)
+    );
+
+    // 2. Open 1 unwelcomed connection per peer = 16 unwelcomed, hitting 16/16 unwelcomed AND 64/64 active.
+    for peer in &team_peers {
+        let conn = within(peer.connect(server_addr.clone(), TEAM_ALPN))
+            .await
+            .expect("team peer opens unwelcomed slot");
+        match within(team_events.recv()).await {
+            Some(Event::Held { pool, decide, .. }) => {
+                assert_eq!(pool, Pool::Team);
+                held_team_decisions.push(decide);
+            }
+            _ => panic!("expected held team connection"),
+        }
+        welcomed_team_conns.push(conn);
+    }
+    assert_eq!(
+        server.pools().lock().team_counts(),
+        (TEAM_UNWELCOMED, TEAM_CONNECTIONS)
+    );
+
+    // Another known team peer is rejected with CloseCode::RETRY while Pool::Team is saturated.
+    let overflow_team = relayed_phone(&map).await;
+    team_proto.team_known.lock().insert(overflow_team.id());
+    match within(overflow_team.connect(server_addr.clone(), TEAM_ALPN)).await {
+        Ok(conn) => assert_eq!(closed_with(&conn).await, Some(CloseCode::RETRY.get())),
+        Err(error) => panic!("expected RETRY close when team pool is full, got {error}"),
+    }
+
+    // Welcome all 16 held team connections so all 64 slots are welcomed active connections (0 unwelcomed, 64 active).
+    for decide in held_team_decisions {
+        decide.send(Decision::Echo).ok().expect("welcome held team");
+        match within(team_events.recv()).await {
+            Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, TEAM_ALPN),
+            _ => panic!("expected welcomed team connection"),
+        }
+    }
+    assert_eq!(server.pools().lock().team_counts(), (0, TEAM_CONNECTIONS));
+
+    // Even with 0 unwelcomed, a 65th concurrent team connection is still rejected with RETRY.
+    match within(overflow_team.connect(server_addr.clone(), TEAM_ALPN)).await {
+        Ok(conn) => assert_eq!(closed_with(&conn).await, Some(CloseCode::RETRY.get())),
+        Err(error) => panic!("expected RETRY close when TEAM_CONNECTIONS is full, got {error}"),
+    }
+
+    // Also saturate EVERY team handshake place (TEAM_HANDSHAKES) and EVERY shared handshake place (HANDSHAKES).
+    let team_hs_places = server.team_handshakes();
+    let held_team_hs: Vec<TeamHandshake> = (0..TEAM_HANDSHAKES)
+        .map(|_| {
+            TeamHandshake::take(&team_hs_places, SecretKey::generate().public())
+                .expect("team handshake slot")
+        })
+        .collect();
+    let held_shared_hs = server
+        .handshakes()
+        .try_acquire_many_owned(HANDSHAKES as u32)
+        .expect("every shared handshake slot");
+    assert!(
+        within(overflow_team.connect(server_addr.clone(), TEAM_ALPN))
+            .await
+            .is_err(),
+        "known team peer is refused immediately when TEAM_HANDSHAKES is saturated"
+    );
+
+    // PROOF OF ZERO STARVATION FOR Pool::Paired:
+    // 1. Existing established LINK_ALPN connection continues exchanging traffic uninterrupted.
+    round_trip(&mut link_send, &mut link_recv, b"paired-during-saturation").await;
+    let (mut link_send2, mut link_recv2) = within(link_conn.open_bi())
+        .await
+        .expect("new stream on established paired link during team saturation");
+    round_trip(
+        &mut link_send2,
+        &mut link_recv2,
+        b"paired-new-stream-during-saturation",
+    )
+    .await;
+
+    // 2. A brand-new paired phone handshakes on PHONE_ALPN, enters Pool::Paired, welcomes, and passes traffic.
+    let new_paired_phone = relayed_phone(&map).await;
+    phone_proto.known.lock().insert(new_paired_phone.id());
+    let phone_conn = within(new_paired_phone.connect(server_addr.clone(), PHONE_ALPN))
+        .await
+        .expect("new paired phone handshakes with zero starvation despite saturated Pool::Team");
+    match within(phone_events.recv()).await {
+        Some(Event::Held {
+            peer, pool, decide, ..
+        }) => {
+            assert_eq!(peer, new_paired_phone.id());
+            assert_eq!(pool, Pool::Paired);
+            decide.send(Decision::Echo).ok().expect("welcome phone");
+        }
+        _ => panic!("expected held paired phone connection"),
+    }
+    match within(phone_events.recv()).await {
+        Some(Event::Welcomed { alpn, .. }) => assert_eq!(alpn, PHONE_ALPN),
+        _ => panic!("expected welcomed paired phone connection"),
+    }
+    let (mut p_send, mut p_recv) = within(phone_conn.open_bi()).await.expect("phone bidi");
+    round_trip(&mut p_send, &mut p_recv, b"paired-phone-ok").await;
+
+    // Tear down all saturated team connections and handshake guards; verify every team slot returns to zero.
+    for conn in welcomed_team_conns {
+        conn.close(0u32.into(), b"done");
+    }
+    drop(held_team_hs);
+    drop(held_shared_hs);
+    within(async {
+        while server.pools().lock().team_counts() != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(server.team_handshakes().lock().total(), 0);
+
+    // Team peer can connect cleanly again once capacity frees up.
+    let recovered = within(overflow_team.connect(server_addr, TEAM_ALPN))
+        .await
+        .expect("team peer connects after team pool drains");
+    match within(team_events.recv()).await {
+        Some(Event::Held { pool, decide, .. }) => {
+            assert_eq!(pool, Pool::Team);
+            decide.send(Decision::Echo).ok().expect("welcome recovered");
+        }
+        _ => panic!("expected held recovered team connection"),
+    }
+    within(team_events.recv()).await;
+    let (mut rec_send, mut rec_recv) = within(recovered.open_bi()).await.expect("recovered stream");
+    round_trip(&mut rec_send, &mut rec_recv, b"recovered").await;
+
+    drop((
+        link_send, link_recv, link_send2, link_recv2, p_send, p_recv, rec_send, rec_recv,
+    ));
+    link_conn.close(0u32.into(), b"done");
+    phone_conn.close(0u32.into(), b"done");
+    recovered.close(0u32.into(), b"done");
+    within(server.shut(Close::restarting())).await;
+}
+
+#[tokio::test]
+async fn intentional_retry_refusals_do_not_strike_source_while_real_failures_do() {
+    let mut daemon = daemon(Mode::Hold).await;
+    let client = phone().await;
+    let sources = daemon.endpoint.sources();
+
+    // Trigger > STRIKES (12) intentional CloseCode::RETRY backpressure refusals
+    // from the same direct source: none may accrue strikes or cool off the IP.
+    let retries = STRIKES + 4;
+    for _ in 0..retries {
+        let conn = within(client.connect(daemon.direct(), ALPN))
+            .await
+            .expect("source must remain admitted across RETRY responses");
+        let (_, _, decide) = daemon.held().await;
+        decide
+            .send(Decision::Refuse(Close::new(
+                CloseCode::RETRY,
+                "shedding load",
+            )))
+            .ok()
+            .expect("held");
+        assert_eq!(closed_with(&conn).await, Some(CloseCode::RETRY.get()));
+    }
+    within(async {
+        while sources.lock().waiting(Daemon::loopback()) > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        sources.lock().strikes(Daemon::loopback()),
+        0,
+        "intentional CloseCode::RETRY backpressure must accrue zero strikes"
+    );
+
+    // Subsequent dial from the same source succeeds and exchanges traffic.
+    let ok_conn = within(client.connect(daemon.direct(), ALPN))
+        .await
+        .expect("source is not cooled off after RETRY backpressure");
+    let (_, _, decide) = daemon.held().await;
+    decide.send(Decision::Echo).ok().expect("held");
+    daemon.welcomed().await;
+    let (mut send, mut recv) = within(ok_conn.open_bi()).await.expect("open bidi");
+    round_trip(&mut send, &mut recv, b"not-cooled-off").await;
+    drop((send, recv));
+    ok_conn.close(0u32.into(), b"done");
+
+    // Real failures (BAD_HELLO / TEAM_REVOKED) MUST still accrue strikes and cool off the source.
+    for i in 0..STRIKES {
+        let conn = within(client.connect(daemon.direct(), ALPN))
+            .await
+            .expect("admitted before STRIKES real failures");
+        let (_, _, decide) = daemon.held().await;
+        let close = if i % 2 == 0 {
+            Close::new(CloseCode::BAD_HELLO, "bad hello")
+        } else {
+            Close::new(CloseCode::TEAM_REVOKED, "revoked")
+        };
+        let expected_code = close.code.get();
+        decide.send(Decision::Refuse(close)).ok().expect("held");
+        assert_eq!(closed_with(&conn).await, Some(expected_code));
+    }
+    within(async {
+        while sources.lock().waiting(Daemon::loopback()) > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(sources.lock().strikes(Daemon::loopback()), STRIKES);
+    assert!(
+        within(client.connect(daemon.direct(), ALPN)).await.is_err(),
+        "real failures still trigger source cool-off after STRIKES"
+    );
+}
+
+#[tokio::test]
+async fn peer_supplied_alpn_close_0x178_is_not_exempt_from_handshake_strikes() {
+    use iroh::endpoint::{ConnectError, ConnectingError};
+
+    // Dialing an unserved ALPN makes the client observe the remote server's TLS
+    // `no_application_protocol` alert as `ConnectingError::ConnectionError`
+    // wrapping `ConnectionError::ConnectionClosed(crypto(120))` (code `0x178`).
+    // Outbound `is_alpn_unserved` MUST recognize it, while BOTH server-side
+    // strike-exemption helpers (`admit_error_exempt_from_strikes` and
+    // `handshake_error_exempt_from_strikes`) MUST return `false` so a
+    // peer-supplied close with code `0x178` can never evade `SourcePlace`
+    // strikes or cool-off. (Locally generated server-side ALPN rejections are
+    // verified exempt end-to-end in `add_and_remove_protocol_live_*`, which
+    // dials an unserved ALPN `STRIKES + 4` times and asserts `strikes == 0`.)
+    let daemon = daemon(Mode::Hello).await;
+    let client = phone().await;
+    let remote_err = within(client.connect(daemon.direct(), OTHER_ALPN))
+        .await
+        .expect_err("OTHER_ALPN is unserved");
+    let connecting_err = match &remote_err {
+        ConnectError::Connecting { source, .. } => source,
+        other => panic!("expected ConnectError::Connecting, got {other:?}"),
+    };
+    let conn_err = match connecting_err {
+        ConnectingError::ConnectionError { source, .. } => source,
+        other => panic!("expected ConnectingError::ConnectionError, got {other:?}"),
+    };
+    assert!(
+        matches!(conn_err, ConnectionError::ConnectionClosed(_)),
+        "expected remote ConnectionClosed(0x178), got {conn_err:?}"
+    );
+    assert!(
+        is_alpn_unserved(conn_err),
+        "outbound dialer recognizes remote ConnectionClosed(0x178)"
+    );
+    assert!(
+        !admit_error_exempt_from_strikes(conn_err),
+        "admit must NOT exempt peer-supplied ConnectionClosed(0x178) from strikes"
+    );
+    assert!(
+        !handshake_error_exempt_from_strikes(connecting_err),
+        "serve must NOT exempt peer-supplied ConnectionClosed(0x178) from strikes"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_handshake_after_sorter_releases_team_pool_slot_and_admits_fifth_connection() {
+    const TEAM_ALPN: &[u8] = b"river-pilot/team/1";
+
+    let (map, url, _relay_server) = relay().await;
+    let (team_proto, mut team_events) = protocol(TEAM_ALPN, Mode::Hold);
+    let mut options = Options::new(
+        Connections {
+            relays: Relays::Custom(vec![url.clone()]),
+            ..loopback_settings(0)
+        },
+        SecretKey::generate(),
+    )
+    .protocol(team_proto.clone());
+    options.test.insecure_relay_tls = true;
+    options.test.relay_only = true;
+    options.test.no_port_mapping = true;
+    let server = within(Endpoint::bind(options))
+        .await
+        .expect("relayed server binds");
+    within(server.online()).await;
+    let server_addr = EndpointAddr::new(server.id()).with_relay_url(url);
+
+    let team_peer = relayed_phone(&map).await;
+    team_proto.team_known.lock().insert(team_peer.id());
+    let mut in_flight = server.handshakes_in_flight();
+
+    // Repeat `TEAM_CONNECTIONS_PER_ID` (4) times for the SAME peer:
+    // 1. Hold dial #1 right after `Sorter::sort()` has inserted its `Pool::Team`
+    //    place into `Shared::sorted` (taking 1 unwelcomed + 1 active slot).
+    // 2. Dial #2 from the same peer completes first, triggering
+    //    `end_earlier_handshakes` which cancels dial #1's `accepting` future.
+    // 3. Verify dial #1's `Shared::sorted` entry is pruned and BOTH slots return
+    //    to zero once dial #2 closes.
+    for _ in 0..TEAM_CONNECTIONS_PER_ID {
+        let hold = server.hold_next_handshake();
+        let peer_first = team_peer.clone();
+        let addr_first = server_addr.clone();
+        let first_dial =
+            tokio::spawn(async move { peer_first.connect(addr_first, TEAM_ALPN).await });
+
+        // Wait until `Sorter::sort()` has inserted dial #1's `Pool::Team` place
+        // and paused inside `after_handshake`.
+        within(hold.reached.notified()).await;
+        assert_eq!(
+            server.pools().lock().team_counts(),
+            (1, 1),
+            "held handshake must hold one unwelcomed and one active Pool::Team slot"
+        );
+
+        // Dial #2 completes unheld and cancels dial #1 via `end_earlier_handshakes`.
+        let second_conn = within(team_peer.connect(server_addr.clone(), TEAM_ALPN))
+            .await
+            .expect("second dial from same peer completes");
+        match within(team_events.recv()).await {
+            Some(Event::Held { pool, decide, .. }) => {
+                assert_eq!(pool, Pool::Team);
+                decide
+                    .send(Decision::Refuse(Close::new(CloseCode::RETRY, "done")))
+                    .ok()
+                    .expect("refuse second conn");
+            }
+            _ => panic!("expected held second team connection"),
+        }
+        assert_eq!(
+            closed_with(&second_conn).await,
+            Some(CloseCode::RETRY.get())
+        );
+
+        // Wait deterministically for ALL in-flight handshakes (both dial #1 and #2)
+        // to exit, then wait for dial #1's task and yield for `serve` cleanup.
+        within(in_flight.wait_for(|&n| n == 0))
+            .await
+            .expect("in_flight watch open");
+        let _ = first_dial.await;
+        within(async {
+            while server.pools().lock().team_counts() != (0, 0) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(
+            server.pools().lock().team_counts(),
+            (0, 0),
+            "cancelled handshake must reclaim its Shared::sorted Pool::Team slot"
+        );
+    }
+
+    // A 5th connection from the SAME peer MUST be admitted, welcomed, and pass
+    // traffic (with the old leak, all TEAM_CONNECTIONS_PER_ID = 4 slots were
+    // permanently pinned and this 5th connection was refused!).
+    let fifth = within(team_peer.connect(server_addr, TEAM_ALPN))
+        .await
+        .expect("fifth connection from same peer must be admitted after cancellations");
+    match within(team_events.recv()).await {
+        Some(Event::Held { pool, decide, .. }) => {
+            assert_eq!(pool, Pool::Team);
+            decide.send(Decision::Echo).ok().expect("welcome fifth");
+        }
+        _ => panic!("expected held fifth team connection"),
+    }
+    within(team_events.recv()).await;
+    let (mut send, mut recv) = within(fifth.open_bi()).await.expect("open fifth bidi");
+    round_trip(&mut send, &mut recv, b"fifth-admitted").await;
+    drop((send, recv));
+    fifth.close(0u32.into(), b"done");
+    within(server.shut(Close::restarting())).await;
 }

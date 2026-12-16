@@ -225,7 +225,7 @@ async fn the_phones_commands_pair_a_phone_over_iroh_on_a_headless_host() -> Resu
         );
         let error = refused(&["pair", "--json"])?;
         ensure!(
-            error.contains("Allow phones to connect"),
+            error.contains("Phones are turned off"),
             "pair with phones off answered {error}"
         );
         // Never n0's relays in a test: direct only, on loopback.

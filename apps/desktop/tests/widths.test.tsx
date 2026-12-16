@@ -648,11 +648,12 @@ it('gives a destination the whole width beside the thread list, and the whole wi
   expect(container.querySelector('.conversation .destination-page')).not.toBeNull();
 });
 
-it("ends the title bar with the focused thread's actions, then the pane's button", async () => {
+it("ends the title bar with the focused thread's actions, the phone button, then the pane's button", async () => {
   await start();
   const end = container.querySelector('.title-side.end')!;
   expect([...end.children].map((child) => child.className)).toEqual([
     'workspace-chat-actions title-thread-actions',
+    'pane-toggle phones-button',
     'pane-toggle',
   ]);
 });

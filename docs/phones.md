@@ -20,7 +20,7 @@ relay or lookup service. `connections.toml`, beside `config.toml`, holds the
 settings:
 
 ```toml
-phones = true          # Allow phones to connect
+phones = true          # Phones may connect; set by pairing one
 relays = "public"      # "public" (n0.computer's), "none", or ["https://relay.example.com"]
 lookup = "public"      # "public" (n0's DNS), "none", or "https://dns.example.com/pkarr"
 listen = "all"         # "all" interfaces, or addresses such as ["100.101.102.103"]
@@ -100,7 +100,7 @@ certificate key, unpairs every phone, and records each removed device id in
 `phone_direct_revocations` (so direct re-pairing via linked computers requires
 a new interactive QR Allow, and existing direct pairings on linked computers
 must still be removed there). Use it only if this computer's key file may have
-been copied. A lost phone never needs it: revoke that phone instead (below).
+been copied. A lost phone never needs it: disconnect that phone instead (below).
 
 If a relay reports that another endpoint connected with this computer's id
 (a copied data directory, a cloned VM, or a stolen key), Settings and
@@ -149,7 +149,9 @@ never decides expiry by its own clock: it counts down the seconds the daemon
 says are left (`remaining`), and when none are, it takes the code off the
 screen and asks at once; the daemon's answer says expired, or shows a phone
 that presented the code in time. With a phone waiting, the prompt stays, and
-the daemon decides at the click whether the code expired. Closing the sheet
+the daemon decides at the click whether the code expired. An expired code
+keeps phones on no longer, though: where none is paired they go off, and the
+phone that waits is told its code expired. Closing the sheet
 or Settings, or the window going away, cancels the code.
 
 `phone_pair` and `phone_pair_state` read an offer as `open` or
@@ -245,7 +247,7 @@ and Settings) marks it "reported by the phone".
 
 ## Unpairing one phone is enough
 
-**Revoke** (`phone_revoke`, or `river-pilot-daemon phones revoke <id>`) deletes the
+**Disconnect** (`phone_revoke`, or `river-pilot-daemon phones revoke <id>`) deletes the
 phone's row in one transaction, so no hello with its key is taken on either
 path from then on, and closes its connections on both paths with 4001 at
 once, ahead of anything they had queued. Calls of its that had not started
@@ -269,15 +271,16 @@ one.
 `directPairRecoverable`): a phone
 already paired with a personal hub can request a short-lived (120 s),
 single-use, device-key-bound `v=2` offer from a directly linked personal peer
-unless `"Allow phones to connect"` was explicitly turned off there (`phones =
-false`, written by turning the switch off in Settings → Phones, by
+unless phones were explicitly turned off there (`phones =
+false`, written by the switch earlier builds had in Settings → Phones, by
 `river-pilot-daemon phones disable` including on a fresh install, or by an
 earlier build that saved `connections.toml` while phones were off). When
 `connections.phones` is unset (no `connections.toml` or no `phones` key) and
 every guard passes, the peer enables phones on demand, registers
 `river-pilot/phone/1` live on any running host-link endpoint without dropping
-existing host links, and issues the offer; an unlinked computer with phones
-unset still exposes no phone listener. The hub looks up the caller's
+existing host links, and issues the offer; once no code is open and no phone
+is paired, `connections.phones` goes back to unset. An unlinked computer with
+phones unset still exposes no phone listener. The hub looks up the caller's
 live `paired_phones` row and sends only that validated P-256 public key (never
 trusting phone-supplied keys or hosts); the peer keeps key-bound offers in a
 dedicated pool (16 global, 4 per calling peer, deduplicated per `(peer, key)`)
@@ -310,9 +313,18 @@ binary are recorded too; on the current build, phone-initiated `unpair` stays
 non-revoking, while an older binary running `unpair` during a rollback records a
 revocation fail-safe (manual QR re-pairing still works).
 
-**Unpair every phone…** (`phone_unpair_all`) deletes every row and records every
+**Disconnect every phone…** (`phone_unpair_all`) deletes every row and records every
 removed device id in `phone_direct_revocations` in one transaction, and closes
 every phone with 4001; it changes no key.
+
+**Phones with none paired:** the daemon takes `connections.phones` from `true`
+back to unset once no phone is paired and no code is open. It checks after every
+way a phone goes (`phone_revoke`, `phone_unpair_all`, `phone_reset`, and the
+phone's own `unpair`), when a window asks (`phone_rest`), and when a code opened
+with `rest: true` ends. The check and the write hold the lock every settings
+change and every new code takes, so one window closing its code never ends
+another's. A code from `river-pilot-daemon pair` does not set `rest`, and an
+explicit `false` stays.
 
 ## Moving from wss://
 
@@ -340,8 +352,9 @@ refuses pairing claims (new phones pair over Iroh), and its welcome gains an
 `iroh` field: the endpoint id, relays, lookup and direct addresses. An app
 that knows the field dials there, signs the same chip key, and moves; an
 older app ignores it. `phones.toml`'s `enabled` follows `connections.toml`'s
-`phones`, so a build from before Iroh, which reads only `phones.toml`, never
-turns on after a rollback what was turned off.
+`phones`, unset included, so a build from before Iroh, which reads only
+`phones.toml`, never turns on after a rollback what was turned off, or what
+went off with no phone paired.
 
 | Phone app | Computer | What happens |
 | --- | --- | --- |
@@ -405,7 +418,7 @@ Iroh there pairs again after a rollback. Confirmed by the maintainer, Nov
 | A stolen phone transport key | At most 4 unwelcomed places and no access: every connection also needs the device-key signature from that phone's chip. |
 | A stolen `iroh.key` | Others can pose as this computer to its phones. Mode 0600, kept out of backups and snapshots, the duplicate-key warning, and Reset connection key. |
 | A revoked phone | Its row is gone: refused on both paths, its live connections closed at once, and computer-side revocation durably records the device id in local `phone_direct_revocations` (uncapped, surviving restarts and updates) to block silent direct re-pairing via linked computers until manual QR Allow. Remove it from linked computers too to stop proxied access through those hubs. |
-| A stolen, unlocked phone | Not stopped: it is the user, within what a phone may do. Revoke it. |
+| A stolen, unlocked phone | Not stopped: it is the user, within what a phone may do. Disconnect it. |
 
 The daemon's log never holds codes, keys, exporter values or signatures. It
 has one line per phone connection, opened and closed, with the device id and

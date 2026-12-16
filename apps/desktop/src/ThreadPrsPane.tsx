@@ -33,6 +33,7 @@ import {
   type ThreadPrEntry,
 } from './mentionedPrs';
 import { openLink } from './openLink';
+import { PrDescription } from './PrDescription';
 import { prMergeTokens } from './prMergeTokens';
 import { pullRequestUrl, usePrPreview } from './prPreviews';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
@@ -262,6 +263,7 @@ export function ThreadPrsPane({
   details,
   active,
   request,
+  openDocument,
   onJumpToMention,
   fail,
 }: {
@@ -270,6 +272,7 @@ export function ThreadPrsPane({
   active: boolean;
   /** The PR a link in the chat asked for; each click has its own `id`. */
   request?: { url: string; id: number };
+  openDocument?(path: string): void;
   onJumpToMention?(threadId: string, itemId: string): void;
   fail(error: unknown): void;
 }) {
@@ -731,6 +734,16 @@ export function ThreadPrsPane({
           )}
 
           {selectedPr && (
+            <PrDescription
+              key={selected.url}
+              body={selectedPr.body}
+              cwd={selectedCrossRepo ? undefined : thread.cwd}
+              threadId={thread.id}
+              openDocument={openDocument}
+            />
+          )}
+
+          {selectedPr && (
             <dl className="thread-prs-dl">
               {selectedPr.headRefName && (
                 <>
@@ -1057,7 +1070,9 @@ export function ThreadPrsPane({
                 return (
                   <li key={entry.url} className="thread-prs-unavailable-row">
                     <span className="thread-prs-unavailable-ref">
-                      {crossRepo ? `${entry.owner}/${entry.repo}#${entry.number}` : `#${entry.number}`}
+                      {crossRepo
+                        ? `${entry.owner}/${entry.repo}#${entry.number}`
+                        : `#${entry.number}`}
                     </span>
                     {mentionedAgo && (
                       <span className="thread-prs-unavailable-age">{mentionedAgo}</span>

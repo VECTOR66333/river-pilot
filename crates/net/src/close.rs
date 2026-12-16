@@ -42,8 +42,17 @@ impl CloseCode {
     /// was not granted native `river-pilot/link/1` links, or that grant was
     /// withdrawn: it links through `river-pilot/ssh/1` instead.
     pub const NOT_LINKED: Self = Self(4009);
-    /// Try again later: the phone retries on its usual backoff. Given when
-    /// a pool of connections waiting for their hello is full.
+    /// The teammate's access over `river-pilot/team/1` was revoked or is no
+    /// longer granted: the peer closes its connection and drops any active
+    /// streams for this host.
+    pub const TEAM_REVOKED: Self = Self(4010);
+    /// Team sharing was turned off on this computer: the peer stops retrying
+    /// `river-pilot/team/1` until team sharing is enabled again.
+    pub const TEAM_OFF: Self = Self(4011);
+    /// Try again later: the peer retries on its usual backoff. Given when an
+    /// admission pool is full or a protocol intentionally sheds load; refusing
+    /// an unwelcomed direct connection with `RETRY` does not count a strike
+    /// against its source.
     pub const RETRY: Self = Self(1011);
     /// The phone fell behind or was replaced by a newer connection: it
     /// reconnects and resyncs.

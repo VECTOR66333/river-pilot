@@ -517,14 +517,14 @@ struct DirectPairTests {
             guard let id = frame["id"], let host = frame["host"] else { return nil }
             return [
                 "type": "error", "host": host, "id": id,
-                "error": "Turn on \"Allow phones to connect\" on this computer before direct pairing",
+                "error": "Phones are turned off on this computer: choose Pair a phone there first",
             ]
         }
         let model = harness.model
         model.connectDirectly(hostId: "hVM")
 
         #expect(await dpUntil { model.directPairErrors["hVM"] != nil && model.directPairingHostId == nil })
-        #expect(model.directPairErrors["hVM"]?.contains("Allow phones to connect") == true)
+        #expect(model.directPairErrors["hVM"]?.contains("Phones are turned off") == true)
         #expect(model.store.error == nil, "must never pollute store.error")
         #expect(model.pairingState == .idle)
         #expect(harness.endpoints.count == 1)

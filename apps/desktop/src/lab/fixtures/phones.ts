@@ -29,6 +29,7 @@ export const phonesStatus: PhoneStatus = {
   listener: { state: 'off' },
   notice: 'relays',
   duplicateKey: false,
+  rests: true,
   phones: [
     {
       id: '5be2f0c41d9a7e36b8c05f1a2d4e6b80',
@@ -120,6 +121,7 @@ export const movingStatus: PhoneStatus = {
   },
   notice: null,
   duplicateKey: false,
+  rests: true,
   phones: [
     {
       id: '2d7e9b41c6a8f0e3b5d1c7a9e2f4b6d8',

@@ -18,7 +18,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::Poll,
@@ -35,7 +35,8 @@ use iroh::{
     endpoint::{
         AfterHandshakeOutcome, BindOpts, ConnectError, ConnectingError, Connection,
         ConnectionError, EndpointHooks, Incoming, IncomingAddr, PortmapperConfig,
-        QuicTransportConfig, RecvStream, SendStream, Side, TransportErrorCode, VarInt, presets,
+        QuicTransportConfig, RecvStream, SendStream, Side, TransportErrorCode, VarInt,
+        WeakConnectionHandle, presets,
     },
 };
 use parking_lot::{Mutex, RwLock};
@@ -49,7 +50,7 @@ use tracing::{debug, info, warn};
 use crate::{
     admission::{
         HANDSHAKES, PairedHandshake, PairedHandshakes, Pool, PoolPlace, Pools, Source, SourcePlace,
-        Sources,
+        Sources, TeamConnection, TeamHandshake, TeamHandshakes,
     },
     close::{Close, CloseCode},
     paths::{self, PathKind, Usage},
@@ -80,18 +81,59 @@ pub const LINK_ALPN: &[u8] = b"river-pilot/link/1";
 /// ALPNs the client offered (RFC 7301 §3.2, `no_application_protocol`).
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 
+/// Whether `error` is a TLS `no_application_protocol` rejection from either
+/// side (used on outbound dials, where the remote server's TLS alert arrives
+/// as `ConnectionClosed`).
+pub(crate) fn is_alpn_unserved(error: &ConnectionError) -> bool {
+    let unserved = TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL);
+    match error {
+        ConnectionError::ConnectionClosed(close) => close.error_code == unserved,
+        ConnectionError::TransportError(error) => error.code == unserved,
+        _ => false,
+    }
+}
+
+/// Whether `error` is a *locally generated* TLS `no_application_protocol`
+/// rejection during an incoming handshake.
+///
+/// Crucially, this excludes `ConnectionError::ConnectionClosed`, whose error
+/// code is supplied by the remote peer: an unauthenticated client on a served
+/// ALPN must not be able to forge a close with code `0x178` to evade
+/// `SourcePlace` strikes and cool-off.
+fn is_local_alpn_unserved(error: &ConnectionError) -> bool {
+    let unserved = TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL);
+    matches!(error, ConnectionError::TransportError(error) if error.code == unserved)
+}
+
+/// Whether an error from `incoming.accept()` in `admit` is exempt from
+/// counting a strike against its direct `SourcePlace`.
+pub(crate) fn admit_error_exempt_from_strikes(error: &ConnectionError) -> bool {
+    is_local_alpn_unserved(error)
+}
+
+/// Whether a handshake error in `serve` is exempt from counting a strike
+/// against its direct `SourcePlace`.
+///
+/// Locally rejected handshakes (full pool or closing endpoint/protocol) and
+/// locally generated TLS `no_application_protocol` rejections do not strike
+/// the source; peer-supplied `ConnectionClosed` errors always do.
+pub(crate) fn handshake_error_exempt_from_strikes(error: &ConnectingError) -> bool {
+    matches!(error, ConnectingError::LocallyRejected { .. })
+        || matches!(
+            error,
+            ConnectingError::ConnectionError { source, .. } if is_local_alpn_unserved(source)
+        )
+}
+
 /// Whether `error`, from dialing an endpoint on one ALPN, says that endpoint
 /// serves nothing on that ALPN: its TLS handshake ended with
 /// `no_application_protocol`. A caller with an older protocol to fall back
 /// on dials that one instead. Any other failure (unreachable, refused, timed
 /// out) says nothing about which protocols the far end serves.
 pub fn alpn_unserved(error: &anyhow::Error) -> bool {
-    let unserved = TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL);
-    error.chain().any(|cause| match connection_error(cause) {
-        Some(ConnectionError::ConnectionClosed(close)) => close.error_code == unserved,
-        Some(ConnectionError::TransportError(error)) => error.code == unserved,
-        _ => false,
-    })
+    error
+        .chain()
+        .any(|cause| connection_error(cause).is_some_and(is_alpn_unserved))
 }
 
 /// Whether `error` says the far end closed the connection with `code`.
@@ -213,6 +255,25 @@ pub trait Protocol: Send + Sync + 'static {
     /// paired pool rather than with strangers. Answered from memory, at
     /// once, during the handshake.
     fn knows(&self, id: &EndpointId) -> bool;
+
+    /// Which admission pool a peer waits in before welcome, and which
+    /// relayed handshake tier it may use before its handshake finishes.
+    ///
+    /// Answered from memory, at once, during admission; implementations must
+    /// keep it fast and must not acquire locks held across
+    /// [`Endpoint::add_protocol`] or [`Endpoint::remove_protocol`].
+    ///
+    /// Defaults to [`Pool::Paired`] when [`Protocol::knows`] returns `true`
+    /// and [`Pool::Stranger`] otherwise. A team protocol overrides this to
+    /// return [`Pool::Team`] for its peers so team traffic stays isolated in
+    /// its own bounded pool and cannot crowd out paired devices or strangers.
+    fn pool_for(&self, id: &EndpointId) -> Pool {
+        if self.knows(id) {
+            Pool::Paired
+        } else {
+            Pool::Stranger
+        }
+    }
 
     /// Bidirectional streams a welcomed connection for this protocol may
     /// have open at once. Defaults to [`AFTER_WELCOME_BIDI_STREAMS`]; a
@@ -336,19 +397,63 @@ fn after_welcome(connection: &Connection, bidi: u32, uni: u32) {
     connection.set_receive_window(VarInt::MAX);
 }
 
+/// Registered protocols and the close last given to [`Endpoint::remove_protocol`]
+/// for any removed ALPN, so a handshake that cleared TLS ALPN negotiation just
+/// before `set_alpns` took effect still hears that close.
+struct RegisteredProtocols {
+    active: HashMap<Vec<u8>, Arc<dyn Protocol>>,
+    removed: HashMap<Vec<u8>, Close>,
+}
+
+/// One live incoming connection past its handshake.
+#[derive(Clone)]
+struct LiveConnection {
+    connection: Connection,
+    applied: Applied,
+    waiting: Weak<Waiting>,
+}
+
+impl LiveConnection {
+    fn close(&self, close: &Close) {
+        let closed_unwelcomed = self
+            .waiting
+            .upgrade()
+            .is_some_and(|waiting| waiting.refuse(close));
+        if !closed_unwelcomed {
+            apply(&self.connection, &self.applied, close);
+        }
+    }
+
+    fn close_without_strike(&self, close: &Close) {
+        let closed_unwelcomed = self
+            .waiting
+            .upgrade()
+            .is_some_and(|waiting| waiting.refuse_without_strike(close));
+        if !closed_unwelcomed {
+            apply(&self.connection, &self.applied, close);
+        }
+    }
+}
+
 /// What the endpoint, its handshake hook and its connections share.
 struct Shared {
-    protocols: RwLock<HashMap<Vec<u8>, Arc<dyn Protocol>>>,
+    /// Lock order when both `protocols` and `live` are needed: always
+    /// `protocols` before `live`.
+    protocols: RwLock<RegisteredProtocols>,
     sources: Arc<Mutex<Sources>>,
     pools: Arc<Mutex<Pools>>,
     handshakes: Arc<Semaphore>,
     paired_handshakes: Arc<Mutex<PairedHandshakes>>,
+    team_handshakes: Arc<Mutex<TeamHandshakes>>,
     /// Pool places the handshake hook took, by connection, until the
-    /// connection's task claims them.
-    sorted: Mutex<HashMap<usize, PoolPlace>>,
+    /// connection's task claims them. Each entry keeps a [`WeakConnectionHandle`]
+    /// so [`Shared::prune_sorted`] can drop entries whose `Connection` was
+    /// dropped before `serve` claimed them (for instance on `STEP_DEADLINE`
+    /// timeout or a superseded relayed handshake).
+    sorted: Mutex<HashMap<usize, (WeakConnectionHandle, PoolPlace)>>,
     /// Connections past their handshake, with the close this side gave
     /// each, so a close reaches every one.
-    live: Mutex<HashMap<usize, (Connection, Applied)>>,
+    live: Mutex<HashMap<usize, LiveConnection>>,
     /// Set once the endpoint closes, with why.
     closing: watch::Sender<Option<Close>>,
     /// Told once iroh has closed, so connections still running are ended.
@@ -488,7 +593,7 @@ fn end_earlier_handshakes(shared: &Shared, id: EndpointId, arrived: u64) {
         ended
     };
     if !ended.is_empty() {
-        debug!(peer = %id.fmt_short(), count = ended.len(), "ending a phone's earlier relayed handshakes");
+        debug!(peer = %id.fmt_short(), count = ended.len(), "ending a peer's earlier relayed handshakes");
     }
     drop(ended);
 }
@@ -502,17 +607,44 @@ fn apply(connection: &Connection, applied: &Applied, close: &Close) {
     close.apply(connection);
 }
 
+impl Shared {
+    /// Drops any `sorted` entry whose `Connection` has already been dropped or
+    /// closed (for example when `accepting` was cancelled on `STEP_DEADLINE` or
+    /// a superseded relayed handshake after `Sorter::sort` already took a
+    /// [`PoolPlace`], or when the peer closed post-TLS). Releases `sorted`
+    /// before dropping the reclaimed places so `PoolPlace::drop` never nests
+    /// `sorted -> pools`.
+    fn prune_sorted(&self) {
+        let dropped: Vec<PoolPlace> = {
+            let mut sorted = self.sorted.lock();
+            let dead: Vec<usize> = sorted
+                .iter()
+                .filter_map(|(&id, (weak, _))| {
+                    let alive = weak
+                        .upgrade()
+                        .is_some_and(|conn| conn.close_reason().is_none());
+                    (!alive).then_some(id)
+                })
+                .collect();
+            dead.into_iter()
+                .filter_map(|id| sorted.remove(&id).map(|(_, place)| place))
+                .collect()
+        };
+        drop(dropped);
+    }
+}
+
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared")
-            .field("protocols", &self.protocols.read().len())
+            .field("protocols", &self.protocols.read().active.len())
             .finish_non_exhaustive()
     }
 }
 
 /// The hook iroh runs once a handshake has authenticated the peer: it sorts
-/// the connection into the paired or the stranger pool, or refuses it when
-/// that pool is full.
+/// the connection into its pool (`Paired`, `Team`, or `Stranger`), or
+/// refuses it when that pool is full.
 #[derive(Debug)]
 struct Sorter(Arc<Shared>);
 
@@ -541,45 +673,54 @@ impl Sorter {
         if connection.side() == Side::Client {
             return AfterHandshakeOutcome::Accept;
         }
-        let refuse = |reason: &str| AfterHandshakeOutcome::Reject {
-            error_code: CloseCode::RETRY.var_int(),
-            reason: reason.as_bytes().to_vec(),
+        let refuse = |close: Close| AfterHandshakeOutcome::Reject {
+            error_code: close.code.var_int(),
+            reason: close.reason.into_bytes(),
         };
         // A handshake that ends while the endpoint closes hears why, as its
         // phone would had it been welcomed: a restart redials at once.
         if let Some(close) = self.0.closing.borrow().clone() {
-            return AfterHandshakeOutcome::Reject {
-                error_code: close.code.var_int(),
-                reason: close.reason.into_bytes(),
-            };
+            return refuse(close);
         }
         let id = connection.remote_id();
-        let Some(protocol) = self.0.protocols.read().get(connection.alpn()).cloned() else {
-            return refuse("no such protocol");
+        let protocol = {
+            let protocols = self.0.protocols.read();
+            match protocols.active.get(connection.alpn()).cloned() {
+                Some(protocol) => protocol,
+                None => {
+                    let close = protocols
+                        .removed
+                        .get(connection.alpn())
+                        .cloned()
+                        .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"));
+                    return refuse(close);
+                }
+            }
         };
-        let pool = if protocol.knows(&id) {
-            Pool::Paired
-        } else {
-            Pool::Stranger
-        };
+        let pool = protocol.pool_for(&id);
+        self.0.prune_sorted();
         match PoolPlace::take(&self.0.pools, pool, id) {
             Some(place) => {
-                self.0.sorted.lock().insert(connection.stable_id(), place);
+                self.0
+                    .sorted
+                    .lock()
+                    .insert(connection.stable_id(), (connection.weak_handle(), place));
                 AfterHandshakeOutcome::Accept
             }
             None => {
                 debug!(?pool, peer = %id.fmt_short(), "pool full; refusing a connection");
-                refuse("busy")
+                refuse(Close::new(CloseCode::RETRY, "busy"))
             }
         }
     }
 }
 
-/// A handshake place: one of the shared [`HANDSHAKES`], or a paired
-/// phone's own.
+/// A handshake place: one of the shared [`HANDSHAKES`], a paired device's
+/// own, or a bounded team peer's.
 enum HandshakePlace {
     Shared(#[expect(dead_code, reason = "held for its drop")] OwnedSemaphorePermit),
     Paired(#[expect(dead_code, reason = "held for its drop")] PairedHandshake),
+    Team(#[expect(dead_code, reason = "held for its drop")] TeamHandshake),
 }
 
 /// A connection whose handshake is under way, with the places it holds.
@@ -604,9 +745,9 @@ enum Class {
     /// Straight from this source.
     Direct(Source),
     /// Through a relay, from this endpoint id, which the relay
-    /// authenticated; `known` when a protocol knows it, as a paired phone's
-    /// transport id.
-    Relayed { id: EndpointId, known: bool },
+    /// authenticated; `pool` is the highest-priority pool any registered
+    /// protocol assigns to it (`Paired` > `Team` > `Stranger`).
+    Relayed { id: EndpointId, pool: Pool },
 }
 
 /// Sorts a connection before its handshake, or `None` for a transport this
@@ -617,13 +758,22 @@ fn classify(shared: &Shared, incoming: &Incoming) -> Option<Class> {
         IncomingAddr::Relay { endpoint_id, .. } => {
             #[cfg(test)]
             let endpoint_id = shared.forged_relay_claim.unwrap_or(endpoint_id);
+            let protocols: Vec<Arc<dyn Protocol>> =
+                shared.protocols.read().active.values().cloned().collect();
+            let mut pool = Pool::Stranger;
+            for protocol in &protocols {
+                match protocol.pool_for(&endpoint_id) {
+                    Pool::Paired => {
+                        pool = Pool::Paired;
+                        break;
+                    }
+                    Pool::Team => pool = Pool::Team,
+                    Pool::Stranger => {}
+                }
+            }
             Some(Class::Relayed {
                 id: endpoint_id,
-                known: shared
-                    .protocols
-                    .read()
-                    .values()
-                    .any(|protocol| protocol.knows(&endpoint_id)),
+                pool,
             })
         }
         _ => None,
@@ -632,8 +782,16 @@ fn classify(shared: &Shared, incoming: &Incoming) -> Option<Class> {
 
 /// The places a connection holds until its welcome.
 struct Places {
-    _pool: PoolPlace,
+    pool: PoolPlace,
     source: Option<SourcePlace>,
+}
+
+/// Active [`Pool::Team`] slot held by a welcomed connection until `serve`
+/// finishes. Transitioning to `Ended` ensures a late `welcome` on a leaked
+/// [`Unwelcomed`] can never retain a team slot after `serve` exits.
+enum ActiveTeam {
+    Open(Option<TeamConnection>),
+    Ended,
 }
 
 /// What a connection's task and its [`Unwelcomed`] share.
@@ -641,6 +799,8 @@ struct Waiting {
     connection: Connection,
     /// `Some` until the connection is welcomed or ends.
     places: Mutex<Option<Places>>,
+    /// Active [`Pool::Team`] connection slot transferred on welcome.
+    active_team: Mutex<ActiveTeam>,
     welcomed: Notify,
     /// Whether it was welcomed: the count of bytes read stops mattering.
     is_welcomed: AtomicBool,
@@ -658,12 +818,36 @@ struct Waiting {
 
 impl Waiting {
     /// Ends the wait with `close`, counting a failure against a direct
-    /// source; nothing when the wait already ended.
-    fn refuse(&self, close: &Close) {
-        if let Some(places) = self.places.lock().take() {
-            apply(&self.connection, &self.applied, close);
-            drop(places);
+    /// source unless `close.code` is [`CloseCode::RETRY`] (intentional
+    /// backpressure) or the hello already passed ([`Unwelcomed::heard`]).
+    /// Returns `true` if the wait was still open and ended here.
+    fn refuse(&self, close: &Close) -> bool {
+        let Some(Places { pool, source }) = self.places.lock().take() else {
+            return false;
+        };
+        apply(&self.connection, &self.applied, close);
+        if close.code == CloseCode::RETRY
+            && let Some(source) = source
+        {
+            source.no_room();
         }
+        drop(pool);
+        true
+    }
+
+    /// Ends the wait with `close` without counting a failure against a
+    /// direct source (used when this side shuts down the protocol or
+    /// endpoint). Returns `true` if the wait was still open and ended here.
+    fn refuse_without_strike(&self, close: &Close) -> bool {
+        let Some(Places { pool, source }) = self.places.lock().take() else {
+            return false;
+        };
+        apply(&self.connection, &self.applied, close);
+        if let Some(source) = source {
+            source.no_room();
+        }
+        drop(pool);
+        true
     }
 
     /// Counts `bytes` more read before the welcome: false, and the
@@ -767,7 +951,8 @@ impl Unwelcomed {
         self.waiting.connection.remote_id()
     }
 
-    /// The pool it waits in: whether its transport id was known.
+    /// The admission pool it waits in ([`Pool::Paired`], [`Pool::Team`], or
+    /// [`Pool::Stranger`]).
     pub fn pool(&self) -> Pool {
         self.pool
     }
@@ -809,15 +994,16 @@ impl Unwelcomed {
     /// ended it first.
     pub fn welcome(self, label: impl Into<String>) -> Result<Welcomed, Close> {
         let late = || Close::new(CloseCode::BAD_HELLO, "no hello in time");
-        let Some(places) = self.waiting.places.lock().take() else {
+        let Some(Places { pool, source }) = self.waiting.places.lock().take() else {
             return Err(late());
         };
         if self.waiting.connection.close_reason().is_some() {
             // Gone before its welcome, with a hello that passed: not a
             // failure of its source.
-            if let Some(source) = places.source {
+            if let Some(source) = source {
                 source.no_room();
             }
+            drop(pool);
             return Err(Close::new(
                 CloseCode::BAD_HELLO,
                 "closed before its welcome",
@@ -829,8 +1015,14 @@ impl Unwelcomed {
             self.waiting.after_welcome_bidi,
             self.waiting.after_welcome_uni,
         );
-        if let Some(source) = places.source {
+        if let Some(source) = source {
             source.welcomed();
+        }
+        if let Some(team) = pool.welcome() {
+            let mut active = self.waiting.active_team.lock();
+            if let ActiveTeam::Open(slot) = &mut *active {
+                *slot = Some(team);
+            }
         }
         let label = label.into();
         info!(
@@ -850,7 +1042,8 @@ impl Unwelcomed {
     }
 
     /// Refuses it with `close`, counted as a failure of a direct source
-    /// unless its hello was [`Unwelcomed::heard`].
+    /// unless `close.code` is [`CloseCode::RETRY`] or its hello was
+    /// [`Unwelcomed::heard`].
     pub fn refuse(self, close: Close) {
         self.waiting.refuse(&close);
     }
@@ -1033,11 +1226,15 @@ impl Endpoint {
         }
         let alpns = by_alpn.keys().cloned().collect();
         let shared = Arc::new(Shared {
-            protocols: RwLock::new(by_alpn),
+            protocols: RwLock::new(RegisteredProtocols {
+                active: by_alpn,
+                removed: HashMap::new(),
+            }),
             sources: Arc::default(),
             pools: Arc::default(),
             handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
             paired_handshakes: Arc::default(),
+            team_handshakes: Arc::default(),
             sorted: Mutex::default(),
             live: Mutex::default(),
             closing: watch::Sender::new(None),
@@ -1179,16 +1376,78 @@ impl Endpoint {
         if self.inner.is_closed() || self.shared.closing.borrow().is_some() {
             bail!("the endpoint is closed");
         }
-        if protocols.contains_key(&alpn) {
+        if protocols.active.contains_key(&alpn) {
             bail!(
                 "two protocols share the ALPN {}",
                 String::from_utf8_lossy(&alpn)
             );
         }
-        protocols.insert(alpn, protocol);
-        let alpns = protocols.keys().cloned().collect();
+        protocols.removed.remove(&alpn);
+        protocols.active.insert(alpn, protocol);
+        let alpns = protocols.active.keys().cloned().collect();
         self.inner.set_alpns(alpns);
         Ok(())
+    }
+
+    /// Removes the protocol registered on `alpn` for new incoming connections
+    /// without restarting the endpoint or interrupting connections on other
+    /// ALPNs, and immediately closes every live incoming connection on `alpn`
+    /// with `close` (without striking their direct sources).
+    ///
+    /// Returns `true` if `alpn` was registered and removed, or `false` if
+    /// `alpn` was not registered or the endpoint is already closing or closed.
+    pub fn remove_protocol(&self, alpn: &[u8], close: Close) -> bool {
+        let to_close: Vec<LiveConnection> = {
+            let mut protocols = self.shared.protocols.write();
+            if self.inner.is_closed() || self.shared.closing.borrow().is_some() {
+                return false;
+            }
+            if protocols.active.remove(alpn).is_none() {
+                return false;
+            }
+            protocols.removed.insert(alpn.to_vec(), close.clone());
+            let alpns = protocols.active.keys().cloned().collect();
+            self.inner.set_alpns(alpns);
+            self.shared
+                .live
+                .lock()
+                .values()
+                .filter(|entry| entry.connection.alpn() == alpn)
+                .cloned()
+                .collect()
+        };
+        for entry in &to_close {
+            entry.close_without_strike(&close);
+        }
+        true
+    }
+
+    /// Immediately closes every live incoming connection on `alpn` whose
+    /// authenticated remote endpoint id equals `peer` with `close`, without
+    /// touching any other peer or any other ALPN.
+    ///
+    /// Only connections that have already entered serving (`live`) are reached
+    /// here; a connection still in its handshake or between the handshake hook
+    /// and serving is not yet tracked. Callers revoking a peer must update the
+    /// protocol's authorization state before calling this method and re-check
+    /// authorization before calling [`Unwelcomed::welcome`]. Closing a still-
+    /// unwelcomed direct connection with a code other than [`CloseCode::RETRY`]
+    /// counts as a strike against its direct source.
+    ///
+    /// Returns the number of live connections closed.
+    pub fn close_protocol_peer(&self, alpn: &[u8], peer: EndpointId, close: Close) -> usize {
+        let to_close: Vec<LiveConnection> = self
+            .shared
+            .live
+            .lock()
+            .values()
+            .filter(|entry| entry.connection.alpn() == alpn && entry.connection.remote_id() == peer)
+            .cloned()
+            .collect();
+        for entry in &to_close {
+            entry.close(&close);
+        }
+        to_close.len()
     }
 
     /// Sockets the settings asked for that the endpoint could not bind,
@@ -1294,9 +1553,9 @@ impl Endpoint {
     /// they are, for a new endpoint on the same port.
     pub async fn close(&self, close: Close) {
         self.shared.closing.send_replace(Some(close.clone()));
-        let live: Vec<(Connection, Applied)> = self.shared.live.lock().values().cloned().collect();
-        for (connection, applied) in &live {
-            apply(connection, applied, &close);
+        let live: Vec<LiveConnection> = self.shared.live.lock().values().cloned().collect();
+        for entry in &live {
+            entry.close_without_strike(&close);
         }
         drop(live);
         self.inner.close().await;
@@ -1376,6 +1635,11 @@ impl Endpoint {
     #[cfg(test)]
     pub(crate) fn paired_handshakes(&self) -> Arc<Mutex<PairedHandshakes>> {
         self.shared.paired_handshakes.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn team_handshakes(&self) -> Arc<Mutex<TeamHandshakes>> {
+        self.shared.team_handshakes.clone()
     }
 
     /// Holds the next handshake to reach the hook there, until the hold's
@@ -1655,7 +1919,7 @@ fn admit(shared: &Shared, incoming: Incoming) -> Option<Admitting> {
         }
         return None;
     }
-    let (source, paired) = match class {
+    let (source, relayed_tier) = match class {
         Class::Direct(source) => match SourcePlace::take(&shared.sources, source) {
             Some(place) => (Some(place), None),
             None => {
@@ -1667,10 +1931,10 @@ fn admit(shared: &Shared, incoming: Incoming) -> Option<Admitting> {
                 return None;
             }
         },
-        Class::Relayed { id, known } => (None, known.then_some(id)),
+        Class::Relayed { id, pool } => (None, Some((id, pool))),
     };
-    let handshake = match paired {
-        Some(id) => match PairedHandshake::take(&shared.paired_handshakes, id) {
+    let handshake = match relayed_tier {
+        Some((id, Pool::Paired)) => match PairedHandshake::take(&shared.paired_handshakes, id) {
             Some(place) => HandshakePlace::Paired(place),
             None => {
                 debug!(peer = %id.fmt_short(), "a paired id's handshakes are full; refusing a connection");
@@ -1678,7 +1942,15 @@ fn admit(shared: &Shared, incoming: Incoming) -> Option<Admitting> {
                 return None;
             }
         },
-        None => match shared.handshakes.clone().try_acquire_owned() {
+        Some((id, Pool::Team)) => match TeamHandshake::take(&shared.team_handshakes, id) {
+            Some(place) => HandshakePlace::Team(place),
+            None => {
+                debug!(peer = %id.fmt_short(), "team handshakes are full; refusing a connection");
+                incoming.refuse();
+                return None;
+            }
+        },
+        Some((_, Pool::Stranger)) | None => match shared.handshakes.clone().try_acquire_owned() {
             Ok(permit) => HandshakePlace::Shared(permit),
             Err(_) => {
                 debug!("too many handshakes at once; turning a connection away");
@@ -1725,7 +1997,14 @@ fn admit(shared: &Shared, incoming: Incoming) -> Option<Admitting> {
             })
         }
         Err(error) => {
-            debug!(%error, "accepting a connection failed");
+            if admit_error_exempt_from_strikes(&error) {
+                debug!(%error, "a connection offered an unserved ALPN");
+                if let Some(source) = source {
+                    source.no_room();
+                }
+            } else {
+                debug!(%error, "accepting a connection failed");
+            }
             None
         }
     }
@@ -1770,6 +2049,9 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
     let handshook = match tokio::time::timeout_at(deadline, accepting).await {
         Ok(handshook) => handshook,
         Err(_) => {
+            // `accepting` has been dropped; reclaim any `PoolPlace` that
+            // `Sorter::sort` may have inserted before cancellation.
+            shared.prune_sorted();
             // Dropping the handshake ends it and frees its place; dropping
             // `source` counts a failure.
             debug!("a handshake was not done in time");
@@ -1777,22 +2059,29 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
         }
     };
     let Some(handshook) = handshook else {
-        debug!("a relayed handshake ended: its phone got in on another");
+        shared.prune_sorted();
+        debug!("a relayed handshake ended: its peer got in on another");
         return;
     };
     drop(handshake);
     drop(listing);
     let connection = match handshook {
         Ok(connection) => connection,
-        Err(ConnectingError::LocallyRejected { .. }) => {
-            // The hook refused it for want of room in its pool.
+        Err(ref error) if handshake_error_exempt_from_strikes(error) => {
+            shared.prune_sorted();
+            // Locally rejected (pool full / endpoint or protocol closing) or
+            // locally generated TLS `no_application_protocol` for an unserved
+            // ALPN: must not cool off a shared direct IP for other served ALPNs.
+            debug!(error = %error, "a handshake ended without striking its source");
             if let Some(source) = source {
                 source.no_room();
             }
             return;
         }
         Err(error) => {
-            // A failed handshake: dropping `source` counts it.
+            shared.prune_sorted();
+            // A failed handshake (including any peer-supplied ConnectionClosed):
+            // dropping `source` counts a strike.
             debug!(error = %error, "a handshake failed");
             return;
         }
@@ -1800,7 +2089,10 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
     #[cfg(test)]
     drop(in_flight);
     let id = connection.stable_id();
-    let Some(pool) = shared.sorted.lock().remove(&id) else {
+    let Some((_, pool)) = shared.sorted.lock().remove(&id) else {
+        if let Some(source) = source {
+            source.no_room();
+        }
         Close::new(CloseCode::RETRY, "not sorted").apply(&connection);
         return;
     };
@@ -1815,17 +2107,68 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
         .lock()
         .insert(connection.remote_id(), arrived);
     end_earlier_handshakes(&shared, connection.remote_id(), arrived);
-    let Some(protocol) = shared.protocols.read().get(connection.alpn()).cloned() else {
-        Close::new(CloseCode::RETRY, "no such protocol").apply(&connection);
-        return;
-    };
+    let pool_kind = pool.pool();
     let applied = Applied::default();
-    shared
-        .live
-        .lock()
-        .insert(id, (connection.clone(), applied.clone()));
+    let protocol = {
+        let protocols = shared.protocols.read();
+        match protocols.active.get(connection.alpn()).cloned() {
+            Some(protocol) => protocol,
+            None => {
+                let close = protocols
+                    .removed
+                    .get(connection.alpn())
+                    .cloned()
+                    .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"));
+                drop(protocols);
+                if let Some(source) = source {
+                    source.no_room();
+                }
+                drop(pool);
+                close.apply(&connection);
+                return;
+            }
+        }
+    };
+    let after_welcome_bidi = protocol.after_welcome_bidi_streams();
+    let after_welcome_uni = protocol.after_welcome_uni_streams();
+    let waiting = Arc::new(Waiting {
+        connection: connection.clone(),
+        places: Mutex::new(Some(Places { pool, source })),
+        active_team: Mutex::new(ActiveTeam::Open(None)),
+        welcomed: Notify::new(),
+        is_welcomed: AtomicBool::new(false),
+        read: AtomicUsize::new(0),
+        heard: Notify::new(),
+        label: Mutex::new(String::new()),
+        applied: applied.clone(),
+        after_welcome_bidi,
+        after_welcome_uni,
+    });
+    let live_entry = LiveConnection {
+        connection: connection.clone(),
+        applied: applied.clone(),
+        waiting: Arc::downgrade(&waiting),
+    };
+    {
+        let protocols = shared.protocols.read();
+        if !protocols
+            .active
+            .get(connection.alpn())
+            .is_some_and(|current| Arc::ptr_eq(current, &protocol))
+        {
+            let close = protocols
+                .removed
+                .get(connection.alpn())
+                .cloned()
+                .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"));
+            drop(protocols);
+            live_entry.close_without_strike(&close);
+            return;
+        }
+        shared.live.lock().insert(id, live_entry.clone());
+    }
     if let Some(close) = shared.closing.borrow().clone() {
-        apply(&connection, &applied, &close);
+        live_entry.close_without_strike(&close);
     }
 
     // Subscribed before the first read of the path, so no change is missed.
@@ -1833,22 +2176,6 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
     let (path, path_now) = watch::channel(paths::current(&connection));
     let following = paths::follow(events, connection.weak_handle(), path);
 
-    let pool_kind = pool.pool();
-    let waiting = Arc::new(Waiting {
-        connection: connection.clone(),
-        places: Mutex::new(Some(Places {
-            _pool: pool,
-            source,
-        })),
-        welcomed: Notify::new(),
-        is_welcomed: AtomicBool::new(false),
-        read: AtomicUsize::new(0),
-        heard: Notify::new(),
-        label: Mutex::new(String::new()),
-        applied: applied.clone(),
-        after_welcome_bidi: protocol.after_welcome_bidi_streams(),
-        after_welcome_uni: protocol.after_welcome_uni_streams(),
-    });
     let unwelcomed = Unwelcomed {
         waiting: waiting.clone(),
         pool: pool_kind,
@@ -1886,6 +2213,7 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
     };
     let ((), usage) = tokio::join!(handling, following);
     shared.live.lock().remove(&id);
+    *waiting.active_team.lock() = ActiveTeam::Ended;
     let applied = applied.lock().clone();
     log_usage(
         &connection,

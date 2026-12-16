@@ -503,11 +503,11 @@ actor HostSession {
                 case "act", "command", "answer_question", "dismiss_question":
                     reply = ["type": "result", "host": own, "id": id, "result": [:]]
                 case "plans":
-                    reply = ["type": "result", "host": own, "id": id, "result": ["plans": [], "threads": []]]
+                    reply = ["type": "result", "host": own, "id": id, "result": FixtureDocs.plans]
                 case "plan":
-                    reply = ["type": "result", "host": own, "id": id, "result": .null]
+                    reply = ["type": "result", "host": own, "id": id, "result": FixtureDocs.plan(frame["args"]?["id"]?.stringValue)]
                 case "read_brief":
-                    reply = ["type": "result", "host": own, "id": id, "result": ["briefs": []]]
+                    reply = ["type": "result", "host": own, "id": id, "result": FixtureDocs.briefs(frame["args"]?["id"]?.stringValue)]
                 case "directory", "sync", "turns":
                     do {
                         let result = try SyncFixtures.result(call, frame["args"] ?? [:])

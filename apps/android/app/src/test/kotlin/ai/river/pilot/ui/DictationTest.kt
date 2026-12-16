@@ -12,7 +12,14 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -21,6 +28,7 @@ import androidx.lifecycle.LifecycleRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import java.io.ByteArrayOutputStream
+import java.time.Duration
 import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Test
@@ -29,9 +37,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowSpeechRecognizer
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.shadows.ShadowViewRootImpl
 
 @RunWith(RobolectricTestRunner::class)
@@ -119,6 +129,73 @@ class DictationTest : RiverPilotJourneyBase() {
         Bundle().apply {
             putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
         }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "+en-rUS")
+    fun meterKeepsMovingBetweenSparseOrMissingLevelCallbacks() {
+        ShadowSpeechRecognizer.setIsOnDeviceRecognitionAvailable(true)
+        val recognizer =
+            compose.runOnUiThread {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(RuntimeEnvironment.getApplication())
+            }
+        val voice = Dictation(mutableMapOf(), Locale.US)
+        val session = voice.Session(recognizer, "en-US", false)
+        session.onReadyForSpeech(null)
+        val clock = compose.mainClock
+        clock.autoAdvance = false
+        compose.setContent {
+            Box(Modifier.width(160.dp).background(Color.White).testTag("meter")) {
+                DictationMeter(session)
+            }
+        }
+        val meter = compose.onNodeWithTag("meter")
+        fun frame(): Bitmap {
+            clock.advanceTimeByFrame()
+            return meter.captureToImage().asAndroidBitmap()
+        }
+
+        // Only bars reach the right half, not the recording dot or the timer.
+        fun Bitmap.barHeight() =
+            (0 until height).count { y ->
+                (width / 2 until width).any { x -> getPixel(x, y) != android.graphics.Color.WHITE }
+            }
+
+        fun movingHeight(): Int {
+            var previous = frame()
+            repeat(10) {
+                val next = frame()
+                assertFalse("Frozen on frame $it", previous.sameAs(next))
+                previous = next
+            }
+            return previous.barHeight()
+        }
+
+        fun advance(millis: Long) {
+            ShadowSystemClock.advanceBy(Duration.ofMillis(millis))
+            clock.advanceTimeBy(millis)
+        }
+
+        try {
+            advance(800)
+            val quiet = movingHeight()
+            assertTrue(quiet > 0)
+            // The recognizer reports steady speech once per second, then stops reporting.
+            compose.runOnUiThread { session.onRmsChanged(9f) }
+            advance(1000)
+            compose.runOnUiThread { session.onRmsChanged(9f) }
+            advance(500)
+            val speaking = movingHeight()
+            assertTrue(
+                "Speech ($speaking) should stand out from idle ($quiet)",
+                speaking > quiet * 2,
+            )
+            advance(1600)
+            assertTrue("Stale levels should fade", movingHeight() <= quiet + 1)
+        } finally {
+            compose.runOnUiThread { recognizer.destroy() }
+        }
+    }
 
     @Test
     fun livePreviewIsLocalUntilTheEditedFinalSteersTheRunningTurn() {

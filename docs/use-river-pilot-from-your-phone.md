@@ -22,13 +22,12 @@ yourself, see
 [apps/ios/README.md](../apps/ios/README.md) and
 [apps/android/README.md](../apps/android/README.md).
 
-## 1. Allow phones on your computer
+## 1. Choose how the phone connects (optional)
 
-In River Pilot, open **Settings → Phones** and turn on **Allow phones
-to connect**. It is off until you do; while it is off, River Pilot contacts nothing
-for phones.
+There is nothing to turn on: pairing a phone lets phones connect. Until you pair
+one, and again once none is paired, River Pilot contacts nothing for phones.
 
-Then choose how the phone reaches the computer:
+In **Settings → Phones** you can first choose how the phone reaches the computer:
 
 - **Public relays (n0.computer)**, the default. The phone reaches the
   computer from anywhere: directly when it can, and otherwise through one of
@@ -83,12 +82,13 @@ river-pilot-daemon phones enable --relays none --listen 100.101.102.103
 
 ## 2. Pair the phone
 
-1. On the computer, choose **Pair a phone**. River Pilot shows a QR code and a
+1. On the computer, click the phone icon and choose **Pair a phone**. River Pilot shows a QR code and a
    link, and "Works once, for 10 minutes". Headless, run `river-pilot-daemon
    pair`, which prints the QR code in the terminal.
 2. On the phone:
-   - **iPhone:** scan the code with the Camera app and open it in River Pilot. Or
-     copy the link to the phone and paste it on River Pilot's first screen.
+   - **iPhone:** open River Pilot, tap **Connect your computer**, then **I see
+     the code**, and point the phone at the QR code. Or tap **Paste a link
+     instead**. The Camera app works too: it opens the code in River Pilot.
    - **Android:** open River Pilot and tap **Scan the pairing code**. Or paste the
      link.
 3. The phone shows six digits and asks you to confirm on the computer. The
@@ -146,7 +146,7 @@ If the computer listened on a name that doesn't resolve yet, the move waits
 for it. Settings then says "Moving phones to the new connection; phones on
 the older app keep working", or, with phones off, that they move once you
 turn them on and the name can be found. Until the move is done it offers
-only Allow phones to connect and the list of phones, where Revoke and
+only that older switch and the list of phones, where Disconnect and
 Rename still work. While the older connection can't listen (its name can't
 be found, or its port is taken), you can choose where phones connect now,
 every network interface or the addresses you tick, and **Move phones now**
@@ -155,8 +155,9 @@ click.
 
 ## Paired phones
 
-Settings → Phones lists every paired phone, most recently
-active first. Each shows:
+The phone icon shows a green dot while a phone is connected; click it to see
+your phones and which are connected. Settings → Phones lists every paired
+phone in full, most recently active first. Each shows:
 
 - its name;
 - **Type**: such as "iPhone 17 Pro · iOS 27.1 · River Pilot 1.4", or "Older River Pilot
@@ -176,34 +177,37 @@ rename <id> <name>`.
 
 ## Remove a phone
 
-- **From the computer:** **Revoke** beside the phone, then Revoke again in
+- **From the computer:** **Disconnect** beside the phone, then Disconnect again in
   the confirmation, disconnects it at once. Only that phone is removed: it
   can't connect again until it pairs with a new code and your Allow. No key
   changes, and every other phone stays connected. Headless: `river-pilot-daemon
   phones revoke <id>`.
 - **From the phone:** Settings → **Forget this River Pilot**.
-- **Every phone at once:** **Unpair every phone…**. Each must pair again;
+- **Every phone at once:** **Disconnect every phone…**. Each must pair again;
   the computer's connection key stays the same.
 - **Reset connection key…** (under Advanced) gives the computer a new key and
   unpairs every phone. Use it only if this computer's own key file may have
-  been copied, never for a lost phone: revoke that phone instead. Phones not
+  been copied, never for a lost phone: disconnect that phone instead. Phones not
   connected at the time see the computer as offline until they pair again.
   Settings offers it too when it hears that another computer is using this
   computer's connection key.
 
-Turning off **Allow phones to connect** disconnects every phone and keeps the
-pairings, ready for when you turn it on again.
+Once no phone is paired and no code is open, River Pilot stops listening for
+phones and leaves its relay, however the last phone went and with no window
+open. `river-pilot-daemon phones disable` disconnects every phone but keeps the
+pairings; **Reconnect them**, under the phone icon or in Settings → Phones, lets
+them back in.
 
 ## When the phone can't connect
 
 - **Offline:** the phone can't reach the computer. The reason is under
   Connection in the app's Settings → Advanced. Check that the computer is
-  awake and River Pilot running, and that Allow phones to connect is on. With
+  awake and River Pilot running. With
   relays off, check that the phone is on a network that reaches the computer
   (is Tailscale on, on both?). The app keeps trying by itself.
-- **"Phones were turned off on this River Pilot."**: turn on Allow phones to connect
-  on the computer, then bring the app to the front.
-- **"… removed this phone."**: the phone was revoked on the computer, and the
+- **"Phones were turned off on this River Pilot."**: choose **Reconnect them**
+  under the computer's phone icon, then bring the app to the front.
+- **"… removed this phone."**: the phone was disconnected on the computer, and the
   app has forgotten that pairing. Pair it again with a new code.
 - **"… reset its connection key. Pair again."**: the computer's key was
   reset. Pair again with a new code.

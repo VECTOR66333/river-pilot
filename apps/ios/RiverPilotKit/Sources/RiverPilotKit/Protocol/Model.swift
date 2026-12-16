@@ -52,6 +52,7 @@ public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     public var waitingOnTools: Bool?
     public var retry: RetryState?
     public var delegate: Bool?
+    public var persistent: JSONValue?
     public var setup: ThreadSetup?
 
     public init(
@@ -350,6 +351,7 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var warpEdits: Bool?
     /// The destination can anchor a warp at its first displayed root rather than its first stored member.
     public var rootWarpMoves: Bool?
+    public var placementEdits: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
     /// The host serves `models`.
@@ -709,6 +711,7 @@ public enum Action: Sendable, Equatable {
     case setModel(threadId: String, model: String, effort: String, contextWindow: Int64?)
     case cancelTool(threadId: String, call: String)
     case killThread(threadId: String)
+    case setPlacement(threadId: String, placement: Placement)
     /// Puts `warp` before `before` among the warps of `placement`; `nil` puts it last.
     case moveWarp(warp: String, placement: Placement, before: String?)
     case renameWarp(warp: String, name: String)
@@ -756,6 +759,8 @@ public enum Action: Sendable, Equatable {
             return ["action": "cancel_tool", "id": .string(threadId), "call": .string(call)]
         case .killThread(let threadId):
             return ["action": "kill_thread", "id": .string(threadId)]
+        case .setPlacement(let threadId, let placement):
+            return ["action": "set_placement", "id": .string(threadId), "placement": .string(placement.rawValue)]
         case .moveWarp(let warp, let placement, let before):
             return [
                 "action": "move_warp", "warp": .string(warp), "placement": .string(placement.rawValue),

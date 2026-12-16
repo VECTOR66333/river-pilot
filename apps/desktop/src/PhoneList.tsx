@@ -5,15 +5,15 @@ import { NETWORKS, REPORTED, connectionKind, day, deviceType, lastActive } from 
 import type { PairedPhone } from './types';
 
 const DIRECT_PAIR_NOTE =
-  'This only unpairs from this computer. To remove it completely, also unpair it on each linked computer it is paired with.';
+  'This only disconnects it from this computer. To remove it completely, also disconnect it on each linked computer it is paired with.';
 
 export const DIRECT_PAIR_NOTE_ALL =
-  'This only unpairs from this computer. To remove them completely, also unpair them on each linked computer they are paired with.';
+  'This only disconnects them from this computer. To remove them completely, also disconnect them on each linked computer they are paired with.';
 
 /**
  * The phones paired with this host, most recently active first (the
  * daemon's order), each with what it is, how and from where it last
- * connected, and Rename and Revoke; then Unpair every phone. The list stays
+ * connected, and Rename and Disconnect; then Disconnect every phone. The list stays
  * on this computer.
  */
 export function PhoneList({
@@ -45,7 +45,7 @@ export function PhoneList({
       {phones.length > 0 && (
         <p>
           <button type="button" className="link" onClick={openUnpairAll}>
-            Unpair every phone…
+            Disconnect every phone…
           </button>
         </p>
       )}
@@ -53,18 +53,18 @@ export function PhoneList({
         <PhoneConfirm
           title={
             <>
-              Revoke <bdi>{revoking.name}</bdi>?
+              Disconnect <bdi>{revoking.name}</bdi>?
             </>
           }
-          action="Revoke"
-          busy="Revoking…"
+          action="Disconnect"
+          busy="Disconnecting…"
           run={() => {
             return backend('phone_revoke', { id: revoking.id });
           }}
           close={() => setRevoking(undefined)}
         >
           <p>
-            Only this phone is removed. It disconnects now, and pairs again only with a new code you
+            Only this phone loses access, now. It connects again only by pairing with a new code you
             allow here.
           </p>
           <p>No key changes, and your other phones stay connected.</p>
@@ -73,17 +73,17 @@ export function PhoneList({
       )}
       {unpairing && (
         <PhoneConfirm
-          title="Unpair every phone?"
-          action="Unpair every phone"
-          busy="Unpairing…"
+          title="Disconnect every phone?"
+          action="Disconnect every phone"
+          busy="Disconnecting…"
           run={() => {
             return backend('phone_unpair_all', {});
           }}
           close={() => setUnpairing(false)}
         >
           <p>
-            Every paired phone disconnects now, and each pairs again only with a new code you allow
-            here.
+            Every phone loses access now, and each connects again only by pairing with a new code
+            you allow here.
           </p>
           <p>This computer’s connection key stays the same.</p>
           <p>{DIRECT_PAIR_NOTE_ALL}</p>
@@ -211,7 +211,7 @@ function PhoneRow({ phone, onRevoke }: { phone: PairedPhone; onRevoke(): void })
               title={`Remove ${phone.name}: it disconnects now and must pair again`}
               onClick={onRevoke}
             >
-              Revoke
+              Disconnect
             </button>
           </span>
         </div>

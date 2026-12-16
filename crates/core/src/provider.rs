@@ -561,6 +561,10 @@ pub struct Preset {
     /// server; a provider no preset made shows its name's first letter.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
+    /// Where its owner offers River Pilot's iPhone app, linked from the window's
+    /// phone button; an https URL, opened only on the user's click.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ios_app_url: String,
     /// The data sharing its service may offer a signed-in account
     /// (`crate::sharing`), for a sign-in preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -672,6 +676,8 @@ pub struct Billing {
     pub plans_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub checkout_subscription_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub change_subscription_url: String,
     /// Self-serve credit top-up checkout URL for presets whose billing service
     /// and account are separate from `[wallet]`. Ignored when `[wallet]` also
     /// configures top-ups so a preset never exposes two top-up paths.
@@ -888,6 +894,7 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
             "presets/{file}.toml: noticeUrl must be https"
         );
     }
+    validate_https_urls(file, &[("iosAppUrl", preset.ios_app_url.as_str(), false)])?;
     if let Some(sharing) = &preset.sharing {
         ensure!(
             preset.connect == Connect::SignIn && preset.oauth.is_some(),
@@ -947,6 +954,11 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
                 (
                     "billing.checkoutSubscriptionUrl",
                     billing.checkout_subscription_url.as_str(),
+                    false,
+                ),
+                (
+                    "billing.changeSubscriptionUrl",
+                    billing.change_subscription_url.as_str(),
                     false,
                 ),
                 (

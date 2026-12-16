@@ -131,9 +131,8 @@ A phone whose policy blocks apps from outside the Play Store cannot install it.
 
 Then pair it with your River Pilot ([docs/phones.md](../../docs/phones.md)). The phone
 must reach your computer over a network you set up: the same Wi-Fi, Tailscale
-or WireGuard. On the computer, open River Pilot's Settings → Phones, turn on **Allow
-phones to connect**, choose an address the phone can reach, and choose **Pair a
-phone**. In the app, tap **Scan the pairing code**, or paste the link. A
+or WireGuard. On the computer, click River Pilot's phone icon (or open Settings → Phones) and
+choose **Pair a phone**. In the app, tap **Scan the pairing code**, or paste the link. A
 `river-pilot://pair` link opened from another app asks before it pairs.
 
 ### From a checkout

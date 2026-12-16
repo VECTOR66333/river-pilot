@@ -46,19 +46,15 @@ struct QuestionCard: View {
         self.hostId = hostId
         self.store = store
         self.placement = placement
-        _answers = answers ?? Binding.constant([:])
+        let key = ThreadKey(host: hostId, thread: item.threadId)
+        _answers = answers ?? Binding(
+            get: { store.composers[key]?.answers[item.id] ?? [:] },
+            set: { store.editComposer(key).setAnswers($0, for: item.id) })
         _written = written ?? Binding.constant("")
         sharesBox = written != nil
         self.onClearWritten = onClearWritten
-        _local = State(initialValue: [:])
         _step = State(initialValue: step)
-        owned = answers == nil
     }
-
-    @State private var local: [String: Answer]
-    private let owned: Bool
-
-    private var current: [String: Answer] { owned ? local : answers }
 
     /// The box's text is the single question's written answer.
     private var boxAnswers: Bool { sharesBox && questions.count == 1 }
@@ -66,19 +62,14 @@ struct QuestionCard: View {
     /// The answers as they would be sent: with one question, its written
     /// answer is the box's text, unless the question is skipped.
     private var outgoing: [String: Answer] {
-        var answers = current
+        var answers = self.answers
         let text = written.trimmingCharacters(in: .whitespacesAndNewlines)
         if boxAnswers, let question = questions.first, !text.isEmpty {
             answers[question.id] = (answers[question.id] ?? Answer()).written(text)
         }
         return answers
     }
-    private var shared: Binding<[String: Answer]> {
-        Binding(get: { current }, set: { new in if owned { local = new } else { answers = new } })
-    }
-    private func set(_ id: String, _ answer: Answer) {
-        if owned { local[id] = answer } else { answers[id] = answer }
-    }
+    private func set(_ id: String, _ answer: Answer) { answers[id] = answer }
 
     private var questions: [Question] { item.request?.questions ?? [] }
     /// The question on screen: the one at `step`, or the last.
@@ -116,7 +107,7 @@ struct QuestionCard: View {
         .sheet(isPresented: $reading) {
             // The sheet edits the same answers, so progress and edits survive opening and closing it.
             LongQuestionSheet(
-                item: item, hostId: hostId, store: store, answers: shared, written: $written,
+                item: item, hostId: hostId, store: store, answers: $answers, written: $written,
                 onClearWritten: onClearWritten, step: shown)
         }
     }
@@ -144,7 +135,7 @@ struct QuestionCard: View {
                             .fill(
                                 index == shown
                                     ? Theme.Palette.accent
-                                    : Self.settled(current[questions[index].id]) ? Theme.Palette.accent.opacity(0.35) : Theme.Palette.quiet
+                                    : Self.settled(answers[questions[index].id]) ? Theme.Palette.accent.opacity(0.35) : Theme.Palette.quiet
                             )
                             .frame(height: 3)
                             .padding(.vertical, 6)
@@ -198,7 +189,7 @@ struct QuestionCard: View {
     }
 
     private func pendingQuestion(_ question: Question) -> some View {
-        let answer = current[question.id] ?? Answer()
+        let answer = answers[question.id] ?? Answer()
         let options = question.options ?? []
         // Docked with one question, the message box takes a written answer.
         let writes = placement != .docked || questions.count > 1
@@ -335,7 +326,7 @@ struct QuestionCard: View {
     /// Skips the shown question and opens the next one still open; with
     /// none left, sends the answers.
     private func skip(_ question: Question) {
-        var answered = current
+        var answered = answers
         answered[question.id] = Answer(skipped: true)
         set(question.id, Answer(skipped: true))
         if let open = questions.indices.first(where: { !Self.settled(answered[questions[$0].id]) }) {

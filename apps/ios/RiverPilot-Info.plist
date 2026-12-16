@@ -6,7 +6,7 @@
 	<string>Use the microphone to dictate a message. Audio stays on this device.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Turn your speech into editable text on this device. Only the message you send goes to your computer.</string>
-	<!-- river-pilot://pair?… links: the Camera app opens a scanned pairing code in River Pilot. -->
+	<!-- river-pilot://pair?… links: the Camera app, or another app, opens a pairing link in River Pilot. -->
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

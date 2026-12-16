@@ -8,18 +8,13 @@ struct ThreadView: View {
     let key: ThreadKey
     /// Single entry point for pairing an unpaired owning host; defaults to `model.pairHost`.
     var onPairHost: ((String, String?) -> Void)?
-    @State private var draft: ComposerDraft = {
-        #if DEBUG && targetEnvironment(simulator)
-            if CommandLine.arguments.contains("-dictation-media-draft") {
-                return ComposerDraft(text: "typed", attachments: [
-                    Attachment(path: "/fixtures/movie.mp4", name: "movie.mp4", mediaType: "video/mp4"),
-                    Attachment(path: "/fixtures/photo.png", name: "photo.png", mediaType: "image/png"),
-                ])
-            }
-        #endif
-        return ComposerDraft()
-    }()
     @State private var voice = Dictation()
+    private var uploading: Bool { store.composers[key]?.isUploading == true }
+    private var draft: ComposerDraft {
+        get { store.composers[key]?.draft ?? ComposerDraft() }
+        nonmutating set { if thread != nil { store.editComposer(key).draft = newValue } }
+    }
+    private var draftBinding: Binding<ComposerDraft> { Binding(get: { draft }, set: { draft = $0 }) }
     @State private var attacher = ComposerAttacher()
     @State private var stopAction = ActionSubmission()
     @State private var atBottom = true
@@ -29,8 +24,6 @@ struct ThreadView: View {
     @State private var selectedWork: WorkSelection?
     @State private var showingModelSheet = false
     @FocusState private var composerFocused: Bool
-    /// The docked question's answers so far; a message typed in the box answers it too.
-    @State private var dockedAnswers: [String: Answer] = [:]
     @State private var answering = false
     @State private var answerFailed = false
 
@@ -188,6 +181,14 @@ struct ThreadView: View {
             }
         }
         .onAppear {
+            #if DEBUG && targetEnvironment(simulator)
+                if CommandLine.arguments.contains("-dictation-media-draft"), draft.isEmpty, draft.generation == 0 {
+                    draft = ComposerDraft(text: "typed", attachments: [
+                        Attachment(path: "/fixtures/movie.mp4", name: "movie.mp4", mediaType: "video/mp4"),
+                        Attachment(path: "/fixtures/photo.png", name: "photo.png", mediaType: "image/png"),
+                    ])
+                }
+            #endif
             if !atBottom { store.setTranscriptAnchor(key, entryID: visibleEntryID) }
             store.ensureTranscript(key)
         }
@@ -195,7 +196,10 @@ struct ThreadView: View {
             store.ensureTranscript(key)
             stopAction.reconcile(effectConfirmed: thread?.isRunning != true)
         }
-        .onDisappear { store.releaseTranscript(key) }
+        .onDisappear {
+            store.composers[key]?.uploadError = nil
+            store.releaseTranscript(key)
+        }
         .environment(voice)
         .environment(\.attachmentSource, AttachmentSource(store: store, host: key.host, cwd: thread?.cwd))
         // Sheets can cover the controls without making the thread disappear.
@@ -209,22 +213,14 @@ struct ThreadView: View {
         )
         .onChange(of: attacher.selectedPhotos) { _, picked in
             guard !picked.isEmpty else { return }
-            attacher.uploadPhotos(picked, host: key.host, store: store) { saved in
-                if !draft.attachments.contains(saved) {
-                    draft.attachments.append(saved)
-                }
-            }
+            attacher.uploadPhotos(picked, host: key.host, store: store, session: store.editComposer(key))
         }
         .fileImporter(
             isPresented: $attacher.pickingFiles,
             allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { result in
-            attacher.uploadFiles(result, host: key.host, store: store) { saved in
-                if !draft.attachments.contains(saved) {
-                    draft.attachments.append(saved)
-                }
-            }
+            attacher.uploadFiles(result, host: key.host, store: store, session: store.editComposer(key))
         }
     }
 
@@ -430,7 +426,7 @@ struct ThreadView: View {
                                 // The card scrolls a long question itself and keeps Skip and Answer in view.
                                 QuestionCard(
                                     item: docked, hostId: key.host, store: store, placement: .docked,
-                                    answers: $dockedAnswers, written: $draft.text(for: draft.generation),
+                                    written: draftBinding.text(for: draft.generation),
                                     onClearWritten: { clearDraftIfUnchanged(matchingTrimmed: $0) })
                             } else {
                                 ScrollView { ApprovalCard(item: docked, hostId: key.host, store: store, placement: .docked) }
@@ -452,7 +448,6 @@ struct ThreadView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 6)
                 .onChange(of: docked?.id) { _, _ in
-                    dockedAnswers = [:]
                     answerFailed = false
                 }
             }
@@ -563,7 +558,7 @@ struct ThreadView: View {
                             restoreDraft(send.item.text, attachments: send.item.attachments ?? [])
                             store.discardPending(key, id: send.id)
                         }
-                        .disabled(!draft.isEmpty)
+                        .disabled(!draft.isEmpty || uploading)
                     }
                     Button("Delete") { store.discardPending(key, id: send.id) }
                 }
@@ -574,7 +569,7 @@ struct ThreadView: View {
     }
 
     private func sendMessage() {
-        guard let submission = draft.takeSubmission() else { return }
+        guard !uploading, let submission = draft.takeSubmission() else { return }
         composerFocused = false
         atBottom = true
         keeper.cancel()
@@ -606,11 +601,11 @@ struct ThreadView: View {
         let question = docked?.singleQuestion
         let canAttach = question == nil && host.snapshot?.capabilities?.attachments == true
         let hasContent = question == nil ? draft.hasSendableContent : !text.isEmpty
-        let sendable = hasContent && !answering && !attacher.isBusy && (host.online || store.queuesSends(key))
+        let sendable = hasContent && !answering && !uploading && (host.online || store.queuesSends(key))
         let session = draft.generation
         // Only a single question redirects the message box. An approval can arrive mid-sentence.
         let answerID = question == nil ? nil : docked?.id
-        let destination = Dictation.Destination(text: $draft.text(for: session)) {
+        let destination = Dictation.Destination(text: draftBinding.text(for: session)) {
             [store, key, questionID = question?.id] in
             guard let snapshot = store.host(key.host)?.snapshot else { return false }
             let live = Self.dockedRequest(threadID: key.thread, snapshot: snapshot, shown: store.transcript(key).shown)
@@ -624,13 +619,13 @@ struct ThreadView: View {
         VStack(alignment: .leading, spacing: 6) {
             ComposerAttachmentsStrip(
                 attachments: draft.attachments,
-                locked: attacher.isBusy || question != nil,
+                locked: uploading || question != nil,
                 onRemove: { target in draft.attachments.removeAll { $0 == target } }
             )
-            if question == nil, let attachStatus = attacher.error ?? (attacher.isBusy ? "Attaching…" : nil) {
+            if question == nil, let attachStatus = store.composers[key]?.uploadError ?? (uploading ? "Attaching…" : nil) {
                 Text(attachStatus)
                     .font(.footnote)
-                    .foregroundStyle(attacher.error != nil ? Theme.Palette.error : Theme.Palette.muted)
+                    .foregroundStyle(store.composers[key]?.uploadError != nil ? Theme.Palette.error : Theme.Palette.muted)
                     .padding(.horizontal, 6)
                     .accessibilityIdentifier("attach-status")
             }
@@ -638,7 +633,7 @@ struct ThreadView: View {
             DictationBar(destination: destination, generation: session, requestID: answerID, expanded: isExpanded) {
                 TextField(
                     question == nil ? "Message…" : "Or answer in your own words…",
-                    text: $draft.text(for: session),
+                    text: draftBinding.text(for: session),
                     axis: .vertical
                 )
                 .lineLimit(1...5)
@@ -687,11 +682,11 @@ struct ThreadView: View {
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(host.online && !attacher.isBusy ? Color.primary : Theme.Palette.subtle)
+                .foregroundStyle(host.online && !uploading ? Color.primary : Theme.Palette.subtle)
                 .frame(width: size, height: size)
                 .contentShape(Circle())
         }
-        .disabled(!host.online || attacher.isBusy)
+        .disabled(!host.online || uploading)
         .accessibilityLabel("Attach")
         .accessibilityIdentifier("attach")
     }
@@ -861,7 +856,7 @@ struct ThreadView: View {
     /// Answers the docked question with what the box holds, and the option chosen, if any.
     private func answer(_ item: Item, question: Question, text: String) {
         guard !answering else { return }
-        let answer = (dockedAnswers[question.id] ?? Answer()).written(text)
+        let answer = (store.composers[key]?.answers[item.id]?[question.id] ?? Answer()).written(text)
         answering = true
         answerFailed = false
         Task {
