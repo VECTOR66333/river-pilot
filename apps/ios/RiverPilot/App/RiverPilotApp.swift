@@ -14,12 +14,25 @@ struct RiverPilotApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(model: delegate.model)
+            let model = delegate.sample.model ?? delegate.model
+            RootView(model: model)
+                // What the views keep with @AppStorage, so that the sample's choices stay in it.
+                .defaultAppStorage(model.defaults)
+                // Each model has its own pages, sheets and followed store.
+                .id(delegate.sample.model == nil)
+                .environment(delegate.sample)
                 .onAppear { delegate.model.start() }
-                .onOpenURL { delegate.model.handle(url: $0) }
+                .onOpenURL {
+                    if SampleMode.isLink($0.absoluteString) { return delegate.sample.enter() }
+                    // A pairing link is for the user's own computers.
+                    delegate.sample.leave()
+                    delegate.model.handle(url: $0)
+                }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { delegate.model.foregrounded() }
-                    if phase == .background { delegate.model.backgrounded() }
+                    for model in [delegate.model, delegate.sample.model].compactMap({ $0 }) {
+                        if phase == .active { model.foregrounded() }
+                        if phase == .background { model.backgrounded() }
+                    }
                 }
         }
     }
@@ -27,4 +40,5 @@ struct RiverPilotApp: App {
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
     let model = AppModel()
+    let sample = SampleMode()
 }

@@ -5,8 +5,8 @@ grouped by warp, with the transcript, Send, Stop, questions and approvals.
 
 It began as a port of the iOS app (`../ios`). It connects straight to your
 River Pilot with the same pairing, handshake and calls, and decodes the same frames.
-Four of its features need a computer whose River Pilot serves them, and each shows
-only on a computer that advertises it: the Needs you cards (`needs`), the model
+Five of its features need a computer whose River Pilot serves them, and each shows
+only on a computer that advertises it: Plans & Briefs (`documents`), the Needs you cards (`needs`), the model
 picker (`modelSettings`), attaching files (`attachments`) and Send joining the
 running turn (`steers`). What it trusts and stores is in
 [SECURITY.md](SECURITY.md); other differences are listed
@@ -19,9 +19,12 @@ selected sidebar and placement. The sidebar menu opens **Needs you**, the inbox
 of what waits on you across all computers. Swipe a thread toward the start, or
 long-press it, then choose Read, Unread or Stop. Stop appears on running turns.
 
-Pull requests groups open PRs by what happens next. Search opens on recent
+Docs shows your selected computer's Plans and Briefs as a grid of page cards,
+reading each document's start as its card comes on screen, with an illustrated
+empty state once the computer has answered. Pull requests groups open PRs by
+what happens next. Search opens on recent
 results and matches thread titles, PRs and results as you type. Returning from
-a thread restores the list or search that opened it.
+a thread or document restores the list or search that opened it.
 
 New message sends to an existing thread or starts one on a computer that advertises
 `newThreads`, optionally in a warp. Inside a thread the oldest pending request
@@ -132,7 +135,8 @@ A phone whose policy blocks apps from outside the Play Store cannot install it.
 Then pair it with your River Pilot ([docs/phones.md](../../docs/phones.md)). The phone
 must reach your computer over a network you set up: the same Wi-Fi, Tailscale
 or WireGuard. On the computer, click River Pilot's phone icon (or open Settings → Phones) and
-choose **Pair a phone**. In the app, tap **Scan the pairing code**, or paste the link. A
+choose **Pair a phone**. In the app, follow the welcome and toy desktop steps to
+the full-screen scanner, or paste the link. A
 `river-pilot://pair` link opened from another app asks before it pairs.
 
 ### From a checkout

@@ -2495,3 +2495,72 @@ async fn replica_flagged_20000_pages_within_budget_without_rebase() -> Result<()
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn replica_boot_uses_host_id_index_and_256k_limit_without_breaking_small_limits() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    {
+        let reader = core.state.reader.lock();
+        let mut plan_rows = Vec::new();
+        let mut stmt = reader.conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT id FROM threads WHERE json_extract(body,'$.host')=?1 AND id>?2 ORDER BY id LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![&reader.host, "", 256i64])?;
+        while let Some(row) = rows.next()? {
+            plan_rows.push(row.get::<_, String>(3)?);
+        }
+        let plan = plan_rows.join("\n");
+        assert!(
+            plan.contains("threads_host_id"),
+            "boot thread scan must use covering index threads_host_id, got: {plan}"
+        );
+    }
+
+    let pad = "w".repeat(700);
+    for idx in 0..100 {
+        thread(&core, &format!("Boot-{idx:03}-{pad}"))?;
+    }
+
+    let big_page = sync::answer(
+        &core,
+        "sync",
+        json!({
+            "replica": true,
+            "boot": "",
+            "limitBytes": 256 * 1024,
+            "pagedBootTail": true,
+        }),
+    )
+    .await?;
+    let big_wire = serde_json::to_vec(&big_page)?.len();
+    assert!(
+        big_wire > 60 * 1024 && big_wire <= 256 * 1024 + 64,
+        "256 KiB boot page should pack >60 KiB within 256 KiB budget, got {big_wire} B"
+    );
+    assert!(
+        big_page["next"].is_null(),
+        "100 ~1.6 KiB threads must fit in a single 256 KiB boot page"
+    );
+
+    let small_page = sync::answer(
+        &core,
+        "sync",
+        json!({
+            "replica": true,
+            "boot": "",
+            "limitBytes": 2048,
+            "pagedBootTail": true,
+        }),
+    )
+    .await?;
+    let small_wire = serde_json::to_vec(&small_page)?.len();
+    assert!(
+        small_wire <= 2048 + 64 && small_page["next"].is_string(),
+        "explicit small limitBytes=2048 must still clamp to 2048 B, got {small_wire} B"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}

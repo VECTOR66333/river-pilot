@@ -67,11 +67,14 @@ precedence = "override"
 SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
 SPDX-License-Identifier = "Apache-2.0 AND LicenseRef-Provider-Mark"
 
-# The publisher's monogram behind the iPhone app's welcome and pairing pages, as
+# The publisher's monogram behind the phone apps' welcome and pairing pages, as
 # the hosted sign-in preset draws it: the publisher's trademark, under no
 # license (LicenseRef-Provider-Mark).
 [[annotations]]
-path = "apps/ios/RiverPilot/Assets.xcassets/Monogram.imageset/Monogram.svg"
+path = [
+    "apps/ios/RiverPilot/Assets.xcassets/Monogram.imageset/Monogram.svg",
+    "apps/android/app/src/main/res/drawable/ic_monogram.xml",
+]
 precedence = "override"
 SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
 SPDX-License-Identifier = "LicenseRef-Provider-Mark"

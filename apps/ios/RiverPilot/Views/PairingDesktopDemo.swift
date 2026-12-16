@@ -46,8 +46,8 @@ enum PairingDemoBeat: Int, CaseIterable {
 /// A picture only: the words beside it say the same.
 struct PairingDesktopDemo: View {
     let beat: PairingDemoBeat
-    /// The digits the computer shows while it waits for Allow.
-    var asking: String?
+    /// The computer waits for Allow.
+    var asking = false
 
     /// The part of the window the drawing needs; what lies left of it may be cut off.
     static let canvas = CGSize(width: 369, height: 372)
@@ -59,7 +59,6 @@ struct PairingDesktopDemo: View {
         static let panel = Color(red: 0.96, green: 0.96, blue: 0.953)
         static let selected = Color(red: 0.898, green: 0.898, blue: 0.882)
         static let border = Color(red: 0.863, green: 0.871, blue: 0.851)
-        static let accent = Color(white: 0.19)
     }
 
     var body: some View {
@@ -77,7 +76,7 @@ struct PairingDesktopDemo: View {
     }
 
     private func window(width: CGFloat) -> some View {
-        let covered = asking != nil || beat == .code
+        let covered = asking || beat == .code
         return ZStack(alignment: .topTrailing) {
             ZStack(alignment: .topTrailing) {
                 Ink.canvas
@@ -85,25 +84,26 @@ struct PairingDesktopDemo: View {
                 titleBar
                 // Everything the pointer meets, at its place on the canvas.
                 ZStack(alignment: .topLeading) {
-                    if beat.phonesOpen && asking == nil {
+                    if beat.phonesOpen && !asking {
                         popover
                             .offset(x: 72, y: 46)
                             .transition(.scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity))
                     }
-                    if asking == nil && beat != .code {
-                        pointer.offset(x: beat.pointer.x, y: beat.pointer.y)
+                    if beat != .code && !asking {
+                        ToyPointer(pressing: beat.pressing).offset(x: beat.pointer.x, y: beat.pointer.y)
                     }
                 }
                 .frame(width: Self.canvas.width, height: Self.canvas.height, alignment: .topLeading)
             }
             // As the desktop app does behind its dialogs.
             .compositingGroup()
-            .blur(radius: covered ? 4 : 0)
+            .blur(radius: asking ? 1.5 : covered ? 4 : 0)
             .background(Ink.canvas)
             if covered {
-                Color.black.opacity(0.32)
+                // Dimmed as by a dialog for the code; only faded behind the drawing.
+                asking ? Ink.canvas.opacity(0.6) : Color.black.opacity(0.32)
                 Group {
-                    if let asking { prompt(asking) } else { code }
+                    if asking { ToyQuestion() } else { code }
                 }
                 .frame(width: Self.canvas.width, height: Self.canvas.height)
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -198,45 +198,26 @@ struct PairingDesktopDemo: View {
         .padding(.vertical, 22)
         .background(.white, in: Theme.shape(18))
     }
+}
 
-    private func prompt(_ digits: String) -> some View {
-        VStack(spacing: 12) {
-            Text("Allow this phone?").font(.system(size: 18, weight: .semibold))
-            Text(digits).font(.system(size: 38, weight: .semibold, design: .monospaced))
-            Text("This iPhone wants to connect.").font(.system(size: 13.5)).foregroundStyle(Ink.muted)
-            HStack(spacing: 10) {
-                Text("Deny")
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                    .overlay(Theme.shape(9).stroke(Color(white: 0.8), lineWidth: 1))
-                Text("Allow")
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                    .background(Ink.accent, in: Theme.shape(9))
-                    .background(Theme.shape(13).fill(Theme.Launch.ground[2].opacity(0.28)).padding(-4))
-            }
-            .font(.system(size: 14.5, weight: .semibold))
-            .padding(.top, 6)
-        }
-        .padding(22)
-        .frame(width: 272)
-        .background(.white, in: Theme.shape(18))
-    }
+/// The Mac's arrow, its tip at the top left corner, with a ring where it presses.
+private struct ToyPointer: View {
+    let pressing: Bool
 
-    /// The Mac's arrow, its tip at the top left corner, with a ring where it presses.
-    private var pointer: some View {
+    var body: some View {
         ZStack(alignment: .topLeading) {
             Circle()
                 .fill(Theme.Launch.ground[2].opacity(0.14))
                 .stroke(Theme.Launch.ground[2], lineWidth: 2.5)
                 .frame(width: 42, height: 42)
-                .scaleEffect(beat.pressing ? 1 : 0.4)
-                .opacity(beat.pressing ? 1 : 0)
+                .scaleEffect(pressing ? 1 : 0.4)
+                .opacity(pressing ? 1 : 0)
                 .offset(x: -21, y: -21)
             PointerShape()
                 .fill(.black)
                 .overlay(PointerShape().stroke(.white, style: StrokeStyle(lineWidth: 1.8, lineJoin: .round)))
                 .frame(width: 19, height: 28)
-                .scaleEffect(beat.pressing ? 0.86 : 1, anchor: .topLeading)
+                .scaleEffect(pressing ? 0.86 : 1, anchor: .topLeading)
                 .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
         }
     }
@@ -286,5 +267,46 @@ private struct ToyCode: View {
                     .frame(width: room.size.width, height: room.size.height)
             }
         }
+    }
+}
+
+/// The computer's question about this phone as a toy, in the toy code's blocks and
+/// ink: no words, no digits and no real button, so nobody reads the digits from it
+/// or taps it. The question itself is on the computer.
+private struct ToyQuestion: View {
+    private let ink = Theme.Launch.ground[2]
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Image(systemName: "iphone")
+                .font(.system(size: 34, weight: .medium))
+                .foregroundStyle(ink)
+            // Where the computer shows the digits, three and three.
+            HStack(spacing: 18) {
+                ForEach(0..<2, id: \.self) { group in
+                    HStack(spacing: 6) {
+                        ForEach(0..<3, id: \.self) { block in
+                            Theme.shape(6)
+                                .fill(ink.opacity((group + block).isMultiple(of: 2) ? 0.55 : 0.22))
+                                .frame(width: 20, height: 28)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 12) {
+                Capsule()
+                    .strokeBorder(ink.opacity(0.35), lineWidth: 3)
+                    .overlay { Image(systemName: "xmark").foregroundStyle(ink.opacity(0.45)) }
+                Capsule()
+                    .fill(ink)
+                    .overlay { Image(systemName: "checkmark").foregroundStyle(.white) }
+            }
+            .font(.system(size: 15, weight: .heavy))
+            .frame(width: 172, height: 36)
+        }
+        .padding(.horizontal, 30)
+        .padding(.vertical, 26)
+        .background(.white, in: Theme.shape(26))
+        .overlay(Theme.shape(26).strokeBorder(ink, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, dash: [9, 8])))
     }
 }

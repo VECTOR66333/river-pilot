@@ -548,6 +548,8 @@ class UnpairedThreadHostTest {
         assertEquals(PairingTarget(vmId, null), model.pairingTarget)
 
         val completionsBefore = model.pairingCompletions
+        compose.onNodeWithTag("pairing-next").performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("pairing-link").performTextInput("vm-link")
         compose.onNodeWithTag("pairing-connect").performClick()
         vmDialDigits.trySend("614209")

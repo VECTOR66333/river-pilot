@@ -17,4 +17,16 @@ struct BuildInfo: Equatable {
     }
 
     var label: String { "\(version) (\(build))" }
+
+    /// A page of whoever publishes this build, from the Info.plist key the
+    /// build sets (`RIVER_PILOT_PRIVACY_URL`, `RIVER_PILOT_SUPPORT_URL`);
+    /// `nil` in a build that names none, which then shows no link.
+    static func link(key: String, in bundle: Bundle = .main) -> URL? {
+        link(bundle.object(forInfoDictionaryKey: key) as? String)
+    }
+
+    static func link(_ value: String?) -> URL? {
+        guard let value, let url = URL(string: value), url.scheme == "https", url.host() != nil else { return nil }
+        return url
+    }
 }

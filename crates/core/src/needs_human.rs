@@ -729,12 +729,7 @@ impl Store {
     /// replica's needs come from its owner's list, merged in by
     /// `peers::merged_needs`, with the dismissals the owner keeps.
     pub(crate) fn listed_needs(&self, thread: Option<&str>) -> Result<Vec<NeedsHuman>> {
-        let threads: Vec<Thread> = self
-            .threads()?
-            .into_iter()
-            .filter(|thread| self.owns(thread) && !thread.deleted)
-            .collect();
-        let by_id: HashMap<&str, &Thread> = threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut owners: HashMap<String, Option<Thread>> = HashMap::new();
         let family = thread.map(|id| self.family(id)).transpose()?;
         let includes = |id: &str, via: Option<&str>| {
             family.as_ref().is_none_or(|family| {
@@ -757,7 +752,7 @@ impl Store {
                 if !includes(&item.thread_id, None) {
                     continue;
                 }
-                let Some(owner) = by_id.get(item.thread_id.as_str()) else {
+                let Some(owner) = self.owned_live_thread(&mut owners, &item.thread_id)? else {
                     continue;
                 };
                 let title = item
@@ -829,7 +824,7 @@ impl Store {
             if !includes(&need.thread_id, None) {
                 continue;
             }
-            let Some(owner) = by_id.get(need.thread_id.as_str()) else {
+            let Some(owner) = self.owned_live_thread(&mut owners, &need.thread_id)? else {
                 continue;
             };
             need.thread_title = owner.title.clone();
@@ -889,6 +884,20 @@ impl Store {
         });
         needs.sort_by(|a, b| (&a.since, &a.id).cmp(&(&b.since, &b.id)));
         Ok(needs)
+    }
+
+    fn owned_live_thread<'a>(
+        &self,
+        owners: &'a mut HashMap<String, Option<Thread>>,
+        id: &str,
+    ) -> Result<Option<&'a Thread>> {
+        if !owners.contains_key(id) {
+            let found = self
+                .find_thread(id)?
+                .filter(|thread| self.owns(thread) && !thread.deleted);
+            owners.insert(id.to_owned(), found);
+        }
+        Ok(owners.get(id).and_then(Option::as_ref))
     }
 
     /// Declares each need from the `notify_user` item that carried it. With

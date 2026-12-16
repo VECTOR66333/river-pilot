@@ -254,6 +254,10 @@ sealed class StoreError(message: String) : Exception(message) {
 
     class DashboardUnsupported : StoreError("Update River Pilot on the desktop host to see its pull requests and history.")
 
+    class DocumentsUnsupported : StoreError("Plans & Briefs require a newer River Pilot on your computer.")
+
+    class DocumentNotFound(kind: String) : StoreError("That $kind is no longer available.")
+
     class WrongThread(got: String, wanted: String) : StoreError("Transcript page for $got does not belong to $wanted")
 
     class InvalidTranscriptCursor(next: Long, previous: Long) :
@@ -842,6 +846,36 @@ class ThreadStore(
         if (host(host)?.snapshot?.capabilities?.dashboard != true) throw StoreError.DashboardUnsupported()
         val result = relay.call(host, "dashboard", buildJsonObject { put("open", JsonArray(open.map(::JsonPrimitive))) })
         return withContext(work) { result.decode<MobileDashboard>() }
+    }
+
+    /** Lists non-trashed plans and briefs from `host`, resolving thread titles from the plans response. */
+    suspend fun listDocuments(host: String): HostDocuments {
+        if (host(host)?.snapshot?.capabilities?.documents != true) throw StoreError.DocumentsUnsupported()
+        val plansRaw = relay.call(host, "plans")
+        val decodedPlans = withContext(work) { DocumentsDecoder.decodePlans(plansRaw) }
+        val briefsRaw = relay.call(host, "read_brief", JsonObject(emptyMap()))
+        val decodedBriefs = withContext(work) { DocumentsDecoder.decodeBriefs(briefsRaw, decodedPlans.threadIndex) }
+        return HostDocuments(plans = decodedPlans.plans, briefs = decodedBriefs)
+    }
+
+    /** Reads one plan in full from `host`. */
+    suspend fun plan(
+        host: String,
+        id: String,
+    ): PlanDetail {
+        if (host(host)?.snapshot?.capabilities?.documents != true) throw StoreError.DocumentsUnsupported()
+        val result = relay.call(host, "plan", buildJsonObject { put("id", id) })
+        return withContext(work) { DocumentsDecoder.decodePlanDetail(result) } ?: throw StoreError.DocumentNotFound("plan")
+    }
+
+    /** Reads one brief in full from `host`. */
+    suspend fun brief(
+        host: String,
+        id: String,
+    ): BriefDetail {
+        if (host(host)?.snapshot?.capabilities?.documents != true) throw StoreError.DocumentsUnsupported()
+        val result = relay.call(host, "read_brief", buildJsonObject { put("id", id) })
+        return withContext(work) { DocumentsDecoder.decodeBriefDetail(result) } ?: throw StoreError.DocumentNotFound("brief")
     }
 
     suspend fun startThread(host: String, id: String, request: String, prompt: String, warp: String? = null): ThreadKey {

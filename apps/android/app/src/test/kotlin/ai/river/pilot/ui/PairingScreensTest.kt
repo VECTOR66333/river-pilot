@@ -25,16 +25,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsEnabled
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.ColorUtils
@@ -152,7 +149,7 @@ class PairingScreensTest {
         compose.setContent { RiverPilotTheme(dark = dark.value) { PairingScreen(model) } }
         for (night in listOf(false, true)) {
             compose.runOnIdle { dark.value = night }
-            val title = compose.onNodeWithTag("pairing-top").captureToImage().asAndroidBitmap()
+            val title = compose.onNodeWithTag("pairing-welcome").captureToImage().asAndroidBitmap()
             val page = title.getPixel(0, 0)
             val hasVisibleText =
                 (0 until title.height).any { y ->
@@ -175,7 +172,11 @@ class PairingScreensTest {
 
         dial.digits.trySend("418207")
         settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "418207" }
-        compose.onNodeWithText("Confirm on Ada's Mac. It should show").assertExists()
+        compose
+            .onNodeWithText(
+                "Ada's Mac should show these digits. Choose Allow there only if they match."
+            )
+            .assertExists()
         compose.onNodeWithTag("pairing-digits").assertTextEquals("418 207")
         val spoken =
             compose
@@ -483,27 +484,14 @@ class PairingScreensTest {
         }
     }
 
-    private fun assertAboveFoldAndAboveComputer(
-        tag: String,
-        headerBottomPx: Float,
-        computerTopPx: Float,
-        foldLimitPx: Float,
-    ) {
+    private fun assertFitsInViewport(tag: String, viewportHeightPx: Float) {
         val bounds = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
         assertTrue(
-            "$tag must sit at or below header ($headerBottomPx): $bounds",
-            bounds.top >= headerBottomPx - 1f,
-        )
-        assertTrue(
-            "$tag must sit above 'On your computer' ($computerTopPx): $bounds",
-            bounds.bottom <= computerTopPx + 1f,
-        )
-        assertTrue(
-            "$tag must sit strictly above the fold [0, $foldLimitPx) with positive size: $bounds",
+            "$tag must sit strictly within [0, $viewportHeightPx] with positive size: $bounds",
             bounds.top >= 0f &&
                 bounds.width > 0f &&
                 bounds.height > 0f &&
-                bounds.bottom < foldLimitPx,
+                bounds.bottom <= viewportHeightPx + 1f,
         )
     }
 
@@ -514,40 +502,23 @@ class PairingScreensTest {
         compose.runOnUiThread { model.store.start() }
         try {
             compose.setContent { RiverPilotTheme { PairingScreen(model) } }
-            val listNode = compose.onNodeWithTag("pairing-list").fetchSemanticsNode()
-            val density = listNode.layoutInfo.density
-            val viewportHeightPx = listNode.boundsInRoot.height
+            val screenNode = compose.onNodeWithTag("pairing-screen").fetchSemanticsNode()
+            val density = screenNode.layoutInfo.density
+            val viewportHeightPx = screenNode.boundsInRoot.height
             assertTrue(
                 "unexpectedly tiny test viewport: $viewportHeightPx px",
                 viewportHeightPx >= with(density) { 667.dp.toPx() },
             )
-            val foldLimitPx = viewportHeightPx - with(density) { 54.dp.toPx() }
 
-            // 1. Connecting progress (offline = null): progress + Cancel sit above "On your
-            // computer".
+            // 1. Connecting progress (offline = null): progress + Cancel fit on screen.
             compose.runOnIdle { model.pair(link) }
             settled { model.pairingState == AppModel.PairingState.Pairing("Ada's Mac") }
             compose.waitForIdle()
-            val headerBottom1 =
-                compose.onNodeWithTag("pairing-top").fetchSemanticsNode().boundsInRoot.bottom
-            val computerTop1 =
-                compose.onNodeWithText("On your computer").fetchSemanticsNode().boundsInRoot.top
             compose.onNodeWithText("Connecting to Ada's Mac…").assertExists()
-            assertAboveFoldAndAboveComputer(
-                "pairing-progress",
-                headerBottom1,
-                computerTop1,
-                foldLimitPx,
-            )
-            assertAboveFoldAndAboveComputer(
-                "pairing-cancel",
-                headerBottom1,
-                computerTop1,
-                foldLimitPx,
-            )
+            assertFitsInViewport("pairing-progress", viewportHeightPx)
+            assertFitsInViewport("pairing-cancel", viewportHeightPx)
 
-            // 2. Offline retry while pairing: progress + offline + Cancel all keep distinct tags
-            // above the fold.
+            // 2. Offline retry while pairing: progress + offline + Cancel all keep distinct tags.
             compose.runOnIdle { model.cancelPairing() }
             settled { model.pairingState == AppModel.PairingState.Idle }
             dial.offlineReason = "No route"
@@ -562,83 +533,29 @@ class PairingScreensTest {
                 .assertTextEquals(
                     "Not reached yet: No route. Still trying; check that this phone is on a network that reaches the computer."
                 )
-            val headerBottom2 =
-                compose.onNodeWithTag("pairing-top").fetchSemanticsNode().boundsInRoot.bottom
-            val computerTop2 =
-                compose.onNodeWithText("On your computer").fetchSemanticsNode().boundsInRoot.top
-            assertAboveFoldAndAboveComputer(
-                "pairing-progress",
-                headerBottom2,
-                computerTop2,
-                foldLimitPx,
-            )
-            assertAboveFoldAndAboveComputer(
-                "pairing-offline",
-                headerBottom2,
-                computerTop2,
-                foldLimitPx,
-            )
-            assertAboveFoldAndAboveComputer(
-                "pairing-cancel",
-                headerBottom2,
-                computerTop2,
-                foldLimitPx,
-            )
+            assertFitsInViewport("pairing-progress", viewportHeightPx)
+            assertFitsInViewport("pairing-offline", viewportHeightPx)
+            assertFitsInViewport("pairing-cancel", viewportHeightPx)
 
-            // 3. Awaiting 6-digit approval: heading, digits, warning, and Cancel all sit above the
-            // fold.
+            // 3. Awaiting 6-digit approval: prompt, digits, and Cancel fit on screen.
             dial.offlineReason = null
             compose.runOnIdle { model.store.reconnectNow(fresh = true) }
             dial.steps.trySend("418207")
             settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "418207" }
             compose.waitForIdle()
-            compose.onNodeWithText("Choose Allow there only if the digits match.").assertExists()
-            val headerBottom3 =
-                compose.onNodeWithTag("pairing-top").fetchSemanticsNode().boundsInRoot.bottom
-            val computerTop3 =
-                compose.onNodeWithText("On your computer").fetchSemanticsNode().boundsInRoot.top
-            assertAboveFoldAndAboveComputer(
-                "pairing-confirm",
-                headerBottom3,
-                computerTop3,
-                foldLimitPx,
-            )
-            assertAboveFoldAndAboveComputer(
-                "pairing-approval",
-                headerBottom3,
-                computerTop3,
-                foldLimitPx,
-            )
-            assertAboveFoldAndAboveComputer(
-                "pairing-digits",
-                headerBottom3,
-                computerTop3,
-                foldLimitPx,
-            )
-            assertAboveFoldAndAboveComputer(
-                "pairing-cancel",
-                headerBottom3,
-                computerTop3,
-                foldLimitPx,
-            )
+            assertFitsInViewport("pairing-confirm", viewportHeightPx)
+            assertFitsInViewport("pairing-approval", viewportHeightPx)
+            assertFitsInViewport("pairing-digits", viewportHeightPx)
+            assertFitsInViewport("pairing-cancel", viewportHeightPx)
 
-            // 4. Failure: error row sits above "On your computer" and above the fold.
+            // 4. Failure routes to the Scan/Paste step and keeps error visible on screen.
             compose.runOnIdle {
                 model.cancelPairing()
                 model.pair("river-pilot://pair?v=9")
             }
             settled { model.pairingState is AppModel.PairingState.Failed }
             compose.waitForIdle()
-            val headerBottom4 =
-                compose.onNodeWithTag("pairing-top").fetchSemanticsNode().boundsInRoot.bottom
-            val computerTop4 =
-                compose.onNodeWithText("On your computer").fetchSemanticsNode().boundsInRoot.top
-            assertAboveFoldAndAboveComputer(
-                "pairing-error",
-                headerBottom4,
-                computerTop4,
-                foldLimitPx,
-            )
+            assertFitsInViewport("pairing-error", viewportHeightPx)
         } finally {
             compose.runOnIdle { model.cancelPairing() }
         }
@@ -646,7 +563,7 @@ class PairingScreensTest {
 
     @Test
     @Config(qualifiers = "w360dp-h340dp")
-    fun pairingScreenScrollsBackToTopAndPreservesUnfocusedPasteAcrossSlotDisposal() {
+    fun pairingScreenPreservesPastedLinkAcrossCancelAndShowsStatusInCompactViewport() {
         val dial = SteppedDial()
         val model =
             track(
@@ -664,102 +581,51 @@ class PairingScreensTest {
         val clipboard = app.getSystemService(ClipboardManager::class.java)!!
         compose.runOnUiThread { model.store.start() }
         try {
-            compose.setContent { RiverPilotTheme { PairingScreen(model) } }
-            val viewportHeightPx =
-                compose.onNodeWithTag("pairing-list").fetchSemanticsNode().boundsInRoot.height
-
-            fun scrollToFormBottom() {
-                compose
-                    .onNodeWithTag("pairing-list")
-                    .performScrollToNode(hasTestTag("pairing-connect"))
-                compose.waitForIdle()
-                assertTrue(
-                    "scrolling to bottom form should scroll header off-screen in compact viewport",
-                    compose.onAllNodes(hasTestTag("pairing-top")).fetchSemanticsNodes().isEmpty(),
-                )
+            compose.setContent {
+                RiverPilotTheme { PairingScreen(model, initialPage = PairingPage.Scan) }
             }
+            val viewportHeightPx =
+                compose.onNodeWithTag("pairing-screen").fetchSemanticsNode().boundsInRoot.height
 
-            // Unfocused Paste -> Connect -> auto-scroll disposes the lazy form item -> Cancel ->
-            // scrolling back down preserves the pasted link for retry.
+            // Paste -> Connect -> PairingProgress takes the scan step's place -> Cancel returns to
+            // Scan/Paste with the pasted link preserved for retry.
             clipboard.setPrimaryClip(ClipData.newPlainText("link", "valid"))
-            scrollToFormBottom()
             compose.onNodeWithTag("pairing-paste").performClick()
             compose.onNodeWithTag("pairing-link").assertTextContains("valid")
             compose.onNodeWithTag("pairing-connect").performClick()
             settled { model.pairingState == AppModel.PairingState.Pairing("Ada's Mac") }
             compose.waitForIdle()
-            val progressBounds =
-                compose.onNodeWithTag("pairing-progress").fetchSemanticsNode().boundsInRoot
-            assertTrue(
-                "progress should scroll into view: $progressBounds",
-                progressBounds.top >= 0f && progressBounds.bottom < viewportHeightPx,
-            )
-            assertTrue(
-                "auto-scrolling to top must dispose the unfocused lazy form item in compact viewport",
-                compose.onAllNodes(hasTestTag("pairing-link")).fetchSemanticsNodes().isEmpty(),
-            )
+            assertFitsInViewport("pairing-progress", viewportHeightPx)
             compose.onNodeWithTag("pairing-cancel").performClick()
             settled { model.pairingState == AppModel.PairingState.Idle }
-            scrollToFormBottom()
+            compose.waitForIdle()
             compose.onNodeWithTag("pairing-link").assertTextContains("valid")
             compose.onNodeWithTag("pairing-connect").assertIsEnabled()
 
-            // Clear and enter a bad link, then tap Connect: scrolls to top error.
+            // Pasting a bad link and tapping Connect shows the error on the Scan step.
             clipboard.setPrimaryClip(ClipData.newPlainText("link", "bad-1"))
             compose.onNodeWithTag("pairing-paste").performClick()
             compose.onNodeWithTag("pairing-connect").performClick()
             settled { model.pairingState == AppModel.PairingState.Failed("Not a pairing link.") }
             compose.waitForIdle()
-            val errorBounds1 =
-                compose.onNodeWithTag("pairing-error").fetchSemanticsNode().boundsInRoot
-            assertTrue(
-                "error should be scrolled into view at top: $errorBounds1",
-                errorBounds1.top >= 0f && errorBounds1.bottom < viewportHeightPx,
-            )
+            compose.onNodeWithTag("pairing-error").assertTextEquals("Not a pairing link.")
 
-            // Scroll down again and tap Connect with the SAME error message: still scrolls back to
-            // top.
-            scrollToFormBottom()
-            compose.onNodeWithTag("pairing-connect").performClick()
-            compose.waitForIdle()
-            val errorBounds2 =
-                compose.onNodeWithTag("pairing-error").fetchSemanticsNode().boundsInRoot
-            assertTrue(
-                "repeated error submission should still scroll back to top: $errorBounds2",
-                errorBounds2.top >= 0f && errorBounds2.bottom < viewportHeightPx,
-            )
-
-            // Start connecting, scroll down while connecting, then fail the in-flight dial with an
-            // offline error: offlineReason appearing scrolls back to top.
+            // Offline error and 6-digit confirmation stay visible in the compact viewport.
             compose.runOnIdle { model.pair("valid") }
             settled { model.pairingState == AppModel.PairingState.Pairing("Ada's Mac") }
-            scrollToFormBottom()
             dial.offlineReason = "No route"
             dial.steps.trySend(IOException("No route"))
             settled { model.store.connection.value is ConnectionState.Offline }
             compose.waitForIdle()
-            val offlineBounds =
-                compose.onNodeWithTag("pairing-offline").fetchSemanticsNode().boundsInRoot
-            assertTrue(
-                "offline notice should scroll into view: $offlineBounds",
-                offlineBounds.top >= 0f && offlineBounds.bottom <= viewportHeightPx,
-            )
+            assertFitsInViewport("pairing-offline", viewportHeightPx)
 
-            // Scroll down again, clear offline, and receive 6-digit confirmation: scrolls to top.
             dial.offlineReason = null
             compose.runOnIdle { model.store.reconnectNow(fresh = true) }
-            scrollToFormBottom()
             dial.steps.trySend("418207")
             settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "418207" }
             compose.waitForIdle()
-            val digitsBounds =
-                compose.onNodeWithTag("pairing-digits").fetchSemanticsNode().boundsInRoot
-            val cancelBounds =
-                compose.onNodeWithTag("pairing-cancel").fetchSemanticsNode().boundsInRoot
-            assertTrue(
-                "digits and Cancel should scroll into view above the fold: digits=$digitsBounds cancel=$cancelBounds",
-                digitsBounds.top >= 0f && cancelBounds.bottom <= viewportHeightPx,
-            )
+            assertFitsInViewport("pairing-digits", viewportHeightPx)
+            assertFitsInViewport("pairing-cancel", viewportHeightPx)
         } finally {
             compose.runOnIdle { model.cancelPairing() }
         }
@@ -850,6 +716,10 @@ class PairingScreensTest {
                 }
             }
 
+            // Walk Welcome -> Computer -> Scan/Paste.
+            compose.onNodeWithTag("pairing-start").performClick()
+            compose.onNodeWithTag("pairing-next").performClick()
+
             // A non-text URI clip leaves existing typed input untouched.
             compose.onNodeWithTag("pairing-link").performTextInput("typed-draft")
             clipboard.setPrimaryClip(ClipData.newRawUri("uri", Uri.parse("content://example/clip")))
@@ -867,24 +737,21 @@ class PairingScreensTest {
             compose.onNodeWithTag("pairing-error").assertTextEquals("Malformed pairing link.")
             compose.onNodeWithTag("pairing-link").assertTextContains("bad-link")
 
-            // Pasting a valid link disables form actions while pairing, and keeps the link if
-            // cancelled.
+            // Pasting a valid link replaces the scan step with PairingProgress while pairing, and
+            // keeps the link if cancelled.
             clipboard.setPrimaryClip(ClipData.newPlainText("link", "link-1"))
             compose.onNodeWithTag("pairing-paste").performClick()
             compose.onNodeWithTag("pairing-link").assertTextContains("link-1")
             compose.onNodeWithTag("pairing-connect").performClick()
             dial.digits.trySend("418207")
             settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "418207" }
-            compose.onNodeWithTag("pairing-scan").assertIsNotEnabled()
-            compose.onNodeWithTag("pairing-paste").assertIsNotEnabled()
-            compose.onNodeWithTag("pairing-connect").assertIsNotEnabled()
+            compose.onNodeWithTag("pairing-link").assertDoesNotExist()
             compose.onNodeWithTag("pairing-cancel").performClick()
             settled { model.pairingState == AppModel.PairingState.Idle }
             compose.onNodeWithTag("pairing-link").assertTextContains("link-1")
 
-            // Completing pairing transitions to PairAnother; pairing there clears the field on
-            // welcome,
-            // including when re-pairing back to the initial computer (link-1 -> link-2 -> link-1).
+            // Completing pairing transitions to AddComputerScreen; pairing there clears the field
+            // on welcome, including when re-pairing back to the initial computer.
             compose.onNodeWithTag("pairing-connect").performClick()
             dial.digits.trySend("418208")
             settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "418208" }
@@ -893,9 +760,10 @@ class PairingScreensTest {
             dial.answer = CompletableDeferred()
 
             compose.onNodeWithText("Add a computer").performClick()
+            compose.onNodeWithTag("pairing-next").performClick()
 
             // A background Event.Updated (address change on the current pairing) does not wipe an
-            // unsubmitted draft in PairAnother.
+            // unsubmitted draft in AddComputerScreen.
             compose.onNodeWithTag("pairing-link").performTextInput("draft-during-update")
             val activeSocket = synchronized(opened) { opened.last() }
             val movedAddress = endpoint.copy(addrs = listOf("192.0.2.99:7842"))
@@ -915,6 +783,7 @@ class PairingScreensTest {
             settled { model.pairing == secondWelcomed }
             compose.waitForIdle()
             compose.onNodeWithTag("add-computer").assertExists().performClick()
+            compose.onNodeWithTag("pairing-next").performClick()
             assertEquals(
                 "",
                 compose
@@ -940,6 +809,7 @@ class PairingScreensTest {
             compose.waitForIdle()
             assertEquals(secondWelcomed, model.pairing)
             compose.onNodeWithTag("add-computer").assertExists().performClick()
+            compose.onNodeWithTag("pairing-next").performClick()
             assertEquals(
                 "",
                 compose

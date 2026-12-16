@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.AppRoute
 import ai.river.pilot.AppTab
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionNotice
@@ -120,7 +121,7 @@ private fun PairedShell(model: AppModel) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     var placement by rememberSaveable { mutableStateOf(Placement.Active) }
     val screens = rememberSaveableStateHolder()
-    val route = model.route
+    val currentRoute = model.currentRoute
     val tab = model.selectedTab
 
     var composing by rememberSaveable { mutableStateOf(false) }
@@ -148,19 +149,41 @@ private fun PairedShell(model: AppModel) {
         AddComputerScreen(model, onBack = model::closeAddComputer)
         return
     }
-    if (route != null) {
+    if (currentRoute != null) {
         BackHandler(onBack = model::back)
-        val page = "thread/${route.host}/${route.thread}"
-        DisposableEffect(route) {
-            onDispose { if (!model.retains(route)) screens.removeState(page) }
+        val page =
+            when (currentRoute) {
+                is AppRoute.Thread -> "thread/${currentRoute.key.host}/${currentRoute.key.thread}"
+                is AppRoute.Plan -> "plan/${currentRoute.host}/${currentRoute.id}"
+                is AppRoute.Brief -> "brief/${currentRoute.host}/${currentRoute.id}"
+            }
+        DisposableEffect(currentRoute) {
+            onDispose { if (!model.retains(currentRoute)) screens.removeState(page) }
         }
         screens.SaveableStateProvider(page) {
-            ThreadScreen(
-                model,
-                route,
-                onBack = model::back,
-                onSettings = { model.showSettings = true },
-            )
+            when (currentRoute) {
+                is AppRoute.Thread ->
+                    ThreadScreen(
+                        model,
+                        currentRoute.key,
+                        onBack = model::back,
+                        onSettings = { model.showSettings = true },
+                    )
+                is AppRoute.Plan ->
+                    PlanDetailScreen(
+                        model = model,
+                        hostId = currentRoute.host,
+                        planId = currentRoute.id,
+                        onBack = model::back,
+                    )
+                is AppRoute.Brief ->
+                    BriefDetailScreen(
+                        model = model,
+                        hostId = currentRoute.host,
+                        briefId = currentRoute.id,
+                        onBack = model::back,
+                    )
+            }
         }
         return
     }
@@ -206,6 +229,7 @@ private fun PairedShell(model: AppModel) {
                     Text(
                         when (tab) {
                             AppTab.Threads -> if (placement == Placement.Backlog) "Backlog" else stringResource(R.string.tab_threads)
+                            AppTab.Docs -> stringResource(R.string.tab_docs)
                             AppTab.PullRequests -> stringResource(R.string.tab_pull_requests)
                             AppTab.Search -> stringResource(R.string.tab_search)
                         },
@@ -237,6 +261,7 @@ private fun PairedShell(model: AppModel) {
                     screens.SaveableStateProvider(page) {
                         when (tab) {
                             AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance, notices) { headerScrolled = it }
+                            AppTab.Docs -> DocsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
                         }

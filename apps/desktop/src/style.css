@@ -628,8 +628,32 @@ nav {
   color: var(--muted) !important;
   opacity: 0.55;
 }
+.host-glyph.syncing {
+  color: var(--accent) !important;
+  opacity: 0.9;
+  transform-origin: center;
+  animation: host-glyph-sync 1.15s ease-in-out infinite;
+}
+@keyframes host-glyph-sync {
+  0%,
+  100% {
+    opacity: 0.42;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.06);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .host-glyph.syncing {
+    animation: none;
+  }
+}
 .host-glyph.offline {
-  opacity: 0.5;
+  color: var(--red, #e05252) !important;
+  opacity: 0.92;
+  animation: none;
 }
 .thread-row:has(.host-glyph.offline) .thread-label strong {
   opacity: 0.6;

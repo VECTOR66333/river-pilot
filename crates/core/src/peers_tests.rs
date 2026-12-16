@@ -10291,3 +10291,138 @@ async fn emit_hosts_never_publishes_stale_summary_after_newer_state() -> Result<
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn tail_sync_clears_link_catching_up_and_gap_since_on_dialed_peer() -> Result<()> {
+    let (_root, core) = crate::session_tests::core()?;
+    let broadcast = Arc::new(crate::link::serve::Broadcast::default());
+    let dir = tempfile::tempdir()?;
+    let fail_once = dir.path().join("fail-once");
+    let hold_sync = dir.path().join("hold-sync");
+    fs_err::write(&fail_once, "1")?;
+    fs_err::write(&hold_sync, "1")?;
+
+    let script = format!(
+        r#"
+read line
+role=$(printf '%s' "$line" | sed -n 's/.*"role":"\([^"]*\)".*/\1/p')
+client=$(printf '%s' "$line" | sed -n 's/.*"client":"\([^"]*\)".*/\1/p')
+if [ "$role" = "control" ] && [ -f '{fail_once}' ]; then
+  rm -f '{fail_once}'
+  exit 1
+fi
+printf '{{"hello":{{"role":"%s","client":"%s","protocol":1,"host":"peer-sync-clear-id","name":"peer-box","version":"","instance":"i-peer","capabilities":["hosts","data_calls","host_run","peer_tail","pull"],"link_level":2,"shared":false}}}}\n' "$role" "$client"
+while IFS= read -r next; do
+  case "$next" in
+    *'"ping":'*)
+      seq=$(printf '%s' "$next" | sed -n 's/.*"seq":\([0-9]*\).*/\1/p')
+      printf '{{"pong":{{"seq":%s}}}}\n' "$seq"
+      ;;
+    *'"request":"ping"'*)
+      id=$(printf '%s' "$next" | sed -n 's/.*"call":{{"id":\([0-9]*\).*/\1/p')
+      printf '{{"msg":{{"reply":{{"id":%s,"outcome":{{"ok":{{"sentAt":"2026-12-15T00:00:00Z"}}}}}}}}}}\n' "$id"
+      ;;
+    *'"call":"sync"'*)
+      while [ -f '{hold_sync}' ]; do
+        sleep 0.01
+      done
+      id=$(printf '%s' "$next" | sed -n 's/.*"call":{{"id":\([0-9]*\).*/\1/p')
+      case "$next" in
+        *'"boot":'*)
+          printf '{{"msg":{{"reply":{{"id":%s,"outcome":{{"ok":{{"entries":[],"generation":"g1","through":1,"next":null,"requests":true,"warps":true,"needs":true,"emptyUnnamed":true,"boot":true,"emitSeq":1}}}}}}}}}}\n' "$id"
+          ;;
+        *)
+          printf '{{"msg":{{"reply":{{"id":%s,"outcome":{{"ok":{{"entries":[],"generation":"g1","through":1,"more":false,"requests":false,"warps":false,"needs":false,"queuedAll":false,"inboxAll":false,"emitSeq":1}}}}}}}}}}\n' "$id"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+        fail_once = fail_once.display(),
+        hold_sync = hold_sync.display(),
+    );
+
+    dial(
+        &core,
+        broadcast,
+        "peer-box",
+        crate::link::Transport::Command {
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
+        },
+    );
+
+    let client = core
+        .state
+        .peers
+        .client("peer-box")
+        .context("dialed peer-box link missing")?;
+
+    let reconnecting_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while client.state()["state"] != "reconnecting" {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < reconnecting_deadline,
+            "link never entered reconnecting state: {}",
+            client.state()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    client.reconnect_now();
+
+    let catching_up_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(client.state()["state"] == "connected"
+        && client.state()["data"] == "up"
+        && client.state()["syncing"]["phase"] == "catching_up"
+        && client.state()["gapSince"].is_string())
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < catching_up_deadline,
+            "link did not report catching_up + gapSince before tail_sync completed: {}",
+            client.state()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    fs_err::remove_file(&hold_sync)?;
+
+    let synced_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !core
+        .state
+        .peers
+        .get("peer-sync-clear-id")
+        .is_some_and(|peer| peer.synced())
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < synced_deadline,
+            "peer never finished tail_sync"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let cleared_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let link_state = client.state();
+        if link_state.get("syncing").is_none() && link_state.get("gapSince").is_none() {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < cleared_deadline,
+            "syncing and gapSince must be cleared once tail_sync completes: {link_state}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let summary = core.state.peers.summary();
+    assert_eq!(summary.len(), 1);
+    assert!(summary[0].get("syncing").is_none(), "summary: {summary:?}");
+    assert!(summary[0].get("gapSince").is_none(), "summary: {summary:?}");
+
+    let links = core.state.peers.dialed();
+    core.state.peers.hang_up("peer-box");
+    for link in links {
+        tokio::time::timeout(Duration::from_secs(5), link.ended())
+            .await
+            .context("dialed link did not end")?;
+    }
+    Ok(())
+}

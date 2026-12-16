@@ -10,34 +10,19 @@ import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.NeedCard
 import ai.river.pilot.kit.NeedsInbox
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import ai.river.pilot.kit.RiverPilotAddress
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
@@ -50,10 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,12 +47,9 @@ import androidx.compose.material3.CenterAlignedTopAppBar
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.text.format.Formatter
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.TopAppBarDefaults
 import ai.river.pilot.kit.ThreadStore
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,17 +58,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -533,395 +504,21 @@ private fun Field(
 private fun address(url: String): String =
     runCatching { java.net.URI(url) }.getOrNull()?.let { uri -> if (uri.port > 0) "${uri.host}:${uri.port}" else uri.host } ?: url
 
-/** Scans a pairing code with the camera; the result pairs at once. */
-@Composable
-private fun rememberScanner(
-    model: AppModel,
-    onScanned: () -> Unit = {},
-): () -> Unit {
-    val launcher =
-        rememberLauncherForActivityResult(ScanContract()) { result ->
-            result.contents?.let { scanned ->
-                onScanned()
-                model.pair(scanned)
-            }
-        }
-    return {
-        launcher.launch(
-            ScanOptions()
-                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("Scan the code in River Pilot’s Settings → Phones")
-                .setBeepEnabled(false)
-                .setOrientationLocked(false),
-        )
-    }
-}
-
-/**
- * Holds a pairing link in memory only (never `rememberSaveable`: the link carries a bearer code)
- * above any lazy item, and clears it only when a pairing attempt completes.
- */
-@Composable
-private fun rememberPairingLinkDraft(model: AppModel): MutableState<String> {
-    val link = remember { mutableStateOf("") }
-    var lastCompletions by remember { mutableIntStateOf(model.pairingCompletions) }
-    LaunchedEffect(model.pairingCompletions) {
-        if (model.pairingCompletions != lastCompletions) {
-            lastCompletions = model.pairingCompletions
-            link.value = ""
-        }
-    }
-    return link
-}
-
-/**
- * Pairs this phone with a River Pilot: scan the code in River Pilot's Settings → Phones,
- * or paste its link. The first screen while the phone has nowhere to connect.
- */
-@Composable
-fun PairingScreen(model: AppModel) {
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    var link by rememberPairingLinkDraft(model)
-    val scrollToTop: () -> Unit = { scope.launch { listState.scrollToItem(0) } }
-    val scan = rememberScanner(model, onScanned = scrollToTop)
-    val state = model.pairingState
-    val pairingConnection by model.pairingConnection.collectAsStateWithLifecycle()
-    val connection by model.store.connection.collectAsStateWithLifecycle()
-    val offlineReason =
-        ((pairingConnection ?: connection) as? ConnectionState.Offline)
-            ?.reason
-            ?.takeIf { state is AppModel.PairingState.Pairing && state.digits == null }
-    LaunchedEffect(state) {
-        if (state !is AppModel.PairingState.Idle) {
-            listState.scrollToItem(0)
-        }
-    }
-    LaunchedEffect(offlineReason) {
-        if (offlineReason != null) {
-            listState.scrollToItem(0)
-        }
-    }
-    Scaffold(containerColor = RiverPilotPalette.page, contentColor = RiverPilotPalette.ink) { padding ->
-        LazyColumn(
-            Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize().testTag("pairing-list"),
-            state = listState,
-            contentPadding = PaddingValues(horizontal = RiverPilotMetrics.pageMargin, vertical = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            item(key = "pairing-top") {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    if (state is AppModel.PairingState.Idle && model.notice == null) {
-                        Icon(painterResource(R.drawable.ic_pairing_devices), null)
-                    }
-                    Text(
-                        "Connect to River Pilot",
-                        Modifier.testTag("pairing-top").semantics { heading() },
-                        style = MaterialTheme.typography.headlineLarge,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
-            model.notice?.let { notice ->
-                item(key = "pairing-notice") {
-                    Text(notice, color = StatusColors.waiting, modifier = Modifier.testTag("pairing-notice"))
-                }
-            }
-            if (!model.connects && state !is AppModel.PairingState.Idle) {
-                item(key = "pairing-status") { PairingStatus(model, state) }
-            }
-            item(key = "on-your-computer") { PairingInstructions("On your computer") }
-            item(key = "pairing-form") {
-                PairingForm(
-                    model = model,
-                    link = link,
-                    onLinkChange = { link = it },
-                    scan = scan,
-                    onSubmitted = scrollToTop,
-                )
-            }
-        }
-    }
-}
-
-/**
- * The live pairing progress, 6-digit Allow confirmation, or failure, kept above the setup
- * instructions so every row sits above the fold without clobbering child tags (`pairing-digits`,
- * `pairing-offline`, `pairing-cancel`).
- */
-@Composable
-private fun PairingStatus(
-    model: AppModel,
-    state: AppModel.PairingState,
-) {
-    when (state) {
-        AppModel.PairingState.Idle -> {}
-        is AppModel.PairingState.Pairing ->
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val digits = state.digits
-                if (digits == null) {
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .testTag("pairing-progress")
-                            .semantics(mergeDescendants = true) {},
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text("Connecting to ${state.name}…")
-                    }
-                    PairingOffline(model)
-                } else {
-                    ConfirmOnComputer(state.name, digits)
-                }
-                TextButton(
-                    onClick = model::cancelPairing,
-                    modifier = Modifier.testTag("pairing-cancel"),
-                ) {
-                    Text("Cancel")
-                }
-            }
-        is AppModel.PairingState.Failed ->
-            Text(
-                state.reason,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.testTag("pairing-error"),
-            )
-    }
-}
-
-@Composable
-private fun PairingInstructions(title: String) {
-    Surface(
-        modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = RiverPilotPalette.card,
-        contentColor = RiverPilotPalette.ink,
-    ) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-            PairingStep(1, "At the top right of River Pilot, click the phone icon, or open ", "Settings → Phones")
-            PairingStep(2, "Choose ", "Pair a phone")
-            HorizontalDivider(color = RiverPilotPalette.border)
-            Caption(
-                "If asked, choose an address this phone can reach on the same Wi-Fi, Tailscale or WireGuard.",
-                color = RiverPilotPalette.muted,
-            )
-        }
-    }
-}
-
-@Composable
-private fun PairingStep(number: Int, instruction: String, action: String) {
-    Row(
-        Modifier.semantics(mergeDescendants = true) {},
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
-                .widthIn(min = 24.dp).heightIn(min = 24.dp).padding(4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(number.toString(), style = MaterialTheme.typography.labelMedium)
-        }
-        Text(
-            buildAnnotatedString {
-                append(instruction)
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(action) }
-            },
-            style = MaterialTheme.typography.bodyMedium,
-        )
-    }
-}
-
-@Composable
-private fun PairingForm(
-    model: AppModel,
-    link: String,
-    onLinkChange: (String) -> Unit,
-    scan: () -> Unit,
-    onSubmitted: () -> Unit = {},
-) {
-    val context = LocalContext.current
-    val pairing = model.pairingState is AppModel.PairingState.Pairing
-    Column(Modifier.widthIn(max = 480.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Button(
-            onClick = scan,
-            enabled = !pairing,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("pairing-scan"),
-        ) {
-            Icon(painterResource(R.drawable.ic_pairing_scan), null, Modifier.size(22.dp))
-            Spacer(Modifier.size(10.dp))
-            Text("Scan the pairing code", style = MaterialTheme.typography.titleMedium)
-        }
-        Row(
-            Modifier.padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            HorizontalDivider(Modifier.weight(1f), color = RiverPilotPalette.border)
-            Caption("or use a link", color = RiverPilotPalette.muted)
-            HorizontalDivider(Modifier.weight(1f), color = RiverPilotPalette.border)
-        }
-        OutlinedTextField(
-            value = link,
-            onValueChange = onLinkChange,
-            label = { Text("Pairing link", color = RiverPilotPalette.muted) },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            modifier = Modifier.fillMaxWidth().testTag("pairing-link"),
-            shape = RoundedCornerShape(16.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                unfocusedContainerColor = RiverPilotPalette.card,
-                focusedContainerColor = RiverPilotPalette.card,
-            ),
-            trailingIcon = {
-                TextButton(
-                    onClick = {
-                        val pasted =
-                            runCatching {
-                                context
-                                    .getSystemService(ClipboardManager::class.java)
-                                    ?.primaryClip
-                                    ?.takeIf { it.itemCount > 0 }
-                                    ?.getItemAt(0)
-                                    ?.text
-                                    ?.toString()
-                            }.getOrNull()
-                        if (!pasted.isNullOrEmpty()) onLinkChange(pasted)
-                    },
-                    enabled = !pairing,
-                    modifier = Modifier.padding(end = 4.dp).testTag("pairing-paste"),
-                ) {
-                    Text("Paste")
-                }
-            },
-        )
-        Button(
-            onClick = {
-                onSubmitted()
-                model.pair(link)
-            },
-            enabled = link.isNotBlank() && !pairing,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("pairing-connect"),
-        ) {
-            Text("Connect")
-        }
-        Row(Modifier.padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(Icons.Outlined.Lock, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
-            Caption(
-                "Keep your code private. Anyone with it can pair a phone. It works once and expires in a few minutes.",
-                color = RiverPilotPalette.muted,
-            )
-        }
-    }
-}
-
-/**
- * What the user compares while the computer asks them to Allow this phone: the six digits this
- * connection shows, which the computer shows beside its Allow. They change with each connection.
- */
-@Composable
-private fun ConfirmOnComputer(
-    name: String,
-    digits: String,
-) {
-    Column(Modifier.testTag("pairing-confirm"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            "Confirm on $name. It should show",
-            Modifier.testTag("pairing-approval"),
-            style = MaterialTheme.typography.bodyLarge,
-        )
-        Text(
-            digits.chunked(3).joinToString(" "),
-            Modifier
-                .testTag("pairing-digits")
-                // Read digit by digit, not as two numbers.
-                .semantics { contentDescription = digits.toList().joinToString(" ") },
-            style = MaterialTheme.typography.headlineMedium,
-            fontFamily = FontFamily.Monospace,
-        )
-        Caption("Choose Allow there only if the digits match.")
-    }
-}
-
 /** Why a pairing attempt has not reached its River Pilot yet, while it keeps trying. */
 @Composable
-private fun PairingOffline(model: AppModel) {
+internal fun PairingOffline(
+    model: AppModel,
+    ink: Color = MaterialTheme.colorScheme.error,
+) {
     val pairingConnection by model.pairingConnection.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val offline = (pairingConnection ?: connection) as? ConnectionState.Offline ?: return
     Text(
         "Not reached yet: ${offline.reason.trimEnd('.')}. Still trying; check that this phone is on a network that reaches the computer.",
         style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.error,
+        color = ink,
         modifier = Modifier.testTag("pairing-offline"),
     )
-}
-
-/** Dedicated "Add a computer" screen pushed from Settings, with full instructions and auto-dismiss on completion. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun AddComputerScreen(
-    model: AppModel,
-    onBack: () -> Unit,
-) {
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    var link by rememberPairingLinkDraft(model)
-    val initialCompletions = remember { model.pairingCompletions }
-    LaunchedEffect(model.pairingCompletions) {
-        if (model.pairingCompletions != initialCompletions) onBack()
-    }
-    val scrollToTop: () -> Unit = { scope.launch { listState.scrollToItem(0) } }
-    val scan = rememberScanner(model, onScanned = scrollToTop)
-    val state = model.pairingState
-    LaunchedEffect(state) {
-        if (state !is AppModel.PairingState.Idle) listState.scrollToItem(0)
-    }
-    Scaffold(
-        containerColor = RiverPilotPalette.page,
-        contentColor = RiverPilotPalette.ink,
-        topBar = {
-            CenterAlignedTopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = RiverPilotPalette.page),
-                expandedHeight = RiverPilotMetrics.topBarHeight,
-                title = { Text("Add a computer", style = MaterialTheme.typography.titleMedium) },
-                navigationIcon = {
-                    IconButton(onClick = onBack, modifier = Modifier.testTag("add-computer-back")) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back))
-                    }
-                },
-            )
-        },
-    ) { padding ->
-        LazyColumn(
-            Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize().testTag("add-computer-list"),
-            state = listState,
-            contentPadding = pagePadding,
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            if (state !is AppModel.PairingState.Idle) {
-                item(key = "pairing-status") { PairingStatus(model, state) }
-            }
-            val computerHeading = model.pairingTarget?.hostName?.let { "On $it" } ?: "On your computer"
-            item(key = "on-your-computer") { PairingInstructions(computerHeading) }
-            item(key = "pairing-form") {
-                PairingForm(
-                    model = model,
-                    link = link,
-                    onLinkChange = { link = it },
-                    scan = scan,
-                    onSubmitted = scrollToTop,
-                )
-            }
-        }
-    }
 }
 
 /** Asks before pairing with a link another app opened River Pilot with. */

@@ -32,6 +32,7 @@ const DEFAULT_BYTES: usize = 16 * 1024;
 const MIN_BYTES: usize = 1024;
 /// The largest `limitBytes`. A reply passes its limit by at most one row.
 const MAX_BYTES: usize = 60 * 1024;
+const REPLICA_BOOT_MAX_BYTES: usize = 256 * 1024;
 const ROWS: usize = 512;
 /// How many folds of a thread one `turns` call waits for.
 const FOLDS: usize = 3;
@@ -193,7 +194,7 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
         "sync" if args["replica"] == true => {
             let args: ReplicaArgs = serde_json::from_value(args)?;
             tokio::task::spawn_blocking(move || {
-                if args.full || args.boot.is_some() {
+                if replica_may_carry_needs(&core, &args)? {
                     crate::needs_human::reconcile(&core)?;
                 }
                 // Every event sent before this was read is covered by the
@@ -228,6 +229,31 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
 
 pub(crate) fn bytes(asked: Option<usize>) -> usize {
     asked.unwrap_or(DEFAULT_BYTES).clamp(MIN_BYTES, MAX_BYTES)
+}
+
+fn replica_bytes(asked: Option<usize>, boot: bool) -> usize {
+    let max = if boot {
+        REPLICA_BOOT_MAX_BYTES
+    } else {
+        MAX_BYTES
+    };
+    asked.unwrap_or(DEFAULT_BYTES).clamp(MIN_BYTES, max)
+}
+
+fn replica_may_carry_needs(core: &Core, args: &ReplicaArgs) -> Result<bool> {
+    if args.full || args.boot_tail.is_some() {
+        return Ok(true);
+    }
+    let Some(boot) = &args.boot else {
+        return Ok(false);
+    };
+    let reader = core.state.reader.lock();
+    let count: i64 = reader.conn.query_row(
+        "SELECT count(*) FROM (SELECT 1 FROM threads WHERE json_extract(body,'$.host')=?1 AND id>?2 ORDER BY id LIMIT ?3)",
+        params![reader.host, boot, REPLICA_THREADS as i64],
+        |row| row.get(0),
+    )?;
+    Ok(count < REPLICA_THREADS as i64)
 }
 
 /// The query of a directory page: the rows of one placement in sidebar
@@ -603,7 +629,7 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
     let tx = store.conn.unchecked_transaction()?;
     let head = log::head(&tx)?;
     let generation = log::generation(&tx)?;
-    let limit = bytes(args.limit_bytes);
+    let limit = replica_bytes(args.limit_bytes, args.boot.is_some());
     if let Some(boot) = &args.boot {
         let through = match args.through {
             None => head,

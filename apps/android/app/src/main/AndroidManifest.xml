@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <queries>
         <intent>
@@ -42,11 +44,6 @@
                 <data android:scheme="river-pilot" android:host="pair" />
             </intent-filter>
         </activity>
-        <!-- The pairing-code scanner turns with the phone, as setOrientationLocked(false)
-             asks: this drops the landscape lock the scanner library's manifest sets. -->
-        <activity
-            android:name="com.journeyapps.barcodescanner.CaptureActivity"
-            tools:remove="android:screenOrientation" />
         <receiver
             android:name=".UpdateInstallReceiver"
             android:exported="false" />

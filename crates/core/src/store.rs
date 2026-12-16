@@ -1325,6 +1325,7 @@ impl Store {
             space_retired_positions_conn(&tx)?;
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS threads_host ON threads(json_extract(body,'$.host'));
+            CREATE INDEX IF NOT EXISTS threads_host_id ON threads(json_extract(body,'$.host'), id);
             CREATE INDEX IF NOT EXISTS threads_position ON threads(json_extract(body,'$.position'));
             CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread_id);
             CREATE INDEX IF NOT EXISTS prs_via ON prs(json_extract(body,'$.via')) WHERE json_extract(body,'$.via') IS NOT NULL;

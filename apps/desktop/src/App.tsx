@@ -570,6 +570,10 @@ const BOOTSTRAP_RETRY_MS = 1_000;
 /** Set once the user has seen where the Chief of Staff is, or turned down setting one up. */
 const CHIEF_HINT_KEY = 'river-pilot-chief-hint';
 
+const SIDEBAR_MIN = 200;
+const SIDEBAR_COLLAPSE_DISTANCE = 48;
+const WORKSPACE_MIN = 64;
+
 export function App() {
   useDraftPresence();
   const editorFont = useEditorFont();
@@ -886,7 +890,7 @@ export function App() {
       : undefined;
   const [fullScreen, setFullScreen] = useState<FullScreen>('none');
   const [widths, setWidths] = useState({
-    left: Number(localStorage.getItem('river-pilot-left')) || 260,
+    left: Math.max(SIDEBAR_MIN, Number(localStorage.getItem('river-pilot-left')) || 260),
     right: Number(localStorage.getItem('river-pilot-right')) || 420,
   });
   const [leftPane, setLeftPane] = useState(
@@ -4458,7 +4462,7 @@ export function App() {
   // Two chats side by side need room for both: the side panes give way
   // first, down to their minimum, and then the chats share what is left.
   const splitMin = SPLIT_PANE_MIN * 2 + 1;
-  const sideMinimum = (leftColumn ? 65 : 0) + (rightColumn ? 65 : 0);
+  const sideMinimum = (leftColumn ? SIDEBAR_MIN + 1 : 0) + (rightColumn ? WORKSPACE_MIN + 1 : 0);
   // The one column of a narrow window is the window. With the workspace pane
   // a sheet, the thread list gives way so the conversation stays readable.
   const loneMin = layout === 'medium' ? CONVERSATION_MIN : 280;
@@ -4469,13 +4473,16 @@ export function App() {
         ? `clamp(280px, calc(100% - ${sideMinimum}px), ${splitMin}px)`
         : `${loneMin}px`;
   function columns(size: typeof widths) {
-    const left = leftColumn ? `minmax(64px,${size.left}px) 1px` : '0 0';
-    // A destination has no workspace pane beside it, and a sheet is not a
-    // column, so the pane's column closes with either.
-    const right = rightColumn ? `1px minmax(64px,${size.right}px)` : '0 0';
-    return config.layout.mirror
-      ? `${rightColumn ? `minmax(64px,${size.right}px) 1px` : '0 0'} minmax(${mainMin},1fr) ${leftColumn ? `1px minmax(64px,${size.left}px)` : '0 0'}`
-      : `${left} minmax(${mainMin},1fr) ${right}`;
+    const left = leftColumn ? `minmax(${SIDEBAR_MIN}px,${size.left}px)` : '0';
+    const right = rightColumn ? `minmax(${WORKSPACE_MIN}px,${size.right}px)` : '0';
+    const tracks = [
+      left,
+      leftColumn ? '1px' : '0',
+      `minmax(${mainMin},1fr)`,
+      rightColumn ? '1px' : '0',
+      right,
+    ];
+    return (config.layout.mirror ? tracks.reverse() : tracks).join(' ');
   }
   function resize(side: 'left' | 'right', event: React.PointerEvent<HTMLDivElement>) {
     if (event.button !== 0 || !event.isPrimary) return;
@@ -4493,11 +4500,11 @@ export function App() {
     // A sheet takes no room beside this column, and its width is not a column's to store.
     const otherColumn = otherSide === 'left' ? leftColumn : rightColumn;
     const otherWidth = otherColumn ? other.getBoundingClientRect().width : 0;
+    const minimum = side === 'left' ? SIDEBAR_MIN : WORKSPACE_MIN;
+    const available = app.clientWidth - otherWidth - (otherColumn ? 2 : 1);
     const chats =
-      split && !activity
-        ? Math.min(splitMin, Math.max(280, app.clientWidth - otherWidth - 64 - 2))
-        : loneMin;
-    const maximum = Math.max(64, app.clientWidth - otherWidth - chats - 2);
+      split && !activity ? Math.min(splitMin, Math.max(280, available - minimum)) : loneMin;
+    const maximum = Math.max(minimum, available - chats);
     const direction = (side === 'left' ? 1 : -1) * (config.layout.mirror ? -1 : 1);
     let next = { ...widths, [side]: width, [otherSide]: otherWidth || widths[otherSide] };
     const shield = document.createElement('div');
@@ -4507,7 +4514,14 @@ export function App() {
     handle.dataset.dragging = '';
     const drag = (e: PointerEvent) => {
       if (e.pointerId !== pointer) return;
-      const value = Math.max(64, Math.min(maximum, width + (e.clientX - start) * direction));
+      const requested = width + (e.clientX - start) * direction;
+      if (side === 'left' && requested <= SIDEBAR_MIN - SIDEBAR_COLLAPSE_DISTANCE) {
+        next.left = SIDEBAR_MIN;
+        stop();
+        togglePane('left');
+        return;
+      }
+      const value = Math.max(minimum, Math.min(maximum, requested));
       if (value === next[side]) return;
       next = { ...next, [side]: value };
       app.style.gridTemplateColumns = columns(next);

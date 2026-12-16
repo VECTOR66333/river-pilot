@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "pilot"
+require "shellwords"
 require "spaceship"
 require_relative "lib/testflight_groups"
 
@@ -88,6 +89,7 @@ platform :ios do
     # builds those: xcodebuild may not resolve others, and fails if the
     # manifests want them. The project names no team, so a fork signs with
     # its own: the archive takes APPLE_TEAM_ID's.
+    pages = publisher_pages
     ipa = build_app(
       project: "RiverPilot.xcodeproj",
       scheme: "RiverPilot",
@@ -104,7 +106,7 @@ platform :ios do
         signingStyle: "manual",
         provisioningProfiles: { APP_IDENTIFIER => PROFILE }
       },
-      xcargs: "CURRENT_PROJECT_VERSION=#{build_number} DEVELOPMENT_TEAM=#{TEAM_ID}"
+      xcargs: ["CURRENT_PROJECT_VERSION=#{build_number}", "DEVELOPMENT_TEAM=#{TEAM_ID}", *pages].shelljoin
     )
 
     bundled = sh(
@@ -113,6 +115,13 @@ platform :ios do
       error_callback: ->(_) { UI.user_error!("#{ipa} carries no THIRD-PARTY-NOTICES.txt") }
     )
     UI.user_error!("#{ipa} carries other notices than #{notices}") unless bundled.b == File.binread(notices)
+
+    # A binary plist, which `sh` may not read; it keeps these URLs as plain ASCII.
+    info = IO.popen(["unzip", "-p", ipa, "Payload/RiverPilot.app/Info.plist"], "rb", &:read)
+    pages.each do |page|
+      url = page.split("=", 2).last
+      UI.user_error!("#{ipa} does not name #{url}, so Settings would not link to it") unless info.include?(url.b)
+    end
 
     dsym = lane_context[SharedValues::DSYM_OUTPUT_PATH].to_s
     UI.user_error!("build_app wrote no dSYM, so this build's crashes could not be symbolicated") unless File.exist?(dsym)
@@ -288,6 +297,23 @@ def set_what_to_test(build, text)
     end
   end
   UI.message("What to Test: #{text}")
+end
+
+# The build settings naming the publisher's privacy policy and support page,
+# which Settings links to: from the environment, else from the listing in
+# internal/app-store, which a fork does not have. A page named nowhere is left
+# out, and the app shows no link for it.
+def publisher_pages
+  listing = File.expand_path("../../../internal/app-store/metadata/en-US", __dir__)
+  { "RIVER_PILOT_PRIVACY_URL" => "privacy_url.txt", "RIVER_PILOT_SUPPORT_URL" => "support_url.txt" }.filter_map do |setting, file|
+    path = File.join(listing, file)
+    url = ENV[setting].to_s.strip
+    url = File.read(path).strip if url.empty? && File.file?(path)
+    next UI.important("No #{setting}: Settings will link to no such page, which App Review asks for") if url.empty?
+
+    UI.user_error!("#{setting} must be an https:// URL, not #{url}") unless url.match?(%r{\Ahttps://[^\s/]+\S*\z})
+    "#{setting}=#{url}"
+  end
 end
 
 def git_output(*args)

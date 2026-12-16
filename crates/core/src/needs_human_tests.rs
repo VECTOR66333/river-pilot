@@ -4107,3 +4107,91 @@ async fn resolved_decisions_brief_adds_cards_on_other_threads_naming_its_id() ->
     assert_eq!(kept[0]["threadId"], again.as_str());
     Ok(())
 }
+
+#[test]
+fn listed_needs_reads_only_the_threads_its_needs_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let active_owner = create(&mut store, root.path())?;
+    let retired_owner = create(&mut store, root.path())?;
+    {
+        let mut retired_thread = store.thread(&retired_owner)?;
+        retired_thread.placement = Placement::Retired;
+        store.save_thread(&retired_thread)?;
+    }
+
+    let template: String = store.conn.query_row(
+        "SELECT body FROM threads WHERE id=?1",
+        [&retired_owner],
+        |row| row.get(0),
+    )?;
+    {
+        let tx = store.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO threads(id, body) VALUES('undecodable', '{}')",
+            [],
+        )?;
+        let foreign_tid = "foreign-0000-0000-4000-8000-000000000000";
+        tx.execute(
+            "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1, '$.host', 'other-host', '$.title', 'Foreign'))",
+            params![foreign_tid, &template],
+        )?;
+        tx.execute(
+            "INSERT INTO human_decisions(id, thread_id, body) VALUES(?1, ?2, ?3)",
+            params![
+                format!("decision:{foreign_tid}:Ignore foreign"),
+                foreign_tid,
+                json!({
+                    "id": format!("decision:{foreign_tid}:Ignore foreign"),
+                    "kind": "decision",
+                    "title": "Ignore foreign",
+                    "url": format!("thread:{foreign_tid}"),
+                    "threadId": foreign_tid,
+                    "threadTitle": "Foreign",
+                    "since": "2026-12-10T00:00:00Z",
+                })
+                .to_string(),
+            ],
+        )?;
+        tx.commit()?;
+    }
+
+    store.declare_needs(
+        &active_owner,
+        None,
+        &[declaration(
+            &format!("thread:{active_owner}"),
+            "Approve deploy window",
+        )],
+    )?;
+    store.declare_needs(
+        &retired_owner,
+        None,
+        &[declaration(
+            &format!("thread:{retired_owner}"),
+            "Confirm archive retention",
+        )],
+    )?;
+
+    assert!(
+        store.threads().is_err(),
+        "the undecodable row fails any read of every thread"
+    );
+    let listed = store.listed_needs(None)?;
+    assert_eq!(listed.len(), 2);
+    let by_thread: std::collections::HashMap<&str, &NeedsHuman> = listed
+        .iter()
+        .map(|need| (need.thread_id.as_str(), need))
+        .collect();
+    let active_need = by_thread
+        .get(active_owner.as_str())
+        .context("missing active thread need")?;
+    assert_eq!(active_need.title, "Approve deploy window");
+    assert!(!active_need.retired);
+    let retired_need = by_thread
+        .get(retired_owner.as_str())
+        .context("missing retired thread need")?;
+    assert_eq!(retired_need.title, "Confirm archive retention");
+    assert!(retired_need.retired);
+    Ok(())
+}

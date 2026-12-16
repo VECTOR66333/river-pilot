@@ -21,9 +21,9 @@ Android.
   Iroh carries a `wss://` address and the SHA-256 of its certificate's
   SubjectPublicKeyInfo (the pin) instead. Both versions are read by
   river-pilot-mobile-ffi's reader, the one the iPhone app uses, so a link reads
-  the same on both phones. The app scans the QR code itself
-  (ZXing, which asks for the camera only when the user taps **Scan the
-  pairing code**), or the user pastes the link.
+  the same on both phones. The app scans the QR code itself with an embedded
+  ZXing scanner (reading frames on the phone, keeping none, and stopping the
+  camera while pasting a link), or the user pastes the link.
 - **A link another app opens** (`river-pilot://pair` intent filter, from a browser
   or another scanner) pairs only after the user confirms a dialog naming the
   River Pilot and its address or the start of its endpoint id. Without that check,
@@ -114,7 +114,7 @@ Android.
   the daemon holds as paired now: it never sends or reuses the code, and a
   revoked phone's key is refused with 4001, which leaves the code's refusal
   standing and pairs nothing.
-- **Revocation.** Revoke on the desktop closes the phone's connections, on
+- **Disconnecting.** Disconnect on the desktop closes the phone's connections, on
   both paths, with 4001. On that close, or a later hello refused with it,
   the app forgets the pairing, deletes its transport key and the Keystore
   key that sealed it, says so, and stops connecting. The device key stays,
@@ -184,7 +184,7 @@ The verdicts are the iPhone app's:
 - **A stolen transport key** (a rooted phone, a forensic copy) gets at most a
   few unwelcomed slots and no access: every connection also needs a
   signature from that phone's Keystore key.
-- **A stolen, unlocked phone** is still the user. Revoke it in the desktop's
+- **A stolen, unlocked phone** is still the user. Disconnect it in the desktop's
   Settings → Phones.
 
 ## What the app stores

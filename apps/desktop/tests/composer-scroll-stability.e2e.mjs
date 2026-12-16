@@ -248,7 +248,12 @@ describe('Composer scroll stability', () => {
       cappedBefore.composerScrollTop > 0,
       `30-line draft must scroll inside composer: ${JSON.stringify(cappedBefore)}`,
     );
-    await browser.keys('q');
+    // The embedded driver's keys() replaces the whole value, which can scroll WebKit's
+    // textarea to the top. Use the browser's own edit at the caret instead.
+    assert.equal(await browser.execute(() => document.execCommand('insertText', false, 'q')), true);
+    await browser.waitUntil(async () => (await snapshot()).composerValue === `${thirtyLines}q`, {
+      timeoutMsg: 'the edit did not land at the end of the capped draft',
+    });
     await settleFrames(3);
     const cappedAfter = await snapshot();
     assert.ok(

@@ -168,6 +168,9 @@ Run these commands from `apps/ios`:
 - `scripts/ios-test.sh sync` tests `RiverPilotSync`, the Swift binding of the
   `river-pilot-sync` cache (`crates/mobile-ffi`): on macOS, on a simulator, and
   linked for a device.
+- `scripts/ios-test.sh screenshots <folder>` takes the App Store screenshots, of
+  the sample computer, on a new 6.9-inch simulator, and goes through the sample
+  from its demo link as App Review does.
 - `scripts/ios-test.sh privacy` builds the Release app for a device, unsigned,
   and runs `scripts/check-privacy.py` on it: the app must bundle
   `RiverPilot/PrivacyInfo.xcprivacy`, and must declare every required-reason API
@@ -218,6 +221,19 @@ its parent and an unwarped row between warp members. Swift compares its displaye
 IDs with that Rust-written order. The Rust test fails when any checked-in
 fixture differs from its producer.
 
+## Sample computer
+
+The demo link, `river-pilot://pair?demo`, shows the app with invented threads and
+no computer. It works wherever a pairing link does: opened from another app,
+pasted, or scanned. App Review uses it, since a reviewer has no paired
+River Pilot. No page in the app mentions it, so the review notes must: Apple
+refuses a hidden feature it was not told about. `SampleMode` makes a second `AppModel` paired
+with a `SampleComputer` (`RiverPilotKit/Sources/RiverPilotKit/Sample/`), which
+answers the app's calls in memory through the same handshake, client and store as
+a real one. Its keys, pairing, cache, outbox and settings are its own and go on
+leaving; nothing in it reaches the network or the user's computers. A call the app
+starts to make must be answered in `SampleHost`, or its capability left unlisted.
+
 ## Layout
 
 - `RiverPilotKit/` — the local Swift package with everything that is not a view:
@@ -259,6 +275,12 @@ licenses** shows them; a build from a checkout carries none, and says so. It nee
 `APPLE_TEAM_ID`; the workflow skips the upload with a notice when any is
 missing. The GitHub App those two name gives each run a read-only token for
 the match repository alone (docs/releasing.md).
+
+Settings links to the publisher's privacy policy and support page when the build
+names them: the lane takes `RIVER_PILOT_PRIVACY_URL` and `RIVER_PILOT_SUPPORT_URL`
+from the environment, where `river-pilot-ios.yml` puts the repository variables of
+those names. Unset, the app shows no link. App Review asks for a privacy
+policy inside the app.
 
 The build then joins the TestFlight groups the `mobile-release` secret
 `IOS_TESTFLIGHT_GROUPS` names, separated by commas, and no other; unset, it
@@ -307,8 +329,8 @@ Manager role on your Apple team does these steps by hand:
 3. For an external group, TestFlight → Test Information: the beta app
    description, a feedback email, a privacy policy URL, and the Beta App
    Review contact (name, email, phone). Apple refuses a build for review
-   without them. Say in the review notes that the app needs a paired River Pilot
-   desktop, which the reviewer won't have.
+   without them. Give `river-pilot://pair?demo` in the review notes: it shows
+   the app without a paired desktop, which the reviewer won't have.
 4. Name the groups for the workflow:
    `gh secret set IOS_TESTFLIGHT_GROUPS --env mobile-release --repo <owner>/<repo> --body '<group>,<group>'`.
 

@@ -14,4 +14,11 @@ struct BuildInfoTests {
         #expect(info.version != "unknown")
         #expect(info.build != "unknown")
     }
+
+    @Test func onlyAnHttpsPageIsALink() {
+        #expect(BuildInfo.link("https://example.com/privacy")?.absoluteString == "https://example.com/privacy")
+        for value in [nil, "", "http://example.com", "https://", "$(RIVER_PILOT_PRIVACY_URL)"] {
+            #expect(BuildInfo.link(value) == nil)
+        }
+    }
 }

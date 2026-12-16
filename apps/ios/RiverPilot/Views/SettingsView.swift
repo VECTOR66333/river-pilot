@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(SampleMode.self) private var sample: SampleMode?
     @AppStorage(Appearance.key) private var appearance = Appearance.automatic
     @State private var forgetting: (id: String, name: String)?
 
@@ -63,7 +64,9 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(host.id == shownHostId ? .isSelected : [])
-                                if direct {
+                                if model.isSample {
+                                    EmptyView()
+                                } else if direct {
                                     Button("Forget", role: .destructive) {
                                         forgetting = (id: host.id, name: host.name)
                                     }
@@ -94,14 +97,22 @@ struct SettingsView: View {
                             }
                         }
                     }
-                    NavigationLink("Add a computer") {
-                        PairingView(model: model, adding: true)
+                    if model.isSample {
+                        // The sample's model pairs with nothing: a computer is added once out of it.
+                        Button("Exit sample") { sample?.leave() }
+                            .accessibilityIdentifier("settings-leave-sample")
+                    } else {
+                        NavigationLink("Add a computer") {
+                            PairingView(model: model, adding: true)
+                        }
+                        .accessibilityIdentifier("add-computer")
                     }
-                    .accessibilityIdentifier("add-computer")
                 } header: {
                     Text("Computers")
                 } footer: {
-                    if entries.count > 1 {
+                    if model.isSample {
+                        Text("These threads are invented. Nothing you do here leaves this iPhone.")
+                    } else if entries.count > 1 {
                         Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to filter to it." : "Threads shows the list of the computer with the tick.")
                     }
                 }
@@ -125,6 +136,12 @@ struct SettingsView: View {
                     LabeledContent("Version", value: BuildInfo(bundle: .main).label)
                     NavigationLink("Third-party licenses") { ThirdPartyLicensesView() }
                         .accessibilityIdentifier("third-party-licenses")
+                    if let privacy = BuildInfo.link(key: "RiverPilotPrivacyURL") {
+                        Link("Privacy policy", destination: privacy).accessibilityIdentifier("privacy-policy")
+                    }
+                    if let support = BuildInfo.link(key: "RiverPilotSupportURL") {
+                        Link("Support", destination: support).accessibilityIdentifier("support")
+                    }
                 }
             }
             .confirmationDialog(

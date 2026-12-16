@@ -3,6 +3,7 @@ package ai.river.pilot
 import ai.river.pilot.kit.ApkDownloadClient
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardStore
+import ai.river.pilot.kit.DocsStore
 import ai.river.pilot.kit.Direct
 import ai.river.pilot.kit.DirectLink
 import ai.river.pilot.kit.DirectPairing
@@ -87,8 +88,22 @@ enum class AppTab(
     @get:StringRes val titleResource: Int,
 ) {
     Threads(R.string.tab_threads),
+    Docs(R.string.tab_docs),
     PullRequests(R.string.tab_pull_requests),
     Search(R.string.tab_search),
+}
+
+/** A page pushed on a tab's stack. */
+sealed interface AppRoute {
+    val host: String
+
+    data class Thread(val key: ThreadKey) : AppRoute {
+        override val host: String get() = key.host
+    }
+
+    data class Plan(override val host: String, val id: String) : AppRoute
+
+    data class Brief(override val host: String, val id: String) : AppRoute
 }
 
 enum class Appearance { System, Light, Dark }
@@ -144,6 +159,7 @@ class AppModel(
 
     val store: ThreadStore
     val dashboard = DashboardStore()
+    val docs = DocsStore()
     // Requested locale to installed speech tag; null means checked but not installed.
     internal val dictationSupport = mutableStateMapOf<String, String?>()
     val updates =
@@ -346,10 +362,11 @@ class AppModel(
         )
 
     val drafts: QuestionDrafts
-    private val paths = mutableStateMapOf<AppTab, List<ThreadKey>>()
+    private val paths = mutableStateMapOf<AppTab, List<AppRoute>>()
     var selectedTab by mutableStateOf(AppTab.Threads)
         private set
-    val route: ThreadKey? get() = paths[selectedTab]?.lastOrNull()
+    val currentRoute: AppRoute? get() = paths[selectedTab]?.lastOrNull()
+    val route: ThreadKey? get() = (currentRoute as? AppRoute.Thread)?.key
     var appearance by mutableStateOf(Appearance.entries.firstOrNull { it.name == preferences.getString("appearance", null) } ?: Appearance.System)
         private set
 
@@ -409,6 +426,21 @@ class AppModel(
             ?: hosts.firstOrNull { it.online && it.snapshot != null }?.id
             ?: hosts.firstOrNull { it.snapshot != null }?.id
             ?: pairings.firstOrNull()?.hostId
+
+    /** The computer Docs and other single-host views show, following the user's selected host. */
+    fun selectedHost(hosts: List<HostState> = store.hosts.value): HostState? {
+        val order = pairings.withIndex().associate { (index, paired) -> paired.hostId to index }
+        val sorted = hosts.sortedWith(compareBy({ order[it.id] ?: Int.MAX_VALUE }, { it.id }))
+        if (!ThreadGrouping.isAllHosts(orderingHost)) {
+            sorted.firstOrNull { it.id == orderingHost }?.let { return it }
+            if (isDirectlyPaired(orderingHost)) return null
+        }
+        val preferred = unifiedOrderingHost(sorted)
+        if (preferred != null) {
+            sorted.firstOrNull { it.id == preferred && it.online }?.let { return it }
+        }
+        return sorted.firstOrNull { it.online } ?: sorted.firstOrNull()
+    }
 
     private fun reconcileOrderingAfterRemoval(hostId: String, remaining: List<DirectPairing>) {
         if (orderingHost == hostId || (isUnifiedSidebar && remaining.size == 1)) {
@@ -869,6 +901,7 @@ class AppModel(
             stopUsing(target, remaining)
         }
         store.forgetHosts(setOf(hostId))
+        docs.forget(hostId)
         pruneRoutesFor(hostId)
         reconcileOrderingAfterRemoval(hostId, remaining)
         removals.attempt()
@@ -991,6 +1024,7 @@ class AppModel(
                     if (endpoint != null) forgetOrDeferTransportKey(endpoint)
                 }
                 store.forgetHosts(setOf(hostId))
+                docs.forget(hostId)
                 pruneRoutesFor(hostId)
                 reconcileOrderingAfterRemoval(hostId, remaining)
                 notice =
@@ -1227,16 +1261,44 @@ class AppModel(
             target.hostName?.let { putString("pairingTargetHostName", it) }
         }
         for ((tab, stack) in paths) {
-            putStringArrayList(tab.name, ArrayList(stack.flatMap { listOf(it.host, it.thread) }))
+            putStringArrayList(
+                "routes_${tab.name}",
+                ArrayList(
+                    stack.flatMap { entry ->
+                        when (entry) {
+                            is AppRoute.Thread -> listOf("thread", entry.key.host, entry.key.thread)
+                            is AppRoute.Plan -> listOf("plan", entry.host, entry.id)
+                            is AppRoute.Brief -> listOf("brief", entry.host, entry.id)
+                        }
+                    }
+                ),
+            )
         }
     }
 
     internal fun restoreNavigation(state: Bundle) {
         paths.clear()
         for (tab in AppTab.entries) {
-            val keys = state.getStringArrayList(tab.name).orEmpty()
-            paths[tab] = keys.chunked(2).mapNotNull { pair ->
-                pair.getOrNull(1)?.let { ThreadKey(pair.first(), it) }
+            val typed = state.getStringArrayList("routes_${tab.name}")
+            if (typed != null) {
+                paths[tab] =
+                    typed.chunked(3).mapNotNull { parts ->
+                        val kind = parts.getOrNull(0) ?: return@mapNotNull null
+                        val host = parts.getOrNull(1) ?: return@mapNotNull null
+                        val id = parts.getOrNull(2) ?: return@mapNotNull null
+                        when (kind) {
+                            "thread" -> AppRoute.Thread(ThreadKey(host, id))
+                            "plan" -> AppRoute.Plan(host, id)
+                            "brief" -> AppRoute.Brief(host, id)
+                            else -> null
+                        }
+                    }
+            } else {
+                val keys = state.getStringArrayList(tab.name).orEmpty()
+                paths[tab] =
+                    keys.chunked(2).mapNotNull { pair ->
+                        pair.getOrNull(1)?.let { AppRoute.Thread(ThreadKey(pair.first(), it)) }
+                    }
             }
         }
         selectedTab = AppTab.entries.firstOrNull { it.name == state.getString("tab") } ?: AppTab.Threads
@@ -1252,7 +1314,9 @@ class AppModel(
             }
     }
 
-    internal fun retains(key: ThreadKey) = paths.values.any { key in it }
+    internal fun retains(route: AppRoute) = paths.values.any { route in it }
+
+    internal fun retains(key: ThreadKey) = retains(AppRoute.Thread(key))
 
     // Kept beside the store's outbox, under the same client address, so the two stay one set.
     internal val messageDrafts = MessageDrafts(File(application.noBackupFilesDir, "river-pilot-drafts"), relayClient?.url ?: UNPAIRED_URL, scope)
@@ -1291,7 +1355,19 @@ class AppModel(
     }
 
     fun open(key: ThreadKey) {
-        if (route != key) paths[selectedTab] = paths[selectedTab].orEmpty() + key
+        openRoute(AppRoute.Thread(key))
+    }
+
+    fun openPlan(hostId: String, id: String) {
+        openRoute(AppRoute.Plan(hostId, id))
+    }
+
+    fun openBrief(hostId: String, id: String) {
+        openRoute(AppRoute.Brief(hostId, id))
+    }
+
+    private fun openRoute(destination: AppRoute) {
+        if (currentRoute != destination) paths[selectedTab] = paths[selectedTab].orEmpty() + destination
         showSettings = false
         closeAddComputer()
     }

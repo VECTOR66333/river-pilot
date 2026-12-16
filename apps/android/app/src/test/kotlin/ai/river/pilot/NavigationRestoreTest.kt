@@ -27,6 +27,9 @@ class NavigationRestoreTest {
             try {
                 original.open(first)
                 original.open(second)
+                original.select(AppTab.Docs)
+                original.openPlan("mac", "plan-1")
+                original.openBrief("mac", "brief-1")
                 original.select(AppTab.Search)
                 original.open(search)
                 original.showSettings = true
@@ -59,6 +62,13 @@ class NavigationRestoreTest {
             restored.showSettings = false
             restored.back()
             assertFalse(restored.retains(search))
+            restored.select(AppTab.Docs)
+            assertEquals(AppRoute.Brief("mac", "brief-1"), restored.currentRoute)
+            assertEquals(null, restored.route)
+            restored.back()
+            assertEquals(AppRoute.Plan("mac", "plan-1"), restored.currentRoute)
+            restored.back()
+            assertEquals(null, restored.currentRoute)
             restored.select(AppTab.Threads)
             assertEquals(second, restored.route)
             restored.back()

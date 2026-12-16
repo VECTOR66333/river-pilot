@@ -465,6 +465,8 @@ data class Capabilities(
      * that host no steer.
      */
     val steers: Boolean? = null,
+    /** The host serves `plans`, `plan`, and `read_brief`. */
+    val documents: Boolean? = null,
     /** The paired hub proxying this computer can issue a device-key-bound `direct_pair` link for it. */
     val directPair: Boolean? = null,
     /** The proxied computer re-issues `direct_pair` offers idempotently for an already-paired phone key. */

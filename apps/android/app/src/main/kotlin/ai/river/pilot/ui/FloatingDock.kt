@@ -48,7 +48,7 @@ internal fun FloatingDock(tab: AppTab, waitingCount: Int, onTab: (AppTab) -> Uni
     val colors = MaterialTheme.colorScheme
     val outline = BorderStroke(0.5.dp, colors.outlineVariant)
     Row(
-        modifier.padding(horizontal = 12.dp).padding(bottom = bottomGap).widthIn(max = 284.dp).fillMaxWidth(),
+        modifier.padding(horizontal = 12.dp).padding(bottom = bottomGap).widthIn(max = 312.dp).fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
         Surface(
@@ -75,6 +75,7 @@ internal fun FloatingDock(tab: AppTab, waitingCount: Int, onTab: (AppTab) -> Uni
                             val tint = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
                             when (entry) {
                                 AppTab.Threads -> Icon(painterResource(R.drawable.ic_threads), stringResource(entry.titleResource), tint = tint)
+                                AppTab.Docs -> Icon(painterResource(R.drawable.ic_docs), stringResource(entry.titleResource), tint = tint)
                                 AppTab.PullRequests -> Icon(painterResource(R.drawable.ic_pull_request), stringResource(entry.titleResource), tint = tint)
                                 AppTab.Search -> Icon(Icons.Filled.Search, stringResource(entry.titleResource), tint = tint)
                             }

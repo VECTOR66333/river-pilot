@@ -671,7 +671,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         assertEquals(root.center.x, (dock.left + button.right) / 2, 1f)
         assertEquals(button.width, button.height, 1f)
         compose.onNodeWithText("New message").assertDoesNotExist()
-        for (name in listOf("Threads", "Pull requests", "Search")) {
+        for (name in listOf("Threads", "Docs", "Pull requests", "Search")) {
             val tab =
                 compose.onNode(
                     hasContentDescription(name) and

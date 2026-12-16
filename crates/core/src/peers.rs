@@ -2910,9 +2910,10 @@ fn apply_peer_needs(
     live: bool,
     expected_seq: Option<u64>,
 ) -> Result<()> {
+    crate::needs_human::reconcile(core)?;
     let own = {
-        let store = core.state.store.lock();
-        let theirs = filter_peer_needs(&store, host, payload);
+        let reader = core.state.reader.lock();
+        let theirs = filter_peer_needs(&reader, host, payload);
         if let Some(peer) = core.state.peers.get(host) {
             let mut guard = peer.needs_human.lock();
             if live {
@@ -2929,7 +2930,7 @@ fn apply_peer_needs(
                 return Ok(());
             }
         }
-        store.needs_human(None)?
+        reader.listed_needs(None)?
     };
     crate::needs_human::relayed(core);
     core.emit_from(
@@ -4158,6 +4159,7 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
             return Ok(());
         }
     }
+    clear_link_catching_up(core, peer);
     if !peer.is_shared() && core.state.store.lock().resend_watches(host)? {
         outbox_changed(core);
     }
@@ -4207,8 +4209,16 @@ pub(crate) fn emit_transcript_stale(core: &Core, host: &str, threads: &[String])
     }
 }
 
+fn clear_link_catching_up(core: &Core, peer: &Peer) {
+    if let Some(client) = core.state.peers.client(&peer.name) {
+        client.sync_progress(None);
+    }
+}
+
 /// The bytes a hub asks for in one reply of `sync::replica`.
 const TAIL_PAGE: usize = 60 * 1024;
+/// The bytes a hub asks for in one boot page of `sync::replica`.
+const BOOT_PAGE: usize = 256 * 1024;
 /// The most calls one pass makes before it stops; the next notice goes on.
 const TAIL_CALLS: usize = 4096;
 /// The most copies written by something other than the owner's log that a
@@ -4277,6 +4287,7 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
                         // immediate `transcript_page` read does not contend on it.
                         drop(_one_at_a_time);
                         if tailed.booted {
+                            clear_link_catching_up(&core, &peer);
                             if let Err(error) =
                                 core.emit_from(&peer.host, crate::session::RESYNC, Value::Null)
                             {
@@ -4754,7 +4765,7 @@ async fn boot(
             "boot": next,
             "through": through,
             "generation": generation,
-            "limitBytes": TAIL_PAGE,
+            "limitBytes": BOOT_PAGE,
             "pagedBootTail": true,
         });
         if let Some(ref cursor) = boot_tail {
@@ -5400,6 +5411,7 @@ pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) ->
         retry_sync(core, peer);
         return Ok(());
     }
+    clear_link_catching_up(core, peer);
     if core.state.store.lock().resend_watches(host)? {
         outbox_changed(core);
     }

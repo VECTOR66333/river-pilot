@@ -62,8 +62,8 @@ export function HostIconPaths({ local, offline }: { local: boolean; offline: boo
 /**
  * Where a thread runs, at a glance: a laptop for this machine, a server
  * for another host, in that host's colour. The default host's glyph fades
- * into the row so only exceptions stand out; an offline host's glyph is
- * struck through and its row dims.
+ * into the row while in sync, pulses while syncing, and turns red with a
+ * strike-through when offline.
  */
 export function HostGlyph({ thread, size = 12 }: { thread: Pick<Thread, 'host'>; size?: number }) {
   const hosts = useHosts();
@@ -71,12 +71,15 @@ export function HostGlyph({ thread, size = 12 }: { thread: Pick<Thread, 'host'>;
   const link = hostOf(thread, hosts);
   const local = link === null && (!thread.host || thread.host === hosts.self.id);
   const name = link?.name ?? (local ? hosts.self.name : (thread.host ?? '').slice(0, 8));
-  const offline = hostOffline(link);
+  const offline =
+    link === null ? !local && !!hosts.self.id : hostOffline(link) && link.state !== 'connecting';
+  const syncing =
+    !local && !offline && link !== null && (link.state === 'connecting' || !link.synced);
   const isDefault = (hosts.config.defaultHost || '') === (local ? '' : name);
-  const title = offline ? `${name} offline` : `runs on ${name}`;
+  const title = offline ? `${name} offline` : syncing ? `${name} syncing` : `runs on ${name}`;
   return (
     <svg
-      className={`host-glyph${isDefault ? ' default' : ''}${offline ? ' offline' : ''}`}
+      className={`host-glyph${isDefault ? ' default' : ''}${syncing ? ' syncing' : ''}${offline ? ' offline' : ''}`}
       style={local ? undefined : { color: `hsl(${hostHue(name)} 55% 45%)` }}
       viewBox="0 0 16 16"
       width={size}

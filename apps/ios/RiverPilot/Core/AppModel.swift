@@ -255,8 +255,11 @@ final class AppModel {
     private let pairingTiming: RelayTiming
     /// How a pairing attempt or background pause waits; a test's own clock in tests.
     private let sleep: @Sendable (Duration) async throws -> Void
-    private let defaults: UserDefaults
+    /// Where the app keeps its settings; the views' own go here too.
+    let defaults: UserDefaults
     private let autoDirectPair: Bool
+    /// Whether this is the model of the sample computer (`SampleMode`), which pairs with nothing.
+    let isSample: Bool
     private var directPairOptOut: Set<String>
     private var autoDirectPairAttempted: Set<String> = []
     private var isBackgrounded = false
@@ -333,6 +336,8 @@ final class AppModel {
         backgroundPauseDelay: Duration = .seconds(5),
         cacheDirectory: URL? = nil,
         legacyCacheDirectory: URL? = nil,
+        outboxFile: URL? = nil,
+        isSample: Bool = false,
         onForgetTransportKey: (@Sendable (String) -> Void)? = nil,
         autoDirectPair: Bool = true
     ) {
@@ -347,6 +352,7 @@ final class AppModel {
         self.sleep = sleep
         self.defaults = defaults
         self.autoDirectPair = autoDirectPair
+        self.isSample = isSample
         self.directPairOptOut = Set(defaults.stringArray(forKey: Self.directPairOptOutKey) ?? [])
         self.backgroundPauseDelay = backgroundPauseDelay
         self.onForgetTransportKey = onForgetTransportKey
@@ -387,7 +393,8 @@ final class AppModel {
         }
         self.caches = caches
         outbox = Outbox(
-            file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            file: outboxFile
+                ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("river-pilot-outbox.json"))
 
         // One-time upgrade migration: if an existing single-pairing user has a legacy transport key

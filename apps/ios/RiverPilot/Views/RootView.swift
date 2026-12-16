@@ -188,6 +188,7 @@ struct RootChrome<Trailing: View>: ViewModifier {
     let title: String
     let scrolled: Bool
     let trailing: Trailing
+    @Environment(SampleMode.self) private var sample: SampleMode?
 
     func body(content: Content) -> some View {
         content
@@ -206,6 +207,7 @@ struct RootChrome<Trailing: View>: ViewModifier {
                     HStack {
                         HostButton(model: model, compact: scrolled)
                         Spacer(minLength: 0)
+                        if let sample, sample.model === model, !sample.capturing { LeaveSampleButton(sample: sample) }
                         trailing
                     }
                 }
@@ -215,6 +217,27 @@ struct RootChrome<Trailing: View>: ViewModifier {
                 .background(Theme.Palette.page.opacity(scrolled ? 1 : 0))
             }
             .animation(.easeOut(duration: 0.15), value: scrolled)
+    }
+}
+
+/// The way out of the sample computer, on every root page: back to the
+/// welcome, or to the user's own computers.
+struct LeaveSampleButton: View {
+    let sample: SampleMode
+
+    var body: some View {
+        Button { sample.leave() } label: {
+            Text("Exit sample")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .frame(height: Theme.Metrics.barButton)
+                .background(Capsule().fill(Theme.Palette.card))
+                .overlay(Capsule().stroke(Theme.Palette.border, lineWidth: 0.5))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("leave-sample")
     }
 }
 

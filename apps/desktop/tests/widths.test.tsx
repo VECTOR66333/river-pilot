@@ -318,11 +318,11 @@ it('turns the workspace pane into a sheet under 1,100 px and keeps the conversat
   await resizeTo(900);
   // The pane has no column, and the thread list gives way to the conversation.
   expect(shape()).toEqual({ layout: 'medium', sheet: undefined, left: 'shown', right: 'hidden' });
-  expect(columns()).toBe(`minmax(64px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
+  expect(columns()).toBe(`minmax(200px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
   await point(button('Show right pane'));
   expect(shape()).toMatchObject({ sheet: 'workspace', right: 'shown' });
   // Open, it is still not a column: the conversation keeps its width underneath.
-  expect(columns()).toBe(`minmax(64px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
+  expect(columns()).toBe(`minmax(200px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
   await point(button('Hide right pane'));
   expect(shape()).toMatchObject({ sheet: undefined, right: 'hidden' });
 });
@@ -351,7 +351,7 @@ it("with no choice, puts the pane's tabs in the chat's place at every width, wit
   await resizeTo(900);
   expect(placement()).toBe('takeover');
   expect(shape()).toMatchObject({ layout: 'medium', sheet: undefined, right: 'shown' });
-  expect(columns()).toBe(`minmax(64px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
+  expect(columns()).toBe(`minmax(200px,400px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
 });
 
 it('persists tabs vs sidebar from both the tab strip and settings across restarts', async () => {
@@ -488,7 +488,7 @@ it('keeps the stored widths and pane choices through every layout and back', asy
   storage.set('river-pilot-pane-right-other', 'hidden');
   await start();
   const before = { shape: shape(), columns: columns(), chosen: chosen() };
-  expect(before.columns).toBe('minmax(64px,240px) 1px minmax(280px,1fr) 1px minmax(64px,500px)');
+  expect(before.columns).toBe('minmax(200px,240px) 1px minmax(280px,1fr) 1px minmax(64px,500px)');
 
   await resizeTo(900);
   await point(button('Show right pane'));
@@ -634,7 +634,7 @@ it('gives a destination the whole width beside the thread list, and the whole wi
   await point(overview());
   // The sheet closes for the page; nothing is left beside or over it.
   expect(shape()).toEqual({ layout: 'medium', sheet: undefined, left: 'shown', right: 'hidden' });
-  expect(columns()).toBe(`minmax(64px,240px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
+  expect(columns()).toBe(`minmax(200px,240px) 1px minmax(${CONVERSATION_MIN}px,1fr) 0 0`);
   expect(container.querySelector('.conversation .destination-page')).not.toBeNull();
   // The workspace toggle leaves the page for the thread, with its pane open.
   await point(button('Show right pane'));
@@ -663,10 +663,10 @@ it('works mirrored: the same sheets, from the opposite toggles and sides', async
   storage.set('river-pilot-right', '500');
   await start({ mirror: true, needsHuman: waiting });
   const before = { columns: columns(), chosen: chosen() };
-  expect(before.columns).toBe('minmax(64px,500px) 1px minmax(280px,1fr) 1px minmax(64px,240px)');
+  expect(before.columns).toBe('minmax(64px,500px) 1px minmax(280px,1fr) 1px minmax(200px,240px)');
 
   await resizeTo(900);
-  expect(columns()).toBe(`0 0 minmax(${CONVERSATION_MIN}px,1fr) 1px minmax(64px,240px)`);
+  expect(columns()).toBe(`0 0 minmax(${CONVERSATION_MIN}px,1fr) 1px minmax(200px,240px)`);
   // Mirrored, the left toggle is the workspace pane's.
   await point(button('Show left pane'));
   expect(shape()).toMatchObject({ sheet: 'workspace', right: 'shown' });
@@ -687,31 +687,71 @@ it('works mirrored: the same sheets, from the opposite toggles and sides', async
   expect({ columns: columns(), chosen: chosen() }).toEqual(before);
 });
 
+const pointer = (target: EventTarget, type: string, clientX: number) =>
+  act(async () => {
+    target.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        isPrimary: true,
+        button: 0,
+        clientX,
+      }),
+    );
+  });
+
+async function startDrag(label: string) {
+  const splitter = container.querySelector<HTMLElement>(`.splitter[aria-label="${label}"]`)!;
+  splitter.setPointerCapture = () => {};
+  splitter.hasPointerCapture = () => false;
+  await pointer(splitter, 'pointerdown', 300);
+  return splitter;
+}
+
+it.each([false, true])(
+  'holds the sidebar at its minimum until dragged past it (mirror: %s)',
+  async (mirror) => {
+    storage.set('river-pilot-left', '300');
+    await start({ mirror });
+    Object.defineProperty(app(), 'clientWidth', { value: 1440 });
+    vi.spyOn(container.querySelector('.sidebar')!, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 300, 800),
+    );
+    const splitter = await startDrag('Resize sidebar');
+    const dragTo = (width: number) => pointer(window, 'pointermove', mirror ? 600 - width : width);
+    await dragTo(240);
+    expect(columns()).toContain('minmax(200px,240px)');
+    await dragTo(153);
+    expect(columns()).toContain('minmax(200px,200px)');
+    expect(shape().left).toBe('shown');
+    await dragTo(152);
+    expect(shape()).toMatchObject({ left: 'hidden', right: 'shown' });
+    expect(storage.get('river-pilot-pane-left')).toBe('hidden');
+    expect(splitter.hasAttribute('data-dragging')).toBe(false);
+    expect(document.querySelector('.resize-shield')).toBeNull();
+    await pointer(window, 'pointerup', 300);
+    await point(button(mirror ? 'Show right pane' : 'Show left pane'));
+    expect(shape().left).toBe('shown');
+    expect(columns()).toContain('minmax(200px,200px)');
+  },
+);
+
+it('clamps a previously saved thin sidebar without hiding it', async () => {
+  storage.set('river-pilot-left', '64');
+  await start();
+  expect(columns()).toContain('minmax(200px,200px)');
+  expect(shape().left).toBe('shown');
+});
+
 it('marks the sidebar and document-pane splitters as dragging while resized', async () => {
   await start();
   for (const label of ['Resize sidebar', 'Resize document pane']) {
-    const splitter = container.querySelector<HTMLElement>(`.splitter[aria-label="${label}"]`)!;
-    splitter.setPointerCapture = () => {};
-    splitter.hasPointerCapture = () => false;
-    splitter.releasePointerCapture = () => {};
-    const down = new MouseEvent('pointerdown', {
-      bubbles: true,
-      cancelable: true,
-      button: 0,
-      clientX: 300,
-    });
-    Object.defineProperties(down, { pointerId: { value: 1 }, isPrimary: { value: true } });
-    await act(async () => {
-      splitter.dispatchEvent(down);
-    });
+    const splitter = await startDrag(label);
     expect(splitter.hasAttribute('data-dragging')).toBe(true);
     expect(document.body.classList.contains('resizing')).toBe(true);
 
-    const up = new MouseEvent('pointerup', { bubbles: true, button: 0, clientX: 320 });
-    Object.defineProperties(up, { pointerId: { value: 1 }, isPrimary: { value: true } });
-    await act(async () => {
-      window.dispatchEvent(up);
-    });
+    await pointer(window, 'pointerup', 320);
     expect(splitter.hasAttribute('data-dragging')).toBe(false);
     expect(document.body.classList.contains('resizing')).toBe(false);
   }

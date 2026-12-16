@@ -207,6 +207,61 @@ privacy() {
     scripts/check-privacy.py "$derived/app-device/Build/Products/Release-iphoneos/RiverPilot.app"
 }
 
+# The App Store screenshots, of the sample computer (RiverPilotUITests/SampleUITests.swift),
+# at the 6.9-inch size App Store Connect scales down for every other iPhone.
+# They go to the folder $1 names, in place of the PNGs there. The same run
+# goes through the sample from its demo link, as App Review does.
+screenshots() {
+    local out="${1:?Usage: scripts/ios-test.sh screenshots <folder>}" type runtime result
+    binding
+    start_run
+    mkdir -p "$out"
+    read -r type runtime < <(xcrun simctl list --json | python3 -c '
+import json, sys
+listed = json.load(sys.stdin)
+ios = [r for r in listed["runtimes"] if r["isAvailable"] and r["platform"] == "iOS"]
+if not ios:
+    sys.exit("no iOS simulator runtime; run `xcodebuild -downloadPlatform iOS`")
+runtime = max(ios, key=lambda r: [int(part) for part in r["version"].split(".")])
+largest = [t for t in runtime["supportedDeviceTypes"] if t["name"].endswith("Pro Max")]
+if not largest:
+    sys.exit("no Pro Max simulator for " + runtime["name"])
+newest = max(largest, key=lambda t: int("".join(filter(str.isdigit, t["name"])) or 0))
+print(newest["identifier"], runtime["identifier"])
+')
+    own_simulator "$type" "$runtime"
+    xcrun simctl status_bar "$own_udid" override --time 9:41 --batteryState charged --batteryLevel 100 \
+        --wifiBars 3 --cellularMode active --cellularBars 4
+    result="$run_dir/screenshots.xcresult"
+    work env TEST_RUNNER_RIVER_PILOT_SCREENSHOTS=1 \
+        xcodebuild test -project RiverPilot.xcodeproj -scheme RiverPilotUITests -configuration Debug \
+        -destination "id=$own_udid" -derivedDataPath "$derived" -resultBundlePath "$result" CODE_SIGN_IDENTITY=- -quiet \
+        -only-testing:RiverPilotUITests/SampleUITests
+    xcrun xcresulttool export attachments --path "$result" --output-path "$run_dir/attachments"
+    python3 - "$run_dir/attachments" "$out" <<'PY'
+import json, pathlib, shutil, struct, sys
+source, out = map(pathlib.Path, sys.argv[1:])
+shots = {}
+for test in json.loads((source / "manifest.json").read_text()):
+    for attachment in test["attachments"]:
+        name = attachment["suggestedHumanReadableName"]
+        if name.startswith("appstore-"):
+            shots[name.removeprefix("appstore-").split("_")[0] + ".png"] = source / attachment["exportedFileName"]
+if not shots:
+    sys.exit("the run took no screenshots")
+# The 6.9-inch sizes App Store Connect takes, portrait.
+for name, path in shots.items():
+    size = struct.unpack(">II", path.read_bytes()[16:24])
+    if size not in [(1320, 2868), (1290, 2796), (1260, 2736)]:
+        sys.exit(f"{name} is {size[0]} x {size[1]}, not a 6.9-inch screenshot")
+for old in out.glob("*.png"):
+    old.unlink()
+for name, path in sorted(shots.items()):
+    shutil.copy(path, out / name)
+    print(f"==> {out / name}")
+PY
+}
+
 # Starts river-pilot-fake-host (with "$@") on loopback ports it picks, serving
 # phones as a River Pilot daemon does, over TLS with a self-signed P-256
 # certificate made here, as a daemon makes its own. The pairing links it
@@ -754,7 +809,7 @@ perf_simulator() {
 }
 
 case "$tier" in
-    e2e | perf | all)
+    e2e | perf | screenshots | all)
         trap cleanup EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
@@ -770,6 +825,7 @@ case "$tier" in
     perf) perf ;;
     sync) sync ;;
     privacy) privacy ;;
+    screenshots) shift; screenshots "$@" ;;
     default) unit; sim ;;
     all) unit; sim; e2e ;;
     *) echo "unknown tier: $tier" >&2; exit 2 ;;

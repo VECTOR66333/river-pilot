@@ -7527,7 +7527,10 @@ async fn peer_tail_paged_boot_tail_and_interrupted_recovery() -> Result<()> {
     let hub = core_with(hub_root.path(), capture.clone())?;
     let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
     let host = remote.state.host.clone();
-    let long_url = "https://github.com/acme/very-long-repository-name-for-bounded-boot-tail-paging-test-1234567890";
+    let long_url = format!(
+        "https://github.com/acme/very-long-repository-name-for-bounded-boot-tail-paging-test-{}",
+        "x".repeat(480)
+    );
     {
         let mut store = remote.state.store.lock();
         let workspace = ws("/work", None, None);
@@ -7616,8 +7619,8 @@ async fn peer_tail_paged_boot_tail_and_interrupted_recovery() -> Result<()> {
     );
     let max_bytes = max_reply_bytes.load(Ordering::Relaxed);
     assert!(
-        max_bytes <= 60 * 1024 + 64,
-        "every boot reply (including emitSeq) must stay within 60 KiB page budget (got {max_bytes} B)"
+        max_bytes <= 256 * 1024 + 64,
+        "every boot reply (including emitSeq) must stay within 256 KiB page budget (got {max_bytes} B)"
     );
     assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
     assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 1100);
@@ -7857,7 +7860,7 @@ async fn peer_tail_paged_boot_tail_preserves_live_need_and_repo_updates_between_
     let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
     let host = remote.state.host.clone();
     let tid = Uuid::new_v4().to_string();
-    let pad = "context ".repeat(350);
+    let pad = "context ".repeat(1_500);
     let mut need_ids = Vec::new();
     {
         let mut store = remote.state.store.lock();
@@ -7866,7 +7869,6 @@ async fn peer_tail_paged_boot_tail_preserves_live_need_and_repo_updates_between_
             "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', 'https://github.com/acme/old-repo'))",
             [],
         )?;
-        // 30 needs × ~3 KiB = ~90 KiB so `TAIL_PAGE = 60 KiB` splits across 2+ tail pages.
         for n in 0..30 {
             let need_id = format!("decision:{tid}:thread:{tid}:Card {n:02}");
             let body = json!({
@@ -7994,8 +7996,10 @@ async fn peer_tail_paged_boot_tail_restarts_cleanly_after_owner_restart_between_
     let hub = core_with(hub_root.path(), capture.clone())?;
     let remote1 = locked_core(remote_root.path())?;
     let host = remote1.state.host.clone();
-    let long_url =
-        "https://github.com/acme/owner-restart-between-boot-tail-pages-regression-test-1234567890";
+    let long_url = format!(
+        "https://github.com/acme/owner-restart-between-boot-tail-pages-regression-test-{}",
+        "x".repeat(480)
+    );
     let pad = "detail ".repeat(350);
     {
         let mut store = remote1.state.store.lock();
@@ -8412,7 +8416,7 @@ async fn peer_tail_call_cap_preserves_cursor_during_unconfirmed_refresh_boot() -
     let workspace = ws("/work", None, None);
     {
         let mut store = remote.state.store.lock();
-        for n in 0..300 {
+        for n in 0..550 {
             let id = format!("{n:08}-0000-4000-8000-000000000000");
             store.create(&id, &format!("Refresh {n}"), workspace.clone())?;
         }
@@ -8421,7 +8425,6 @@ async fn peer_tail_call_cap_preserves_cursor_during_unconfirmed_refresh_boot() -
     let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
     hub.state.peers.register(peer.clone())?;
 
-    // Initial boot establishes a valid cursor and all 300 replicas.
     crate::peers::tail_pass(&hub, &peer, true).await?;
     let saved_cursor = hub
         .state
@@ -8430,16 +8433,12 @@ async fn peer_tail_call_cap_preserves_cursor_during_unconfirmed_refresh_boot() -
         .peer_cursor(&host)?
         .expect("initial cursor");
 
-    // Mark all 300 replicas unconfirmed (> TAIL_REFRESH = 256) so `full: true`
-    // enters `boot()` while the valid cursor is still stored.
     hub.state.store.lock().conn.execute(
         "INSERT OR IGNORE INTO replica_unconfirmed(thread_id) SELECT id FROM threads WHERE json_extract(body,'$.host')=?1",
         [&host],
     )?;
-    assert_eq!(hub.state.store.lock().unconfirmed(&host)?.len(), 300);
+    assert_eq!(hub.state.store.lock().unconfirmed(&host)?.len(), 550);
 
-    // Cap at 2 calls: boot applies 2 pages (~150 threads confirmed -> <= 256
-    // remaining) before hitting the cap on page 3.
     let err = crate::peers::tail_pass_with_cap(&hub, &peer, true, 2)
         .await
         .err()
@@ -8456,14 +8455,13 @@ async fn peer_tail_call_cap_preserves_cursor_during_unconfirmed_refresh_boot() -
         "expected partial boot to confirm enough replicas to drop to incremental refresh (got {remaining_unconfirmed})"
     );
 
-    // Next pass resumes incrementally using the retained cursor instead of re-booting.
     let resumed = crate::peers::tail_pass(&hub, &peer, true).await?;
     assert!(
         !resumed.booted,
         "next pass should refresh remaining unconfirmed copies incrementally using retained cursor"
     );
     assert!(hub.state.store.lock().unconfirmed(&host)?.is_empty());
-    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 300);
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 550);
     Ok(())
 }
 

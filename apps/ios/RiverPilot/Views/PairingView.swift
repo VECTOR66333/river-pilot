@@ -103,12 +103,7 @@ struct PairingWelcome: View {
 
     var body: some View {
         LaunchPage {
-            Image(.pilotIcon)
-                .resizable()
-                .scaledToFit()
-                // The picture keeps a clear margin for its shadow: the icon itself is 4/5 of it.
-                .frame(width: 130, height: 130)
-                .shadow(color: .black.opacity(0.4), radius: 22, y: 14)
+            WelcomeMark()
                 .scaleEffect(arrived || still ? 1 : 0.86)
                 .opacity(arrived || still ? 1 : 0)
                 .animation(still ? nil : .spring(duration: 0.7, bounce: 0.25), value: arrived)
@@ -131,6 +126,37 @@ struct PairingWelcome: View {
                 .accessibilityIdentifier("pairing-start")
         }
         .onAppear { arrived = true }
+    }
+}
+
+/// River Pilot's mark on a tile of clear glass.
+private struct WelcomeMark: View {
+    private let tile = RoundedRectangle(cornerRadius: 26, style: .continuous)
+
+    var body: some View {
+        Image(.pilotMark)
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .foregroundStyle(.white)
+            .frame(width: 48)
+            .frame(width: 96, height: 96)
+            .modifier(ClearGlass(shape: tile))
+            .shadow(color: .black.opacity(0.25), radius: 18, y: 11)
+    }
+}
+
+private struct ClearGlass<S: Shape>: ViewModifier {
+    let shape: S
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.glassEffect(.clear, in: shape)
+        } else {
+            content
+                .background(.ultraThinMaterial.opacity(0.5), in: shape)
+                .overlay(shape.stroke(.white.opacity(0.35), lineWidth: 1))
+        }
     }
 }
 
@@ -231,6 +257,7 @@ struct PairingComputerStep: View {
 struct PairingScanStep: View {
     let model: AppModel
     @Binding var entry: PairingEntry
+    @Environment(SampleMode.self) private var sample: SampleMode?
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var camera = PairingCamera.asking
@@ -357,7 +384,7 @@ struct PairingScanStep: View {
             row {
                 LaunchPasteButton { entry.link = $0 }
                     .frame(maxWidth: .infinity, minHeight: 54)
-                Button("Connect") { model.pair(link: entry.link) }
+                Button("Connect") { connect(entry.link) }
                     .buttonStyle(LaunchButtonStyle())
                     .disabled(entry.link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
                     .accessibilityIdentifier("pairing-connect")
@@ -369,13 +396,17 @@ struct PairingScanStep: View {
         model.pairingState.isPairing || (model.directPairingHostId != nil && !model.directPairIsAutomatic)
     }
 
+    private func connect(_ link: String) {
+        if let sample, SampleMode.isLink(link) { sample.enter() } else { model.pair(link: link) }
+    }
+
     private func take(_ text: String) {
         guard !busy else { return }
         switch entry.scans.read(text) {
         case .link(let link):
             wrongCode = false
             read += 1
-            model.pair(link: link)
+            connect(link)
         case .notPairing: wrongCode = true
         case .seen: break
         }
@@ -383,7 +414,7 @@ struct PairingScanStep: View {
 }
 
 /// An attempt under way, in the steps' place: connecting, then the six digits,
-/// under the question the computer asks with the same ones.
+/// under a toy of the computer that asks about the same ones.
 struct PairingProgress: View {
     let model: AppModel
     @Environment(\.dynamicTypeSize) private var textSize
@@ -394,7 +425,7 @@ struct PairingProgress: View {
             if textSize.isAccessibilitySize {
                 Color.clear.accessibilityHidden(true)
             } else {
-                PairingDesktopDemo(beat: .code, asking: digits.map(PairingDigits.shown))
+                PairingDesktopDemo(beat: .code, asking: digits != nil)
                     .padding(.trailing, 24)
                     .padding(.top, 14)
                     .padding(.bottom, 26)

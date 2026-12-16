@@ -1,8 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="tab_threads">Threads</string>
+    <string name="tab_docs">Docs</string>
     <string name="tab_pull_requests">Pull requests</string>
     <string name="tab_search">Search</string>
+    <string name="docs_plans">Plans</string>
+    <string name="docs_briefs">Briefs</string>
+    <string name="docs_empty_plans_title">No plans yet</string>
+    <string name="docs_empty_plans_body">Plans your agents write show up here, with each step checked off as it’s done.</string>
+    <string name="docs_empty_briefs_title">No briefs yet</string>
+    <string name="docs_empty_briefs_body">Briefs your agents write show up here: what they found, and what they decided.</string>
+    <string name="docs_loading">Loading…</string>
+    <string name="docs_waiting">Waiting for your computer to respond.</string>
+    <string name="docs_update_title">Update your computer</string>
+    <string name="docs_update_body">Plans &amp; Briefs require a newer River Pilot on your computer.</string>
+    <string name="docs_no_computer_title">No computer connected</string>
+    <string name="docs_no_computer_body">Connect to a River Pilot to see its plans and briefs.</string>
+    <string name="docs_plan_title">Plan</string>
+    <string name="docs_brief_title">Brief</string>
+    <string name="docs_tasks_heading">Tasks</string>
+    <string name="docs_done">Done</string>
+    <string name="docs_progress">%1$d of %2$d</string>
+    <string name="docs_back">Back</string>
     <string name="dock_new_message">New message</string>
     <plurals name="chief_waiting_threads">
         <item quantity="one">%1$d thread needs you</item>

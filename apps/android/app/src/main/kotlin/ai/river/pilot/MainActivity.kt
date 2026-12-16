@@ -32,8 +32,9 @@ class MainActivity : ComponentActivity() {
                 Appearance.Light -> false
                 Appearance.Dark -> true
             }
-            LaunchedEffect(dark) {
-                val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }
+            val darkBars = dark || !model.connects || model.showAddComputer
+            LaunchedEffect(darkBars) {
+                val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { darkBars }
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
             RiverPilotTheme(dark) { RootScreen(model) }
