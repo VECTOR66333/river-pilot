@@ -15,6 +15,7 @@ pub mod coordinator;
 pub mod dialect;
 pub mod disk;
 pub mod environment;
+pub mod external_isolation;
 pub mod fixture;
 pub mod hosted_search;
 mod images;

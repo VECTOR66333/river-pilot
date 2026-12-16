@@ -1320,6 +1320,34 @@ async fn serve(
         return Ok(());
     }
     let peer_pid = stream.peer_pid();
+    let peer_check = tokio::task::spawn_blocking(move || {
+        river_pilot_harness::external_isolation::check_control_peer(peer_pid)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err("Control socket access is forbidden for external team processes".to_owned())
+    });
+    if let Err(reason) = peer_check {
+        warn!(
+            peer = %describe_peer(peer_pid),
+            "refused a control connection from an external-team process"
+        );
+        let (reader, mut writer) = stream.into_split();
+        // Drain at most one bounded initial line (without parsing or
+        // dispatching it) with a short timeout so clients that write before
+        // reading do not race into EPIPE before receiving the JSON refusal.
+        let mut reader = BufReader::new(reader);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            read_bounded_line(&mut reader, 4096),
+        )
+        .await;
+        let line = format!("{}\n", json!({ "error": reason }));
+        let _ = writer.write_all(line.as_bytes()).await;
+        let _ = writer.flush().await;
+        let _ = writer.shutdown().await;
+        return Ok(());
+    }
     let (reader, mut writer) = stream.into_split();
     let heard_by = serve::HeardBy::default();
     let mut reader = BufReader::new(serve::Hearing::new(reader, heard_by.clone()));

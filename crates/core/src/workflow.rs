@@ -2148,7 +2148,11 @@ async fn execute_inner(
                 .map(str::to_owned)
                 .or(imported.cwd.clone())
                 .context("workspace directory is required")?;
-            let workspace = inspect_workspace(&Machine, &Operation::new(), &cwd).await?;
+            let check =
+                crate::team_sharing::load_sandboxed_git_check(&state.root, &state.store).await;
+            let workspace =
+                inspect_workspace_in_mode(&Machine, &Operation::new(), &cwd, Some((&check, None)))
+                    .await?;
             let title = input["title"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -2295,6 +2299,9 @@ async fn execute_inner(
             json!({"needs":needs,"status":"posted","instruction":"Posted to Needs you; this thread is not paused. Keep working. Park only the work that waits on these answers and note it in the scratchpad; when nothing else remains, end your turn. Each answer arrives later as a human message."})
         }
         "answer_question" if agent => {
+            if state.store.lock().is_running_external_team_turn(id)? {
+                bail!("External team turns cannot read or answer another thread's questions");
+            }
             let action: crate::questions::AnswerQuestion =
                 serde_json::from_value(input).context("Invalid delegated question request")?;
             match action {
@@ -2447,10 +2454,13 @@ async fn execute_inner(
             agent,
         ),
         "update_brief" => {
-            let brief = state
-                .store
-                .lock()
-                .with_journal_actor(actor, |store| store.update_brief(id, input.clone()))?;
+            let (brief, edit_image_refs) =
+                state.store.lock().with_journal_actor(actor, |store| {
+                    store.update_brief_with_image_refs(id, input.clone())
+                })?;
+            if peer_policy.is_none() && (agent || !shared_client) && !edit_image_refs.is_empty() {
+                crate::markdown_images::capture_refs(core, id, edit_image_refs).await;
+            }
             if let Some(artifact_id) = brief["id"].as_str() {
                 crate::artifact_shares::on_artifact_updated(
                     core,
@@ -2753,6 +2763,9 @@ async fn execute_inner(
             }
         }
         "activity" => {
+            if agent && state.store.lock().is_running_external_team_turn(id)? {
+                bail!("External team turns cannot read cross-thread activity");
+            }
             let from = required(&input, "from")?.to_owned();
             let to = required(&input, "to")?.to_owned();
             if !agent && input["local"] == true {
@@ -3214,8 +3227,15 @@ async fn execute_inner(
                         "Thread {id} ran on {remote} over ssh in an earlier River Pilot; its workspace is not refreshed from this machine until it is rebound"
                     );
                 }
-                let mut workspace =
-                    inspect_workspace(&Machine, &Operation::new(), &thread.cwd).await?;
+                let check =
+                    crate::team_sharing::load_sandboxed_git_check(&state.root, &state.store).await;
+                let mut workspace = inspect_workspace_in_mode(
+                    &Machine,
+                    &Operation::new(),
+                    &thread.cwd,
+                    Some((&check, Some(id))),
+                )
+                .await?;
                 let store = state.store.lock();
                 store.writable(id)?;
                 workspace.observed_at = store.now()?;
@@ -3829,10 +3849,16 @@ async fn create_agent_worktree(
 ) -> Result<crate::model::Thread> {
     let state = &core.state;
     let generation = state.store.lock().workspace_generation(id)?;
+    let check = crate::team_sharing::load_sandboxed_git_check(&state.root, &state.store).await;
     let intent = json!({"cwd": project, "destination": destination, "branch": branch});
-    let workspace = setup_worktree(&Machine, &intent, state.worktree_timeout.command_limit())
-        .await
-        .with_context(|| format!("Creating worktree {branch} at {destination}"))?;
+    let workspace = setup_worktree_with(
+        &Machine,
+        &intent,
+        state.worktree_timeout.command_limit(),
+        Some((&check, Some(id))),
+    )
+    .await
+    .with_context(|| format!("Creating worktree {branch} at {destination}"))?;
     let thread = bind_agent_worktree(&mut state.store.lock(), id, generation, workspace, branch)?;
     crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
     let _ = core.emit("river-pilot-changed", id);
@@ -4033,7 +4059,10 @@ pub(crate) async fn bind_existing_workspace(
     path: &str,
     agent: bool,
 ) -> Result<(crate::model::Thread, Workspace)> {
-    let workspace = inspect_workspace(&Machine, &Operation::new(), path).await?;
+    let check = crate::team_sharing::load_sandboxed_git_check(root, store).await;
+    let workspace =
+        inspect_workspace_in_mode(&Machine, &Operation::new(), path, Some((&check, Some(id))))
+            .await?;
     let mut store = store.lock();
     let thread = if agent {
         store.switch_workspace(id, workspace.clone())?
@@ -4129,8 +4158,18 @@ pub(crate) fn spawn_setup(core: Core, id: String) -> Result<()> {
             serde_json::from_str::<Value>(&text).context("Decoding workspace setup intent")
         });
     spawn_owned(&core.clone(), &id.clone(), async move {
+        let check =
+            crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store)
+                .await;
         let outcome = match &input {
-            Ok(input) => setup(input, core.state.worktree_timeout.command_limit()).await,
+            Ok(input) => {
+                setup(
+                    input,
+                    core.state.worktree_timeout.command_limit(),
+                    Some((&check, Some(&id))),
+                )
+                .await
+            }
             Err(error) => Err(anyhow::anyhow!("{error:#}")),
         };
         let state = &core.state;
@@ -4192,7 +4231,7 @@ fn flags_from_value(value: &Value) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-fn filter_remote_read_reply(
+pub(crate) fn filter_remote_read_reply(
     store: &crate::store::Store,
     caller: &str,
     target: &str,
@@ -4347,6 +4386,9 @@ fn filter_remote_read_reply(
     if let Some(resolved) = reply["resolvedNeeds"].as_array_mut() {
         resolved.retain(&decision_ok);
     }
+    if store.is_running_external_team_turn(caller)? {
+        *reply = crate::team_sharing::project_external_read_thread(view, reply);
+    }
     Ok(())
 }
 
@@ -4450,17 +4492,27 @@ pub(crate) fn finish_setup(
     }
 }
 
-async fn setup(input: &Value, limit: Duration) -> Result<Workspace> {
+async fn setup(
+    input: &Value,
+    limit: Duration,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
+) -> Result<Workspace> {
     crate::legacy::reject_remote_input(input, "A saved workspace setup")?;
     if input["operation"] == "bind" {
-        return inspect_workspace(&Machine, &Operation::new(), required(input, "cwd")?).await;
+        return inspect_workspace_in_mode(
+            &Machine,
+            &Operation::new(),
+            required(input, "cwd")?,
+            check,
+        )
+        .await;
     }
     // A build without `fork` reads it as a create, which fails for want
     // of `destination` rather than ignore `from`.
     if input["operation"] == "recreate" || input["operation"] == "fork" {
-        return recreate_worktree(&Machine, input, limit).await;
+        return recreate_worktree_with(&Machine, input, limit, check).await;
     }
-    setup_worktree(&Machine, input, limit).await
+    setup_worktree_with(&Machine, input, limit, check).await
 }
 
 /// The error `recreate_worktree` fails with when the branch is gone from
@@ -4492,10 +4544,20 @@ impl std::error::Error for BranchDeleted {}
 /// on `origin` the worktree is added from it; a branch gone from `origin`
 /// fails with `BranchDeleted`. With `from`, the worktree's `branch` starts
 /// at origin's `from` instead.
+#[cfg(test)]
 pub(crate) async fn recreate_worktree(
     machine: &Machine,
     input: &Value,
     limit: Duration,
+) -> Result<Workspace> {
+    recreate_worktree_with(machine, input, limit, None).await
+}
+
+async fn recreate_worktree_with(
+    machine: &Machine,
+    input: &Value,
+    limit: Duration,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
 ) -> Result<Workspace> {
     // One operation: its git commands share one reading
     // (`crate::credentials::Operation`).
@@ -4512,13 +4574,13 @@ pub(crate) async fn recreate_worktree(
         // the branch and fast-forwarded to what origin has for it: a park
         // for a failed fetch or fast-forward is not cleared by accepting
         // the stale checkout as it stands.
-        let observed = inspect_workspace(machine, &operation, destination).await?;
+        let observed = inspect_workspace_in_mode(machine, &operation, destination, check).await?;
         if observed.branch.as_deref() != Some(branch) {
             bail!("{destination} exists but is not on {branch}; choose a folder for this thread");
         }
         // `repository` is the main checkout; the observed identity is its
         // common git dir, so compare the source checkout's identity.
-        let source = inspect_workspace(machine, &operation, repository).await?;
+        let source = inspect_workspace_in_mode(machine, &operation, repository, check).await?;
         if observed.repository.is_none() || observed.repository != source.repository {
             bail!(
                 "{destination} belongs to {} rather than {repository}; choose a folder for this thread",
@@ -4555,7 +4617,7 @@ pub(crate) async fn recreate_worktree(
             .with_context(|| {
                 format!("{destination} could not be fast-forwarded to origin's {from}")
             })?;
-        return inspect_workspace(machine, &operation, destination).await;
+        return inspect_workspace_in_mode(machine, &operation, destination, check).await;
     }
     let listed = crate::git::run_inspect_within(
         machine,
@@ -4664,7 +4726,7 @@ pub(crate) async fn recreate_worktree(
                 .await?;
         }
     }
-    inspect_workspace(machine, &operation, destination).await
+    inspect_workspace_in_mode(machine, &operation, destination, check).await
 }
 
 /// Setups that create or adopt a worktree, one at a time per destination,
@@ -4707,15 +4769,25 @@ pub(crate) fn lists_branch(listed: &str, branch: &str) -> bool {
         .any(|line| line.split('\t').nth(1) == Some(wanted.as_str()))
 }
 
+#[cfg(test)]
 pub(crate) async fn setup_worktree(
     machine: &Machine,
     input: &Value,
     limit: Duration,
 ) -> Result<Workspace> {
+    setup_worktree_with(machine, input, limit, None).await
+}
+
+async fn setup_worktree_with(
+    machine: &Machine,
+    input: &Value,
+    limit: Duration,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
+) -> Result<Workspace> {
     let destination = required(input, "destination")?;
     at_destination(
         destination,
-        setup_worktree_at(machine, input, destination, limit),
+        setup_worktree_at(machine, input, destination, limit, check),
     )
     .await
 }
@@ -4725,6 +4797,7 @@ async fn setup_worktree_at(
     input: &Value,
     destination: &str,
     limit: Duration,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
 ) -> Result<Workspace> {
     // One operation: its git commands share one reading
     // (`crate::credentials::Operation`).
@@ -4732,8 +4805,8 @@ async fn setup_worktree_at(
     let branch = required(input, "branch")?;
     let project = required(input, "cwd")?;
     if machine.stat(destination).await?.exists {
-        let observed = inspect_workspace(machine, &operation, destination).await?;
-        let source = inspect_workspace(machine, &operation, project).await?;
+        let observed = inspect_workspace_in_mode(machine, &operation, destination, check).await?;
+        let source = inspect_workspace_in_mode(machine, &operation, project, check).await?;
         if observed.branch.as_deref() != Some(branch) || observed.repository != source.repository {
             bail!(
                 "{destination} already exists and is not a worktree of this repository on {branch}"
@@ -4746,7 +4819,16 @@ async fn setup_worktree_at(
         }
         Ok(observed)
     } else {
-        create_worktree(machine, &operation, project, destination, branch, limit).await
+        create_worktree_with(
+            machine,
+            &operation,
+            project,
+            destination,
+            branch,
+            limit,
+            check,
+        )
+        .await
     }
 }
 
@@ -4929,7 +5011,11 @@ pub(crate) async fn refresh_created_workspace(core: &Core, id: &str, cwd: &str) 
         debug!(%id, "discarding workspace refresh for deleted thread");
         return Ok(());
     }
-    let mut workspace = inspect_workspace(&Machine, &Operation::new(), cwd).await?;
+    let check =
+        crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store).await;
+    let mut workspace =
+        inspect_workspace_in_mode(&Machine, &Operation::new(), cwd, Some((&check, Some(id))))
+            .await?;
     #[cfg(test)]
     refresh_pause::at(id).await;
     {
@@ -4953,10 +5039,20 @@ pub(crate) async fn refresh_created_workspace(core: &Core, id: &str, cwd: &str) 
     Ok(())
 }
 
-pub async fn inspect_workspace(
+#[cfg(test)]
+pub(crate) async fn inspect_workspace(
     machine: &Machine,
     operation: &Operation,
     cwd: &str,
+) -> Result<Workspace> {
+    inspect_workspace_in_mode(machine, operation, cwd, None).await
+}
+
+pub(crate) async fn inspect_workspace_in_mode(
+    machine: &Machine,
+    operation: &Operation,
+    cwd: &str,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
 ) -> Result<Workspace> {
     let path = machine.directory(cwd).await?;
     if Path::new(&path).parent().is_none() {
@@ -4990,13 +5086,33 @@ pub async fn inspect_workspace(
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .await?;
-    let status = crate::git::run_inspect(
-        machine,
-        operation,
-        &path,
-        &["status", "--porcelain=v2", "--branch"],
-    )
-    .await?;
+    let sandboxed = match check {
+        Some((policy, tid)) => policy.matches_async(tid, &path, Some(&repository)).await,
+        None => false,
+    };
+    let status = if sandboxed {
+        crate::git::run_sandboxed_within(
+            operation,
+            Duration::from_secs(30),
+            &path,
+            &path,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--ignore-submodules=dirty",
+            ],
+        )
+        .await?
+    } else {
+        crate::git::run_inspect(
+            machine,
+            operation,
+            &path,
+            &["status", "--porcelain=v2", "--branch"],
+        )
+        .await?
+    };
     let head = status
         .lines()
         .find_map(|line| line.strip_prefix("# branch.oid "))
@@ -5021,6 +5137,7 @@ pub async fn inspect_workspace(
 
 /// A new branch at `destination`, based on the freshly fetched default branch
 /// of `origin`. Fails if the branch or the folder already exists.
+#[cfg(test)]
 pub(crate) async fn create_worktree(
     machine: &Machine,
     operation: &Operation,
@@ -5028,6 +5145,18 @@ pub(crate) async fn create_worktree(
     destination: &str,
     branch: &str,
     limit: Duration,
+) -> Result<Workspace> {
+    create_worktree_with(machine, operation, cwd, destination, branch, limit, None).await
+}
+
+async fn create_worktree_with(
+    machine: &Machine,
+    operation: &Operation,
+    cwd: &str,
+    destination: &str,
+    branch: &str,
+    limit: Duration,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
 ) -> Result<Workspace> {
     if branch.starts_with('-') || !Path::new(destination).is_absolute() {
         bail!("Use a valid branch name and an absolute worktree destination");
@@ -5091,7 +5220,7 @@ pub(crate) async fn create_worktree(
                 machine.label(destination)
             )
         })?;
-    inspect_workspace(machine, operation, destination).await
+    inspect_workspace_in_mode(machine, operation, destination, check).await
 }
 
 pub async fn gh(operation: &Operation, cwd: &str, args: &[&str]) -> Result<String> {
@@ -5742,8 +5871,10 @@ async fn discover_prs(core: &Core, id: &str) -> Result<Value> {
         );
     }
     let machine = Machine;
+    let check = crate::team_sharing::load_sandboxed_git_check(&state.root, &state.store).await;
     let cwd = thread.cwd;
-    let workspace = inspect_workspace(&machine, &operation, &cwd).await?;
+    let workspace =
+        inspect_workspace_in_mode(&machine, &operation, &cwd, Some((&check, Some(id)))).await?;
     let branch = workspace.branch.context("No branch is checked out")?;
     let output = gh_on(
         &machine,
@@ -5845,7 +5976,7 @@ pub(crate) async fn run_within_env(
 }
 
 /// `run_within_env` with the output exactly as the program wrote it.
-fn run_raw<'a>(
+pub(crate) fn run_raw<'a>(
     operation: &'a Operation,
     limit: Duration,
     program: &'a str,

@@ -52,8 +52,71 @@ pub(crate) const UNRESOLVED_WORK: &str = "SELECT EXISTS(SELECT 1 FROM threads IN
 /// The largest peer event, in bytes.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
+/// Preserved external-team caller identity kept on settled `WorkRequest` rows
+/// after `caller` is rewritten for pre-Team rollback compatibility.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTeamCaller {
+    pub peer_id: String,
+    pub share_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_org: bool,
+}
+
+impl ExternalTeamCaller {
+    pub(crate) fn from_caller(caller: Caller) -> Option<Self> {
+        match caller {
+            Caller::ExternalTeam {
+                peer_id,
+                share_id,
+                request_id,
+                email,
+                company_domain,
+                verified_org,
+            } => Some(Self {
+                peer_id,
+                share_id,
+                request_id,
+                email,
+                company_domain,
+                verified_org,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_caller(self) -> Caller {
+        Caller::ExternalTeam {
+            peer_id: self.peer_id,
+            share_id: self.share_id,
+            request_id: self.request_id,
+            email: self.email,
+            company_domain: self.company_domain,
+            verified_org: self.verified_org,
+        }
+    }
+}
+
+/// Resolved external-team metadata for one `requests` row inspected at the
+/// `Agent::admit_turn` / tool-start choke point.
+pub(crate) struct ExternalTeamRequestMeta {
+    pub id: String,
+    pub caller: ExternalTeamCaller,
+    pub outcome: Option<String>,
+    pub resume: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Caller {
     User,
     Thread {
@@ -66,6 +129,39 @@ pub enum Caller {
     Team {
         conversation: String,
     },
+    /// An external teammate's agent calling via OSS team sharing
+    /// (`crate::team_sharing`). Kept distinct from `Team` so downstream
+    /// `preserve_resume_caller` / `caller_is_human` hooks never collide.
+    ExternalTeam {
+        peer_id: String,
+        share_id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        company_domain: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        verified_org: bool,
+    },
+}
+
+impl Caller {
+    /// Builds a [`Caller::ExternalTeam`] preserving the authenticated caller's
+    /// verified identity claims across queuing, settlement, and resume.
+    pub fn external_team(
+        identity: &crate::team_sharing::ExternalCallerIdentity,
+        share_id: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Self {
+        Self::ExternalTeam {
+            peer_id: identity.peer_id.clone(),
+            share_id: share_id.into(),
+            request_id: request_id.into(),
+            email: identity.email.clone(),
+            company_domain: identity.company_domain.clone(),
+            verified_org: identity.verified_org,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -92,6 +188,20 @@ pub struct WorkRequest {
     /// (`Store::mark_joined`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub joined: bool,
+    /// Preserved identity of a settled [`Caller::ExternalTeam`] request so
+    /// `current_caller`, `resume_caller`, and `human_attention` retain external
+    /// provenance after `caller` is rewritten for pre-Team rollback safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_team_caller: Option<ExternalTeamCaller>,
+}
+
+impl WorkRequest {
+    pub fn effective_caller(&self) -> Caller {
+        match &self.external_team_caller {
+            Some(ext) => ext.clone().into_caller(),
+            None => self.caller.clone(),
+        }
+    }
 }
 
 /// Why one thread may act on another the way the user would: it acts for
@@ -1160,6 +1270,7 @@ impl Store {
                 } else {
                     match caller {
                         Caller::User | Caller::Team { .. } => true,
+                        Caller::ExternalTeam { .. } => false,
                         Caller::Thread { thread } => !self.caller_available(&thread),
                     }
                 }
@@ -1206,7 +1317,7 @@ impl Store {
         )?
         .into_iter()
         .next()
-        .map(|request| Ok(serde_json::from_value::<WorkRequest>(request)?.caller))
+        .map(|request| Ok(serde_json::from_value::<WorkRequest>(request)?.effective_caller()))
         .transpose()
     }
 
@@ -1349,7 +1460,7 @@ impl Store {
                 Caller::Thread { thread } => {
                     !(callee.delegated() && callee.parent.as_deref() == Some(thread.as_str()))
                 }
-                Caller::User | Caller::Team { .. } => {
+                Caller::User | Caller::Team { .. } | Caller::ExternalTeam { .. } => {
                     callee.persistent.is_some()
                         && !callee.delegated()
                         && (callee.delegate || callee.publication.is_some())
@@ -1366,11 +1477,24 @@ impl Store {
             .filter(|request| request.resume && callers.contains(&request.caller))
             .map(|request| request.id.clone())
             .collect();
+        let redundant_outcome = match status {
+            Status::Idle if settlement != Settlement::Retired => "replied",
+            Status::Idle => "retired",
+            Status::Killed => "stopped",
+            _ => "failed",
+        };
+        let mut settled_external_team = false;
         for request in &redundant {
-            self.conn.execute(
-                "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id=?1",
-                [request],
-            )?;
+            if settle_external_team_row_conn(&self.conn, request, redundant_outcome, None, None)?
+                > 0
+            {
+                settled_external_team = true;
+            } else {
+                self.conn.execute(
+                    "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id=?1",
+                    [request],
+                )?;
+            }
         }
         requests.retain(|request| !redundant.contains(&request.id));
         let before = requests.len();
@@ -1382,6 +1506,9 @@ impl Store {
         }
         let held_any = requests.len() < before;
         if requests.is_empty() {
+            if settled_external_team {
+                crate::store::sync_flag_schema_version_conn(&self.conn)?;
+            }
             return Ok(Vec::new());
         }
         let reply = rows(&self.conn, "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')=?2 AND (?2!='assistant' OR trim(coalesce(json_extract(body,'$.text'),''),char(9,10,13,32))!='') AND seq>coalesce((SELECT max(json_extract(body,'$.startedSeq')) FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')='active'),0) ORDER BY seq DESC LIMIT 1", params![id,if status == Status::Idle {"assistant"} else {"error"}])?.pop();
@@ -1419,7 +1546,7 @@ impl Store {
         let deliveries = requests
             .iter()
             .map(|request| match &request.caller {
-                Caller::User | Caller::Team { .. } => None,
+                Caller::User | Caller::Team { .. } | Caller::ExternalTeam { .. } => None,
                 Caller::Thread { thread: recipient } => Some((
                     recipient.clone(),
                     self.thread(recipient)
@@ -1488,10 +1615,21 @@ impl Store {
                     conn.execute("INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'delivery_error',?2,?3)",params![id,error,serde_json::to_string(request)?])?;
                 }
             }
-            conn.execute(
-                "UPDATE requests SET body=json_set(body,'$.state','completed','$.completionGroup',?2,'$.outcome',?3,'$.replyId',?4) WHERE id=?1",
-                params![request.id,completion_group,outcome,reply_id],
-            )?;
+            if matches!(request.caller, Caller::ExternalTeam { .. }) {
+                settle_external_team_row_conn(
+                    conn,
+                    &request.id,
+                    outcome,
+                    Some(&completion_group),
+                    reply_id.as_deref(),
+                )?;
+                settled_external_team = true;
+            } else {
+                conn.execute(
+                    "UPDATE requests SET body=json_set(body,'$.state','completed','$.completionGroup',?2,'$.outcome',?3,'$.replyId',?4) WHERE id=?1",
+                    params![request.id,completion_group,outcome,reply_id],
+                )?;
+            }
         }
         if !failed
             && let Some(first) = requests.first()
@@ -1502,7 +1640,7 @@ impl Store {
                 .iter()
                 .filter_map(|request| match &request.caller {
                     Caller::Thread { thread } => Some(thread.as_str()),
-                    Caller::User | Caller::Team { .. } => None,
+                    Caller::User | Caller::Team { .. } | Caller::ExternalTeam { .. } => None,
                 })
                 .collect();
             let request_ids: Vec<&str> =
@@ -1520,6 +1658,19 @@ impl Store {
             "UPDATE threads SET body=?2 WHERE id=?1",
             params![id, serde_json::to_string(&thread)?],
         )?;
+        if settled_external_team {
+            if matches!(
+                status,
+                Status::Failed | Status::Disconnected | Status::Killed
+            ) {
+                // `Store::event` persists the thread's final `status` /
+                // `interruptedByAll` right after `complete`/`complete_outage`
+                // returns and re-syncs the fence against the committed thread.
+                crate::store::ensure_flag_schema_version_conn(conn, 6)?;
+            } else {
+                crate::store::sync_flag_schema_version_conn(conn)?;
+            }
+        }
         self.settled_outbox
             .as_mut()
             .context("Settling requests inside a transaction `Store::atomically` does not manage")?
@@ -1672,12 +1823,14 @@ impl Store {
             .requests(id, RequestState::Queued)?
             .into_iter()
             .filter_map(|request| match &request.caller {
-                Caller::Thread { thread } => Some((thread.clone(), request)),
+                Caller::Thread { thread } => Some((Some(thread.clone()), request)),
+                Caller::ExternalTeam { .. } => Some((None, request)),
                 Caller::User | Caller::Team { .. } => None,
             })
             .collect::<Vec<_>>();
         let at = self.now()?;
         let tx = self.conn.transaction()?;
+        let mut cleared_external_team = false;
         for (caller, request) in queued {
             if dequeue(&tx, id, &request.id)? == 0 {
                 continue;
@@ -1686,25 +1839,485 @@ impl Store {
                 "{RETIRED_NOTE}: {title} ({id}) retired before starting request {}.",
                 request.id
             );
-            if thread_open(&tx, &caller)? {
-                insert_peer(
-                    &tx,
-                    &self.host,
-                    &caller,
-                    &settlement_event(id, &request.id, PeerKind::Failure, &text, &at),
+            if let Some(caller) = caller {
+                if thread_open(&tx, &caller)? {
+                    insert_peer(
+                        &tx,
+                        &self.host,
+                        &caller,
+                        &settlement_event(id, &request.id, PeerKind::Failure, &text, &at),
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id=?1",
+                    [&request.id],
                 )?;
+            } else {
+                settle_external_team_row_conn(&tx, &request.id, "retired", None, None)?;
+                cleared_external_team = true;
             }
-            tx.execute(
-                "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id=?1",
-                [&request.id],
-            )?;
             tx.execute(
                 "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'request_settled',?2,?3)",
                 params![id, text, json!({"request":request}).to_string()],
             )?;
         }
+        if cleared_external_team {
+            crate::store::sync_flag_schema_version_conn(&tx)?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Explicitly settles a `Caller::ExternalTeam` request into its pre-Team-safe
+    /// completed shape and updates `PRAGMA user_version` atomically.
+    pub fn settle_external_team_request(
+        &mut self,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<bool> {
+        self.atomically("settle_external_team_request", |store| {
+            let changed =
+                settle_external_team_row_conn(&store.conn, request_id, "canceled", None, None)?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            store.conn.execute(
+                "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                params![thread_id, request_id],
+            )?;
+            crate::store::sync_flag_schema_version_conn(&store.conn)?;
+            Ok(true)
+        })
+    }
+
+    /// Looks up external-team caller identity, stored `outcome`, and `resume`
+    /// flag for a specific `(thread_id, request_id)` row (checking both active
+    /// `caller` and post-settlement `externalTeamCaller`). Returns `None` for
+    /// normal human / thread / internal-team requests.
+    pub(crate) fn external_team_caller_for_request(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<Option<ExternalTeamRequestMeta>> {
+        let row: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT body, json_extract(body,'$.outcome') FROM requests WHERE thread_id=?1 AND id=?2",
+                params![thread_id, request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((body, outcome)) = row else {
+            return Ok(None);
+        };
+        let work: WorkRequest = serde_json::from_str(&body)?;
+        let Some(caller) = ExternalTeamCaller::from_caller(work.effective_caller()) else {
+            return Ok(None);
+        };
+        Ok(Some(ExternalTeamRequestMeta {
+            id: request_id.to_owned(),
+            caller,
+            outcome,
+            resume: work.resume,
+        }))
+    }
+
+    /// Returns all currently active (`state = 'active'`) external-team requests
+    /// on `thread_id` in deterministic `rowid ASC` order (uses
+    /// `requests_external_team` partial index).
+    pub(crate) fn active_external_team_requests(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<ExternalTeamRequestMeta>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, body, json_extract(body,'$.outcome') FROM requests
+             WHERE thread_id=?1
+               AND json_extract(body,'$.state')='active'
+               AND json_extract(body,'$.caller.kind')='external_team'
+             ORDER BY rowid ASC",
+        )?;
+        let rows_iter = stmt.query_map([thread_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows_iter {
+            let (id, body, outcome) = row?;
+            let work: WorkRequest = serde_json::from_str(&body)?;
+            if let Some(caller) = ExternalTeamCaller::from_caller(work.effective_caller()) {
+                out.push(ExternalTeamRequestMeta {
+                    id,
+                    caller,
+                    outcome,
+                    resume: work.resume,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the thread's current interrupted/non-quiescent external-team
+    /// request (whose `externalTeamCaller` was preserved on failure/disconnect/
+    /// stop-all and has not finished as `replied`/`retired`), if any.
+    pub(crate) fn interrupted_external_team_request(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<ExternalTeamRequestMeta>> {
+        let row: Option<(String, String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT r.id, r.body, json_extract(r.body,'$.outcome')
+                 FROM requests r
+                 JOIN threads t ON t.id = r.thread_id
+                 WHERE r.thread_id=?1
+                   AND r.id = json_extract(t.body,'$.requestId')
+                   AND json_extract(r.body,'$.externalTeamCaller') IS NOT NULL
+                   AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired')
+                   AND (
+                       COALESCE(json_extract(t.body,'$.status'),'') NOT IN ('idle','killed')
+                       OR COALESCE(json_extract(t.body,'$.interruptedByAll'),0) = 1
+                       OR COALESCE(json_extract(t.body,'$.stoppedByAll'),0) = 1
+                       OR json_extract(t.body,'$.failedOn') IS NOT NULL
+                   )",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((id, body, outcome)) = row else {
+            return Ok(None);
+        };
+        let work: WorkRequest = serde_json::from_str(&body)?;
+        let Some(caller) = ExternalTeamCaller::from_caller(work.effective_caller()) else {
+            return Ok(None);
+        };
+        Ok(Some(ExternalTeamRequestMeta {
+            id,
+            caller,
+            outcome,
+            resume: work.resume,
+        }))
+    }
+
+    /// Returns the carried `Caller::ExternalTeam` for scheduled recovery
+    /// (`Notice::Restart`, `Notice::Interrupted`, persistent timer ticks) from
+    /// either an active external request or an interrupted/non-quiescent current
+    /// external request on `thread_id`.
+    pub(crate) fn carried_external_team_caller(&self, thread_id: &str) -> Result<Option<Caller>> {
+        if let Some(meta) = self
+            .active_external_team_requests(thread_id)?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(meta.caller.into_caller()));
+        }
+        if let Some(meta) = self.interrupted_external_team_request(thread_id)? {
+            return Ok(Some(meta.caller.into_caller()));
+        }
+        Ok(None)
+    }
+
+    /// Returns the set of threads an external-team turn running on `caller` is
+    /// allowed to read in PR 2a: strictly `caller` itself plus locally-owned
+    /// (`self.owns`) non-blocked descendant subthreads whose history has not
+    /// withheld personal memory. Unrelated threads and remote descendants (whose
+    /// authoritative personal-memory consent records live on another host) are
+    /// never included.
+    pub(crate) fn external_team_readable_threads(
+        &self,
+        caller: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert(caller.to_owned());
+        let all = self.threads()?;
+        let mut by_parent: std::collections::HashMap<String, Vec<crate::model::Thread>> =
+            std::collections::HashMap::new();
+        for t in all {
+            if let Some(p) = t.parent.clone() {
+                by_parent.entry(p).or_default().push(t);
+            }
+        }
+        let mut stack = vec![caller.to_owned()];
+        while let Some(parent_id) = stack.pop() {
+            if let Some(children) = by_parent.get(&parent_id) {
+                for child in children {
+                    if !allowed.contains(&child.id)
+                        && self.owns(child)
+                        && !crate::artifact_shares::is_thread_blocked_for_sharing(child)
+                        && !self.memory_withheld(&child.id)?
+                    {
+                        allowed.insert(child.id.clone());
+                        stack.push(child.id.clone());
+                    }
+                }
+            }
+        }
+        Ok(allowed)
+    }
+
+    /// Returns `true` if `thread_id` is currently executing an external-team
+    /// turn — either an unsettled active `Caller::ExternalTeam` request, a
+    /// claimed external request in `queued_messages.state = 'sending'` (so
+    /// prompt link expansion before `modelItem` already enforces external read
+    /// scope), OR a non-peer-only busy thread (`running` / `waiting` /
+    /// `delegating`) whose current `requestId` carries an unfinished/canceled
+    /// `externalTeamCaller` (`outcome NOT IN ('replied', 'retired')`, so a
+    /// later owner peer-only wake after a finished `replied` external turn is
+    /// NEVER misclassified).
+    pub(crate) fn is_running_external_team_turn(&self, thread_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM requests
+                WHERE thread_id=?1
+                  AND json_extract(body,'$.state')='active'
+                  AND json_extract(body,'$.caller.kind')='external_team'
+            ) OR EXISTS(
+                SELECT 1 FROM requests r
+                JOIN queued_messages q ON q.id = r.id AND q.thread_id = r.thread_id
+                WHERE r.thread_id=?1
+                  AND json_extract(q.body,'$.state')='sending'
+                  AND json_extract(r.body,'$.caller.kind')='external_team'
+            ) OR EXISTS(
+                SELECT 1 FROM requests r
+                JOIN threads t ON t.id = r.thread_id
+                WHERE r.thread_id=?1
+                  AND r.id = json_extract(t.body,'$.requestId')
+                  AND json_extract(r.body,'$.externalTeamCaller') IS NOT NULL
+                  AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired')
+                  AND COALESCE(json_extract(t.body,'$.peerOnly'),0) = 0
+                  AND json_extract(t.body,'$.status') IN ('running','waiting','delegating')
+            )",
+            [thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn queued_is_restart_notice(
+        &self,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<bool> {
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT body FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                params![thread_id, request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(body) = body else {
+            return Ok(false);
+        };
+        let msg: crate::queue::QueuedMessage = serde_json::from_str(&body)?;
+        Ok(matches!(
+            msg.message,
+            Some(crate::message::Message::Notice {
+                notice: crate::message::Notice::Restart { .. }
+            })
+        ))
+    }
+
+    pub(crate) fn drop_queued_restart_notice(
+        &mut self,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<()> {
+        self.atomically("drop_queued_restart_notice", |store| {
+            store.conn.execute(
+                "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                params![thread_id, request_id],
+            )?;
+            store.conn.execute(
+                "UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','canceled')
+                 WHERE thread_id=?1 AND id=?2 AND json_extract(body,'$.state')='queued'",
+                params![thread_id, request_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Atomically cancels one external-team request (`request_id`) on
+    /// `thread_id`, removing any queued message, marking `outcome = 'canceled'`,
+    /// clearing thread resumability ONLY if `threads.requestId == request_id`,
+    /// and re-syncing `PRAGMA user_version`.
+    pub(crate) fn cancel_external_team_request_by_id(
+        &mut self,
+        thread_id: &str,
+        request_id: &str,
+    ) -> Result<bool> {
+        self.atomically("cancel_external_team_request_by_id", |store| {
+            store.conn.execute(
+                "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                params![thread_id, request_id],
+            )?;
+            let settled =
+                settle_external_team_row_conn(&store.conn, request_id, "canceled", None, None)?;
+            let invalidated = if settled == 0 {
+                store.conn.execute(
+                    "UPDATE requests
+                     SET body = json_set(body, '$.outcome', 'canceled')
+                     WHERE thread_id = ?1 AND id = ?2
+                       AND json_extract(body, '$.externalTeamCaller') IS NOT NULL
+                       AND COALESCE(json_extract(body, '$.outcome'), '') NOT IN ('canceled', 'replied', 'retired')",
+                    params![thread_id, request_id],
+                )?
+            } else {
+                0
+            };
+            let ids = [request_id.to_owned()];
+            let cleared =
+                clear_interrupted_thread_resumability_conn(&store.conn, thread_id, &ids)?;
+            if settled > 0 || invalidated > 0 || cleared > 0 {
+                crate::store::sync_flag_schema_version_conn(&store.conn)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    /// Cancels all unsettled AND resumable interrupted `Caller::ExternalTeam`
+    /// requests on `thread_id`, clearing thread resumability ONLY if the
+    /// thread's own current `requestId` is among the canceled requests.
+    pub fn cancel_external_team_requests_for_thread(&mut self, thread_id: &str) -> Result<usize> {
+        self.atomically("cancel_external_team_requests_for_thread", |store| {
+            let ids: Vec<String> = store
+                .conn
+                .prepare(
+                    "SELECT id FROM requests WHERE thread_id=?1 AND json_extract(body,'$.caller.kind')='external_team'",
+                )?
+                .query_map([thread_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut canceled_ids: Vec<String> = Vec::with_capacity(ids.len());
+            for rid in &ids {
+                store.conn.execute(
+                    "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                    params![thread_id, rid],
+                )?;
+                settle_external_team_row_conn(&store.conn, rid, "canceled", None, None)?;
+                canceled_ids.push(rid.clone());
+            }
+            let settled_ids: Vec<String> = store
+                .conn
+                .prepare(
+                    "SELECT id FROM requests
+                     WHERE thread_id = ?1
+                       AND json_extract(body, '$.externalTeamCaller') IS NOT NULL
+                       AND COALESCE(json_extract(body, '$.outcome'), '') NOT IN ('canceled', 'replied', 'retired')",
+                )?
+                .query_map([thread_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let invalidated = store.conn.execute(
+                "UPDATE requests
+                 SET body = json_set(body, '$.outcome', 'canceled')
+                 WHERE thread_id = ?1
+                   AND json_extract(body, '$.externalTeamCaller') IS NOT NULL
+                   AND COALESCE(json_extract(body, '$.outcome'), '') NOT IN ('canceled', 'replied', 'retired')",
+                [thread_id],
+            )?;
+            canceled_ids.extend(settled_ids);
+            if !canceled_ids.is_empty() {
+                clear_interrupted_thread_resumability_conn(&store.conn, thread_id, &canceled_ids)?;
+                crate::store::sync_flag_schema_version_conn(&store.conn)?;
+            }
+            Ok(ids.len() + invalidated)
+        })
+    }
+
+    /// Cancels all unsettled AND resumable interrupted `Caller::ExternalTeam`
+    /// requests bound to `share_id`, clearing thread resumability ONLY on
+    /// threads whose current `requestId` matches one of the canceled requests.
+    pub fn cancel_external_team_requests_for_share(&mut self, share_id: &str) -> Result<usize> {
+        self.atomically("cancel_external_team_requests_for_share", |store| {
+            let pairs: Vec<(String, String)> = store
+                .conn
+                .prepare(
+                    "SELECT thread_id, id FROM requests
+                     WHERE json_extract(body,'$.caller.kind')='external_team'
+                       AND json_extract(body,'$.caller.shareId')=?1",
+                )?
+                .query_map([share_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut canceled_by_thread: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (tid, rid) in &pairs {
+                store.conn.execute(
+                    "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                    params![tid, rid],
+                )?;
+                settle_external_team_row_conn(&store.conn, rid, "canceled", None, None)?;
+                canceled_by_thread
+                    .entry(tid.clone())
+                    .or_default()
+                    .push(rid.clone());
+            }
+            let settled_pairs: Vec<(String, String)> = store
+                .conn
+                .prepare(
+                    "SELECT thread_id, id FROM requests
+                     WHERE json_extract(body, '$.externalTeamCaller.shareId') = ?1
+                       AND COALESCE(json_extract(body, '$.outcome'), '') NOT IN ('canceled', 'replied', 'retired')",
+                )?
+                .query_map([share_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let invalidated = store.conn.execute(
+                "UPDATE requests
+                 SET body = json_set(body, '$.outcome', 'canceled')
+                 WHERE json_extract(body, '$.externalTeamCaller.shareId') = ?1
+                   AND COALESCE(json_extract(body, '$.outcome'), '') NOT IN ('canceled', 'replied', 'retired')",
+                [share_id],
+            )?;
+            for (tid, rid) in settled_pairs {
+                canceled_by_thread.entry(tid).or_default().push(rid);
+            }
+            if !canceled_by_thread.is_empty() {
+                for (tid, rids) in &canceled_by_thread {
+                    clear_interrupted_thread_resumability_conn(&store.conn, tid, rids)?;
+                }
+                crate::store::sync_flag_schema_version_conn(&store.conn)?;
+            }
+            Ok(pairs.len() + invalidated)
+        })
+    }
+
+    pub(crate) fn current_request_is_canceled_external_team(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM requests
+                WHERE thread_id=?1
+                  AND id=(SELECT json_extract(body,'$.requestId') FROM threads WHERE id=?1)
+                  AND json_extract(body,'$.externalTeamCaller') IS NOT NULL
+                  AND json_extract(body,'$.outcome')='canceled'
+            )",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn has_external_team_requests(&self, thread_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM requests
+                WHERE thread_id=?1 AND json_extract(body,'$.caller.kind')='external_team'
+            ) OR EXISTS(
+                SELECT 1 FROM requests r
+                JOIN threads t ON t.id = r.thread_id
+                WHERE r.thread_id=?1
+                  AND json_extract(r.body,'$.externalTeamCaller') IS NOT NULL
+                  AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired')
+                  AND r.id = json_extract(t.body,'$.requestId')
+                  AND (
+                      COALESCE(json_extract(t.body,'$.status'),'') NOT IN ('idle','killed')
+                      OR COALESCE(json_extract(t.body,'$.interruptedByAll'),0) = 1
+                      OR COALESCE(json_extract(t.body,'$.stoppedByAll'),0) = 1
+                      OR json_extract(t.body,'$.failedOn') IS NOT NULL
+                  )
+            )",
+            [thread_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Cancels `id`'s outstanding requests to other threads because `id` is
@@ -2430,7 +3043,7 @@ impl Store {
             .into_iter()
             .filter_map(|request| match request.caller {
                 Caller::Thread { thread } => Some(thread),
-                Caller::User | Caller::Team { .. } => None,
+                Caller::User | Caller::Team { .. } | Caller::ExternalTeam { .. } => None,
             })
             .filter(|caller| caller != id)
             .collect();
@@ -2722,6 +3335,107 @@ impl Store {
         }
         Ok(thread)
     }
+}
+
+/// Marks a non-quiescent interrupted thread (`disconnected`, `failed`, or
+/// Stop-All `interruptedByAll`/`stoppedByAll`) quiescent and non-resumable on
+/// both current and pre-Team binaries (`status = 'idle'`, `stoppedByUser = true`,
+/// `interruptedByAll = false`, `stoppedByAll = false`, removing `failedOn`),
+/// ONLY when the thread's own current `requestId` matches one of
+/// `canceled_request_ids` (never disrupting unrelated local turns).
+pub(crate) fn clear_interrupted_thread_resumability_conn(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    canceled_request_ids: &[String],
+) -> Result<usize> {
+    let mut updated = 0usize;
+    for rid in canceled_request_ids {
+        updated += conn.execute(
+            "UPDATE threads
+             SET body = json_remove(
+                 json_set(
+                     body,
+                     '$.status', 'idle',
+                     '$.stoppedByUser', json('true'),
+                     '$.interruptedByAll', json('false'),
+                     '$.stoppedByAll', json('false'),
+                     '$.queuePaused', CASE
+                         WHEN json_extract(body, '$.persistent') IS NOT NULL
+                           OR COALESCE(json_extract(body, '$.queuePaused'), 0) = 1
+                         THEN json('true')
+                         ELSE json('false')
+                     END
+                 ),
+                 '$.failedOn',
+                 '$.sleep',
+                 '$.persistent.retryAfter'
+             )
+             WHERE id = ?1
+               AND json_extract(body, '$.requestId') = ?2
+               AND (
+                   json_extract(body, '$.status') IN ('disconnected', 'failed')
+                   OR COALESCE(json_extract(body, '$.interruptedByAll'), 0) = 1
+                   OR COALESCE(json_extract(body, '$.stoppedByAll'), 0) = 1
+                   OR json_extract(body, '$.failedOn') IS NOT NULL
+                   OR (
+                       json_extract(body, '$.persistent') IS NOT NULL
+                       AND json_extract(body, '$.sleep') IS NOT NULL
+                   )
+               )",
+            params![thread_id, rid],
+        )?;
+        // Also pause a currently-running persistent thread whose external
+        // request was canceled mid-turn (without forcing its status to idle),
+        // so its eventual `Status::Idle` event does NOT arm a `Caller::User`
+        // recovery tick over the revoked external conversation.
+        updated += conn.execute(
+            "UPDATE threads
+             SET body = json_remove(
+                 json_set(body, '$.queuePaused', json('true')),
+                 '$.sleep',
+                 '$.persistent.retryAfter'
+             )
+             WHERE id = ?1
+               AND json_extract(body, '$.requestId') = ?2
+               AND json_extract(body, '$.persistent') IS NOT NULL
+               AND json_extract(body, '$.status') IN ('running', 'waiting', 'delegating')",
+            params![thread_id, rid],
+        )?;
+    }
+    Ok(updated)
+}
+
+/// Rewrites a settled `Caller::ExternalTeam` row in `requests` to a pre-Team
+/// compatible completed shape (`caller: {kind: "thread", thread: ""}`) while
+/// preserving its external identity in `externalTeamCaller` so resumes and
+/// idle-attention checks keep external provenance without holding `user_version=6`.
+pub(crate) fn settle_external_team_row_conn(
+    conn: &rusqlite::Connection,
+    request_id: &str,
+    outcome: &str,
+    completion_group: Option<&str>,
+    reply_id: Option<&str>,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE requests SET body=json_set(
+            body,
+            '$.state', 'completed',
+            '$.outcome', ?2,
+            '$.completionGroup', ?3,
+            '$.replyId', ?4,
+            '$.externalTeamCaller', json_object(
+                'peerId', json_extract(body,'$.caller.peerId'),
+                'shareId', json_extract(body,'$.caller.shareId'),
+                'requestId', json_extract(body,'$.caller.requestId'),
+                'email', json_extract(body,'$.caller.email'),
+                'companyDomain', json_extract(body,'$.caller.companyDomain'),
+                'verifiedOrg', CASE WHEN json_extract(body,'$.caller.verifiedOrg')=1 THEN json('true') ELSE json('false') END
+            ),
+            '$.caller', json_object('kind', 'thread', 'thread', '')
+         )
+         WHERE id=?1 AND json_extract(body,'$.caller.kind')='external_team'",
+        params![request_id, outcome, completion_group, reply_id],
+    )?)
 }
 
 /// Fails when `thread` acts for the user: it stays pinned in the active

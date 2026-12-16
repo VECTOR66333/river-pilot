@@ -1,27 +1,20 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { isPicture, isVideo, pathReference } from './attachmentPreviews';
+import { isVideo, pathReference } from './attachmentPreviews';
 import { FileHost } from './hooks';
-import { ImagePreview } from './ImagePreview';
 import type { Attachment, Item } from './types';
 import { VideoPreview } from './VideoPreview';
 
-/** The most pictures one run of work shows; the rest are its earlier ones. */
+/** The most videos one run of work shows; the rest are its earlier ones. */
 export const TURN_IMAGES_SHOWN = 8;
 
-/**
- * The pictures a run of work produced, each once, in the order they came: every picture a
- * tool call keeps as its attachment. That is what `view_image` showed the model and what a
- * shell command made while it ran (`made_images.rs` in core), so a folder the agent only
- * listed shows nothing.
- */
+/** Only videos appear below folded work, even for older calls with saved pictures. */
 export function turnImages(items: readonly Item[]): Attachment[] {
   const seen = new Set<string>();
   const images: Attachment[] = [];
   for (const item of items) {
     if (item.kind !== 'tool') continue;
     for (const attachment of item.attachments ?? []) {
-      const supported = isPicture(attachment.mediaType) || isVideo(attachment.mediaType);
-      if (!supported || seen.has(attachment.path)) continue;
+      if (!isVideo(attachment.mediaType) || seen.has(attachment.path)) continue;
       seen.add(attachment.path);
       images.push(attachment);
     }
@@ -29,11 +22,6 @@ export function turnImages(items: readonly Item[]): Attachment[] {
   return images;
 }
 
-/**
- * The pictures of a run of work as thumbnails under it, shown while the run stays folded, so
- * the user sees what the agent made as it works. Each enlarges like any image in the thread,
- * and paging in its lightbox stays within the run. Only the latest `TURN_IMAGES_SHOWN` show.
- */
 export function TurnImages({ items }: { items: readonly Item[] }) {
   const host = useContext(FileHost);
   const images = turnImages(items);
@@ -44,32 +32,22 @@ export function TurnImages({ items }: { items: readonly Item[] }) {
     <div
       className="message-attachments turn-images"
       data-image-gallery=""
-      aria-label="Pictures from this work"
+      aria-label="Videos from this work"
     >
       {shown.map((image) => (
         <WhenNear key={image.path}>
-          {isVideo(image.mediaType) ? (
-            <VideoPreview
-              src={pathReference(image.path)}
-              alt={image.name}
-              name={image.name}
-              host={host}
-              variant="attachment"
-            />
-          ) : (
-            <ImagePreview
-              src={pathReference(image.path)}
-              alt={image.name}
-              name={image.name}
-              host={host}
-              variant="attachment"
-            />
-          )}
+          <VideoPreview
+            src={pathReference(image.path)}
+            alt={image.name}
+            name={image.name}
+            host={host}
+            variant="attachment"
+          />
         </WhenNear>
       ))}
       {earlier > 0 && (
         <span className="turn-images-earlier muted">
-          {earlier} earlier {earlier === 1 ? 'picture' : 'pictures'} in this work
+          {earlier} earlier {earlier === 1 ? 'video' : 'videos'} in this work
         </span>
       )}
     </div>
@@ -90,7 +68,7 @@ function observe(element: Element, near: () => void): () => void {
         observer?.unobserve(record.target);
       }
     },
-    // A screen ahead, so a picture is read before it scrolls into view.
+    // A screen ahead, so a video is read before it scrolls into view.
     { rootMargin: '100% 0px' },
   );
   waiting.set(element, near);
@@ -102,7 +80,7 @@ function observe(element: Element, near: () => void): () => void {
 }
 
 /**
- * Renders `children` once its place comes near the viewport, and from then on: a picture far
+ * Renders `children` once its place comes near the viewport, and from then on: a video far
  * up a long history is never read or decoded until it is scrolled to. Where the window cannot
  * tell, it renders at once.
  */

@@ -209,7 +209,7 @@ impl Store {
             .into_iter()
             .filter_map(|request| match request.caller {
                 Caller::Thread { thread } => Some(thread),
-                Caller::User | Caller::Team { .. } => None,
+                Caller::User | Caller::Team { .. } | Caller::ExternalTeam { .. } => None,
             })
             .collect();
         callers.sort();

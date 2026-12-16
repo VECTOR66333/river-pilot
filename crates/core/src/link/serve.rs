@@ -411,10 +411,23 @@ pub(crate) fn allow_platform_frame(shared_daemon: bool, line: &str) -> bool {
         && !line.starts_with(r#"{"platform":"open_url""#)
 }
 
-/// Suppresses `river-pilot-shares-changed` broadcast events on shared daemons
-/// and `shared_client` sessions (which cannot use artifact sharing).
+/// Suppresses `river-pilot-shares-changed` and `river-pilot-team-shares-changed`
+/// broadcast events on shared daemons and `shared_client` sessions.
 pub(crate) fn allow_share_event(shared: bool, line: &str) -> bool {
-    !shared || !line.starts_with(r#"{"event":"river-pilot-shares-changed""#)
+    !shared
+        || (!line.starts_with(r#"{"event":"river-pilot-shares-changed""#)
+            && !line.starts_with(r#"{"event":"river-pilot-team-shares-changed""#))
+}
+
+/// Withholds `TEAM_SHARING` from `Hello.capabilities` for `shared-daemon.toml`
+/// daemons and `shared_client` sessions.
+pub(crate) fn filter_hello_capabilities(mut hello: Hello, shared_client: bool) -> Hello {
+    if shared_client || hello.shared {
+        hello
+            .capabilities
+            .retain(|cap| cap != super::wire::TEAM_SHARING);
+    }
+    hello
 }
 
 /// Only the frame's own `from` says where it came from; a payload with a
@@ -1424,6 +1437,7 @@ where
     let closed = inbound.closed();
     tokio::pin!(closed);
     let (out, mut outgoing) = mpsc::unbounded_channel::<Arc<str>>();
+    let hello = filter_hello_capabilities(hello, inbound.shared_client);
     // Queue Hello before exposing `out` to peer calls so the peer establishes our
     // host identity (`daemon_host()`) before answering any reconnect calls.
     let _ = out.send(encode(&Line::<ControlMsg>::Hello(hello)).into());
@@ -1630,6 +1644,7 @@ where
     let labels = reply_labels.clone();
     let mut direct_frames = inbound.direct_frames.lock().take();
     let fallback_prefix = inbound.fallback_event_prefix;
+    let hello = filter_hello_capabilities(hello, inbound.shared_client);
     let hello_line = encode(&Line::<DataMsg>::Hello(hello));
     let writing = tokio::spawn(async move {
         writer.write_all(hello_line.as_bytes()).await?;

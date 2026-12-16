@@ -583,6 +583,10 @@ pub struct Preset {
     /// a sign-in preset's service (`crate::provider_billing`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<Billing>,
+    /// Hosted team directory endpoints exposed by a sign-in preset's service
+    /// (`crate::team_sharing`). Explicit opt-in via `team-sharing.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<PresetTeam>,
     /// Its providers send `prompt_cache_key` on Chat Completions
     /// (`Dialect::chat_cache_key`), for a service that keeps a conversation
     /// on the replica holding its prompt cache by that field. Here rather
@@ -688,6 +692,20 @@ pub struct Billing {
     /// Optional product key within `effective_plans` (e.g. `"river_pilot"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub product: String,
+}
+
+/// Hosted team directory endpoint exposed by a sign-in preset's service
+/// (`crate::team_sharing`). Opt-in only; never contacted until enabled.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PresetTeam {
+    pub base_url: String,
+}
+
+impl PresetTeam {
+    pub fn normalized_base_url(&self) -> &str {
+        self.base_url.trim_end_matches('/')
+    }
 }
 
 /// Checks that `icon` is the `d` of one SVG path on the 24×24 grid an icon
@@ -978,6 +996,13 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
                 "presets/{file}.toml: billing.product must be lowercase ASCII letters, digits, '_' or '-'"
             );
         }
+    }
+    if let Some(team) = &preset.team {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] exposes a team directory"
+        );
+        validate_https_urls(file, &[("team.baseUrl", team.base_url.as_str(), true)])?;
     }
     for provider in &mut preset.providers {
         provider.preset = preset.id.clone();

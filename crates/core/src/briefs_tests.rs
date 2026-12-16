@@ -2309,3 +2309,510 @@ async fn concurrent_read_brief_does_not_deadlock_the_reader_pool() -> Result<()>
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[test]
+fn update_brief_supports_atomic_partial_edits() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let owner = thread(&mut store, "Author")?;
+    let created = store.create_brief(
+        &owner,
+        json!({
+            "title": "Latency report",
+            "summary": "Initial numbers",
+            "text": "# Latency\n\n- p50: 12 ms\n- p99: 48 ms\n\nNote: beta build.\nRepeat: beta build.\nUnique marker: SENTINEL_BODY_TEXT"
+        }),
+    )?;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["revision"], 1);
+
+    // 1. Single edit.
+    let rev2 = store.update_brief(
+        &owner,
+        json!({
+            "id": id,
+            "revision": 1,
+            "edits": [{"old_string": "- p50: 12 ms", "new_string": "- p50: 9 ms"}],
+        }),
+    )?;
+    assert_eq!(rev2["revision"], 2);
+    assert!(rev2["text"].as_str().unwrap().contains("- p50: 9 ms"));
+    assert!(rev2["text"].as_str().unwrap().contains("- p99: 48 ms"));
+
+    // 2. Multiple ordered edits (second edit builds on the first) + replace_all + summary update.
+    let rev3 = store.update_brief(
+        &owner,
+        json!({
+            "id": id,
+            "revision": 2,
+            "summary": "After tuning",
+            "edits": [
+                {"old_string": "- p99: 48 ms", "new_string": "- p99: 31 ms\n- max: 60 ms"},
+                {"old_string": "- max: 60 ms", "new_string": "- max: 55 ms"},
+                {"old_string": "beta build", "new_string": "release build", "replace_all": true},
+            ],
+        }),
+    )?;
+    assert_eq!(rev3["revision"], 3);
+    assert_eq!(rev3["summary"], "After tuning");
+    let body3 = rev3["text"].as_str().unwrap();
+    assert!(body3.contains("- p99: 31 ms\n- max: 55 ms"), "{body3}");
+    assert!(!body3.contains("beta build"), "{body3}");
+    assert_eq!(body3.matches("release build").count(), 2, "{body3}");
+
+    // 3. Not-found on edit 2 of 2 fails atomically (neither edit 1 nor title applies,
+    // and the error names the failing edit without dumping the brief body).
+    let missing = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 3,
+                "title": "Must not apply",
+                "edits": [
+                    {"old_string": "- p50: 9 ms", "new_string": "- p50: 1 ms"},
+                    {"old_string": "nonexistent line", "new_string": "x"},
+                ],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("edit 2 of 2"), "{missing}");
+    assert!(missing.contains("not found"), "{missing}");
+    assert!(
+        !missing.contains("SENTINEL_BODY_TEXT"),
+        "error must not dump brief body: {missing}"
+    );
+    let unchanged = store.plan(&id)?;
+    assert_eq!(unchanged["revision"], 3);
+    assert_eq!(unchanged["title"], "Latency report");
+    assert!(unchanged["text"].as_str().unwrap().contains("- p50: 9 ms"));
+
+    // 4. Ambiguous match (multiple occurrences without replace_all) fails atomically.
+    let ambiguous = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 3,
+                "edits": [
+                    {"old_string": "- p50: 9 ms", "new_string": "- p50: 2 ms"},
+                    {"old_string": "release build", "new_string": "ga build"},
+                ],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(ambiguous.contains("edit 2 of 2"), "{ambiguous}");
+    assert!(ambiguous.contains("matches 2 times"), "{ambiguous}");
+    assert!(ambiguous.contains("replace_all"), "{ambiguous}");
+    assert!(
+        !ambiguous.contains("SENTINEL_BODY_TEXT"),
+        "error must not dump brief body: {ambiguous}"
+    );
+    assert_eq!(store.plan(&id)?["revision"], 3);
+    assert!(
+        store.plan(&id)?["text"]
+            .as_str()
+            .unwrap()
+            .contains("- p50: 9 ms")
+    );
+
+    // 5. Mixing `text` and `edits` is rejected without mutating the brief.
+    let mixed = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 3,
+                "text": "full replacement",
+                "edits": [{"old_string": "- p50: 9 ms", "new_string": "- p50: 3 ms"}],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mixed.contains("both text and edits"),
+        "expected mutual-exclusion error: {mixed}"
+    );
+    assert_eq!(store.plan(&id)?["revision"], 3);
+
+    // 6. Empty `edits`, empty `old_string`, and unknown fields inside an edit are rejected.
+    let empty_edits = store
+        .update_brief(&owner, json!({"id": id, "revision": 3, "edits": []}))
+        .unwrap_err()
+        .to_string();
+    assert!(empty_edits.contains("not be empty"), "{empty_edits}");
+
+    let empty_old = store
+        .update_brief(
+            &owner,
+            json!({"id": id, "revision": 3, "edits": [{"old_string": "", "new_string": "x"}]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(empty_old.contains("edit 1 of 1"), "{empty_old}");
+    assert!(empty_old.contains("not be empty"), "{empty_old}");
+
+    let unknown_field = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 3,
+                "edits": [{"old_string": "release build", "new_string": "ga", "replaceAll": true}],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(unknown_field.contains("edit 1 of 1"), "{unknown_field}");
+    assert!(unknown_field.contains("replaceAll"), "{unknown_field}");
+
+    let malformed_second = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 3,
+                "edits": [
+                    {"old_string": "- p50: 9 ms", "new_string": "- p50: 1 ms"},
+                    {"old_string": "release build"},
+                ],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        malformed_second.contains("edit 2 of 2"),
+        "{malformed_second}"
+    );
+    assert!(
+        malformed_second.contains("new_string"),
+        "{malformed_second}"
+    );
+    assert!(
+        !malformed_second.contains("SENTINEL_BODY_TEXT"),
+        "error must not dump brief body: {malformed_second}"
+    );
+    assert_eq!(store.plan(&id)?["revision"], 3);
+
+    // 6b. Exceeding the 2 MiB artifact limit on an edit names the failing edit and leaves the brief unchanged.
+    let oversized = "x".repeat(2 * 1024 * 1024 + 1);
+    let too_big = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 3,
+                "edits": [{"old_string": "- p50: 9 ms", "new_string": oversized}],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(too_big.contains("edit 1 of 1"), "{too_big}");
+    assert!(too_big.contains("2 MiB"), "{too_big}");
+    assert!(
+        !too_big.contains("SENTINEL_BODY_TEXT"),
+        "error must not dump brief body: {too_big}"
+    );
+    assert_eq!(store.plan(&id)?["revision"], 3);
+    assert!(
+        store.plan(&id)?["text"]
+            .as_str()
+            .unwrap()
+            .contains("- p50: 9 ms")
+    );
+
+    // 7. Stale revision is rejected before applying edits (even if old_string wouldn't match).
+    let stale = store
+        .update_brief(
+            &owner,
+            json!({
+                "id": id,
+                "revision": 2,
+                "edits": [{"old_string": "nonexistent", "new_string": "x"}],
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("changed since"), "{stale}");
+    assert_eq!(store.plan(&id)?["revision"], 3);
+    assert_eq!(store.revisions(&owner, &id)?.len(), 3);
+
+    // 8. Successive high-match-count replace_all edits (both adjacent and non-adjacent)
+    // complete in linear time without quadratic span remapping.
+    let contiguous = store.create_brief(
+        &owner,
+        json!({"title": "Dense", "summary": "High match count", "text": "a".repeat(100_000)}),
+    )?;
+    let contiguous_id = contiguous["id"].as_str().unwrap().to_owned();
+    let started = std::time::Instant::now();
+    let contiguous_rev2 = store.update_brief(
+        &owner,
+        json!({
+            "id": contiguous_id,
+            "revision": 1,
+            "edits": [
+                {"old_string": "a", "new_string": "bb", "replace_all": true},
+                {"old_string": "bb", "new_string": "c", "replace_all": true},
+            ],
+        }),
+    )?;
+    assert_eq!(contiguous_rev2["revision"], 2);
+    assert_eq!(
+        contiguous_rev2["text"].as_str().unwrap(),
+        "c".repeat(100_000)
+    );
+
+    let spaced = store.create_brief(
+        &owner,
+        json!({"title": "Spaced", "summary": "Non-adjacent matches", "text": "a ".repeat(50_000)}),
+    )?;
+    let spaced_id = spaced["id"].as_str().unwrap().to_owned();
+    let spaced_rev2 = store.update_brief(
+        &owner,
+        json!({
+            "id": spaced_id,
+            "revision": 1,
+            "edits": [
+                {"old_string": "a", "new_string": "bb", "replace_all": true},
+                {"old_string": "bb", "new_string": "c", "replace_all": true},
+            ],
+        }),
+    )?;
+    assert_eq!(spaced_rev2["revision"], 2);
+    assert_eq!(spaced_rev2["text"].as_str().unwrap(), "c ".repeat(50_000));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "high-match-count replace_all edits took too long: {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_brief_partial_edits_work_on_html_briefs_and_live_refresh() -> Result<()> {
+    struct RecordingEvents(parking_lot::Mutex<Vec<(String, Value)>>);
+    impl Events for RecordingEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let events = Arc::new(RecordingEvents(parking_lot::Mutex::new(Vec::new())));
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, events.clone(), Arc::new(NoopPlatform));
+    let owner = {
+        let mut store = core.state.store.lock();
+        let id = thread(&mut store, "HTML Writer")?;
+        let mut row = store.thread(&id)?;
+        row.active_turn = true;
+        store.save_thread(&row)?;
+        id
+    };
+
+    let initial_html = concat!(
+        "<!DOCTYPE html><html lang=\"en\"><head><style>body{margin:0}</style></head>",
+        "<body><h1>Throughput</h1><p>Current: 120 tok/s</p>",
+        "<p>Target: 200 tok/s</p><p>Status: amber</p><p>Owner: amber</p>",
+        "<!-- HTML_SENTINEL --></body></html>"
+    );
+    let created = execute(
+        &core,
+        &owner,
+        "create_brief",
+        json!({"title": "Perf", "summary": "Baseline", "text": initial_html}),
+        true,
+    )
+    .await?;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["revision"], 1);
+    events.0.lock().clear();
+
+    // Agent edits the HTML source directly; Markdown fallback is re-derived, agent reply
+    // strips `text`/`html` and returns revision 2, and `river-pilot-changed` fires.
+    let updated = execute(
+        &core,
+        &owner,
+        "update_brief",
+        json!({
+            "id": id,
+            "revision": 1,
+            "edits": [
+                {"old_string": "<p>Current: 120 tok/s</p>", "new_string": "<p>Current: 185 tok/s</p>"},
+                {"old_string": "amber", "new_string": "green", "replace_all": true},
+            ],
+        }),
+        true,
+    )
+    .await?;
+    assert_eq!(updated["revision"], 2);
+    assert!(updated.get("text").is_none());
+    assert!(updated.get("html").is_none());
+    assert!(
+        events
+            .0
+            .lock()
+            .iter()
+            .any(|(name, payload)| name == "river-pilot-changed" && payload == &json!(owner)),
+        "expected river-pilot-changed so Briefs pane refreshes live"
+    );
+
+    let stored = core.state.store.lock().plan(&id)?;
+    let stored_html = stored["html"].as_str().unwrap();
+    let stored_md = stored["text"].as_str().unwrap();
+    assert!(
+        stored_html.contains("<p>Current: 185 tok/s</p>"),
+        "{stored_html}"
+    );
+    assert!(
+        stored_html.contains("<p>Status: green</p>"),
+        "{stored_html}"
+    );
+    assert!(stored_html.contains("<p>Owner: green</p>"), "{stored_html}");
+    assert!(stored_md.contains("Current: 185 tok/s"), "{stored_md}");
+    assert!(stored_md.contains("Status: green"), "{stored_md}");
+    assert!(!stored_md.contains("120 tok/s"), "{stored_md}");
+
+    // Matching only against the derived Markdown fallback fails with an actionable hint
+    // without dumping the HTML body or mutating the brief.
+    let fallback_err = execute(
+        &core,
+        &owner,
+        "update_brief",
+        json!({
+            "id": id,
+            "revision": 2,
+            "edits": [{"old_string": "# Throughput", "new_string": "# New"}],
+        }),
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(fallback_err.contains("edit 1 of 1"), "{fallback_err}");
+    assert!(fallback_err.contains("brief HTML"), "{fallback_err}");
+    assert!(fallback_err.contains("html field"), "{fallback_err}");
+    assert!(
+        !fallback_err.contains("HTML_SENTINEL"),
+        "error must not dump brief HTML: {fallback_err}"
+    );
+    assert_eq!(core.state.store.lock().plan(&id)?["revision"], 2);
+
+    // Partial edits cannot accidentally strip the HTML document root and corrupt the brief
+    // into raw HTML stored as Markdown.
+    let stripped_root = execute(
+        &core,
+        &owner,
+        "update_brief",
+        json!({
+            "id": id,
+            "revision": 2,
+            "edits": [{"old_string": "<!DOCTYPE html><html lang=\"en\"><head><style>body{margin:0}</style></head><body>", "new_string": "<div>"}],
+        }),
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        stripped_root.contains("HTML document root"),
+        "{stripped_root}"
+    );
+    let still_html = core.state.store.lock().plan(&id)?;
+    assert_eq!(still_html["revision"], 2);
+    assert_eq!(still_html["html"], stored_html);
+
+    // Combined HTML + derived Markdown fallback exceeding 2 MiB (even when HTML alone is
+    // under 2 MiB) reports the failing edit index and leaves the brief unchanged.
+    let combined_overflow = format!("<p>{}</p>", "a".repeat(1_100_000));
+    let combined_err = execute(
+        &core,
+        &owner,
+        "update_brief",
+        json!({
+            "id": id,
+            "revision": 2,
+            "edits": [
+                {"old_string": "<p>Target: 200 tok/s</p>", "new_string": "<p>Target: 250 tok/s</p>"},
+                {"old_string": "<p>Owner: green</p>", "new_string": combined_overflow},
+            ],
+        }),
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(combined_err.contains("edit 2 of 2"), "{combined_err}");
+    assert!(combined_err.contains("2 MiB"), "{combined_err}");
+    assert!(
+        !combined_err.contains("HTML_SENTINEL"),
+        "error must not dump brief HTML: {combined_err}"
+    );
+    let after_overflow = core.state.store.lock().plan(&id)?;
+    assert_eq!(after_overflow["revision"], 2);
+    assert_eq!(after_overflow["html"], stored_html);
+
+    // Unresolved rollback recovery (`recoveredHtml` present, no `html`) refuses partial edits
+    // so they cannot silently convert the brief to Markdown and drop recovery.
+    let edited_fallback = "# Throughput\n\nCurrent: 185 tok/s (rollback edit)";
+    let rollback_row = json!({
+        "id": id,
+        "threadId": owner,
+        "kind": "brief",
+        "title": "Perf",
+        "text": edited_fallback,
+        "summary": "Baseline",
+        "todos": [],
+        "revision": 3,
+        "at": "2026-12-06T03:05:00Z",
+        "unread": false,
+        "archived": false,
+    });
+    {
+        let store = core.state.store.lock();
+        store.conn.execute(
+            "UPDATE artifacts SET body=?2 WHERE id=?1",
+            rusqlite::params![id, rollback_row.to_string()],
+        )?;
+        store.conn.execute(
+            "INSERT INTO artifact_revisions VALUES(?1, 3, ?2)",
+            rusqlite::params![id, rollback_row.to_string()],
+        )?;
+    }
+    let recovery_err = execute(
+        &core,
+        &owner,
+        "update_brief",
+        json!({
+            "id": id,
+            "revision": 3,
+            "edits": [{"old_string": "rollback edit", "new_string": "typo fix"}],
+        }),
+        true,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(recovery_err.contains("recovered HTML"), "{recovery_err}");
+    let preserved = core.state.store.lock().plan(&id)?;
+    assert_eq!(preserved["revision"], 3);
+    assert_eq!(preserved["text"], edited_fallback);
+    assert_eq!(preserved["recoveredHtml"], stored_html);
+    assert!(preserved.get("format").is_none());
+
+    core.state.agent.shutdown();
+    Ok(())
+}

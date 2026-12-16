@@ -547,8 +547,15 @@ impl Store {
         #[cfg(test)]
         run_test_records_mid_tx_hook();
         let scoped = !caller.is_empty() || restricted_remote;
+        let readable_set = if !caller.is_empty() {
+            crate::modules::readable_threads(self, caller)?
+        } else {
+            None
+        };
         let can_read = |target: &str| -> bool {
-            if !caller.is_empty() {
+            if let Some(allowed) = &readable_set {
+                allowed.contains(target)
+            } else if !caller.is_empty() {
                 crate::modules::allow_thread_read(self, caller, target).is_ok()
             } else if restricted_remote {
                 self.find_thread(target)
@@ -677,11 +684,29 @@ impl Store {
         }
         result["needsHuman"] = json!(needs);
         result["resolvedNeeds"] = json!(resolved);
-        if id != caller
-            && let Some(thread) = result["thread"].as_object_mut()
-        {
-            thread.remove("draft");
-            thread.remove("instructions");
+        if self.is_running_external_team_turn(caller)? {
+            return Ok(crate::team_sharing::project_external_read_thread(
+                view, &result,
+            ));
+        }
+        if id != caller {
+            if let Some(thread) = result["thread"].as_object_mut() {
+                thread.remove("draft");
+                thread.remove("instructions");
+                thread.remove("instructionsFile");
+            }
+            if let Some(journal) = result.get_mut("journal").and_then(Value::as_array_mut) {
+                journal.retain(|entry| {
+                    let kind = entry["kind"].as_str().unwrap_or("");
+                    let data = &entry["data"];
+                    let text = entry["text"].as_str().unwrap_or("");
+                    !(kind == "settings"
+                        && (data.get("instructions").is_some()
+                            || data.get("instructionsFile").is_some()
+                            || text.starts_with("instructions:")
+                            || text.starts_with("instructionsFile:")))
+                });
+            }
         }
         Ok(result)
     }
@@ -3182,24 +3207,7 @@ impl Store {
                 params![brief, question, thread.id, value["card"].to_string()],
             )?;
         }
-        for value in details
-            .get("queued")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let mut message: crate::queue::QueuedMessage = serde_json::from_value(value.clone())?;
-            if message.thread_id != thread.id {
-                bail!("Archived queued message has a different owner");
-            }
-            if message.state == crate::queue::QueueState::Sending {
-                message.state = crate::queue::QueueState::Queued;
-            }
-            tx.execute(
-                "INSERT INTO queued_messages VALUES(?1,?2,?3)",
-                params![message.id, thread.id, serde_json::to_string(&message)?],
-            )?;
-        }
+        let mut quiesced_external_ids: Vec<String> = Vec::new();
         for value in details
             .get("requests")
             .and_then(Value::as_array)
@@ -3210,10 +3218,62 @@ impl Store {
             if request.thread_id != thread.id {
                 bail!("Archived request has a different owner");
             }
+            if matches!(
+                request.caller,
+                crate::delegation::Caller::ExternalTeam { .. }
+            ) {
+                bail!("Cannot import a thread with unsettled external team requests");
+            }
+            let mut stored_value = value.clone();
+            if matches!(
+                request.effective_caller(),
+                crate::delegation::Caller::ExternalTeam { .. }
+            ) && !matches!(
+                stored_value["outcome"].as_str(),
+                Some("replied" | "retired")
+            ) {
+                stored_value["outcome"] = json!("canceled");
+                quiesced_external_ids.push(request.id.clone());
+            }
             tx.execute(
                 "INSERT INTO requests VALUES(?1,?2,?3)",
-                params![request.id, thread.id, value.to_string()],
+                params![request.id, thread.id, stored_value.to_string()],
             )?;
+        }
+        for value in details
+            .get("queued")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let mut message: crate::queue::QueuedMessage = serde_json::from_value(value.clone())?;
+            if message.thread_id != thread.id {
+                bail!("Archived queued message has a different owner");
+            }
+            if quiesced_external_ids.iter().any(|id| id == &message.id) {
+                continue;
+            }
+            if message.state == crate::queue::QueueState::Sending {
+                message.state = crate::queue::QueueState::Queued;
+            }
+            tx.execute(
+                "INSERT INTO queued_messages VALUES(?1,?2,?3)",
+                params![message.id, thread.id, serde_json::to_string(&message)?],
+            )?;
+        }
+        if !quiesced_external_ids.is_empty() {
+            let cleared = crate::delegation::clear_interrupted_thread_resumability_conn(
+                &tx,
+                &thread.id,
+                &quiesced_external_ids,
+            )?;
+            if cleared > 0 {
+                thread.status = crate::model::Status::Idle;
+                thread.stopped_by_user = true;
+                thread.interrupted_by_all = false;
+                thread.stopped_by_all = false;
+                thread.failed_on = None;
+            }
         }
         for value in details
             .get("peerInbox")
@@ -3368,7 +3428,7 @@ impl Store {
                 json!({"kind":"status","threadId":thread.id,"status":"idle"}).to_string()
             ],
         )?;
-        crate::store::sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
+        crate::store::sync_flag_schema_version_conn(&tx)?;
         tx.commit()?;
         crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(thread)
@@ -3552,6 +3612,55 @@ impl Store {
     /// takes from the database an item at a time (`stage_transcript`).
     pub(crate) fn manifest_around(&self, id: &str) -> Result<Value> {
         let mut details = self.details(id)?;
+        // Never export unsettled or resumable external-team requests into
+        // portable schema-4/5 archives (which pre-Team binaries could open and
+        // resume without external authorization): quiesce any unfinished
+        // external-team row and clear interruption markers on the exported copy.
+        let mut quiesced_ids: Vec<String> = Vec::new();
+        if let Some(reqs) = details.get_mut("requests").and_then(Value::as_array_mut) {
+            for row in reqs.iter_mut() {
+                let is_raw_ext = row["caller"]["kind"].as_str() == Some("external_team");
+                let is_settled_ext = !row["externalTeamCaller"].is_null();
+                if (is_raw_ext || is_settled_ext)
+                    && !matches!(row["outcome"].as_str(), Some("replied" | "retired"))
+                {
+                    if is_raw_ext {
+                        let ext = row["caller"].clone();
+                        row["externalTeamCaller"] = json!({
+                            "peerId": ext["peerId"],
+                            "shareId": ext["shareId"],
+                            "requestId": ext["requestId"],
+                        });
+                        row["caller"] = json!({"kind": "thread", "thread": ""});
+                        row["state"] = json!("completed");
+                    }
+                    row["outcome"] = json!("canceled");
+                    if let Some(rid) = row["id"].as_str() {
+                        quiesced_ids.push(rid.to_owned());
+                    }
+                }
+            }
+        }
+        if !quiesced_ids.is_empty() {
+            if let Some(queued) = details.get_mut("queued").and_then(Value::as_array_mut) {
+                queued.retain(|msg| {
+                    msg["id"]
+                        .as_str()
+                        .is_none_or(|mid| !quiesced_ids.iter().any(|q| q == mid))
+                });
+            }
+            if let Some(t) = details.get_mut("thread").and_then(Value::as_object_mut)
+                && t.get("requestId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|rid| quiesced_ids.iter().any(|q| q == rid))
+            {
+                t.insert("status".into(), json!("idle"));
+                t.insert("stoppedByUser".into(), json!(true));
+                t.insert("interruptedByAll".into(), json!(false));
+                t.insert("stoppedByAll".into(), json!(false));
+                t.remove("failedOn");
+            }
+        }
         // Which brief each of the thread's cards asked about travels with
         // them, so a brief still finds an answer after a restore or a move.
         details["briefLinks"] = json!(rows(
@@ -4754,6 +4863,11 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
             let local_host: Option<String> = conn
                 .query_row("SELECT host FROM log_self LIMIT 1", [], |row| row.get(0))
                 .optional()?;
+            let had_external_team: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM requests WHERE thread_id=?1 AND json_extract(body,'$.caller.kind')='external_team')",
+                [id],
+                |row| row.get(0),
+            )?;
             for sql in [
                 "DELETE FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1)",
                 "DELETE FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1)",
@@ -4810,6 +4924,9 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
                 crate::store::sync_flag_schema_version_conn(conn)?;
             }
             crate::store::sync_flag_schema_version_for_change(conn, was_flagged, false)?;
+            if had_external_team {
+                crate::store::sync_flag_schema_version_conn(conn)?;
+            }
             if was_flagged {
                 if let Some(ref host) = local_host {
                     crate::store::record_flagged_deletion_conn(conn, host, id, &flags)?;

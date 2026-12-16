@@ -762,6 +762,15 @@ fn regex_snippet(text: &str, found: regex::Match, context: usize) -> String {
 }
 
 pub fn run(store: &Store, request: &Request) -> Result<Value> {
+    run_inner(store, request, false)
+}
+
+/// Runs search while excluding `local_only` threads (for peer and external callers).
+pub fn run_excluding_local_only(store: &Store, request: &Request) -> Result<Value> {
+    run_inner(store, request, true)
+}
+
+fn run_inner(store: &Store, request: &Request, exclude_local_only: bool) -> Result<Value> {
     let indexed: bool =
         store
             .conn
@@ -808,6 +817,7 @@ pub fn run(store: &Store, request: &Request) -> Result<Value> {
         .live_threads()?
         .into_iter()
         .filter(|thread| !request.owned || store.owns(thread))
+        .filter(|thread| !exclude_local_only || !crate::team_sharing::is_local_only(thread))
         .filter(|thread| match query.scope {
             Scope::Active => thread.placement == Placement::Active,
             Scope::Backlog => thread.placement == Placement::Backlog,

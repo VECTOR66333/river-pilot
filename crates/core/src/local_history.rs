@@ -1310,6 +1310,10 @@ impl Pending {
             bail!("the Mac app's old store still holds history");
         }
         crate::modules::on_clear_local_history(&self.root, self.marker.scope != Scope::Everything)?;
+        crate::team_sharing::on_clear_local_history(
+            &self.root,
+            self.marker.scope != Scope::Everything,
+        )?;
         if self.marker.scope == Scope::Everything {
             for entry in read_dir(data.path())? {
                 let entry = entry?;

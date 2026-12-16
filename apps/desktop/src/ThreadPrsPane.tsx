@@ -10,7 +10,7 @@ import {
 import { workflow } from './api';
 import { copyText } from './clipboard';
 import { RepoUrls, useListedRepositories } from './githubRepositories';
-import { DaemonCapabilities, OpenBrowserTab } from './hooks';
+import { DaemonCapabilities, OpenBrowserTab, OpenThread, ThreadTitles } from './hooks';
 import { isExternalBrowserClick } from './keys';
 import {
   countPrFilters,
@@ -34,7 +34,7 @@ import {
 } from './mentionedPrs';
 import { openLink } from './openLink';
 import { PrDescription } from './PrDescription';
-import { prMergeTokens } from './prMergeTokens';
+import { followPrIndex, type PrIndex } from './prIndex';
 import { pullRequestUrl, usePrPreview } from './prPreviews';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
 import { showToast } from './Toast';
@@ -184,6 +184,83 @@ function RefreshIcon() {
   );
 }
 
+function CheckIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+    </svg>
+  );
+}
+
+function ClockIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 5v3.2l2 1.3" />
+    </svg>
+  );
+}
+
+function AlertIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="12"
+      height="12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 5.2v3.3M8 11.2h.01" />
+    </svg>
+  );
+}
+
+function BranchIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="11"
+      height="11"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="4.5" cy="3.5" r="1.5" />
+      <circle cx="4.5" cy="12.5" r="1.5" />
+      <circle cx="11.5" cy="5.5" r="1.5" />
+      <path d="M4.5 5v6M11.5 7v1a2.5 2.5 0 0 1-2.5 2.5H4.5" />
+    </svg>
+  );
+}
+
 function repoSlug(url: string | undefined): string {
   if (!url) return '';
   return url
@@ -207,6 +284,12 @@ function rowPill(entry: ThreadPrEntry, nowMs: number): { tone: string; label: st
     const ago = formatShortAge(pr.closedAt ?? undefined, nowMs);
     return { tone: 'closed', label: ago ? `Closed ${ago}` : 'Closed' };
   }
+  if (pr.mergeQueue?.state === 'queued') {
+    return {
+      tone: 'queued',
+      label: pr.mergeQueue.position ? `Queued #${pr.mergeQueue.position}` : 'Queued',
+    };
+  }
   if (pr.isDraft) return { tone: 'draft', label: 'Draft' };
   if (pr.checks === 'failed') {
     const count = pr.checkDetails?.filter((c) => c.state === 'failed').length ?? 0;
@@ -217,21 +300,187 @@ function rowPill(entry: ThreadPrEntry, nowMs: number): { tone: string; label: st
     return { tone: 'pending', label: count ? `${count} pending` : 'Checks pending' };
   }
   if (pr.checks === 'passed') return { tone: 'passed', label: 'Checks passed' };
+  if (pr.checks === 'cancelled') return { tone: 'unknown', label: 'Checks cancelled' };
   return { tone: 'unknown', label: 'Open' };
 }
 
-function stateSummary(pr: MentionedPullRequest, nowMs: number): string {
+function inspectorStatusPill(
+  pr: MentionedPullRequest | undefined,
+  unavailable: boolean,
+  nowMs: number,
+): { tone: string; label: string } {
+  if (!pr) {
+    return unavailable
+      ? { tone: 'unknown', label: 'Unavailable' }
+      : { tone: 'unknown', label: 'Checking…' };
+  }
   if (pr.state === 'MERGED') {
     const ago = formatShortAge(pr.mergedAt ?? undefined, nowMs);
-    return ago ? `Merged ${ago}` : 'Merged';
+    return { tone: 'merged', label: ago ? `Merged ${ago}` : 'Merged' };
   }
   if (pr.state === 'CLOSED') {
     const ago = formatShortAge(pr.closedAt ?? undefined, nowMs);
-    return ago ? `Closed ${ago}` : 'Closed without merging';
+    return { tone: 'closed', label: ago ? `Closed ${ago}` : 'Closed' };
   }
-  const tokens = prMergeTokens(pr).map((token) => token.label);
-  if (tokens.length) return tokens.join(' · ');
-  return pr.isDraft ? 'Draft' : 'Open';
+  if (pr.mergeQueue?.state === 'queued') {
+    return {
+      tone: 'queued',
+      label: pr.mergeQueue.position
+        ? `In merge queue · #${pr.mergeQueue.position}`
+        : 'In merge queue',
+    };
+  }
+  if (pr.isDraft) return { tone: 'draft', label: 'Draft' };
+  if (pr.readyToMerge) return { tone: 'passed', label: 'Ready to merge' };
+  if (pr.checks === 'failed') {
+    const count = pr.checkDetails?.filter((c) => c.state === 'failed').length ?? 0;
+    return {
+      tone: 'failed',
+      label:
+        count === 1 ? '1 check failed' : count > 1 ? `${count} checks failed` : 'Checks failed',
+    };
+  }
+  if (pr.checks === 'pending') {
+    const count = pr.checkDetails?.filter((c) => c.state === 'pending').length ?? 0;
+    return {
+      tone: 'pending',
+      label:
+        count === 1 ? '1 check running' : count > 1 ? `${count} checks running` : 'Checks running',
+    };
+  }
+  if (pr.checks === 'passed') return { tone: 'passed', label: 'Checks passed' };
+  if (pr.checks === 'cancelled') return { tone: 'unknown', label: 'Checks cancelled' };
+  return { tone: 'unknown', label: 'Open' };
+}
+
+function reviewSummary(pr: MentionedPullRequest): {
+  tone: 'passed' | 'pending' | 'failed' | 'muted';
+  kind: 'check' | 'clock' | 'alert';
+  text: string;
+} {
+  const unresolved = pr.unresolvedReviews ?? 0;
+  const unresolvedSuffix = unresolved > 0 ? ` · ${unresolved} unresolved` : '';
+  if (pr.reviewDecision === 'CHANGES_REQUESTED') {
+    return { tone: 'failed', kind: 'alert', text: `Changes requested${unresolvedSuffix}` };
+  }
+  if (unresolved > 0) {
+    if (pr.reviewDecision === 'APPROVED') {
+      return { tone: 'pending', kind: 'alert', text: `Approved${unresolvedSuffix}` };
+    }
+    if (pr.reviewDecision === 'REVIEW_REQUIRED') {
+      return { tone: 'pending', kind: 'alert', text: `Review required${unresolvedSuffix}` };
+    }
+    return {
+      tone: 'pending',
+      kind: 'alert',
+      text: `${unresolved} unresolved ${unresolved === 1 ? 'review' : 'reviews'}`,
+    };
+  }
+  if (pr.reviewDecision === 'APPROVED') {
+    return { tone: 'passed', kind: 'check', text: 'Approved' };
+  }
+  if (pr.reviewDecision === 'REVIEW_REQUIRED') {
+    return { tone: 'pending', kind: 'clock', text: 'Review required' };
+  }
+  return {
+    tone: 'muted',
+    kind: 'clock',
+    text: pr.isDraft ? 'Draft · no review yet' : 'No review required',
+  };
+}
+
+function mergeBlocker(
+  pr: MentionedPullRequest,
+): { kind: 'conflict' | 'behind'; label: string; title?: string } | null {
+  if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY') {
+    return { kind: 'conflict', label: 'Conflicts' };
+  }
+  if (pr.mergeStateStatus === 'BEHIND') {
+    return { kind: 'behind', label: 'Behind base' };
+  }
+  if (pr.mergeQueue?.state === 'ejected') {
+    return {
+      kind: 'conflict',
+      label: 'Removed from queue',
+      title: pr.mergeQueue.reason ? pr.mergeQueue.reason.replaceAll('_', ' ') : undefined,
+    };
+  }
+  if (pr.error) {
+    return { kind: 'conflict', label: 'Status unavailable', title: pr.error };
+  }
+  return null;
+}
+
+function checkStats(pr: MentionedPullRequest) {
+  const list = pr.checkDetails ?? [];
+  const failed = list.filter((c) => c.state === 'failed');
+  const pending = list.filter((c) => c.state === 'pending');
+  const passed = list.filter((c) => c.state === 'passed');
+  const cancelled = list.filter((c) => c.state === 'cancelled');
+  const skipped = list.filter((c) => c.state === 'skipped');
+  const active = [...failed, ...pending];
+  const rest = list.filter((c) => c.state !== 'failed' && c.state !== 'pending');
+  const ordered = [...active, ...rest];
+  const restCount = rest.length;
+  let summaryText: string;
+  let tone: 'passed' | 'pending' | 'failed' | 'muted';
+  if (list.length > 0) {
+    if (
+      passed.length > 0 &&
+      failed.length === 0 &&
+      pending.length === 0 &&
+      cancelled.length === 0 &&
+      skipped.length === 0
+    ) {
+      summaryText = passed.length === 1 ? '1 check passed' : `All ${passed.length} checks passed`;
+      tone = 'passed';
+    } else {
+      const parts: string[] = [];
+      if (failed.length) parts.push(`${failed.length} failed`);
+      if (pending.length) parts.push(`${pending.length} running`);
+      if (cancelled.length) parts.push(`${cancelled.length} cancelled`);
+      if (passed.length) parts.push(`${passed.length} passed`);
+      if (skipped.length) parts.push(`${skipped.length} skipped`);
+      summaryText = parts.join(' · ') || 'No checks reported';
+      tone = failed.length
+        ? 'failed'
+        : pending.length
+          ? 'pending'
+          : cancelled.length
+            ? 'muted'
+            : passed.length
+              ? 'passed'
+              : 'muted';
+    }
+  } else if (pr.checks === 'passed') {
+    summaryText = 'All required checks passed';
+    tone = 'passed';
+  } else if (pr.checks === 'failed') {
+    summaryText = 'Checks failed';
+    tone = 'failed';
+  } else if (pr.checks === 'pending') {
+    summaryText = 'Checks running';
+    tone = 'pending';
+  } else if (pr.checks === 'cancelled') {
+    summaryText = 'Checks cancelled';
+    tone = 'muted';
+  } else {
+    summaryText = 'No checks reported';
+    tone = 'muted';
+  }
+  return {
+    list,
+    ordered,
+    failed,
+    pending,
+    passed,
+    cancelled,
+    skipped,
+    active,
+    restCount,
+    summaryText,
+    tone,
+  };
 }
 
 function sameUrl(a: string, b: string): boolean {
@@ -278,6 +527,8 @@ export function ThreadPrsPane({
 }) {
   const capabilities = useContext(DaemonCapabilities);
   const openBrowserTab = useContext(OpenBrowserTab);
+  const openThread = useContext(OpenThread);
+  const threadTitles = useContext(ThreadTitles);
   const repoUrls = useContext(RepoUrls);
   const canHydrate = capabilities.includes('pr_preview');
   const canListRepos = capabilities.includes('github_repositories');
@@ -285,10 +536,9 @@ export function ThreadPrsPane({
   const [filter, setFilter] = useState<PrStateFilter>('all');
   const [selectedUrl, setSelectedUrl] = useState<string>();
   const [focusedUrl, setFocusedUrl] = useState<string>();
-  const [mentionState, setMentionState] = useState<{ url: string; index: number }>({
-    url: '',
-    index: 0,
-  });
+  const [checksExpandedByUrl, setChecksExpandedByUrl] = useState<Record<string, boolean>>({});
+  const [mentionsExpandedByUrl, setMentionsExpandedByUrl] = useState<Record<string, boolean>>({});
+  const [prIndex, setPrIndex] = useState<PrIndex>();
   const [detachingUrl, setDetachingUrl] = useState<string>();
   const [showUnavailable, setShowUnavailable] = useState(false);
   // A link's PR is the one shown, whatever was filtered or selected, until another is picked.
@@ -307,6 +557,15 @@ export function ThreadPrsPane({
     const timer = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [active]);
+
+  useEffect(() => {
+    if (!active || thread.provisional) return;
+    return followPrIndex(
+      (index) => setPrIndex(index),
+      () => {},
+      false,
+    );
+  }, [active, thread.provisional]);
 
   // Exclude `lastCheckedAt` so routine background owned-PR polls never churn transcript scans.
   const ownedSig = (details?.prs ?? []).map((p) => `${p.url}:${p.state}:${p.checks}`).join('|');
@@ -433,18 +692,6 @@ export function ThreadPrsPane({
     }
     return () => observer.disconnect();
   }, [active, canHydrate, thread.id, pendingHydrationKey, filter, allVisible.length]);
-
-  const mentionIdx =
-    selected && mentionState.url === selected.url
-      ? Math.min(mentionState.index, Math.max(0, selected.mentions.length - 1))
-      : 0;
-  const setMentionIdx = (updater: (current: number) => number) => {
-    if (!selected) return;
-    setMentionState((prev) => {
-      const current = prev.url === selected.url ? prev.index : 0;
-      return { url: selected.url, index: updater(current) };
-    });
-  };
 
   const workspaceSlug = repoSlug(data?.repoUrl);
 
@@ -580,7 +827,6 @@ export function ThreadPrsPane({
 
   const totalOwned = data?.totalOwned ?? data?.owned.length ?? 0;
   const hasMoreOwned = Boolean(data?.hasMoreOwned && totalOwned > (data?.owned.length ?? 0));
-  const activeMention = selected?.mentions[mentionIdx] ?? selected?.mentions[0];
   const selectedRepoSlug = selected ? `${selected.owner}/${selected.repo}`.toLowerCase() : '';
   const selectedCrossRepo = Boolean(selectedRepoSlug && selectedRepoSlug !== workspaceSlug);
   const selectedPr = selected?.pr;
@@ -588,6 +834,28 @@ export function ThreadPrsPane({
   const showSelectedChecks = Boolean(
     selectedPr && (selectedPr.state === 'OPEN' || selectedChecks.length > 0),
   );
+  const selectedStatusPill = inspectorStatusPill(
+    selectedPr,
+    Boolean(read.unavailable || !canHydrate),
+    nowMs,
+  );
+  const otherOwner = (() => {
+    if (!selected || selected.owned || !prIndex) return undefined;
+    const match = prIndex.prs.find(
+      (pr) => sameUrl(pr.url, selected.url) && pr.threadId && pr.threadId !== thread.id,
+    );
+    if (!match) return undefined;
+    const title =
+      threadTitles[match.threadId] || prIndex.threads.find((t) => t.id === match.threadId)?.title;
+    return title ? { id: match.threadId, title } : undefined;
+  })();
+  const selectedChecksExpanded = selected ? Boolean(checksExpandedByUrl[selected.url]) : false;
+  const selectedMentionsExpanded = selected ? Boolean(mentionsExpandedByUrl[selected.url]) : false;
+  const latestSelectedMention = selected?.mentions[0];
+  const olderSelectedMentions = selected ? selected.mentions.slice(1) : [];
+  const selectedReview = selectedPr ? reviewSummary(selectedPr) : undefined;
+  const selectedBlocker = selectedPr ? mergeBlocker(selectedPr) : null;
+  const selectedCheckStats = selectedPr ? checkStats(selectedPr) : undefined;
 
   const renderRow = (entry: ThreadPrEntry) => {
     const visual = prVisualState(entry);
@@ -689,13 +957,34 @@ export function ThreadPrsPane({
       {selected && (selectedPr || linked) && (
         <section className="thread-prs-inspector" aria-label="Selected pull request">
           <div className="thread-prs-eyebrow">
-            {selected.owned ? (
-              <span className="thread-prs-owned-badge">Owned by this thread</span>
-            ) : (
-              // Until the list is read, a PR this thread owns may not be known as one.
-              <span>{data ? 'Mentioned in thread · not owned' : 'Mentioned in thread'}</span>
-            )}
-            {selected.cachedAt && <span>checked {formatShortAge(selected.cachedAt, nowMs)}</span>}
+            <span className={`thread-prs-status-pill ${selectedStatusPill.tone}`}>
+              {selectedStatusPill.label}
+            </span>
+            <span className="thread-prs-eyebrow-meta">
+              {otherOwner && (
+                <>
+                  {openThread ? (
+                    <button
+                      type="button"
+                      className="thread-prs-other-thread"
+                      title={`Owned by thread: ${otherOwner.title}`}
+                      onClick={() => openThread(otherOwner.id)}
+                    >
+                      From {otherOwner.title}
+                    </button>
+                  ) : (
+                    <span
+                      className="thread-prs-other-thread"
+                      title={`Owned by thread: ${otherOwner.title}`}
+                    >
+                      From {otherOwner.title}
+                    </span>
+                  )}
+                  {selected.cachedAt && <span aria-hidden="true">·</span>}
+                </>
+              )}
+              {selected.cachedAt && <span>checked {formatShortAge(selected.cachedAt, nowMs)}</span>}
+            </span>
           </div>
 
           <div className="thread-prs-insp-head">
@@ -733,6 +1022,145 @@ export function ThreadPrsPane({
             </p>
           )}
 
+          {selectedPr?.headRefName && (
+            <div className="thread-prs-branch-line">
+              <BranchIcon />
+              <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
+              {selectedPr.baseRefName && <span>→ {selectedPr.baseRefName}</span>}
+            </div>
+          )}
+
+          {selectedPr &&
+            (selectedPr.state === 'OPEN' || showSelectedChecks) &&
+            selectedCheckStats && (
+              <div className="prs-gate-card" aria-label="Review and checks">
+                {selectedPr.state === 'OPEN' && selectedReview && (
+                  <div className="prs-gate-row">
+                    <span className={`prs-gate-left prs-tone-${selectedReview.tone}`}>
+                      {selectedReview.kind === 'check' ? (
+                        <CheckIcon />
+                      ) : selectedReview.kind === 'alert' ? (
+                        <AlertIcon />
+                      ) : (
+                        <ClockIcon />
+                      )}
+                      <span>{selectedReview.text}</span>
+                    </span>
+                    {selectedBlocker && (
+                      <span className="prs-gate-right">
+                        <span
+                          className={`prs-blocker-tag ${selectedBlocker.kind}`}
+                          title={selectedBlocker.title}
+                        >
+                          {selectedBlocker.label}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {showSelectedChecks &&
+                  (() => {
+                    const hasNamedChecks = selectedCheckStats.list.length > 0;
+                    const allGreen = hasNamedChecks && selectedCheckStats.active.length === 0;
+                    const canToggle =
+                      hasNamedChecks && (allGreen || selectedCheckStats.restCount > 0);
+                    const visibleChecks = selectedChecksExpanded
+                      ? selectedCheckStats.ordered.slice(0, 8)
+                      : allGreen
+                        ? []
+                        : selectedCheckStats.active.slice(0, 8);
+                    const toggleLabel = !canToggle
+                      ? ''
+                      : selectedChecksExpanded
+                        ? 'Hide'
+                        : allGreen
+                          ? 'Details'
+                          : selectedCheckStats.passed.length === selectedCheckStats.restCount
+                            ? `+${selectedCheckStats.passed.length} passed`
+                            : `+${selectedCheckStats.restCount} more`;
+
+                    return (
+                      <div className="prs-gate-checks-section">
+                        {canToggle ? (
+                          <button
+                            type="button"
+                            className="prs-gate-row-btn"
+                            aria-expanded={selectedChecksExpanded}
+                            onClick={() =>
+                              setChecksExpandedByUrl((prev) => ({
+                                ...prev,
+                                [selected.url]: !prev[selected.url],
+                              }))
+                            }
+                          >
+                            <span className="prs-gate-left">
+                              <span
+                                className={`prs-check-dot ${selectedCheckStats.tone}`}
+                                aria-hidden="true"
+                              />
+                              <span className={`prs-tone-${selectedCheckStats.tone}`}>
+                                {selectedCheckStats.summaryText}
+                              </span>
+                            </span>
+                            <span className="prs-gate-right">
+                              <span>{toggleLabel}</span>
+                              <span className="prs-chevron" aria-hidden="true">
+                                {selectedChecksExpanded ? '▾' : '▸'}
+                              </span>
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="prs-gate-row">
+                            <span className="prs-gate-left">
+                              <span
+                                className={`prs-check-dot ${selectedCheckStats.tone}`}
+                                aria-hidden="true"
+                              />
+                              <span className={`prs-tone-${selectedCheckStats.tone}`}>
+                                {selectedCheckStats.summaryText}
+                              </span>
+                            </span>
+                          </div>
+                        )}
+
+                        {visibleChecks.length > 0 && (
+                          <ul className="prs-checks-sublist" aria-label="Checks">
+                            {visibleChecks.map((check, i) => (
+                              <li key={`${check.name}:${i}`} className="prs-check-item">
+                                <span className="prs-check-item-name">
+                                  <span
+                                    className={`prs-check-dot ${check.state}`}
+                                    aria-hidden="true"
+                                  />
+                                  {isSafeHttpUrl(check.link) ? (
+                                    <a
+                                      href={check.link}
+                                      className="prs-check-link"
+                                      onClick={(event) => {
+                                        event.preventDefault();
+                                        openExternal(check.link, event);
+                                      }}
+                                    >
+                                      {check.name}
+                                    </a>
+                                  ) : (
+                                    <span>{check.name}</span>
+                                  )}
+                                </span>
+                                <span className={`prs-check-state ${check.state}`}>
+                                  {check.state === 'pending' ? 'running' : check.state}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    );
+                  })()}
+              </div>
+            )}
+
           {selectedPr && (
             <PrDescription
               key={selected.url}
@@ -743,108 +1171,88 @@ export function ThreadPrsPane({
             />
           )}
 
-          {selectedPr && (
-            <dl className="thread-prs-dl">
-              {selectedPr.headRefName && (
-                <>
-                  <dt>Branch</dt>
-                  <dd className="thread-prs-branch">
-                    <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
-                    <span>→ {selectedPr.baseRefName}</span>
-                  </dd>
-                </>
-              )}
-              <dt>State</dt>
-              <dd>{stateSummary(selectedPr, nowMs)}</dd>
-            </dl>
-          )}
+          {selected.note && <p className="thread-prs-note">{selected.note}</p>}
 
-          {selectedPr && showSelectedChecks && (
-            <div className="thread-prs-checks" aria-label="Checks">
-              <div className="thread-prs-checks-head">
-                <span>Checks</span>
-                <span className={`thread-prs-checks-summary ${selectedPr.checks}`}>
-                  {selectedPr.checks || 'none'}
-                </span>
+          {latestSelectedMention && (
+            <div className="prs-mentions-card" aria-label="Mentions in thread">
+              <div className="prs-mentions-top">
+                <button
+                  type="button"
+                  className="prs-mentions-jump"
+                  disabled={!onJumpToMention}
+                  title={
+                    latestSelectedMention.snippet
+                      ? `Jump to latest mention: ${latestSelectedMention.snippet}`
+                      : 'Jump to latest mention in transcript'
+                  }
+                  onClick={() => onJumpToMention?.(thread.id, latestSelectedMention.itemId)}
+                >
+                  <span className="prs-mentions-blurb">
+                    <JumpIcon />
+                    <span className="prs-mentions-blurb-text">
+                      {latestSelectedMention.snippet
+                        ? `“${latestSelectedMention.snippet}”`
+                        : 'Jump to mention'}
+                    </span>
+                  </span>
+                  {latestSelectedMention.at && (
+                    <span className="prs-mentions-meta">
+                      {formatShortAge(latestSelectedMention.at, nowMs)}
+                    </span>
+                  )}
+                </button>
+                {olderSelectedMentions.length > 0 && (
+                  <button
+                    type="button"
+                    className="prs-mentions-more"
+                    aria-expanded={selectedMentionsExpanded}
+                    title={
+                      selectedMentionsExpanded
+                        ? 'Hide older mentions'
+                        : `Show ${olderSelectedMentions.length} older ${olderSelectedMentions.length === 1 ? 'mention' : 'mentions'}`
+                    }
+                    onClick={() =>
+                      setMentionsExpandedByUrl((prev) => ({
+                        ...prev,
+                        [selected.url]: !prev[selected.url],
+                      }))
+                    }
+                  >
+                    <span>
+                      {selectedMentionsExpanded ? 'Hide' : `+${olderSelectedMentions.length} more`}
+                    </span>
+                    <span className="prs-chevron" aria-hidden="true">
+                      {selectedMentionsExpanded ? '▾' : '▸'}
+                    </span>
+                  </button>
+                )}
               </div>
-              {selectedChecks.length > 0 ? (
-                <ul className="thread-prs-checks-list">
-                  {selectedChecks.slice(0, 8).map((check, i) => (
-                    <li key={`${check.name}:${i}`} className="thread-prs-check-row">
-                      <span className="thread-prs-check-name">
-                        <span
-                          className={`thread-prs-check-dot ${check.state}`}
-                          aria-hidden="true"
-                        />
-                        {isSafeHttpUrl(check.link) ? (
-                          <a
-                            href={check.link}
-                            className="thread-prs-check-link"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              openExternal(check.link, event);
-                            }}
-                          >
-                            {check.name}
-                          </a>
-                        ) : (
-                          <span>{check.name}</span>
+              {olderSelectedMentions.length > 0 && selectedMentionsExpanded && (
+                <ul className="prs-mentions-list">
+                  {olderSelectedMentions.map((mention) => (
+                    <li key={mention.itemId} className="prs-mentions-item">
+                      <button
+                        type="button"
+                        className="prs-mentions-item-btn"
+                        disabled={!onJumpToMention}
+                        title="Jump to this message in chat"
+                        onClick={() => onJumpToMention?.(thread.id, mention.itemId)}
+                      >
+                        <span className="prs-mentions-item-left">
+                          <JumpIcon />
+                          <span>
+                            {mention.snippet ? `“${mention.snippet}”` : 'Mentioned in thread'}
+                          </span>
+                        </span>
+                        {mention.at && (
+                          <span className="prs-mentions-item-age">
+                            {formatShortAge(mention.at, nowMs)}
+                          </span>
                         )}
-                      </span>
-                      <span className={`thread-prs-check-state ${check.state}`}>{check.state}</span>
+                      </button>
                     </li>
                   ))}
                 </ul>
-              ) : (
-                <p className="thread-prs-note">
-                  {selectedPr.checks === 'passed'
-                    ? 'All required checks passed.'
-                    : selectedPr.checks === 'none'
-                      ? 'No checks reported.'
-                      : 'No named check details available.'}
-                </p>
-              )}
-            </div>
-          )}
-
-          {selected.note && <p className="thread-prs-note">{selected.note}</p>}
-
-          {activeMention && (
-            <div className="thread-prs-mention-box">
-              <div className="thread-prs-mention-meta">
-                <span>
-                  {activeMention.at
-                    ? `Mentioned ${formatShortAge(activeMention.at, nowMs)}`
-                    : 'Mentioned in thread'}
-                </span>
-                {selected.mentions.length > 1 && (
-                  <span className="thread-prs-mention-nav">
-                    <span>
-                      {selected.mentionCount} mentions · {mentionIdx + 1}/{selected.mentions.length}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Newer mention"
-                      disabled={mentionIdx <= 0}
-                      onClick={() => setMentionIdx((i) => Math.max(0, i - 1))}
-                    >
-                      ‹
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Older mention"
-                      disabled={mentionIdx >= selected.mentions.length - 1}
-                      onClick={() =>
-                        setMentionIdx((i) => Math.min(selected.mentions.length - 1, i + 1))
-                      }
-                    >
-                      ›
-                    </button>
-                  </span>
-                )}
-              </div>
-              {activeMention.snippet && (
-                <p className="thread-prs-mention-text">“{activeMention.snippet}”</p>
               )}
             </div>
           )}
@@ -857,15 +1265,6 @@ export function ThreadPrsPane({
                 onClick={(event) => openExternal(selected.url, event)}
               >
                 <ExternalIcon /> GitHub
-              </button>
-            )}
-            {activeMention && onJumpToMention && (
-              <button
-                type="button"
-                className="thread-prs-btn"
-                onClick={() => onJumpToMention(thread.id, activeMention.itemId)}
-              >
-                <JumpIcon /> Jump to mention
               </button>
             )}
             <button
@@ -957,7 +1356,7 @@ export function ThreadPrsPane({
             <div className="thread-prs-group" role="group" aria-label="Owned by this thread">
               <h3 className="thread-prs-group-head">
                 <span>Owned by this thread</span>
-                <span>
+                <span className="thread-prs-group-count">
                   {hasMoreOwned && filter === 'all'
                     ? `${owned.length} recent of ${totalOwned}`
                     : owned.length}
@@ -971,7 +1370,7 @@ export function ThreadPrsPane({
             <div className="thread-prs-group" role="group" aria-label="Mentioned recently">
               <h3 className="thread-prs-group-head">
                 <span>Mentioned recently</span>
-                <span>
+                <span className="thread-prs-group-count">
                   {data?.hasMore && filter === 'all'
                     ? `${mentioned.length} of ${data.totalMentioned}`
                     : mentioned.length}

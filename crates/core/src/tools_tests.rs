@@ -365,6 +365,23 @@ fn rich_html_briefs_injects_host_and_tool_guidance_only_when_enabled() {
     assert_eq!(create_on, RICH_HTML_CREATE_BRIEF_DESCRIPTION);
     assert_eq!(update_on, RICH_HTML_UPDATE_BRIEF_DESCRIPTION);
     assert_eq!(read_on, &read_off);
+
+    let update_spec = base_specs
+        .iter()
+        .find(|spec| spec.name == "update_brief")
+        .unwrap();
+    let props = update_spec.parameters["properties"].as_object().unwrap();
+    assert!(props.contains_key("text"));
+    let edits_schema = &props["edits"];
+    assert_eq!(edits_schema["type"], "array");
+    let item_props = edits_schema["items"]["properties"].as_object().unwrap();
+    assert_eq!(item_props["old_string"]["type"], "string");
+    assert_eq!(item_props["new_string"]["type"], "string");
+    assert_eq!(item_props["replace_all"]["type"], "boolean");
+    let item_required = edits_schema["items"]["required"].as_array().unwrap();
+    assert!(item_required.contains(&json!("old_string")));
+    assert!(item_required.contains(&json!("new_string")));
+    assert!(!item_required.contains(&json!("replace_all")));
 }
 
 #[test]

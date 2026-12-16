@@ -458,7 +458,8 @@ pub fn peer_allows_flags(
     supported: &std::collections::BTreeSet<String>,
     flags: &std::collections::BTreeSet<String>,
 ) -> bool {
-    flags.iter().all(|flag| supported.contains(flag))
+    !crate::team_sharing::is_local_only_flags(flags)
+        && flags.iter().all(|flag| supported.contains(flag))
 }
 
 /// A daemon capability: it runs `host_run` and `host_run_stop`, a command
@@ -552,9 +553,14 @@ pub const PHONE_PAIR_REISSUE: &str = "phone_pair_reissue";
 /// `share_artifact` remain local-only on the owning computer.
 pub const PEER_ARTIFACT_SHARES: &str = "peer_artifact_shares";
 
+/// A daemon capability: supports core team sharing (`crate::team_sharing`).
+/// Withheld from `shared-daemon.toml` links and clients; older peers without
+/// it are unaffected.
+pub const TEAM_SHARING: &str = "team_sharing";
+
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 8] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 9] = [
     HOST_RUN,
     ROOT_WARP_MOVES,
     THREAD_HANDOFF,
@@ -563,6 +569,7 @@ pub const PEER_ONLY_CAPABILITIES: [&str; 8] = [
     PHONE_PAIR_OFFER,
     PHONE_PAIR_REISSUE,
     PEER_ARTIFACT_SHARES,
+    TEAM_SHARING,
 ];
 
 /// A client capability: this window was launched in isolated shared-client

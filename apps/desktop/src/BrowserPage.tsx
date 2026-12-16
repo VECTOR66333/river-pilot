@@ -51,7 +51,7 @@ const DIALOGS =
   'dialog[open], [aria-modal="true"], [role="dialog"], .modal-backdrop, .app[data-sheet="threads"]';
 /** A menu covers only where it is, and so do link/PR/outline popovers and one-time hints whose buttons must be reached. */
 const MENUS =
-  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover[data-state="open"], .zoomer-dock, .zoomer-pod';
+  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover[data-state="open"], [data-browser-overlay]';
 
 /**
  * Whether something of the window's lies over `box`. A web page is a native view above the
@@ -218,7 +218,7 @@ export function BrowserPage({
     sizes.observe(frame.current!);
     sizes.observe(window.document.documentElement);
     // A menu or dialog opening anywhere in the window may lie over the page,
-    // and floating overlays (such as Zoomer's dock and pods) toggle `hidden` or `data-side`.
+    // and floating overlays can change visibility or move without being remounted.
     const covers = new MutationObserver(queue);
     covers.observe(window.document.body, {
       childList: true,

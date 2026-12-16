@@ -238,6 +238,7 @@ pub(crate) fn submit_as(
     // waits for the drain's end as reserved, its message unclaimed.
     let mut admission = state.agent.admit_unless_draining(id);
     let mut deferred = false;
+    let team_cfg = state.config.lock().team_sharing;
     let (message, dismissed_alerts, pick) = {
         let mut store = state.store.lock();
         store.writable(id)?;
@@ -251,6 +252,14 @@ pub(crate) fn submit_as(
         let steer = from_user && delivery == Delivery::Steer;
         let (message, mut dismissed_alerts) = match origin {
             RequestOrigin::Resume { request } => {
+                if !crate::team_sharing::authorize_external_team_thread_resume(
+                    &state.root,
+                    &team_cfg,
+                    &mut store,
+                    id,
+                )? {
+                    bail!("External team request is no longer authorized to resume");
+                }
                 let (message, alerts) = store.enqueue_resume(id, request)?;
                 // The recovery already recorded for this interruption and
                 // on its way — being sent, or delivered — is acknowledged
@@ -283,12 +292,15 @@ pub(crate) fn submit_as(
                         core.runtime().spawn(async { Ok(()) }),
                     ));
                 }
+                let scheduled_caller = store
+                    .carried_external_team_caller(id)?
+                    .unwrap_or(crate::delegation::Caller::User);
                 store.enqueue_request_with(
                     id,
                     prompt,
                     skills,
                     attachments,
-                    crate::delegation::Caller::User,
+                    scheduled_caller,
                     request,
                     EnqueueFields {
                         scheduled: true,
@@ -984,28 +996,62 @@ fn deliver(
             // A delivery a drain held was reserved but for the drain.
             let mut stop_first = !was_reserved && !deferred && delivery == Delivery::Now;
             loop {
-                if !hand_over(&core, &message, stop_first, epochs).await? {
-                    // A reserved delivery marked its thread Running before
-                    // its turn started (`submit`, Build), so a Stop All that
-                    // took the thread meanwhile counted a turn it cut short.
-                    // The gate refused this one. When no turn at all was
-                    // admitted on the thread since the reservation, none ran
-                    // and nothing was interrupted: Resume All starts the
-                    // message from the queue rather than recovering a turn. A
-                    // turn admitted in between (a peer wake's) keeps the
-                    // mark; it is that turn's. Under the store's lock, where
-                    // the gate counts admissions.
-                    if let Some(at) = reserved_at
-                        && state.agent.stop_epoch(&id) != epochs.stops
-                    {
-                        let store = state.store.lock();
-                        let mut thread = store.thread(&id)?;
-                        if thread.interrupted_by_all && state.agent.admissions(&id) == at {
-                            thread.interrupted_by_all = false;
-                            store.save_thread(&thread)?;
+                match hand_over(&core, &message, stop_first, epochs).await? {
+                    HandOver::Accepted => {}
+                    HandOver::Refused => {
+                        // A revoked external request was dropped without pausing
+                        // the queue. If a reservation marked the thread Running
+                        // before delivery and no turn ran, unwind that Running
+                        // state back to Idle BEFORE claiming the next queued
+                        // message (since `claim(Pick::Next)` skips busy threads).
+                        if let Some(at) = reserved_at.take()
+                            && state.agent.admissions(&id) == at
+                        {
+                            crate::agent::emit_unless_stopped(
+                                &core,
+                                &id,
+                                epochs.stops,
+                                crate::model::RuntimeEvent::Status {
+                                    status: Status::Idle,
+                                    turn: false,
+                                    failed_on: None,
+                                },
+                            );
                         }
+                        if stopped() {
+                            break;
+                        }
+                        let next = state.store.lock().claim(&id, &Pick::Next)?;
+                        let Some(next) = next else {
+                            break;
+                        };
+                        message = next;
+                        stop_first = false;
+                        continue;
                     }
-                    break;
+                    HandOver::Held => {
+                        // A reserved delivery marked its thread Running before
+                        // its turn started (`submit`, Build), so a Stop All that
+                        // took the thread meanwhile counted a turn it cut short.
+                        // The gate refused this one. When no turn at all was
+                        // admitted on the thread since the reservation, none ran
+                        // and nothing was interrupted: Resume All starts the
+                        // message from the queue rather than recovering a turn. A
+                        // turn admitted in between (a peer wake's) keeps the
+                        // mark; it is that turn's. Under the store's lock, where
+                        // the gate counts admissions.
+                        if let Some(at) = reserved_at
+                            && state.agent.stop_epoch(&id) != epochs.stops
+                        {
+                            let store = state.store.lock();
+                            let mut thread = store.thread(&id)?;
+                            if thread.interrupted_by_all && state.agent.admissions(&id) == at {
+                                thread.interrupted_by_all = false;
+                                store.save_thread(&thread)?;
+                            }
+                        }
+                        break;
+                    }
                 }
                 reserved_at = None;
                 #[cfg(test)]
@@ -1045,15 +1091,23 @@ fn deliver(
     })
 }
 
-/// Hands one claimed message to the thread's session; true once the
-/// session accepted it. A message it did not accept goes back to the queue,
-/// and the queue pauses.
+/// Outcome of attempting to hand one claimed message to the thread's session.
+enum HandOver {
+    Accepted,
+    Held,
+    Refused,
+}
+
+/// Hands one claimed message to the thread's session, returning `Accepted`
+/// once the session took it, `Refused` when an external-team request was
+/// dropped without pausing the queue, or `Held` after returning the message to
+/// the queue and pausing it.
 async fn hand_over(
     core: &Core,
     message: &QueuedMessage,
     stop_first: bool,
     epochs: crate::agent::Epochs,
-) -> Result<bool> {
+) -> Result<HandOver> {
     let state = &core.state;
     let id = &message.thread_id;
     emit(core, id)?;
@@ -1070,14 +1124,23 @@ async fn hand_over(
         crate::action::send(core, message, epochs.kills, epochs.stops).await
     }
     .await;
-    if !matches!(delivered, Ok(crate::action::DeliveryOutcome::Accepted)) {
-        state.store.lock().release_queued(id, &message.id)?;
-        emit(core, id)?;
+    match delivered {
+        Ok(crate::action::DeliveryOutcome::Accepted) => Ok(HandOver::Accepted),
+        Ok(crate::action::DeliveryOutcome::Refused) => {
+            emit(core, id)?;
+            Ok(HandOver::Refused)
+        }
+        Ok(_) => {
+            state.store.lock().release_queued(id, &message.id)?;
+            emit(core, id)?;
+            Ok(HandOver::Held)
+        }
+        Err(error) => {
+            state.store.lock().release_queued(id, &message.id)?;
+            emit(core, id)?;
+            Err(error)
+        }
     }
-    Ok(matches!(
-        delivered?,
-        crate::action::DeliveryOutcome::Accepted
-    ))
 }
 
 #[cfg(feature = "desktop-test")]
@@ -1190,6 +1253,12 @@ impl Store {
         let id = &thread.id;
         Ok(match self.current_caller(id)? {
             Some(caller) if crate::modules::preserve_resume_caller(&caller) => caller,
+            Some(caller @ crate::delegation::Caller::ExternalTeam { .. }) => {
+                if self.current_request_is_canceled_external_team(id)? {
+                    bail!("Cannot resume thread {id}: its external team request was canceled");
+                }
+                caller
+            }
             Some(crate::delegation::Caller::Team { .. }) => crate::delegation::Caller::User,
             Some(caller) => caller,
             None if thread.parent.is_none() && !thread.peer_only => crate::delegation::Caller::User,
@@ -1596,6 +1665,18 @@ impl Store {
                 return Ok((existing, Vec::new()));
             }
         }
+        if matches!(caller, crate::delegation::Caller::ExternalTeam { .. }) {
+            crate::team_sharing::preflight_share_thread_with_store(self, &thread)?;
+            if thread.delegate {
+                bail!("Threads acting for the user are read-only for external team callers");
+            }
+            if fields.steer || fields.joined {
+                bail!("External team requests must queue and cannot steer or join an active turn");
+            }
+            if !skills.is_empty() || !attachments.is_empty() {
+                bail!("External team requests cannot supply local skill or attachment paths");
+            }
+        }
         let sender = match &caller {
             crate::delegation::Caller::Thread { thread } => Some(thread.as_str()),
             _ => None,
@@ -1651,12 +1732,12 @@ impl Store {
             .to_string(),
             thread_id: id.to_owned(),
             message: Some(fields.message.unwrap_or_else(|| match &caller {
-                crate::delegation::Caller::User | crate::delegation::Caller::Team { .. } => {
-                    crate::message::Message::Text {
-                        text: prompt.clone(),
-                        page: None,
-                    }
-                }
+                crate::delegation::Caller::User
+                | crate::delegation::Caller::Team { .. }
+                | crate::delegation::Caller::ExternalTeam { .. } => crate::message::Message::Text {
+                    text: prompt.clone(),
+                    page: None,
+                },
                 crate::delegation::Caller::Thread { thread } => crate::message::Message::Request {
                     from: thread.clone(),
                     text: prompt.clone(),
@@ -1673,6 +1754,9 @@ impl Store {
             from: match &caller {
                 crate::delegation::Caller::User | crate::delegation::Caller::Team { .. } => None,
                 crate::delegation::Caller::Thread { thread } => Some(thread.clone()),
+                crate::delegation::Caller::ExternalTeam { peer_id, .. } => {
+                    Some(format!("external:{peer_id}"))
+                }
             },
         };
         let request = crate::delegation::WorkRequest {
@@ -1684,6 +1768,7 @@ impl Store {
             resume: fields.resume,
             typed: fields.typed,
             joined: fields.joined,
+            external_team_caller: None,
         };
         let clear_reminder = fields.clear_reminder;
         let clear_quota_backoff = fields.clear_quota_backoff;
@@ -1702,12 +1787,23 @@ impl Store {
                 "INSERT INTO requests VALUES(?1,?2,?3)",
                 params![request.id, id, serde_json::to_string(&request)?],
             )?;
+            if matches!(
+                request.caller,
+                crate::delegation::Caller::ExternalTeam { .. }
+            ) {
+                crate::store::ensure_flag_schema_version_conn(&store.conn, 6)?;
+            }
             store.conn.execute(
                 "UPDATE threads SET body=json_remove(json_set(body,'$.retireOnIdle',json('false')),'$.sleep') WHERE id=?1",
                 [id],
             )?;
             let mut dismissed_alerts = Vec::new();
-            if message.from.is_none() {
+            if message.from.is_none()
+                && !matches!(
+                    request.caller,
+                    crate::delegation::Caller::ExternalTeam { .. }
+                )
+            {
                 dismissed_alerts = rows(
                     &store.conn,
                     "UPDATE items INDEXED BY items_active_alerts SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved' RETURNING body",
@@ -1983,23 +2079,41 @@ impl Store {
             .find(|work| work.id == request);
         self.atomically("delete_queued", |store| {
             if let Some(crate::delegation::WorkRequest {
-                caller: crate::delegation::Caller::Thread { thread },
+                caller: crate::delegation::Caller::Thread { ref thread },
                 ..
             }) = work
             {
                 store.post_peer(
-                    &thread,
+                    thread,
                     id,
                     Some(request),
                     crate::delegation::PeerKind::Failure,
                     "The user canceled this queued request before it ran.",
                 )?;
             }
+            let is_external_team = matches!(
+                work,
+                Some(crate::delegation::WorkRequest {
+                    caller: crate::delegation::Caller::ExternalTeam { .. },
+                    ..
+                })
+            );
             store.conn.execute(
                 "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
                 params![id, request],
             )?;
-            store.conn.execute("UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','canceled') WHERE thread_id=?1 AND id=?2", params![id,request])?;
+            if is_external_team {
+                crate::delegation::settle_external_team_row_conn(
+                    &store.conn,
+                    request,
+                    "canceled",
+                    None,
+                    None,
+                )?;
+                crate::store::sync_flag_schema_version_conn(&store.conn)?;
+            } else {
+                store.conn.execute("UPDATE requests SET body=json_set(body,'$.state','completed','$.outcome','canceled') WHERE thread_id=?1 AND id=?2", params![id,request])?;
+            }
             let mut thread = store.thread(id)?;
             if thread.delegated()
                 && !thread.status.busy()

@@ -13,10 +13,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const picture = (n: number) => ({
-  path: `/state/captures/t/made-${n}.png`,
-  name: `frame-${n}.png`,
-  mediaType: 'image/png',
+const video = (n: number) => ({
+  path: `/state/captures/t/made-${n}.mp4`,
+  name: `frame-${n}.mp4`,
+  mediaType: 'video/mp4',
 });
 
 function tool(id: string, attachments: Item['attachments'], name = 'bash'): Item {
@@ -31,22 +31,22 @@ function tool(id: string, attachments: Item['attachments'], name = 'bash'): Item
   };
 }
 
-it('takes each picture a tool call kept, once, in order, and nothing else', () => {
+it('takes each video a tool call kept, once, in order, and nothing else', () => {
   const items: Item[] = [
-    tool('a', [picture(1)]),
+    tool('a', [video(1)]),
     {
       id: 'u',
       threadId: 't',
       kind: 'user',
       text: 'look',
       state: 'complete',
-      attachments: [picture(9)],
+      attachments: [video(9)],
     },
-    tool('b', [picture(2), { path: '/x.pdf', name: 'x.pdf', mediaType: 'application/pdf' }]),
-    tool('c', [picture(1)], 'view_image'),
+    tool('b', [video(2), { path: '/x.pdf', name: 'x.pdf', mediaType: 'application/pdf' }]),
+    tool('c', [video(1)]),
     tool('d', undefined),
   ];
-  expect(turnImages(items).map((image) => image.name)).toEqual(['frame-1.png', 'frame-2.png']);
+  expect(turnImages(items).map((image) => image.name)).toEqual(['frame-1.mp4', 'frame-2.mp4']);
 });
 
 async function render(items: Item[], observer?: typeof IntersectionObserver) {
@@ -77,19 +77,19 @@ async function render(items: Item[], observer?: typeof IntersectionObserver) {
   return { container, readImage };
 }
 
-it('shows the latest pictures as thumbnails that enlarge, and counts the earlier ones', async () => {
+it('shows the latest videos as thumbnails that enlarge, and counts the earlier ones', async () => {
   const count = TURN_IMAGES_SHOWN + 2;
-  const items = Array.from({ length: count }, (_, n) => tool(`c${n}`, [picture(n)]));
+  const items = Array.from({ length: count }, (_, n) => tool(`c${n}`, [video(n)]));
   const { container, readImage } = await render(items);
   const thumbnails = [...container.querySelectorAll('.image-thumbnail')];
   expect(thumbnails).toHaveLength(TURN_IMAGES_SHOWN);
-  expect(thumbnails[0].getAttribute('aria-label')).toBe('Enlarge frame-2.png');
-  expect(readImage).toHaveBeenCalledWith(`/state/captures/t/made-${count - 1}.png`, '', null);
+  expect(thumbnails[0].getAttribute('aria-label')).toBe('Play video: frame-2.mp4');
+  expect(readImage).not.toHaveBeenCalled();
   expect(container.querySelector('[data-image-gallery]')).not.toBeNull();
-  expect(container.textContent).toContain('2 earlier pictures in this work');
+  expect(container.textContent).toContain('2 earlier videos in this work');
 });
 
-it('reads no picture until its place comes near the viewport', async () => {
+it('mounts a video preview only when its place comes near the viewport', async () => {
   let near: ((records: { isIntersecting: boolean; target: Element }[]) => void) | undefined;
   const watched: Element[] = [];
   class Observer {
@@ -102,18 +102,23 @@ it('reads no picture until its place comes near the viewport', async () => {
     unobserve() {}
     disconnect() {}
   }
-  const { container, readImage } = await render(
-    [tool('a', [picture(1)])],
+  const { container } = await render(
+    [tool('a', [video(1)])],
     Observer as unknown as typeof IntersectionObserver,
   );
-  expect(readImage).not.toHaveBeenCalled();
+  expect(container.querySelector('.video-thumbnail')).toBeNull();
   expect(container.querySelector('.turn-image-place')).not.toBeNull();
   await act(async () => near?.([{ isIntersecting: true, target: watched[0] }]));
-  expect(readImage).toHaveBeenCalledTimes(1);
+  expect(watched).toHaveLength(1);
   expect(container.querySelector('.image-thumbnail')).not.toBeNull();
 });
 
-it('shows nothing for work that kept no picture', async () => {
-  const { container } = await render([tool('a', undefined)]);
+it('neither displays nor reads pictures from older shell calls or view_image', async () => {
+  const picture = { path: '/captures/a.png', name: 'a.png', mediaType: 'image/png' };
+  const { container, readImage } = await render([
+    tool('a', [picture]),
+    tool('b', [{ ...picture, path: '/captures/b.png' }], 'view_image'),
+  ]);
+  expect(readImage).not.toHaveBeenCalled();
   expect(container.innerHTML).toBe('');
 });

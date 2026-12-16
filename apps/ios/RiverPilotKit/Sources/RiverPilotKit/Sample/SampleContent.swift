@@ -85,8 +85,21 @@ enum SampleContent {
                     """, minutesAgo: 12),
             ],
             restart: [
-                item(restart, "restart-1", .user, "Once the loader fix is in, restart the run.", minutesAgo: 9),
-                item(restart, "restart-2", .assistant, "The fix is ready. Two checkpoints are from before the spike, so the choice is yours.", minutesAgo: 5),
+                item(restart, "restart-1", .user, "Did we lose anything?", minutesAgo: 12),
+                item(restart, "restart-2", .assistant, "Only the steps after the spike. Every checkpoint before it is safe.", minutesAgo: 11),
+                item(restart, "restart-3", .user, "Once the loader fix is in, restart the run.", minutesAgo: 9),
+                item(
+                    restart, "restart-4", .assistant,
+                    """
+                    The fix is in. Two checkpoints are from before the spike:
+
+                    | Checkpoint | Loss | To redo |
+                    | --- | --- | --- |
+                    | Step 48,000 | 2.31 | 40 min |
+                    | Step 46,000 | 2.34 | 7 hours |
+
+                    I would take 48,000. The choice is yours.
+                    """, minutesAgo: 5),
                 item(
                     restart, restartQuestion, .question, question, minutesAgo: 4, state: .pending,
                     request: ItemRequest(
@@ -101,8 +114,22 @@ enum SampleContent {
                 item(warmup, warmupTool, .tool, minutesAgo: 1, state: .running, tool: shell("python sweep.py --warmup 2000")),
             ],
             report: [
-                item(report, "report-1", .user, "Write up the evals for step 48,000 and share the report with the team.", minutesAgo: 26),
-                item(report, "report-2", .assistant, "The report is written. Coding is up 3.1 points and reasoning is flat. Publishing it needs your OK.", minutesAgo: 8),
+                item(report, "report-1", .user, "How does it look?", minutesAgo: 29),
+                item(report, "report-2", .assistant, "Better. Coding moved the most, and nothing got worse.", minutesAgo: 28),
+                item(report, "report-3", .user, "Write up the evals for step 48,000 and share the report with the team.", minutesAgo: 26),
+                item(
+                    report, "report-4", .assistant,
+                    """
+                    The report is written:
+
+                    | Evals | Score | Change |
+                    | --- | --- | --- |
+                    | Coding | 71.4 | +3.1 |
+                    | Reasoning | 64.0 | 0.0 |
+                    | Writing | 78.2 | +0.8 |
+
+                    Publishing it needs your OK.
+                    """, minutesAgo: 8),
                 item(
                     report, reportApproval, .approval, "python tools/publish.py reports/step-48000.html", minutesAgo: 7, state: .pending,
                     request: ItemRequest(id: reportApproval, question: false)),
@@ -135,8 +162,9 @@ enum SampleContent {
                 at: timestamp(now, minutesAgo: minutesAgo), kind: kind, text: text)
         }
         let prs = [
-            pull(128, spike, "Restore the shard counter on resume", checks: "Checks passed", review: "APPROVED"),
-            pull(131, loader, "Read two batches ahead in the loader", checks: "Checks running", review: "REVIEW_REQUIRED"),
+            pull(128, spike, "Restore the shard counter on resume", checks: "passed", review: "APPROVED"),
+            pull(131, loader, "Read two batches ahead in the loader", checks: "passed", review: "APPROVED"),
+            pull(133, warmup, "Let a sweep set the warmup length", checks: "pending", review: "REVIEW_REQUIRED"),
         ]
         return MobileDashboard(
             prs: prs,
@@ -169,6 +197,28 @@ enum SampleContent {
                     ["id": "1", "content": "Warm up over 500 steps", "status": "completed"],
                     ["id": "2", "content": "Warm up over 1,000 steps", "status": "completed"],
                     ["id": "3", "content": "Warm up over 2,000 steps", "status": "in_progress"],
+                ],
+            ],
+            [
+                "id": "plan-report", "kind": "plan", "title": "Share the new evals", "state": "active", "revision": 2,
+                "threadId": .string(report), "threadTitle": "Publish the eval report", "tasks": ["done": 3, "total": 4],
+                "at": .string(timestamp(now, minutesAgo: 8)), "text": "Run every suite, compare with step 40,000, then publish.",
+                "todos": [
+                    ["id": "1", "content": "Run the eval suites", "status": "completed"],
+                    ["id": "2", "content": "Compare with step 40,000", "status": "completed"],
+                    ["id": "3", "content": "Write the report", "status": "completed"],
+                    ["id": "4", "content": "Publish it", "status": "in_progress"],
+                ],
+            ],
+            [
+                "id": "plan-loader", "kind": "plan", "title": "Cut the wait for data", "state": "active", "revision": 1,
+                "threadId": .string(loader), "threadTitle": "Speed up the data loader", "tasks": ["done": 3, "total": 4],
+                "at": .string(timestamp(now, minutesAgo: 38)), "text": "Measure the wait, read ahead, then measure again.",
+                "todos": [
+                    ["id": "1", "content": "Measure the wait", "status": "completed"],
+                    ["id": "2", "content": "Read two batches ahead", "status": "completed"],
+                    ["id": "3", "content": "Measure again", "status": "completed"],
+                    ["id": "4", "content": "Merge the fix", "status": "in_progress"],
                 ],
             ],
         ]

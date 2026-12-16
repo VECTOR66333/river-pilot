@@ -1,15 +1,10 @@
-import { lazy, type ReactNode, Suspense, useState } from 'react';
-import { useWearsSortie } from './sortie/worn';
+import { type ReactNode, Suspense, useState } from 'react';
+import { palettes } from './colorTheme';
 import { storedPreference } from './storedPreference';
-import { useWearsZoomer } from './zoomer/worn';
+import { useWornPalette } from './wornPalette';
 
 /** Stroke-based pushpin path in a 24×24 box, shared between the status dock and outline pin. */
 export const PIN_STROKE_PATH = 'M8 3h8M10 3v6.5L6.5 13v2h11v-2L14 9.5V3M12 15v6';
-
-/** Sortie's speaker, which only a window wearing Sortie loads. */
-const SoundToggle = lazy(() => import('./sortie/SoundToggle'));
-/** Zoomer Mode's speaker, which only a window wearing Zoomer Mode loads. */
-const ZoomerSoundToggle = lazy(() => import('./zoomer/SoundToggle'));
 
 /** Whether the status bar keeps its row or waits behind its pin, saved on this device. */
 const statusBarPin = storedPreference<'pinned' | 'unpinned'>('river-pilot-status-bar', (saved) =>
@@ -26,8 +21,8 @@ const statusBarPin = storedPreference<'pinned' | 'unpinned'>('river-pilot-status
 export function StatusDock({ children }: { children: ReactNode }) {
   const pinned = statusBarPin.use() === 'pinned';
   const [resting, setResting] = useState(false);
-  const sortie = useWearsSortie();
-  const zoomer = useWearsZoomer();
+  const worn = useWornPalette();
+  const StatusControl = palettes.find((theme) => theme.id === worn)?.StatusControl;
   return (
     <div
       className="status-dock"
@@ -37,14 +32,9 @@ export function StatusDock({ children }: { children: ReactNode }) {
       onBlur={() => setResting(false)}
     >
       {children}
-      {sortie && (
+      {StatusControl && (
         <Suspense fallback={null}>
-          <SoundToggle />
-        </Suspense>
-      )}
-      {zoomer && (
-        <Suspense fallback={null}>
-          <ZoomerSoundToggle />
+          <StatusControl />
         </Suspense>
       )}
       <button

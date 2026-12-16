@@ -118,7 +118,9 @@ struct ShellRenderTests {
                 UserBubble(text: "Use the staging key instead.", note: "Joining turn")
                 UserBubble(text: "The March export is a few cents off the ledger. Find out why and fix it.", note: "Queued")
                 WorkLine(summary: WorkSummary(items: items), live: false)
-                MarkdownView(text: "The export rounds each line and then adds them up; the ledger adds first and rounds once.")
+                UserBubble(text: "How far off?")
+                MarkdownView(text: "Two exports are off:\n\n| Export | Off by | Lines |\n| --- | --- | --- |\n| March | 0.04 | 1,204 |\n| April | 0.02 | 988 |\n\n- Both are **rounding**, not missing lines\n- Every other month matches the ledger to the cent, so nothing else needs a second look")
+                MarkdownView(text: "The export rounds each line and then adds them up; the ledger adds first and rounds once, in `export.py`.\n\n```python\ntotal = round(sum(lines), 2)\n```")
                 WorkLine(summary: WorkSummary(items: items + [live]), live: true)
                 StoppedBanner(disconnected: false)
             }

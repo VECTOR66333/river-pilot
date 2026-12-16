@@ -5,10 +5,9 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { applyPalette, palettes, type Palette } from '../src/colorTheme';
 import { ThemePicker } from '../src/ThemePicker';
+import { baseStyle, paletteStyles } from './themeStyles';
 
-const sheets = ['style.css', 'themes.css'].map((file) =>
-  readFileSync(`${import.meta.dirname}/../src/${file}`, 'utf8'),
-);
+const sheets = [baseStyle, ...paletteStyles].map((file) => readFileSync(file, 'utf8'));
 const variables = [...new Set(sheets.join('').match(/--[\w-]+(?=:)/g))];
 const modes = ['light', 'dark'];
 let container: HTMLDivElement;
@@ -49,8 +48,7 @@ const colours = (element: Element) => {
 };
 
 // Each mode and theme the window wears is a case of its own: reading every
-// variable of every tile is jsdom's slowest work, and one case does a twelfth
-// of it.
+// variable of every tile is jsdom's slowest work.
 test.each(modes.flatMap((mode) => palettes.map(({ id }) => [mode, id] as const)))(
   'a tile shows its own theme in a %s window wearing %s',
   (mode, worn) => {

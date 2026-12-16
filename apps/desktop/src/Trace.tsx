@@ -396,9 +396,19 @@ function prName(url: unknown): string {
 /** The arguments of an `edit_file` call that its diff shows. */
 const DIFFED = new Set(['path', 'old_string', 'new_string', 'edits']);
 
+/** Replacements rendered as inline diffs for `edit_file` and `update_brief`. */
+function diffedEdits(tool: Tool): { path: string; before: string; after: string }[] {
+  if (tool.name !== 'edit_file' && tool.name !== 'update_brief') return [];
+  return replacements(tool);
+}
+
 function fields(tool: Tool): [string, string][] {
+  const hasBriefDiff = tool.name === 'update_brief' && diffedEdits(tool).length > 0;
   return Object.entries(args(tool))
-    .filter(([key]) => tool.name !== 'edit_file' || !DIFFED.has(key))
+    .filter(
+      ([key]) =>
+        (tool.name !== 'edit_file' || !DIFFED.has(key)) && (!hasBriefDiff || key !== 'edits'),
+    )
     .filter(([, value]) => value !== undefined && value !== null && value !== '')
     .map(([key, value]) => [
       key,
@@ -805,13 +815,12 @@ function ToolBody({ tool, highlight = false }: { tool: Tool; highlight?: boolean
   return (
     <div className="trace-body">
       {highlight &&
-        tool.name === 'edit_file' &&
-        replacements(tool).map((edit, index) => (
+        diffedEdits(tool).map((edit, index) => (
           <InlineDiff
             key={index}
             before={edit.before}
             after={edit.after}
-            label={edit.path && <PathLink path={edit.path}>{edit.path}</PathLink>}
+            label={edit.path ? <PathLink path={edit.path}>{edit.path}</PathLink> : undefined}
           />
         ))}
       {fields(tool).map(([key, value]) => (

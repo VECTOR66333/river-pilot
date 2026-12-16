@@ -54,7 +54,17 @@ pub async fn fork_to_host(core: &Core, id: &str, item: Option<&str>, host: &str)
 
 /// The link to `host` that thread `id` can be handed over on.
 fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
-    let thread = core.state.store.lock().thread(id)?;
+    let thread = {
+        let store = core.state.store.lock();
+        let thread = store.thread(id)?;
+        if store.has_external_team_requests(id)? {
+            bail!(
+                "{} has active external team requests and cannot be handed off",
+                thread.title
+            );
+        }
+        thread
+    };
     if thread.host == host {
         bail!(
             "{} already runs on that host; use Fork thread to fork it there",
@@ -93,6 +103,9 @@ pub(crate) fn require_peer_supports_flags(
 ) -> Result<()> {
     if flags.is_empty() {
         return Ok(());
+    }
+    if crate::team_sharing::is_local_only_flags(flags) {
+        bail!("Local-only threads cannot be handed off to another host");
     }
     if peer.capability(link::wire::THREAD_FLAGS) != Some(true) {
         bail!(

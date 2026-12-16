@@ -881,11 +881,13 @@ impl Drop for Loop {
 
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tool(
     host: &dyn Host,
     executor: &dyn Executor,
     cwd: &std::path::Path,
     call_id: &str,
+    tool_name: &str,
     operation: Operation,
     skill: Option<Result<Skill, String>>,
     input_id: Option<&str>,
@@ -899,6 +901,9 @@ async fn run_tool(
         Operation::Host { name, arguments } => {
             // A host tool, such as commit, can read or change the workspace.
             executor.fence().await;
+            if let Some(reason) = host.tool_unavailable(&name) {
+                return failed(reason);
+            }
             match host.call(&name, arguments, input_id).await {
                 Ok(value) => Outcome {
                     output: value.to_string(),
@@ -923,7 +928,13 @@ async fn run_tool(
                 Err(error) => failed(format!("{error:#}")),
             }
         }
-        operation => executor.execute(cwd, call_id, operation).await,
+        operation => {
+            executor
+                .execute_checked(cwd, call_id, operation, &|| {
+                    host.tool_unavailable(tool_name)
+                })
+                .await
+        }
     }
 }
 
@@ -968,7 +979,10 @@ pub fn spawn(
                 warn!(err = %format!("{err:#}"), "workspace discovery failed");
                 Discovery::default()
             });
-        let skills = if settings.read_only {
+        let confined = settings.read_only || host.confine_workspace();
+        let skills = if !host.allow_builtin("skill_use") {
+            Vec::new()
+        } else if confined {
             tools::confine_skills(&settings.cwd, true, discovery.skills.clone())
         } else {
             match crate::skills::with_optional(discovery.skills.clone(), &settings.optional_skills)
@@ -982,7 +996,11 @@ pub fn spawn(
         };
         let docs = context::with_global(
             settings.global_agents_md.as_deref(),
-            tools::confine_docs(&settings.cwd, settings.read_only, discovery.docs),
+            if executor.is_confined() {
+                discovery.docs
+            } else {
+                tools::confine_docs(&settings.cwd, confined, discovery.docs)
+            },
         );
         let instructions = context::instructions_with_global(
             &Instructions {
@@ -1563,7 +1581,10 @@ impl Loop {
                             self.calibration_reasoning_included = run.reasoning_included;
                             self.completed(completion, run.answers_current_request, run.calls_running, run.input_id).await?
                         }
-                        Ok(Err(error)) if self.should_compact_and_retry(&error) => {
+                        Ok(Err(error))
+                            if self.should_compact_and_retry(&error)
+                                && self.host.tool_unavailable("compact").is_none() =>
+                        {
                             self.held.clear();
                             warn!(%error, "model call failed near the context limit; compacting and retrying");
                             self.retried_after_compaction = true;
@@ -1992,14 +2013,21 @@ impl Loop {
         self.disqualify_silent_tick();
         let executor = executor.unwrap_or_else(|| self.executor.clone());
         let discovery = executor.discover(&cwd).await?;
-        let skills = if self.settings.read_only {
+        let confined = self.settings.read_only || self.host.confine_workspace();
+        let skills = if !self.host.allow_builtin("skill_use") {
+            Vec::new()
+        } else if confined {
             tools::confine_skills(&cwd, true, discovery.skills)
         } else {
             crate::skills::with_optional(discovery.skills, &self.settings.optional_skills)?
         };
         let docs = context::with_global(
             self.settings.global_agents_md.as_deref(),
-            tools::confine_docs(&cwd, self.settings.read_only, discovery.docs),
+            if executor.is_confined() {
+                discovery.docs
+            } else {
+                tools::confine_docs(&cwd, confined, discovery.docs)
+            },
         );
         let instructions = context::instructions_with_global(
             &Instructions {
@@ -2087,9 +2115,11 @@ impl Loop {
             }
         }
         if let Some(plan) = self.requested_compaction.take() {
-            self.disqualify_silent_tick();
-            self.start_compaction(plan).await?;
-        } else {
+            if self.host.tool_unavailable("compact").is_none() {
+                self.disqualify_silent_tick();
+                self.start_compaction(plan).await?;
+            }
+        } else if self.host.tool_unavailable("compact").is_none() {
             self.maybe_compact().await?;
         }
         if !matches!(self.phase, Phase::Turn) {
@@ -2557,11 +2587,17 @@ impl Loop {
                 }
                 let translated = tools::translate(&self.specs, &call.name, &call.arguments)
                     .and_then(|(operation, class)| {
+                        // Confined sessions (external team turns) may read back
+                        // only captures created by this session itself — never
+                        // saved owner captures from `captures/<thread_id>`.
                         let capture_read = matches!(&operation, Operation::ReadFile { path, .. }
                             if self.captures.contains(&PathBuf::from(path))
-                                || self.executor.saved_capture(Path::new(path)));
+                                || (!self.host.confine_workspace()
+                                    && self.executor.saved_capture(Path::new(path))));
                         if self.settings.read_only && !capture_read {
                             tools::confine(&self.settings.cwd, &operation)?;
+                        } else if self.host.confine_workspace() && !capture_read {
+                            tools::confine_workspace(&self.settings.cwd, &operation)?;
                         }
                         Ok((operation, class, capture_read))
                     });
@@ -2578,6 +2614,18 @@ impl Loop {
                         .await?;
                     }
                     Ok((Operation::Compact, _, _)) => {
+                        if let Some(reason) = self.host.tool_unavailable(&call.name) {
+                            self.finish(
+                                call.call_id,
+                                Outcome {
+                                    output: format!("Error: {reason}"),
+                                    is_error: true,
+                                    ..Outcome::default()
+                                },
+                            )
+                            .await?;
+                            continue;
+                        }
                         if self.requested_compaction.is_none() {
                             self.requested_compaction = compaction::requested_plan(
                                 &self.originals,
@@ -2628,23 +2676,50 @@ impl Loop {
                         let name = call.name.clone();
                         let input_id = input_id.clone();
                         let read_only = self.settings.read_only;
+                        let confine_workspace = self.host.confine_workspace();
+                        let extra_protected = if confine_workspace {
+                            self.host.confined_extra_protected()
+                        } else {
+                            Vec::new()
+                        };
                         let task = tokio::spawn(async move {
                             let outcome = AssertUnwindSafe(async {
-                                let inspect = crate::policy::needs_protected_dirs_for_policy(
-                                    policy,
-                                    &operation,
-                                    capture_read,
-                                );
-                                // A read-only session's paths were confined as given.
-                                let expand = !read_only && operation.names_tmpdir();
+                                let inspect = confine_workspace
+                                    || crate::policy::needs_protected_dirs_for_policy(
+                                        policy,
+                                        &operation,
+                                        capture_read,
+                                    );
+                                // A read-only or confined session's paths were confined as given.
+                                let expand =
+                                    !read_only && !confine_workspace && operation.names_tmpdir();
                                 let classified = if inspect || expand {
                                     let cwd_for_policy = cwd.clone();
                                     let executor_for_policy = executor.clone();
                                     let op_for_policy = operation.clone();
+                                    let extra_for_policy = extra_protected.clone();
                                     tokio::task::spawn_blocking(move || {
+                                        if confine_workspace
+                                            && let Some(denied) =
+                                                crate::policy::confined_operation_denied(
+                                                    &cwd_for_policy,
+                                                    &op_for_policy,
+                                                    base_class,
+                                                    capture_read,
+                                                    &extra_for_policy,
+                                                )
+                                        {
+                                            return Err(denied);
+                                        }
                                         let thread_tmpdir = executor_for_policy.thread_tmpdir();
                                         let operation = if expand {
-                                            op_for_policy.in_tmpdir(thread_tmpdir.as_deref()?)?
+                                            let Some(td) = thread_tmpdir.as_deref() else {
+                                                return Ok(None);
+                                            };
+                                            match op_for_policy.in_tmpdir(td) {
+                                                Some(op) => op,
+                                                None => return Ok(None),
+                                            }
                                         } else {
                                             op_for_policy
                                         };
@@ -2661,17 +2736,27 @@ impl Loop {
                                                 &operation, base_class,
                                             )
                                         };
-                                        Some((operation, class))
+                                        Ok(Some((operation, class)))
                                     })
                                     .await
-                                    .unwrap_or(Some((
+                                    .unwrap_or(Ok(Some((
                                         operation,
                                         crate::policy::Class::RestrictedEdit,
-                                    )))
+                                    ))))
                                 } else {
                                     let class =
                                         crate::policy::fast_effective_class(&operation, base_class);
-                                    Some((operation, class))
+                                    Ok(Some((operation, class)))
+                                };
+                                let classified = match classified {
+                                    Ok(v) => v,
+                                    Err(denied) => {
+                                        return Outcome {
+                                            output: format!("Error: {denied}"),
+                                            is_error: true,
+                                            ..Outcome::default()
+                                        };
+                                    }
                                 };
                                 // Never the literal path: `$TMPDIR/x` would make a folder
                                 // named `$TMPDIR` in the workspace.
@@ -2706,12 +2791,21 @@ impl Loop {
                                         is_error: true,
                                         ..Outcome::default()
                                     }
+                                } else if approval
+                                    && let Some(reason) = host.tool_unavailable(&name)
+                                {
+                                    Outcome {
+                                        output: format!("Error: {reason}"),
+                                        is_error: true,
+                                        ..Outcome::default()
+                                    }
                                 } else {
                                     run_tool(
                                         &*host,
                                         &*executor,
                                         &cwd,
                                         &call_id,
+                                        &name,
                                         operation,
                                         skill,
                                         input_id.as_deref(),
@@ -3205,5 +3299,228 @@ mod tests {
         assert_eq!(heartbeat_wait(minutes(10), 3), HEARTBEAT_CAP);
         assert_eq!(heartbeat_wait(minutes(10), 40), HEARTBEAT_CAP);
         assert_eq!(heartbeat_wait(minutes(90), 5), minutes(90));
+    }
+
+    #[tokio::test]
+    async fn run_tool_rechecks_tool_unavailable_after_executor_fence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FlipHost {
+            revoked: Arc<AtomicBool>,
+            called: Arc<AtomicBool>,
+        }
+        impl Host for FlipHost {
+            fn specs(&self) -> Vec<Spec> {
+                Vec::new()
+            }
+            fn call<'a>(
+                &'a self,
+                _name: &'a str,
+                _arguments: serde_json::Value,
+                _input_id: Option<&'a str>,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<serde_json::Value>> {
+                self.called.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+            }
+            fn approve<'a>(&'a self, _request: Approval) -> crate::tools::BoxFuture<'a, bool> {
+                Box::pin(async { true })
+            }
+            fn policy(&self) -> crate::Policy {
+                crate::Policy::default()
+            }
+            fn tool_unavailable(&self, _name: &str) -> Option<String> {
+                self.revoked
+                    .load(Ordering::SeqCst)
+                    .then(|| "External team authorization was revoked".to_owned())
+            }
+        }
+        struct FlipExecutor {
+            revoked: Arc<AtomicBool>,
+            executed: Arc<AtomicBool>,
+        }
+        impl Executor for FlipExecutor {
+            fn discover<'a>(
+                &'a self,
+                _cwd: &'a Path,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<crate::ops::Discovery>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn fence(&self) -> crate::tools::BoxFuture<'_, ()> {
+                self.revoked.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+            fn execute<'a>(
+                &'a self,
+                _cwd: &'a Path,
+                _call_id: &'a str,
+                _operation: Operation,
+            ) -> crate::tools::BoxFuture<'a, Outcome> {
+                self.executed.store(true, Ordering::SeqCst);
+                Box::pin(async { Outcome::default() })
+            }
+            fn read_skill<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<String>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn capture_output<'a>(
+                &'a self,
+                _output: &'a str,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<std::path::PathBuf>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn stage_attachment<'a>(
+                &'a self,
+                _path: &'a Path,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<std::path::PathBuf>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn kill(&self, _call_id: &str) {}
+            fn kill_all(&self) {}
+            fn interrupt_all(&self) {}
+        }
+
+        // Host tool revoked while waiting on `executor.fence()`.
+        let revoked = Arc::new(AtomicBool::new(false));
+        let called = Arc::new(AtomicBool::new(false));
+        let executed = Arc::new(AtomicBool::new(false));
+        let host = FlipHost {
+            revoked: Arc::clone(&revoked),
+            called: Arc::clone(&called),
+        };
+        let executor = FlipExecutor {
+            revoked: Arc::clone(&revoked),
+            executed: Arc::clone(&executed),
+        };
+        let out = run_tool(
+            &host,
+            &executor,
+            Path::new("."),
+            "call-1",
+            "read_thread",
+            Operation::Host {
+                name: "read_thread".into(),
+                arguments: serde_json::json!({}),
+            },
+            None,
+            None,
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(out.output.contains("revoked"), "{}", out.output);
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "host.call must not run after post-fence revocation"
+        );
+
+        // Workspace tool (`bash`) revoked while waiting on `executor.fence()`.
+        revoked.store(false, Ordering::SeqCst);
+        let out = run_tool(
+            &host,
+            &executor,
+            Path::new("."),
+            "call-2",
+            "bash",
+            Operation::Shell {
+                command: "true".into(),
+                max_output: 1024,
+                timeout_secs: 5,
+            },
+            None,
+            None,
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(out.output.contains("revoked"), "{}", out.output);
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "executor.execute must not run after post-fence revocation"
+        );
+
+        // Real `LocalExecutor` edit-lock wait: hold `executor.edits`, spawn
+        // `WriteFile` and `EditFile` through `run_tool`, flip `revoked = true`
+        // BEFORE releasing the edit lock, and prove NEITHER file is mutated!
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, "before\n").unwrap();
+        let target_new = dir.path().join("never-written.txt");
+        let real_exec = Arc::new(crate::ops::LocalExecutor::new(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let edit_revoked = Arc::new(AtomicBool::new(false));
+        let edit_host = Arc::new(FlipHost {
+            revoked: Arc::clone(&edit_revoked),
+            called: Arc::new(AtomicBool::new(false)),
+        });
+
+        let guard = real_exec.lock_edits_for_test().await;
+        let exec_w = Arc::clone(&real_exec);
+        let host_w = Arc::clone(&edit_host);
+        let cwd_w = dir.path().to_path_buf();
+        let write_task = tokio::spawn(async move {
+            run_tool(
+                &*host_w,
+                &*exec_w,
+                &cwd_w,
+                "call-write",
+                "write_file",
+                Operation::WriteFile {
+                    path: "never-written.txt".into(),
+                    content: "must not exist".into(),
+                },
+                None,
+                None,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        edit_revoked.store(true, Ordering::SeqCst);
+        drop(guard);
+        let write_out = write_task.await.unwrap();
+        assert!(write_out.is_error);
+        assert!(write_out.output.contains("revoked"), "{}", write_out.output);
+        assert!(
+            !target_new.exists(),
+            "WriteFile must NOT create file when revoked while waiting on edit lock"
+        );
+
+        edit_revoked.store(false, Ordering::SeqCst);
+        let guard = real_exec.lock_edits_for_test().await;
+        let exec_e = Arc::clone(&real_exec);
+        let host_e = Arc::clone(&edit_host);
+        let cwd_e = dir.path().to_path_buf();
+        let edit_task = tokio::spawn(async move {
+            run_tool(
+                &*host_e,
+                &*exec_e,
+                &cwd_e,
+                "call-edit",
+                "edit_file",
+                Operation::EditFile {
+                    edits: vec![crate::tools::Edit {
+                        path: "existing.txt".into(),
+                        old: "before".into(),
+                        new: "mutated".into(),
+                        replace_all: false,
+                    }],
+                },
+                None,
+                None,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        edit_revoked.store(true, Ordering::SeqCst);
+        drop(guard);
+        let edit_out = edit_task.await.unwrap();
+        assert!(edit_out.is_error);
+        assert!(edit_out.output.contains("revoked"), "{}", edit_out.output);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "before\n",
+            "EditFile must NOT modify file when revoked while waiting on edit lock"
+        );
     }
 }

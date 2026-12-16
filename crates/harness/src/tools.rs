@@ -225,6 +225,25 @@ pub trait Host: Send + Sync {
         None
     }
 
+    /// Whether built-in tool `name` (`bash`, `search`, `read_file`, etc.) is
+    /// offered to this session (`tools::available`). Defaults to `true`.
+    fn allow_builtin(&self, _name: &str) -> bool {
+        true
+    }
+
+    /// Whether file operations (`read_file`, `search`, `view_image`,
+    /// `edit_file`, `write_file`) and discovered repo docs/skills must stay
+    /// strictly confined inside `cwd` even when `read_only` is `false`.
+    fn confine_workspace(&self) -> bool {
+        false
+    }
+
+    /// Additional River Pilot state/data directories that a confined session's
+    /// workspace root must never equal or enclose (such as `core.state.root`).
+    fn confined_extra_protected(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
     /// The current workspace binding, refreshed before each model call.
     fn workspace(&self) -> Result<Option<std::path::PathBuf>> {
         Ok(None)
@@ -619,7 +638,10 @@ pub fn builtin_specs() -> Vec<Spec> {
 pub fn available(host: &dyn Host, read_only: bool) -> Vec<Spec> {
     builtin_specs()
         .into_iter()
-        .filter(|spec| !read_only || READ_ONLY_BUILTINS.contains(&spec.name.as_str()))
+        .filter(|spec| {
+            host.allow_builtin(&spec.name)
+                && (!read_only || READ_ONLY_BUILTINS.contains(&spec.name.as_str()))
+        })
         .chain(host.specs())
         .collect()
 }
@@ -694,6 +716,96 @@ pub fn confine(cwd: &std::path::Path, operation: &Operation) -> Result<(), Strin
                 root.display()
             ));
         }
+    }
+    Ok(())
+}
+
+/// Rejects any file operation whose path escapes `cwd` (via `..`, absolute
+/// paths, symlinks, dangling symlinks, or `$TMPDIR`), and rejects `Shell`
+/// calls. Used for write-capable but workspace-confined sessions (such as
+/// external-team `Write` turns).
+pub fn confine_workspace(cwd: &std::path::Path, operation: &Operation) -> Result<(), String> {
+    if operation.names_tmpdir() {
+        return Err("paths under $TMPDIR are outside the workspace".to_owned());
+    }
+    let root = std::fs::canonicalize(cwd)
+        .map_err(|error| format!("resolving the workspace {}: {error}", cwd.display()))?;
+    match operation {
+        Operation::ReadFile { path, .. } | Operation::ViewImage { path } => {
+            check_confined_existing(&root, cwd, path)
+        }
+        Operation::Search(args) => {
+            for path in &args.paths {
+                check_confined_existing(&root, cwd, path)?;
+            }
+            Ok(())
+        }
+        Operation::EditFile { edits } => {
+            for edit in edits {
+                check_confined_existing(&root, cwd, &edit.path)?;
+            }
+            Ok(())
+        }
+        Operation::WriteFile { path, .. } => check_confined_write(&root, cwd, path),
+        Operation::Compact | Operation::Host { .. } | Operation::SkillUse { .. } => Ok(()),
+        Operation::Shell { .. } => {
+            Err("shell commands are not permitted in a workspace-confined session".to_owned())
+        }
+    }
+}
+
+fn check_confined_existing(root: &Path, cwd: &Path, raw: &str) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(cwd.join(raw))
+        .map_err(|error| format!("resolving {raw}: {error}"))?;
+    if !resolved.starts_with(root) {
+        return Err(format!(
+            "{raw} is outside the workspace; this session may access only files under {}",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn check_confined_write(root: &Path, cwd: &Path, raw: &str) -> Result<(), String> {
+    let candidate = cwd.join(raw);
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            let resolved = std::fs::canonicalize(&candidate)
+                .map_err(|error| format!("resolving symlink {raw}: {error}"))?;
+            if !resolved.starts_with(root) {
+                return Err(format!(
+                    "{raw} is a symlink outside the workspace; this session may write only under {}",
+                    root.display()
+                ));
+            }
+            return Ok(());
+        }
+        return check_confined_existing(root, cwd, raw);
+    }
+    let mut cur = candidate.as_path();
+    let mut suffix = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return Err(format!("{raw} is outside the workspace"));
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("{raw} traverses a dangling symlink"));
+        }
+        suffix.push(name);
+        let Some(parent) = cur.parent() else {
+            return Err(format!("{raw} is outside the workspace"));
+        };
+        cur = parent;
+    }
+    let resolved_anc =
+        std::fs::canonicalize(cur).map_err(|error| format!("resolving {raw}: {error}"))?;
+    if !resolved_anc.starts_with(root) {
+        return Err(format!(
+            "{raw} is outside the workspace; this session may write only under {}",
+            root.display()
+        ));
     }
     Ok(())
 }

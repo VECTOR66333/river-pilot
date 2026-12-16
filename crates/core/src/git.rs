@@ -7,21 +7,229 @@ use crate::{
 };
 
 /// Flags prepended to read-only `git` inspection commands so inspecting an
-/// untrusted checkout cannot execute a repository's `core.fsmonitor` or hooks.
+/// untrusted checkout cannot execute a repository's `core.fsmonitor`, hooks,
+/// or GPG signature verification helpers (`gpg.program`).
 #[cfg(not(windows))]
 pub(crate) const SAFE_INSPECT_ARGS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=false",
 ];
 
 #[cfg(windows)]
-pub(crate) const SAFE_INSPECT_ARGS: &[&str] =
-    &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL"];
+pub(crate) const SAFE_INSPECT_ARGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=NUL",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=false",
+];
 
-/// Runs a read-only `git` inspection command with `core.fsmonitor` and
-/// `core.hooksPath` disabled.
+/// Baseline environment variables applied to read-only Git inspection commands
+/// when a checkout may be shared: disables external diff commands, system
+/// gitattributes, partial-clone lazy fetches (Git >= 2.44), proxy commands
+/// (`core.gitProxy` is first-match-wins), user-initiated protocol transports,
+/// and `core.sshCommand` (including preventing `credentials::Before::stderr`
+/// from running `ssh -G -F <repo>`).
+pub(crate) const SANDBOXED_GIT_ENVS: &[(&str, &str)] = &[
+    ("GIT_EXTERNAL_DIFF", ""),
+    ("GIT_ATTR_NOSYSTEM", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_PROXY_COMMAND", ""),
+    ("GIT_PROTOCOL_FROM_USER", "0"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_SSH_COMMAND", "false"),
+];
+
+/// CLI `-c` overrides and environment variables that disable every
+/// repository- or user-configured Git diff/filter/transport/credential helper
+/// (`diff.external`, `diff.*.textconv`, `diff.*.command`,
+/// `filter.*.{clean,smudge,process,required}`, `core.sshCommand`,
+/// `core.gitProxy`, `core.attributesFile`, `core.pager`, `core.askPass`,
+/// `credential.*.helper`, `remote.*.{uploadpack,receivepack,proxy}`,
+/// `protocol.ext.allow`).
+#[derive(Debug, Default)]
+pub(crate) struct DisabledGitHelpers {
+    pub(crate) args: Vec<String>,
+    pub(crate) envs: Vec<(String, String)>,
+}
+
+impl DisabledGitHelpers {
+    pub(crate) fn baseline_envs() -> Self {
+        Self {
+            args: Vec::new(),
+            envs: SANDBOXED_GIT_ENVS
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn arg_refs(&self) -> Vec<&str> {
+        self.args.iter().map(String::as_str).collect()
+    }
+
+    pub(crate) fn env_refs(&self) -> Vec<(&str, &str)> {
+        self.envs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+}
+
+/// Enumerates configured Git helpers in `cwd` (read-only) and builds
+/// [`DisabledGitHelpers`] overrides so inspecting a shared checkout cannot
+/// execute arbitrary workspace scripts (including dotted or `=`-containing
+/// subsection names, `filter.*.required=true`, partial-clone `uploadpack`,
+/// and `ssh -G` `Match exec` via `credentials::Before::stderr`).
+pub(crate) async fn disabled_helpers(
+    operation: &Operation,
+    cwd: &str,
+) -> Result<DisabledGitHelpers> {
+    #[cfg(not(windows))]
+    const NULL_DEV: &str = "/dev/null";
+    #[cfg(windows)]
+    const NULL_DEV: &str = "NUL";
+
+    let mut overrides: std::collections::BTreeMap<String, &str> = [
+        ("diff.external".to_owned(), ""),
+        ("diff.submodule".to_owned(), "short"),
+        ("core.attributesFile".to_owned(), NULL_DEV),
+        ("core.sshCommand".to_owned(), "false"),
+        ("core.gitProxy".to_owned(), "false"),
+        ("credential.helper".to_owned(), ""),
+        ("core.pager".to_owned(), "cat"),
+        ("core.askPass".to_owned(), ""),
+        ("protocol.allow".to_owned(), "never"),
+        ("protocol.file.allow".to_owned(), "never"),
+        ("protocol.git.allow".to_owned(), "never"),
+        ("protocol.ssh.allow".to_owned(), "never"),
+        ("protocol.http.allow".to_owned(), "never"),
+        ("protocol.https.allow".to_owned(), "never"),
+        ("protocol.ext.allow".to_owned(), "never"),
+    ]
+    .into_iter()
+    .collect();
+
+    // Pure read-only config listing (`--list` first so `Operation` keeps the
+    // shared reading and exit code is always 0 even when no helpers exist).
+    let mut query = Vec::with_capacity(SAFE_INSPECT_ARGS.len() + 4);
+    query.extend_from_slice(SAFE_INSPECT_ARGS);
+    query.extend_from_slice(&["config", "--list", "--name-only", "--null"]);
+    let raw = crate::workflow::run_raw(
+        operation,
+        std::time::Duration::from_secs(30),
+        "git",
+        cwd,
+        &query,
+        SANDBOXED_GIT_ENVS,
+    )
+    .await?;
+
+    for key in raw.split('\0').filter(|k| !k.is_empty()) {
+        let Some((first, last)) = key.find('.').zip(key.rfind('.')).filter(|(a, b)| a < b) else {
+            continue;
+        };
+        let section = &key[..first];
+        let subsection = &key[first + 1..last];
+        let var = &key[last + 1..];
+        let sec_lower = section.to_ascii_lowercase();
+        let var_lower = var.to_ascii_lowercase();
+        let matched = match (sec_lower.as_str(), var_lower.as_str()) {
+            ("filter", "clean" | "smudge" | "process") => Some(("", true)),
+            ("filter", "required") => Some(("false", false)),
+            ("diff", "textconv" | "command") => Some(("", false)),
+            ("credential", "helper") => Some(("", false)),
+            ("remote", "uploadpack" | "receivepack") => Some(("false", false)),
+            ("remote", "proxy") => Some(("", false)),
+            ("protocol", "allow") => Some(("never", false)),
+            _ => None,
+        };
+        let Some((value, also_disable_required)) = matched else {
+            continue;
+        };
+        if key.contains(['\n', '\r', '\0']) {
+            bail!(
+                "refusing to inspect shared git checkout {cwd}: helper config key contains control characters"
+            );
+        }
+        overrides.insert(key.to_owned(), value);
+        if also_disable_required {
+            overrides.insert(format!("{section}.{subsection}.required"), "false");
+        }
+    }
+
+    let mut args = Vec::with_capacity(overrides.len() * 2);
+    let mut envs: Vec<(String, String)> = SANDBOXED_GIT_ENVS
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let mut env_config_entries: Vec<(String, &str)> = Vec::new();
+    for (key, value) in overrides {
+        if key.contains('=') {
+            // `git -c` splits on the first `=`, so subsection names containing
+            // `=` are overridden via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*`.
+            env_config_entries.push((key, value));
+        } else {
+            args.push("-c".to_owned());
+            args.push(format!("{key}={value}"));
+        }
+    }
+    if !env_config_entries.is_empty() {
+        let base_count: usize = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let total = base_count + env_config_entries.len();
+        envs.push(("GIT_CONFIG_COUNT".to_owned(), total.to_string()));
+        for (offset, (key, value)) in env_config_entries.into_iter().enumerate() {
+            let idx = base_count + offset;
+            envs.push((format!("GIT_CONFIG_KEY_{idx}"), key));
+            envs.push((format!("GIT_CONFIG_VALUE_{idx}"), value.to_owned()));
+        }
+    }
+    Ok(DisabledGitHelpers { args, envs })
+}
+
+/// Returns `true` when `args` invokes a remote-contacting Git subcommand
+/// (`ls-remote`, `fetch`, `pull`, `push`) that legitimately needs SSH/network
+/// transport; all local read-only inspection subcommands run with
+/// [`SANDBOXED_GIT_ENVS`] so a failed probe (e.g. unborn HEAD) can never invoke
+/// repository-configured `core.sshCommand` / `ssh -G` `Match exec` or lazy fetches.
+fn inspect_contacts_remote(args: &[&str]) -> bool {
+    let mut rest = args;
+    while let [first, tail @ ..] = rest {
+        if !first.starts_with('-') {
+            break;
+        }
+        let takes_value = matches!(
+            *first,
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        );
+        rest = if takes_value {
+            tail.get(1..).unwrap_or_default()
+        } else {
+            tail
+        };
+    }
+    matches!(
+        rest.first().copied(),
+        Some("ls-remote" | "fetch" | "pull" | "push")
+    )
+}
+
+/// Runs a read-only `git` inspection command with `core.fsmonitor`,
+/// `core.hooksPath`, `log.showSignature`, and `gpg.program` disabled (and
+/// [`SANDBOXED_GIT_ENVS`] on local subcommands so failed probes never run
+/// repository-configured `ssh -G` `Match exec` or lazy fetches).
 pub(crate) async fn run_inspect(
     machine: &Machine,
     operation: &Operation,
@@ -31,11 +239,43 @@ pub(crate) async fn run_inspect(
     let mut full = Vec::with_capacity(SAFE_INSPECT_ARGS.len() + args.len());
     full.extend_from_slice(SAFE_INSPECT_ARGS);
     full.extend_from_slice(args);
-    machine.run(operation, "git", cwd, &full).await
+    if inspect_contacts_remote(args) {
+        machine.run(operation, "git", cwd, &full).await
+    } else {
+        crate::workflow::run_within_env(
+            operation,
+            std::time::Duration::from_secs(30),
+            "git",
+            cwd,
+            &full,
+            SANDBOXED_GIT_ENVS,
+        )
+        .await
+    }
 }
 
-/// Runs a bounded read-only `git` inspection command with `core.fsmonitor` and
-/// `core.hooksPath` disabled.
+/// Runs a Git command in `cwd` with `SAFE_INSPECT_ARGS`, `SANDBOXED_GIT_ENVS`,
+/// and every repository/worktree helper enumerated from `helper_cwd` disabled.
+pub(crate) async fn run_sandboxed_within(
+    operation: &Operation,
+    limit: std::time::Duration,
+    cwd: &str,
+    helper_cwd: &str,
+    args: &[&str],
+) -> Result<String> {
+    let helpers = disabled_helpers(operation, helper_cwd).await?;
+    let extra = helpers.arg_refs();
+    let envs = helpers.env_refs();
+    let mut full = Vec::with_capacity(SAFE_INSPECT_ARGS.len() + extra.len() + args.len());
+    full.extend_from_slice(SAFE_INSPECT_ARGS);
+    full.extend_from_slice(&extra);
+    full.extend_from_slice(args);
+    crate::workflow::run_within_env(operation, limit, "git", cwd, &full, &envs).await
+}
+
+/// Runs a bounded read-only `git` inspection command with `core.fsmonitor`,
+/// `core.hooksPath`, `log.showSignature`, and `gpg.program` disabled (and
+/// [`SANDBOXED_GIT_ENVS`] on local subcommands).
 pub(crate) async fn run_inspect_within(
     machine: &Machine,
     operation: &Operation,
@@ -46,9 +286,14 @@ pub(crate) async fn run_inspect_within(
     let mut full = Vec::with_capacity(SAFE_INSPECT_ARGS.len() + args.len());
     full.extend_from_slice(SAFE_INSPECT_ARGS);
     full.extend_from_slice(args);
-    machine
-        .run_within(operation, limit, "git", cwd, &full)
-        .await
+    if inspect_contacts_remote(args) {
+        machine
+            .run_within(operation, limit, "git", cwd, &full)
+            .await
+    } else {
+        crate::workflow::run_within_env(operation, limit, "git", cwd, &full, SANDBOXED_GIT_ENVS)
+            .await
+    }
 }
 
 /// HEAD's commit and subject at `cwd`; `None` outside a repository or

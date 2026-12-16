@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
 import { RepoUrls } from '../src/githubRepositories';
-import { DaemonCapabilities } from '../src/hooks';
+import { DaemonCapabilities, OpenThread, ThreadTitles } from '../src/hooks';
 import {
   clearThreadPrsForTest,
   countPrFilters,
@@ -300,10 +300,11 @@ describe('ThreadPrsPane', () => {
     expect(container.textContent).toContain('Owned by this thread');
     expect(container.textContent).toContain('Mentioned recently');
 
-    // Initially #418 (Owned) is selected -> shows Detach button
+    // Initially #418 (Owned) is selected -> shows status pill and Detach button, no redundant "Owned" eyebrow label
     const inspector = container.querySelector('.thread-prs-inspector')!;
-    expect(inspector.textContent).toContain('Owned by this thread');
+    expect(inspector.querySelector('.thread-prs-status-pill')?.textContent).toBe('Checks passed');
     expect(inspector.textContent).toContain('Detach');
+    expect(inspector.querySelector('.thread-prs-other-thread')).toBeNull();
 
     // Regular click on infra#92 selects it in inspector and hides Detach (strictly non-owned)
     const infraRow = container.querySelector<HTMLElement>(
@@ -312,10 +313,9 @@ describe('ThreadPrsPane', () => {
     await act(async () => {
       infraRow.click();
     });
-    expect(inspector.textContent).toContain('Mentioned in thread · not owned');
     expect(inspector.textContent).toContain('Update soak-test PVC mount options');
     expect(inspector.textContent).not.toContain('Detach');
-    expect(inspector.textContent).toContain('2 mentions · 1/2');
+    expect(inspector.querySelector('.prs-mentions-more')?.textContent).toContain('+1 more');
 
     // No buttons are nested inside role="option" (axe nested-interactive)
     for (const option of container.querySelectorAll('[role="option"]')) {
@@ -332,22 +332,24 @@ describe('ThreadPrsPane', () => {
     });
     expect(mockedOpenLink).not.toHaveBeenCalled();
 
-    // Cycle to older mention and click Jump to mention
-    const olderBtn = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Older mention"]',
-    )!;
+    // Clicking the left part of the Mentions row jumps directly to the latest mention (m3)
+    const latestJumpBtn = inspector.querySelector<HTMLButtonElement>('.prs-mentions-jump')!;
     await act(async () => {
-      olderBtn.click();
+      latestJumpBtn.click();
     });
-    expect(inspector.textContent).toContain('2 mentions · 2/2');
+    expect(onJump).toHaveBeenLastCalledWith('t-storage', 'm3');
 
-    const jumpBtn = [...inspector.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('Jump to mention'),
-    )!;
+    // Expand "+1 more" to reveal older mentions, then click the older mention (m2) to jump to it
+    const moreMentionsBtn = inspector.querySelector<HTMLButtonElement>('.prs-mentions-more')!;
     await act(async () => {
-      jumpBtn.click();
+      moreMentionsBtn.click();
     });
-    expect(onJump).toHaveBeenCalledWith('t-storage', 'm2');
+    expect(moreMentionsBtn.getAttribute('aria-expanded')).toBe('true');
+    const olderMentionBtn = inspector.querySelector<HTMLButtonElement>('.prs-mentions-item-btn')!;
+    await act(async () => {
+      olderMentionBtn.click();
+    });
+    expect(onJump).toHaveBeenLastCalledWith('t-storage', 'm2');
 
     // Ctrl-click (Linux/Win) opens GitHub directly without mutating ownership
     const mergedRow = container.querySelector<HTMLElement>(
@@ -381,7 +383,8 @@ describe('ThreadPrsPane', () => {
     await act(async () => {
       listbox.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Home' }));
     });
-    expect(inspector.textContent).toContain('Owned by this thread');
+    expect(inspector.textContent).toContain('Set WAL synchronous=NORMAL on store init');
+    expect(inspector.textContent).toContain('Detach');
     await act(async () => {
       listbox.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
     });
@@ -711,7 +714,7 @@ describe('ThreadPrsPane', () => {
       }),
     );
     expect(card()).toContain('Older than the list');
-    expect(card()).toContain('Mentioned in thread · not owned');
+    expect(card()).not.toContain('Detach');
 
     // A listed PR, hidden by the filter the user chose.
     const filter = [...container.querySelectorAll<HTMLButtonElement>('.thread-prs-seg')];
@@ -1463,9 +1466,9 @@ describe('ThreadPrsPane', () => {
       );
       for (let i = 0; i < 4; i += 1) await Promise.resolve();
     });
-    const showAllOwned = [...container.querySelectorAll<HTMLButtonElement>('.thread-prs-more')].find(
-      (b) => b.textContent?.includes('Show all 700 owned PRs'),
-    );
+    const showAllOwned = [
+      ...container.querySelectorAll<HTMLButtonElement>('.thread-prs-more'),
+    ].find((b) => b.textContent?.includes('Show all 700 owned PRs'));
     expect(showAllOwned).toBeDefined();
     await act(async () => {
       showAllOwned!.click();
@@ -1576,11 +1579,7 @@ describe('ThreadPrsPane', () => {
     await act(async () => {
       root.render(
         <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
-          <ThreadPrsPane
-            thread={{ ...baseThread, id: 't-hidden-owned' }}
-            active
-            fail={vi.fn()}
-          />
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-hidden-owned' }} active fail={vi.fn()} />
         </DaemonCapabilities>,
       );
       for (let i = 0; i < 4; i += 1) await Promise.resolve();
@@ -1594,7 +1593,407 @@ describe('ThreadPrsPane', () => {
       for (let i = 0; i < 4; i += 1) await Promise.resolve();
     });
     expect(
-      mockedWorkflow.mock.calls.some(([tid, op]) => tid === 't-hidden-owned' && op === 'refresh_prs'),
+      mockedWorkflow.mock.calls.some(
+        ([tid, op]) => tid === 't-hidden-owned' && op === 'refresh_prs',
+      ),
     ).toBe(true);
+  });
+
+  it('collapses all-green checks to one line, surfaces failing/running checks immediately, shows other-thread ownership only when owned elsewhere, and hides +N more on single-mention PRs', async () => {
+    const now = new Date().toISOString();
+    const openThread = vi.fn();
+    const onJump = vi.fn();
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/app',
+      owned: [
+        {
+          url: 'https://github.com/acme/app/pull/801',
+          owner: 'acme',
+          repo: 'app',
+          number: 801,
+          owned: true,
+          mentionCount: 1,
+          mentions: [{ itemId: 'm-801', at: now, kind: 'assistant', snippet: 'All checks green.' }],
+          pr: {
+            id: 'pr-801',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/801',
+            number: 801,
+            title: 'All green ready PR',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/green',
+            headRefOid: 'aaaa111',
+            baseRefName: 'main',
+            checks: 'passed',
+            checkDetails: [
+              { name: 'vitest', state: 'passed', link: 'https://github.com/acme/app/actions/1' },
+              { name: 'clippy', state: 'passed', link: 'https://github.com/acme/app/actions/2' },
+            ],
+            reviewDecision: 'APPROVED',
+            readyToMerge: true,
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/acme/app/pull/802',
+          owner: 'acme',
+          repo: 'app',
+          number: 802,
+          owned: true,
+          mentionCount: 2,
+          mentions: [
+            { itemId: 'm-802-new', at: now, kind: 'assistant', snippet: 'Latest mention' },
+            { itemId: 'm-802-old', at: now, kind: 'user', snippet: 'Earlier mention' },
+          ],
+          pr: {
+            id: 'pr-802',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/802',
+            number: 802,
+            title: 'Failing and running PR',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/failing',
+            headRefOid: 'bbbb222',
+            baseRefName: 'main',
+            checks: 'failed',
+            checkDetails: [
+              { name: 'e2e', state: 'failed', link: 'https://github.com/acme/app/actions/3' },
+              {
+                name: 'mac-build',
+                state: 'pending',
+                link: 'https://github.com/acme/app/actions/4',
+              },
+              { name: 'lint', state: 'passed', link: 'https://github.com/acme/app/actions/5' },
+            ],
+            reviewDecision: 'CHANGES_REQUESTED',
+            unresolvedReviews: 2,
+            mergeable: 'MERGEABLE',
+            mergeStateStatus: 'BEHIND',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      mentioned: [
+        {
+          url: 'https://github.com/acme/app/pull/803',
+          owner: 'acme',
+          repo: 'app',
+          number: 803,
+          owned: false,
+          mentionCount: 1,
+          mentions: [{ itemId: 'm-803', at: now, kind: 'user', snippet: 'Owned elsewhere' }],
+          pr: {
+            id: 'pr-803',
+            threadId: 't-other',
+            url: 'https://github.com/acme/app/pull/803',
+            number: 803,
+            title: 'PR owned by another thread',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/other',
+            headRefOid: 'cccc333',
+            baseRefName: 'main',
+            checks: 'passed',
+            checkDetails: [],
+            reviewDecision: 'APPROVED',
+            mergeQueue: { state: 'queued', position: 2, entryState: 'QUEUED', enqueuedAt: now },
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      totalMentioned: 1,
+      hasMore: false,
+    };
+
+    mockedWorkflow.mockImplementation(async (_tid, operation) => {
+      if (operation === 'thread_prs') return reply;
+      if (operation === 'pr_index') {
+        return {
+          prs: [reply.mentioned[0].pr],
+          threads: [{ id: 't-other', title: 'Other Feature' }],
+        };
+      }
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <OpenThread.Provider value={openThread}>
+            <ThreadTitles.Provider value={{ 't-other': 'Other Feature' }}>
+              <ThreadPrsPane thread={baseThread} active onJumpToMention={onJump} fail={vi.fn()} />
+            </ThreadTitles.Provider>
+          </OpenThread.Provider>
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    const inspector = container.querySelector('.thread-prs-inspector')!;
+    // 1. All-green PR #801: Ready to merge pill, no other-thread badge, 1-line collapsed checks, no +N more on 1 mention.
+    expect(inspector.querySelector('.thread-prs-status-pill')?.textContent).toBe('Ready to merge');
+    expect(inspector.querySelector('.thread-prs-other-thread')).toBeNull();
+    expect(inspector.querySelector('.prs-gate-row-btn')?.textContent).toContain(
+      'All 2 checks passed',
+    );
+    expect(inspector.querySelector('.prs-checks-sublist')).toBeNull();
+    expect(inspector.querySelector('.prs-mentions-more')).toBeNull();
+
+    // Expand all-green checks -> shows both check rows.
+    await act(async () => {
+      inspector.querySelector<HTMLButtonElement>('.prs-gate-row-btn')!.click();
+    });
+    expect(inspector.querySelectorAll('.prs-check-item').length).toBe(2);
+
+    // 2. Failing + running PR #802: surfaces failed + running immediately, hides passed behind "+1 passed".
+    await act(async () => {
+      container
+        .querySelector<HTMLElement>(
+          '[role="option"][data-pr-url="https://github.com/acme/app/pull/802"]',
+        )!
+        .click();
+    });
+    expect(inspector.textContent).toContain('Changes requested · 2 unresolved');
+    expect(inspector.querySelector('.prs-blocker-tag')?.textContent).toBe('Behind base');
+    expect(inspector.querySelectorAll('.prs-check-item').length).toBe(2);
+    expect(inspector.querySelector('.prs-gate-row-btn')?.textContent).toContain('+1 passed');
+    await act(async () => {
+      inspector.querySelector<HTMLButtonElement>('.prs-gate-row-btn')!.click();
+    });
+    expect(inspector.querySelectorAll('.prs-check-item').length).toBe(3);
+
+    // 3. PR #803 owned by another thread: shows merge queue pill + clickable "From Other Feature" badge.
+    await act(async () => {
+      container
+        .querySelector<HTMLElement>(
+          '[role="option"][data-pr-url="https://github.com/acme/app/pull/803"]',
+        )!
+        .click();
+    });
+    expect(inspector.querySelector('.thread-prs-status-pill')?.textContent).toBe(
+      'In merge queue · #2',
+    );
+    const otherBadge = inspector.querySelector<HTMLButtonElement>('.thread-prs-other-thread')!;
+    expect(otherBadge).not.toBeNull();
+    expect(otherBadge.textContent).toBe('From Other Feature');
+    await act(async () => {
+      otherBadge.click();
+    });
+    expect(openThread).toHaveBeenCalledWith('t-other');
+  });
+
+  it('preserves unresolved review counts on approved PRs and renders cancelled checks accurately in lean and full snapshots', async () => {
+    const now = new Date().toISOString();
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/app',
+      owned: [
+        {
+          url: 'https://github.com/acme/app/pull/810',
+          owner: 'acme',
+          repo: 'app',
+          number: 810,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          pr: {
+            id: 'pr-810',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/810',
+            number: 810,
+            title: 'Approved with unresolved threads and lean cancelled checks',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/cancelled-lean',
+            headRefOid: 'dddd444',
+            baseRefName: 'main',
+            checks: 'cancelled',
+            checkDetails: [],
+            reviewDecision: 'APPROVED',
+            unresolvedReviews: 2,
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/acme/app/pull/811',
+          owner: 'acme',
+          repo: 'app',
+          number: 811,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          pr: {
+            id: 'pr-811',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/811',
+            number: 811,
+            title: 'Full list with cancelled check only',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/cancelled-full',
+            headRefOid: 'eeee555',
+            baseRefName: 'main',
+            checks: 'cancelled',
+            checkDetails: [
+              { name: 'ci', state: 'cancelled', link: 'https://github.com/acme/app/actions/9' },
+            ],
+            reviewDecision: '',
+            unresolvedReviews: 1,
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      mentioned: [],
+      totalMentioned: 0,
+      hasMore: false,
+    };
+
+    mockedWorkflow.mockImplementation(async (_tid, operation) => {
+      if (operation === 'thread_prs') return reply;
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    const inspector = container.querySelector('.thread-prs-inspector')!;
+    expect(inspector.querySelector('.thread-prs-status-pill')?.textContent).toBe(
+      'Checks cancelled',
+    );
+    expect(inspector.textContent).toContain('Approved · 2 unresolved');
+    expect(inspector.textContent).toContain('Checks cancelled');
+    expect(inspector.textContent).not.toContain('No checks reported');
+
+    await act(async () => {
+      container
+        .querySelector<HTMLElement>(
+          '[role="option"][data-pr-url="https://github.com/acme/app/pull/811"]',
+        )!
+        .click();
+    });
+    expect(inspector.textContent).toContain('1 unresolved review');
+    expect(inspector.textContent).toContain('1 cancelled');
+    expect(inspector.textContent).not.toContain('1 check passed');
+  });
+
+  it('keeps failed and running checks first when expanding more than eight checks', async () => {
+    const now = new Date().toISOString();
+    const passedChecks = Array.from({ length: 8 }, (_, idx) => ({
+      name: `passed-check-${idx + 1}`,
+      state: 'passed' as const,
+      link: `https://github.com/acme/app/actions/pass-${idx + 1}`,
+    }));
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/app',
+      owned: [
+        {
+          url: 'https://github.com/acme/app/pull/812',
+          owner: 'acme',
+          repo: 'app',
+          number: 812,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          pr: {
+            id: 'pr-812',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/812',
+            number: 812,
+            title: 'Many checks with late failure and pending',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/many-checks',
+            headRefOid: 'ffff666',
+            baseRefName: 'main',
+            checks: 'failed',
+            checkDetails: [
+              ...passedChecks,
+              {
+                name: 'late-running-check',
+                state: 'pending',
+                link: 'https://github.com/acme/app/actions/pending',
+              },
+              {
+                name: 'late-failed-check',
+                state: 'failed',
+                link: 'https://github.com/acme/app/actions/fail',
+              },
+            ],
+            reviewDecision: 'APPROVED',
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      mentioned: [],
+      totalMentioned: 0,
+      hasMore: false,
+    };
+
+    mockedWorkflow.mockImplementation(async (_tid, operation) => {
+      if (operation === 'thread_prs') return reply;
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    const inspector = container.querySelector('.thread-prs-inspector')!;
+    const itemNames = () =>
+      [...inspector.querySelectorAll('.prs-check-item-name')].map((el) => el.textContent);
+
+    // Collapsed: only the failed and running checks surface, in failed -> running order.
+    expect(itemNames()).toEqual(['late-failed-check', 'late-running-check']);
+    expect(inspector.querySelector('.prs-gate-row-btn')?.textContent).toContain('+8 passed');
+
+    // Expanded: failed and running stay pinned first ahead of passed checks (still capped at 8 rows).
+    await act(async () => {
+      inspector.querySelector<HTMLButtonElement>('.prs-gate-row-btn')!.click();
+    });
+    const expandedNames = itemNames();
+    expect(expandedNames).toHaveLength(8);
+    expect(expandedNames.slice(0, 2)).toEqual(['late-failed-check', 'late-running-check']);
+    expect(expandedNames[2]).toBe('passed-check-1');
   });
 });

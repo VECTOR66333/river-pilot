@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import { palettes } from '../src/colorTheme';
+import { baseStyle, paletteStyles } from './themeStyles';
 import { contrast, faintControls, rgb, TEXT_CONTRAST, unreadableText } from '../src/themeContrast';
 
 /** `--name: value` pairs of the block for the window, whose first selector is exactly `selector`. */
@@ -14,8 +15,8 @@ function block(css: string, selector: string): Record<string, string> {
   );
 }
 
-const base = `\n${readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')}`;
-const themes = `\n${readFileSync(new URL('../src/themes.css', import.meta.url), 'utf8')}`;
+const base = `\n${readFileSync(baseStyle, 'utf8')}`;
+const themes = paletteStyles.map((file) => `\n${readFileSync(file, 'utf8')}`).join('');
 describe.each(palettes.filter(({ id }) => id !== 'river-pilot'))('$name', ({ id }) => {
   const light = block(themes, `:root[data-palette='${id}']`);
   const dark = block(themes, `:root[data-palette='${id}'][data-theme='dark']`);

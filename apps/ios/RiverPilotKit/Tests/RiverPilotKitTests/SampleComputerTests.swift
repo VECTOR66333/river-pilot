@@ -36,11 +36,11 @@ struct SampleComputerTests {
             store.ensureTranscript(key(thread.id))
             #expect(await eventually { !store.transcript(key(thread.id)).items.isEmpty })
         }
-        #expect(try await store.dashboard(host: host).prs.count == 2)
+        #expect(try await store.dashboard(host: host).prs.count == 3)
         #expect(try await store.models(host: host).models.count == 2)
-        for (list, one, field) in [("plans", "plan", "plans"), ("read_brief", "read_brief", "briefs")] {
+        for (list, one, field, count) in [("plans", "plan", "plans", 4), ("read_brief", "read_brief", "briefs", 2)] {
             let documents = try #require(try await store.call(host: host, list)[field]?.arrayValue)
-            #expect(documents.count == 2)
+            #expect(documents.count == count)
             for document in documents {
                 let whole = try await store.call(host: host, one, args: ["id": document["id"] ?? .null])
                 #expect(whole["text"]?.stringValue?.isEmpty == false)

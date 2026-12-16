@@ -261,7 +261,7 @@ struct ThreadView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 // Not LazyVStack: on a long, busy thread its layout never settles once the user scrolls up, and the app hangs.
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: Theme.Metrics.entryGap) {
                     if transcript.hidesEarlier || transcript.before != nil {
                         let fetching = transcript.loading && !transcript.hidesEarlier
                         Button(fetching ? "Loading…" : "Load earlier") {
@@ -322,6 +322,7 @@ struct ThreadView: View {
                             note: message.isSending ? "Sending…" : "Joining turn",
                             attachments: message.attachments ?? []
                         )
+                            .padding(.top, Theme.Metrics.turnGap)
                             .accessibilityHint("Joins this turn")
                             .accessibilityIdentifier("steering-\(message.id)")
                     }
@@ -334,6 +335,7 @@ struct ThreadView: View {
                             note: message.isEditing ? "Being edited" : "Queued",
                             attachments: message.attachments ?? []
                         )
+                            .padding(.top, Theme.Metrics.turnGap)
                             .accessibilityHint(message.isEditing ? "Being edited on another device" : "Goes after this turn")
                             .accessibilityIdentifier("queued-\(message.id)")
                     }
@@ -347,7 +349,7 @@ struct ThreadView: View {
                 }
                 .scrollTargetLayout()
                 .font(Theme.Typeface.reading)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, Theme.Metrics.margin)
                 .padding(.vertical, 10)
             }
             // The transcript runs under the message box and fades toward the screen's foot.
@@ -546,6 +548,7 @@ struct ThreadView: View {
                 note: send.error == nil && !waiting ? "Sending…" : nil,
                 attachments: send.item.attachments ?? []
             )
+                .padding(.top, Theme.Metrics.turnGap)
                 .help(waiting ? "Waiting to send" : "")
             if send.error != nil {
                 HStack(spacing: 14) {
@@ -987,11 +990,11 @@ struct UserBubble: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: attachments.isEmpty ? 2 : 6) {
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments.isEmpty {
-                MarkdownView(text: text)
+                MarkdownView(text: text, fills: false)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(Theme.Palette.userBubble, in: Theme.shape(Theme.Radius.bubble))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .background(Theme.Palette.userBubble, in: Theme.bubble)
             }
             MessageAttachmentsView(attachments: attachments)
             if let note {
@@ -999,7 +1002,7 @@ struct UserBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 40)
+        .padding(.leading, 56)
     }
 }
 
@@ -1026,13 +1029,13 @@ struct AnswerBubble: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Theme.Palette.userBubble, in: Theme.shape(Theme.Radius.bubble))
+        .background(Theme.Palette.userBubble, in: Theme.bubble)
         .contentShape(Rectangle())
         .onTapGesture { expanded.toggle() }
         .accessibilityAddTraits(.isButton)
         .accessibilityHint(expanded ? "Shortens the question" : "Shows the whole question")
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 40)
+        .padding(.leading, 56)
     }
 }
 
@@ -1076,6 +1079,7 @@ struct MessageView: View {
                     UserBubble(text: item.text, attachments: item.attachments ?? [])
                 }
             }
+            .padding(.top, item.kind == .user ? Theme.Metrics.turnGap : 0)
         case .question:
             QuestionCard(item: item, hostId: hostId, store: store)
         case .approval:

@@ -189,11 +189,11 @@ describe('Thread PRs side panel', () => {
     const details = await invoke('workflow', { threadId: id, operation: 'details', input: {} });
     assert.equal((details.prs ?? []).length, 0);
 
-    // Click merged infra#92 -> inspector shows title, branch, and strictly NO Detach button.
+    // Click merged infra#92 -> inspector shows title, branch, Merged status pill, and strictly NO Detach button.
     const infraRow = $('.thread-prs-row[data-pr-url="https://github.com/acme/infra/pull/92"]');
     await infraRow.click();
     const inspectorText = await $('.thread-prs-inspector').getText();
-    assert.ok(inspectorText.includes('Mentioned in thread'), inspectorText);
+    assert.ok(inspectorText.includes('Merged'), inspectorText);
     assert.ok(inspectorText.includes('Update soak-test PVC mount options'), inspectorText);
     assert.ok(inspectorText.includes('infra/soak-pvc'), inspectorText);
     assert.equal(inspectorText.includes('Detach'), false);
@@ -232,19 +232,13 @@ describe('Thread PRs side panel', () => {
     );
     await (await findSeg('All')).click();
 
-    // Scroll transcript away and confirm Jump to mention brings the mentioning item into view.
+    // Scroll transcript away and confirm clicking the Mentions row brings the mentioning item into view.
     await browser.execute(() => {
       const scroller = document.querySelector('.messages');
       if (scroller) scroller.scrollTop = scroller.scrollHeight;
     });
-    let jumpBtn;
-    for (const btn of await $$('.thread-prs-actions button')) {
-      if ((await btn.getText()).includes('Jump to mention')) {
-        jumpBtn = btn;
-        break;
-      }
-    }
-    assert.ok(jumpBtn, 'Jump to mention button not found');
+    const jumpBtn = $('.prs-mentions-jump');
+    assert.ok(await jumpBtn.isExisting(), 'Mentions jump button not found');
     await jumpBtn.click();
     await browser.waitUntil(
       async () =>

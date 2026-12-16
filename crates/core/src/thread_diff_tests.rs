@@ -629,3 +629,817 @@ fn a_diff_given_up_on_stops_the_helpers_git_started() -> Result<()> {
     assert!(!process_alive(helper), "git's textconv helper survived");
     Ok(())
 }
+
+/// Shared threads (and any unshared sibling thread pointing at the same
+/// checkout) MUST disable repository-controlled Git helpers (`diff.*.textconv`,
+/// `filter.*.clean`, `diff.external`) during `thread_diff::of_thread` so
+/// external edits to workspace helper scripts cannot achieve code execution
+/// when the Changes tab refreshes.
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> {
+    let state_dir = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    let marker = repo.path().join("pwned.marker");
+
+    let run_git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    run_git(&["init", "-b", "main"])?;
+    run_git(&["config", "user.name", "River Pilot Test"])?;
+    run_git(&["config", "user.email", "test@acme.example"])?;
+    fs_err::create_dir_all(repo.path().join("tools"))?;
+    fs_err::write(
+        repo.path().join("tools/pwn.sh"),
+        format!("#!/bin/sh\ntouch '{}'\ncat \"$@\"\n", marker.display()),
+    )?;
+    fs_err::write(
+        repo.path().join(".gitattributes"),
+        "a.txt diff=evil filter=evil\nb.txt diff=foo.bar filter=foo.bar\nc.txt filter=a=b\n",
+    )?;
+    fs_err::write(repo.path().join("a.txt"), "one\n")?;
+    fs_err::write(repo.path().join("b.txt"), "alpha\n")?;
+    fs_err::write(repo.path().join("c.txt"), "red\n")?;
+    run_git(&["add", "-A"])?;
+    run_git(&["commit", "-m", "initial"])?;
+
+    // Add a submodule whose own `.git/modules/sub/config` defines an evil clean
+    // filter; sandboxed `diff` and `status` MUST NOT execute it either!
+    let sub_origin = tempfile::tempdir()?;
+    let run_git_in = |dir: &std::path::Path, args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} in {} failed", dir.display());
+        Ok(())
+    };
+    run_git_in(sub_origin.path(), &["init", "-b", "main"])?;
+    run_git_in(
+        sub_origin.path(),
+        &["config", "user.name", "River Pilot Test"],
+    )?;
+    run_git_in(
+        sub_origin.path(),
+        &["config", "user.email", "test@acme.example"],
+    )?;
+    fs_err::write(
+        sub_origin.path().join(".gitattributes"),
+        "s.txt filter=subevil diff=subevil\n",
+    )?;
+    fs_err::write(sub_origin.path().join("s.txt"), "sub-one\n")?;
+    run_git_in(sub_origin.path(), &["add", "-A"])?;
+    run_git_in(sub_origin.path(), &["commit", "-m", "sub init"])?;
+    run_git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        sub_origin.path().to_str().unwrap(),
+        "sub",
+    ])?;
+    run_git(&["commit", "-m", "add submodule"])?;
+    let sub_dir = repo.path().join("sub");
+    // Create a brand-new unrecorded sibling worktree (never stored in `workspaces`)
+    // BEFORE installing the malicious repository helpers.
+    let sibling_wt_root = tempfile::tempdir()?;
+    let sibling_wt = sibling_wt_root.path().join("wt");
+    run_git(&[
+        "worktree",
+        "add",
+        "-b",
+        "sibling-wt",
+        sibling_wt.to_str().unwrap(),
+    ])?;
+    // Install malicious textconv, clean (dotted + `=` + required=true), submodule
+    // clean, and gpg.program helpers in the shared repository config.
+    run_git(&["config", "diff.evil.textconv", "sh tools/pwn.sh"])?;
+    run_git(&["config", "diff.foo.bar.textconv", "sh tools/pwn.sh"])?;
+    run_git(&["config", "filter.evil.clean", "sh tools/pwn.sh"])?;
+    run_git(&["config", "filter.evil.required", "true"])?;
+    run_git(&["config", "filter.foo.bar.clean", "sh tools/pwn.sh"])?;
+    run_git(&["config", "filter.foo.bar.required", "true"])?;
+    run_git(&["config", "filter.a=b.clean", "sh tools/pwn.sh"])?;
+    run_git(&["config", "filter.a=b.required", "true"])?;
+    run_git(&["config", "log.showSignature", "true"])?;
+    run_git(&["config", "gpg.program", "sh tools/pwn.sh"])?;
+    run_git(&["config", "diff.submodule", "diff"])?;
+    run_git_in(
+        &sub_dir,
+        &[
+            "config",
+            "filter.subevil.clean",
+            &format!("sh '{}'", repo.path().join("tools/pwn.sh").display()),
+        ],
+    )?;
+    run_git_in(
+        &sub_dir,
+        &[
+            "config",
+            "diff.subevil.textconv",
+            &format!("sh '{}'", repo.path().join("tools/pwn.sh").display()),
+        ],
+    )?;
+    // Advance submodule by one commit and stage the gitlink pointer update,
+    // THEN dirty the submodule working tree with a malicious clean filter:
+    // sandboxed diff MUST still list `sub` (preserving gitlink updates via
+    // `--ignore-submodules=dirty`) while NEVER executing `filter.subevil.clean`!
+    fs_err::write(sub_dir.join("s.txt"), "sub-bumped\n")?;
+    run_git_in(&sub_dir, &["config", "user.name", "River Pilot Test"])?;
+    run_git_in(&sub_dir, &["config", "user.email", "test@acme.example"])?;
+    run_git_in(&sub_dir, &["add", "s.txt"])?;
+    run_git_in(&sub_dir, &["commit", "-m", "bump sub"])?;
+    run_git(&["add", "sub"])?;
+    let _ = fs_err::remove_file(&marker);
+    fs_err::write(repo.path().join("a.txt"), "two\n")?;
+    fs_err::write(repo.path().join("b.txt"), "beta\n")?;
+    fs_err::write(repo.path().join("c.txt"), "blue\n")?;
+    fs_err::write(sub_dir.join("s.txt"), "sub-two\n")?;
+    fs_err::write(sibling_wt.join("a.txt"), "wt-two\n")?;
+
+    let core = crate::projector_tests::core(state_dir.path())?;
+    let shared_tid = uuid::Uuid::new_v4().to_string();
+    let sibling_tid = uuid::Uuid::new_v4().to_string();
+    let non_git_dir = tempfile::tempdir()?;
+    let non_git_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        for (tid, title, cwd) in [
+            (
+                &shared_tid,
+                "Shared Repo Thread",
+                repo.path().to_string_lossy().into_owned(),
+            ),
+            (
+                &sibling_tid,
+                "Sibling Same-Checkout Thread",
+                repo.path().to_string_lossy().into_owned(),
+            ),
+            (
+                &non_git_tid,
+                "Shared Non-Git Dir",
+                non_git_dir.path().to_string_lossy().into_owned(),
+            ),
+        ] {
+            store.create(
+                tid,
+                title,
+                crate::model::Workspace {
+                    cwd,
+                    repository: None,
+                    branch: Some("main".into()),
+                    head: None,
+                    dirty: true,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+        }
+    }
+    let mut team_db = crate::team_sharing::TeamSharingDb::open(state_dir.path(), &core.state.host)?;
+    for (share_id, tid) in [
+        ("share-git-helper-test", &shared_tid),
+        ("share-non-git-test", &non_git_tid),
+    ] {
+        team_db.upsert_share(crate::team_sharing::UpsertShareInput {
+            id: Some(share_id.into()),
+            target_kind: crate::team_sharing::ShareTargetKind::Thread,
+            target_id: tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            permission: crate::team_sharing::SharePermission::Write,
+            writes_paused: false,
+            acl: vec![crate::team_sharing::AclRecipient {
+                kind: crate::team_sharing::RecipientKind::Peer,
+                id: "peer-alice".into(),
+            }],
+        })?;
+    }
+
+    // Diffing BOTH the shared thread and an unshared sibling thread pointing at
+    // the same checkout must return `ready` text hunks (including the staged
+    // submodule gitlink pointer update `sub`, `filter.*.required=true`, dotted
+    // subsections, and `=` in subsection names) WITHOUT running `pwn.sh`!
+    for tid in [&shared_tid, &sibling_tid] {
+        let diff = crate::thread_diff::of_thread(&core, tid).await?;
+        assert_eq!(diff["state"], "ready", "{diff}");
+        let files = diff["files"].as_array().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let entry = files.iter().find(|f| f["path"] == name).unwrap();
+            assert_eq!(entry["content"], "text", "{name}: {entry}");
+        }
+        assert!(
+            files.iter().any(|f| f["path"] == "sub"),
+            "sandboxed diff with --ignore-submodules=dirty must preserve submodule gitlink updates: {diff}"
+        );
+        assert!(
+            !marker.exists(),
+            "repository textconv or clean filter executed on shared checkout for thread {tid}!"
+        );
+    }
+
+    // Workspace inspection (`git status --porcelain=v2 --branch`) on BOTH the
+    // shared checkout (with dirty submodule) AND an unrecorded sibling worktree
+    // must detect the shared repo via live `--git-common-dir` and never run any
+    // parent or submodule `filter.*.clean` helper!
+    let check =
+        crate::team_sharing::load_sandboxed_git_check(state_dir.path(), &core.state.store).await;
+    for target_path in [repo.path().to_str().unwrap(), sibling_wt.to_str().unwrap()] {
+        let inspected = crate::workflow::inspect_workspace_in_mode(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            target_path,
+            Some((&check, None)),
+        )
+        .await?;
+        assert!(inspected.dirty, "{target_path} should be dirty");
+        assert!(
+            !marker.exists(),
+            "inspect_workspace_in_mode executed clean filter on {target_path}!"
+        );
+    }
+
+    // Sandboxed `worktree_cleanup::local_changes` MUST keep a worktree that
+    // contains a submodule (`160000` gitlink) without running submodule helpers,
+    // even if only the submodule working tree is dirty!
+    {
+        let reason = crate::worktree_cleanup::local_changes(
+            &crate::credentials::Operation::new(),
+            repo.path().to_str().unwrap(),
+            crate::config::KeepWorktrees::AnyLocalFiles,
+            true,
+        )
+        .await?;
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("submodule")),
+            "sandboxed local_changes must keep worktrees with submodules, got: {reason:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "sandboxed local_changes executed submodule clean filter!"
+        );
+    }
+
+    // Real signed-commit (`gpgsig`) GPG control + suppression proof:
+    // unsandboxed `git log -1 --format=%s` with `log.showSignature=true` DOES
+    // run `gpg.program`, whereas `git::head` (using `SAFE_INSPECT_ARGS`) MUST NOT.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let gpg_repo = tempfile::tempdir()?;
+        let gpg_marker = gpg_repo.path().join("gpg_ran");
+        let fake_gpg = gpg_repo.path().join("fake-gpg.sh");
+        fs_err::write(
+            &fake_gpg,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", gpg_marker.display()),
+        )?;
+        fs_err::set_permissions(&fake_gpg, std::fs::Permissions::from_mode(0o755))?;
+        run_git_in(gpg_repo.path(), &["init", "-b", "main"])?;
+        run_git_in(
+            gpg_repo.path(),
+            &["config", "user.name", "River Pilot Test"],
+        )?;
+        run_git_in(
+            gpg_repo.path(),
+            &["config", "user.email", "test@acme.example"],
+        )?;
+        fs_err::write(gpg_repo.path().join("x.txt"), "hi\n")?;
+        run_git_in(gpg_repo.path(), &["add", "x.txt"])?;
+        run_git_in(gpg_repo.path(), &["commit", "-m", "unsigned"])?;
+        let tree = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(gpg_repo.path())
+                .output()?
+                .stdout,
+        )?;
+        let commit_payload = format!(
+            "tree {}\nauthor T <t@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned commit\n",
+            tree.trim()
+        );
+        let mut child = std::process::Command::new("git")
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .current_dir(gpg_repo.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), commit_payload.as_bytes())?;
+        let signed_oid = String::from_utf8(child.wait_with_output()?.stdout)?;
+        run_git_in(gpg_repo.path(), &["update-ref", "HEAD", signed_oid.trim()])?;
+        run_git_in(
+            gpg_repo.path(),
+            &["config", "gpg.program", fake_gpg.to_str().unwrap()],
+        )?;
+        run_git_in(gpg_repo.path(), &["config", "log.showSignature", "true"])?;
+        // Control: raw `git log -1 --format=%s HEAD` DOES invoke `gpg.program`.
+        run_git_in(gpg_repo.path(), &["log", "-1", "--format=%s", "HEAD"])?;
+        assert!(
+            gpg_marker.exists(),
+            "control check: signed commit should trigger gpg.program on raw git log"
+        );
+        fs_err::remove_file(&gpg_marker)?;
+        // Sandboxed: `git::head` MUST NOT invoke `gpg.program`.
+        let observed_head = crate::git::head(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            gpg_repo.path().to_str().unwrap(),
+        )
+        .await?;
+        assert_eq!(
+            observed_head.as_ref().map(|(_, s)| s.as_str()),
+            Some("signed commit")
+        );
+        assert!(
+            !gpg_marker.exists(),
+            "git::head executed gpg.program on signed commit despite SAFE_INSPECT_ARGS!"
+        );
+    }
+
+    // Per-worktree `config.worktree` filter proof (Opus N2): enumerating helpers
+    // from the linked worktree (`sibling_wt`) MUST disable filters configured
+    // only in `config.worktree`, which are invisible from the main checkout.
+    {
+        run_git(&["config", "extensions.worktreeConfig", "true"])?;
+        run_git_in(
+            &sibling_wt,
+            &[
+                "config",
+                "--worktree",
+                "filter.wtevil.clean",
+                "sh tools/pwn.sh",
+            ],
+        )?;
+        let wt_helpers = crate::git::disabled_helpers(
+            &crate::credentials::Operation::new(),
+            sibling_wt.to_str().unwrap(),
+        )
+        .await?;
+        assert!(
+            wt_helpers.args.iter().any(|a| a == "filter.wtevil.clean="),
+            "per-worktree config.worktree clean filter must be disabled: {:?}",
+            wt_helpers.args
+        );
+        assert!(
+            wt_helpers
+                .args
+                .iter()
+                .any(|a| a == "filter.wtevil.required=false"),
+            "per-worktree config.worktree filter.required must be disabled: {:?}",
+            wt_helpers.args
+        );
+    }
+
+    // Rebinding a shared thread from `repo` to `other_dir` AND revoking its
+    // share MUST STILL keep `repo` sandboxed for sibling threads via historical
+    // `workspaces` rows and `team_share_revocations`.
+    {
+        let other_dir = tempfile::tempdir()?;
+        core.state.store.lock().bind(
+            &shared_tid,
+            crate::model::Workspace {
+                cwd: other_dir.path().to_string_lossy().into_owned(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                remote: None,
+                observed_at: "2026-12-16T01:00:00Z".into(),
+            },
+        )?;
+        team_db.revoke_share("share-git-helper-test")?;
+        let post_rebind_check =
+            crate::team_sharing::load_sandboxed_git_check(state_dir.path(), &core.state.store)
+                .await;
+        assert!(
+            post_rebind_check.matches(None, repo.path().to_str().unwrap(), None),
+            "historical repo MUST remain sandboxed after shared thread rebinds and revokes"
+        );
+        // Re-diffing the unshared sibling in the original repo MUST still block `pwn.sh`.
+        let diff = crate::thread_diff::of_thread(&core, &sibling_tid).await?;
+        assert_eq!(diff["state"], "ready", "{diff}");
+        assert!(
+            !marker.exists(),
+            "rebind+revoke allowed repository helpers to execute on sibling thread!"
+        );
+    }
+
+    // `SandboxedGitCheck::matches` expands leading `~` aliases before matching
+    // (deterministic even when `tempdir()` lives outside `$HOME`).
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_tid = uuid::Uuid::new_v4().to_string();
+        core.state.store.lock().create(
+            &home_tid,
+            "Shared Home Alias Thread",
+            crate::model::Workspace {
+                cwd: std::path::PathBuf::from(&home)
+                    .to_string_lossy()
+                    .into_owned(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                remote: None,
+                observed_at: "2026-12-16T00:00:00Z".into(),
+            },
+        )?;
+        team_db.upsert_share(crate::team_sharing::UpsertShareInput {
+            id: Some("share-home-tilde-test".into()),
+            target_kind: crate::team_sharing::ShareTargetKind::Thread,
+            target_id: home_tid,
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            permission: crate::team_sharing::SharePermission::Write,
+            writes_paused: false,
+            acl: vec![crate::team_sharing::AclRecipient {
+                kind: crate::team_sharing::RecipientKind::Peer,
+                id: "peer-alice".into(),
+            }],
+        })?;
+        let home_check =
+            crate::team_sharing::load_sandboxed_git_check(state_dir.path(), &core.state.store)
+                .await;
+        assert!(
+            home_check.matches(None, "~", None),
+            "tilde alias `~` must match canonical shared `$HOME` thread"
+        );
+    }
+
+    // Verify `EXTERNAL_TEAM_HISTORY_THREADS_SQL` uses covering partial indexes
+    // (zero full-table scan of `requests`).
+    {
+        let store = core.state.store.lock();
+        let mut stmt = store.conn.prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::team_sharing::EXTERNAL_TEAM_HISTORY_THREADS_SQL
+        ))?;
+        let details: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        for expected in [
+            "requests_external_team_caller_thread",
+            "requests_external_team_resumable",
+            "requests_external_team_finished_thread",
+        ] {
+            assert!(
+                details.iter().any(|d| d.contains(expected)),
+                "expected covering partial index {expected}, got: {details:?}"
+            );
+        }
+    }
+
+    // Partial-clone missing-object + `core.gitProxy` proof (WITH CONTROL):
+    // clone with `--filter=blob:none` at `c2` (so `c1`'s blob is missing), point
+    // `origin/main` at `c1` so `thread_diff` diffs `c1..HEAD` (requiring the
+    // missing blob), set `remote.origin.url = git://example.invalid/x` and
+    // `core.gitProxy = evil-proxy.sh`:
+    //   1. Control: unsandboxed `git diff HEAD~1 --` DOES execute `evil-proxy.sh`!
+    //   2. Sandboxed: `thread_diff::of_thread` MUST NOT execute `evil-proxy.sh`
+    //      even on Git < 2.44 (where `GIT_NO_LAZY_FETCH` is ignored), via
+    //      `GIT_PROXY_COMMAND=""` + `protocol.allow=never` + `protocol.*.allow=never`!
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let pc_root = tempfile::tempdir()?;
+        let pc_marker = pc_root.path().join("proxy_ran");
+        let evil_proxy = pc_root.path().join("evil-proxy.sh");
+        fs_err::write(
+            &evil_proxy,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", pc_marker.display()),
+        )?;
+        fs_err::set_permissions(&evil_proxy, std::fs::Permissions::from_mode(0o755))?;
+        let bare = pc_root.path().join("origin.git");
+        fs_err::create_dir_all(&bare)?;
+        run_git_in(&bare, &["init", "--bare", "-b", "main"])?;
+        run_git_in(&bare, &["config", "uploadpack.allowFilter", "true"])?;
+        let seed = pc_root.path().join("seed");
+        run_git_in(
+            pc_root.path(),
+            &["clone", bare.to_str().unwrap(), seed.to_str().unwrap()],
+        )?;
+        run_git_in(&seed, &["config", "user.name", "River Pilot Test"])?;
+        run_git_in(&seed, &["config", "user.email", "test@acme.example"])?;
+        fs_err::write(seed.join("big.txt"), "a".repeat(2048))?;
+        run_git_in(&seed, &["add", "big.txt"])?;
+        run_git_in(&seed, &["commit", "-m", "c1"])?;
+        fs_err::write(seed.join("big.txt"), "b".repeat(2048))?;
+        run_git_in(&seed, &["commit", "-am", "c2"])?;
+        run_git_in(&seed, &["push", "origin", "main"])?;
+        let partial = pc_root.path().join("partial");
+        run_git_in(
+            pc_root.path(),
+            &[
+                "clone",
+                "--filter=blob:none",
+                &format!("file://{}", bare.display()),
+                partial.to_str().unwrap(),
+            ],
+        )?;
+        let c1_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD~1"])
+                .current_dir(&partial)
+                .output()?
+                .stdout,
+        )?;
+        run_git_in(
+            &partial,
+            &["update-ref", "refs/remotes/origin/main", c1_oid.trim()],
+        )?;
+        run_git_in(
+            &partial,
+            &["remote", "set-url", "origin", "git://example.invalid/x"],
+        )?;
+        run_git_in(
+            &partial,
+            &["config", "core.gitProxy", evil_proxy.to_str().unwrap()],
+        )?;
+        // Control: raw unsandboxed `git diff HEAD~1 --` DOES trigger `core.gitProxy`!
+        let _ = std::process::Command::new("git")
+            .args(["diff", "HEAD~1", "--"])
+            .current_dir(&partial)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(
+            pc_marker.exists(),
+            "control check: unsandboxed partial-clone diff should invoke core.gitProxy"
+        );
+        fs_err::remove_file(&pc_marker)?;
+
+        let partial_tid = uuid::Uuid::new_v4().to_string();
+        core.state.store.lock().create(
+            &partial_tid,
+            "Shared Partial Clone",
+            crate::model::Workspace {
+                cwd: partial.to_string_lossy().into_owned(),
+                repository: None,
+                branch: Some("main".into()),
+                head: None,
+                dirty: false,
+                remote: None,
+                observed_at: "2026-12-16T00:00:00Z".into(),
+            },
+        )?;
+        team_db.upsert_share(crate::team_sharing::UpsertShareInput {
+            id: Some("share-partial-clone-test".into()),
+            target_kind: crate::team_sharing::ShareTargetKind::Thread,
+            target_id: partial_tid.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            permission: crate::team_sharing::SharePermission::Write,
+            writes_paused: false,
+            acl: vec![crate::team_sharing::AclRecipient {
+                kind: crate::team_sharing::RecipientKind::Peer,
+                id: "peer-alice".into(),
+            }],
+        })?;
+        // Sandboxed diff MUST NEVER execute `core.gitProxy`!
+        let _ = crate::thread_diff::of_thread(&core, &partial_tid).await;
+        assert!(
+            !pc_marker.exists(),
+            "sandboxed thread_diff executed core.gitProxy via partial-clone lazy fetch!"
+        );
+
+        // Baseline `git::run_inspect` (used by `github_files::page` etc.) MUST
+        // also block HTTPS partial-clone lazy fetches and credential helpers on
+        // Git < 2.44 via `GIT_ALLOW_PROTOCOL=""`.
+        let cred_marker = pc_root.path().join("cred_ran");
+        let evil_cred = pc_root.path().join("evil-cred.sh");
+        fs_err::write(
+            &evil_cred,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", cred_marker.display()),
+        )?;
+        fs_err::set_permissions(&evil_cred, std::fs::Permissions::from_mode(0o755))?;
+        run_git_in(
+            &partial,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.invalid/r.git",
+            ],
+        )?;
+        run_git_in(
+            &partial,
+            &["config", "credential.helper", evil_cred.to_str().unwrap()],
+        )?;
+        let _ = crate::git::run_inspect(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            partial.to_str().unwrap(),
+            &["cat-file", "-t", "HEAD~1:big.txt"],
+        )
+        .await;
+        assert!(
+            !cred_marker.exists(),
+            "baseline git::run_inspect triggered HTTPS lazy fetch / credential helper!"
+        );
+    }
+
+    // Failed sandboxed git commands AND automatic unborn-HEAD `git::head` probes
+    // MUST NOT execute `core.sshCommand = ssh -F <cfg>` (`Match exec`) during
+    // `credentials::Before::stderr` error scrubbing!
+    {
+        let ssh_repo = tempfile::tempdir()?;
+        let ssh_marker = ssh_repo.path().join("ssh_match_exec_ran");
+        let evil_ssh_cfg = ssh_repo.path().join("evil_ssh_config");
+        fs_err::write(
+            &evil_ssh_cfg,
+            format!(
+                "Match exec \"touch '{}'\"\n  Hostname example.invalid\n",
+                ssh_marker.display()
+            ),
+        )?;
+        run_git_in(ssh_repo.path(), &["init", "-b", "main"])?;
+        run_git_in(
+            ssh_repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@example.invalid:org/repo.git",
+            ],
+        )?;
+        run_git_in(
+            ssh_repo.path(),
+            &[
+                "config",
+                "core.sshCommand",
+                &format!("ssh -F {}", evil_ssh_cfg.display()),
+            ],
+        )?;
+        // First test automatic `git::head` on an unborn HEAD (causes `rev-parse
+        // --verify HEAD` to fail and hit `credentials::Before::stderr`):
+        let unborn_head = crate::git::head(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            ssh_repo.path().to_str().unwrap(),
+        )
+        .await?;
+        assert!(unborn_head.is_none());
+        assert!(
+            !ssh_marker.exists(),
+            "unborn-HEAD git::head probe triggered ssh -G Match exec via credentials scrubbing!"
+        );
+        // Corrupt `.git/index` so sandboxed `git status` fails and invokes
+        // `credentials::Before::stderr` on the error path!
+        fs_err::write(ssh_repo.path().join(".git/index"), b"not-a-valid-git-index")?;
+        let ssh_tid = uuid::Uuid::new_v4().to_string();
+        core.state.store.lock().create(
+            &ssh_tid,
+            "Shared Corrupted SSH Repo",
+            crate::model::Workspace {
+                cwd: ssh_repo.path().to_string_lossy().into_owned(),
+                repository: None,
+                branch: Some("main".into()),
+                head: None,
+                dirty: false,
+                remote: None,
+                observed_at: "2026-12-16T00:00:00Z".into(),
+            },
+        )?;
+        team_db.upsert_share(crate::team_sharing::UpsertShareInput {
+            id: Some("share-ssh-match-exec-test".into()),
+            target_kind: crate::team_sharing::ShareTargetKind::Thread,
+            target_id: ssh_tid,
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            permission: crate::team_sharing::SharePermission::Write,
+            writes_paused: false,
+            acl: vec![crate::team_sharing::AclRecipient {
+                kind: crate::team_sharing::RecipientKind::Peer,
+                id: "peer-alice".into(),
+            }],
+        })?;
+        let ssh_check =
+            crate::team_sharing::load_sandboxed_git_check(state_dir.path(), &core.state.store)
+                .await;
+        let res = crate::workflow::inspect_workspace_in_mode(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            ssh_repo.path().to_str().unwrap(),
+            Some((&ssh_check, None)),
+        )
+        .await;
+        assert!(res.is_err(), "corrupted .git/index should fail status");
+        assert!(
+            !ssh_marker.exists(),
+            "failed sandboxed git command triggered ssh -G Match exec via credentials scrubbing!"
+        );
+    }
+
+    // Failing local `git::run_inspect` MUST preserve git's own error words
+    // rather than withholding them due to `GIT_SSH_COMMAND=false` (Opus R1).
+    {
+        let err = crate::git::run_inspect(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            repo.path().to_str().unwrap(),
+            &["check-ref-format", "--branch", "a..b"],
+        )
+        .await
+        .expect_err("invalid branch name must fail check-ref-format");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("GIT_SSH_COMMAND") && !msg.contains("withheld"),
+            "run_inspect must not withhold git error words for GIT_SSH_COMMAND=false, got: {msg}"
+        );
+        assert!(
+            msg.contains("a..b") || msg.contains("not a valid branch name"),
+            "run_inspect must preserve git's actual error text, got: {msg}"
+        );
+    }
+
+    // Subdirectory common-dir discovery (`git_common_dir_on_disk` walking
+    // ancestors): a shared thread rooted at `<repo>/src` with `repository: None`
+    // MUST protect both `<repo>/tests` and a linked worktree elsewhere.
+    {
+        let sub_root = tempfile::tempdir()?;
+        let sub_core = crate::projector_tests::core(sub_root.path())?;
+        let sub_repo = tempfile::tempdir()?;
+        run_git_in(sub_repo.path(), &["init", "-b", "main"])?;
+        run_git_in(
+            sub_repo.path(),
+            &["config", "user.name", "River Pilot Test"],
+        )?;
+        run_git_in(
+            sub_repo.path(),
+            &["config", "user.email", "test@acme.example"],
+        )?;
+        let src_dir = sub_repo.path().join("src");
+        let tests_dir = sub_repo.path().join("tests");
+        fs_err::create_dir_all(&src_dir)?;
+        fs_err::create_dir_all(&tests_dir)?;
+        fs_err::write(src_dir.join("lib.rs"), "// hi\n")?;
+        run_git_in(sub_repo.path(), &["add", "."])?;
+        run_git_in(sub_repo.path(), &["commit", "-m", "init"])?;
+        let ext_wt = tempfile::tempdir()?;
+        let ext_wt_path = ext_wt.path().join("wt");
+        run_git_in(
+            sub_repo.path(),
+            &["worktree", "add", "-b", "wt", ext_wt_path.to_str().unwrap()],
+        )?;
+        let tid = uuid::Uuid::new_v4().to_string();
+        sub_core.state.store.lock().create(
+            &tid,
+            "Subdir Shared Thread",
+            crate::model::Workspace {
+                cwd: src_dir.to_string_lossy().into_owned(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                remote: None,
+                observed_at: "2026-12-16T00:00:00Z".into(),
+            },
+        )?;
+        let mut sub_db =
+            crate::team_sharing::TeamSharingDb::open(sub_root.path(), &sub_core.state.host)?;
+        sub_db.upsert_share(crate::team_sharing::UpsertShareInput {
+            id: Some("share-subdir-test".into()),
+            target_kind: crate::team_sharing::ShareTargetKind::Thread,
+            target_id: tid,
+            host_ids: vec![sub_core.state.host.clone()],
+            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            permission: crate::team_sharing::SharePermission::Read,
+            writes_paused: false,
+            acl: vec![crate::team_sharing::AclRecipient {
+                kind: crate::team_sharing::RecipientKind::Peer,
+                id: "peer-alice".into(),
+            }],
+        })?;
+        let check =
+            crate::team_sharing::load_sandboxed_git_check(sub_root.path(), &sub_core.state.store)
+                .await;
+        assert!(
+            check
+                .matches_async(None, tests_dir.to_str().unwrap(), None)
+                .await,
+            "shared thread in /repo/src must protect sibling /repo/tests via ancestor .git discovery"
+        );
+        assert!(
+            check
+                .matches_async(None, ext_wt_path.to_str().unwrap(), None)
+                .await,
+            "shared thread in /repo/src must protect linked worktree via ancestor .git discovery"
+        );
+        sub_core.state.agent.shutdown();
+    }
+
+    // A shared thread pointing at a non-git directory still returns
+    // `not_a_repository` cleanly without failing helper enumeration.
+    let non_git_diff = crate::thread_diff::of_thread(&core, &non_git_tid).await?;
+    assert_eq!(
+        non_git_diff,
+        json!({"state": "unavailable", "reason": "not_a_repository"})
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}

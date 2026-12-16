@@ -236,12 +236,12 @@ export function PrDescription({
         setOverflows(el.scrollHeight > el.clientHeight + 1);
       } else {
         const lineHeight = parseFloat(getComputedStyle(el).lineHeight);
-        const twoLineLimit =
+        const threeLineLimit =
           Number.isFinite(lineHeight) && lineHeight > 0
-            ? lineHeight * 2
+            ? lineHeight * 3
             : collapsedHeightRef.current;
-        if (twoLineLimit > 0) {
-          const stillOverflows = el.scrollHeight > twoLineLimit + 1;
+        if (threeLineLimit > 0) {
+          const stillOverflows = el.scrollHeight > threeLineLimit + 1;
           setOverflows(stillOverflows);
           if (!stillOverflows) setExpanded(false);
         }
@@ -292,9 +292,6 @@ export function PrDescription({
 
   return (
     <div className="thread-prs-desc" aria-label="Description">
-      <div className="thread-prs-desc-head">
-        <span>Description</span>
-      </div>
       {cleaned ? (
         <>
           <div
@@ -318,7 +315,7 @@ export function PrDescription({
               aria-controls={bodyId}
               onClick={() => setExpanded((open) => !open)}
             >
-              {expanded ? 'Show less' : 'Show more'}
+              {expanded ? 'Show less' : 'Show full description'}
             </button>
           )}
         </>

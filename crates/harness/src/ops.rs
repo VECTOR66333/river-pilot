@@ -47,6 +47,35 @@ pub trait Executor: Send + Sync {
         call_id: &'a str,
         operation: Operation,
     ) -> BoxFuture<'a, Outcome>;
+    /// Like `execute`, but invokes `pre_exec` AFTER acquiring any execution
+    /// fence or edit lock and immediately before mutating files or starting
+    /// work. Returning `Some(reason)` aborts with `Error: {reason}` without
+    /// running the operation.
+    fn execute_checked<'a>(
+        &'a self,
+        cwd: &'a Path,
+        call_id: &'a str,
+        operation: Operation,
+        pre_exec: &'a (dyn Fn() -> Option<String> + Send + Sync),
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            self.fence().await;
+            if let Some(reason) = pre_exec() {
+                return Outcome {
+                    output: format!("Error: {reason}"),
+                    is_error: true,
+                    ..Outcome::default()
+                };
+            }
+            self.execute(cwd, call_id, operation).await
+        })
+    }
+    /// Whether this executor confines discovery and file tools to a pinned
+    /// workspace directory handle (so its `discover` output is already confined
+    /// and should not be re-canonicalized against a mutable pathname).
+    fn is_confined(&self) -> bool {
+        false
+    }
     fn discover<'a>(&'a self, cwd: &'a Path) -> BoxFuture<'a, Result<Discovery>>;
     fn read_skill<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<String>>;
     /// Saves a full tool result on the executor's machine and returns its readable path.
@@ -83,6 +112,65 @@ pub trait Executor: Send + Sync {
     fn interrupt_all(&self);
 }
 
+/// Pinned workspace confinement configuration enforced at execution time inside
+/// [`LocalExecutor`] (after async scheduling, approval waits, and edit locks).
+#[derive(Clone, Debug)]
+struct ConfinedWorkspace {
+    root: PathBuf,
+    extra_protected: Vec<PathBuf>,
+    #[cfg(unix)]
+    root_fd: Arc<std::fs::File>,
+    /// Open handle to `root` without `FILE_SHARE_DELETE`, keeping the Windows
+    /// directory pinned against rename/junction replacement for the session.
+    #[cfg(windows)]
+    root_handle: Arc<std::fs::File>,
+    #[cfg(windows)]
+    root_final_path: PathBuf,
+}
+
+impl ConfinedWorkspace {
+    fn new(cwd: &Path, extra_protected: Vec<PathBuf>) -> Result<Self> {
+        let root = crate::policy::validate_confined_workspace_root(cwd, &extra_protected)
+            .map_err(anyhow::Error::msg)?;
+        #[cfg(unix)]
+        let root_fd = Arc::new(open_confined_root_unix(&root)?);
+        #[cfg(windows)]
+        let (root_handle, root_final_path) = {
+            let (handle, final_path) = open_confined_root_windows(&root, &extra_protected)?;
+            (Arc::new(handle), final_path)
+        };
+        Ok(Self {
+            root,
+            extra_protected,
+            #[cfg(unix)]
+            root_fd,
+            #[cfg(windows)]
+            root_handle,
+            #[cfg(windows)]
+            root_final_path,
+        })
+    }
+
+    fn validate_op(&self, operation: &Operation) -> Result<()> {
+        let base_class = match operation {
+            Operation::WriteFile { .. } | Operation::EditFile { .. } => crate::policy::Class::Edit,
+            Operation::Shell { .. } => crate::policy::Class::Shell,
+            _ => crate::policy::Class::Read,
+        };
+        if let Some(reason) = crate::policy::confined_operation_denied(
+            &self.root,
+            operation,
+            base_class,
+            false,
+            &self.extra_protected,
+        ) {
+            anyhow::bail!("{reason}");
+        }
+        crate::tools::confine_workspace(&self.root, operation).map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+}
+
 pub struct LocalExecutor {
     pub captures: PathBuf,
     /// User skill directories, searched before the workspace's own.
@@ -98,6 +186,14 @@ pub struct LocalExecutor {
     /// `thread_tmpdir` falls back to `tmpdir` when it finds none.
     tmpdir_lookup: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
     isolation: Option<Arc<Isolation>>,
+    /// When set, every file operation executes against this pinned canonical
+    /// root using race-resistant `openat(..., O_NOFOLLOW)` component walks on
+    /// Unix (and symlink-free re-verification at open time on Windows), never
+    /// allowing access to owner captures or paths outside the workspace.
+    confined: Option<ConfinedWorkspace>,
+    /// Exact capture file paths written by *this* executor instance, so a
+    /// confined session may read back only its own truncated outputs.
+    session_captures: Mutex<std::collections::HashSet<PathBuf>>,
     groups: Mutex<HashMap<String, river_pilot_process::GroupSignal>>,
     /// Every process this executor starts is started inside it, and its
     /// group registered there, so `close` kills every group a spawn under
@@ -235,6 +331,8 @@ impl LocalExecutor {
             tmpdir: None,
             tmpdir_lookup: None,
             isolation: None,
+            confined: None,
+            session_captures: Mutex::new(std::collections::HashSet::new()),
             groups: Mutex::new(HashMap::new()),
             spawns: SpawnFence::default(),
             activity: Arc::default(),
@@ -279,6 +377,18 @@ impl LocalExecutor {
     pub fn sharing_edits(mut self, earlier: &LocalExecutor) -> Self {
         self.edits = earlier.edits.clone();
         self
+    }
+
+    /// Confines every file operation executed by this executor to a pinned
+    /// validated directory handle for `root` (rejecting unsafe roots, protected
+    /// paths, unconfined subprocess tools, and symlink traversal/swaps).
+    pub fn with_confined_workspace(
+        mut self,
+        root: PathBuf,
+        extra_protected: Vec<PathBuf>,
+    ) -> Result<Self> {
+        self.confined = Some(ConfinedWorkspace::new(&root, extra_protected)?);
+        Ok(self)
     }
 
     /// Whether this executor's edits and writes wait for `other`'s.
@@ -328,7 +438,22 @@ impl LocalExecutor {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_edits_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.edits.clone().lock_owned().await
+    }
+
     pub async fn run(&self, cwd: &Path, call_id: &str, operation: Operation) -> Outcome {
+        self.run_checked(cwd, call_id, operation, None).await
+    }
+
+    pub async fn run_checked(
+        &self,
+        cwd: &Path,
+        call_id: &str,
+        operation: Operation,
+        pre_exec: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+    ) -> Outcome {
         let running = {
             let mut calls = self.activity.calls.lock();
             (!calls.closed).then(|| {
@@ -344,7 +469,7 @@ impl LocalExecutor {
                 effects: Vec::new(),
             };
         };
-        match run(self, cwd, call_id, operation).await {
+        match run(self, cwd, call_id, operation, pre_exec).await {
             Ok(outcome) => outcome,
             Err(error) => Outcome {
                 output: format!("Error: {error:#}"),
@@ -372,8 +497,36 @@ impl LocalExecutor {
     }
 
     pub fn discover_sync(&self, cwd: &Path) -> Result<Discovery> {
+        if let Some(ref confined) = self.confined {
+            return discover_confined(confined);
+        }
         discover_in_roots(&self.skill_roots, cwd)
     }
+}
+
+fn discover_confined(confined: &ConfinedWorkspace) -> Result<Discovery> {
+    use std::io::Read;
+    const MAX_DOC_BYTES: u64 = 256 * 1024;
+    let mut docs = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        if let Ok(file) = open_confined_file(confined, name, ConfinedOpen::Read) {
+            let mut content = String::new();
+            if file
+                .take(MAX_DOC_BYTES)
+                .read_to_string(&mut content)
+                .is_ok()
+                && !content.trim().is_empty()
+            {
+                docs.push((confined.root.join(name), content));
+                break;
+            }
+        }
+    }
+    Ok(Discovery {
+        docs,
+        skills: Vec::new(),
+        invalid_skills: Vec::new(),
+    })
 }
 
 fn discover_in_roots(skill_roots: &[PathBuf], cwd: &Path) -> Result<Discovery> {
@@ -398,13 +551,34 @@ impl Executor for LocalExecutor {
         Box::pin(self.run(cwd, call_id, operation))
     }
 
+    fn execute_checked<'a>(
+        &'a self,
+        cwd: &'a Path,
+        call_id: &'a str,
+        operation: Operation,
+        pre_exec: &'a (dyn Fn() -> Option<String> + Send + Sync),
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(self.run_checked(cwd, call_id, operation, Some(pre_exec)))
+    }
+
+    fn is_confined(&self) -> bool {
+        self.confined.is_some()
+    }
+
     fn discover<'a>(&'a self, cwd: &'a Path) -> BoxFuture<'a, Result<Discovery>> {
         let skill_roots = self.skill_roots.clone();
+        let confined = self.confined.clone();
         let cwd = cwd.to_path_buf();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || discover_in_roots(&skill_roots, &cwd))
-                .await
-                .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))?
+            tokio::task::spawn_blocking(move || {
+                if let Some(ref confined) = confined {
+                    discover_confined(confined)
+                } else {
+                    discover_in_roots(&skill_roots, &cwd)
+                }
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("workspace discovery task failed: {err}"))?
         })
     }
 
@@ -426,6 +600,7 @@ impl Executor for LocalExecutor {
                 return Err(error)
                     .with_context(|| format!("saving full tool output to {}", path.display()));
             }
+            self.session_captures.lock().insert(path.clone());
             Ok(path)
         })
     }
@@ -864,6 +1039,7 @@ async fn run(
     cwd: &Path,
     call_id: &str,
     operation: Operation,
+    pre_exec: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
 ) -> Result<Outcome> {
     // Edits and writes hold the edit lock while they change files, also
     // after their call is canceled or their session stopped. Every other
@@ -873,17 +1049,39 @@ async fn run(
         Operation::EditFile { .. } | Operation::WriteFile { .. }
     ) {
         executor.fence().await;
+        if let Some(check) = pre_exec
+            && let Some(reason) = check()
+        {
+            anyhow::bail!("{reason}");
+        }
+    }
+    let confined = executor.confined.clone();
+    let own_capture = confined.is_some()
+        && matches!(&operation, Operation::ReadFile { path, .. }
+            if executor.session_captures.lock().contains(&PathBuf::from(path)));
+    if let (Some(c), false) = (&confined, own_capture) {
+        c.validate_op(&operation)?;
     }
     match operation {
         Operation::Shell {
             command,
             max_output,
             timeout_secs,
-        } => shell(executor, cwd, call_id, command, max_output, timeout_secs).await,
-        Operation::Search(args) => Ok(Outcome {
-            output: crate::search::search(cwd, args).await?,
-            ..Outcome::default()
-        }),
+        } => {
+            if confined.is_some() {
+                bail!("shell commands are not permitted in a workspace-confined session");
+            }
+            shell(executor, cwd, call_id, command, max_output, timeout_secs).await
+        }
+        Operation::Search(args) => {
+            if confined.is_some() {
+                bail!("subprocess search is not permitted in a workspace-confined session");
+            }
+            Ok(Outcome {
+                output: crate::search::search(cwd, args).await?,
+                ..Outcome::default()
+            })
+        }
         Operation::ReadFile {
             path,
             offset,
@@ -892,8 +1090,14 @@ async fn run(
             max_output,
         } => {
             let resolved = resolve(cwd, &path);
+            let confined_for_read = confined.filter(|_| !own_capture);
+            let raw_path = path.clone();
             let output = tokio::task::spawn_blocking(move || {
-                let mut file = fs_err::File::open(&resolved)?;
+                let mut file = if let Some(c) = confined_for_read {
+                    open_confined_file(&c, &raw_path, ConfinedOpen::Read)?
+                } else {
+                    fs_err::File::open(&resolved)?.into_file()
+                };
                 if let Some(position) = byte_offset {
                     file.seek(SeekFrom::Start(position)).with_context(|| {
                         format!("seeking {} to byte {position}", resolved.display())
@@ -921,54 +1125,120 @@ async fn run(
             })
         }
         Operation::EditFile { edits } => {
-            edit_files(executor, Arc::new(LocalFiles), call_id, cwd, &edits).await
+            if let Some(c) = confined {
+                let edit_cwd = c.root.clone();
+                let files: Arc<dyn EditFiles> = Arc::new(ConfinedFiles { confined: c });
+                edit_files_checked(executor, files, call_id, &edit_cwd, &edits, pre_exec).await
+            } else {
+                edit_files_checked(
+                    executor,
+                    Arc::new(LocalFiles),
+                    call_id,
+                    cwd,
+                    &edits,
+                    pre_exec,
+                )
+                .await
+            }
         }
         Operation::WriteFile { path, content } => {
             let held = executor.edits.clone().lock_owned().await;
-            let detached = executor.detach(call_id);
-            let resolved = crate::policy::resolve_path(&resolve(cwd, &path))
-                .with_context(|| format!("resolving {path}"))?;
-            let existed = resolved.exists();
-            let removed = if existed {
-                fs_err::tokio::read_to_string(&resolved)
-                    .await
-                    .map(|c| c.lines().count() as u32)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            if let Some(parent) = resolved.parent() {
-                fs_err::tokio::create_dir_all(parent).await?;
+            if let Some(check) = pre_exec
+                && let Some(reason) = check()
+            {
+                drop(held);
+                anyhow::bail!("{reason}");
             }
+            let detached = executor.detach(call_id);
             let lines = content.lines().count();
-            let target = resolved.clone();
-            outlive(held, detached, async move {
-                fs_err::tokio::write(&target, content).await
-            })
-            .await?
-            .with_context(|| format!("writing {}", resolved.display()))?;
+            let (existed, removed, display_path) = if let Some(c) = confined {
+                // Re-validate under the edit lock after any approval/lock wait.
+                c.validate_op(&Operation::WriteFile {
+                    path: path.clone(),
+                    content: String::new(),
+                })?;
+                let raw_path = path.clone();
+                outlive(held, detached, async move {
+                    tokio::task::spawn_blocking(move || -> Result<(bool, u32, PathBuf)> {
+                        use std::io::{Read, Write};
+                        let (existed, removed) =
+                            match open_confined_file(&c, &raw_path, ConfinedOpen::Read) {
+                                Ok(mut f) => {
+                                    let mut existing = String::new();
+                                    let _ = f.read_to_string(&mut existing);
+                                    (true, existing.lines().count() as u32)
+                                }
+                                Err(_) => (false, 0),
+                            };
+                        let mut file =
+                            open_confined_file(&c, &raw_path, ConfinedOpen::WriteCreate)?;
+                        file.write_all(content.as_bytes())?;
+                        Ok((existed, removed, c.root.join(&raw_path)))
+                    })
+                    .await
+                    .context("Confined file writer task failed")?
+                })
+                .await??
+            } else {
+                let resolved = crate::policy::resolve_path(&resolve(cwd, &path))
+                    .with_context(|| format!("resolving {path}"))?;
+                let existed = resolved.exists();
+                let removed = if existed {
+                    fs_err::tokio::read_to_string(&resolved)
+                        .await
+                        .map(|c| c.lines().count() as u32)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Some(parent) = resolved.parent() {
+                    fs_err::tokio::create_dir_all(parent).await?;
+                }
+                let target = resolved.clone();
+                outlive(held, detached, async move {
+                    fs_err::tokio::write(&target, content).await
+                })
+                .await?
+                .with_context(|| format!("writing {}", resolved.display()))?;
+                (existed, removed, resolved)
+            };
             Ok(Outcome {
                 output: format!(
                     "{} {} ({} lines)",
                     if existed { "Overwrote" } else { "Created" },
-                    resolved.display(),
+                    display_path.display(),
                     lines
                 ),
                 image: None,
                 is_error: false,
                 effects: vec![Effect::Edit {
-                    path: resolved.to_string_lossy().into_owned(),
+                    path: display_path.to_string_lossy().into_owned(),
                     added: lines as u32,
                     removed,
                 }],
             })
         }
         Operation::ViewImage { path } => {
+            const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
             let resolved = resolve(cwd, &path);
-            let bytes = fs_err::tokio::read(&resolved)
+            let bytes = if let Some(c) = confined {
+                let raw = path.clone();
+                tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    use std::io::Read;
+                    let file = open_confined_file(&c, &raw, ConfinedOpen::Read)?;
+                    let mut buf = Vec::new();
+                    file.take((MAX_IMAGE_BYTES + 1) as u64)
+                        .read_to_end(&mut buf)?;
+                    Ok(buf)
+                })
                 .await
-                .with_context(|| format!("reading {}", resolved.display()))?;
-            if bytes.len() > 20 * 1024 * 1024 {
+                .context("Confined image reader task failed")??
+            } else {
+                fs_err::tokio::read(&resolved)
+                    .await
+                    .with_context(|| format!("reading {}", resolved.display()))?
+            };
+            if bytes.len() > MAX_IMAGE_BYTES {
                 bail!("image exceeds 20 MiB");
             }
             let mime = crate::messages::sniffed_media_type(&bytes).with_context(|| {
@@ -1011,25 +1281,478 @@ pub(crate) fn windows_shell() -> (std::ffi::OsString, &'static [&'static str]) {
 }
 
 #[cfg(windows)]
-fn windows_file_identity(path: &Path) -> Result<String> {
+fn windows_file_identity_of_handle(file: &std::fs::File, label: &Path) -> Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
-    let file = fs_err::File::open(path)?;
     // SAFETY: POD Win32 struct populated by `GetFileInformationByHandle`.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("identifying {}", path.display()));
+            .with_context(|| format!("identifying {}", label.display()));
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok(format!("{}:{index}", info.dwVolumeSerialNumber))
 }
 
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> Result<String> {
+    let file = fs_err::File::open(path)?.into_file();
+    windows_file_identity_of_handle(&file, path)
+}
+
+#[cfg(windows)]
+fn windows_final_path(file: &std::fs::File, label: &Path) -> Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
+    };
+
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` `u16` elements and `file` is a valid handle.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if len == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("resolving final path for {}", label.display()));
+        }
+        if (len as usize) < buf.len() {
+            buf.truncate(len as usize);
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)));
+        }
+        buf.resize((len as usize) + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn windows_inspect_handle(file: &std::fs::File, label: &Path) -> Result<(bool, bool, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+
+    // SAFETY: POD Win32 struct populated by `GetFileInformationByHandle`.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("inspecting {}", label.display()));
+    }
+    Ok((
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+        info.nNumberOfLinks,
+    ))
+}
+
+#[cfg(windows)]
+fn open_confined_root_windows(
+    root: &Path,
+    extra_protected: &[PathBuf],
+) -> Result<(std::fs::File, PathBuf)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Walk every ancestor component of canonical `root` with
+    // `FILE_FLAG_OPEN_REPARSE_POINT` and without `FILE_SHARE_DELETE`, keeping
+    // all ancestor handles open so no ancestor can be swapped for a junction
+    // during root acquisition.
+    let mut cur = PathBuf::new();
+    let mut held_ancestors: Vec<std::fs::File> = Vec::new();
+    let mut root_handle: Option<std::fs::File> = None;
+    for comp in root.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                let handle = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&cur)
+                    .with_context(|| {
+                        format!("pinning confined root component {}", cur.display())
+                    })?;
+                let (is_reparse, is_dir, _) = windows_inspect_handle(&handle, &cur)?;
+                if is_reparse || !is_dir {
+                    bail!(
+                        "confined workspace component {} is a symlink, junction, or non-directory",
+                        cur.display()
+                    );
+                }
+                if let Some(prev) = root_handle.replace(handle) {
+                    held_ancestors.push(prev);
+                }
+            }
+            std::path::Component::ParentDir => {
+                bail!(
+                    "non-canonical component in confined root {}",
+                    root.display()
+                );
+            }
+        }
+    }
+    let handle = root_handle.ok_or_else(|| {
+        anyhow::anyhow!("confined root {} has no path components", root.display())
+    })?;
+    let final_path = windows_final_path(&handle, root)?;
+    // Verify the actually-pinned handle matches the validated canonical root
+    // and still satisfies workspace-root confinement policy while held open.
+    if !final_path
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&root.to_string_lossy())
+    {
+        bail!(
+            "pinned workspace handle resolved to {} instead of validated root {}",
+            final_path.display(),
+            root.display()
+        );
+    }
+    crate::policy::validate_confined_workspace_root(&final_path, extra_protected)
+        .map_err(anyhow::Error::msg)?;
+    drop(held_ancestors);
+    Ok((handle, final_path))
+}
+
 struct LocalFiles;
+
+#[derive(Clone, Copy)]
+enum ConfinedOpen {
+    Read,
+    WriteExisting,
+    WriteCreate,
+}
+
+fn confined_rel_components(root: &Path, raw: &str) -> Result<Vec<std::ffi::OsString>> {
+    let raw_path = Path::new(raw);
+    let rel = if raw_path.is_absolute() {
+        raw_path
+            .strip_prefix(root)
+            .map_err(|_| anyhow::anyhow!("{raw} is outside the confined workspace"))?
+    } else {
+        raw_path
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                bail!("{raw} escapes the confined workspace");
+            }
+        }
+    }
+    if parts.is_empty() {
+        bail!("{raw} does not name a file inside the confined workspace");
+    }
+    Ok(parts)
+}
+
+/// Pins canonical `root` to an open directory file descriptor by walking every
+/// component from `/` with `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// so a later swap of `root` or any ancestor cannot redirect confined opens.
+#[cfg(unix)]
+fn open_confined_root_unix(root: &Path) -> Result<std::fs::File> {
+    use nix::{
+        fcntl::{AT_FDCWD, OFlag, openat},
+        sys::stat::Mode,
+    };
+    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut cur = std::fs::File::from(
+        openat(
+            AT_FDCWD,
+            "/",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .context("opening filesystem root to pin confined workspace")?,
+    );
+    for comp in root.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                let fd = openat(&cur, part, dir_flags, Mode::empty()).with_context(|| {
+                    format!(
+                        "pinning confined workspace component {} of {}",
+                        part.to_string_lossy(),
+                        root.display()
+                    )
+                })?;
+                cur = std::fs::File::from(fd);
+            }
+            _ => bail!(
+                "non-canonical component in confined root {}",
+                root.display()
+            ),
+        }
+    }
+    Ok(cur)
+}
+
+/// Opens `raw` anchored to `confined`'s pinned directory handle with
+/// kernel-enforced component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC)`
+/// on Unix so neither a root swap nor a descendant symlink swap can escape.
+#[cfg(unix)]
+fn open_confined_file(
+    confined: &ConfinedWorkspace,
+    raw: &str,
+    mode: ConfinedOpen,
+) -> Result<std::fs::File> {
+    use nix::{
+        errno::Errno,
+        fcntl::{OFlag, openat},
+        sys::stat::{Mode, mkdirat},
+    };
+    let parts = confined_rel_components(&confined.root, raw)?;
+    let (dirs, leaf) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
+    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut owned_dir: Option<std::fs::File> = None;
+    for dir in dirs {
+        let parent: &std::fs::File = owned_dir.as_ref().unwrap_or(confined.root_fd.as_ref());
+        match openat(parent, dir.as_os_str(), dir_flags, Mode::empty()) {
+            Ok(fd) => owned_dir = Some(std::fs::File::from(fd)),
+            Err(Errno::ENOENT) if matches!(mode, ConfinedOpen::WriteCreate) => {
+                match mkdirat(parent, dir.as_os_str(), Mode::from_bits_truncate(0o755)) {
+                    Ok(()) | Err(Errno::EEXIST) => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("creating directory for {raw}"));
+                    }
+                }
+                let fd = openat(parent, dir.as_os_str(), dir_flags, Mode::empty())
+                    .with_context(|| format!("opening confined directory for {raw}"))?;
+                owned_dir = Some(std::fs::File::from(fd));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("opening confined directory for {raw}"));
+            }
+        }
+    }
+    let parent: &std::fs::File = owned_dir.as_ref().unwrap_or(confined.root_fd.as_ref());
+    // Open with `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` and WITHOUT `O_TRUNC`
+    // so an in-workspace FIFO never blocks (nor strands the shared edit lock)
+    // and non-regular files are rejected before any truncation or I/O.
+    let (flags, perm) = match mode {
+        ConfinedOpen::Read => (
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ),
+        ConfinedOpen::WriteExisting => (
+            OFlag::O_WRONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ),
+        ConfinedOpen::WriteCreate => (
+            OFlag::O_WRONLY
+                | OFlag::O_CREAT
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o644),
+        ),
+    };
+    let fd = openat(parent, leaf.as_os_str(), flags, perm)
+        .with_context(|| format!("opening confined file {raw}"))?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!("{raw} is not a regular file");
+    }
+    if meta.nlink() > 1 {
+        bail!("{raw} has multiple hard links and cannot be accessed in a confined workspace");
+    }
+    if matches!(
+        mode,
+        ConfinedOpen::WriteExisting | ConfinedOpen::WriteCreate
+    ) {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+/// Opens `raw` on Windows while holding non-`FILE_SHARE_DELETE` handles on
+/// `root` and every verified parent directory so no ancestor can be swapped
+/// for a junction before `create_dir` or leaf creation/open; opens the leaf
+/// with `FILE_FLAG_OPEN_REPARSE_POINT` without `truncate(true)`, verifies the
+/// opened handle, and only then truncates when writing.
+#[cfg(windows)]
+fn open_confined_file(
+    confined: &ConfinedWorkspace,
+    raw: &str,
+    mode: ConfinedOpen,
+) -> Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let pinned_root_now = windows_final_path(&confined.root_handle, &confined.root)?;
+    if pinned_root_now != confined.root_final_path {
+        bail!("confined workspace root identity changed");
+    }
+    let parts = confined_rel_components(&confined.root, raw)?;
+    let mut held_dirs: Vec<std::fs::File> = Vec::with_capacity(parts.len());
+    let mut cur = confined.root.clone();
+    for seg in &parts[..parts.len() - 1] {
+        cur.push(seg);
+        let dir_handle = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&cur)
+        {
+            Ok(handle) => handle,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && matches!(mode, ConfinedOpen::WriteCreate) =>
+            {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&cur)?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let (is_reparse, is_dir, _) = windows_inspect_handle(&dir_handle, &cur)?;
+        if is_reparse || !is_dir {
+            bail!("{raw} traverses a symlink or reparse point in a confined workspace");
+        }
+        let final_dir = windows_final_path(&dir_handle, &cur)?;
+        if !final_dir.starts_with(&confined.root_final_path) {
+            bail!("{raw} directory resolved outside the confined workspace");
+        }
+        held_dirs.push(dir_handle);
+    }
+    cur.push(&parts[parts.len() - 1]);
+    // Never pass `truncate(true)` before verifying the opened handle!
+    let mut opts = std::fs::OpenOptions::new();
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    match mode {
+        ConfinedOpen::Read => {
+            opts.read(true);
+        }
+        ConfinedOpen::WriteExisting => {
+            opts.write(true);
+        }
+        ConfinedOpen::WriteCreate => {
+            opts.write(true).create(true);
+        }
+    }
+    let file = opts.open(&cur)?;
+    let (is_reparse, is_dir, n_links) = windows_inspect_handle(&file, &cur)?;
+    if is_reparse || is_dir {
+        bail!("{raw} is a symlink, reparse point, or directory in a confined workspace");
+    }
+    if n_links > 1 {
+        bail!("{raw} has multiple hard links and cannot be accessed in a confined workspace");
+    }
+    let final_path = windows_final_path(&file, &cur)?;
+    if !final_path.starts_with(&confined.root_final_path) {
+        bail!("{raw} resolved outside the confined workspace");
+    }
+    if matches!(
+        mode,
+        ConfinedOpen::WriteExisting | ConfinedOpen::WriteCreate
+    ) {
+        file.set_len(0)?;
+    }
+    drop(held_dirs);
+    Ok(file)
+}
+
+struct ConfinedFiles {
+    confined: ConfinedWorkspace,
+}
+
+impl ConfinedFiles {
+    fn rel_str(&self, path: &Path) -> Result<String> {
+        let rel = path
+            .strip_prefix(&self.confined.root)
+            .map_err(|_| anyhow::anyhow!("{} is outside the confined workspace", path.display()))?;
+        let s = rel.to_string_lossy().into_owned();
+        self.confined.validate_op(&Operation::WriteFile {
+            path: s.clone(),
+            content: String::new(),
+        })?;
+        Ok(s)
+    }
+}
+
+impl EditFiles for ConfinedFiles {
+    fn identify<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let confined = self.confined.clone();
+            let raw = self.rel_str(path)?;
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                let file = open_confined_file(&confined, &raw, ConfinedOpen::Read)?;
+                #[cfg(unix)]
+                {
+                    let meta = file.metadata()?;
+                    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+                }
+                #[cfg(windows)]
+                {
+                    windows_file_identity_of_handle(&file, &confined.root.join(&raw))
+                }
+            })
+            .await
+            .context("Confined identify task failed")?
+        })
+    }
+
+    fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let confined = self.confined.clone();
+            let raw = self.rel_str(path)?;
+            tokio::task::spawn_blocking(move || -> Result<String> {
+                use std::io::Read;
+                let mut file = open_confined_file(&confined, &raw, ConfinedOpen::Read)?;
+                let mut out = String::new();
+                file.read_to_string(&mut out)?;
+                Ok(out)
+            })
+            .await
+            .context("Confined read task failed")?
+        })
+    }
+
+    fn write<'a>(&'a self, path: &'a Path, content: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let confined = self.confined.clone();
+            let raw = self.rel_str(path)?;
+            let owned = content.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                use std::io::Write;
+                let mut file = open_confined_file(&confined, &raw, ConfinedOpen::WriteExisting)?;
+                file.write_all(owned.as_bytes())?;
+                Ok(())
+            })
+            .await
+            .context("Confined write task failed")?
+        })
+    }
+}
 
 impl EditFiles for LocalFiles {
     fn identify<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<String>> {
@@ -1076,6 +1799,7 @@ struct Staged {
 /// have changed is restored.
 /// The executor's edit lock is held, the executor busy and the call
 /// `call_id` unsettled until the files are written or restored.
+#[cfg(test)]
 async fn edit_files(
     executor: &LocalExecutor,
     files: Arc<dyn EditFiles>,
@@ -1083,7 +1807,24 @@ async fn edit_files(
     cwd: &Path,
     edits: &[Edit],
 ) -> Result<Outcome> {
+    edit_files_checked(executor, files, call_id, cwd, edits, None).await
+}
+
+async fn edit_files_checked(
+    executor: &LocalExecutor,
+    files: Arc<dyn EditFiles>,
+    call_id: &str,
+    cwd: &Path,
+    edits: &[Edit],
+    pre_exec: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+) -> Result<Outcome> {
     let held = executor.edits.clone().lock_owned().await;
+    if let Some(check) = pre_exec
+        && let Some(reason) = check()
+    {
+        drop(held);
+        anyhow::bail!("{reason}");
+    }
     let detached = executor.detach(call_id);
     let first = edits.first().map(|edit| resolve(cwd, &edit.path));
     let several_paths = edits
@@ -3125,6 +3866,264 @@ mod tests {
         assert!(!output.contains('�'));
         let error = read_lines(&mut Cursor::new(b"okay\n\xff\n"), 2, None, 1, 1000).unwrap_err();
         assert!(format!("{error:#}").contains("Line 2 is not valid UTF-8"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_confined_workspace_blocks_root_swap_and_direct_symlink_opens() -> Result<()> {
+        use std::{
+            io::{Read, Write},
+            os::unix::fs::symlink,
+        };
+
+        let parent = tempfile::tempdir()?;
+        let ws = parent.path().join("workspace");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(ws.join("sub"))?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(ws.join("sub/ok.txt"), "original workspace\n")?;
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET\n")?;
+        symlink(outside.join("secret.txt"), ws.join("sub/leaf_link.txt"))?;
+        symlink(&outside, ws.join("dir_link"))?;
+
+        let confined = ConfinedWorkspace::new(&ws, Vec::new())?;
+
+        // Direct `open_confined_file` refuses symlinked leaf and symlinked dir via O_NOFOLLOW.
+        assert!(open_confined_file(&confined, "sub/leaf_link.txt", ConfinedOpen::Read).is_err());
+        assert!(
+            open_confined_file(&confined, "sub/leaf_link.txt", ConfinedOpen::WriteExisting)
+                .is_err()
+        );
+        assert!(open_confined_file(&confined, "dir_link/secret.txt", ConfinedOpen::Read).is_err());
+        assert!(
+            open_confined_file(&confined, "dir_link/new.txt", ConfinedOpen::WriteCreate).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt"))?,
+            "OUTSIDE_SECRET\n"
+        );
+
+        // Post-pinning root swap: rename `ws` away and put a symlink `ws -> outside` in its place.
+        // Because `confined.root_fd` is pinned to the original directory inode, reads and writes
+        // stay inside the original directory and NEVER touch `outside`!
+        let moved = parent.path().join("workspace_moved");
+        std::fs::rename(&ws, &moved)?;
+        symlink(&outside, &ws)?;
+
+        let mut f = open_confined_file(&confined, "sub/ok.txt", ConfinedOpen::Read)?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)?;
+        assert_eq!(text, "original workspace\n");
+
+        // Attempting to read `secret.txt` (which exists in the swapped `ws -> outside`)
+        // fails with ENOENT because `root_fd` still points to `workspace_moved`.
+        assert!(open_confined_file(&confined, "secret.txt", ConfinedOpen::Read).is_err());
+
+        let mut wf =
+            open_confined_file(&confined, "sub/after_swap.txt", ConfinedOpen::WriteCreate)?;
+        wf.write_all(b"pinned\n")?;
+        assert!(moved.join("sub/after_swap.txt").exists());
+        assert!(!outside.join("sub/after_swap.txt").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confined_discovery_survives_root_swap_and_fifo_never_blocks_edit_lock() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir()?;
+        let ws = parent.path().join("workspace");
+        let fake_home = parent.path().join("fake_home");
+        std::fs::create_dir_all(&ws)?;
+        std::fs::create_dir_all(&fake_home)?;
+        std::fs::write(ws.join("AGENTS.md"), "PINNED_WORKSPACE_AGENTS_DOC\n")?;
+        std::fs::write(fake_home.join("AGENTS.md"), "OWNER_HOME_SECRET_DOC\n")?;
+        nix::unistd::mkfifo(
+            &ws.join("pipe.fifo"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )?;
+
+        let exec = LocalExecutor::new(parent.path().join("caps"), Vec::new(), Vec::new())
+            .with_confined_workspace(ws.clone(), Vec::new())?;
+
+        // 1. FIFO Read and Write MUST fail immediately (O_NONBLOCK) and never
+        //    block or strand the shared edit lock!
+        let fifo_read = tokio::time::timeout(
+            Duration::from_secs(2),
+            exec.execute(
+                &ws,
+                "c-fifo-read",
+                Operation::ReadFile {
+                    path: "pipe.fifo".into(),
+                    offset: 1,
+                    byte_offset: None,
+                    limit: 50,
+                    max_output: 4096,
+                },
+            ),
+        )
+        .await
+        .expect("FIFO read must not block");
+        assert!(fifo_read.is_error, "FIFO read must fail");
+
+        let fifo_write = tokio::time::timeout(
+            Duration::from_secs(2),
+            exec.execute(
+                &ws,
+                "c-fifo-write",
+                Operation::WriteFile {
+                    path: "pipe.fifo".into(),
+                    content: "blocked?".into(),
+                },
+            ),
+        )
+        .await
+        .expect("FIFO write must not block");
+        assert!(fifo_write.is_error, "FIFO write must fail");
+
+        // Shared edit lock is immediately free for a subsequent normal write.
+        let normal_write = tokio::time::timeout(
+            Duration::from_secs(2),
+            exec.execute(
+                &ws,
+                "c-after-fifo",
+                Operation::WriteFile {
+                    path: "after_fifo.txt".into(),
+                    content: "ok\n".into(),
+                },
+            ),
+        )
+        .await
+        .expect("edit lock must not be stranded after FIFO attempt");
+        assert!(!normal_write.is_error, "{}", normal_write.output);
+
+        // 2. Rename `ws` away and replace it with a symlink to `fake_home` BEFORE
+        //    running async `discover(&ws)`: confined discovery MUST read only from
+        //    the pinned `root_fd`, NEVER disclosing `fake_home/AGENTS.md`!
+        let moved = parent.path().join("workspace_moved");
+        std::fs::rename(&ws, &moved)?;
+        symlink(&fake_home, &ws)?;
+
+        let discovery = exec.discover(&ws).await?;
+        let combined: String = discovery
+            .docs
+            .iter()
+            .map(|(_, body)| body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined.contains("PINNED_WORKSPACE_AGENTS_DOC"));
+        assert!(!combined.contains("OWNER_HOME_SECRET_DOC"));
+        assert!(discovery.skills.is_empty());
+
+        // 3. Hard links to outside files MUST be rejected across Read, Edit,
+        //    Write, and workspace doc discovery — never exposing or modifying
+        //    the outside inode!
+        let ws2 = parent.path().join("workspace_hl");
+        let outside_secret = parent.path().join("outside_hardlink_secret.txt");
+        std::fs::create_dir_all(&ws2)?;
+        std::fs::write(&outside_secret, "HARDLINK_OUTSIDE_SECRET\n")?;
+        std::fs::hard_link(&outside_secret, ws2.join("alias.txt"))?;
+        std::fs::hard_link(&outside_secret, ws2.join("AGENTS.md"))?;
+
+        let exec2 = LocalExecutor::new(parent.path().join("caps2"), Vec::new(), Vec::new())
+            .with_confined_workspace(ws2.clone(), Vec::new())?;
+
+        let hl_disc = exec2.discover(&ws2).await?;
+        assert!(
+            hl_disc.docs.is_empty(),
+            "hard-linked AGENTS.md must not be disclosed during discovery"
+        );
+        let hl_read = exec2
+            .execute(
+                &ws2,
+                "c-hl-read",
+                Operation::ReadFile {
+                    path: "alias.txt".into(),
+                    offset: 1,
+                    byte_offset: None,
+                    limit: 50,
+                    max_output: 4096,
+                },
+            )
+            .await;
+        assert!(hl_read.is_error, "hard-linked read must fail");
+        assert!(!hl_read.output.contains("HARDLINK_OUTSIDE_SECRET"));
+
+        let hl_edit = exec2
+            .execute(
+                &ws2,
+                "c-hl-edit",
+                Operation::EditFile {
+                    edits: vec![Edit {
+                        path: "alias.txt".into(),
+                        old: "HARDLINK_OUTSIDE_SECRET".into(),
+                        new: "TAMPERED".into(),
+                        replace_all: false,
+                    }],
+                },
+            )
+            .await;
+        assert!(hl_edit.is_error, "hard-linked edit must fail");
+
+        let hl_write = exec2
+            .execute(
+                &ws2,
+                "c-hl-write",
+                Operation::WriteFile {
+                    path: "alias.txt".into(),
+                    content: "OVERWRITTEN\n".into(),
+                },
+            )
+            .await;
+        assert!(hl_write.is_error, "hard-linked write must fail");
+        assert_eq!(
+            std::fs::read_to_string(&outside_secret)?,
+            "HARDLINK_OUTSIDE_SECRET\n",
+            "hard-linked outside file must remain untouched"
+        );
+
+        // 4. Confined `ViewImage` caps reads at 20 MiB + 1 byte before failing.
+        let big = ws2.join("huge.bin");
+        let f = std::fs::File::create(&big)?;
+        f.set_len(21 * 1024 * 1024)?;
+        let big_img = exec2
+            .execute(
+                &ws2,
+                "c-huge-img",
+                Operation::ViewImage {
+                    path: "huge.bin".into(),
+                },
+            )
+            .await;
+        assert!(big_img.is_error);
+        assert!(big_img.output.contains("image exceeds 20 MiB"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_confined_workspace_rejects_hard_links_and_pins_root() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let ws = parent.path().join("workspace");
+        let outside = parent.path().join("outside.txt");
+        std::fs::create_dir_all(&ws)?;
+        std::fs::write(ws.join("ok.txt"), "hello\n")?;
+        std::fs::write(&outside, "OUTSIDE_WIN_SECRET\n")?;
+        std::fs::hard_link(&outside, ws.join("alias.txt"))?;
+
+        let confined = ConfinedWorkspace::new(&ws, Vec::new())?;
+        assert!(open_confined_file(&confined, "ok.txt", ConfinedOpen::Read).is_ok());
+        assert!(
+            open_confined_file(&confined, "alias.txt", ConfinedOpen::Read).is_err(),
+            "hard-linked file must be rejected on Windows"
+        );
+        assert!(
+            open_confined_file(&confined, "alias.txt", ConfinedOpen::WriteExisting).is_err(),
+            "hard-linked write must be rejected before truncation on Windows"
+        );
+        assert_eq!(std::fs::read_to_string(&outside)?, "OUTSIDE_WIN_SECRET\n");
         Ok(())
     }
 }

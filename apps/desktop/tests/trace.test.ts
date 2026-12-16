@@ -683,4 +683,42 @@ describe('terminal output', () => {
       { kind: 'edits', items: [c] },
     ]);
   });
+
+  it('renders update_brief partial edits as inline diffs instead of raw JSON', () => {
+    const item: Item = {
+      ...message('brief-edit', 'tool'),
+      state: 'complete',
+      tool: {
+        name: 'update_brief',
+        arguments: {
+          id: 'brief-1',
+          revision: 2,
+          edits: [{ old_string: 'p50: 12 ms', new_string: 'p50: 9 ms' }],
+        },
+        output: '{"id":"brief-1","revision":3}',
+      },
+    };
+    const html = renderToStaticMarkup(createElement(ToolLine, { item, reveal: true }));
+    expect(html).toContain('Revised');
+    expect(html).toContain('inline-diff');
+    expect(html).toContain('p50: 12 ms');
+    expect(html).toContain('p50: 9 ms');
+    expect(html).not.toContain('<span>edits</span>');
+    expect(html).toContain('<span>revision</span>');
+
+    const fullReplace: Item = {
+      ...message('brief-text', 'tool'),
+      state: 'complete',
+      tool: {
+        name: 'update_brief',
+        arguments: { id: 'brief-1', revision: 3, text: '# Full body' },
+      },
+    };
+    const textHtml = renderToStaticMarkup(
+      createElement(ToolLine, { item: fullReplace, reveal: true }),
+    );
+    expect(textHtml).not.toContain('inline-diff');
+    expect(textHtml).toContain('<span>text</span>');
+    expect(textHtml).toContain('# Full body');
+  });
 });

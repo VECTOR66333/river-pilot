@@ -223,8 +223,8 @@ describe('PrDescription', () => {
       });
       const section = container.querySelector('.thread-prs-desc');
       expect(section).not.toBeNull();
-      expect(section?.textContent).toContain('Description');
-      expect(section?.textContent).toContain('No description');
+      expect(section?.getAttribute('aria-label')).toBe('Description');
+      expect(section?.textContent).toBe('No description');
       expect(container.querySelector('.thread-prs-desc-toggle')).toBeNull();
     }
   });
@@ -276,7 +276,7 @@ describe('PrDescription', () => {
     expect(toggle.tabIndex).toBe(0);
     toggle.focus();
     expect(document.activeElement).toBe(toggle);
-    expect(toggle.textContent).toBe('Show more');
+    expect(toggle.textContent).toBe('Show full description');
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(toggle.getAttribute('aria-controls')).toBe(bodyEl.id);
     expect(bodyEl.classList.contains('collapsed')).toBe(true);
@@ -290,11 +290,11 @@ describe('PrDescription', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(bodyEl.classList.contains('collapsed')).toBe(false);
 
-    // Click toggle again -> collapses back (aria-expanded="false", Show more).
+    // Click toggle again -> collapses back (aria-expanded="false", Show full description).
     await act(async () => {
       toggle.click();
     });
-    expect(toggle.textContent).toBe('Show more');
+    expect(toggle.textContent).toBe('Show full description');
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(bodyEl.classList.contains('collapsed')).toBe(true);
 
@@ -501,11 +501,13 @@ describe('ThreadPrsPane description integration', () => {
 
     const inspector = container.querySelector('.thread-prs-inspector')!;
     const head = inspector.querySelector('.thread-prs-insp-head')!;
+    const gate = inspector.querySelector('.prs-gate-card')!;
     const desc = inspector.querySelector('.thread-prs-desc')!;
-    const dl = inspector.querySelector('.thread-prs-dl')!;
-    // Description sits directly under the title, ahead of Branch/State details.
-    expect(head.compareDocumentPosition(desc) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(desc.compareDocumentPosition(dl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const actions = inspector.querySelector('.thread-prs-actions')!;
+    // Description sits under title + Review/Checks card, ahead of Actions.
+    expect(head.compareDocumentPosition(gate) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(gate.compareDocumentPosition(desc) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(desc.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     // Expand PR #10
     const body10 = inspector.querySelector('.thread-prs-desc-body')!;

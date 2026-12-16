@@ -117,6 +117,21 @@ struct ReducerTests {
         #expect(PendingSend.undelivered(pending, items: [], queued: [queued]).isEmpty)
     }
 
+    @Test func markdownInListsAndQuotesKeepsNoMarksOfTheirs() {
+        let blocks = MarkdownParser.blocks("- One **bold** thing\n  - Under it\n\n1. First\n\n> Said `so`")
+        guard blocks.count == 3, case .list(_, false, let bullets) = blocks[0], case .list(_, true, let numbers) = blocks[1],
+            case .quote(_, let quoted) = blocks[2]
+        else { Issue.record("unexpected blocks: \(blocks)"); return }
+        func inline(_ block: MarkdownBlock?) -> String? {
+            if case .paragraph(_, let inline) = block { inline } else { nil }
+        }
+        #expect(inline(bullets[0].first) == "One **bold** thing")
+        guard case .list(_, _, let nested) = bullets[0].last else { Issue.record("no nested list"); return }
+        #expect(inline(nested[0].first) == "Under it")
+        #expect(inline(numbers[0].first) == "First")
+        #expect(inline(quoted.first) == "Said `so`")
+    }
+
     @Test func markdownSplitsBlocksAndKeepsInlineSource() {
         let blocks = MarkdownParser.blocks("""
             # Title

@@ -300,6 +300,7 @@ fn billing_preset(origin: &str) -> Preset {
             portal_url: format!("{origin}/billing/v1/portal"),
             product: "pilot".into(),
         }),
+        team: None,
         chat_cache_key: false,
         model_efforts: BTreeMap::new(),
         progress_keepalive_owners: Vec::new(),

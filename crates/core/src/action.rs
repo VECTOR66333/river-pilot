@@ -1194,7 +1194,31 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             if !matches!(actor, Actor::User | Actor::Peer(_)) {
                 bail!("Only the user can mark a thread as acting for them");
             }
-            let thread = state.store.lock().set_delegate(&id, delegate)?;
+            let (thread, revoked) = {
+                let mut store = state.store.lock();
+                let running_ext_rid = if delegate && store.is_running_external_team_turn(&id)? {
+                    store.thread(&id)?.request_id
+                } else {
+                    None
+                };
+                let thread = store.set_delegate(&id, delegate)?;
+                if delegate {
+                    let canceled = store.cancel_external_team_requests_for_thread(&id)?;
+                    let revoked = crate::team_sharing::RevokedExternalTurns {
+                        affected_threads: (canceled > 0).then(|| id.clone()).into_iter().collect(),
+                        running_external: running_ext_rid
+                            .map(|rid| (id.clone(), rid))
+                            .into_iter()
+                            .collect(),
+                    };
+                    (store.thread(&id)?, revoked)
+                } else {
+                    (thread, crate::team_sharing::RevokedExternalTurns::default())
+                }
+            };
+            if !revoked.is_empty() {
+                crate::team_sharing::finish_revoked_external_turns(core, &revoked).await;
+            }
             crate::warps::emit_thread(core, &thread)?;
             json!(thread)
         }
@@ -1202,10 +1226,15 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             if !matches!(actor, Actor::User | Actor::Peer(_)) {
                 bail!("Only the user can change thread flags");
             }
-            let thread = {
+            let is_local_only_flag = flag == crate::team_sharing::LOCAL_ONLY_FLAG;
+            let (thread, revoked) = {
                 let mut store = state.store.lock();
                 let existing = store.thread(&id)?;
+                // `local_only` ("Exclude from sharing") applies immediately even
+                // mid-turn to freeze external sharing and stop any active
+                // external turn without disrupting an active owner turn.
                 if enabled
+                    && !is_local_only_flag
                     && !existing.flags.contains(&flag)
                     && (existing.active_turn
                         || existing.compacting
@@ -1217,10 +1246,41 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                     );
                 }
                 crate::modules::validate_thread_flag(core, Some(&existing), &flag, enabled)?;
-                store.set_flag(&id, &flag, enabled)?
+                let running_ext_rid = if enabled && store.is_running_external_team_turn(&id)? {
+                    existing.request_id.clone()
+                } else {
+                    None
+                };
+                let updated = store.set_flag(&id, &flag, enabled)?;
+                if enabled && crate::artifact_shares::is_thread_blocked_for_sharing(&updated) {
+                    let canceled = store.cancel_external_team_requests_for_thread(&id)?;
+                    let revoked = crate::team_sharing::RevokedExternalTurns {
+                        affected_threads: (canceled > 0).then(|| id.clone()).into_iter().collect(),
+                        running_external: running_ext_rid
+                            .map(|rid| (id.clone(), rid))
+                            .into_iter()
+                            .collect(),
+                    };
+                    (store.thread(&id)?, revoked)
+                } else {
+                    (
+                        updated,
+                        crate::team_sharing::RevokedExternalTurns::default(),
+                    )
+                }
             };
             if enabled && crate::artifact_shares::is_thread_blocked_for_sharing(&thread) {
                 crate::artifact_shares::revoke_thread_shares(core, &id)?;
+                if let Err(error) = crate::team_sharing::on_thread_blocked(&core.state.root, &id) {
+                    tracing::warn!(
+                        thread = %id,
+                        error = %format!("{error:#}"),
+                        "revoking team shares for blocked thread"
+                    );
+                }
+            }
+            if !revoked.is_empty() {
+                crate::team_sharing::finish_revoked_external_turns(core, &revoked).await;
             }
             crate::warps::emit_thread(core, &thread)?;
             json!(thread)
@@ -1419,10 +1479,23 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 )
                 .await;
             }
-            let (threads, hosts) = {
+            let (threads, hosts, stop_external) = {
                 let mut store = state.store.lock();
                 let threads = store
                     .with_journal_actor(actor.journal_actor(), |store| store.delete_warp(&warp))?;
+                let stop_external =
+                    match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, &warp)
+                    {
+                        Ok(rev) => rev,
+                        Err(error) => {
+                            tracing::warn!(
+                                warp = %warp,
+                                error = %format!("{error:#}"),
+                                "revoking team shares for deleted warp"
+                            );
+                            crate::team_sharing::RevokedExternalTurns::default()
+                        }
+                    };
                 let mut hosts: Vec<String> = threads
                     .iter()
                     .filter(|thread| !store.owns(thread))
@@ -1430,8 +1503,11 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                     .collect();
                 hosts.sort();
                 hosts.dedup();
-                (threads, hosts)
+                (threads, hosts, stop_external)
             };
+            if !stop_external.is_empty() {
+                crate::team_sharing::finish_revoked_external_turns(core, &stop_external).await;
+            }
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &threads)?;
             if !matches!(actor, Actor::Peer(_)) {
@@ -2491,6 +2567,10 @@ pub(crate) enum DeliveryOutcome {
     /// gate refused it) or while waiting for workspace setup, or River Pilot began
     /// shutting down before the request started; it stays queued.
     Killed,
+    /// An external-team request failed live authorization at `Agent::admit_turn`
+    /// and was settled as `'canceled'`. Unlike `Killed`, it is dropped without
+    /// pausing the thread's queue so unrelated user messages behind it proceed.
+    Refused,
 }
 
 /// Only structured `Notice::Tick` messages with no attachments or skills may
@@ -2522,38 +2602,50 @@ pub(crate) async fn send(
     let state = &core.state;
     #[cfg(test)]
     crate::agent::gate_hook::run(id, "send");
+    let team_cfg = state.config.lock().team_sharing;
     let prompt = {
         let mut store = state.store.lock();
-        // The gate: the turn is admitted here, under the store's lock, only
-        // while no Stop or Kill has come since the delivery read its counts
-        // and the queue is not paused; otherwise the message goes back to
-        // the queue untouched.
+        // The single lowest-level turn gate (`Agent::admit_turn`): enforces
+        // Stop/Kill epochs, queue pause, AND live external-team authorization
+        // before counting or admitting the turn.
         let epochs = crate::agent::Epochs {
             stops,
             kills: epoch,
         };
-        let admitted = state.agent.admit_turn(&store, id, epochs)?;
-        if admitted {
-            state.agent.count_admission(id);
-        }
-        if !admitted {
-            // A Kill since leaves the thread Killed, as it would have once
-            // this delivery had marked it Running and then seen the Kill.
-            let killed =
-                state.agent.kill_epoch(id) != epoch && store.thread(id)?.status != Status::Killed;
-            drop(store);
-            if killed {
-                crate::agent::emit(
-                    core,
-                    id,
-                    RuntimeEvent::Status {
-                        status: Status::Killed,
-                        turn: false,
-                        failed_on: None,
-                    },
-                );
+        match state.agent.admit_turn(
+            &state.root,
+            &team_cfg,
+            &mut store,
+            id,
+            Some(&message.id),
+            epochs,
+        )? {
+            crate::agent::TurnAdmission::Admitted => {}
+            crate::agent::TurnAdmission::RefusedExternal => {
+                let updated = store.thread(id)?;
+                drop(store);
+                let _ = crate::warps::emit_thread(core, &updated);
+                return Ok(DeliveryOutcome::Refused);
             }
-            return Ok(DeliveryOutcome::Killed);
+            crate::agent::TurnAdmission::Held => {
+                // A Kill since leaves the thread Killed, as it would have once
+                // this delivery had marked it Running and then seen the Kill.
+                let killed = state.agent.kill_epoch(id) != epoch
+                    && store.thread(id)?.status != Status::Killed;
+                drop(store);
+                if killed {
+                    crate::agent::emit(
+                        core,
+                        id,
+                        RuntimeEvent::Status {
+                            status: Status::Killed,
+                            turn: false,
+                            failed_on: None,
+                        },
+                    );
+                }
+                return Ok(DeliveryOutcome::Killed);
+            }
         }
         let mut thread = store.thread(id)?;
         thread.request_id = Some(message.id.clone());
@@ -2855,6 +2947,7 @@ fn resume_stopped(
     // nothing can start on the thread between the release and the recovery
     // (a steer, a peer wake) and make the recovery fail after the release.
     let mut resumed_peers = None;
+    let team_cfg = state.config.lock().team_sharing;
     let recovery = {
         let mut store = state.store.lock();
         // The thread as it is now, not as Resume All sampled it: a
@@ -2866,7 +2959,29 @@ fn resume_stopped(
         // workers' reports) has no request to recover: it starts again as
         // it began, persistent or not.
         let peer_only = interrupted && store.peer_only_interruption(&current)?;
-        let checked = store.check_resume(&current, interrupted && !persistent)?;
+        // Check external-team provenance and live authorization BEFORE
+        // `check_resume` and `release_queue` (which clears `interrupted_by_all`/
+        // `stopped_by_all`): if revoked, settle/cancel and leave the thread
+        // paused so no `Caller::User` tick restarts revoked external work; if
+        // authorized on a persistent thread, run full `check_resume` and
+        // enqueue recovery with `Caller::ExternalTeam` (skipping `arm_tick`).
+        let carried_ext =
+            interrupted && !peer_only && store.carried_external_team_caller(&id)?.is_some();
+        if carried_ext
+            && !crate::team_sharing::authorize_external_team_thread_resume(
+                &state.root,
+                &team_cfg,
+                &mut store,
+                &id,
+            )?
+        {
+            let updated = store.thread(&id)?;
+            drop(store);
+            let _ = crate::warps::emit_thread(core, &updated);
+            return Ok(false);
+        }
+        let recovers = interrupted && (!persistent || carried_ext);
+        let checked = store.check_resume(&current, recovers)?;
         if peer_only {
             store.check_peer_resume(&current)?;
         }
@@ -2883,7 +2998,7 @@ fn resume_stopped(
             persistent.failures = 0;
             persistent.quiet_ticks = 0;
         }
-        if persistent {
+        if persistent && !recovers {
             store.arm_tick(&mut current)?;
         }
         store.save_thread(&current)?;
@@ -2902,7 +3017,7 @@ fn resume_stopped(
                 STOP_ALL_RESUMED,
             )?);
             None
-        } else if interrupted && !persistent {
+        } else if recovers {
             store.mark_interrupted_for_recovery(&id)?;
             let (message, mut alerts) =
                 store.enqueue_resume(&id, uuid::Uuid::new_v4().to_string())?;

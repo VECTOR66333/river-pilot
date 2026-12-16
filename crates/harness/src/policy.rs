@@ -1734,6 +1734,114 @@ fn needs_recursive_write_scan(operation: &Operation) -> bool {
     )
 }
 
+/// Verifies that `cwd` is safe to expose to a workspace-confined session
+/// (such as an external-team `Write` turn). Rejects filesystem roots (`/` or
+/// drive roots), `$HOME` (and ancestors of `$HOME`), River Pilot's own
+/// config/data/state directories, and credential directories (`~/.ssh`,
+/// `~/.aws`, `~/.gnupg`, etc.), while permitting managed worktrees strictly
+/// beneath `<state_root>/worktrees/<checkout>`.
+pub fn validate_confined_workspace_root(
+    cwd: &Path,
+    extra_protected: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let protected = ProtectedDirs::from_env_for_write();
+    validate_confined_workspace_root_with(cwd, extra_protected, &protected)
+}
+
+pub(crate) fn validate_confined_workspace_root_with(
+    cwd: &Path,
+    extra_protected: &[PathBuf],
+    protected: &ProtectedDirs,
+) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(cwd)
+        .map_err(|error| format!("resolving confined workspace {}: {error}", cwd.display()))?;
+    if root.parent().is_none() {
+        return Err("refusing to confine an external session to a filesystem root".to_owned());
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .and_then(|h| std::fs::canonicalize(h).ok())
+        && (root == home || home.starts_with(&root))
+    {
+        return Err(
+            "refusing to confine an external session to the user's home directory or an ancestor"
+                .to_owned(),
+        );
+    }
+    if protected.scan_incomplete {
+        return Err(
+            "protected credential symlink scan was incomplete; refusing to confine external session"
+                .to_owned(),
+        );
+    }
+    if protected.overlaps_sensitive_path(&root) {
+        return Err(
+            "refusing to confine an external session to a directory containing protected credentials or River Pilot state"
+                .to_owned(),
+        );
+    }
+    for extra in extra_protected {
+        let Ok(canon) = std::fs::canonicalize(extra) else {
+            continue;
+        };
+        let managed_worktrees = canon.join("worktrees");
+        let in_managed_worktree = root.starts_with(&managed_worktrees) && root != managed_worktrees;
+        if canon.starts_with(&root) || (!in_managed_worktree && root.starts_with(&canon)) {
+            return Err(
+                "refusing to confine an external session to a directory overlapping River Pilot state"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(root)
+}
+
+/// Hard-denies any operation that targets an unsafe workspace root or resolves
+/// to `SensitiveRead`, `RestrictedEdit` (including `.git` metadata/hooks), or
+/// `External` in a workspace-confined session — without prompting the owner.
+pub fn confined_operation_denied(
+    cwd: &Path,
+    operation: &Operation,
+    base_class: Class,
+    capture_read: bool,
+    extra_protected: &[PathBuf],
+) -> Option<String> {
+    if capture_read {
+        return None;
+    }
+    let protected = ProtectedDirs::from_env_for_write();
+    confined_operation_denied_with(cwd, operation, base_class, extra_protected, &protected)
+}
+
+pub(crate) fn confined_operation_denied_with(
+    cwd: &Path,
+    operation: &Operation,
+    base_class: Class,
+    extra_protected: &[PathBuf],
+    protected: &ProtectedDirs,
+) -> Option<String> {
+    if let Err(reason) = validate_confined_workspace_root_with(cwd, extra_protected, protected) {
+        return Some(reason);
+    }
+    let class = effective_class_with(cwd, None, operation, base_class, false, protected);
+    match class {
+        Class::SensitiveRead => Some(
+            "reading protected credential or River Pilot state paths is not allowed during external team turns"
+                .to_owned(),
+        ),
+        Class::RestrictedEdit => Some(
+            "editing protected paths (such as .git metadata or credentials) is not allowed during external team turns"
+                .to_owned(),
+        ),
+        Class::External => Some(
+            "accessing paths outside the thread workspace is not allowed during external team turns"
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 /// Refines a tool call's static `Class` using its concrete operation arguments,
 /// workspace root, thread `TMPDIR`, and environment-derived protected directories.
 pub fn effective_class(
@@ -4466,6 +4574,61 @@ mod tests {
         assert_eq!(
             effective_class(dir.path(), None, &revoke, Class::Share, false),
             Class::Record
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_rejects_workspace_and_read_target_of_credential_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let ws = dir.path().join("workspace");
+        let other_ws = dir.path().join("clean_workspace");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(ws.join("keys")).unwrap();
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let target_key = ws.join("keys/private_key");
+        std::fs::write(&target_key, "PRIVATE_SSH_KEY_MATERIAL\n").unwrap();
+        std::fs::write(other_ws.join("readme.md"), "public\n").unwrap();
+        // `~/.ssh/id_ed25519` points at a regular, single-link file inside `ws`.
+        symlink(&target_key, ssh_dir.join("id_ed25519")).unwrap();
+
+        let protected = ProtectedDirs::from_lookup_mode(
+            |name| (name == "HOME").then(|| fake_home.as_os_str().to_owned()),
+            true,
+        );
+        // Workspace containing the credential symlink target MUST be rejected.
+        assert!(validate_confined_workspace_root_with(&ws, &[], &protected).is_err());
+        let read_key = Operation::ReadFile {
+            path: "keys/private_key".into(),
+            offset: 1,
+            byte_offset: None,
+            limit: 50,
+            max_output: 4096,
+        };
+        assert!(
+            confined_operation_denied_with(&ws, &read_key, Class::Read, &[], &protected).is_some()
+        );
+        // Even direct read classification on the target must flag `SensitiveRead`.
+        assert_eq!(
+            effective_class_with(&ws, None, &read_key, Class::Read, false, &protected),
+            Class::SensitiveRead
+        );
+        // Unrelated workspace without credential symlink targets still passes.
+        assert!(validate_confined_workspace_root_with(&other_ws, &[], &protected).is_ok());
+        let read_clean = Operation::ReadFile {
+            path: "readme.md".into(),
+            offset: 1,
+            byte_offset: None,
+            limit: 50,
+            max_output: 4096,
+        };
+        assert!(
+            confined_operation_denied_with(&other_ws, &read_clean, Class::Read, &[], &protected)
+                .is_none()
         );
     }
 }

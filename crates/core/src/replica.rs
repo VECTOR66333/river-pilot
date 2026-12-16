@@ -1655,14 +1655,41 @@ pub fn apply(core: &Core, peer: &str, event: &str, payload: &Value) -> Result<()
         }
         crate::warps::DISSOLVED_WARPS => {
             let dissolved: Vec<String> = serde_json::from_value(payload.clone())?;
-            let unwarped = if shared {
-                core.state
-                    .store
-                    .lock()
-                    .forget_dissolved_warps_for_shared(peer, &dissolved)?
-            } else {
-                core.state.store.lock().forget_dissolved_warps(&dissolved)?
+            let (unwarped, stop_external) = {
+                let mut store = core.state.store.lock();
+                let outcome = if shared {
+                    store.forget_dissolved_warps_for_shared_with_ids(peer, &dissolved)?
+                } else {
+                    store.forget_dissolved_warps_with_ids(&dissolved)?
+                };
+                let (unwarped, accepted) = match outcome {
+                    Some((members, accepted)) => (Some(members), accepted),
+                    None => (None, Vec::new()),
+                };
+                let mut stop_external = crate::team_sharing::RevokedExternalTurns::default();
+                for wid in &accepted {
+                    match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, wid) {
+                        Ok(rev) => stop_external.extend(rev),
+                        Err(error) => {
+                            tracing::warn!(
+                                warp = %wid,
+                                error = %format!("{error:#}"),
+                                "revoking team shares for peer-dissolved warp"
+                            );
+                        }
+                    }
+                }
+                (unwarped, stop_external)
             };
+            for tid in &stop_external.affected_threads {
+                let _ = crate::queue::emit(core, tid);
+            }
+            if !stop_external.running_external.is_empty() {
+                let core = core.clone();
+                core.runtime().spawn(async move {
+                    crate::team_sharing::finish_revoked_external_turns(&core, &stop_external).await;
+                });
+            }
             let Some(unwarped) = unwarped else {
                 return Ok(());
             };
@@ -2100,6 +2127,7 @@ pub fn apply_snapshot_known(
         replicas,
         outstanding,
         purge,
+        stop_external,
     ) = {
         let mut store = core.state.store.lock();
         let applied = apply_snapshot_to_mode(
@@ -2111,13 +2139,36 @@ pub fn apply_snapshot_known(
             Some(&eager),
             flags,
         )?;
+        let mut stop_external = crate::team_sharing::RevokedExternalTurns::default();
+        for wid in &applied.dissolved_warps {
+            match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, wid) {
+                Ok(rev) => stop_external.extend(rev),
+                Err(error) => {
+                    tracing::warn!(
+                        warp = %wid,
+                        error = %format!("{error:#}"),
+                        "revoking team shares for snapshot-dissolved warp"
+                    );
+                }
+            }
+        }
         (
             applied,
             store.replicas_of(peer)?,
             store.outstanding_requests()?,
             !crate::purge::pending(&store)?.is_empty(),
+            stop_external,
         )
     };
+    for tid in &stop_external.affected_threads {
+        let _ = crate::queue::emit(core, tid);
+    }
+    if !stop_external.running_external.is_empty() {
+        let core = core.clone();
+        core.runtime().spawn(async move {
+            crate::team_sharing::finish_revoked_external_turns(&core, &stop_external).await;
+        });
+    }
     if purge {
         crate::purge::spawn(core);
     }
@@ -2231,6 +2282,8 @@ pub struct Applied {
     /// Threads that left a warp the snapshot says was dissolved, or `None`
     /// when the snapshot changed no warp.
     pub unwarped: Option<Vec<Thread>>,
+    /// Ownership-verified warp IDs dissolved while applying this snapshot.
+    pub dissolved_warps: Vec<String>,
     /// Threads whose queued messages changed during this snapshot (including
     /// untouched threads whose queue emptied on a partial `SnapshotSince`).
     pub queue_changed: HashSet<String>,
@@ -2620,14 +2673,20 @@ fn write_snapshot(
     }
     let dissolved: Vec<String> =
         serde_json::from_value(snapshot["dissolvedWarps"].clone()).unwrap_or_default();
-    let unwarped = if shared {
-        let unwarped = store.forget_dissolved_warps_for_shared(peer, &dissolved)?;
+    let (unwarped, dissolved_warps) = if shared {
+        let outcome = store.forget_dissolved_warps_for_shared_with_ids(peer, &dissolved)?;
         store.replica_put_warps_for_shared(peer, &warps)?;
-        unwarped
+        match outcome {
+            Some((members, accepted)) => (Some(members), accepted),
+            None => (None, Vec::new()),
+        }
     } else {
-        let unwarped = store.forget_dissolved_warps(&dissolved)?;
+        let outcome = store.forget_dissolved_warps_with_ids(&dissolved)?;
         store.replica_put_warps(&warps)?;
-        unwarped
+        match outcome {
+            Some((members, accepted)) => (Some(members), accepted),
+            None => (None, Vec::new()),
+        }
     };
     let dropped = store.replica_retain(peer, &keep)?;
     // After a snapshot since a cursor, the peer's count of its threads says whether the copies here are all of them.
@@ -2656,6 +2715,7 @@ fn write_snapshot(
         dropped,
         tombstoned,
         unwarped,
+        dissolved_warps,
         queue_changed,
         open_items_changed,
         confirmed: partial.then_some((refreshed, differed)),

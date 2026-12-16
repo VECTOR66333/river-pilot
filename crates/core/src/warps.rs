@@ -409,6 +409,15 @@ impl Store {
     /// A shared daemon's warps are no personal host's to dissolve: they
     /// are left alone.
     pub fn forget_dissolved_warps(&mut self, ids: &[String]) -> Result<Option<Vec<Thread>>> {
+        Ok(self
+            .forget_dissolved_warps_with_ids(ids)?
+            .map(|(members, _)| members))
+    }
+
+    pub(crate) fn forget_dissolved_warps_with_ids(
+        &mut self,
+        ids: &[String],
+    ) -> Result<Option<(Vec<Thread>, Vec<String>)>> {
         let shared_ids = self.shared_warp_ids()?;
         let known: Vec<String> = self
             .dissolved_warps()?
@@ -430,10 +439,11 @@ impl Store {
         if learned.is_empty() && !present && members.is_empty() {
             return Ok(None);
         }
+        let accepted: Vec<String> = dissolved.iter().map(|s| (*s).to_owned()).collect();
         let tx = self.conn.savepoint()?;
         dissolve(&tx, &dissolved, &mut members)?;
         tx.commit()?;
-        Ok(Some(members))
+        Ok(Some((members, accepted)))
     }
 
     /// Makes the warps shared daemon `peer` owns personal warps again: the
@@ -541,6 +551,16 @@ impl Store {
         peer: &str,
         ids: &[String],
     ) -> Result<Option<Vec<Thread>>> {
+        Ok(self
+            .forget_dissolved_warps_for_shared_with_ids(peer, ids)?
+            .map(|(members, _)| members))
+    }
+
+    pub(crate) fn forget_dissolved_warps_for_shared_with_ids(
+        &mut self,
+        peer: &str,
+        ids: &[String],
+    ) -> Result<Option<(Vec<Thread>, Vec<String>)>> {
         let owned: HashSet<String> = self
             .conn
             .prepare("SELECT warp_id FROM shared_warps WHERE host_id=?1")?
@@ -574,6 +594,7 @@ impl Store {
         if !learned && !present && members.is_empty() {
             return Ok(None);
         }
+        let accepted: Vec<String> = targeted.iter().map(|s| (*s).to_owned()).collect();
         let tx = self.conn.savepoint()?;
         for id in &targeted {
             tx.execute("DELETE FROM warps WHERE id=?1", [id])?;
@@ -590,7 +611,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(Some(members))
+        Ok(Some((members, accepted)))
     }
 
     fn shared_warp_ids(&self) -> Result<HashSet<String>> {
@@ -1607,6 +1628,19 @@ pub async fn execute_for_peer(
         if let Some(caller_thread) = reader.find_thread(caller)? {
             policy.require_thread_flags(actor, &caller_thread.flags)?;
         }
+        if reader.is_running_external_team_turn(caller)?
+            && matches!(
+                op,
+                WarpOp::Spawn { .. }
+                    | WarpOp::Send { .. }
+                    | WarpOp::Assign { .. }
+                    | WarpOp::Act { .. }
+                    | WarpOp::Create { .. }
+                    | WarpOp::Dissolve { .. }
+            )
+        {
+            bail!("External team turns cannot spawn, message, or modify warps");
+        }
         for field in [&input["inheritedFlags"], &input["requiredFlags"]] {
             if let Some(arr) = field.as_array() {
                 let flags: std::collections::BTreeSet<String> = arr
@@ -1746,6 +1780,22 @@ pub async fn execute_for_peer(
 
 pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
     let op: WarpOp = serde_json::from_value(input.clone()).context("Invalid warp request")?;
+    if matches!(
+        op,
+        WarpOp::Spawn { .. }
+            | WarpOp::Send { .. }
+            | WarpOp::Assign { .. }
+            | WarpOp::Act { .. }
+            | WarpOp::Create { .. }
+            | WarpOp::Dissolve { .. }
+    ) && core
+        .state
+        .store
+        .lock()
+        .is_running_external_team_turn(caller)?
+    {
+        bail!("External team turns cannot spawn, message, or modify warps");
+    }
     if let WarpOp::Assign {
         thread,
         warp,
@@ -1838,7 +1888,7 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
             Ok(json!(warp))
         }
         WarpOp::Dissolve { warp } => {
-            let (warp, threads) = {
+            let (warp, threads, stop_external) = {
                 let mut store = state.store.lock();
                 let resolved = store.resolve_warp(&warp)?;
                 if resolved.shared_host.is_some() {
@@ -1849,8 +1899,24 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                     .with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
                         store.delete_warp(&warp)
                     })?;
-                (warp, threads)
+                let stop_external =
+                    match crate::team_sharing::on_warp_deleted(&core.state.root, &mut store, &warp)
+                    {
+                        Ok(rev) => rev,
+                        Err(error) => {
+                            tracing::warn!(
+                                warp = %warp,
+                                error = %format!("{error:#}"),
+                                "revoking team shares for dissolved warp"
+                            );
+                            crate::team_sharing::RevokedExternalTurns::default()
+                        }
+                    };
+                (warp, threads, stop_external)
             };
+            if !stop_external.is_empty() {
+                crate::team_sharing::finish_revoked_external_turns(core, &stop_external).await;
+            }
             emit_threads(core, &threads)?;
             emit_warps(core)?;
             Ok(json!({"dissolved":warp,"threads":threads.iter().map(summary).collect::<Vec<_>>()}))

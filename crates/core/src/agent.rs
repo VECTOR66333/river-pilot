@@ -72,6 +72,11 @@ pub(crate) struct TurnShape {
     /// becoming persistent or editing `compaction.toml` starts a new session
     /// at the thread's next turn.
     compaction_max_tokens: Option<u64>,
+    /// Whether this session is isolated for an external-team turn (no global
+    /// `AGENTS.md`, no user skills, no owner workspace/instructions/scratchpad,
+    /// no personal memory, no provider-hosted `web_search`). Flipping between
+    /// owner and external turns always restarts the session cleanly.
+    external_team: bool,
 }
 
 impl TurnShape {
@@ -98,6 +103,7 @@ impl TurnShape {
                 &thread.model
             }),
             compaction_max_tokens: compaction_max_tokens(thread, &config.compaction),
+            external_team: false,
         }
     }
 
@@ -107,6 +113,13 @@ impl TurnShape {
 
     pub(crate) fn with_memory(self, memory: crate::memory::Participation) -> Self {
         Self { memory, ..self }
+    }
+
+    pub(crate) fn with_external_team(self, external_team: bool) -> Self {
+        Self {
+            external_team,
+            ..self
+        }
     }
 }
 
@@ -350,7 +363,7 @@ struct Stored {
 }
 
 impl Stored {
-    fn read(core: &Core, thread: &Thread) -> Result<Self> {
+    fn read(core: &Core, thread: &Thread, external_team: bool) -> Result<Self> {
         if let Some(remote) = &thread.remote {
             bail!(
                 "This thread ran on {remote} over ssh in an earlier River Pilot; that path is gone. Change its workspace to a folder on this machine (or attach River Pilot to the host) before using it."
@@ -362,7 +375,14 @@ impl Stored {
                 hook();
             }
         });
-        let history = core.state.reader.lock().history(&thread.id)?;
+        let history = {
+            let reader = core.state.reader.lock();
+            let mut history = reader.history(&thread.id)?;
+            if external_team {
+                sanitize_external_team_history(&reader, &thread.id, &mut history)?;
+            }
+            history
+        };
         let session_profile = crate::modules::session_profile(core, thread);
         Ok(Self {
             history,
@@ -377,7 +397,10 @@ fn reusable(
     shape: &TurnShape,
 ) -> Option<Handle> {
     let (handle, started) = handles.get(thread_id)?;
-    (handle.is_alive() && (handle.is_busy() || started == shape)).then(|| handle.clone())
+    (handle.is_alive()
+        && started.external_team == shape.external_team
+        && (handle.is_busy() || started == shape))
+        .then(|| handle.clone())
 }
 
 /// Which of a thread's sessions `unless_turn_live` counts as a live turn,
@@ -475,6 +498,10 @@ pub struct Agent {
     /// session starts or the thread is deleted, so it holds only threads
     /// whose last wake failed.
     wake_failures: Mutex<HashMap<String, String>>,
+    /// Session IDs of replaced handles whose delayed/buffered events must be
+    /// dropped without moving `kills` (so `start_admitted` and `queue::deliver`
+    /// never mistake a routine session replacement for a user Kill).
+    fenced_sessions: Mutex<HashSet<u64>>,
     /// Threads a failed peer wake left to the holder of their delivery lock
     /// (`FailedWake::Yielded`), each with one task waiting for the lock to
     /// wake the thread again.
@@ -482,6 +509,14 @@ pub struct Agent {
     /// Notified whenever an admission ends (`handed_over`), so a yielded
     /// retry that found a turn admitted rechecks once it has gone.
     admissions_ended: tokio::sync::Notify,
+}
+
+/// Result of passing through the single turn-admission gate (`Agent::admit_turn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnAdmission {
+    Admitted,
+    Held,
+    RefusedExternal,
 }
 
 /// A thread's Stop and Kill counts, read together before a delivery reserves
@@ -586,6 +621,7 @@ impl Agent {
             drains_ended: tokio::sync::Notify::new(),
             admitted: Mutex::default(),
             wake_failures: Mutex::default(),
+            fenced_sessions: Mutex::default(),
             yielded: Mutex::default(),
             admissions_ended: tokio::sync::Notify::new(),
         }
@@ -607,31 +643,39 @@ impl Agent {
     ) -> Result<bool> {
         #[cfg(test)]
         gate_hook::run(&thread.id, "send-session");
-        let Some(handle) = self.session(core, thread, Some(epoch))? else {
+        let Some((handle, is_external)) =
+            self.session_for(core, thread, Some(epoch), Some(&turn.id))?
+        else {
             return Ok(false);
         };
         let _admitted = Admitted(self, &thread.id);
         let sent = handle.try_send(Input::User {
             id: Some(turn.id),
             text: turn.prompt,
-            attachments: turn
-                .attachments
-                .into_iter()
-                .map(|a| river_pilot_harness::Attachment {
-                    path: PathBuf::from(a.path),
-                    name: a.name,
-                    media_type: a.media_type,
-                })
-                .collect(),
-            skills: turn
-                .skills
-                .into_iter()
-                .map(|s| river_pilot_harness::Skill {
-                    name: s.name,
-                    path: s.path,
-                    description: s.description,
-                })
-                .collect(),
+            attachments: if is_external {
+                Vec::new()
+            } else {
+                turn.attachments
+                    .into_iter()
+                    .map(|a| river_pilot_harness::Attachment {
+                        path: PathBuf::from(a.path),
+                        name: a.name,
+                        media_type: a.media_type,
+                    })
+                    .collect()
+            },
+            skills: if is_external {
+                Vec::new()
+            } else {
+                turn.skills
+                    .into_iter()
+                    .map(|s| river_pilot_harness::Skill {
+                        name: s.name,
+                        path: s.path,
+                        description: s.description,
+                    })
+                    .collect()
+            },
             fold_if_silent: turn.fold_if_silent,
         });
         sent.context("Handing the message to the agent")?;
@@ -653,12 +697,30 @@ impl Agent {
         thread: &Thread,
         epoch: Option<u64>,
     ) -> Result<Option<Handle>> {
-        {
+        Ok(self
+            .session_for(core, thread, epoch, None)?
+            .map(|(handle, _)| handle))
+    }
+
+    pub(crate) fn session_for(
+        self: &Arc<Self>,
+        core: &Core,
+        thread: &Thread,
+        epoch: Option<u64>,
+        request_id: Option<&str>,
+    ) -> Result<Option<(Handle, bool)>> {
+        let external_team = {
             let store = core.state.store.lock();
             store.require_lease(&store.thread(&thread.id)?)?;
-        }
+            match request_id {
+                Some(rid) => store
+                    .external_team_caller_for_request(&thread.id, rid)?
+                    .is_some(),
+                None => store.is_running_external_team_turn(&thread.id)?,
+            }
+        };
         let config = core.state.config.lock().clone();
-        let memory = if thread.published.is_some() {
+        let memory = if thread.published.is_some() || external_team {
             crate::memory::Participation::NONE
         } else {
             let store = core.state.store.lock();
@@ -674,10 +736,11 @@ impl Agent {
                 &config.web_search_mode,
                 core.state.web_search.configured(),
             ))
-            .with_memory(memory);
+            .with_memory(memory)
+            .with_external_team(external_team);
         let gate = self.start_gate(&thread.id);
         let _starting = gate.lock();
-        {
+        let replaced_external = {
             let mut handles = self.handles.lock();
             if epoch.is_some_and(|epoch| self.kill_epoch(&thread.id) != epoch) {
                 return Ok(None);
@@ -687,13 +750,54 @@ impl Agent {
             }
             if let Some(handle) = reusable(&handles, &thread.id, &shape) {
                 self.admit(&thread.id);
-                return Ok(Some(handle));
+                return Ok(Some((handle, shape.external_team)));
             }
-            if let Some((previous, _)) = handles.remove(&thread.id) {
+            if let Some((previous, previous_shape)) = handles.remove(&thread.id) {
+                // Fence delayed/buffered events from the replaced session by
+                // session ID (WITHOUT bumping `kill_epoch`, so routine model/
+                // workspace replacements never drop peer wakes or steers).
+                self.fenced_sessions.lock().insert(previous.session());
                 previous.kill();
+                previous_shape.external_team && !shape.external_team
+            } else {
+                false
+            }
+        };
+        if replaced_external || (request_id.is_some() && !external_team) {
+            // An owner request is taking over the thread (whether replacing a
+            // live external handle OR starting after restart with no cached
+            // handle): cancel any persisted active external requests and clear
+            // any stale external `request_id` pointer BEFORE loading owner
+            // context so owner replies never settle an external request.
+            let mut store = core.state.store.lock();
+            let was_paused = store.thread(&thread.id)?.queue_paused;
+            let active_ext = store.active_external_team_requests(&thread.id)?;
+            if !active_ext.is_empty() {
+                let mut canceled_ids: Vec<String> = Vec::with_capacity(active_ext.len());
+                for meta in active_ext {
+                    let _ = store.cancel_external_team_request_by_id(&thread.id, &meta.id)?;
+                    canceled_ids.push(meta.id);
+                }
+                let mut current = store.thread(&thread.id)?;
+                let mut changed = false;
+                if current
+                    .request_id
+                    .as_deref()
+                    .is_some_and(|rid| canceled_ids.iter().any(|c| c == rid))
+                {
+                    current.request_id = None;
+                    changed = true;
+                }
+                if !was_paused && current.queue_paused {
+                    current.queue_paused = false;
+                    changed = true;
+                }
+                if changed {
+                    store.save_thread(&current)?;
+                }
             }
         }
-        let stored = Stored::read(core, thread)?;
+        let stored = Stored::read(core, thread, shape.external_team)?;
         #[cfg(test)]
         gate_hook::run(&thread.id, "session-register");
         let mut handles = self.handles.lock();
@@ -711,11 +815,12 @@ impl Agent {
             bail!("River Pilot is shutting down; the next launch resumes this thread");
         }
         let handle = self.start(core, thread, current, &config, &shape, stored)?;
+        let is_external = shape.external_team;
         handles.insert(thread.id.clone(), (handle.clone(), shape));
         // The thread's session started: no failure of a wake's stands.
         self.wake_failures.lock().remove(&thread.id);
         self.admit(&thread.id);
-        Ok(Some(handle))
+        Ok(Some((handle, is_external)))
     }
 
     fn start_gate(&self, thread_id: &str) -> Arc<Mutex<()>> {
@@ -1018,8 +1123,9 @@ impl Agent {
         let state = &core.state;
         #[cfg(test)]
         gate_hook::run(id, "wake");
+        let team_cfg = state.config.lock().team_sharing;
         let (thread, epoch, admitted, admitted_at) = {
-            let store = state.store.lock();
+            let mut store = state.store.lock();
             if self.cleanups.lock().contains_key(id) {
                 let (agent, core, id) = (self.clone(), core.clone(), id.to_owned());
                 core.runtime().spawn(async move {
@@ -1041,18 +1147,89 @@ impl Agent {
                 // wakes the thread again.
                 return crate::workflow::retry_failed_setup(core, id).map(|()| Started::Done);
             }
-            let epoch = self.kill_epoch(id);
-            // The gate, with the counts read here: a wake decides in this one
-            // hold of the store's lock, so only a paused queue refuses it.
-            let admitted = self.epochs(id);
-            if !self.admit_turn(&store, id, admitted)? {
-                return Ok(Started::Done);
-            }
             let Some(thread) = decide_peer_wake(&store, id)? else {
                 return Ok(Started::Done);
             };
-            self.count_admission(id);
-            (thread, epoch, admitted, self.admissions(id))
+            let epoch = self.kill_epoch(id);
+            // The single lowest-level gate every turn passes: checks Stop/Kill
+            // epochs, queue pause, AND live external-team authorization, and is
+            // the sole site that counts admissions.
+            let admitted = self.epochs(id);
+            match self.admit_turn(&state.root, &team_cfg, &mut store, id, None, admitted)? {
+                TurnAdmission::Admitted => (thread, epoch, admitted, self.admissions(id)),
+                TurnAdmission::Held => return Ok(Started::Done),
+                TurnAdmission::RefusedExternal => {
+                    let updated = store.thread(id)?;
+                    let canceled_request_id = updated.request_id.clone();
+                    drop(store);
+                    let _ = crate::warps::emit_thread(core, &updated);
+                    // Only terminate an in-flight external handle bound to the
+                    // rejected external turn; never spawn an un-scoped stop
+                    // that could race with and pause a replacement owner turn.
+                    let killed_external = {
+                        let mut handles = self.handles.lock();
+                        if handles
+                            .get(id)
+                            .is_some_and(|(_, shape)| shape.external_team)
+                        {
+                            if let Some((handle, _)) = handles.remove(id) {
+                                self.fenced_sessions.lock().insert(handle.session());
+                                Some(handle)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(handle) = killed_external {
+                        handle.kill();
+                        // Because fencing drops `finish_session`'s Disconnected
+                        // event, settle the killed external turn back to Idle
+                        // in a single store -> handles check guarded by
+                        // `canceled_request_id`, resolve pending approvals, and
+                        // advance the queue so queued owner messages proceed
+                        // automatically without touching any concurrent owner
+                        // takeover.
+                        let settled = {
+                            let mut store = state.store.lock();
+                            let replaced =
+                                self.handles.lock().contains_key(id) || self.shutting_down();
+                            if !replaced {
+                                let current = store.thread(id)?;
+                                if current.status.busy()
+                                    && current.request_id == canceled_request_id
+                                {
+                                    self.resolve_all(id, false);
+                                    store.event(&json!({
+                                        "kind": "status",
+                                        "threadId": id,
+                                        "status": "idle"
+                                    }))?;
+                                    Some(store.thread(id)?)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(thread) = settled {
+                            let _ = crate::warps::emit_thread(core, &thread);
+                            if self.kill_epoch(id) == epoch {
+                                drop(crate::queue::advance(
+                                    core,
+                                    id,
+                                    None,
+                                    crate::queue::Delivery::Queue,
+                                    admitted,
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(Started::Done);
+                }
+            }
         };
         #[cfg(test)]
         AFTER_PEER_ADMISSION.with(|hook| {
@@ -1120,7 +1297,7 @@ impl Agent {
             // Running only while no Stop has come since the wake's
             // admission: one since settles the thread, and this must not mark
             // it Running again.
-            SESSION.sync_scope((id.to_owned(), epoch), || {
+            SESSION.sync_scope((id.to_owned(), epoch, None), || {
                 emit_unless_stopped(
                     core,
                     id,
@@ -1411,11 +1588,15 @@ impl Agent {
         }
         let client: Arc<dyn ResponsesClient> = Arc::new(routed_client);
         let session_profile = stored.session_profile;
+        let external_team = shape.external_team;
+        let history = stored.history;
         let restricted = published
+            || external_team
             || session_profile
                 .as_ref()
                 .is_some_and(|profile| profile.isolated || profile.read_only);
         let read_only = published
+            || external_team
             || memory_agent
             || session_profile
                 .as_ref()
@@ -1444,15 +1625,39 @@ impl Agent {
                 .map(|source| (thread.id.as_str(), source.thread_id.as_str())),
         );
         let budget = compaction_budget(thread, window, config);
+        // Validate the confined workspace root BEFORE workspace discovery or
+        // model startup so an unsafe root (such as `$HOME` or `/`) can never
+        // disclose `$HOME/AGENTS.md` into the prompt.
+        let external_cwd = if external_team {
+            let validated = river_pilot_harness::policy::validate_confined_workspace_root(
+                Path::new(&thread.cwd),
+                std::slice::from_ref(&core.state.root),
+            )
+            .map_err(|reason| anyhow::anyhow!("External team turn refused: {reason}"))?;
+            Some(validated)
+        } else {
+            None
+        };
+        let session_cwd = external_cwd
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&thread.cwd));
         let settings = Settings {
             thread_id: thread.id.clone(),
-            cwd: PathBuf::from(&thread.cwd),
+            cwd: session_cwd.clone(),
             model: model.clone(),
             effort: (!thread.effort.is_empty()).then(|| thread.effort.clone()),
             host_instructions,
-            thread_instructions: thread.instructions.clone(),
-            scratchpad: thread.scratchpad.clone(),
-            global_agents_md: Some(crate::user_context::agents_md()),
+            thread_instructions: if external_team {
+                String::new()
+            } else {
+                thread.instructions.clone()
+            },
+            scratchpad: if external_team {
+                String::new()
+            } else {
+                thread.scratchpad.clone()
+            },
+            global_agents_md: (!external_team).then(crate::user_context::agents_md),
             window,
             compaction_threshold: budget.threshold,
             compaction_max_tokens: budget.max_trigger_tokens,
@@ -1464,40 +1669,61 @@ impl Agent {
             slurp: Duration::from_millis(config.harness.slurp_ms),
             sampling_steer: shape.sampling_steer,
             heartbeat: Duration::from_secs(config.harness.heartbeat_secs),
-            optional_skills: crate::tools::optional_skills(config),
+            optional_skills: if external_team {
+                Vec::new()
+            } else {
+                crate::tools::optional_skills(config)
+            },
             read_only,
-            web_search: search.hosted.clone(),
+            web_search: if external_team {
+                None
+            } else {
+                search.hosted.clone()
+            },
             release_after: Some(shape.release_after),
         };
-        let executor = Arc::new(
-            self.sharing_edits(
-                &thread.id,
-                river_pilot_harness::ops::LocalExecutor::new(
-                    core.state.root.join("captures").join(&thread.id),
-                    crate::user_context::skill_roots(),
-                    vec![(
-                        river_pilot_harness::ops::THREAD_ENV.to_owned(),
-                        thread.id.clone(),
-                    )],
-                )
-                .with_thread_tmpdir({
-                    let (parent, record) = (tmpdir_parent(core), tmpdir_record(core));
-                    let id = thread.id.clone();
-                    move || river_pilot_harness::tmpdir::thread_dir(&parent, &record, &id)
-                })
-                .with_existing_thread_tmpdir({
-                    let (parent, record) = (tmpdir_parent(core), tmpdir_record(core));
-                    let id = thread.id.clone();
-                    move || {
-                        let dir = river_pilot_harness::tmpdir::existing_root(&parent, &record)?
-                            .join(river_pilot_harness::tmpdir::key(&id));
-                        river_pilot_harness::tmpdir::ensure_private(&dir).ok()?;
-                        Some(dir)
-                    }
-                })
-                .isolated(river_pilot_harness::isolation::shared()),
-            ),
-        );
+        let captures_dir = if external_team {
+            core.state
+                .root
+                .join("captures")
+                .join(&thread.id)
+                .join("external")
+        } else {
+            core.state.root.join("captures").join(&thread.id)
+        };
+        let mut local_executor = river_pilot_harness::ops::LocalExecutor::new(
+            captures_dir,
+            if external_team {
+                Vec::new()
+            } else {
+                crate::user_context::skill_roots()
+            },
+            vec![(
+                river_pilot_harness::ops::THREAD_ENV.to_owned(),
+                thread.id.clone(),
+            )],
+        )
+        .with_thread_tmpdir({
+            let (parent, record) = (tmpdir_parent(core), tmpdir_record(core));
+            let id = thread.id.clone();
+            move || river_pilot_harness::tmpdir::thread_dir(&parent, &record, &id)
+        })
+        .with_existing_thread_tmpdir({
+            let (parent, record) = (tmpdir_parent(core), tmpdir_record(core));
+            let id = thread.id.clone();
+            move || {
+                let dir = river_pilot_harness::tmpdir::existing_root(&parent, &record)?
+                    .join(river_pilot_harness::tmpdir::key(&id));
+                river_pilot_harness::tmpdir::ensure_private(&dir).ok()?;
+                Some(dir)
+            }
+        })
+        .isolated(river_pilot_harness::isolation::shared());
+        if external_team {
+            local_executor = local_executor
+                .with_confined_workspace(session_cwd.clone(), vec![core.state.root.clone()])?;
+        }
+        let executor = Arc::new(self.sharing_edits(&thread.id, local_executor));
         self.track_executor(&thread.id, executor.clone());
         let host = Arc::new(RiverPilotHost {
             core: core.clone(),
@@ -1505,6 +1731,8 @@ impl Agent {
             thread_id: thread.id.clone(),
             epoch,
             published,
+            external_team,
+            external_cwd,
             session_profile,
             warp_styling: config.warp_styling,
             memory_agent,
@@ -1513,16 +1741,16 @@ impl Agent {
             rich_html_briefs,
             memory,
             delegate: thread.delegate,
-            serper: search.serper,
+            serper: if external_team { false } else { search.serper },
         });
         let (events_tx, events_rx) = mpsc::channel(512);
         let trigger = settings.compaction_budget().trigger();
         let runtime = core.runtime();
         let entered = runtime.enter();
         let handle =
-            river_pilot_harness::spawn(settings, stored.history, client, host, executor, events_tx);
+            river_pilot_harness::spawn(settings, history, client, host, executor, events_tx);
         drop(entered);
-        runtime.spawn(forward(
+        runtime.spawn(forward_with(
             core.clone(),
             thread.id.clone(),
             handle.session(),
@@ -1530,6 +1758,7 @@ impl Agent {
             window,
             trigger,
             events_rx,
+            external_team,
         ));
         Ok(handle)
     }
@@ -1774,31 +2003,42 @@ impl Agent {
     //    Running only while no Stop has come since (`emit_unless_stopped`),
     //    and a stop of a busy thread with no turn settles it.
     //
-    /// The one gate every turn passes, in the caller's hold of the store's
-    /// lock, just before the turn is admitted, where it is marked Running: a
-    /// queued message's turn (`action::send`, whatever started its delivery)
-    /// and a peer wake's (`Agent::wake_peer`). It admits the turn only when
-    /// no Stop or Kill has come since `epochs` were read and the queue is not
-    /// paused. A Stop raises the counts and a Stop or Stop All pauses the
-    /// queue under the same lock, so one that commits first always wins.
-    /// This never lifts a pause: only a user's own action does that, through
-    /// `release_queue`, before its delivery gets here.
+    /// The ONE lowest-level gate every turn passes, in the caller's hold of
+    /// the store's lock, just before the turn is admitted: a queued message's
+    /// turn (`action::send`, whatever started its delivery, including resumes
+    /// and persistent restart notices) and a peer wake's (`Agent::start_admitted`).
+    ///
+    /// Checks Stop/Kill epochs and queue pause, then enforces live
+    /// external-team authorization (`team_sharing::authorize_external_team_turn`).
+    /// This is the sole site that increments `admissions` (`count_admission` is
+    /// private), so no turn can be admitted without passing through this check.
     pub(crate) fn admit_turn(
         &self,
-        store: &crate::store::Store,
+        root: &std::path::Path,
+        team_cfg: &crate::team_sharing::TeamSharingConfig,
+        store: &mut crate::store::Store,
         thread_id: &str,
+        request_id: Option<&str>,
         epochs: Epochs,
-    ) -> Result<bool> {
-        Ok(self.stop_epoch(thread_id) == epochs.stops
-            && self.kill_epoch(thread_id) == epochs.kills
-            && !store.thread(thread_id)?.queue_paused)
+    ) -> Result<TurnAdmission> {
+        if self.stop_epoch(thread_id) != epochs.stops
+            || self.kill_epoch(thread_id) != epochs.kills
+            || store.thread(thread_id)?.queue_paused
+        {
+            return Ok(TurnAdmission::Held);
+        }
+        if !crate::team_sharing::authorize_external_team_turn(
+            root, team_cfg, store, thread_id, request_id,
+        )? {
+            return Ok(TurnAdmission::RefusedExternal);
+        }
+        self.count_admission(thread_id);
+        Ok(TurnAdmission::Admitted)
     }
 
-    /// Counts a turn admitted on thread `thread_id`, once it is: a queued
-    /// message's past the gate, a peer wake's once it has something to wake
-    /// for. In the store's lock hold that admits it; a wake the gate lets
-    /// through but that finds nothing to do counts nothing.
-    pub(crate) fn count_admission(&self, thread_id: &str) {
+    /// Counts a turn admitted on thread `thread_id`. Private to `Agent` so
+    /// every turn admission must pass through `Agent::admit_turn`.
+    fn count_admission(&self, thread_id: &str) {
         *self
             .admissions
             .lock()
@@ -1854,6 +2094,10 @@ impl Agent {
 
     pub fn kill_epoch(&self, thread_id: &str) -> u64 {
         self.kills.lock().get(thread_id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn is_session_fenced(&self, session: u64) -> bool {
+        self.fenced_sessions.lock().contains(&session)
     }
 
     /// Moves the thread's kill epoch: from here on no session it had starts,
@@ -2364,7 +2608,7 @@ impl Agent {
         let turn_epoch = (!external_workflow)
             .then(|| {
                 SESSION
-                    .try_with(|(session_thread, epoch)| {
+                    .try_with(|(session_thread, epoch, _)| {
                         (session_thread == thread_id).then_some(*epoch)
                     })
                     .ok()
@@ -2940,7 +3184,96 @@ pub fn compaction_budget(
     }
 }
 
-struct RiverPilotHost {
+/// Deny-by-default model-history projector for external-team sessions:
+/// - For `Role::User` messages: replaces the harness-enriched prompt (which may
+///   carry expanded `@thread` mention workspaces, `Attached file/image: <path>`
+///   lines, or injected skill bodies) with the owner's original verbatim item
+///   `text` looked up through `team_sharing::project_external_item`. User items
+///   not present in the projected transcript (compaction summaries, scheduled
+///   restart/tick notices, harness reminders) are dropped.
+/// - For `Role::Assistant` messages: keeps plain `OutputText` only (clearing
+///   annotations, `phase`, and `native_step`).
+/// - All other `Item` variants (`Reasoning`, `FunctionCall`,
+///   `FunctionCallOutput`, `Other`, `Developer`/`System`, durable copies, and
+///   hosted search items) are dropped by default.
+pub(crate) fn sanitize_external_team_history(
+    store: &crate::store::Store,
+    thread_id: &str,
+    history: &mut river_pilot_harness::History,
+) -> Result<()> {
+    use river_pilot_harness::item::{Content, Item, Role};
+    let mut allowed_user_texts: HashMap<String, String> = HashMap::new();
+    let mut stmt = store
+        .conn
+        .prepare("SELECT body FROM items WHERE thread_id=?1 ORDER BY seq ASC")?;
+    let rows = stmt.query_map([thread_id], |row| row.get::<_, String>(0))?;
+    for raw in rows {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw?)
+            && let Some(projected) = crate::team_sharing::project_external_item(&value)
+            && projected["kind"].as_str() == Some("user")
+            && let (Some(id), Some(text)) = (projected["id"].as_str(), projected["text"].as_str())
+        {
+            allowed_user_texts.insert(id.to_owned(), text.to_owned());
+        }
+    }
+    let project_item = |item: Item| -> Option<Item> {
+        if river_pilot_harness::context::Durable::is_copy(&item) || is_hosted(&item) {
+            return None;
+        }
+        match item {
+            Item::Message(mut msg) => match msg.role {
+                Role::User => {
+                    let id = msg.id.as_deref()?;
+                    let raw_text = allowed_user_texts.get(id)?.clone();
+                    msg.content = vec![Content::InputText {
+                        text: raw_text,
+                        prompt_cache_breakpoint: None,
+                        attached_video: None,
+                    }];
+                    msg.phase = None;
+                    msg.native_step = None;
+                    Some(Item::Message(msg))
+                }
+                Role::Assistant => {
+                    let content: Vec<Content> = msg
+                        .content
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            Content::OutputText { text, .. } => Some(Content::OutputText {
+                                text,
+                                annotations: Vec::new(),
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                    if content.is_empty() {
+                        return None;
+                    }
+                    msg.content = content;
+                    msg.phase = None;
+                    msg.native_step = None;
+                    Some(Item::Message(msg))
+                }
+                Role::Developer | Role::System => None,
+            },
+            Item::Reasoning(_)
+            | Item::FunctionCall(_)
+            | Item::FunctionCallOutput(_)
+            | Item::Other(_) => None,
+        }
+    };
+    history.active = std::mem::take(&mut history.active)
+        .into_iter()
+        .filter_map(project_item)
+        .collect();
+    history.originals = std::mem::take(&mut history.originals)
+        .into_iter()
+        .filter_map(project_item)
+        .collect();
+    Ok(())
+}
+
+pub(crate) struct RiverPilotHost {
     core: Core,
     agent: std::sync::Weak<Agent>,
     thread_id: String,
@@ -2949,6 +3282,12 @@ struct RiverPilotHost {
     /// Legacy teammate conversation with a published thread (`Thread::published`):
     /// read-only and offered no host tools.
     published: bool,
+    /// Isolated external-team session: never refreshes owner instructions,
+    /// scratchpad, or personal memory, confines all file ops inside
+    /// `external_cwd`, and sanitizes every history reload.
+    external_team: bool,
+    /// Pinned workspace root directory used by external-team sessions.
+    external_cwd: Option<PathBuf>,
     /// Optional per-session profile registered by an extension module.
     session_profile: Option<crate::modules::SessionProfile>,
     /// `Config::warp_styling` when this session started.
@@ -2972,6 +3311,30 @@ struct RiverPilotHost {
     serper: bool,
 }
 
+#[cfg(test)]
+impl RiverPilotHost {
+    pub(crate) fn new_for_external_team_test(core: Core, thread_id: String, cwd: PathBuf) -> Self {
+        Self {
+            agent: Arc::downgrade(&core.state.agent),
+            core,
+            thread_id,
+            epoch: 0,
+            published: false,
+            external_team: true,
+            external_cwd: Some(cwd),
+            session_profile: None,
+            warp_styling: false,
+            memory_agent: false,
+            memory_autonomy: false,
+            daily: false,
+            rich_html_briefs: false,
+            memory: crate::memory::Participation::NONE,
+            delegate: false,
+            serper: false,
+        }
+    }
+}
+
 impl Host for RiverPilotHost {
     fn policy(&self) -> river_pilot_harness::Policy {
         self.core.state.config.lock().policy
@@ -2984,7 +3347,11 @@ impl Host for RiverPilotHost {
     }
 
     fn history(&self) -> BoxFuture<'_, Result<river_pilot_harness::History>> {
-        let (core, thread_id) = (self.core.clone(), self.thread_id.clone());
+        let (core, thread_id, external_team) = (
+            self.core.clone(),
+            self.thread_id.clone(),
+            self.external_team,
+        );
         Box::pin(async move {
             #[cfg(test)]
             let held = HISTORY_HOLDS.lock().remove(&thread_id);
@@ -2993,17 +3360,30 @@ impl Host for RiverPilotHost {
                 let _ = reached.send(());
                 let _ = release.await;
             }
-            tokio::task::spawn_blocking(move || core.state.reader.lock().history(&thread_id))
-                .await
-                .context("Joining the history reload")?
+            tokio::task::spawn_blocking(move || {
+                let reader = core.state.reader.lock();
+                let mut history = reader.history(&thread_id)?;
+                if external_team {
+                    sanitize_external_team_history(&reader, &thread_id, &mut history)?;
+                }
+                Ok(history)
+            })
+            .await
+            .context("Joining the history reload")?
         })
     }
 
     fn updates(&self) -> Result<Vec<river_pilot_harness::Item>> {
+        if self.external_team {
+            return Ok(Vec::new());
+        }
         session_updates(&self.core, &self.thread_id, self.epoch)
     }
 
     fn has_updates(&self) -> Result<bool> {
+        if self.external_team {
+            return Ok(false);
+        }
         let store = self.core.state.store.lock();
         if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
             return Ok(false);
@@ -3013,6 +3393,9 @@ impl Host for RiverPilotHost {
     }
 
     fn pending_reviews(&self) -> Result<Vec<river_pilot_harness::tools::PendingReview>> {
+        if self.external_team {
+            return Ok(Vec::new());
+        }
         Ok(self
             .core
             .state
@@ -3060,6 +3443,9 @@ impl Host for RiverPilotHost {
     }
 
     fn workspace(&self) -> Result<Option<PathBuf>> {
+        if self.external_team {
+            return Ok(self.external_cwd.clone());
+        }
         let state = &self.core.state;
         Ok(Some(PathBuf::from(
             state.store.lock().thread(&self.thread_id)?.cwd,
@@ -3067,6 +3453,9 @@ impl Host for RiverPilotHost {
     }
 
     fn thread_instructions(&self) -> Result<Option<String>> {
+        if self.external_team {
+            return Ok(Some(String::new()));
+        }
         let thread = self.core.state.store.lock().thread(&self.thread_id)?;
         let Some(file) = &thread.instructions_file else {
             return Ok(Some(thread.instructions));
@@ -3087,6 +3476,9 @@ impl Host for RiverPilotHost {
     }
 
     fn scratchpad(&self) -> Result<Option<String>> {
+        if self.external_team {
+            return Ok(Some(String::new()));
+        }
         Ok(Some(
             self.core
                 .state
@@ -3101,6 +3493,9 @@ impl Host for RiverPilotHost {
     /// memory is off or the thread does not consume it, which the harness
     /// turns into an explicit empty copy superseding earlier ones.
     fn memories(&self) -> Result<Option<String>> {
+        if self.external_team {
+            return Ok(None);
+        }
         let setting = self.core.state.config.lock().memory;
         if !setting.enabled {
             return Ok(None);
@@ -3108,6 +3503,9 @@ impl Host for RiverPilotHost {
         let memory = &self.core.state.memory;
         let mut store = self.core.state.store.lock();
         if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
+            return Ok(None);
+        }
+        if store.is_running_external_team_turn(&self.thread_id)? {
             return Ok(None);
         }
         let thread = store.thread(&self.thread_id)?;
@@ -3144,7 +3542,30 @@ impl Host for RiverPilotHost {
         }
     }
 
+    fn allow_builtin(&self, name: &str) -> bool {
+        !self.external_team || crate::team_sharing::is_external_team_tool_allowed(name)
+    }
+
+    fn confine_workspace(&self) -> bool {
+        self.external_team
+    }
+
+    fn confined_extra_protected(&self) -> Vec<PathBuf> {
+        if self.external_team {
+            vec![self.core.state.root.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn specs(&self) -> Vec<Spec> {
+        if self.external_team {
+            let allowed: Vec<String> = crate::team_sharing::EXTERNAL_TEAM_ALLOWED_TOOLS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect();
+            return crate::tools::specs_named(&allowed);
+        }
         let mut specs = if let Some(profile) = &self.session_profile {
             let mut specs = match &profile.allowed_builtin_tools {
                 Some(names) => crate::tools::specs_named(names),
@@ -3207,6 +3628,11 @@ impl Host for RiverPilotHost {
         arguments: Value,
         input_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Value>> {
+        if self.external_team
+            && let Err(reason) = crate::team_sharing::check_external_team_tool_allowed(name)
+        {
+            return Box::pin(async move { bail!("{reason}") });
+        }
         if let Some(profile) = &self.session_profile {
             if let Some(plugin) = profile
                 .extra_tools
@@ -3217,7 +3643,7 @@ impl Host for RiverPilotHost {
                 let owner = crate::workflow::ToolOwner::of(&self.core, &self.thread_id);
                 return Box::pin(crate::workflow::TOOL_OWNER.scope(
                     owner,
-                    SESSION.scope((self.thread_id.clone(), self.epoch), async move {
+                    SESSION.scope((self.thread_id.clone(), self.epoch, None), async move {
                         if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
                             bail!("This session was killed; the tool call did not run");
                         }
@@ -3260,7 +3686,7 @@ impl Host for RiverPilotHost {
         let owner = crate::workflow::ToolOwner::of(&self.core, &self.thread_id);
         Box::pin(crate::workflow::TOOL_OWNER.scope(
             owner,
-            SESSION.scope((self.thread_id.clone(), self.epoch), async move {
+            SESSION.scope((self.thread_id.clone(), self.epoch, None), async move {
                 if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
                     bail!("This session was killed; the tool call did not run");
                 }
@@ -3307,7 +3733,7 @@ impl Host for RiverPilotHost {
 
     fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {
         Box::pin(
-            SESSION.scope((self.thread_id.clone(), self.epoch), async move {
+            SESSION.scope((self.thread_id.clone(), self.epoch, None), async move {
                 let Some(agent) = self.agent.upgrade() else {
                     return false;
                 };
@@ -3322,7 +3748,64 @@ impl Host for RiverPilotHost {
     }
 
     fn tool_unavailable(&self, name: &str) -> Option<String> {
-        tool_unavailable_reason(&self.core, name)
+        if let Some(reason) = tool_unavailable_reason(&self.core, name) {
+            return Some(reason);
+        }
+        external_team_tool_gate_for_session(&self.core, &self.thread_id, name, self.external_team)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn external_team_tool_gate(core: &Core, thread_id: &str, tool: &str) -> Option<String> {
+    external_team_tool_gate_for_session(core, thread_id, tool, false)
+}
+
+pub(crate) fn external_team_tool_gate_for_session(
+    core: &Core,
+    thread_id: &str,
+    tool: &str,
+    session_external: bool,
+) -> Option<String> {
+    let team_cfg = core.state.config.lock().team_sharing;
+    let mut store = core.state.store.lock();
+    let active_external = match store.is_running_external_team_turn(thread_id) {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::warn!(
+                thread = %thread_id,
+                tool,
+                error = %format!("{error:#}"),
+                "external team turn check failed before tool execution"
+            );
+            return Some("External team authorization could not be verified".to_owned());
+        }
+    };
+    if (session_external || active_external)
+        && let Err(reason) = crate::team_sharing::check_external_team_tool_allowed(tool)
+    {
+        return Some(reason);
+    }
+    if session_external && !active_external {
+        return Some("External team authorization was revoked".to_owned());
+    }
+    match crate::team_sharing::authorize_external_team_turn(
+        &core.state.root,
+        &team_cfg,
+        &mut store,
+        thread_id,
+        None,
+    ) {
+        Ok(true) => None,
+        Ok(false) => Some("External team authorization was revoked".to_owned()),
+        Err(error) => {
+            tracing::warn!(
+                thread = %thread_id,
+                tool,
+                error = %format!("{error:#}"),
+                "external team authorization check failed before tool execution"
+            );
+            Some("External team authorization could not be verified".to_owned())
+        }
     }
 }
 
@@ -3448,6 +3931,7 @@ pub(crate) struct Attempt {
 /// epoch, nothing it sends writes to the store (`record_event`, and the
 /// epoch checks under the store lock in `forward_events`). Then
 /// `finish_session` cleans up outside the scope.
+#[cfg(test)]
 pub(crate) async fn forward(
     core: Core,
     thread_id: String,
@@ -3457,30 +3941,53 @@ pub(crate) async fn forward(
     trigger: u64,
     events: mpsc::Receiver<Event>,
 ) {
-    let scope = (thread_id.clone(), epoch);
+    forward_with(
+        core, thread_id, session, epoch, window, trigger, events, false,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_with(
+    core: Core,
+    thread_id: String,
+    session: u64,
+    epoch: u64,
+    window: u64,
+    trigger: u64,
+    events: mpsc::Receiver<Event>,
+    external_team: bool,
+) {
+    let scope = (thread_id.clone(), epoch, Some(session));
     let mut live = SESSION
         .scope(
             scope,
             forward_events(
                 core.clone(),
                 thread_id.clone(),
+                session,
                 epoch,
                 window,
                 trigger,
                 events,
+                external_team,
             ),
         )
         .await;
     finish_session(&core, &thread_id, session, epoch, &mut live).await;
+    core.state.agent.fenced_sessions.lock().remove(&session);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_events(
     core: Core,
     thread_id: String,
+    session: u64,
     epoch: u64,
     window: u64,
     trigger: u64,
     mut events: mpsc::Receiver<Event>,
+    external_team: bool,
 ) -> Live {
     let mut live = Live {
         window,
@@ -3579,7 +4086,9 @@ async fn forward_events(
                 let queued = Instant::now();
                 let persisted = {
                     let mut store = core.state.store.lock();
-                    if core.state.agent.kill_epoch(&thread_id) != epoch {
+                    if core.state.agent.kill_epoch(&thread_id) != epoch
+                        || core.state.agent.is_session_fenced(session)
+                    {
                         None
                     } else {
                         let locked = Instant::now();
@@ -3657,7 +4166,9 @@ async fn forward_events(
                 }
                 let ui = ui_items(&thread_id, &item, &mut live.calls, false);
                 let viewed = ui.viewed.clone();
-                capture_assistant_markdown_images(&core, &thread_id, &ui.items).await;
+                if !external_team {
+                    capture_assistant_markdown_images(&core, &thread_id, &ui.items).await;
+                }
                 let result = ui
                     .into_iter()
                     .try_for_each(|ui| {
@@ -3689,7 +4200,9 @@ async fn forward_events(
                     );
                 }
                 let ui = ui_items(&thread_id, &item, &mut live.calls, false);
-                capture_assistant_markdown_images(&core, &thread_id, &ui.items).await;
+                if !external_team {
+                    capture_assistant_markdown_images(&core, &thread_id, &ui.items).await;
+                }
                 for ui in ui {
                     live.attempt_items.insert(ui.id.clone());
                     emit(&core, &thread_id, RuntimeEvent::Item { item: Box::new(ui) });
@@ -3757,7 +4270,9 @@ async fn forward_events(
             }
             Event::Held { items, receipt } => {
                 let mut store = core.state.store.lock();
-                let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch {
+                let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch
+                    || core.state.agent.is_session_fenced(session)
+                {
                     Ok(())
                 } else {
                     store
@@ -3774,7 +4289,9 @@ async fn forward_events(
                 receipt,
             } => {
                 let mut store = core.state.store.lock();
-                let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch {
+                let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch
+                    || core.state.agent.is_session_fenced(session)
+                {
                     Ok(())
                 } else {
                     store
@@ -3848,21 +4365,27 @@ async fn forward_events(
                 emit(&core, &thread_id, RuntimeEvent::Compacting { compacting });
             }
             Event::Compacted(items) => {
-                emit(&core, &thread_id, compaction_snapshot(&items));
-                emit(&core, &thread_id, RuntimeEvent::Compacted);
-                ui_item(
-                    &core,
-                    &thread_id,
-                    format!("compaction-{}", uuid::Uuid::new_v4()),
-                    ItemKind::Compaction,
-                    "Context compacted".to_owned(),
-                    ItemState::Complete,
-                );
+                // Never persist a redacted external-team compaction snapshot
+                // into the thread's authoritative owner history.
+                if !external_team {
+                    emit(&core, &thread_id, compaction_snapshot(&items));
+                    emit(&core, &thread_id, RuntimeEvent::Compacted);
+                    ui_item(
+                        &core,
+                        &thread_id,
+                        format!("compaction-{}", uuid::Uuid::new_v4()),
+                        ItemKind::Compaction,
+                        "Context compacted".to_owned(),
+                        ItemState::Complete,
+                    );
+                }
             }
             Event::Deferred(id) => {
                 let deferred = {
                     let mut store = core.state.store.lock();
-                    if core.state.agent.kill_epoch(&thread_id) != epoch {
+                    if core.state.agent.kill_epoch(&thread_id) != epoch
+                        || core.state.agent.is_session_fenced(session)
+                    {
                         continue;
                     }
                     store.defer_queued(&thread_id, &id)
@@ -3891,6 +4414,9 @@ async fn forward_events(
                 }
             }
             Event::Status(status) => {
+                if core.state.agent.is_session_fenced(session) {
+                    continue;
+                }
                 // The counts as the turn ended, before this applies it: a
                 // Stop after them cancels the queue's next delivery below.
                 let epochs = core.state.agent.epochs(&thread_id);
@@ -3911,7 +4437,9 @@ async fn forward_events(
                 };
                 let paused = pause.then(|| {
                     let mut store = core.state.store.lock();
-                    if core.state.agent.kill_epoch(&thread_id) != epoch {
+                    if core.state.agent.kill_epoch(&thread_id) != epoch
+                        || core.state.agent.is_session_fenced(session)
+                    {
                         return Ok(());
                     }
                     store.pause_queue(&thread_id)
@@ -3925,7 +4453,7 @@ async fn forward_events(
                     HarnessStatus::Failed => Status::Failed,
                 };
                 let failed_on = live.outage.take().filter(|_| mapped == Status::Failed);
-                if mapped == Status::Idle {
+                if mapped == Status::Idle && !core.state.agent.is_session_fenced(session) {
                     crate::pr_report::prefetch_reply(&core, &thread_id).await;
                 }
                 emit(
@@ -3937,13 +4465,18 @@ async fn forward_events(
                         failed_on: failed_on.clone(),
                     },
                 );
+                if core.state.agent.is_session_fenced(session) {
+                    continue;
+                }
                 if let Some(FailedOn::Gateway { base_url, .. }) = failed_on {
                     crate::gateway::watch(&core, base_url);
                 }
                 if status == HarnessStatus::Stopped {
                     core.state.agent.acknowledge_stop(&thread_id);
                 }
-                if status == HarnessStatus::Idle && core.state.agent.kill_epoch(&thread_id) == epoch
+                if status == HarnessStatus::Idle
+                    && core.state.agent.kill_epoch(&thread_id) == epoch
+                    && !core.state.agent.is_session_fenced(session)
                 {
                     crate::queue::advance(
                         &core,
@@ -4303,7 +4836,7 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
     // delivery lock) runs a later turn, and one that shutdown has ended since
     // reads here as the flag. Either way the thread's mark is that turn's,
     // not this session's.
-    let disconnected = SESSION.sync_scope((thread_id.to_owned(), epoch), || {
+    let disconnected = SESSION.sync_scope((thread_id.to_owned(), epoch, Some(session)), || {
         let store = state.store.lock();
         // Both locks are released when this returns, before a failure is
         // reported: reporting takes the store's lock.
@@ -5374,9 +5907,9 @@ pub(crate) fn emit_locked(
 }
 
 tokio::task_local! {
-    /// The thread and kill epoch of the session whose work is running:
-    /// its event forwarder and its host's tool calls and approvals.
-    static SESSION: (String, u64);
+    /// The thread, kill epoch, and optional session ID of the session whose
+    /// work is running: its event forwarder and its host's tool calls and approvals.
+    static SESSION: (String, u64, Option<u64>);
     /// True while running a local user `Request::Workflow` extension tool
     /// outside an agent turn (`session::handle_in_with_session_policy`).
     static EXTERNAL_WORKFLOW: bool;
@@ -5392,7 +5925,7 @@ pub(crate) async fn with_session_for_test<F: std::future::Future>(
     epoch: u64,
     f: F,
 ) -> F::Output {
-    SESSION.scope((thread_id.to_owned(), epoch), f).await
+    SESSION.scope((thread_id.to_owned(), epoch, None), f).await
 }
 
 /// Records and publishes `event`; false when it was dropped. When `fenced`,
@@ -5469,8 +6002,10 @@ fn record_locked(
     if fenced
         && !matches!(event, RuntimeEvent::Call { .. })
         && SESSION
-            .try_with(|(thread, epoch)| {
-                thread == thread_id && state.agent.kill_epoch(thread_id) != *epoch
+            .try_with(|(thread, epoch, session)| {
+                thread == thread_id
+                    && (state.agent.kill_epoch(thread_id) != *epoch
+                        || session.is_some_and(|s| state.agent.is_session_fenced(s)))
             })
             .unwrap_or(false)
     {
@@ -6236,6 +6771,8 @@ pub(crate) fn test_river_pilot_host(core: &Core, thread: &Thread) -> Arc<dyn Hos
         thread_id: thread.id.clone(),
         epoch: core.state.agent.kill_epoch(&thread.id),
         published,
+        external_team: false,
+        external_cwd: None,
         session_profile: crate::modules::session_profile(core, thread),
         warp_styling: config.warp_styling,
         memory_agent,
@@ -6294,5 +6831,1214 @@ pub(crate) mod gate_hook {
         if let Some(hook) = hook {
             hook();
         }
+    }
+}
+
+#[cfg(test)]
+mod external_team_isolation_tests {
+    use super::*;
+    use river_pilot_harness::{context::Durable, tools::Host};
+
+    #[tokio::test]
+    async fn external_team_host_callbacks_and_history_reload_stay_isolated() -> Result<()> {
+        let (root, core) = crate::session_tests::core()?;
+        let repo_tmp = tempfile::tempdir()?;
+        let repo_dir = repo_tmp.path().join("owner-repo");
+        fs_err::create_dir_all(&repo_dir)?;
+        fs_err::write(repo_dir.join("AGENTS.md"), "OWNER_REPO_AGENTS_SECRET")?;
+
+        let tid = uuid::Uuid::new_v4().to_string();
+        let validated_repo_dir = river_pilot_harness::policy::validate_confined_workspace_root(
+            &repo_dir,
+            &[root.path().to_path_buf()],
+        )
+        .map_err(anyhow::Error::msg)?;
+        {
+            let mut store = core.state.store.lock();
+            store.create(
+                &tid,
+                "External Isolation Host Test",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let mut t = store.thread(&tid)?;
+            t.instructions = "OWNER_PRIVATE_INSTRUCTIONS".into();
+            t.scratchpad = "OWNER_PRIVATE_SCRATCHPAD".into();
+            store.save_thread(&t)?;
+
+            // Persist all 4 durable context copies (`Memories`, `Workspace`,
+            // `ThreadInstructions`, `Scratchpad`) plus a regular message into
+            // the thread's model history so both initial load & reload see them!
+            for durable_item in [
+                Durable::Memories.item("OWNER_MEMORY_COPY"),
+                Durable::Workspace.item(&repo_dir.to_string_lossy()),
+                Durable::ThreadInstructions.item("OWNER_DURABLE_INSTR_COPY"),
+                Durable::Scratchpad.item("OWNER_DURABLE_SCRATCH_COPY"),
+            ] {
+                store.event(&serde_json::json!({
+                    "kind": "modelItem",
+                    "threadId": tid,
+                    "item": durable_item,
+                }))?;
+            }
+            let unshared_tid = uuid::Uuid::new_v4().to_string();
+            let unshared_dir = root.path().join("UNSHARED_MENTION_CWD_CANARY");
+            fs_err::create_dir_all(&unshared_dir)?;
+            store.create(
+                &unshared_tid,
+                "Unshared Referenced Thread",
+                crate::model::Workspace {
+                    cwd: unshared_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let raw_owner_text =
+                format!("SHARED_CONVERSATION_MESSAGE see [ref](thread:{unshared_tid})");
+            // Persist the real owner transcript item AND the harness-enriched
+            // modelItem (with expanded `@thread` workspace context, attachment
+            // path, and injected skill body) just as a real owner turn does!
+            let (owner_queued, _) = store.enqueue_request(
+                &tid,
+                raw_owner_text.clone(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            let enriched_prompt = crate::message::queued_prompt(&store, &owner_queued)?;
+            assert!(
+                enriched_prompt.contains("UNSHARED_MENTION_CWD_CANARY"),
+                "sanity check: real owner prompt enrichment must expand mention cwd"
+            );
+            store.event(&serde_json::json!({
+                "kind": "item",
+                "threadId": tid,
+                "item": {
+                    "id": owner_queued.id,
+                    "threadId": tid,
+                    "kind": "user",
+                    "state": "complete",
+                    "text": raw_owner_text,
+                },
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {
+                    "type": "message",
+                    "id": owner_queued.id,
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": enriched_prompt},
+                        {"type": "input_text", "text": "Attached file: /secret/ATTACHMENT_PATH_CANARY"},
+                        {"type": "input_text", "text": "Skill (/secret/SKILL_PATH_CANARY): SKILL_BODY_SECRET"},
+                    ]
+                },
+            }))?;
+            // Also persist private model history items: a function_call_output,
+            // reasoning, compaction summary (Role::User without `id`), and a
+            // developer peer-event message, PLUS a live pending peer event!
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": "call-secret",
+                    "output": "OWNER_PRIVATE_TOOL_OUTPUT_SECRET"
+                },
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {
+                    "type": "reasoning",
+                    "id": "rs-secret",
+                    "summary": [{"type": "summary_text", "text": "OWNER_PRIVATE_REASONING_SECRET"}]
+                },
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Context summary (earlier conversation compacted): OWNER_COMPACTION_SECRET"}]
+                },
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": "Peer events: OWNER_PEER_HISTORY_SECRET"}]
+                },
+            }))?;
+            let _ = store.post_peer(
+                &tid,
+                "local-only-sender",
+                None,
+                crate::delegation::PeerKind::Message,
+                "OWNER_LIVE_PEER_INBOX_SECRET",
+            )?;
+        }
+
+        let host = RiverPilotHost {
+            core: core.clone(),
+            agent: Arc::downgrade(&core.state.agent),
+            thread_id: tid.clone(),
+            epoch: core.state.agent.kill_epoch(&tid),
+            published: false,
+            external_team: true,
+            external_cwd: Some(validated_repo_dir.clone()),
+            session_profile: None,
+            warp_styling: false,
+            memory_agent: false,
+            memory_autonomy: false,
+            daily: false,
+            rich_html_briefs: false,
+            memory: crate::memory::Participation::NONE,
+            delegate: false,
+            serper: false,
+        };
+
+        // 1. Live `refresh_context` callbacks keep the pinned validated
+        //    workspace root and NEVER return owner instructions, scratchpad,
+        //    or personal memory.
+        assert_eq!(host.workspace()?, Some(validated_repo_dir));
+        assert_eq!(host.thread_instructions()?, Some(String::new()));
+        assert_eq!(host.scratchpad()?, Some(String::new()));
+        assert_eq!(host.memories()?, None);
+
+        // 2. Host `specs()` ONLY advertises allowlisted external tools.
+        let spec_names: Vec<String> = host.specs().into_iter().map(|s| s.name).collect();
+        for name in &spec_names {
+            assert!(
+                crate::team_sharing::EXTERNAL_TEAM_ALLOWED_TOOLS.contains(&name.as_str()),
+                "unexpected tool spec advertised to external session: {name}"
+            );
+        }
+
+        // 3. Live `updates()`, `has_updates()`, and `pending_reviews()` return
+        //    empty/false WITHOUT consuming pending owner peer events!
+        assert!(!host.has_updates()?);
+        assert!(host.updates()?.is_empty());
+        assert!(host.pending_reviews()?.is_empty());
+        assert!(
+            core.state.store.lock().has_pending_peers(&tid)?,
+            "external session must preserve pending owner peer events unconsumed"
+        );
+
+        // 4. BOTH initial load (`Stored::read(..., true)`) AND reload
+        //    (`RiverPilotHost::history`) strip ALL 4 durable context copies,
+        //    expanded `@thread` mentions, attachment/skill paths, function-call
+        //    outputs, reasoning, compaction summaries, and developer peer items
+        //    while keeping the owner's original message text verbatim!
+        let thread_snapshot = core.state.store.lock().thread(&tid)?;
+        let initial = Stored::read(&core, &thread_snapshot, true)?.history;
+        let reloaded = host.history().await?;
+        for (phase, hist) in [("initial", &initial), ("reload", &reloaded)] {
+            let serialized = serde_json::to_string(&hist.active)?;
+            for secret in [
+                "OWNER_MEMORY_COPY",
+                repo_dir.to_string_lossy().as_ref(),
+                "OWNER_DURABLE_INSTR_COPY",
+                "OWNER_DURABLE_SCRATCH_COPY",
+                "OWNER_PRIVATE_TOOL_OUTPUT_SECRET",
+                "OWNER_PRIVATE_REASONING_SECRET",
+                "OWNER_COMPACTION_SECRET",
+                "OWNER_PEER_HISTORY_SECRET",
+                "UNSHARED_MENTION_CWD_CANARY",
+                "ATTACHMENT_PATH_CANARY",
+                "SKILL_PATH_CANARY",
+                "SKILL_BODY_SECRET",
+            ] {
+                assert!(
+                    !serialized.contains(secret),
+                    "external history ({phase}) leaked `{secret}`: {serialized}"
+                );
+            }
+            assert!(
+                serialized.contains("SHARED_CONVERSATION_MESSAGE"),
+                "external history ({phase}) must preserve owner free text verbatim: {serialized}"
+            );
+            assert!(hist.active.iter().all(|item| !Durable::is_copy(item)));
+            assert!(hist.originals.iter().all(|item| !Durable::is_copy(item)));
+        }
+
+        // 5. External compaction (`Event::Compacted` in `forward_with(..., true)`)
+        //    MUST NOT replace or discard the owner's authoritative model history,
+        //    and `host.tool_unavailable("compact")` MUST refuse manual compaction!
+        assert!(
+            host.tool_unavailable("compact")
+                .is_some_and(|r| r.contains("not allowed")),
+            "external session must refuse compact tool"
+        );
+        let (tx, rx) = mpsc::channel(4);
+        let epoch = core.state.agent.kill_epoch(&tid);
+        let fwd = tokio::spawn(forward_with(
+            core.clone(),
+            tid.clone(),
+            999,
+            epoch,
+            200_000,
+            150_000,
+            rx,
+            true,
+        ));
+        let _ = tx
+            .send(Event::Compacted(vec![
+                river_pilot_harness::Item::user_text("REDACTED_EXTERNAL_COMPACTION"),
+            ]))
+            .await;
+        drop(tx);
+        let _ = fwd.await;
+        let owner_after = core.state.reader.lock().history(&tid)?;
+        let owner_serialized = serde_json::to_string(&owner_after.active)?;
+        assert!(
+            owner_serialized.contains("OWNER_PRIVATE_TOOL_OUTPUT_SECRET"),
+            "owner history must remain intact after external Event::Compacted: {owner_serialized}"
+        );
+        assert!(
+            !owner_serialized.contains("REDACTED_EXTERNAL_COMPACTION"),
+            "external compaction snapshot must never persist into owner history: {owner_serialized}"
+        );
+
+        // 6. Real owner steer with external share STILL VALID through
+        //    `Agent::session_for`: replacing the external session MUST settle
+        //    the external request as `canceled` with NO `replyId`, restore
+        //    full owner tool access (`bash`, `compact`), and ensure an owner
+        //    reply never settles the external request as `replied`!
+        let steer_tid = uuid::Uuid::new_v4().to_string();
+        let (ext_id, owner_id) = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &steer_tid,
+                "Owner Steer Valid Share",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let mut db = crate::team_sharing::TeamSharingDb::open(root.path(), &store.host)?;
+            let share = db.upsert_share(crate::team_sharing::UpsertShareInput {
+                id: None,
+                target_kind: crate::team_sharing::ShareTargetKind::Thread,
+                target_id: steer_tid.clone(),
+                host_ids: vec![store.host.clone()],
+                audience_kind: crate::team_sharing::AudienceKind::Org,
+                permission: crate::team_sharing::SharePermission::Write,
+                writes_paused: false,
+                acl: Vec::new(),
+            })?;
+            let (ext_msg, _) = store.enqueue_request(
+                &steer_tid,
+                "Valid external prompt".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: share.id,
+                    request_id: "ext-valid-steer".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&steer_tid, Some(&ext_msg.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": steer_tid,
+                "item": {"type": "message", "id": ext_msg.id, "role": "user", "content": [{"type": "input_text", "text": ext_msg.prompt}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": steer_tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let (owner_msg, _) = store.enqueue_request(
+                &steer_tid,
+                "Owner steer while share is still valid".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            (ext_msg.id, owner_msg.id)
+        };
+        let steer_thread = core.state.store.lock().thread(&steer_tid)?;
+        let steer_epoch = core.state.agent.kill_epoch(&steer_tid);
+        let (ext_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &steer_thread, Some(steer_epoch), Some(&ext_id))?
+            .expect("external session started");
+        let (owner_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &steer_thread, Some(steer_epoch), Some(&owner_id))?
+            .expect("owner replacement session started");
+        assert_ne!(
+            ext_handle.session(),
+            owner_handle.session(),
+            "owner steer must replace external session instead of reusing it"
+        );
+        // Replacing the external session MUST fence `ext_handle.session()`
+        // WITHOUT bumping `kill_epoch` (so routine session replacements never
+        // break `start_admitted` peer wakes or `queue::deliver` steers)!
+        assert_eq!(
+            core.state.agent.kill_epoch(&steer_tid),
+            steer_epoch,
+            "session replacement must NOT move kill_epoch"
+        );
+        assert!(
+            core.state.agent.is_session_fenced(ext_handle.session()),
+            "session replacement must fence the old session ID"
+        );
+        {
+            let mut store = core.state.store.lock();
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": steer_tid,
+                "status": "running",
+                "turn": true
+            }))?;
+        }
+        // Feed delayed old-session `ItemDone` + `Status::Idle` using old `steer_epoch`!
+        {
+            let (old_tx, old_rx) = mpsc::channel(8);
+            let old_fwd = tokio::spawn(forward_with(
+                core.clone(),
+                steer_tid.clone(),
+                ext_handle.session(),
+                steer_epoch,
+                200_000,
+                150_000,
+                old_rx,
+                true,
+            ));
+            let _ = old_tx
+                .send(Event::ItemDone(river_pilot_harness::Item::Message(
+                    river_pilot_harness::item::Message {
+                        kind: river_pilot_harness::item::MessageTag::Message,
+                        role: river_pilot_harness::item::Role::Assistant,
+                        content: vec![river_pilot_harness::item::Content::OutputText {
+                            text: "DELAYED_OLD_EXTERNAL_OUTPUT".into(),
+                            annotations: Vec::new(),
+                        }],
+                        phase: None,
+                        native_step: None,
+                        id: Some("old-ext-asst".into()),
+                    },
+                )))
+                .await;
+            let _ = old_tx
+                .send(Event::Status(river_pilot_harness::Status::Failed))
+                .await;
+            let _ = old_tx
+                .send(Event::Status(river_pilot_harness::Status::Stopped))
+                .await;
+            let _ = old_tx
+                .send(Event::Status(river_pilot_harness::Status::Idle))
+                .await;
+            drop(old_tx);
+            let _ = old_fwd.await;
+            let store = core.state.store.lock();
+            let steer_after = store.thread(&steer_tid)?;
+            assert_eq!(
+                steer_after.status,
+                crate::model::Status::Running,
+                "delayed old-session Status::Failed/Stopped/Idle must NOT flip the replacement owner turn"
+            );
+            assert!(
+                !steer_after.queue_paused,
+                "delayed old-session Status::Failed/Stopped must NOT pause the replacement owner queue"
+            );
+            let page = store.transcript_page(&steer_tid, None)?;
+            assert!(
+                !serde_json::to_string(&page)?.contains("DELAYED_OLD_EXTERNAL_OUTPUT"),
+                "delayed old-session assistant output must NOT persist into replacement owner turn"
+            );
+        }
+        {
+            let mut store = core.state.store.lock();
+            let status_before_reply = store.request_status(&steer_tid, &ext_id)?;
+            assert_eq!(
+                status_before_reply["outcome"], "canceled",
+                "replacing external session must cancel active external request"
+            );
+            assert!(status_before_reply["replyId"].is_null());
+            assert!(
+                !store.is_running_external_team_turn(&steer_tid)?,
+                "replacement owner session must not remain locked in external mode"
+            );
+            store.claim_queued(&steer_tid, Some(&owner_id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": steer_tid,
+                "item": {"type": "message", "id": owner_id, "role": "user", "content": [{"type": "input_text", "text": "Owner steer"}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "item",
+                "threadId": steer_tid,
+                "item": {"id": "owner-asst-reply", "threadId": steer_tid, "kind": "assistant", "state": "complete", "text": "Private owner answer"}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": steer_tid,
+                "status": "idle"
+            }))?;
+            let status_after_reply = store.request_status(&steer_tid, &ext_id)?;
+            assert_eq!(status_after_reply["outcome"], "canceled");
+            assert!(
+                status_after_reply["replyId"].is_null(),
+                "owner reply must NEVER settle the canceled external request: {status_after_reply}"
+            );
+        }
+        assert!(external_team_tool_gate(&core, &steer_tid, "bash").is_none());
+        assert!(external_team_tool_gate(&core, &steer_tid, "compact").is_none());
+
+        // 7. Post-restart owner takeover with NO cached external handle:
+        //    persisted active external request (no handle in `handles`), owner
+        //    message calls `Agent::session_for(..., Some(&owner_id))` -> MUST
+        //    still cancel the persisted external request BEFORE loading owner
+        //    context so owner reply never settles it as `replied`!
+        let restart_tid = uuid::Uuid::new_v4().to_string();
+        let (restart_ext_id, restart_owner_id) = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &restart_tid,
+                "Post-Restart Owner Takeover",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let (ext_m, _) = store.enqueue_request(
+                &restart_tid,
+                "Persisted active external across restart".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: "share-restart-takeover".into(),
+                    request_id: "ext-restart-takeover".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&restart_tid, Some(&ext_m.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": restart_tid,
+                "item": {"type": "message", "id": ext_m.id, "role": "user", "content": [{"type": "input_text", "text": ext_m.prompt}]}
+            }))?;
+            let (owner_m, _) = store.enqueue_request(
+                &restart_tid,
+                "Owner message after restart".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            (ext_m.id, owner_m.id)
+        };
+        let restart_thread = core.state.store.lock().thread(&restart_tid)?;
+        let restart_epoch = core.state.agent.kill_epoch(&restart_tid);
+        let _ = core
+            .state
+            .agent
+            .session_for(
+                &core,
+                &restart_thread,
+                Some(restart_epoch),
+                Some(&restart_owner_id),
+            )?
+            .expect("owner session started without cached external handle");
+        {
+            let store = core.state.store.lock();
+            let status = store.request_status(&restart_tid, &restart_ext_id)?;
+            assert_eq!(
+                status["outcome"], "canceled",
+                "post-restart owner takeover with no cached handle must cancel active external request"
+            );
+            assert!(status["replyId"].is_null());
+            assert!(!store.is_running_external_team_turn(&restart_tid)?);
+        }
+
+        // 8. External `Notice::Tick` recovery MUST NEVER expose the owner's
+        //    private `ticks.toml` `tick_prompt` at enqueue OR render time!
+        let tick_tid = uuid::Uuid::new_v4().to_string();
+        {
+            let mut store = core.state.store.lock();
+            store.ticks.tick_prompt = "OWNER_PRIVATE_TICKS_TOML_SENTINEL_9911".into();
+            store.create(
+                &tick_tid,
+                "External Tick Prompt Isolation",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let (ext_m, _) = store.enqueue_request(
+                &tick_tid,
+                "Active external work".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: "share-tick-prompt".into(),
+                    request_id: "ext-tick-prompt".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&tick_tid, Some(&ext_m.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tick_tid,
+                "item": {"type": "message", "id": ext_m.id, "role": "user", "content": [{"type": "input_text", "text": ext_m.prompt}]}
+            }))?;
+            let tick_msg =
+                store.enqueue_reminder(&tick_tid, crate::message::Notice::Tick { minutes: 60 })?;
+            assert!(
+                !tick_msg
+                    .prompt
+                    .contains("OWNER_PRIVATE_TICKS_TOML_SENTINEL_9911"),
+                "enqueued external tick leaked owner tick_prompt: {}",
+                tick_msg.prompt
+            );
+            let rendered_tick = crate::message::queued_prompt(&store, &tick_msg)?;
+            assert!(
+                !rendered_tick.contains("OWNER_PRIVATE_TICKS_TOML_SENTINEL_9911"),
+                "rendered external tick leaked owner tick_prompt: {rendered_tick}"
+            );
+        }
+
+        // 9. External assistant markdown image links (`![x](/path/to/owner.png)`)
+        //    MUST NOT read or capture local images from disk in either
+        //    `Event::Persist` or `Event::ItemDone`!
+        let img_tid = uuid::Uuid::new_v4().to_string();
+        let outside_dir = tempfile::tempdir()?;
+        let private_png = outside_dir
+            .path()
+            .join("owner-private-outside-workspace.png");
+        // Valid 1x1 PNG header/bytes so `markdown_images::capture_blocking` would
+        // capture it if external capture were not disabled.
+        fs_err::write(
+            &private_png,
+            [
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+                0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+                0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+                0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ],
+        )?;
+        {
+            let mut store = core.state.store.lock();
+            store.create(
+                &img_tid,
+                "External Image Capture Guard",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+        }
+        let img_msg = river_pilot_harness::Item::Message(river_pilot_harness::item::Message {
+            kind: river_pilot_harness::item::MessageTag::Message,
+            role: river_pilot_harness::item::Role::Assistant,
+            content: vec![river_pilot_harness::item::Content::OutputText {
+                text: format!("Here is the image: ![private]({})", private_png.display()),
+                annotations: Vec::new(),
+            }],
+            phase: None,
+            native_step: None,
+            id: Some("ext-img-asst".into()),
+        });
+        let (img_tx, img_rx) = mpsc::channel(8);
+        let img_epoch = core.state.agent.kill_epoch(&img_tid);
+        let img_fwd = tokio::spawn(forward_with(
+            core.clone(),
+            img_tid.clone(),
+            777,
+            img_epoch,
+            200_000,
+            150_000,
+            img_rx,
+            true,
+        ));
+        let (receipt_tx, _receipt_rx) = tokio::sync::oneshot::channel();
+        let _ = img_tx
+            .send(Event::Persist {
+                item: img_msg.clone(),
+                replace_tool_output: false,
+                receipt: receipt_tx,
+            })
+            .await;
+        let _ = img_tx.send(Event::ItemDone(img_msg)).await;
+        drop(img_tx);
+        let _ = img_fwd.await;
+        let img_capture_dir = root.path().join("captures").join(&img_tid);
+        assert!(
+            !img_capture_dir.exists() || fs_err::read_dir(&img_capture_dir)?.next().is_none(),
+            "external session MUST NOT capture owner-local markdown images into {}",
+            img_capture_dir.display()
+        );
+
+        // 10. Routine idle session replacement (e.g. after changing effort/model)
+        //     followed by a peer event MUST still wake the thread (`Status::Running`)
+        //     because `kill_epoch` was not moved!
+        let wake_tid = uuid::Uuid::new_v4().to_string();
+        {
+            let mut store = core.state.store.lock();
+            store.create(
+                &wake_tid,
+                "Peer Wake After Model Change",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+        }
+        let wake_thread_before = core.state.store.lock().thread(&wake_tid)?;
+        let wake_epoch = core.state.agent.kill_epoch(&wake_tid);
+        let first_handle = core
+            .state
+            .agent
+            .session(&core, &wake_thread_before, Some(wake_epoch))?
+            .expect("initial cached idle session");
+        {
+            let mut store = core.state.store.lock();
+            let mut t = store.thread(&wake_tid)?;
+            t.effort = "high".into();
+            store.save_thread(&t)?;
+            let _ = store.post_peer(
+                &wake_tid,
+                "peer-child",
+                None,
+                crate::delegation::PeerKind::Message,
+                "child result arrived after model/effort change",
+            )?;
+        }
+        let started = core.state.agent.start_admitted(&core, &wake_tid)?;
+        assert!(
+            matches!(started, Started::Done),
+            "peer wake after idle session replacement should complete cleanly"
+        );
+        assert_eq!(core.state.agent.kill_epoch(&wake_tid), wake_epoch);
+        assert!(core.state.agent.is_session_fenced(first_handle.session()));
+        assert_eq!(
+            core.state.store.lock().thread(&wake_tid)?.status,
+            crate::model::Status::Running,
+            "peer wake after idle session replacement must reach wake_peer and mark thread Running"
+        );
+
+        // 11. Persistent external turn with writes paused -> owner steer
+        //     cleans up the external request while PRESERVING `queue_paused = false`,
+        //     AND `RefusedExternal` on a peer wake kills ONLY an external handle
+        //     (never touching a replacement owner handle)!
+        let pause_tid = uuid::Uuid::new_v4().to_string();
+        let (pause_ext_id, pause_owner_id) = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &pause_tid,
+                "Persistent Owner Steer Preserves Queue",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let mut pt = store.thread(&pause_tid)?;
+            pt.persistent = Some(crate::model::Persistence {
+                tick_secs: 60,
+                failures: 0,
+                quiet_ticks: 0,
+                tick_backoff_max_minutes: None,
+                retry_after: None,
+                last_failure: None,
+            });
+            store.save_thread(&pt)?;
+            let mut db = crate::team_sharing::TeamSharingDb::open(root.path(), &store.host)?;
+            let share = db.upsert_share(crate::team_sharing::UpsertShareInput {
+                id: None,
+                target_kind: crate::team_sharing::ShareTargetKind::Thread,
+                target_id: pause_tid.clone(),
+                host_ids: vec![store.host.clone()],
+                audience_kind: crate::team_sharing::AudienceKind::Org,
+                permission: crate::team_sharing::SharePermission::Write,
+                writes_paused: true,
+                acl: Vec::new(),
+            })?;
+            let (ext_m, _) = store.enqueue_request(
+                &pause_tid,
+                "External persistent turn while writes get paused".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: share.id,
+                    request_id: "ext-writes-paused-steer".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&pause_tid, Some(&ext_m.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": pause_tid,
+                "item": {"type": "message", "id": ext_m.id, "role": "user", "content": [{"type": "input_text", "text": ext_m.prompt}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": pause_tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let (owner_m, _) = store.enqueue_request(
+                &pause_tid,
+                "Owner steer after pausing writes".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            (ext_m.id, owner_m.id)
+        };
+        let pt_thread = core.state.store.lock().thread(&pause_tid)?;
+        let pt_epoch = core.state.agent.kill_epoch(&pause_tid);
+        let (pt_ext_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &pt_thread, Some(pt_epoch), Some(&pause_ext_id))?
+            .expect("external handle");
+        {
+            let mut store = core.state.store.lock();
+            assert!(
+                crate::team_sharing::authorize_external_team_request(
+                    root.path(),
+                    &crate::team_sharing::TeamSharingConfig::default(),
+                    &mut store,
+                    &pause_tid,
+                    &pause_owner_id,
+                )?,
+                "owner steer must be admitted even when external share writes are paused"
+            );
+            assert_eq!(
+                store.request_status(&pause_tid, &pause_ext_id)?["outcome"],
+                "canceled"
+            );
+            assert!(
+                !store.thread(&pause_tid)?.queue_paused,
+                "owner steer taking over a paused persistent external turn MUST preserve unpaused queue"
+            );
+        }
+        let (pt_owner_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &pt_thread, Some(pt_epoch), Some(&pause_owner_id))?
+            .expect("owner replacement handle");
+        assert!(
+            core.state.agent.is_session_fenced(pt_ext_handle.session()),
+            "replaced external handle must be fenced after owner takeover"
+        );
+        assert!(
+            !core.state.store.lock().thread(&pause_tid)?.queue_paused,
+            "owner replacement handle must keep queue unpaused"
+        );
+        assert!(
+            !core
+                .state
+                .agent
+                .is_session_fenced(pt_owner_handle.session()),
+            "replacement owner handle must remain active and unfenced"
+        );
+
+        // 11b. Real `start_admitted` hitting `TurnAdmission::RefusedExternal`
+        //      on a revoked running external handle MUST fence/kill that
+        //      external handle AND settle the thread back to Idle so a queued
+        //      owner message can be claimed, while NEVER touching a replacement
+        //      owner handle!
+        let ref_tid = uuid::Uuid::new_v4().to_string();
+        let (ref_ext_id, ref_owner_msg_id) = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &ref_tid,
+                "RefusedExternal Settles To Idle",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let mut db = crate::team_sharing::TeamSharingDb::open(root.path(), &store.host)?;
+            let share = db.upsert_share(crate::team_sharing::UpsertShareInput {
+                id: None,
+                target_kind: crate::team_sharing::ShareTargetKind::Thread,
+                target_id: ref_tid.clone(),
+                host_ids: vec![store.host.clone()],
+                audience_kind: crate::team_sharing::AudienceKind::Org,
+                permission: crate::team_sharing::SharePermission::Write,
+                writes_paused: false,
+                acl: Vec::new(),
+            })?;
+            let (ext_m, _) = store.enqueue_request(
+                &ref_tid,
+                "Running external turn to be revoked".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: share.id.clone(),
+                    request_id: "ext-refused-settle".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&ref_tid, Some(&ext_m.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": ref_tid,
+                "item": {"type": "message", "id": ext_m.id, "role": "user", "content": [{"type": "input_text", "text": ext_m.prompt}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": ref_tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let (owner_queued, _) = store.enqueue_request(
+                &ref_tid,
+                "Queued owner follow-up after revoked external turn".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            db.revoke_share(&share.id)?;
+            let _ = store.post_peer(
+                &ref_tid,
+                "peer-wake-src",
+                None,
+                crate::delegation::PeerKind::Message,
+                "wake revoked external turn",
+            )?;
+            (ext_m.id, owner_queued.id)
+        };
+        let ref_thread = core.state.store.lock().thread(&ref_tid)?;
+        let ref_epoch = core.state.agent.kill_epoch(&ref_tid);
+        let (ref_ext_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &ref_thread, Some(ref_epoch), Some(&ref_ext_id))?
+            .expect("running external handle before RefusedExternal");
+        let _ = core.state.agent.start_admitted(&core, &ref_tid)?;
+        assert!(
+            core.state.agent.is_session_fenced(ref_ext_handle.session()),
+            "RefusedExternal must fence the killed external handle"
+        );
+        // `queue::advance` scheduled automatically by `RefusedExternal` MUST
+        // automatically claim and admit the queued owner follow-up message
+        // without manual `claim_queued`!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while core.state.agent.admissions(&ref_tid) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            core.state.agent.admissions(&ref_tid) > 0,
+            "RefusedExternal must automatically advance the queue to deliver queued owner message {ref_owner_msg_id}"
+        );
+        // Now verify `RefusedExternal` NEVER touches an owner handle in place!
+        let owner_safe_tid = uuid::Uuid::new_v4().to_string();
+        let owner_safe_ext_id = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &owner_safe_tid,
+                "RefusedExternal Preserves Owner Handle",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let mut db = crate::team_sharing::TeamSharingDb::open(root.path(), &store.host)?;
+            let share = db.upsert_share(crate::team_sharing::UpsertShareInput {
+                id: None,
+                target_kind: crate::team_sharing::ShareTargetKind::Thread,
+                target_id: owner_safe_tid.clone(),
+                host_ids: vec![store.host.clone()],
+                audience_kind: crate::team_sharing::AudienceKind::Org,
+                permission: crate::team_sharing::SharePermission::Write,
+                writes_paused: false,
+                acl: Vec::new(),
+            })?;
+            let (ext_m, _) = store.enqueue_request(
+                &owner_safe_tid,
+                "Revoked external row".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: share.id.clone(),
+                    request_id: "ext-owner-safe".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            db.revoke_share(&share.id)?;
+            ext_m.id
+        };
+        let os_thread = core.state.store.lock().thread(&owner_safe_tid)?;
+        let os_epoch = core.state.agent.kill_epoch(&owner_safe_tid);
+        let os_owner_handle = core
+            .state
+            .agent
+            .session(&core, &os_thread, Some(os_epoch))?
+            .expect("owner handle");
+        {
+            let mut store = core.state.store.lock();
+            store.claim_queued(&owner_safe_tid, Some(&owner_safe_ext_id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": owner_safe_tid,
+                "item": {"type": "message", "id": owner_safe_ext_id, "role": "user", "content": [{"type": "input_text", "text": "revoked"}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": owner_safe_tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let _ = store.post_peer(
+                &owner_safe_tid,
+                "peer-wake-src",
+                None,
+                crate::delegation::PeerKind::Message,
+                "wake while owner handle is present",
+            )?;
+        }
+        let _ = core.state.agent.start_admitted(&core, &owner_safe_tid)?;
+        assert_eq!(
+            core.state
+                .store
+                .lock()
+                .request_status(&owner_safe_tid, &owner_safe_ext_id)?["outcome"],
+            "canceled",
+            "RefusedExternal path must have actually run and canceled the revoked external row"
+        );
+        assert!(
+            !core
+                .state
+                .agent
+                .is_session_fenced(os_owner_handle.session()),
+            "RefusedExternal must NEVER fence or kill an owner handle"
+        );
+        assert!(
+            os_owner_handle.is_alive(),
+            "RefusedExternal must leave an existing owner handle alive"
+        );
+
+        // 12. Real `ask_question` -> `answer_question_from` (with image
+        //     attachment path) -> `take_answers`: BOTH external transcript
+        //     projection (`read_thread(view=transcript)`) AND external model
+        //     history sanitization (`Stored::read(..., true)` / reload) MUST
+        //     project ONLY the user's selected choices & text, omitting
+        //     generated question framing and `answer.attachments[].path`!
+        let ans_tid = uuid::Uuid::new_v4().to_string();
+        {
+            let mut store = core.state.store.lock();
+            store.create(
+                &ans_tid,
+                "External Answer Attachment Sanitization",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let q_item = store.ask_question(
+                &ans_tid,
+                serde_json::json!({
+                    "questions": [{
+                        "question": "GENERATED_QUESTION_FRAMING_CANARY?",
+                        "options": ["Option A", "Option B"]
+                    }]
+                }),
+            )?;
+            let q_id = q_item.request.as_ref().expect("question request").questions[0]
+                .id
+                .clone();
+            let mut answers = std::collections::BTreeMap::new();
+            answers.insert(
+                q_id,
+                crate::questions::Answer {
+                    selected: vec!["Option A".into()],
+                    text: "Visible user answer".into(),
+                    skipped: false,
+                    attachments: vec![crate::model::Attachment {
+                        path: "/secret/ANSWER_ATTACH_PATH_CANARY.png".into(),
+                        name: "secret.png".into(),
+                        media_type: "image/png".into(),
+                    }],
+                },
+            );
+            let _ = store.answer_question_from(&ans_tid, &q_item.id, answers, None)?;
+            let (_, model_items) = store.take_answers(&ans_tid, &Default::default())?;
+            for mitem in model_items {
+                store.event(&serde_json::json!({
+                    "kind": "modelItem",
+                    "threadId": ans_tid,
+                    "item": mitem,
+                }))?;
+            }
+            // Also verify legacy unstructured answer items drop cleanly!
+            assert!(
+                crate::team_sharing::project_external_item(&serde_json::json!({
+                    "id": "legacy-ans",
+                    "kind": "user",
+                    "answerTo": "q-old",
+                    "text": "Answers to your questions (ID q-old): /secret/LEGACY_CANARY.png"
+                }))
+                .is_none()
+            );
+            // Enter active external turn on `ans_tid` to check `read_thread(transcript)`!
+            let (ext_m, _) = store.enqueue_request(
+                &ans_tid,
+                "Check answer projection".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: "share-ans".into(),
+                    request_id: "ext-ans".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&ans_tid, Some(&ext_m.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": ans_tid,
+                "item": {"type": "message", "id": ext_m.id, "role": "user", "content": [{"type": "input_text", "text": ext_m.prompt}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": ans_tid,
+                "status": "running",
+                "turn": true
+            }))?;
+        }
+        let ans_transcript = crate::workflow::execute(
+            &core,
+            &ans_tid,
+            "details",
+            serde_json::json!({"view": "transcript"}),
+            true,
+        )
+        .await?;
+        let ans_transcript_json = serde_json::to_string(&ans_transcript)?;
+        assert!(
+            ans_transcript_json.contains("Option A: Visible user answer"),
+            "projected transcript must keep clean answer text: {ans_transcript_json}"
+        );
+        for leak in [
+            "ANSWER_ATTACH_PATH_CANARY",
+            "GENERATED_QUESTION_FRAMING_CANARY",
+            "Answers to your questions",
+        ] {
+            assert!(
+                !ans_transcript_json.contains(leak),
+                "projected transcript leaked `{leak}`: {ans_transcript_json}"
+            );
+        }
+        let ans_thread = core.state.store.lock().thread(&ans_tid)?;
+        let ans_history = Stored::read(&core, &ans_thread, true)?.history;
+        let ans_history_json = serde_json::to_string(&ans_history.active)?;
+        assert!(
+            ans_history_json.contains("Option A: Visible user answer"),
+            "sanitized external history must keep clean answer text: {ans_history_json}"
+        );
+        for leak in [
+            "ANSWER_ATTACH_PATH_CANARY",
+            "GENERATED_QUESTION_FRAMING_CANARY",
+            "Answers to your questions",
+        ] {
+            assert!(
+                !ans_history_json.contains(leak),
+                "sanitized external history leaked `{leak}`: {ans_history_json}"
+            );
+        }
+
+        core.state.agent.shutdown();
+        Ok(())
     }
 }

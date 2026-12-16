@@ -6784,9 +6784,15 @@ async fn backend_method(
             if *actor != Actor::User {
                 request.owned = true;
             }
+            let exclude_local_only = matches!(actor, Actor::Peer(_));
             let worker = core.clone();
             let mut result = tokio::task::spawn_blocking(move || {
-                crate::search::run(&worker.state.archive.lock(), &request)
+                let archive = worker.state.archive.lock();
+                if exclude_local_only {
+                    crate::search::run_excluding_local_only(&archive, &request)
+                } else {
+                    crate::search::run(&archive, &request)
+                }
             })
             .await
             .context("Joining thread search")??;

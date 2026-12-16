@@ -1,11 +1,13 @@
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-const frontendExtension = process.env.RIVER_PILOT_FRONTEND_EXTENSION
-  ? resolve(process.env.RIVER_PILOT_FRONTEND_EXTENSION)
-  : fileURLToPath(new URL('./src/extensionsDefault.ts', import.meta.url));
+const defaults = fileURLToPath(new URL('./src/extensionsDefault.ts', import.meta.url));
+const extension = process.env.RIVER_PILOT_FRONTEND_EXTENSION;
+// Workers and startup read extension metadata without importing React or stylesheets.
+const palettes = extension && resolve(dirname(extension), 'palettes.tsx');
 
 export default defineConfig({
   plugins: [react()],
@@ -13,8 +15,11 @@ export default defineConfig({
   server: { port: 1420, strictPort: true },
   envPrefix: ['VITE_'],
   resolve: {
+    // Extensions outside the package share the desktop's React and native APIs.
+    dedupe: ['react', 'react-dom', '@tauri-apps/api'],
     alias: {
-      '@river-pilot-extensions': frontendExtension,
+      '@river-pilot-extensions': extension ? resolve(extension) : defaults,
+      '@river-pilot-palettes': palettes && existsSync(palettes) ? palettes : defaults,
       // The browser decoder requires document, which workers do not have.
       'decode-named-character-reference': fileURLToPath(
         import.meta.resolve('decode-named-character-reference'),

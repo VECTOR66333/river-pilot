@@ -279,78 +279,6 @@
 }
 
 /*
- * Zoomer Mode ("zoomer mode 🚀"): peak AI-slop neon gradients, electric violet
- * and cyan on deep cosmic black by night, and radiant ultraviolet-blush by day.
- * Solid; its extra rules live in zoomer.css.
- */
-:root[data-palette='zoomer'],
-.theme-swatch[data-palette='zoomer'] {
-  --canvas: #faf5ff;
-  --sidebar: #f1e6ff;
-  --panel: #f6eeff;
-  --surface: #ffffff;
-  --hover: #e5d2ff;
-  --selected: #d6b8ff;
-  --text: #1a0b2e;
-  --muted: #4b2d73;
-  --subtle: #5d3d87;
-  --border: #d5b8fa;
-  --control: #7d4fb8;
-  --accent: #7a14e6;
-  --accent-hover: #600ab8;
-  --accent-ink: #ffffff;
-  --unread: #b8006e;
-  --selection-bg: #d9b8ff;
-  --selection-text: #1c0538;
-  --error: #bf0058;
-  --error-bg: #ffe0ef;
-  --warning: #854600;
-  --warning-bg: #fff0cc;
-  --success: #006b4f;
-  --success-bg: #d9faee;
-  --overlay: #1a0b2e4d;
-  --syntax-keyword: #b8006e;
-  --syntax-string: #006b4f;
-  --syntax-literal: #854600;
-  --syntax-name: #6a14d6;
-  --syntax-invalid: #bf0058;
-  --syntax-tag: #005c8a;
-}
-:root[data-palette='zoomer'][data-theme='dark'],
-:root[data-theme='dark'] .theme-swatch[data-palette='zoomer'] {
-  --canvas: #0d0618;
-  --sidebar: #080312;
-  --panel: #110820;
-  --surface: #190d2e;
-  --hover: #28144a;
-  --selected: #381b66;
-  --text: #f7eeff;
-  --muted: #d4b8ff;
-  --subtle: #b794f0;
-  --border: #432275;
-  --control: #9466d6;
-  --accent: #e070ff;
-  --accent-hover: #ee9cff;
-  --accent-ink: #160424;
-  --unread: #2ef2ff;
-  --selection-bg: #7a14e6;
-  --selection-text: #ffffff;
-  --error: #ff66b2;
-  --error-bg: #3d0c28;
-  --warning: #ffde3b;
-  --warning-bg: #362a05;
-  --success: #4affb5;
-  --success-bg: #073324;
-  --overlay: #05020cd0;
-  --syntax-keyword: #ff66b2;
-  --syntax-string: #5cffc2;
-  --syntax-literal: #ffde3b;
-  --syntax-name: #5ceeff;
-  --syntax-invalid: #ff66b2;
-  --syntax-tag: #e070ff;
-}
-
-/*
  * Glass, for the themes `palettes` marks so (`data-glass`); River Pilot and
  * Clearwater are solid. What floats over the window is translucent and blurs
  * what is under it, as menus and panels do on a Mac: menus, popovers,
@@ -743,16 +671,6 @@
 }
 .theme-swatch .honeycomb .lit {
   fill: var(--accent);
-}
-.theme-swatch .sparkles {
-  display: none;
-  fill: var(--accent);
-}
-.theme-swatch[data-palette='zoomer'] .sparkles {
-  display: inline;
-}
-.theme-swatch .sparkles .alt {
-  fill: var(--unread);
 }
 /* Sortie is square in the window, so it is in its swatch. */
 .theme-swatch[data-palette='sortie'] rect {

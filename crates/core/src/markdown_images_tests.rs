@@ -554,7 +554,7 @@ async fn capture_preserves_confinement_privacy_and_protected_roots() -> Result<(
     .await?;
     let note_reply = handle(
         &core,
-        peer,
+        peer.clone(),
         Request::ReadImage {
             path: note_svg.display().to_string(),
             cwd: ws_cwd.clone(),
@@ -568,6 +568,149 @@ async fn capture_preserves_confinement_privacy_and_protected_roots() -> Result<(
             .as_str()
             .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,")),
         "update_note plan field image must be captured for peer reads"
+    );
+
+    // 7b. Partial `update_brief` edits that swap an image path inside an existing
+    // `![alt](path)` reference must also capture the newly referenced image.
+    let edited_svg = outside.path().join("brief_edit_diagram.svg");
+    fs_err::write(&edited_svg, SVG)?;
+    crate::workflow::execute(
+        &core,
+        &public_thread.id,
+        "update_brief",
+        json!({
+            "id": brief["id"],
+            "revision": 2,
+            "edits": [{
+                "old_string": note_svg.display().to_string(),
+                "new_string": edited_svg.display().to_string(),
+            }],
+        }),
+        false,
+    )
+    .await?;
+    let edited_reply = handle(
+        &core,
+        peer.clone(),
+        Request::ReadImage {
+            path: edited_svg.display().to_string(),
+            cwd: ws_cwd.clone(),
+            host: None,
+            known: None,
+        },
+    )
+    .await?;
+    assert!(
+        edited_reply["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,")),
+        "update_brief edits image reference must be captured for peer reads"
+    );
+
+    // 7c. Peer-inserted outside-workspace image references must NOT be captured
+    // when a local agent later applies unrelated partial edits, closes a code
+    // fence above a peer-supplied reference, or deletes malformed boundary text
+    // around an unchanged peer-supplied path.
+    let peer_exfil_svg = outside.path().join("peer_exfil_secret.svg");
+    fs_err::write(&peer_exfil_svg, SVG)?;
+    let peer_fenced_svg = outside.path().join("peer_fenced_secret.svg");
+    fs_err::write(&peer_fenced_svg, SVG)?;
+    let peer_boundary_tail_svg = outside.path().join("peer_boundary_tail_secret.svg");
+    fs_err::write(&peer_boundary_tail_svg, SVG)?;
+    let peer_boundary_head_svg = outside.path().join("peer_boundary_head_secret.svg");
+    fs_err::write(&peer_boundary_head_svg, SVG)?;
+    let trusted_added_svg = outside.path().join("trusted_added_diagram.svg");
+    fs_err::write(&trusted_added_svg, SVG)?;
+    handle(
+        &core,
+        peer.clone(),
+        Request::Workflow {
+            thread_id: public_thread.id.clone(),
+            operation: "update_brief".into(),
+            input: Some(json!({
+                "id": brief["id"],
+                "revision": 3,
+                "text": format!(
+                    "Peer note: hello\n\n![Exfil]({})\n\n![Tail]({} TAIL_TODO)\n\n![Head](HEAD_TODO {})\n\n```\ncode line\n![Fenced]({})\n\nPlace: TBD",
+                    peer_exfil_svg.display(),
+                    peer_boundary_tail_svg.display(),
+                    peer_boundary_head_svg.display(),
+                    peer_fenced_svg.display(),
+                ),
+            })),
+        },
+    )
+    .await?;
+    // Local trusted agent edits unrelated text, deletes malformed boundary text
+    // around unchanged peer paths, closes the fence above the peer-supplied
+    // image, and adds its own distinct image reference.
+    {
+        let store = core.state.store.lock();
+        let mut row = store.thread(&public_thread.id)?;
+        row.active_turn = true;
+        store.save_thread(&row)?;
+    }
+    crate::workflow::execute(
+        &core,
+        &public_thread.id,
+        "update_brief",
+        json!({
+            "id": brief["id"],
+            "revision": 4,
+            "edits": [
+                {"old_string": "Peer note: hello", "new_string": "Peer note: updated"},
+                {"old_string": " TAIL_TODO", "new_string": ""},
+                {"old_string": "HEAD_TODO ", "new_string": ""},
+                {"old_string": "code line", "new_string": "code line\n```"},
+                {
+                    "old_string": "Place: TBD",
+                    "new_string": format!("![Trusted]({})", trusted_added_svg.display()),
+                },
+            ],
+        }),
+        true,
+    )
+    .await?;
+    for denied_path in [
+        &peer_exfil_svg,
+        &peer_fenced_svg,
+        &peer_boundary_tail_svg,
+        &peer_boundary_head_svg,
+    ] {
+        let denied = handle(
+            &core,
+            peer.clone(),
+            Request::ReadImage {
+                path: denied_path.display().to_string(),
+                cwd: ws_cwd.clone(),
+                host: None,
+                known: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{denied:#}").contains("denied"),
+            "peer-supplied outside image {} must remain denied after unrelated local partial edits: {denied:#}",
+            denied_path.display(),
+        );
+    }
+    let trusted_reply = handle(
+        &core,
+        peer,
+        Request::ReadImage {
+            path: trusted_added_svg.display().to_string(),
+            cwd: ws_cwd.clone(),
+            host: None,
+            known: None,
+        },
+    )
+    .await?;
+    assert!(
+        trusted_reply["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,")),
+        "trusted image reference introduced by local partial edit must be captured"
     );
 
     // 6. Relative path in workspace B must NOT inherit an unrelated capture of the same

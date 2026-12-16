@@ -1,10 +1,5 @@
-//! Pictures a shell command made while it ran, kept beside the thread so its
-//! transcript shows them where the command ran: a render, a screenshot, a
-//! generated asset. Only a picture the command names (in the command or its
-//! output) and that was written while the command ran counts, so listing a
-//! folder of old pictures shows none of them. Each is copied, as a viewed
-//! image is (`agent::record_viewed_image`): the transcript keeps what the
-//! command made even after the file is written again or removed.
+//! Keep videos written and named by a shell command. Pictures stay in the
+//! workspace unless the agent explicitly views or links them.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -15,17 +10,17 @@ use sha2::Digest;
 
 /// The tools whose calls run a shell command.
 pub const SHELL_TOOLS: [&str; 2] = ["bash", "shell"];
-/// At most this many pictures are kept for one command.
+/// At most this many videos are kept for one command.
 pub const MAX_KEPT: usize = 4;
 /// At most this many named paths are looked at for one command, first named first.
 pub const MAX_NAMED: usize = 16;
-/// The largest picture kept.
+/// The largest video kept.
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// File systems round modification times: a file this much older than the
 /// call's start still counts as written by it.
 const CLOCK_SLACK: Duration = Duration::from_secs(2);
 
-/// A picture a command made, read from `path`.
+/// A video a command made, read from `path`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Made {
     pub path: PathBuf,
@@ -33,8 +28,8 @@ pub struct Made {
     pub bytes: Vec<u8>,
 }
 
-/// The picture files `command` and its `output` name, each once, in the order
-/// named and at most `MAX_NAMED`: a path ending in a raster image extension.
+/// The video files `command` and its `output` name, each once, in the order
+/// named and at most `MAX_NAMED`: a path ending in a video extension.
 /// A URL or a glob is not a file the command made.
 pub fn named_images(command: &str, output: &str) -> Vec<String> {
     let mut named: Vec<String> = Vec::new();
@@ -55,19 +50,17 @@ pub fn named_images(command: &str, output: &str) -> Vec<String> {
 
 fn is_image_name(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
-    let stem = [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov", ".webm",
-    ]
-    .iter()
-    .find_map(|extension| lower.strip_suffix(extension));
+    let stem = [".mp4", ".mov", ".webm"]
+        .iter()
+        .find_map(|extension| lower.strip_suffix(extension));
     stem.is_some_and(|stem| !stem.is_empty() && !stem.ends_with('/'))
         && !word.contains("://")
         && !word.contains(['*', '?', '$'])
 }
 
-/// The pictures among `named` written at or after `since`, read: each a
-/// regular file of at most `MAX_BYTES` whose bytes are a PNG, JPEG, GIF or
-/// WebP image, at most `MAX_KEPT` of them. A relative path is the
+/// The videos among `named` written at or after `since`, read: each a
+/// regular file of at most `MAX_BYTES` with a supported video header,
+/// at most `MAX_KEPT` of them. A relative path is the
 /// workspace's, and `~/` the home folder's.
 pub fn made_since(
     workspace: &Path,
@@ -92,7 +85,7 @@ pub fn made_since(
         let Some(bytes) = read_made(&real, since) else {
             continue;
         };
-        let Some(media_type) = sniff(&bytes) else {
+        let Some(media_type) = crate::files::video_type(&bytes) else {
             continue;
         };
         made.push(Made {
@@ -126,40 +119,14 @@ fn read_made(path: &Path, since: SystemTime) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
 }
 
-/// The image type `bytes` hold, read from their first bytes, never from a file's name.
-pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF7a")
-        || bytes.starts_with(b"GIF87a")
-        || bytes.starts_with(b"GIF89a")
-    {
-        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            Some("image/gif")
-        } else {
-            None
-        }
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        crate::files::video_type(bytes)
-    }
-}
-
-/// The name of the copy of call `call_id`'s `index`th picture in the thread's
+/// The name of the copy of call `call_id`'s `index`th video in the thread's
 /// captures directory: a hash, as a viewed image's is, since the call ID is
 /// the provider's and may hold anything.
 pub fn copy_name(call_id: &str, index: usize, media_type: &str) -> String {
     let extension = match media_type {
-        "image/jpeg" => "jpeg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "video/webm" => "webm",
-        _ => "png",
+        _ => "mp4",
     };
     let digest = sha2::Sha256::digest(format!("{call_id}\0{index}").as_bytes());
     format!("made-{}.{extension}", hex::encode(&digest[..16]))

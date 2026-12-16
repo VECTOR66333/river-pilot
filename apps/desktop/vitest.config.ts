@@ -9,13 +9,14 @@ const execArgv = process.allowedNodeEnvironmentFlags.has('--no-experimental-webs
   ? ['--no-experimental-webstorage']
   : [];
 
+const defaults = fileURLToPath(new URL('./src/extensionsDefault.ts', import.meta.url));
+
 export default defineConfig({
   resolve: {
     preserveSymlinks: true,
     alias: {
-      '@river-pilot-extensions': fileURLToPath(
-        new URL('./src/extensionsDefault.ts', import.meta.url),
-      ),
+      '@river-pilot-extensions': defaults,
+      '@river-pilot-palettes': defaults,
     },
   },
   test: {

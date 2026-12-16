@@ -894,7 +894,7 @@ describe('Image previews', () => {
     await $('.image-lightbox').waitForExist({ reverse: true });
   });
 
-  it('sizes wide thumbnails in .turn-images and .message-attachments to the full row height without right-side gaps', async () => {
+  it('keeps tool pictures folded and sizes wide user thumbnails without right-side gaps', async () => {
     const cwd = process.env.RIVER_PILOT_TEST_WORKSPACE;
     await mkdir(join(cwd, 'wide-check'), { recursive: true });
     const [widePng, squarePng] = await browser.execute(async () => {
@@ -979,11 +979,8 @@ describe('Image previews', () => {
     await put('wide-assistant', { kind: 'assistant', text: 'Rendered wide and square captures.' });
     await put('wide-user', { kind: 'user', text: 'Attached wide and square images', attachments });
 
-    const turnRow = '.work-block[data-scroll-items="wide-tool"] + .turn-images';
-    await $(turnRow).waitForDisplayed();
-    await decoded(`${turnRow} .image-thumbnail img[alt="wide-banner.png"]`);
-    await decoded(`${turnRow} .image-thumbnail img[alt="square-card.png"]`);
-    await decoded(`${turnRow} .image-thumbnail img[alt="wide-banner-2.png"]`);
+    const work = '.work-block[data-scroll-items="wide-tool"]';
+    await $(work).waitForDisplayed();
 
     const measureRow = (selector) =>
       browser.execute((selector) => {
@@ -1015,44 +1012,13 @@ describe('Image previews', () => {
       rightGap,
     });
 
-    const turnRowMetrics = await measureRow(turnRow);
-    assert.deepEqual(turnRowMetrics.map(withoutRowGap), [
-      {
-        alt: 'wide-banner.png',
-        buttonWidth: 240,
-        buttonHeight: 96,
-        imgWidth: 238,
-        imgHeight: 94,
-        rightGap: 1,
-      },
-      {
-        alt: 'square-card.png',
-        buttonWidth: 110,
-        buttonHeight: 96,
-        imgWidth: 108,
-        imgHeight: 94,
-        rightGap: 1,
-      },
-      {
-        alt: 'wide-banner-2.png',
-        buttonWidth: 240,
-        buttonHeight: 96,
-        imgWidth: 238,
-        imgHeight: 94,
-        rightGap: 1,
-      },
-    ]);
-    assert.equal(turnRowMetrics[1].gapFromPrev, 6);
-    if (turnRowMetrics[2].gapFromPrev !== null) {
-      assert.equal(turnRowMetrics[2].gapFromPrev, 6);
-    }
-
     const userRow = '.messages .message.user > .message-attachments';
     await $(userRow).waitForDisplayed();
     await decoded(`${userRow} .image-thumbnail img[alt="wide-banner.png"]`);
     await decoded(`${userRow} .image-thumbnail img[alt="square-card.png"]`);
     await decoded(`${userRow} .image-thumbnail img[alt="wide-banner-2.png"]`);
 
+    assert.equal(await $(`${work} + .turn-images`).isExisting(), false);
     const userPlacement = await browser.execute(() => {
       const message = document.querySelector('.messages .message.user');
       const bubble = message.querySelector('.bubble');

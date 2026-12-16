@@ -74,6 +74,8 @@ pub fn is_html_brief(text: &str) -> bool {
     false
 }
 
+const MAX_BRIEF_BYTES: usize = 2 * 1024 * 1024;
+
 /// Splits a brief body into `(markdown_text, optional_html)`, rejecting
 /// oversized bodies before running the HTML-to-Markdown converter.
 ///
@@ -87,7 +89,7 @@ pub(crate) fn split_brief_body(
     title: &str,
     summary: &str,
 ) -> Result<(String, Option<String>)> {
-    if raw.len() > 2 * 1024 * 1024 {
+    if raw.len() > MAX_BRIEF_BYTES {
         bail!("Artifact exceeds the 2 MiB limit");
     }
     if is_html_brief(raw) {
@@ -1475,12 +1477,265 @@ pub struct CreateBrief {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BriefEdit {
+    /// Exact text to replace. Must match exactly once unless replace_all is set.
+    pub old_string: String,
+    /// Replacement text.
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct UpdateBrief {
     pub id: String,
     pub revision: u64,
     pub title: Option<String>,
     pub summary: Option<String>,
+    /// Replaces the whole brief body. Cannot be combined with edits.
     pub text: Option<String>,
+    /// Ordered exact string replacements applied atomically to the brief body. Cannot be combined with text.
+    pub edits: Option<Vec<BriefEdit>>,
+}
+
+/// Applies `edits` in order to `source`, returning the updated body and the
+/// byte spans in the updated body written or modified by those edits.
+/// Fails atomically on the first edit that cannot be applied, naming its 1-based
+/// index and reason without including the brief body.
+fn apply_brief_edits(
+    source: &str,
+    edits: &[BriefEdit],
+    is_html: bool,
+    fallback_text: Option<&str>,
+) -> Result<(String, Vec<std::ops::Range<usize>>)> {
+    let total = edits.len();
+    let target = if is_html { "brief HTML" } else { "brief" };
+    let mut content = source.to_owned();
+    let mut touched: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let num = index + 1;
+        if edit.old_string.is_empty() {
+            bail!(
+                "edit {num} of {total} failed, so the brief was not changed: old_string must not be empty"
+            );
+        }
+        let matches = content.matches(edit.old_string.as_str()).count();
+        if matches == 0 {
+            if is_html && fallback_text.is_some_and(|text| text.contains(edit.old_string.as_str()))
+            {
+                bail!(
+                    "edit {num} of {total} failed, so the brief was not changed: old_string not found in {target} (it matched the Markdown fallback text; read the brief's html field and edit that)"
+                );
+            }
+            bail!(
+                "edit {num} of {total} failed, so the brief was not changed: old_string not found in {target}"
+            );
+        }
+        if matches > 1 && !edit.replace_all {
+            bail!(
+                "edit {num} of {total} failed, so the brief was not changed: old_string matches {matches} times in {target}; include more context or set replace_all"
+            );
+        }
+        let applied = if edit.replace_all { matches } else { 1 };
+        let next_len = content
+            .len()
+            .saturating_sub(applied.saturating_mul(edit.old_string.len()))
+            .saturating_add(applied.saturating_mul(edit.new_string.len()));
+        if next_len > MAX_BRIEF_BYTES {
+            bail!(
+                "edit {num} of {total} failed, so the brief was not changed: result exceeds the 2 MiB limit"
+            );
+        }
+        if !is_html {
+            let starts: Vec<usize> = if edit.replace_all {
+                content
+                    .match_indices(edit.old_string.as_str())
+                    .map(|(start, _)| start)
+                    .collect()
+            } else {
+                content.find(edit.old_string.as_str()).into_iter().collect()
+            };
+            touched = remap_and_merge_touched(
+                &touched,
+                &starts,
+                edit.old_string.len(),
+                edit.new_string.len(),
+            );
+        }
+        content = if edit.replace_all {
+            content.replace(&edit.old_string, &edit.new_string)
+        } else {
+            content.replacen(&edit.old_string, &edit.new_string, 1)
+        };
+    }
+    Ok((content, touched))
+}
+
+/// Remaps sorted, disjoint, non-empty `touched` byte ranges through sorted,
+/// non-overlapping replacement `starts` and merges any non-empty newly written
+/// spans in O(touched.len() + starts.len()) time. Pure deletions (`new_len == 0`)
+/// never add new spans.
+fn remap_and_merge_touched(
+    touched: &[std::ops::Range<usize>],
+    starts: &[usize],
+    old_len: usize,
+    new_len: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let delta = new_len as isize - old_len as isize;
+    let mut mapped = Vec::with_capacity(touched.len());
+    let mut k = 0usize;
+    for range in touched {
+        while k < starts.len() && starts[k] + old_len <= range.start {
+            k += 1;
+        }
+        let mapped_start = if k < starts.len() && starts[k] < range.start {
+            (starts[k] as isize + k as isize * delta) as usize
+        } else {
+            (range.start as isize + k as isize * delta) as usize
+        };
+        let mut j = k;
+        while j < starts.len() && starts[j] + old_len <= range.end {
+            j += 1;
+        }
+        let mapped_end = if j < starts.len() && starts[j] < range.end {
+            (starts[j] as isize + j as isize * delta + new_len as isize) as usize
+        } else {
+            (range.end as isize + j as isize * delta) as usize
+        };
+        k = j;
+        if mapped_start < mapped_end {
+            mapped.push(mapped_start..mapped_end);
+        }
+    }
+
+    let mut out =
+        Vec::with_capacity(
+            mapped
+                .len()
+                .saturating_add(if new_len > 0 { starts.len() } else { 0 }),
+        );
+    let mut mi = 0usize;
+    let mut ni = 0usize;
+    let new_count = if new_len > 0 { starts.len() } else { 0 };
+    while mi < mapped.len() || ni < new_count {
+        let next_new = (ni < new_count).then(|| {
+            let start = (starts[ni] as isize + ni as isize * delta) as usize;
+            start..(start + new_len)
+        });
+        let take_mapped = match (mapped.get(mi), next_new.as_ref()) {
+            (Some(m), Some(n)) => m.start <= n.start,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_mapped {
+            push_coalesced(&mut out, mapped[mi].clone());
+            mi += 1;
+        } else if let Some(n) = next_new {
+            push_coalesced(&mut out, n);
+            ni += 1;
+        }
+    }
+    out
+}
+
+fn push_coalesced(out: &mut Vec<std::ops::Range<usize>>, range: std::ops::Range<usize>) {
+    if range.start >= range.end {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && range.start <= last.end
+    {
+        last.end = last.end.max(range.end);
+        return;
+    }
+    out.push(range);
+}
+
+/// Returns the 1-based index of the first edit in `edits` whose HTML + derived
+/// Markdown fallback exceeds `MAX_BRIEF_BYTES`.
+fn first_edit_exceeding_combined_limit(
+    source: &str,
+    edits: &[BriefEdit],
+    title: &str,
+    summary: &str,
+) -> usize {
+    let mut content = source.to_owned();
+    for (index, edit) in edits.iter().enumerate() {
+        content = if edit.replace_all {
+            content.replace(&edit.old_string, &edit.new_string)
+        } else {
+            content.replacen(&edit.old_string, &edit.new_string, 1)
+        };
+        if is_html_brief(&content) {
+            let markdown = brief_html_to_markdown(&content, title, summary);
+            if markdown.len().saturating_add(content.len()) > MAX_BRIEF_BYTES {
+                return index + 1;
+            }
+        }
+    }
+    edits.len()
+}
+
+enum BriefBodyUpdate {
+    Unchanged,
+    Replace(String),
+    Edits(Vec<BriefEdit>),
+}
+
+struct ParsedUpdateBrief {
+    id: String,
+    revision: u64,
+    title: Option<String>,
+    summary: Option<String>,
+    body: BriefBodyUpdate,
+}
+
+fn parse_update_brief(input: Value) -> Result<ParsedUpdateBrief> {
+    #[derive(Deserialize)]
+    struct RawUpdateBrief {
+        id: String,
+        revision: u64,
+        title: Option<String>,
+        summary: Option<String>,
+        text: Option<String>,
+        edits: Option<Vec<Value>>,
+    }
+    let raw: RawUpdateBrief = serde_json::from_value(input).context("Invalid brief update")?;
+    let body = match (raw.text, raw.edits) {
+        (Some(_), Some(_)) => {
+            bail!(
+                "Cannot pass both text and edits to update_brief; use text to replace the whole body or edits for partial replacements"
+            );
+        }
+        (Some(text), None) => BriefBodyUpdate::Replace(text),
+        (None, Some(entries)) => {
+            let total = entries.len();
+            if total == 0 {
+                bail!("edits must not be empty; omit edits when only updating title or summary");
+            }
+            let mut parsed = Vec::with_capacity(total);
+            for (index, entry) in entries.into_iter().enumerate() {
+                let edit: BriefEdit = serde_json::from_value(entry).map_err(|err| {
+                    anyhow::anyhow!(
+                        "edit {} of {total} is invalid, so the brief was not changed: {err}",
+                        index + 1
+                    )
+                })?;
+                parsed.push(edit);
+            }
+            BriefBodyUpdate::Edits(parsed)
+        }
+        (None, None) => BriefBodyUpdate::Unchanged,
+    };
+    Ok(ParsedUpdateBrief {
+        id: raw.id,
+        revision: raw.revision,
+        title: raw.title,
+        summary: raw.summary,
+        body,
+    })
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1572,7 +1827,19 @@ impl Store {
     }
 
     pub fn update_brief(&mut self, owner: &str, input: Value) -> Result<Value> {
-        let input: UpdateBrief = serde_json::from_value(input).context("Invalid brief update")?;
+        self.update_brief_with_image_refs(owner, input)
+            .map(|(saved, _)| saved)
+    }
+
+    /// Updates a brief and also returns local Markdown image references newly
+    /// introduced or modified by partial `edits` (empty for `text` replacements,
+    /// title/summary-only updates, and HTML briefs).
+    pub(crate) fn update_brief_with_image_refs(
+        &mut self,
+        owner: &str,
+        input: Value,
+    ) -> Result<(Value, Vec<String>)> {
+        let input = parse_update_brief(input)?;
         let mut brief = rows(
             &self.conn,
             "SELECT body FROM artifacts WHERE id=?1 AND thread_id=?2",
@@ -1593,7 +1860,41 @@ impl Store {
         if let Some(summary) = input.summary {
             brief["summary"] = json!(summary);
         }
-        if let Some(raw_text) = input.text {
+        let mut edit_image_refs = Vec::new();
+        let (next_body, edit_context) = match input.body {
+            BriefBodyUpdate::Replace(raw_text) => (Some(raw_text), None),
+            BriefBodyUpdate::Edits(edits) => {
+                let current_html = brief
+                    .get("html")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty());
+                if current_html.is_none()
+                    && brief
+                        .get("recoveredHtml")
+                        .and_then(Value::as_str)
+                        .is_some_and(|h| !h.is_empty())
+                {
+                    bail!(
+                        "This brief has unresolved recovered HTML from a prior revision; restore its HTML or replace the body explicitly with text before using edits"
+                    );
+                }
+                let fallback_text = brief.get("text").and_then(Value::as_str);
+                let (source, is_html) = match current_html {
+                    Some(html) => (html.to_owned(), true),
+                    None => (fallback_text.unwrap_or("").to_owned(), false),
+                };
+                let (updated, touched) =
+                    apply_brief_edits(&source, &edits, is_html, fallback_text)?;
+                if !is_html {
+                    edit_image_refs = crate::markdown_images::extract_touched_local_image_refs(
+                        &source, &updated, &touched,
+                    );
+                }
+                (Some(updated), Some((source, edits, is_html)))
+            }
+            BriefBodyUpdate::Unchanged => (None, None),
+        };
+        if let Some(raw_text) = next_body {
             let had_html = brief
                 .get("html")
                 .or_else(|| brief.get("recoveredHtml"))
@@ -1602,6 +1903,22 @@ impl Store {
             let title = brief["title"].as_str().unwrap_or("");
             let summary = brief["summary"].as_str().unwrap_or("");
             let (text, html) = split_brief_body(&raw_text, title, summary)?;
+            if let Some((ref source, ref edits, edited_html_brief)) = edit_context {
+                if edited_html_brief && html.is_none() {
+                    bail!(
+                        "edits removed the HTML document root; keep <!DOCTYPE html>/<html> or pass text to convert this brief to Markdown"
+                    );
+                }
+                if let Some(ref html_body) = html
+                    && text.len().saturating_add(html_body.len()) > MAX_BRIEF_BYTES
+                {
+                    let num = first_edit_exceeding_combined_limit(source, edits, title, summary);
+                    let total = edits.len();
+                    bail!(
+                        "edit {num} of {total} failed, so the brief was not changed: result exceeds the 2 MiB limit"
+                    );
+                }
+            }
             brief["text"] = json!(text);
             if let Some(html) = html {
                 brief["html"] = Value::String(html);
@@ -1616,7 +1933,7 @@ impl Store {
         // A new revision from the agent brings new content to read while keeping archive status.
         brief["unread"] = json!(true);
         let saved = self.update_artifact(owner, &brief)?;
-        self.restore_brief_html(saved)
+        Ok((self.restore_brief_html(saved)?, edit_image_refs))
     }
 
     /// Updates a brief's read/archived state in place without creating a new

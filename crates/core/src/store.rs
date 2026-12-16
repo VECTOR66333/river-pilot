@@ -1333,6 +1333,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS prs_checked_id ON prs(COALESCE(json_extract(body,'$.lastCheckedAt'),'') DESC, id ASC);
             CREATE INDEX IF NOT EXISTS prs_open_checked_id ON prs(COALESCE(json_extract(body,'$.lastCheckedAt'),'') DESC, id ASC) WHERE json_extract(body,'$.state')='OPEN';
             CREATE INDEX IF NOT EXISTS requests_pending_by_thread ON requests(thread_id) WHERE json_extract(body,'$.state')!='completed';
+            CREATE INDEX IF NOT EXISTS requests_external_team ON requests(id) WHERE json_extract(body,'$.caller.kind')='external_team';
+            CREATE INDEX IF NOT EXISTS requests_external_team_caller_thread ON requests(thread_id) WHERE json_extract(body,'$.caller.kind')='external_team';
+            CREATE INDEX IF NOT EXISTS requests_external_team_resumable ON requests(thread_id, id) WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired');
+            CREATE INDEX IF NOT EXISTS requests_external_team_finished_thread ON requests(thread_id) WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') IN ('replied','retired');
             CREATE INDEX IF NOT EXISTS requests_outstanding_peers ON requests(json_extract(body,'$.caller.thread')) WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.state')!='completed';
             CREATE INDEX IF NOT EXISTS requests_caller_thread ON requests(json_extract(body,'$.caller.thread'));
             CREATE INDEX IF NOT EXISTS threads_parent ON threads(json_extract(body,'$.parent'));
@@ -1864,7 +1868,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=5 => return Ok(()),
+            2..=6 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -5263,7 +5267,7 @@ impl Store {
             && event["item"]["role"] == "user"
             && let Some(message_id) = event["item"]["id"].as_str()
         {
-            if conn.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2", params![message_id,id,seq])? > 0 {
+            if conn.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='queued'", params![message_id,id,seq])? > 0 {
                 thread.request_id = Some(message_id.to_owned());
             }
             conn.execute(
@@ -5345,6 +5349,13 @@ impl Store {
                 "UPDATE threads SET body=?2 WHERE id=?1",
                 params![id, changed],
             )?;
+            if event.get("status").is_some() {
+                let current_ver: i64 =
+                    conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                if current_ver >= 6 {
+                    sync_flag_schema_version_conn(conn)?;
+                }
+            }
         }
         Ok((completion, retire.filter(|_| !thread.delegate)))
     }
@@ -6026,7 +6037,8 @@ pub(crate) fn ensure_flag_schema_version_conn(
 ) -> Result<()> {
     let target = target
         .max(crate::events_archive::fence(conn)?)
-        .max(crate::artifact_shares::fence(conn)?);
+        .max(crate::artifact_shares::fence(conn)?)
+        .max(crate::team_sharing::external_caller_fence(conn)?);
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current != target {
         #[cfg(test)]
@@ -6039,10 +6051,10 @@ pub(crate) fn ensure_flag_schema_version_conn(
 }
 
 /// Fast-path schema version maintenance for a single thread write/delete:
-/// avoids any table or index scan when a thread neither had nor gains flags,
-/// bumps directly to 3 when a flagged thread is written, and queries the
-/// `threads_flagged` partial index only when a previously flagged thread drops
-/// its flags or is deleted/purged.
+/// Keeps `PRAGMA user_version` in sync with flag/external-team fences on
+/// thread writes: fast-paths normal unflagged writes when `user_version < 6`,
+/// bumps directly on flag writes, and re-evaluates fences via partial indexes
+/// when flags drop or while `user_version >= 6` (external-team state).
 pub(crate) fn sync_flag_schema_version_for_change(
     conn: &rusqlite::Connection,
     was_flagged: bool,
@@ -6052,6 +6064,10 @@ pub(crate) fn sync_flag_schema_version_for_change(
         return ensure_flag_schema_version_conn(conn, 3);
     }
     if was_flagged {
+        return sync_flag_schema_version_conn(conn);
+    }
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current >= 6 {
         return sync_flag_schema_version_conn(conn);
     }
     Ok(())

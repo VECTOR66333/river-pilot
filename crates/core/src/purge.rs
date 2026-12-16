@@ -221,6 +221,7 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
         remove_dir(&directory)?;
     }
     crate::modules::on_thread_purged(&core.state.root, id)?;
+    crate::team_sharing::on_thread_purged(&core.state.root, id)?;
     crate::artifact_shares::on_thread_purged(core, id)?;
     crate::pr_poller::pollers().forget_caller(id);
     {

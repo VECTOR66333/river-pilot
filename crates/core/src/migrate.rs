@@ -148,6 +148,24 @@ pub fn team_state(root: &Path) -> Result<Vec<String>> {
             "SELECT count(*) FROM team_outbox",
             "team reply(ies) not yet sent",
         ),
+        (
+            "requests",
+            "SELECT count(*) FROM requests r \
+             LEFT JOIN threads t ON t.id = r.thread_id \
+             WHERE json_extract(r.body,'$.caller.kind')='external_team' \
+                OR ( \
+                    json_extract(r.body,'$.externalTeamCaller') IS NOT NULL \
+                    AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired') \
+                    AND r.id = json_extract(t.body,'$.requestId') \
+                    AND ( \
+                        COALESCE(json_extract(t.body,'$.status'),'') NOT IN ('idle','killed') \
+                        OR COALESCE(json_extract(t.body,'$.interruptedByAll'),0) = 1 \
+                        OR COALESCE(json_extract(t.body,'$.stoppedByAll'),0) = 1 \
+                        OR json_extract(t.body,'$.failedOn') IS NOT NULL \
+                    ) \
+                )",
+            "active or resumable external team request(s)",
+        ),
     ] {
         let n = count(table, sql)?;
         if n > 0 {
@@ -155,6 +173,7 @@ pub fn team_state(root: &Path) -> Result<Vec<String>> {
         }
     }
     found.extend(crate::modules::blocking_move_state(root)?);
+    found.extend(crate::team_sharing::blocking_move_state(root)?);
     Ok(found)
 }
 
@@ -220,8 +239,80 @@ pub fn forget_team(root: &Path) -> Result<Vec<String>> {
                 cleared.push(format!("{n} {what}"));
             }
         }
+        let has_requests: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='requests')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_requests {
+            let ext_ids: Vec<(String, String)> = conn
+                .prepare("SELECT thread_id, id FROM requests WHERE json_extract(body,'$.caller.kind')='external_team'")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let resumable_pairs: Vec<(String, String)> = conn
+                .prepare(
+                    "SELECT r.thread_id, r.id FROM requests r \
+                     LEFT JOIN threads t ON t.id = r.thread_id \
+                     WHERE json_extract(r.body,'$.externalTeamCaller') IS NOT NULL \
+                       AND COALESCE(json_extract(r.body,'$.outcome'),'') NOT IN ('replied','retired') \
+                       AND ( \
+                           COALESCE(json_extract(r.body,'$.outcome'),'') <> 'canceled' \
+                           OR ( \
+                               r.id = json_extract(t.body,'$.requestId') \
+                               AND ( \
+                                   COALESCE(json_extract(t.body,'$.status'),'') NOT IN ('idle','killed') \
+                                   OR COALESCE(json_extract(t.body,'$.interruptedByAll'),0) = 1 \
+                                   OR COALESCE(json_extract(t.body,'$.stoppedByAll'),0) = 1 \
+                                   OR json_extract(t.body,'$.failedOn') IS NOT NULL \
+                               ) \
+                           ) \
+                       )",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !ext_ids.is_empty() || !resumable_pairs.is_empty() {
+                let tx = conn.unchecked_transaction()?;
+                let mut canceled_by_thread: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                for (tid, rid) in &ext_ids {
+                    tx.execute(
+                        "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                        rusqlite::params![tid, rid],
+                    )?;
+                    crate::delegation::settle_external_team_row_conn(
+                        &tx, rid, "canceled", None, None,
+                    )?;
+                    canceled_by_thread
+                        .entry(tid.clone())
+                        .or_default()
+                        .push(rid.clone());
+                }
+                let invalidated = tx.execute(
+                    "UPDATE requests \
+                     SET body = json_set(body, '$.outcome', 'canceled') \
+                     WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL \
+                       AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired','canceled')",
+                    [],
+                )?;
+                for (tid, rid) in resumable_pairs {
+                    canceled_by_thread.entry(tid).or_default().push(rid);
+                }
+                for (tid, rids) in &canceled_by_thread {
+                    crate::delegation::clear_interrupted_thread_resumability_conn(&tx, tid, rids)?;
+                }
+                crate::store::sync_flag_schema_version_conn(&tx)?;
+                tx.commit()?;
+                let total = ext_ids.len() + invalidated;
+                if total > 0 {
+                    cleared.push(format!(
+                        "{total} active or resumable external team request(s)"
+                    ));
+                }
+            }
+        }
     }
     cleared.extend(crate::modules::clear_blocking_move_state(root, false)?);
+    cleared.extend(crate::team_sharing::clear_blocking_move_state(root)?);
     Ok(cleared)
 }
 

@@ -3,9 +3,10 @@ import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { palettes } from '../src/colorTheme';
 import { CONTROL_CONTRAST, contrast, rgb } from '../src/themeContrast';
+import { baseStyle as baseFile, paletteStyles } from './themeStyles';
 
-const stylesheets = ['style.css', 'themes.css']
-  .map((file) => readFileSync(`${import.meta.dirname}/../src/${file}`, 'utf8'))
+const stylesheets = [baseFile, ...paletteStyles]
+  .map((file) => readFileSync(file, 'utf8'))
   .join('\n');
 
 let baseStyle: HTMLStyleElement;

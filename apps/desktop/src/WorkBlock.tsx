@@ -15,8 +15,7 @@ export interface WorkRun {
 
 /**
  * The transcript's entries: each run of work folded into one, and the rest as
- * they are. A viewed or made image folds with the rest of the work; its
- * picture shows under the folded work (`TurnImages`).
+ * they are. Viewed images stay folded with the work. Only videos show below it.
  */
 export function groupWork(items: Item[], continuing: boolean): (Item | WorkRun)[] {
   const visible = items.filter((item) => item.kind !== 'assistant' || item.text.trim());

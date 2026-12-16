@@ -3111,7 +3111,7 @@ const CollapsedUpdates = memo(
             </div>
           )}
         </details>
-        {/* What the work made stays in sight while it is folded. */}
+        {/* Videos stay in sight while the work is folded. */}
         <TurnImages items={items} />
       </>
     );

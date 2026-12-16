@@ -1,13 +1,14 @@
 // What "Delete all local history" does in the window, apart from its
 // confirmation: what the window keeps, asking the daemon, and following the
 // deletion's record until it is done, clearing what the window keeps before
-// anything of the app runs. It imports nothing of the app, so the page can
-// clear before the app's modules load.
+// anything of the app runs. Extension metadata must not read storage on import.
 //
 // The daemon's record of the deletion (`delete_local_history_status`) is the
 // only word on it: the window infers nothing, and no timer decides anything.
 // A timer only paces how often the window starts a daemon while none
 // answers, which is safe to repeat.
+
+import { registeredExtensions } from '@river-pilot-extensions';
 
 /** The deletion the window last cleared what it keeps for, by its id. */
 export const SETTLED_KEY = 'river-pilot-delete-history-settled';
@@ -44,16 +45,7 @@ export const KEPT_STORAGE = [
   'river-pilot-setup-examples-hidden',
   'river-pilot-sortie-sound',
   'river-pilot-sortie-version',
-  'river-pilot-zoomer-sound',
-  'river-pilot-zoomer-bed',
-  'river-pilot-zoomer-volume',
-  'river-pilot-zoomer-typing',
-  'river-pilot-zoomer-version',
-  'river-pilot-zoomer-dock-open',
-  'river-pilot-zoomer-dock-side',
-  'river-pilot-zoomer-dock-tab',
-  'river-pilot-zoomer-auto-browser',
-  'river-pilot-zoomer-surround',
+  ...registeredExtensions.flatMap((extension) => extension.keptStorage ?? []),
   'river-pilot-editor-font',
   'river-pilot-ui-zoom',
   'river-pilot-favorite-models',
@@ -104,7 +96,6 @@ export const HISTORY_STORAGE = [
   'river-pilot-brief-state:',
   'river-pilot-brief-ack-ledger',
   'river-pilot-simulator-view:',
-  'river-pilot-zoomer-custom-url',
   EPHEMERAL_BROWSER_SESSION_KEY,
 ];
 

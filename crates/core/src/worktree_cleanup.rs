@@ -255,9 +255,11 @@ async fn sweep_with(
 ) -> Result<Report> {
     let groups = groups(core).await?;
     let merged = merged_prs(&core.state.store.lock())?;
+    let check =
+        crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store).await;
     let mut entries = Vec::new();
     for group in groups {
-        let entry = evaluate(core, settings, group, &merged).await;
+        let entry = evaluate(core, settings, group, &merged, &check).await;
         if entry.outcome == Outcome::Removed {
             info!(path = %entry.path, reason = %entry.reason, "worktree cleanup removed a worktree");
         }
@@ -575,6 +577,7 @@ async fn evaluate(
     settings: WorktreeCleanup,
     group: Group,
     merged: &[MergedPr],
+    check: &crate::team_sharing::SandboxedGitCheck,
 ) -> Entry {
     let mut entry = Entry {
         path: group.path.clone(),
@@ -591,11 +594,36 @@ async fn evaluate(
         reason: String::new(),
         pull_request: None,
     };
-    match decide(settings, &group, merged).await {
+    let live_repo = crate::git::run_inspect(
+        &Machine,
+        &Operation::new(),
+        &group.path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    .ok();
+    let mut sandboxed = check
+        .matches_async(None, &group.path, live_repo.as_deref())
+        .await
+        || check
+            .matches_async(None, &group.primary, live_repo.as_deref())
+            .await;
+    if !sandboxed {
+        for bound in &group.threads {
+            if check
+                .matches_async(Some(&bound.thread.id), &group.path, live_repo.as_deref())
+                .await
+            {
+                sandboxed = true;
+                break;
+            }
+        }
+    }
+    match decide(settings, &group, merged, sandboxed).await {
         Ok(Decision::Keep(reason)) => entry.reason = reason,
         Ok(Decision::Remove { pr, head }) => {
             entry.pull_request = Some(pr.url.clone());
-            match remove(core, settings, &group, &pr, &head).await {
+            match remove(core, settings, &group, &pr, &head, sandboxed).await {
                 Ok(Some(reason)) => entry.reason = reason,
                 Ok(None) => {
                     entry.outcome = Outcome::Removed;
@@ -626,7 +654,12 @@ enum Decision {
 
 /// Whether `group` goes, reading only: every check but the last-moment
 /// ones in `remove`.
-async fn decide(settings: WorktreeCleanup, group: &Group, merged: &[MergedPr]) -> Result<Decision> {
+async fn decide(
+    settings: WorktreeCleanup,
+    group: &Group,
+    merged: &[MergedPr],
+    sandboxed: bool,
+) -> Result<Decision> {
     // One operation: its git commands share one reading.
     let operation = Operation::new();
     let keep = |reason: &str| Ok(Decision::Keep(reason.to_owned()));
@@ -684,7 +717,7 @@ async fn decide(settings: WorktreeCleanup, group: &Group, merged: &[MergedPr]) -
             pr.number
         )));
     }
-    if let Some(reason) = local_changes(&operation, &group.path, settings.keep).await? {
+    if let Some(reason) = local_changes(&operation, &group.path, settings.keep, sandboxed).await? {
         return Ok(Decision::Keep(reason));
     }
     Ok(Decision::Remove {
@@ -740,27 +773,65 @@ async fn hidden_edits(operation: &Operation, path: &str) -> Result<Option<String
     }))
 }
 
+/// Returns `true` if the worktree index contains any gitlink (`160000`) entry.
+/// Reads only the parent index (never enters submodule working trees or invokes
+/// submodule clean filters / fsmonitor) so sandboxed worktree cleanup never
+/// deletes a worktree containing potentially dirty submodules.
+async fn has_gitlink(operation: &Operation, path: &str) -> Result<bool> {
+    let staged =
+        crate::git::run_inspect(&Machine, operation, path, &["ls-files", "--stage"]).await?;
+    Ok(staged.lines().any(|line| line.starts_with("160000 ")))
+}
+
+async fn status_porcelain(operation: &Operation, path: &str, sandboxed: bool) -> Result<String> {
+    if sandboxed {
+        crate::git::run_sandboxed_within(
+            operation,
+            Duration::from_secs(30),
+            path,
+            path,
+            &[
+                "-c",
+                "status.showUntrackedFiles=normal",
+                "status",
+                "--porcelain",
+                "--ignore-submodules=dirty",
+            ],
+        )
+        .await
+    } else {
+        crate::git::run_inspect(
+            &Machine,
+            operation,
+            path,
+            &[
+                "-c",
+                "status.showUntrackedFiles=normal",
+                "status",
+                "--porcelain",
+            ],
+        )
+        .await
+    }
+}
+
 /// What in the worktree keeps it under `keep`, if anything.
-async fn local_changes(
+pub(crate) async fn local_changes(
     operation: &Operation,
     path: &str,
     keep: KeepWorktrees,
+    sandboxed: bool,
 ) -> Result<Option<String>> {
+    // When sandboxed (`--ignore-submodules=dirty`), refuse removing any
+    // worktree that contains a gitlink/submodule rather than risking deleting
+    // uncommitted edits inside registered or unregistered submodules.
+    if sandboxed && has_gitlink(operation, path).await? {
+        return Ok(Some("Contains a submodule".to_owned()));
+    }
     // `git worktree remove` refuses these too; checking first gives the
     // reason instead of an error. The flag overrides a config that hides
     // untracked files, which removal would delete.
-    let status = crate::git::run_inspect(
-        &Machine,
-        operation,
-        path,
-        &[
-            "-c",
-            "status.showUntrackedFiles=normal",
-            "status",
-            "--porcelain",
-        ],
-    )
-    .await?;
+    let status = status_porcelain(operation, path, sandboxed).await?;
     let changed = status.lines().filter(|line| !line.is_empty()).count();
     if changed > 0 {
         return Ok(Some(format!(
@@ -1268,7 +1339,7 @@ pub(crate) fn publish(core: &Core, threads: &[Thread]) {
 /// Whether `path` is still a whole linked worktree: Git knows it, and
 /// nothing tracked in it is missing or changed. A removal Git stopped part
 /// way, as on a file it could not delete, fails this.
-async fn intact(path: &str) -> bool {
+async fn intact(path: &str, sandboxed: bool) -> bool {
     // One operation: its git commands share one reading.
     let operation = Operation::new();
     if linked_worktree(&operation, path)
@@ -1279,19 +1350,12 @@ async fn intact(path: &str) -> bool {
     {
         return false;
     }
-    crate::git::run_inspect(
-        &Machine,
-        &operation,
-        path,
-        &[
-            "-c",
-            "status.showUntrackedFiles=normal",
-            "status",
-            "--porcelain",
-        ],
-    )
-    .await
-    .is_ok_and(|status| status.trim().is_empty())
+    if sandboxed && has_gitlink(&operation, path).await.unwrap_or(true) {
+        return false;
+    }
+    status_porcelain(&operation, path, sandboxed)
+        .await
+        .is_ok_and(|status| status.trim().is_empty())
 }
 
 fn broken(path: &str, failure: &str) -> Setup {
@@ -1620,6 +1684,7 @@ async fn remove(
     group: &Group,
     pr: &MergedPr,
     head: &str,
+    sandboxed: bool,
 ) -> Result<Option<String>> {
     let old = group.branch.clone().context("Worktree has no branch")?;
     let naming = NAMING.lock().await;
@@ -1722,19 +1787,35 @@ async fn remove(
                 "Its branch or HEAD changed during the sweep".to_owned(),
             ));
         }
-        if let Some(reason) = local_changes(&operation, &group.path, settings.keep).await? {
+        if let Some(reason) =
+            local_changes(&operation, &group.path, settings.keep, sandboxed).await?
+        {
             return Ok(Some(reason));
         }
         mark_deleting(core, &ids, true)?;
-        let removal = Machine
-            .run_within(
+        let removal = if sandboxed {
+            // Enumerate helpers from `group.path` (not `group.primary`) so
+            // per-worktree `config.worktree` clean filters are also disabled
+            // before `git worktree remove` runs its internal status check.
+            crate::git::run_sandboxed_within(
                 &operation,
                 REMOVE_LIMIT,
-                "git",
                 &group.primary,
+                &group.path,
                 &["worktree", "remove", "--", &group.path],
             )
-            .await;
+            .await
+        } else {
+            Machine
+                .run_within(
+                    &operation,
+                    REMOVE_LIMIT,
+                    "git",
+                    &group.primary,
+                    &["worktree", "remove", "--", &group.path],
+                )
+                .await
+        };
         match removal {
             Ok(_) => Ok(None),
             // Git deleted the folder but failed after, as in pruning its
@@ -1747,7 +1828,7 @@ async fn remove(
     // A failed removal may have deleted part of the checkout before Git
     // stopped; only a whole one goes back to its threads.
     let whole = match &outcome {
-        Err(_) => intact(&group.path).await,
+        Err(_) => intact(&group.path, sandboxed).await,
         Ok(_) => true,
     };
     // Recreations wait until every thread is settled (`HELD`), so no
@@ -1802,7 +1883,7 @@ enum Folder {
 /// What is at a removal's folder; `began` says whether the removal began
 /// deleting it. One that never began is the worktree as its threads left
 /// it, changed or not.
-async fn look(removed: &RemovedWorktree, began: bool) -> Folder {
+async fn look(removed: &RemovedWorktree, began: bool, sandboxed: bool) -> Folder {
     // One operation: its git commands share one reading.
     let operation = Operation::new();
     let path = &removed.path;
@@ -1824,7 +1905,7 @@ async fn look(removed: &RemovedWorktree, began: bool) -> Folder {
         {
             return Folder::Recreated;
         }
-        if intact(path).await {
+        if intact(path, sandboxed).await {
             return Folder::Whole(branch);
         }
     }
@@ -1912,6 +1993,8 @@ pub(crate) async fn recover(core: &Core) -> Result<Vec<String>> {
     // removal left broken.
     let mut decided: Vec<(String, std::result::Result<Option<RemovedWorktree>, String>)> =
         Vec::new();
+    let check =
+        crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store).await;
     for thread in parked {
         let Some(note) = thread.worktree_removed.clone() else {
             continue;
@@ -1929,8 +2012,18 @@ pub(crate) async fn recover(core: &Core) -> Result<Vec<String>> {
                 // Under the folder's setup turn, so a setup someone starts
                 // meanwhile is never seen half made.
                 let began = deleting.get(&removed.path).copied().unwrap_or(true);
-                let folder =
-                    crate::workflow::at_destination(&removed.path, look(&removed, began)).await;
+                // `removed.repository` is the main checkout path (not `.git`),
+                // so pass `live_repo = None` to allow on-disk common-dir
+                // discovery and also match against `removed.repository` directly.
+                let sandboxed = check
+                    .matches_async(Some(&thread.id), &removed.path, None)
+                    .await
+                    || check.matches_async(None, &removed.repository, None).await;
+                let folder = crate::workflow::at_destination(
+                    &removed.path,
+                    look(&removed, began, sandboxed),
+                )
+                .await;
                 folders.insert(removed.path.clone(), folder.clone());
                 folder
             }

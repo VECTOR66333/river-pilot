@@ -1,12 +1,13 @@
 /* Thread PRs side panel: owned + recently mentioned pull requests. */
 
 .thread-prs-pane {
+  --thread-prs-preview-band: var(--surface);
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   min-width: 0;
-  padding: 12px 14px;
+  padding: 0 14px 12px;
   gap: 11px;
   overflow-y: auto;
   overflow-x: hidden;
@@ -16,14 +17,28 @@
   container-name: thread-prs-pane;
 }
 
+/* Light themes where --surface matches or is lighter than --canvas use --sidebar / --panel for the band. */
+:root:not([data-theme='dark']):is(:not([data-palette]), [data-palette='river-pilot'])
+  .thread-prs-pane {
+  --thread-prs-preview-band: var(--sidebar);
+}
+
+:root:not([data-theme='dark']):is([data-palette='sakura'], [data-palette='sortie'])
+  .thread-prs-pane {
+  --thread-prs-preview-band: var(--panel);
+}
+
+/* Edge-to-edge tinted preview band separating selected PR details from the PR list below. */
 .thread-prs-inspector {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  padding: 12px 13px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--panel);
+  margin: 0 -14px 2px;
+  padding: 12px 14px 13px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--thread-prs-preview-band);
   flex-shrink: 0;
   min-width: 0;
   overflow: hidden;
@@ -38,15 +53,92 @@
   color: var(--subtle);
 }
 
-.thread-prs-owned-badge {
+.thread-prs-eyebrow-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.thread-prs-other-thread {
   display: inline-flex;
   align-items: center;
   padding: 1px 7px;
   border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.thread-prs-other-thread:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.thread-prs-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1.5px 8px;
+  border-radius: 999px;
   font-size: 10.5px;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.thread-prs-status-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.thread-prs-status-pill.passed {
   background: var(--success-bg);
   color: var(--success);
+}
+
+.thread-prs-status-pill.pending {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.thread-prs-status-pill.failed {
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.thread-prs-status-pill.queued {
+  background: color-mix(in srgb, var(--unread) 14%, transparent);
+  color: var(--unread);
+}
+
+.thread-prs-status-pill.merged {
+  background: color-mix(in srgb, var(--pr-merged) 14%, transparent);
+  color: var(--pr-merged);
+}
+
+.thread-prs-status-pill.closed {
+  background: color-mix(in srgb, var(--pr-closed) 14%, transparent);
+  color: var(--pr-closed);
+}
+
+.thread-prs-status-pill.draft,
+.thread-prs-status-pill.unknown {
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  color: var(--muted);
 }
 
 .thread-prs-insp-head {
@@ -82,24 +174,223 @@
   margin-right: 4px;
 }
 
+.thread-prs-branch-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--subtle);
+  margin-top: -3px;
+}
+
+.thread-prs-branch-line .property {
+  font-family: var(--mono);
+  margin-left: -3px;
+}
+
+/* Unified Review + collapsible Checks card */
+.prs-gate-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--canvas);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.prs-gate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.prs-gate-row + .prs-gate-checks-section {
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+.prs-gate-checks-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.prs-gate-row-btn {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.prs-gate-row-btn:hover {
+  background: var(--hover);
+}
+
+.prs-gate-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prs-gate-left svg {
+  flex: none;
+}
+
+.prs-gate-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 11px;
+  color: var(--subtle);
+}
+
+.prs-tone-passed {
+  color: var(--success);
+  font-weight: 500;
+}
+
+.prs-tone-pending {
+  color: var(--warning);
+  font-weight: 500;
+}
+
+.prs-tone-failed {
+  color: var(--error);
+  font-weight: 500;
+}
+
+.prs-tone-muted {
+  color: var(--muted);
+}
+
+.prs-blocker-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.5px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  background: var(--warning-bg);
+  color: var(--warning);
+  white-space: nowrap;
+}
+
+.prs-blocker-tag.conflict {
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.prs-check-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--subtle);
+}
+
+.prs-check-dot.passed {
+  background: var(--success);
+}
+
+.prs-check-dot.pending {
+  background: var(--warning);
+}
+
+.prs-check-dot.failed {
+  background: var(--error);
+}
+
+.prs-checks-sublist {
+  list-style: none;
+  margin: 0;
+  padding: 5px 10px 7px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.prs-check-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.prs-check-item-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prs-check-link {
+  color: var(--unread);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prs-check-link:hover {
+  text-decoration: underline;
+}
+
+.prs-check-state {
+  font-size: 11px;
+  color: var(--muted);
+  flex: none;
+}
+
+.prs-check-state.passed {
+  color: var(--success);
+}
+
+.prs-check-state.pending {
+  color: var(--warning);
+}
+
+.prs-check-state.failed {
+  color: var(--error);
+}
+
+.prs-chevron {
+  font-size: 10px;
+  color: var(--subtle);
+}
+
+/* Collapsible Markdown PR description card (3-line clamp) */
 .thread-prs-desc {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 7px 10px;
+  padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--canvas);
   min-width: 0;
-}
-
-.thread-prs-desc-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text);
 }
 
 .thread-prs-desc-body {
@@ -114,7 +405,7 @@
 }
 
 .thread-prs-desc-body.collapsed {
-  max-height: 2.9em;
+  max-height: 4.35em;
   overflow: hidden;
 }
 
@@ -220,206 +511,164 @@
 }
 
 .thread-prs-desc-toggle:hover {
+  background: transparent;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
-.thread-prs-dl {
-  display: grid;
-  grid-template-columns: 58px minmax(0, 1fr);
-  gap: 4px 10px;
-  margin: 0;
-  font-size: 12px;
-}
-
-.thread-prs-dl dt {
-  color: var(--subtle);
-}
-
-.thread-prs-dl dd {
-  margin: 0;
-  min-width: 0;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.thread-prs-branch {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  font-family: var(--mono);
-  font-size: 11px;
-}
-
-.thread-prs-checks {
+/* Split collapsible Mentions card */
+.prs-mentions-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--canvas);
+  overflow: hidden;
+  min-width: 0;
 }
 
-.thread-prs-checks-head {
+.prs-mentions-top {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px 8px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text);
+  align-items: stretch;
+  min-width: 0;
 }
 
-.thread-prs-checks-summary.passed {
-  color: var(--success);
-  font-weight: 500;
-}
-
-.thread-prs-checks-summary.pending {
-  color: var(--warning);
-  font-weight: 500;
-}
-
-.thread-prs-checks-summary.failed {
-  color: var(--error);
-  font-weight: 500;
-}
-
-.thread-prs-checks-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.thread-prs-check-row {
+.prs-mentions-jump {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 7px 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
+  text-align: left;
 }
 
-.thread-prs-check-name {
+.prs-mentions-jump:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.prs-mentions-blurb {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.thread-prs-check-link {
-  color: var(--unread);
-  text-decoration: none;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.thread-prs-check-link:hover {
-  text-decoration: underline;
-}
-
-.thread-prs-check-dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--subtle);
-}
-
-.thread-prs-check-dot.passed {
-  background: var(--success);
-}
-
-.thread-prs-check-dot.pending {
-  background: var(--warning);
-}
-
-.thread-prs-check-dot.failed {
-  background: var(--error);
-}
-
-.thread-prs-check-state {
-  font-size: 11px;
+  flex: 1;
   color: var(--muted);
+}
+
+.prs-mentions-blurb svg {
   flex: none;
-}
-
-.thread-prs-check-state.passed {
-  color: var(--success);
-}
-
-.thread-prs-check-state.pending {
-  color: var(--warning);
-}
-
-.thread-prs-check-state.failed {
-  color: var(--error);
-}
-
-.thread-prs-mention-box {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 7px 10px;
-  border: 1px solid var(--border);
-  border-left: 2.5px solid var(--unread);
-  border-radius: 6px;
-  background: var(--canvas);
-}
-
-.thread-prs-mention-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 10.5px;
   color: var(--subtle);
 }
 
-.thread-prs-mention-nav {
+.prs-mentions-blurb-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.prs-mentions-jump:hover:not(:disabled) .prs-mentions-blurb,
+.prs-mentions-jump:hover:not(:disabled) .prs-mentions-blurb svg {
+  color: var(--text);
+}
+
+.prs-mentions-meta {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--subtle);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
-.thread-prs-mention-nav button {
-  padding: 0 5px;
-  height: 18px;
-  border-radius: 4px;
-  font-size: 11px;
-  line-height: 1;
-  color: var(--muted);
+.prs-mentions-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 9px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
   background: var(--surface);
-  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
-.thread-prs-mention-nav button:hover:not(:disabled) {
+.prs-mentions-more:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.thread-prs-mention-nav button:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.thread-prs-mention-text {
+.prs-mentions-list {
+  list-style: none;
   margin: 0;
-  font-size: 11.5px;
-  line-height: 1.42;
-  color: var(--muted);
-  overflow-wrap: anywhere;
+  padding: 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
+.prs-mentions-item + .prs-mentions-item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+
+.prs-mentions-item-btn {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 7px 10px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.prs-mentions-item-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.prs-mentions-item-left {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.prs-mentions-item-left svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--subtle);
+}
+
+.prs-mentions-item-btn:hover:not(:disabled) .prs-mentions-item-left svg {
+  color: var(--text);
+}
+
+.prs-mentions-item-age {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--subtle);
+  white-space: nowrap;
+  margin-top: 1px;
+}
+
+/* Actions row (uniform 26px height, padding-box clip on primary) */
 .thread-prs-actions {
   display: flex;
   align-items: center;
@@ -433,12 +682,14 @@
   gap: 5px;
   max-width: 100%;
   min-width: 0;
-  padding: 4px 9px;
-  border-radius: 8px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--canvas);
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
@@ -455,6 +706,11 @@
 .thread-prs-mini:focus-visible,
 .thread-prs-refresh:focus-visible,
 .thread-prs-desc-toggle:focus-visible,
+.thread-prs-other-thread:focus-visible,
+.prs-gate-row-btn:focus-visible,
+.prs-mentions-jump:focus-visible,
+.prs-mentions-more:focus-visible,
+.prs-mentions-item-btn:focus-visible,
 .thread-prs-unavailable-toggle:focus-visible,
 .thread-prs-unavailable-retry:focus-visible {
   outline: 2px solid var(--accent);
@@ -462,13 +718,14 @@
 }
 
 .thread-prs-btn.primary {
-  background: var(--accent);
+  background-color: var(--accent);
+  background-clip: padding-box;
   color: var(--accent-ink);
   border-color: transparent;
 }
 
 .thread-prs-btn.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background-color: var(--accent-hover);
 }
 
 .thread-prs-btn.detach {
@@ -496,6 +753,10 @@
   gap: 8px;
   flex-wrap: wrap;
   flex-shrink: 0;
+}
+
+.thread-prs-toolbar:first-child {
+  padding-top: 12px;
 }
 
 .thread-prs-toolbar-status {
@@ -588,7 +849,7 @@
 .thread-prs-group-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 6px;
   margin: 0 0 2px;
   font-size: 10.5px;
   font-weight: 600;
@@ -597,11 +858,29 @@
   color: var(--subtle);
 }
 
+.thread-prs-group-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+
 .thread-prs-row-wrap {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 6.5px 9px;
+  margin-inline: -9px;
+  padding: 6.5px 8px;
   border: 1px solid transparent;
   border-radius: 8px;
   min-width: 0;
@@ -748,6 +1027,11 @@
 .thread-prs-pill.failed {
   background: var(--error-bg);
   color: var(--error);
+}
+
+.thread-prs-pill.queued {
+  background: color-mix(in srgb, var(--unread) 14%, transparent);
+  color: var(--unread);
 }
 
 .thread-prs-pill.merged {
@@ -913,15 +1197,18 @@
 
 /* Graceful adaptation when the workspace column is narrow. */
 @container thread-prs-pane (max-width: 280px) {
+  .thread-prs-pane {
+    padding: 0 10px 10px;
+  }
   .thread-prs-inspector {
-    padding: 8px;
+    margin: 0 -10px 2px;
+    padding: 10px;
   }
-  .thread-prs-desc {
+  .thread-prs-desc,
+  .prs-gate-row,
+  .prs-gate-row-btn,
+  .prs-mentions-jump {
     padding: 6px 8px;
-  }
-  .thread-prs-dl {
-    grid-template-columns: 1fr;
-    gap: 2px;
   }
   .thread-prs-btn {
     white-space: normal;
@@ -931,7 +1218,8 @@
     margin-left: 0;
   }
   .thread-prs-row-wrap {
-    padding: 5px 6px;
+    margin-inline: -6px;
+    padding: 5px 5px;
   }
   .thread-prs-row-acts {
     display: none;

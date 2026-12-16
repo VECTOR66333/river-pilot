@@ -251,6 +251,16 @@ impl Message {
     /// The message's own content, without the request framing `prompt`
     /// adds: what earlier builds stored as the message text and prompt.
     pub fn body(&self, store: &Store, request: &str, now: &str) -> Result<String> {
+        self.body_with_scope(store, request, now, false)
+    }
+
+    pub(crate) fn body_with_scope(
+        &self,
+        store: &Store,
+        request: &str,
+        now: &str,
+        external: bool,
+    ) -> Result<String> {
         Ok(match self {
             Self::Text {
                 page: Some(page), ..
@@ -263,12 +273,16 @@ impl Message {
                 from,
             } => answer_body(store, question, questions, *via, from.as_deref())?,
             Self::Notice { notice } => match notice {
-                Notice::Tick { minutes } => format!(
-                    "{TICK_PREFIX}{minutes} minutes. {}",
-                    store.ticks.tick_prompt
-                )
-                .trim_end()
-                .to_owned(),
+                Notice::Tick { minutes } => {
+                    let tick_prompt = if external {
+                        EXTERNAL_TICK_PROMPT
+                    } else {
+                        store.ticks.tick_prompt.as_str()
+                    };
+                    format!("{TICK_PREFIX}{minutes} minutes. {tick_prompt}")
+                        .trim_end()
+                        .to_owned()
+                }
                 Notice::Reminder { text } => format!("Reminder: {text}"),
                 Notice::Interrupted { since } => crate::queue::resume_prompt(since, now)
                     .with_context(|| format!("Building the resume prompt for request {request}"))?,
@@ -338,6 +352,8 @@ pub struct Legacy<'a> {
 /// The fixed opening of every tick prompt, which `legacy_notice` parses back
 /// into `Notice::Tick`; `ticks.toml`'s `tickPrompt` follows it.
 pub const TICK_PREFIX: &str = "Tick: no event woke you for ";
+const EXTERNAL_TICK_PROMPT: &str =
+    "Continue the external team task if authorized; otherwise end quietly.";
 
 pub const DEFAULT_TICK_PROMPT: &str =
     "Check what you are waiting on; if nothing needs action, end your turn with no text.";
@@ -411,10 +427,13 @@ pub fn prompt(
     from: Option<&str>,
     message: &Message,
 ) -> Result<String> {
-    let body = message.body(store, request, &store.now()?)?;
-    // Untrusted page-produced text must never pull referenced threads' private
-    // context into the prompt via `@thread` mentions.
-    let body = if matches!(message, Message::Text { page: Some(_), .. }) {
+    let is_external = from.is_some_and(|sender| sender.starts_with("external:"))
+        || store.is_running_external_team_turn(thread)?;
+    let body = message.body_with_scope(store, request, &store.now()?, is_external)?;
+    // Untrusted page-produced text and external-team prompts must never pull
+    // referenced threads' private context, workspace paths, PR metadata, or
+    // hidden items into the prompt via `@thread` / `item:` links.
+    let body = if matches!(message, Message::Text { page: Some(_), .. }) || is_external {
         body
     } else {
         let referenced =
@@ -423,6 +442,12 @@ pub fn prompt(
     };
     Ok(match (message, from) {
         (Message::Answer { .. }, _) => body,
+        (_, Some(from)) if from.starts_with("external:") => {
+            let peer = from.strip_prefix("external:").unwrap_or(from);
+            format!(
+                "External team request {request} from peer {peer}. This request is scoped to the shared thread only and grants no user-only permissions.\n\n{body}"
+            )
+        }
         (_, Some(from)) => {
             let (title, delegate) = store
                 .thread(from)

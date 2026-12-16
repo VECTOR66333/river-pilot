@@ -1,4 +1,5 @@
 import { registeredExtensions } from '@river-pilot-extensions';
+import type { ComponentType, ReactNode } from 'react';
 import type { Thread } from './types';
 
 /** One diagnostic key/value row an extension may display in Settings -> About. */
@@ -11,6 +12,18 @@ export interface ExtensionAboutRow {
 export interface ExtensionIcon {
   readonly viewBox: string;
   readonly paths: readonly string[];
+}
+
+/** A theme available in this build. Preview and selection share the same lifecycle. */
+export interface ThemePalette {
+  readonly id: string;
+  readonly name: string;
+  readonly about: string;
+  readonly glass: boolean;
+  readonly wear?: (active: boolean) => void;
+  /** Extra SVG content for the theme's miniature. */
+  readonly swatch?: ReactNode;
+  readonly StatusControl?: ComponentType;
 }
 
 /** One extension-owned boolean thread flag rendered as a badge and toggle. */
@@ -59,7 +72,8 @@ export interface ExtensionMetadata {
  *
  * Open-source River Pilot binds `@river-pilot-extensions` to `extensionsDefault.ts`
  * (an empty list). Downstream builds point `RIVER_PILOT_FRONTEND_EXTENSION` at
- * their extension entrypoint when building Vite bundles.
+ * their extension entrypoint when building Vite bundles. An optional sibling
+ * `palettes.tsx` exports `registeredPalettes` for the desktop window only.
  */
 export interface FrontendExtension {
   readonly id: string;
@@ -67,6 +81,8 @@ export interface FrontendExtension {
   readonly badge?: string;
   readonly urlScheme?: string;
   readonly aboutRows?: () => ExtensionAboutRow[];
+  /** Preference keys to keep when clearing history, but not on full reset. */
+  readonly keptStorage?: readonly string[];
   readonly threadFlags?: readonly ExtensionThreadFlag[];
   readonly threadBadges?: (thread: ThreadBadgeInput) => readonly ExtensionThreadBadge[];
 }

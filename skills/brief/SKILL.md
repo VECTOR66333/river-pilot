@@ -19,7 +19,8 @@ plan, it needs no approval and starts no work.
 Each report of a recurring series is its own brief, with the date or time in
 its title, so earlier reports stay readable. When the user asks to correct or
 extend an existing brief, read it with `read_brief` and revise it with
-`update_brief`; do not write a copy. `read_brief` without an id lists every
+`update_brief` (prefer `edits` for targeted changes, or `text` for a full
+rewrite); do not write a copy. `read_brief` without an id lists every
 brief, so check for one on the same subject before writing a new one.
 
 ## Rich HTML briefs (when enabled)
@@ -58,7 +59,8 @@ self-contained HTML document instead of Markdown:
 - `create_brief` and `update_brief` automatically store the full HTML in `html`
   and derive a Markdown fallback in `text` for older readers and exports. When
   revising an HTML brief, inspect its `html` field from `read_brief` and pass
-  the updated HTML in `text`.
+  targeted replacements in `edits` (or the full updated HTML in `text` for a
+  complete rewrite).
 
 ### Interactive state and inline decision cards
 

@@ -13828,7 +13828,7 @@ button.attachment-file:hover .attachment-file-footer {
   margin: 0 0 6px;
   color: var(--muted);
 }
-/* The pictures a run of work made, under it while it is folded (TurnImages). */
+/* The videos a run of work made, under it while it is folded (TurnImages). */
 .turn-images {
   --attachment-height: calc(96 * var(--chat-unit, 1px));
   margin: 4px 0 10px;

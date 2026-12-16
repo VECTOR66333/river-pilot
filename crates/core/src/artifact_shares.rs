@@ -1376,6 +1376,7 @@ pub fn is_flags_blocked_for_sharing(flags: &BTreeSet<String>) -> bool {
         return false;
     }
     flags.contains("private")
+        || crate::team_sharing::is_local_only_flags(flags)
         || crate::modules::allow_restricted_flags(flags).is_err()
         || crate::modules::require_recognized_flags(flags).is_err()
 }

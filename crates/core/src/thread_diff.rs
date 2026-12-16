@@ -124,7 +124,12 @@ pub async fn of_thread(core: &Core, id: &str) -> Result<Value> {
         Owner::Here | Owner::Unknown if thread.remote.is_some() => ThreadDiff::Unavailable {
             reason: Unavailable::NoWorkspace,
         },
-        Owner::Here | Owner::Unknown => read(&thread.cwd).await?,
+        Owner::Here | Owner::Unknown => {
+            let check =
+                crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store)
+                    .await;
+            read_in_mode(&Operation::new(), &thread.cwd, Some((&check, Some(id)))).await?
+        }
     };
     Ok(json!(diff))
 }
@@ -138,14 +143,32 @@ pub async fn read(cwd: &str) -> Result<ThreadDiff> {
 
 /// `read`, its git commands run in `operation`.
 pub(crate) async fn read_in(operation: &Operation, cwd: &str) -> Result<ThreadDiff> {
+    read_in_mode(operation, cwd, None).await
+}
+
+pub(crate) async fn read_in_mode(
+    operation: &Operation,
+    cwd: &str,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
+) -> Result<ThreadDiff> {
     if !Path::new(cwd).is_dir() {
         return Ok(ThreadDiff::Unavailable {
             reason: Unavailable::NoWorkspace,
         });
     }
-    if git(operation, cwd, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .is_err()
+    let probe_helpers = if check.is_some_and(|(policy, _)| policy.may_require_sandbox()) {
+        crate::git::DisabledGitHelpers::baseline_envs()
+    } else {
+        crate::git::DisabledGitHelpers::default()
+    };
+    if git_with_helpers(
+        operation,
+        cwd,
+        &probe_helpers,
+        &["rev-parse", "--is-inside-work-tree"],
+    )
+    .await
+    .is_err()
     {
         return Ok(ThreadDiff::Unavailable {
             reason: Unavailable::NotARepository,
@@ -153,29 +176,60 @@ pub(crate) async fn read_in(operation: &Operation, cwd: &str) -> Result<ThreadDi
     }
     // Git names changed files from the repository's root, so every command runs there:
     // from a subdirectory those names would match nothing as pathspecs.
-    let root = git(operation, cwd, &["rev-parse", "--show-toplevel"]).await?;
-    let cwd = root.trim_end_matches(['\r', '\n']);
-    let base = base(operation, cwd).await;
-    let listed = git(
+    let root = git_with_helpers(
         operation,
         cwd,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--raw",
-            "--numstat",
-            "-z",
-            "-M",
-            "--no-ext-diff",
-            &base.oid,
-            "--",
-        ],
+        &probe_helpers,
+        &["rev-parse", "--show-toplevel"],
     )
     .await?;
-    let others = git(
+    let cwd = root.trim_end_matches(['\r', '\n']);
+    let common_dir = git_with_helpers(
         operation,
         cwd,
+        &probe_helpers,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    .ok()
+    .map(|raw| raw.trim_end_matches(['\r', '\n']).to_owned());
+    let sandboxed = match check {
+        Some((policy, tid)) => policy.matches_async(tid, cwd, common_dir.as_deref()).await,
+        None => false,
+    };
+    let helpers = if sandboxed {
+        crate::git::disabled_helpers(operation, cwd).await?
+    } else {
+        crate::git::DisabledGitHelpers::default()
+    };
+    let base = base(operation, cwd, &helpers).await;
+    let mut list_args = vec![
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--raw",
+        "--numstat",
+        "-z",
+        "-M",
+        "--no-ext-diff",
+    ];
+    if sandboxed {
+        // `--ignore-submodules=dirty` skips inspecting submodule worktrees
+        // (preventing submodule clean filters / fsmonitor) while preserving
+        // committed gitlink pointer updates, and `--submodule=short` overrides
+        // `diff.submodule=diff` so recursive submodule textconv never runs.
+        list_args.extend_from_slice(&[
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            "--submodule=short",
+        ]);
+    }
+    list_args.extend_from_slice(&[&base.oid, "--"]);
+    let listed = git_with_helpers(operation, cwd, &helpers, &list_args).await?;
+    let others = git_with_helpers(
+        operation,
+        cwd,
+        &helpers,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
     .await?;
@@ -212,7 +266,7 @@ pub(crate) async fn read_in(operation: &Operation, cwd: &str) -> Result<ThreadDi
         })
         .collect();
     let mut files = files;
-    oversized(operation, cwd, &base.oid, &mut files).await?;
+    oversized(operation, cwd, &helpers, &base.oid, &mut files).await?;
     let wanted: Vec<&str> = files
         .iter()
         .filter(|file| file.content == Content::Text && file.hunks.is_empty())
@@ -231,14 +285,22 @@ pub(crate) async fn read_in(operation: &Operation, cwd: &str) -> Result<ThreadDi
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "-M",
-            &base.oid,
-            "--",
         ];
+        if sandboxed {
+            args.extend_from_slice(&[
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "--submodule=short",
+            ]);
+        }
+        args.extend_from_slice(&[&base.oid, "--"]);
         args.extend(wanted);
         // The patch is read only as far as the diff sends text, plus room for
         // headers: past that every file is too large anyway, and a minified or
         // single-line file can make the patch far longer than its line counts.
-        let (patch, cut) = git_capped(operation, cwd, &args, TOTAL_BYTES + PATCH_SLACK).await?;
+        let (patch, cut) =
+            git_capped_with_helpers(operation, cwd, &helpers, &args, TOTAL_BYTES + PATCH_SLACK)
+                .await?;
         let read = fill(&mut files, &patch);
         // A cut patch ends inside the last file it reached and never reaches
         // the ones after it: none of those is complete, so none sends text.
@@ -277,10 +339,11 @@ pub(crate) async fn read_in(operation: &Operation, cwd: &str) -> Result<ThreadDi
 
 /// Where the checkout's branch left the default branch of `origin`, by the
 /// refs already here (nothing is fetched). Without one, the last commit.
-async fn base(operation: &Operation, cwd: &str) -> Base {
-    if let Ok(default) = git(
+async fn base(operation: &Operation, cwd: &str, helpers: &crate::git::DisabledGitHelpers) -> Base {
+    if let Ok(default) = git_with_helpers(
         operation,
         cwd,
+        helpers,
         &[
             "symbolic-ref",
             "--quiet",
@@ -291,17 +354,20 @@ async fn base(operation: &Operation, cwd: &str) -> Base {
     .await
     {
         let default = default.trim();
-        if let Ok(oid) = git(operation, cwd, &["merge-base", "HEAD", default]).await {
+        if let Ok(oid) =
+            git_with_helpers(operation, cwd, helpers, &["merge-base", "HEAD", default]).await
+        {
             return Base {
                 name: Some(default.trim_start_matches("origin/").to_owned()),
                 oid: oid.trim().to_owned(),
             };
         }
     }
-    let oid = match git(operation, cwd, &["rev-parse", "--verify", "HEAD"]).await {
-        Ok(oid) => oid.trim().to_owned(),
-        Err(_) => EMPTY_TREE.to_owned(),
-    };
+    let oid =
+        match git_with_helpers(operation, cwd, helpers, &["rev-parse", "--verify", "HEAD"]).await {
+            Ok(oid) => oid.trim().to_owned(),
+            Err(_) => EMPTY_TREE.to_owned(),
+        };
     Base { name: None, oid }
 }
 
@@ -440,6 +506,7 @@ fn untracked(root: &Path, path: &str, over_budget: bool) -> Option<FileDiff> {
 async fn oversized(
     operation: &Operation,
     cwd: &str,
+    helpers: &crate::git::DisabledGitHelpers,
     base: &str,
     files: &mut [FileDiff],
 ) -> Result<()> {
@@ -472,7 +539,7 @@ async fn oversized(
         "--",
     ];
     args.extend(old_paths);
-    let listed = git(operation, cwd, &args).await?;
+    let listed = git_with_helpers(operation, cwd, helpers, &args).await?;
     // Each entry is `<mode> <type> <oid> <size>\t<path>`.
     let old_sizes: HashMap<String, u64> = listed
         .split('\0')
@@ -618,9 +685,21 @@ fn quoted(prefix: &str, path: &str) -> String {
 /// `git` with its output read up to `max` bytes; past that git is stopped and
 /// what was read so far is returned, with whether it was cut, so a huge patch
 /// never sits in memory.
+#[cfg(test)]
 pub(crate) async fn git_capped(
     operation: &Operation,
     cwd: &str,
+    args: &[&str],
+    max: usize,
+) -> Result<(String, bool)> {
+    let helpers = crate::git::DisabledGitHelpers::default();
+    git_capped_with_helpers(operation, cwd, &helpers, args, max).await
+}
+
+async fn git_capped_with_helpers(
+    operation: &Operation,
+    cwd: &str,
+    helpers: &crate::git::DisabledGitHelpers,
     args: &[&str],
     max: usize,
 ) -> Result<(String, bool)> {
@@ -628,13 +707,18 @@ pub(crate) async fn git_capped(
     // The configuration is read before git starts, once for the operation:
     // what its words are checked against if it fails
     // (`crate::credentials::Operation`).
-    let mut full_args = Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + args.len());
+    let extra = helpers.arg_refs();
+    let envs = helpers.env_refs();
+    let mut full_args =
+        Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + extra.len() + args.len());
     full_args.extend_from_slice(crate::git::SAFE_INSPECT_ARGS);
+    full_args.extend_from_slice(&extra);
     full_args.extend_from_slice(args);
-    let before = operation.before("git", &full_args, cwd, &[]).await;
+    let before = operation.before("git", &full_args, cwd, &envs).await;
     let mut command = river_pilot_harness::environment::grouped("git").await?;
     command
         .args(&full_args)
+        .envs(envs.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -687,21 +771,31 @@ pub(crate) async fn git_capped(
             crate::credentials::scrub(&args.join(" ")),
             // Git's words can quote a remote's credentials.
             before
-                .stderr("git", cwd, &String::from_utf8_lossy(&output.stderr), &[])
+                .stderr("git", cwd, &String::from_utf8_lossy(&output.stderr), &envs)
                 .await
         );
     }
     Ok((String::from_utf8_lossy(&out).into_owned(), cut))
 }
 
-async fn git(operation: &Operation, cwd: &str, args: &[&str]) -> Result<String> {
-    let mut full_args = Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + args.len());
+async fn git_with_helpers(
+    operation: &Operation,
+    cwd: &str,
+    helpers: &crate::git::DisabledGitHelpers,
+    args: &[&str],
+) -> Result<String> {
+    let extra = helpers.arg_refs();
+    let envs = helpers.env_refs();
+    let mut full_args =
+        Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + extra.len() + args.len());
     full_args.extend_from_slice(crate::git::SAFE_INSPECT_ARGS);
+    full_args.extend_from_slice(&extra);
     full_args.extend_from_slice(args);
-    let before = operation.before("git", &full_args, cwd, &[]).await;
+    let before = operation.before("git", &full_args, cwd, &envs).await;
     let mut command = river_pilot_harness::environment::grouped("git").await?;
     command
         .args(&full_args)
+        .envs(envs.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -722,7 +816,7 @@ async fn git(operation: &Operation, cwd: &str, args: &[&str]) -> Result<String> 
             crate::credentials::scrub(&args.join(" ")),
             // Git's words can quote a remote's credentials.
             before
-                .stderr("git", cwd, &String::from_utf8_lossy(&output.stderr), &[])
+                .stderr("git", cwd, &String::from_utf8_lossy(&output.stderr), &envs)
                 .await
         );
     }

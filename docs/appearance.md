@@ -6,7 +6,7 @@ threads.
 ## Themes
 
 **Settings → Appearance → Theme** chooses a palette: Mac (the default), River Pilot,
-Sakura, Clearwater, Genesis, or zoomer mode 🚀. Setup offers the same choice, under the working folder
+Sakura, Clearwater, or Genesis. Setup offers the same choice, under the working folder
 it asks for. Each theme is shown as the window in miniature, drawn in that
 theme's colours and the current mode. Pointing at a theme shows it on the
 whole window; clicking keeps it. Every theme has a light and a dark:
@@ -14,7 +14,7 @@ whole window; clicking keeps it. Every theme has a light and a dark:
 in the window's local storage), like the mode. [Your own theme](#your-own-theme)
 adds to the list from a file.
 
-Mac and Sakura are drawn on glass; River Pilot, Clearwater, Genesis and zoomer mode 🚀 are solid
+Mac and Sakura are drawn on glass; River Pilot, Clearwater and Genesis are solid
 (`glass` in `palettes`, `apps/desktop/src/colorTheme.ts`, sets `data-glass`). On glass,
 menus, popovers, tooltips and dialogs are translucent and blur what is under
 them. On macOS the title bar, the thread list and the status bar also show the
@@ -159,26 +159,7 @@ A theme is values for the colour variables in `apps/desktop/src/style.css` and l
 (`apps/desktop/src/themes.css`): surfaces, text, the accent, the edge of a control, the
 state colours, and where a theme needs them, code colours. The glass,
 Sakura's blossoms and Clearwater's lines and warps are the only
-rules in the file that are not values; Genesis's are in `sortie.css` and zoomer mode 🚀's
-are in `zoomer.css` (with its lazy-loaded runtime in `apps/desktop/src/zoomer/`).
-
-zoomer mode 🚀 (`zoomer` in the code and in what it saves) layers an AI-slop neon
-chrome (animated violet-magenta-cyan gradients, shimmer sweeps, frosted message
-cards over a live 3D Outrun/vaporwave moving backdrop canvas, and an optional
-marquee hype ticker), a live Dopamine XP/level/combo/attention HUD with confetti,
-rising reaction streams, micro screen-shake, and achievement banners, a full
-procedural WebAudio soundscape (4 background beat beds — Phonk, Hyperpop,
-Subway, ASMR — mechanical keyboard typing thocks, and a 10-pad brainrot
-soundboard with volume control and a status-bar mute speaker beside the pin),
-and 6X Peripheral Arcade Surround plus a Split-Screen Stimulation Dock. The dock
-provides both one-click side-browser presets (Subway Surfers, Minecraft Parkour,
-Kinetic Sand & Slime, and a custom URL input that opens in River Pilot's side
-browser tab on macOS) and built-in offline HTML5 Canvas games (Subway Surfers +
-kinetic-slime karaoke, Minecraft Parkour, Neon Snake, Neon Frogger, Geometry
-Surfer, GTA Mega-Ramp, bouncing DVD, and a Pop-It fidget grid). Everything is
-lazy-loaded and strictly guarded to activate only while `zoomer` is worn; a
-title-bar strip switches between `MAX BRAINROT` and `MILD SLOP`
-(`river-pilot-zoomer-version`), and motion halts under Reduce Motion.
+rules in the file that are not values; Genesis's are in `sortie.css`.
 `apps/desktop/tests/theme-contrast.test.ts` measures every text pair the window draws in
 each theme and mode at 4.5:1, and the edge of a control at 3:1. Each block
 names `.theme-swatch` beside the root, which is how a miniature wears its own

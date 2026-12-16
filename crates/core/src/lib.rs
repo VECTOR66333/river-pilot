@@ -387,6 +387,7 @@ pub mod style;
 pub mod sync;
 #[cfg(test)]
 mod sync_tests;
+pub mod team_sharing;
 #[cfg(test)]
 mod test_process;
 pub mod thread_diff;

@@ -408,7 +408,7 @@ pub const DEFINITIONS: &[Definition] = &[
     Definition {
         name: "update_brief",
         operation: "update_brief",
-        description: "Revise a brief this thread owns. Read it first and supply its current revision. Omitted fields remain unchanged; text replaces the whole body.",
+        description: "Revise a brief this thread owns. Read it first and supply its current revision. Omitted fields remain unchanged; pass edits for ordered exact string replacements (atomic; each old_string must match once unless replace_all is true) or text to replace the whole body, not both.",
         class: Class::Record,
         schema: schema::<crate::briefs::UpdateBrief>,
     },
@@ -737,7 +737,7 @@ pub const RICH_HTML_BRIEFS_INSTRUCTIONS: &str = "Rich HTML briefs are enabled: a
 pub const RICH_HTML_CREATE_BRIEF_DESCRIPTION: &str = "Write a brief: a self-contained HTML document (starting with <!DOCTYPE html>) the user keeps and rereads, such as a write-up of research or one report of a recurring series. Use inline <style>, inline <svg> diagrams, KPI summary cards, structured tables, <details> sections, and :root / :root[data-theme=\"dark\"] CSS custom properties; include no external scripts, stylesheets, web fonts, or remote image URLs. It renders inline in the Briefs pane (with an automatic Markdown fallback for older readers). To revise a brief, use update_brief rather than writing a copy.";
 
 /// Description for `update_brief` when `Config::briefs.rich_html` is on.
-pub const RICH_HTML_UPDATE_BRIEF_DESCRIPTION: &str = "Revise a brief this thread owns. Read it first with read_brief (HTML briefs store their full HTML in `html` and a Markdown fallback in `text`) and supply its current revision. Omitted fields remain unchanged; text replaces the whole body (pass self-contained HTML or Markdown).";
+pub const RICH_HTML_UPDATE_BRIEF_DESCRIPTION: &str = "Revise a brief this thread owns. Read it first with read_brief (HTML briefs store their full HTML in `html` and a Markdown fallback in `text`) and supply its current revision. Omitted fields remain unchanged; pass edits for ordered exact string replacements against the body (`html` for HTML briefs, otherwise `text`; atomic, each old_string must match once unless replace_all is true) or text to replace the whole body (pass self-contained HTML or Markdown), not both.";
 
 /// Updates `create_brief` and `update_brief` tool descriptions in `specs` when
 /// `Config::briefs.rich_html` is enabled.

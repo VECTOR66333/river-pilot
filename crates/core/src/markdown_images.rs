@@ -76,11 +76,69 @@ pub(crate) fn notify_markdown_texts(input: &Value) -> Vec<String> {
 /// parsing, and ignoring remote URLs (`http:`, `https:`, `data:`, and other
 /// non-file URI schemes).
 pub fn extract_local_image_refs(markdown: &str) -> Vec<String> {
-    if !has_candidate(markdown) {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    visit_local_image_refs(markdown, |local, _| {
+        if seen.insert(local.clone()) {
+            out.push(local);
+        }
+        out.len() < MAX_CAPTURED_PER_CALL
+    });
+    out
+}
+
+/// Extracts distinct local image references newly introduced or edited in
+/// `after` relative to `before` whose destination byte span overlaps at least
+/// one non-empty written edit span in `touched` (which must be sorted,
+/// disjoint, and non-empty). Unchanged, untouched, or boundary-deleted
+/// peer-supplied image references are never returned.
+pub(crate) fn extract_touched_local_image_refs(
+    before: &str,
+    after: &str,
+    touched: &[std::ops::Range<usize>],
+) -> Vec<String> {
+    if !has_candidate(after) || touched.is_empty() {
+        return Vec::new();
+    }
+    let mut before_refs = HashSet::new();
+    visit_local_image_refs(before, |local, _| {
+        before_refs.insert(local);
+        true
+    });
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    visit_local_image_refs(after, |local, dest_span| {
+        if !before_refs.contains(&local)
+            && dest_span.is_some_and(|dest| any_range_overlaps(touched, &dest))
+            && seen.insert(local.clone())
+        {
+            out.push(local);
+        }
+        out.len() < MAX_CAPTURED_PER_CALL
+    });
+    out
+}
+
+fn any_range_overlaps(
+    sorted_disjoint: &[std::ops::Range<usize>],
+    dest: &std::ops::Range<usize>,
+) -> bool {
+    if dest.start >= dest.end {
+        return false;
+    }
+    let idx = sorted_disjoint.partition_point(|edit| edit.end <= dest.start);
+    sorted_disjoint
+        .get(idx)
+        .is_some_and(|edit| edit.start < edit.end && edit.start < dest.end)
+}
+
+fn visit_local_image_refs(
+    markdown: &str,
+    mut on_ref: impl FnMut(String, Option<std::ops::Range<usize>>) -> bool,
+) {
+    if !has_candidate(markdown) {
+        return;
+    }
     let mut parser = Parser::new(markdown).into_offset_iter();
     while let Some((event, range)) = parser.next() {
         if let Event::Start(Tag::Image {
@@ -94,11 +152,15 @@ pub fn extract_local_image_refs(markdown: &str) -> Vec<String> {
             // with the desktop's `remarkWindowsPaths` plugin so CommonMark backslash
             // unescaping does not strip separators before punctuation while preserving
             // delimiter escapes (`\(`, `\)`, `\<`, `\>`) and reference-style definitions.
-            let restored = match link_type {
+            let extracted = match link_type {
                 LinkType::Inline => markdown
-                    .get(range)
+                    .get(range.clone())
                     .and_then(extract_inline_image_dest)
-                    .and_then(|dest| restore_windows_dest(&dest, dest_url.as_ref())),
+                    .map(|dest| {
+                        let span = (range.start + dest.span.start)..(range.start + dest.span.end);
+                        let restored = restore_windows_dest(&dest, dest_url.as_ref());
+                        (restored, span)
+                    }),
                 LinkType::Reference
                 | LinkType::ReferenceUnknown
                 | LinkType::Collapsed
@@ -110,29 +172,35 @@ pub fn extract_local_image_refs(markdown: &str) -> Vec<String> {
                     let def = refdefs
                         .get(id.as_ref())
                         .or_else(|| refdefs.get(&normalized));
-                    def.and_then(|def| markdown.get(def.span.clone()))
-                        .and_then(extract_definition_dest)
-                        .and_then(|dest| restore_windows_dest(&dest, dest_url.as_ref()))
+                    def.and_then(|def| {
+                        let slice = markdown.get(def.span.clone())?;
+                        let dest = extract_definition_dest(slice)?;
+                        let span =
+                            (def.span.start + dest.span.start)..(def.span.start + dest.span.end);
+                        let restored = restore_windows_dest(&dest, dest_url.as_ref());
+                        Some((restored, span))
+                    })
                 }
                 LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => None,
             };
+            let (restored, dest_span) = match extracted {
+                Some((restored, span)) => (restored, Some(span)),
+                None => (None, None),
+            };
             let candidate = restored.as_deref().unwrap_or(dest_url.as_ref());
             if let Some(local) = normalize_local_image_ref(candidate)
-                && seen.insert(local.clone())
+                && !on_ref(local, dest_span)
             {
-                out.push(local);
-                if out.len() >= MAX_CAPTURED_PER_CALL {
-                    break;
-                }
+                break;
             }
         }
     }
-    out
 }
 
 struct ExtractedDestination<'a> {
     raw: &'a str,
     angled: bool,
+    span: std::ops::Range<usize>,
 }
 
 /// Mirrors `SINGLE_BACKSLASH_WINDOWS_PATH = /^(?:[a-z]:|\.{1,2}|~)\\(?!\\)/i`
@@ -227,6 +295,7 @@ fn extract_destination_at(source: &str, start: usize) -> Option<ExtractedDestina
                 return Some(ExtractedDestination {
                     raw: &source[i + 1..j],
                     angled: true,
+                    span: (i + 1)..j,
                 });
             }
             j += 1;
@@ -261,6 +330,7 @@ fn extract_destination_at(source: &str, start: usize) -> Option<ExtractedDestina
     (j > i).then_some(ExtractedDestination {
         raw: &source[i..j],
         angled: false,
+        span: i..j,
     })
 }
 
@@ -341,6 +411,7 @@ fn normalize_ref_label(label: &str) -> String {
 /// `remarkWindowsPaths.ts:128-140`.
 fn extract_definition_dest(slice: &str) -> Option<ExtractedDestination<'_>> {
     let trimmed = slice.trim_start_matches(' ');
+    let lead = slice.len() - trimmed.len();
     if !trimmed.starts_with('[') {
         return None;
     }
@@ -359,7 +430,11 @@ fn extract_definition_dest(slice: &str) -> Option<ExtractedDestination<'_>> {
     if i >= bytes.len() || bytes.get(i + 1) != Some(&b':') {
         return None;
     }
-    extract_destination_at(trimmed, i + 2)
+    extract_destination_at(trimmed, i + 2).map(|dest| ExtractedDestination {
+        raw: dest.raw,
+        angled: dest.angled,
+        span: (lead + dest.span.start)..(lead + dest.span.end),
+    })
 }
 
 /// Converts a raw Markdown image destination into a local file path (matching
@@ -578,6 +653,22 @@ pub(crate) async fn capture(core: &Core, thread_id: &str, texts: Vec<String>) {
     }
 }
 
+/// Captures pre-extracted local image references for `thread_id` asynchronously
+/// on a blocking worker thread. Best-effort: failures are logged and never abort
+/// message or artifact persistence.
+pub(crate) async fn capture_refs(core: &Core, thread_id: &str, refs: Vec<String>) {
+    if refs.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    let thread_id = thread_id.to_owned();
+    let joined =
+        tokio::task::spawn_blocking(move || capture_refs_blocking(&core, &thread_id, refs)).await;
+    if let Err(error) = joined {
+        warn!(%error, "joining markdown image capture task");
+    }
+}
+
 fn capture_blocking(core: &Core, thread_id: &str, texts: &[String]) {
     if !is_single_normal_component(thread_id) || !texts.iter().any(|text| has_candidate(text)) {
         return;
@@ -597,7 +688,11 @@ fn capture_blocking(core: &Core, thread_id: &str, texts: &[String]) {
             break;
         }
     }
-    if refs.is_empty() {
+    capture_refs_blocking(core, thread_id, refs);
+}
+
+fn capture_refs_blocking(core: &Core, thread_id: &str, refs: Vec<String>) {
+    if !is_single_normal_component(thread_id) || refs.is_empty() {
         return;
     }
 

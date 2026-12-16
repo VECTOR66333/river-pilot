@@ -18,7 +18,7 @@ import { listen } from '@tauri-apps/api/event';
 import { workflow } from './api';
 import { openWebUrl, safeWebUrl } from './openLink';
 import { rowsStore } from './rows';
-import { useWearsSortie } from './sortie/worn';
+import { useWornPalette } from './wornPalette';
 import { DestinationHeader } from './DestinationHeader';
 import { overviewSummary } from './destinations';
 import { NeedsYou } from './NeedsYou';
@@ -334,7 +334,7 @@ export function StatusBoard({
   fail(error: unknown): void;
 }) {
   const board = useRef<HTMLElement>(null);
-  const sortie = useWearsSortie();
+  const sortie = useWornPalette() === 'sortie';
   useThreadTooltips(board, active);
   const pinned = useRef(true);
   const viewport = useRef<HTMLDivElement>(null);

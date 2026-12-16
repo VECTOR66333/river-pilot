@@ -188,6 +188,11 @@ pub trait ExtensionModule: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Pluggable team directory providers contributed by this module.
+    fn team_directories(&self) -> Vec<Arc<dyn crate::team_sharing::TeamDirectory>> {
+        Vec::new()
+    }
+
     /// Optional extra host guidance appended to `RECORD_INSTRUCTIONS`.
     fn host_instructions(&self) -> Option<&'static str> {
         None
@@ -538,6 +543,19 @@ pub(crate) fn share_providers() -> Vec<Arc<dyn crate::artifact_shares::ShareProv
     out
 }
 
+pub(crate) fn team_directories() -> Vec<Arc<dyn crate::team_sharing::TeamDirectory>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for module in registered_modules() {
+        for dir in module.team_directories() {
+            if seen.insert(dir.id().to_owned()) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn on_before_store_open(root: &Path) -> Result<()> {
     for module in registered_modules() {
         module.on_before_store_open(root)?;
@@ -570,8 +588,33 @@ pub(crate) fn session_profile(core: &Core, thread: &Thread) -> Option<SessionPro
 }
 
 pub(crate) fn allow_thread_read(store: &Store, caller: &str, target: &str) -> Result<()> {
+    if caller != target && store.is_running_external_team_turn(caller)? {
+        let allowed = store.external_team_readable_threads(caller)?;
+        if !allowed.contains(target) {
+            bail!(
+                "External team turns can only read the shared thread and its eligible subthreads"
+            );
+        }
+    }
     for module in registered_modules() {
         module.allow_thread_read(store, caller, target)?;
+    }
+    if caller != target {
+        let target_thread = store.thread(target)?;
+        if crate::artifact_shares::is_thread_blocked_for_sharing(&target_thread) {
+            let reader = store.thread(caller)?;
+            let scoped = reader.published.is_some()
+                || registered_modules()
+                    .into_iter()
+                    .try_fold(false, |acc, module| {
+                        Ok::<bool, anyhow::Error>(
+                            acc || module.readable_threads(store, caller)?.is_some(),
+                        )
+                    })?;
+            if scoped {
+                bail!("Restricted threads cannot be read externally");
+            }
+        }
     }
     Ok(())
 }
@@ -586,10 +629,29 @@ pub(crate) fn readable_threads(store: &Store, caller: &str) -> Result<Option<Has
             });
         }
     }
+    if store.is_running_external_team_turn(caller)? {
+        let ext_allowed = store.external_team_readable_threads(caller)?;
+        restricted = Some(match restricted {
+            Some(current) => current.intersection(&ext_allowed).cloned().collect(),
+            None => ext_allowed,
+        });
+    }
+    if let Some(allowed) = restricted.as_mut() {
+        allowed.retain(|tid| {
+            tid == caller
+                || store
+                    .thread(tid)
+                    .map(|t| !crate::artifact_shares::is_thread_blocked_for_sharing(&t))
+                    .unwrap_or(false)
+        });
+    }
     Ok(restricted)
 }
 
 pub(crate) fn allow_restricted_flags(flags: &BTreeSet<String>) -> Result<()> {
+    if crate::team_sharing::is_local_only_flags(flags) {
+        bail!("Local-only threads cannot be read externally");
+    }
     for module in registered_modules() {
         module.allow_restricted_flags(flags)?;
     }
@@ -597,6 +659,9 @@ pub(crate) fn allow_restricted_flags(flags: &BTreeSet<String>) -> Result<()> {
 }
 
 pub(crate) fn allow_warp_send(store: &Store, sender: &str, target: &Thread) -> Result<()> {
+    if store.is_running_external_team_turn(sender)? {
+        bail!("External team turns cannot message or delegate to other threads");
+    }
     for module in registered_modules() {
         module.allow_warp_send(store, sender, target)?;
     }
@@ -667,9 +732,10 @@ pub fn supported_thread_flags() -> BTreeSet<String> {
 
 pub fn require_recognized_flags(flags: &BTreeSet<String>) -> Result<()> {
     for flag in flags {
-        let known = registered_modules()
-            .into_iter()
-            .any(|module| module.recognizes_thread_flag(flag));
+        let known = flag == crate::team_sharing::LOCAL_ONLY_FLAG
+            || registered_modules()
+                .into_iter()
+                .any(|module| module.recognizes_thread_flag(flag));
         if !known {
             bail!(
                 "This host does not support thread flag {flag:?} and cannot safely accept or run this thread"
@@ -686,6 +752,15 @@ pub fn validate_thread_flag(
     enabled: bool,
 ) -> Result<()> {
     let mut claimed = false;
+    if flag == crate::team_sharing::LOCAL_ONLY_FLAG {
+        if enabled
+            && let Some(t) = thread
+            && (t.publication.is_some() || t.published.is_some())
+        {
+            bail!("Unpublish the thread before marking it local-only");
+        }
+        claimed = true;
+    }
     for module in registered_modules() {
         if module.validate_thread_flag(core, thread, flag, enabled)? {
             claimed = true;
@@ -699,6 +774,9 @@ pub fn validate_thread_flag(
 
 pub(crate) fn inherited_thread_flags(parent: &Thread) -> BTreeSet<String> {
     let mut inherited = BTreeSet::new();
+    if crate::team_sharing::is_local_only(parent) {
+        inherited.insert(crate::team_sharing::LOCAL_ONLY_FLAG.to_owned());
+    }
     for module in registered_modules() {
         inherited.extend(module.inherited_thread_flags(parent));
     }

@@ -391,7 +391,11 @@ impl Store {
         clear_reminder: bool,
     ) -> Result<QueuedMessage> {
         let message = Message::Notice { notice };
-        let prompt = message.body(self, id, &self.now()?)?;
+        let caller = self
+            .carried_external_team_caller(id)?
+            .unwrap_or(Caller::User);
+        let is_external = matches!(caller, Caller::ExternalTeam { .. });
+        let prompt = message.body_with_scope(self, id, &self.now()?, is_external)?;
         let interrupted_at = match &message {
             Message::Notice {
                 notice: Notice::Interrupted { since },
@@ -403,7 +407,7 @@ impl Store {
             prompt,
             Vec::new(),
             Vec::new(),
-            Caller::User,
+            caller,
             None,
             crate::queue::EnqueueFields {
                 scheduled: true,
@@ -1062,7 +1066,36 @@ pub fn resume_persistent(core: &Core) -> Result<()> {
         let epochs = counts[id];
         if let Some(restart) = &restart {
             let mid_turn = restart.interrupted.iter().any(|thread| &thread.id == id);
-            let text = restart_notice(restart, &persistent, id);
+            let is_external = state
+                .store
+                .lock()
+                .carried_external_team_caller(id)?
+                .is_some();
+            let text = if is_external {
+                // Filter BOTH restricted AND unrelated unshared threads out of
+                // external restart notices using the recipient's exact external
+                // read scope (`external_team_readable_threads`).
+                let store = state.store.lock();
+                let allowed = store.external_team_readable_threads(id)?;
+                let visible_persistent: Vec<Thread> = persistent
+                    .iter()
+                    .filter(|t| allowed.contains(&t.id))
+                    .cloned()
+                    .collect();
+                let filtered_restart = Restart {
+                    at: restart.at.clone(),
+                    down_secs: restart.down_secs,
+                    interrupted: restart
+                        .interrupted
+                        .iter()
+                        .filter(|item| allowed.contains(&item.id))
+                        .cloned()
+                        .collect(),
+                };
+                restart_notice(&filtered_restart, &visible_persistent, id)
+            } else {
+                restart_notice(restart, &persistent, id)
+            };
             let rewritten = {
                 let mut store = state.store.lock();
                 let unread = store.queued(Some(id))?.into_iter().find(|message| {

@@ -828,7 +828,9 @@ pub(crate) fn command_variable(name: &str, value: &str) -> Option<&'static str> 
         return None;
     }
     match name {
-        "GIT_SSH_COMMAND" => (!plain_ssh(value)).then_some("`GIT_SSH_COMMAND`"),
+        "GIT_SSH_COMMAND" => {
+            (!plain_ssh(value) && value.trim() != "false").then_some("`GIT_SSH_COMMAND`")
+        }
         "GIT_SSH" => {
             let base = std::path::Path::new(value)
                 .file_name()

@@ -199,6 +199,13 @@ impl State {
             &install.root,
             crate::memory::ceiling_bytes(config.smallest_context_window()),
         )?);
+        if let Err(error) = crate::team_sharing::reconcile_host_identity(&install.root, &store.host)
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "reconciling team-sharing sidecar host identity"
+            );
+        }
         let replicas = store.replicas.clone();
         Ok(Self {
             host: store.host.clone(),

@@ -155,14 +155,13 @@ it('opens with the search box focused and shows one page until something is type
 
 it('finds the appearance settings by what they change', async () => {
   await search('zoom');
-  // Matches Interface zoom (Text) and the built-in "zoomer mode 🚀" theme (Theme).
-  expect(page('Appearance').textContent).toBe('Appearance2');
+  expect(page('Appearance').textContent).toBe('Appearance1');
   expect(
     container.querySelector('.settings-group[data-group="Text"]:not([data-search-hidden])'),
   ).not.toBeNull();
   expect(
     container.querySelector('.settings-group[data-group="Theme"]:not([data-search-hidden])'),
-  ).not.toBeNull();
+  ).toBeNull();
   await search('dark');
   expect(page('Appearance').textContent).toBe('Appearance1');
   expect(tiles()).toEqual(['Mode']);

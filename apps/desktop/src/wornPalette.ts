@@ -5,9 +5,9 @@ function watch(changed: () => void) {
   observer.observe(document.documentElement, { attributeFilter: ['data-palette'] });
   return () => observer.disconnect();
 }
-const worn = () => document.documentElement.dataset.palette === 'sortie';
+const worn = () => document.documentElement.dataset.palette ?? 'river-pilot';
 
-/** Whether the window wears Sortie now: chosen, or shown while a tile is pointed at. */
-export function useWearsSortie() {
+/** The palette on screen, including a preview that hasn't been saved. */
+export function useWornPalette() {
   return useSyncExternalStore(watch, worn);
 }

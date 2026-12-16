@@ -1,9 +1,11 @@
 import { Effect, EffectState, getCurrentWindow } from '@tauri-apps/api/window';
+import { lazy } from 'react';
+import { registeredPalettes } from '@river-pilot-palettes';
+import type { ThemePalette } from './extensions';
 import { wearSortie } from './sortie/wear';
 import { planBuildColors } from './themeContrast';
 import { THEME_VARIABLES } from './userTheme';
 import { forgetUserTheme, keepUserTheme, onUserThemes, userTheme } from './userThemes';
-import { wearZoomer } from './zoomer/wear';
 
 /**
  * The theme setting. A theme is a palette: values for the colour variables in
@@ -11,7 +13,7 @@ import { wearZoomer } from './zoomer/wear';
  * "theme" (`data-theme`, `river-pilot-theme`, `AppliedThemeMode`) mean the mode, light or
  * dark; the palette is what Settings calls Theme.
  */
-export const palettes = [
+const available = [
   {
     id: 'mac',
     name: 'Mac',
@@ -36,17 +38,14 @@ export const palettes = [
     name: 'Genesis',
     about: 'A launch console: amber, violet and signal green on black, ruled and squared. Solid.',
     glass: false,
+    wear: wearSortie,
+    StatusControl: lazy(() => import('./sortie/SoundToggle')),
   },
-  {
-    id: 'zoomer',
-    name: 'zoomer mode 🚀',
-    about:
-      'Peak AI slop: neon gradients, dopamine XP/combo HUD, brainrot SFX, and Subway Surfers stimulation. Solid.',
-    glass: false,
-  },
-] as const;
+  ...registeredPalettes,
+] as const satisfies readonly ThemePalette[];
 
-export type Palette = (typeof palettes)[number]['id'];
+export type Palette = (typeof available)[number]['id'];
+export const palettes: readonly (ThemePalette & { id: Palette })[] = available;
 
 /** A theme from the user's themes folder, by its file name. */
 export type UserPalette = `user:${string}`;
@@ -124,8 +123,7 @@ export function applyPalette(palette: ThemeChoice) {
   else delete root.dataset.glass;
   worn = palette;
   wearColors(palette);
-  wearSortie(palette === 'sortie');
-  wearZoomer(palette === 'zoomer');
+  for (const theme of palettes) theme.wear?.(theme.id === palette);
   if (own && !watching) {
     watching = true;
     // The colours set on the root are one mode's, so the other mode needs its own.

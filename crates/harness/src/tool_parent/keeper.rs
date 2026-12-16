@@ -132,10 +132,42 @@ fn log_reports(read: OwnedFd) {
     }
 }
 
+/// Refuses external-team execution (`Err(126)`) when mandatory Linux
+/// subreaper setup fails; normal owner commands remain best-effort.
+fn require_subreaper_if_external(external: bool, result: Result<(), Errno>) -> Result<(), i32> {
+    if let Err(err) = result
+        && external
+    {
+        eprintln!(
+            "river-pilot: refusing external command because PR_SET_CHILD_SUBREAPER failed: {err}"
+        );
+        return Err(126);
+    }
+    Ok(())
+}
+
+/// External-team commands must NEVER fall back to `without_keeper`, because
+/// `without_keeper` skips both the subreaper ancestor and Landlock confinement.
+fn refuse_without_keeper_if_external(external: bool, reason: &str) -> Option<i32> {
+    if external {
+        eprintln!("river-pilot: refusing external command because keeper setup failed: {reason}");
+        Some(126)
+    } else {
+        None
+    }
+}
+
 /// The tool parent, with a keeper: starts the keeper, which starts
 /// `command` as its own child, and leaves as the command does. `reports` is
 /// the descriptor the keeper reports on, as the tool parent got it.
 pub(super) fn run(command: std::process::Command, reports: Option<RawFd>) -> i32 {
+    let external = std::env::var_os(crate::external_isolation::EXTERNAL_TURN_ENV).is_some();
+    if external && crate::external_isolation::proc_hides_processes() {
+        eprintln!(
+            "river-pilot: refusing external command because /proc hidepid hides non-dumpable keeper"
+        );
+        return 126;
+    }
     let reports = reports.filter(|fd| is_pipe(*fd));
     if let Some(fd) = reports {
         // Neither the command nor anything it starts gets it.
@@ -144,8 +176,15 @@ pub(super) fn run(command: std::process::Command, reports: Option<RawFd>) -> i32
     }
     // Should the keeper go before the command, the command becomes this
     // process's child, its status this process's to read.
-    let _ = nix::sys::prctl::set_child_subreaper(true);
+    if let Err(code) =
+        require_subreaper_if_external(external, nix::sys::prctl::set_child_subreaper(true))
+    {
+        return code;
+    }
     let Some((from_keeper, to_parent)) = pipe() else {
+        if let Some(code) = refuse_without_keeper_if_external(external, "pipe creation failed") {
+            return code;
+        }
         return without_keeper(command, reports);
     };
     // Every signal is blocked across the fork: the keeper reads the ones
@@ -163,7 +202,7 @@ pub(super) fn run(command: std::process::Command, reports: Option<RawFd>) -> i32
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
             drop(from_keeper);
-            keep(command, to_parent, reports, group)
+            keep(command, to_parent, reports, group, external)
         }
         Ok(ForkResult::Parent { child }) => {
             let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&before), None);
@@ -176,6 +215,9 @@ pub(super) fn run(command: std::process::Command, reports: Option<RawFd>) -> i32
         }
         Err(_) => {
             let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&before), None);
+            if let Some(code) = refuse_without_keeper_if_external(external, "fork failed") {
+                return code;
+            }
             without_keeper(command, reports)
         }
     }
@@ -284,8 +326,25 @@ fn keep(
     to_parent: OwnedFd,
     reports: Option<RawFd>,
     group: Pid,
+    external: bool,
 ) -> ! {
-    let _ = nix::sys::prctl::set_child_subreaper(true);
+    if let Err(code) =
+        require_subreaper_if_external(external, nix::sys::prctl::set_child_subreaper(true))
+    {
+        send(&to_parent, -code);
+        leave();
+    }
+    if external {
+        // Prevent external descendants from inspecting or tampering with `keeper`
+        // via ptrace, process_vm_writev, or `/proc/<keeper>/mem` (while leaving
+        // `/proc/<keeper>/stat` readable for session-based peer checks).
+        // SAFETY: prctl(PR_SET_DUMPABLE, 0) takes only integer arguments.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            eprintln!("river-pilot: refusing external command because PR_SET_DUMPABLE failed");
+            send(&to_parent, -126);
+            leave();
+        }
+    }
     // Out of the command's process group, which the process that runs tools
     // kills once the command is done: the keeper outlives that.
     let _ = setpgid(Pid::from_raw(0), Pid::from_raw(0));
@@ -369,6 +428,15 @@ fn start(mut command: std::process::Command, to_parent: &OwnedFd, group: Pid) ->
                 // SAFETY: _exit(2) ends the process without running anything
                 // else of the keeper's.
                 unsafe { libc::_exit(1) }
+            }
+            if std::env::var_os(crate::external_isolation::EXTERNAL_TURN_ENV).is_some()
+                && let Err(errno) = crate::external_isolation::restrict_external_linux_child()
+            {
+                eprintln!(
+                    "river-pilot: refusing external command without Linux kernel isolation (errno {errno})"
+                );
+                // SAFETY: _exit(2) ends the child without touching parent/keeper state.
+                unsafe { libc::_exit(126) }
             }
             let error = command.exec();
             let status = not_started(command.get_program(), &error);
@@ -572,5 +640,20 @@ mod tests {
             assert_eq!(decode(pid, sent), status);
         }
         assert_eq!(encode(WaitStatus::StillAlive), None);
+    }
+
+    #[test]
+    fn external_commands_refuse_when_subreaper_or_keeper_setup_fails() {
+        assert_eq!(
+            require_subreaper_if_external(true, Err(Errno::EPERM)),
+            Err(126)
+        );
+        assert_eq!(require_subreaper_if_external(true, Ok(())), Ok(()));
+        assert_eq!(
+            require_subreaper_if_external(false, Err(Errno::EPERM)),
+            Ok(())
+        );
+        assert_eq!(refuse_without_keeper_if_external(true, "pipe"), Some(126));
+        assert_eq!(refuse_without_keeper_if_external(false, "pipe"), None);
     }
 }

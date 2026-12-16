@@ -84,7 +84,8 @@ public enum MarkdownParser {
             case is SoftBreak: return " "
             case is LineBreak: return "\n"
             case let image as Image: return image.plainText.isEmpty ? (image.source ?? "image") : image.plainText
-            default: return child.format()
+            // Apart from its parent, or it brings a list's indent or a quote's mark along.
+            default: return child.detachedFromParent.format()
             }
         }.joined()
     }

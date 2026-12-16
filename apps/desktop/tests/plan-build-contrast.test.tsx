@@ -14,6 +14,7 @@ import {
 } from '../src/themeContrast';
 import { RIVER_PILOT_VALUES } from '../src/userTheme';
 import { refreshUserThemes } from '../src/userThemes';
+import { themeStyles } from './themeStyles';
 
 /**
  * `.plan-build` paints a `.primary` button from `--warning` rather than `--accent`.
@@ -39,9 +40,8 @@ function loadCss(filePath: string): string {
   );
 }
 
-const srcDir = resolve(import.meta.dirname, '../src');
-const stylesheets = ['style.css', 'themes.css', 'sortie.css', 'zoomer.css']
-  .map((file) => loadCss(resolve(srcDir, file)))
+const stylesheets = themeStyles
+  .map(loadCss)
   .join('\n')
   .replace(/:hover(?![\w-])/g, '.__hover');
 

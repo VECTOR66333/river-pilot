@@ -118,6 +118,11 @@ pub struct Config {
     /// build from before it still reads that file after a rollback.
     #[serde(skip_deserializing)]
     pub host_access: HostAccess,
+    /// Core team-sharing settings from `team-sharing.toml` (`crate::team_sharing`):
+    /// off by default and stored in its own file so older strict `config.toml`
+    /// readers stay rollback-safe.
+    #[serde(skip)]
+    pub team_sharing: crate::team_sharing::TeamSharingConfig,
     /// Whether this daemon serves a shared team account, from
     /// `shared-daemon.toml`: sent to clients, never in `config.toml`, so a
     /// build from before it still reads that file after a rollback.
@@ -1804,6 +1809,7 @@ impl Config {
         config.providers = Vec::new();
         config.sign_ins = BTreeMap::new();
         config.shared_daemon.enabled = true;
+        config.team_sharing.iroh_enabled = Some(false);
         config.updates.automatic = false;
         config.phones.enabled = false;
         config.connections = None;
@@ -1888,6 +1894,7 @@ impl Default for Config {
             web_search_mode: WebSearchMode::default(),
             host_access: HostAccess::default(),
             shared_daemon: SharedDaemon::default(),
+            team_sharing: crate::team_sharing::TeamSharingConfig::default(),
             next_message: NextMessage::default(),
             phones: Phones::default(),
             connections: None,
@@ -2431,6 +2438,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.web_search_mode = WebSearchMode::load(path)?;
     config.host_access = HostAccess::load(path)?;
     config.shared_daemon = SharedDaemon::load(path)?;
+    config.team_sharing = crate::team_sharing::TeamSharingConfig::load(path)?;
     config.next_message = NextMessage::load(path)?;
     config.phones = Phones::load(path)?;
     config.connections = load_connections(path)?;
@@ -4508,6 +4516,7 @@ impl WatchedSettings {
                 WebSearchMode::path(path),
                 HostAccess::path(path),
                 SharedDaemon::path(path),
+                crate::team_sharing::TeamSharingConfig::path(path),
                 NextMessage::path(path),
                 Phones::path(path),
                 connections_path(path),
@@ -5539,6 +5548,7 @@ fn patch_locked(
     config.web_search_mode = WebSearchMode::load(path)?;
     config.host_access = HostAccess::load(path)?;
     config.shared_daemon = SharedDaemon::load(path)?;
+    config.team_sharing = crate::team_sharing::TeamSharingConfig::load(path)?;
     config.next_message = NextMessage::load(path)?;
     config.phones = Phones::load(path)?;
     config.connections = load_connections(path)?;

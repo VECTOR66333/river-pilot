@@ -14,7 +14,8 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "paths": {
-      "@river-pilot-extensions": ["./src/extensionsDefault.ts"]
+      "@river-pilot-extensions": ["./src/extensionsDefault.ts"],
+      "@river-pilot-palettes": ["./src/extensionsDefault.ts"]
     },
     "types": ["vite/client", "node"]
   },

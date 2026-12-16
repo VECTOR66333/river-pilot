@@ -838,16 +838,16 @@ async fn a_purge_refuses_an_id_that_is_not_a_uuid_and_removes_nothing() -> Resul
 }
 
 #[tokio::test]
-async fn pictures_copied_for_a_thread_purged_meanwhile_leave_no_captures() -> Result<()> {
+async fn videos_copied_for_a_thread_purged_meanwhile_leave_no_captures() -> Result<()> {
     let root = tempfile::tempdir()?;
     let workspace_dir = tempfile::tempdir()?;
     let core = core(root.path())?;
     let id = thread(&core)?;
-    let picture = workspace_dir.path().join("shot.png");
-    fs_err::write(&picture, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")?;
+    let picture = workspace_dir.path().join("clip.mp4");
+    fs_err::write(&picture, b"\0\0\0\x14ftypisom\0\0\0\0isom")?;
     let since = std::time::SystemTime::now() - Duration::from_secs(1);
     let captures = root.path().join("captures").join(&id);
-    // The thread is deleted and purged while its command's pictures are copied.
+    // The thread is deleted and purged while its command's videos are copied.
     core.state.store.lock().mark_deleted(&id)?;
     assert!(purge(&core, &id, usize::MAX)?);
     crate::agent::record_made_images_for_test(
