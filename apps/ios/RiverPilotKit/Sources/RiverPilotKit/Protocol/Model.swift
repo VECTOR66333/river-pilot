@@ -352,6 +352,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     /// The destination can anchor a warp at its first displayed root rather than its first stored member.
     public var rootWarpMoves: Bool?
     public var placementEdits: Bool?
+    /// The owner accepts reversible placement commands and restores the whole family.
+    public var placementUndo: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
     /// The host serves `models`.
@@ -374,7 +376,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public init(
         dashboard: Bool? = nil, questionBatches: Bool? = nil, questionDismiss: Bool? = nil,
         sidebarOrder: Bool? = nil, sync: Bool? = nil, turns: Bool? = nil, commands: Bool? = nil,
-        warpEdits: Bool? = nil, rootWarpMoves: Bool? = nil, newThreads: Bool? = nil,
+        warpEdits: Bool? = nil, rootWarpMoves: Bool? = nil, placementEdits: Bool? = nil, placementUndo: Bool? = nil,
+        newThreads: Bool? = nil,
         models: Bool? = nil, modelSettings: Bool? = nil,
         attachments: Bool? = nil, attachmentPreviews: Bool? = nil, mediaSlices: Bool? = nil,
         documents: Bool? = nil, directPair: Bool? = nil, directPairRecoverable: Bool? = nil
@@ -388,6 +391,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
         self.commands = commands
         self.warpEdits = warpEdits
         self.rootWarpMoves = rootWarpMoves
+        self.placementEdits = placementEdits
+        self.placementUndo = placementUndo
         self.newThreads = newThreads
         self.models = models
         self.modelSettings = modelSettings
@@ -712,6 +717,8 @@ public enum Action: Sendable, Equatable {
     case cancelTool(threadId: String, call: String)
     case killThread(threadId: String)
     case setPlacement(threadId: String, placement: Placement)
+    case placeWithUndo(threadId: String, from: Placement, placement: Placement, token: String)
+    case undoPlacement(threadId: String, token: String)
     /// Puts `warp` before `before` among the warps of `placement`; `nil` puts it last.
     case moveWarp(warp: String, placement: Placement, before: String?)
     case renameWarp(warp: String, name: String)
@@ -761,6 +768,13 @@ public enum Action: Sendable, Equatable {
             return ["action": "kill_thread", "id": .string(threadId)]
         case .setPlacement(let threadId, let placement):
             return ["action": "set_placement", "id": .string(threadId), "placement": .string(placement.rawValue)]
+        case .placeWithUndo(let threadId, let from, let placement, let token):
+            return [
+                "action": "place_with_undo", "id": .string(threadId), "from": .string(from.rawValue),
+                "placement": .string(placement.rawValue), "token": .string(token),
+            ]
+        case .undoPlacement(let threadId, let token):
+            return ["action": "undo_placement", "id": .string(threadId), "token": .string(token)]
         case .moveWarp(let warp, let placement, let before):
             return [
                 "action": "move_warp", "warp": .string(warp), "placement": .string(placement.rawValue),

@@ -28,9 +28,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use iroh::{
     EndpointAddr, EndpointId, RelayMode, SecretKey,
-    address_lookup::{
-        DnsAddressLookup, PkarrPublisher, PkarrResolver, dns::N0_DNS_ENDPOINT_ORIGIN_PROD,
-    },
+    address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
     dns::{DnsResolver, FallbackMode},
     endpoint::{
         AfterHandshakeOutcome, BindOpts, ConnectError, ConnectingError, Connection,
@@ -54,7 +52,7 @@ use crate::{
     },
     close::{Close, CloseCode},
     paths::{self, PathKind, Usage},
-    settings::{Connections, Listen, Lookup, Relays},
+    settings::{Connections, Listen, Relays},
 };
 
 /// How long a connection has to send its hello: to be welcomed, or to be
@@ -300,6 +298,7 @@ pub trait Protocol: Send + Sync + 'static {
 /// What [`Endpoint::bind`] builds from.
 pub struct Options {
     settings: Connections,
+    resolved: Option<crate::settings::ResolvedConnections>,
     secret_key: SecretKey,
     protocols: Vec<Arc<dyn Protocol>>,
     step_deadline: Duration,
@@ -338,6 +337,7 @@ impl Options {
     pub fn new(settings: Connections, secret_key: SecretKey) -> Self {
         Self {
             settings,
+            resolved: None,
             secret_key,
             protocols: Vec::new(),
             step_deadline: STEP_DEADLINE,
@@ -346,6 +346,19 @@ impl Options {
             #[cfg(test)]
             test: TestOptions::default(),
         }
+    }
+
+    /// Uses an already-resolved relay/lookup/publisher policy (preserving
+    /// `extra_pkarr_publishers` without re-resolving env vars).
+    pub fn resolved(mut self, resolved: crate::settings::ResolvedConnections) -> Self {
+        self.resolved = Some(resolved);
+        self
+    }
+
+    /// Returns the explicit pre-resolved connection policy attached to these
+    /// options, if any.
+    pub fn resolved_connections(&self) -> Option<&crate::settings::ResolvedConnections> {
+        self.resolved.as_ref()
     }
 
     /// Serves `protocol` on its ALPN.
@@ -1200,6 +1213,7 @@ impl Endpoint {
     pub async fn bind(options: Options) -> Result<Self> {
         let Options {
             settings,
+            resolved,
             secret_key,
             protocols,
             step_deadline,
@@ -1224,6 +1238,15 @@ impl Endpoint {
                 );
             }
         }
+        // Use the caller's single-pass resolution when provided so transition
+        // `extra_pkarr_publishers` are never dropped by a second resolution
+        // pass; otherwise resolve env overrides once here.
+        let resolved = match resolved {
+            Some(resolved) => resolved,
+            None => settings
+                .resolve_env()
+                .context("invalid Iroh relay/lookup environment override")?,
+        };
         let alpns = by_alpn.keys().cloned().collect();
         let shared = Arc::new(Shared {
             protocols: RwLock::new(RegisteredProtocols {
@@ -1241,7 +1264,7 @@ impl Endpoint {
             stop: Notify::new(),
             lost: watch::Sender::new(false),
             step_deadline,
-            relays: !matches!(settings.relays, Relays::None),
+            relays: !matches!(resolved.relays, Relays::None),
             unfinished: Mutex::default(),
             arrivals: AtomicU64::new(0),
             #[cfg(test)]
@@ -1294,22 +1317,23 @@ impl Endpoint {
             .hooks(Sorter(shared.clone()))
             .clear_ip_transports();
         // An explicit relay map, never iroh's default, which follows
-        // `IROH_FORCE_STAGING_RELAYS`.
-        builder = builder.relay_mode(match settings.relays.map() {
+        // `IROH_FORCE_STAGING_RELAYS`. Runtime env overrides remain strictly
+        // opt-in; unset, `resolved` preserves `settings` verbatim.
+        builder = builder.relay_mode(match resolved.relays.map() {
             Some(map) => RelayMode::Custom(map),
             None => RelayMode::Disabled,
         });
-        let lookup = settings.lookup();
-        if let Some(pkarr) = lookup.pkarr_url() {
+        if let Some(pkarr) = resolved.lookup.pkarr_url() {
             // The publisher's default filter publishes the home relay only,
             // never this machine's IP addresses.
             builder = builder
                 .address_lookup(PkarrPublisher::builder(pkarr.clone()))
                 .address_lookup(PkarrResolver::builder(pkarr));
-            if lookup == Lookup::Public {
-                builder = builder.address_lookup(DnsAddressLookup::builder(
-                    N0_DNS_ENDPOINT_ORIGIN_PROD.to_owned(),
-                ));
+            if let Some(origin) = resolved.dns_origin() {
+                builder = builder.address_lookup(DnsAddressLookup::builder(origin.to_owned()));
+            }
+            for extra_pkarr in &resolved.extra_pkarr_publishers {
+                builder = builder.address_lookup(PkarrPublisher::builder(extra_pkarr.clone()));
             }
         }
         #[cfg(test)]

@@ -178,7 +178,7 @@ impl Store {
         // who is bound to a worktree it fenced.
         crate::worktree_cleanup::admit(&workspace.cwd)?;
         let mut thread = self.new_thread(&id, &title, &workspace)?;
-        thread.flags = crate::modules::inherited_thread_flags(&source);
+        thread.flags = crate::modules::inherited_thread_flags(&self.host, &source);
         thread.model = source.model.clone();
         thread.effort = source.effort.clone();
         thread.context_window = input.context_window;

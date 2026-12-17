@@ -38,7 +38,7 @@ import { copyRichSelection } from './richCopy';
 import { ChatFontSize } from './chatTypography';
 import { MermaidDiagram } from './MermaidDiagram';
 import { fencedSource, Tex } from './MarkdownMath';
-import { mathPlugins } from './mathPlugins';
+import { streamingMarkdown } from './streamingMarkdown';
 import type { PrContext } from './githubRepositories';
 import { remarkPrLinks } from './prLinks';
 import { PrLink } from './PrLink';
@@ -50,7 +50,7 @@ import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime';
 import type { Root } from 'hast';
 import type { PluggableList } from 'unified';
-import { markdownUrl } from './markdownTree';
+import { markdownPlugins, markdownUrl } from './markdownTree';
 import {
   bareFileCandidate,
   fileReference,
@@ -71,14 +71,10 @@ import { LinkContextMenu, type LinkMenuTarget } from './LinkContextMenu';
 import { isLocalAbsolutePath } from './workspace';
 import { placeAbove } from './placement';
 import { PlanReference, remarkPlanIds } from './PlanReference';
-import { remarkWebLinks } from './remarkWebLinks';
-import { remarkWindowsPaths } from './remarkWindowsPaths';
 import { ThreadReference } from './ThreadReference';
 import { useLinkOpeners } from './useLinkOpeners';
 import { useWorkspaceBasenameIndex } from './workspaceFiles';
 import remarkBreaks from 'remark-breaks';
-import remarkGfm from 'remark-gfm';
-import { remarkNextTask, remarkTaskInProgress } from './taskLists';
 import { openLink } from './openLink';
 import {
   OPEN_MACHINE_FILE,
@@ -87,15 +83,16 @@ import {
   type MachineFileRequest,
 } from './workspace';
 
-const remarkPlugins = [
-  remarkGfm,
-  remarkWindowsPaths,
-  remarkWebLinks,
-  remarkTaskInProgress,
-  remarkNextTask,
-  ...mathPlugins,
-];
-const messagePlugins = [...remarkPlugins, remarkBreaks];
+function renderTree(tree: Root) {
+  return toJsxRuntime(tree, {
+    Fragment,
+    jsx,
+    jsxs,
+    components,
+    passKeys: true,
+    passNode: true,
+  });
+}
 
 /** True inside any link/chip so inline `<code>` children never become nested `<PathChip>` links. */
 const InsideLink = createContext(false);
@@ -122,6 +119,8 @@ const MarkdownContext = createContext<{
   open: () => {},
 });
 
+const ignoreDocument = () => {};
+
 export const Markdown = memo(function Markdown({
   text,
   tree,
@@ -135,7 +134,7 @@ export const Markdown = memo(function Markdown({
   listed,
   at,
   streaming = false,
-  openDocument = () => {},
+  openDocument = ignoreDocument,
 }: {
   text: string;
   /** A tree parsed with standard Markdown; documents only, so `breaks` does not apply. */
@@ -166,50 +165,47 @@ export const Markdown = memo(function Markdown({
   const openers = useLinkOpeners(openDocument);
   const activeThread = threadId ?? surfaceThread;
 
-  async function open(href: string, options?: { externalBrowser?: boolean }) {
-    try {
-      await openLink(
-        href,
-        options?.externalBrowser ? { ...openers, externalBrowser: true } : openers,
-      );
-    } catch (error) {
-      void report(`Opening the link ${href}: ${errorText(error)}`, activeThread);
-    }
-  }
-  const content = useMemo(() => {
-    if (tree && !repoUrl)
-      return toJsxRuntime(tree, {
-        Fragment,
-        jsx,
-        jsxs,
-        components,
-        passKeys: true,
-        passNode: true,
-      });
-    // Local times split text nodes, so they follow the plugins that read source positions.
-    const plugins: PluggableList = [...(breaks ? messagePlugins : remarkPlugins)];
+  // Keep the same renderer through completion, including the last selected text.
+  const [incremental] = useState(streaming);
+  const render = useMemo(() => {
+    const plugins: PluggableList = [...markdownPlugins];
+    if (breaks) plugins.push(remarkBreaks);
     if (repoUrl) plugins.push([remarkPrLinks, { repoUrl, repositories, prs, listed }]);
+    // Local times split text nodes, so they follow the plugins that read source positions.
     plugins.push(remarkPlanIds, remarkLocalTimes);
-    return (
+    if (incremental) return streamingMarkdown(plugins, !!repoUrl, renderTree);
+    return (source: string) => (
       <ReactMarkdown remarkPlugins={plugins} urlTransform={markdownUrl} components={components}>
-        {text}
+        {source}
       </ReactMarkdown>
     );
-  }, [text, tree, breaks, repoUrl, repositories, prs, listed]);
+  }, [incremental, breaks, repoUrl, repositories, prs, listed]);
+  const content = useMemo(
+    () => (tree && !repoUrl ? renderTree(tree) : render(text)),
+    [text, tree, repoUrl, render],
+  );
   const [shown] = useState(Date.now);
   const writtenAt = Date.parse(at ?? '');
+  // A text delta must not wake every code span and link in the cached blocks.
+  const context = useMemo<React.ContextType<typeof MarkdownContext>>(
+    () => ({
+      cwd,
+      written: Number.isFinite(writtenAt) ? writtenAt : shown,
+      host: host === undefined ? surfaceHost : host,
+      thread: activeThread,
+      open(href, options) {
+        void openLink(
+          href,
+          options?.externalBrowser ? { ...openers, externalBrowser: true } : openers,
+        ).catch((error) => report(`Opening the link ${href}: ${errorText(error)}`, activeThread));
+      },
+      chat,
+      streaming,
+    }),
+    [cwd, writtenAt, shown, host, surfaceHost, activeThread, openers, chat, streaming],
+  );
   return (
-    <MarkdownContext.Provider
-      value={{
-        cwd,
-        written: Number.isFinite(writtenAt) ? writtenAt : shown,
-        host: host === undefined ? surfaceHost : host,
-        thread: activeThread,
-        open: (href, options) => void open(href, options),
-        chat,
-        streaming,
-      }}
-    >
+    <MarkdownContext.Provider value={context}>
       <FileThread value={activeThread}>{content}</FileThread>
     </MarkdownContext.Provider>
   );
@@ -1164,13 +1160,7 @@ function MarkdownImage({ src, alt }: ComponentProps<'img'>) {
   const rawSrc = typeof src === 'string' ? src : '';
   if (!linkHref && isVideoSource(rawSrc)) {
     return (
-      <VideoPreview
-        src={rawSrc}
-        alt={alt ?? ''}
-        cwd={cwd}
-        host={host}
-        streaming={streaming}
-      />
+      <VideoPreview src={rawSrc} alt={alt ?? ''} cwd={cwd} host={host} streaming={streaming} />
     );
   }
   return (

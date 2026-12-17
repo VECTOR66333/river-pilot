@@ -364,7 +364,10 @@ impl Store {
         }
         thread.sleep = None;
         thread.reminder = None;
-        self.save_thread(&thread)?;
+        self.atomically("wake_thread", |store| {
+            store.cancel_suspended_sleep(id)?;
+            store.save_thread(&thread)
+        })?;
         Ok((thread, None))
     }
 
@@ -446,7 +449,12 @@ impl Store {
             ..persistent
         });
         self.arm_tick(&mut thread)?;
-        self.save_thread(&thread)?;
+        self.atomically("set_persistent", |store| {
+            if thread.persistent.is_none() {
+                store.cancel_suspended_persistence(id)?;
+            }
+            store.save_thread(&thread)
+        })?;
         Ok(thread)
     }
 
@@ -943,6 +951,14 @@ pub fn check_due(core: &Core) {
     if let Err(error) = crate::memory::card_waiting_proposals(core) {
         tracing::warn!(error = %format!("{error:#}"), "posting cards for waiting memory proposals");
     }
+    if let Err(error) = crate::placement_undo::finalize_due(core) {
+        crate::errors::internal(
+            core,
+            None,
+            "Finalizing expired placement undo windows failed",
+            &error,
+        );
+    }
     let result = (|| -> Result<()> {
         let state = &core.state;
         let (woke, ticked) = {
@@ -1210,6 +1226,18 @@ pub fn start_waiting(core: &Core, id: &str, epochs: crate::agent::Epochs) -> Res
     }
 }
 
+/// Threads eligible to pick up held input at startup or on restoration.
+pub(crate) fn can_start_held(thread: &Thread) -> bool {
+    thread.placement != Placement::Retired
+        && matches!(thread.status, Status::Idle | Status::Failed | Status::Killed)
+        && !thread.deleted
+        && !thread.queue_paused
+        && !thread.stopped_by_user
+        && !thread.stopped_by_all
+        // Old ssh threads can never start a session (`Stored::read`).
+        && thread.remote.is_none()
+}
+
 /// At startup, starts what a thread was left holding, as a drain leaves it
 /// when the restart comes before its end: queued messages that started no
 /// turn, and peer events whose wake did not run. Only a thread that is its
@@ -1229,21 +1257,7 @@ pub fn start_held(core: &Core) -> Result<()> {
             .threads()?
             .into_iter()
             .filter(|thread| {
-                store.owns(thread)
-                    && matches!(
-                        thread.status,
-                        Status::Idle | Status::Failed | Status::Killed
-                    )
-                    && thread.persistent.is_none()
-                    && !thread.deleted
-                    && !thread.queue_paused
-                    && !thread.stopped_by_user
-                    && !thread.stopped_by_all
-                    // A thread an earlier River Pilot ran over ssh can never start
-                    // a session (`Stored::read` refuses it): waking it would
-                    // only mark it Running for a turn that cannot start. It
-                    // keeps its held work, as without a drain.
-                    && thread.remote.is_none()
+                store.owns(thread) && can_start_held(thread) && thread.persistent.is_none()
             })
             // Each thread's counts as it is chosen, in this hold of the
             // store's lock, where a Stop raises them.
@@ -1392,6 +1406,7 @@ pub fn test_restart(core: &Core, params: &serde_json::Value) -> Result<()> {
         };
         *store = reopened.context("Reopening the store for a test restart")?;
     }
+    crate::placement_undo::finalize_due(core)?;
     resume_persistent(core)?;
     resume_interrupted(core)?;
     deliver_pending_answers(core)?;

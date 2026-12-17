@@ -7,6 +7,8 @@
 )]
 mod agent;
 mod bundle;
+mod cdn_pointer;
+mod cdn_publish;
 mod cli;
 mod daemon;
 pub mod daemon_agent;

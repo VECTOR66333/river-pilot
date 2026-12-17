@@ -28,7 +28,7 @@ use river_pilot_net::{
     Close, CloseCode, Dialer, Endpoint, EndpointAddr, EndpointId, Options, PathKind, RelayUrl,
     SecretKey,
     iroh::{self, Watcher as _},
-    settings::{Connections, Lookup},
+    settings::{Connections, Lookup, ResolvedConnections},
 };
 use river_pilot_relay_protocol::{ClientFrame, HostInfo, RelayToClient, direct::IrohOffer};
 use serde::Serialize;
@@ -579,10 +579,59 @@ static CONTROL: LazyLock<Control> = LazyLock::new(|| Control {
 /// `reach`/`state`. `Off` is never published here — only after
 /// `endpoint.shut()` finishes closing sockets.
 pub(crate) fn want(core: &Core, needs: Option<EndpointNeeds>) {
-    let turning_on = needs.is_some();
-    let want_phones = needs.as_ref().is_some_and(|n| n.phones);
+    want_with_resolver(core, needs, effective_settings);
+}
+
+/// Preserves the last working network `settings` when an edited
+/// `connections.toml` fails validation under active runtime overrides, while
+/// still applying any `phones`, `ssh_inbound`, or `ssh_outbound` flag changes
+/// (for example, turning phones off while host links keep the endpoint up).
+fn reconcile_requested_needs<F>(
+    active: Option<&EndpointNeeds>,
+    is_failed: bool,
+    requested: Option<EndpointNeeds>,
+    resolve: F,
+) -> (
+    Option<EndpointNeeds>,
+    Option<river_pilot_net::settings::Invalid>,
+)
+where
+    F: Fn(
+        &Connections,
+    ) -> std::result::Result<ResolvedConnections, river_pilot_net::settings::Invalid>,
+{
+    let Some(mut requested) = requested else {
+        return (None, None);
+    };
+    if let Some(active) = active.filter(|_| !is_failed)
+        && let Err(error) = resolve(&requested.settings)
+    {
+        requested.settings = active.settings.clone();
+        return (Some(requested), Some(error));
+    }
+    (Some(requested), None)
+}
+
+fn want_with_resolver<F>(core: &Core, needs: Option<EndpointNeeds>, resolve: F)
+where
+    F: Fn(
+        &Connections,
+    ) -> std::result::Result<ResolvedConnections, river_pilot_net::settings::Invalid>,
+{
     let (phones_changed, hosts_changed) = {
         let mut slot = CONTROL.state.lock();
+        let active = CONTROL.wanted.borrow().needs.clone();
+        let is_failed = matches!(slot.state, EndpointState::Failed { .. });
+        let (needs, rejected_error) =
+            reconcile_requested_needs(active.as_ref(), is_failed, needs, &resolve);
+        if let Some(error) = rejected_error {
+            warn!(
+                %error,
+                "preserving last working Iroh network settings after incompatible connections change under active override"
+            );
+        }
+        let turning_on = needs.is_some();
+        let want_phones = needs.as_ref().is_some_and(|n| n.phones);
         let was_phones = slot.phones_serving;
         let mut was_want_phones = false;
         let mut needs_transition = false;
@@ -598,7 +647,7 @@ pub(crate) fn want(core: &Core, needs: Option<EndpointNeeds>) {
                     if old.phones == new.phones && old.ssh_inbound == new.ssh_inbound =>
                 {
                     let active = CONTROL.active_port.load(Ordering::Acquire);
-                    same_runtime_settings(&old.settings, &new.settings, active)
+                    same_runtime_settings_with(&old.settings, &new.settings, active, &resolve)
                 }
                 _ => false,
             };
@@ -768,7 +817,13 @@ pub async fn wait_for_ready_with_relay(wait: Duration) -> Result<HostEndpointSta
         .borrow()
         .needs
         .as_ref()
-        .map(|n| n.settings.relays.clone())
+        .and_then(|n| match effective_settings(&n.settings) {
+            Ok(effective) => Some(effective.relays),
+            Err(error) => {
+                warn!(%error, "invalid Iroh relay environment override while waiting for relay");
+                None
+            }
+        })
         .unwrap_or(river_pilot_net::settings::Relays::None);
     #[cfg(test)]
     let direct_only = DIRECT_ONLY.load(Ordering::SeqCst);
@@ -1561,6 +1616,7 @@ pub(crate) fn reset_for_test() {
     DIRECT_ONLY.store(false, Ordering::SeqCst);
     DUPLICATE_KEY_AT_RESUME.store(false, Ordering::SeqCst);
     *TEST_RELAY_ROOT.lock() = None;
+    crate::phones_live_tests::reset_ports();
     CONTROL.probe_leases.store(0, Ordering::SeqCst);
     if let Some(active) = CONTROL.active.lock().take() {
         active.begin_shutdown();
@@ -1663,16 +1719,43 @@ pub(crate) static DIRECT_ONLY: std::sync::atomic::AtomicBool =
 pub(crate) static TEST_RELAY_ROOT: parking_lot::Mutex<Option<Vec<u8>>> =
     parking_lot::Mutex::new(None);
 
-fn effective_settings(settings: &Connections) -> Connections {
+/// Computes the `(relays, lookup)` control update to push to connected phones
+/// when saved `connections.toml` changes, or `Ok(None)` if effective reach is
+/// unchanged. Returns `Err` when `new_settings` is incompatible with active
+/// runtime overrides so callers refuse to broadcast unstartable settings and
+/// preserve the last working discovery configuration.
+fn settings_push_for_change<F>(
+    old_settings: &Connections,
+    new_settings: &Connections,
+    resolve: F,
+) -> std::result::Result<Option<(Vec<String>, String)>, river_pilot_net::settings::Invalid>
+where
+    F: Fn(
+        &Connections,
+    ) -> std::result::Result<ResolvedConnections, river_pilot_net::settings::Invalid>,
+{
+    let old_effective = resolve(old_settings)?;
+    let new_effective = resolve(new_settings)?;
+    let (relays, lookup) = (relays_of(&new_effective), lookup_of(&new_effective));
+    if relays != relays_of(&old_effective) || lookup != lookup_of(&old_effective) {
+        Ok(Some((relays, lookup)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn effective_settings(
+    settings: &Connections,
+) -> std::result::Result<ResolvedConnections, river_pilot_net::settings::Invalid> {
     #[cfg(test)]
     if DIRECT_ONLY.load(Ordering::SeqCst) {
-        return Connections {
+        return Ok(ResolvedConnections {
             relays: river_pilot_net::settings::Relays::None,
-            lookup: Some(Lookup::None),
-            ..settings.clone()
-        };
+            lookup: Lookup::None,
+            extra_pkarr_publishers: Vec::new(),
+        });
     }
-    settings.clone()
+    settings.resolve_env()
 }
 
 fn build_phone_protocol(core: &Core) -> Arc<PhoneProtocol> {
@@ -1715,7 +1798,7 @@ async fn save_picked_port(core: &Core, settings: &Connections, bound: u16, revis
     }
 }
 
-fn set_phone_reach(effective: &Connections, addrs: Vec<String>, revision: u64) -> bool {
+fn set_phone_reach(effective: &ResolvedConnections, addrs: Vec<String>, revision: u64) -> bool {
     let _slot = CONTROL.state.lock();
     if CONTROL.wanted.borrow().revision != revision {
         return false;
@@ -1729,13 +1812,27 @@ fn set_phone_reach(effective: &Connections, addrs: Vec<String>, revision: u64) -
 }
 
 fn same_runtime_settings(old: &Connections, new: &Connections, active_port: u16) -> bool {
+    same_runtime_settings_with(old, new, active_port, effective_settings)
+}
+
+fn same_runtime_settings_with<F>(
+    old: &Connections,
+    new: &Connections,
+    active_port: u16,
+    resolve: F,
+) -> bool
+where
+    F: Fn(
+        &Connections,
+    ) -> std::result::Result<ResolvedConnections, river_pilot_net::settings::Invalid>,
+{
     let same_port =
         new.port == old.port || (old.port == 0 && active_port != 0 && new.port == active_port);
-    old.relays == new.relays
-        && old.lookup == new.lookup
-        && old.listen == new.listen
-        && same_port
-        && old.port_mapping == new.port_mapping
+    let same_network = match (resolve(old), resolve(new)) {
+        (Ok(old_eff), Ok(new_eff)) => old_eff == new_eff,
+        _ => old.relays == new.relays && old.lookup == new.lookup,
+    };
+    same_network && old.listen == new.listen && same_port && old.port_mapping == new.port_mapping
 }
 
 fn can_add_phones_live(old: &EndpointNeeds, new: &EndpointNeeds, bound_port: u16) -> bool {
@@ -1752,7 +1849,8 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     #[cfg(test)]
     START_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
     let settings = &needs.settings;
-    let effective = effective_settings(settings);
+    let effective =
+        effective_settings(settings).context("invalid Iroh relay environment override")?;
     let root = core.state.root.clone();
     let this_host = core.state.store.lock().host.clone();
     let key =
@@ -1769,7 +1867,7 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
             go.notified().await;
         }
     }
-    let mut options = Options::new(effective.clone(), secret_key);
+    let mut options = Options::new(settings.clone(), secret_key).resolved(effective.clone());
     if needs.phones {
         set_phone_reach(&effective, Vec::new(), revision);
         options = options.protocol(build_phone_protocol(core));
@@ -1791,6 +1889,8 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
         Some(root) => options.trust_test_root(root),
         None => options,
     };
+    #[cfg(test)]
+    crate::phones_live_tests::release_udp(settings.port);
     let endpoint = Endpoint::bind(options).await?;
     {
         let _slot = CONTROL.state.lock();
@@ -1853,7 +1953,9 @@ async fn handle_wanted_change(
         if state.close.is_some() || state.generation != started_generation {
             return Some(state.close.unwrap_or_else(Close::restarting));
         }
-        let effective = effective_settings(&now_needs.settings);
+        let Ok(effective) = effective_settings(&now_needs.settings) else {
+            return Some(Close::restarting());
+        };
         if !set_phone_reach(&effective, direct_addrs(), now.revision) {
             return None;
         }
@@ -1881,50 +1983,59 @@ async fn handle_wanted_change(
         return Some(Close::restarting());
     }
     // Phones hear new relays or lookup before the switch, then come back to
-    // the new endpoint at once.
+    // the new endpoint at once. Incompatible edits while running are rejected
+    // up front in `want()` before clearing `CONTROL.reach`; if an invalid
+    // resolution ever reaches this path anyway, skip broadcasting broken
+    // settings and fall through to `Close::restarting()` so `serve` never
+    // spins on an unapplied revision.
     if needs.phones && now_needs.phones {
-        let (relays, lookup) = (
-            relays_of(&now_needs.settings),
-            lookup_of(&now_needs.settings),
-        );
-        if relays != relays_of(&needs.settings) || lookup != lookup_of(&needs.settings) {
-            let told = river_pilot_relay_protocol::phone::DaemonControl::Settings {
-                relays,
-                lookup,
-                addrs: direct_addrs(),
-            };
-            let push = async {
-                #[cfg(test)]
-                {
-                    let gate = PUSH_GATE.lock().clone();
-                    if let Some((reached, resume)) = gate {
-                        reached.notify_one();
-                        resume.notified().await;
-                    }
-                }
-                crate::phones::lines()
-                    .tell_all_then_close(&told, &Close::restarting())
-                    .await;
-            };
-            tokio::pin!(push);
-            // A halt while phones are told (a reset, an unpair of every phone)
-            // ends the wait and closes with its own reason: the phones still
-            // connected hear that, not a restart's.
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = halt.changed() => {
-                        let state = halt.borrow_and_update().clone();
-                        match changed {
-                            Ok(()) if state.close.is_some() || state.generation != started_generation => {
-                                return Some(state.close.unwrap_or_else(Close::restarting));
-                            }
-                            Ok(()) => {}
-                            Err(_) => return Some(Close::restarting()),
+        match settings_push_for_change(&needs.settings, &now_needs.settings, effective_settings) {
+            Ok(Some((relays, lookup))) => {
+                let told = river_pilot_relay_protocol::phone::DaemonControl::Settings {
+                    relays,
+                    lookup,
+                    addrs: direct_addrs(),
+                };
+                let push = async {
+                    #[cfg(test)]
+                    {
+                        let gate = PUSH_GATE.lock().clone();
+                        if let Some((reached, resume)) = gate {
+                            reached.notify_one();
+                            resume.notified().await;
                         }
                     }
-                    () = &mut push => break,
+                    crate::phones::lines()
+                        .tell_all_then_close(&told, &Close::restarting())
+                        .await;
+                };
+                tokio::pin!(push);
+                // A halt while phones are told (a reset, an unpair of every phone)
+                // ends the wait and closes with its own reason: the phones still
+                // connected hear that, not a restart's.
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = halt.changed() => {
+                            let state = halt.borrow_and_update().clone();
+                            match changed {
+                                Ok(()) if state.close.is_some() || state.generation != started_generation => {
+                                    return Some(state.close.unwrap_or_else(Close::restarting));
+                                }
+                                Ok(()) => {}
+                                Err(_) => return Some(Close::restarting()),
+                            }
+                        }
+                        () = &mut push => break,
+                    }
                 }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(
+                    %error,
+                    "refusing to broadcast incompatible Iroh settings to phones; restarting to surface config error"
+                );
             }
         }
     }
@@ -2078,9 +2189,9 @@ async fn serve(
     }
 }
 
-/// The relay URLs `settings` use, as phones are told them.
-fn relays_of(settings: &Connections) -> Vec<String> {
-    settings
+/// The relay URLs `effective` uses, as phones are told them.
+fn relays_of(effective: &ResolvedConnections) -> Vec<String> {
+    effective
         .relays
         .urls()
         .iter()
@@ -2088,9 +2199,9 @@ fn relays_of(settings: &Connections) -> Vec<String> {
         .collect()
 }
 
-/// The lookup `settings` use, as phones are told it.
-fn lookup_of(settings: &Connections) -> String {
-    match settings.lookup() {
+/// The lookup `effective` uses, as phones are told it.
+fn lookup_of(effective: &ResolvedConnections) -> String {
+    match &effective.lookup {
         Lookup::Public => "public".into(),
         Lookup::None => "none".into(),
         Lookup::Custom(url) => url.to_string(),
@@ -2526,4 +2637,151 @@ fn call(
             Err(error) => warn!(%call, %error, "encoding an answer for a phone"),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use river_pilot_net::settings::{HostedRelayPreset, PUBLISH_ALSO_ENV, RELAYS_ENV};
+
+    #[test]
+    fn hosted_relay_override_preserves_n1_lookup_and_dual_publish_in_endpoint_options() {
+        let preset = HostedRelayPreset::new(
+            &[
+                "https://us-west.relay.example.com",
+                "https://eu.relay.example.com",
+            ],
+            Some("https://dns.example.com/pkarr"),
+        )
+        .unwrap();
+        let hosted_pkarr = preset.lookup.pkarr_url().unwrap();
+        let raw_settings = Connections::default();
+        let key = SecretKey::from_bytes(&[7u8; 32]);
+
+        // Hosted relay override keeps primary lookup on Public (N-1 binary
+        // rollback safe) while preserving the hosted pkarr dual-publisher
+        // through single-pass `Options::new(raw_settings, key).resolved(...)`.
+        let hosted = raw_settings
+            .resolve_env_from(
+                |k| (k == RELAYS_ENV).then(|| "hosted".to_owned()),
+                Some(&preset),
+            )
+            .unwrap();
+        let options = Options::new(raw_settings.clone(), key.clone()).resolved(hosted);
+        let carried = options.resolved_connections().unwrap();
+        assert_eq!(carried.relays.urls(), preset.relays);
+        assert_eq!(carried.lookup, Lookup::Public);
+        assert_eq!(carried.extra_pkarr_publishers, vec![hosted_pkarr]);
+
+        // `PUBLISH_ALSO=none` suppresses automatic dual-publish cleanly.
+        let suppressed = raw_settings
+            .resolve_env_from(
+                |k| match k {
+                    RELAYS_ENV => Some("hosted".to_owned()),
+                    PUBLISH_ALSO_ENV => Some("none".to_owned()),
+                    _ => None,
+                },
+                Some(&preset),
+            )
+            .unwrap();
+        assert!(
+            Options::new(raw_settings.clone(), key)
+                .resolved(suppressed)
+                .resolved_connections()
+                .unwrap()
+                .extra_pkarr_publishers
+                .is_empty()
+        );
+
+        // Incompatible `connections.toml` change (custom relay without lookup,
+        // or `lookup = "none"`) under an active `RELAYS_ENV=hosted` override:
+        // 1. Editing only `settings` preserves the last working settings so
+        //    `CONTROL.wanted` sees no change and never clears `CONTROL.reach`.
+        // 2. Disabling phones (`phones = false`) while host links stay active
+        //    and the incompatible file remains on disk STILL applies
+        //    `phones = false` so `PHONES_OFF` runs while keeping valid settings.
+        // 3. Initial startup (`active = None`) lets the error surface normally.
+        let active_needs = EndpointNeeds {
+            phones: true,
+            ssh_inbound: true,
+            ssh_outbound: false,
+            settings: raw_settings.clone(),
+        };
+        let incompatible = Connections {
+            lookup: Some(Lookup::None),
+            ..Connections::default()
+        };
+        let resolve_hosted = |c: &Connections| {
+            c.resolve_env_from(
+                |k| (k == RELAYS_ENV).then(|| "hosted".to_owned()),
+                Some(&preset),
+            )
+        };
+        let (preserved, err) = reconcile_requested_needs(
+            Some(&active_needs),
+            false,
+            Some(EndpointNeeds {
+                phones: true,
+                ssh_inbound: true,
+                ssh_outbound: false,
+                settings: incompatible.clone(),
+            }),
+            resolve_hosted,
+        );
+        assert!(err.is_some());
+        assert_eq!(preserved.as_ref(), Some(&active_needs));
+
+        let (phones_off, err) = reconcile_requested_needs(
+            Some(&active_needs),
+            false,
+            Some(EndpointNeeds {
+                phones: false,
+                ssh_inbound: true,
+                ssh_outbound: false,
+                settings: incompatible.clone(),
+            }),
+            resolve_hosted,
+        );
+        assert!(err.is_some());
+        let phones_off = phones_off.expect("host links keep endpoint active");
+        assert!(
+            !phones_off.phones,
+            "turning phones off must still take effect"
+        );
+        assert!(phones_off.ssh_inbound);
+        assert_eq!(phones_off.settings, raw_settings);
+
+        let (startup, err) = reconcile_requested_needs(
+            None,
+            false,
+            Some(EndpointNeeds {
+                phones: true,
+                ssh_inbound: false,
+                ssh_outbound: false,
+                settings: incompatible.clone(),
+            }),
+            resolve_hosted,
+        );
+        assert!(err.is_none());
+        assert_eq!(startup.unwrap().settings, incompatible);
+
+        assert!(settings_push_for_change(&raw_settings, &incompatible, resolve_hosted).is_err());
+
+        // When an active relay override masks a saved `relays` edit (while
+        // keeping `lookup = "public"`), effective settings are unchanged, so
+        // `same_runtime_settings_with` returns `true` and avoids a spurious
+        // restart / `clear_reach()` broadcast to connected phones.
+        let masked_relay_edit = Connections {
+            relays: river_pilot_net::settings::Relays::custom(&["https://other.relay.example.com"])
+                .unwrap(),
+            lookup: Some(Lookup::Public),
+            ..Connections::default()
+        };
+        assert!(same_runtime_settings_with(
+            &raw_settings,
+            &masked_relay_edit,
+            0,
+            resolve_hosted
+        ));
+    }
 }

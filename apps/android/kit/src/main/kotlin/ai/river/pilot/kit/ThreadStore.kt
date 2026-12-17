@@ -450,6 +450,7 @@ class ThreadStore(
      */
     fun forgetHosts(ids: Set<String>) {
         if (ids.isEmpty()) return
+        placementUndo.forget(ids)
         for (id in ids) {
             syncs.remove(id)
             unsettled.remove(id)
@@ -832,6 +833,27 @@ class ThreadStore(
         }
     }
 
+    val placementUndo = PlacementUndo(this, scope, now)
+
+    /** Never turn a reversible command into a legacy move during a reconnect or downgrade. */
+    internal suspend fun placementCommand(move: PlacementMove, undo: Boolean): JsonElement {
+        val id = move.key.host
+        // A repeated receipt can start a refresh in the middle of Undo all.
+        if (host(id)?.syncing == true) {
+            withTimeoutOrNull(5_000) {
+                hostsFlow.first { hosts -> hosts.none { it.id == id && it.syncing } }
+            } ?: throw StoreError.HostNotReady()
+        }
+        val sync = syncs[id]?.takeIf { it.ready && it.connection === relay.openUpdate }
+            ?: throw StoreError.HostNotReady()
+        val owner = host(id)
+        if (owner?.hasCurrentSnapshot != true || owner.snapshot?.capabilities?.placementUndo != true ||
+            placementUndo.moves.value.none { it.token == move.token }) {
+            throw StoreError.HostNotReady()
+        }
+        return relay.callOn(id, "command", move.command(undo), on = sync.connection)
+    }
+
     /** Sends `name` to `host` as it is, for a call the store keeps no state for. */
     suspend fun call(
         host: String,
@@ -908,6 +930,7 @@ class ThreadStore(
                 }
             }
             relay.call(host, "act", buildJsonObject { put("action", action.json) })
+            if (action is Action.SetPlacement) placementUndo.supersede(ThreadKey(host, action.threadId))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

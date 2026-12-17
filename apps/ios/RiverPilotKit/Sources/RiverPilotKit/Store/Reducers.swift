@@ -55,6 +55,8 @@ public enum SnapshotReducer {
             return state
         }
         if let thread = event.thread {
+            // A restored row supersedes the title-only retirement in the last snapshot.
+            if thread.placement != .retired { state.retiredTitles?[thread.id] = nil }
             if let items = event.items {
                 state.items = state.items.filter { $0.threadId != event.threadId } + items
             }

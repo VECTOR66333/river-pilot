@@ -300,6 +300,15 @@ describe('threads leaving the screen', () => {
     expect(leaves.weigh(newer, () => true)).toEqual(['d']);
   });
 
+  it('forgets a pending close if the thread is used on a second visit', () => {
+    const leaves = createLeaves();
+    leaves.show(['a'], untitled('a'));
+    const read = leaves.show(['b'], untitled('a'));
+    leaves.show(['a'], untitled('a'));
+    leaves.show(['b'], untitled());
+    expect(leaves.weigh(read, () => true)).toEqual([]);
+  });
+
   it('lets a named thread or one still beside the selection go unweighed', () => {
     const leaves = createLeaves();
     leaves.show(['a', 'b'], untitled('b'));

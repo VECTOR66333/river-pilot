@@ -212,6 +212,7 @@ public final class ThreadStore {
     }
 
     public internal(set) var moving: Set<ThreadKey> = []
+    public let placementUndo = PlacementHistory()
     public var error: String?
     public private(set) var dashboardRevision = 0
     /// Monotonic counter incremented when a host snapshot or `thread` event updates a thread row,
@@ -222,7 +223,7 @@ public final class ThreadStore {
     private var stopped = false
 
     private let relay: any RelayTransport
-    private let now: @Sendable () -> Date
+    let now: @Sendable () -> Date
     /// Where each host's `TurnCache` file lives; `nil` keeps nothing on disk.
     private let cacheDirectory: URL?
     /// Legacy purgeable `Caches` folder cleaned on `clearCache()` and `forgetHosts(_:)`.
@@ -239,7 +240,7 @@ public final class ThreadStore {
     private var refusedIn: [String: Int] = [:]
     /// Repeats of each send the host answered as still running, for its backoff.
     private var inProgress: [String: Int] = [:]
-    private let commandRetry: Duration
+    let commandRetry: Duration
     private var linkConstrained = false
     /// Every cache opened, held weakly: one `turnCaches` dropped stays open
     /// while a task still holds it.
@@ -333,6 +334,7 @@ public final class ThreadStore {
         }
         self.outbox = outbox
         self.now = now
+        placementUndo.onQueueRemoval = { [weak self] in self?.drainPlacementUndos() }
         self.error = failure
         for entry in loaded {
             pending[ThreadKey(host: entry.host, thread: entry.send.item.threadId), default: []].append(entry.send)
@@ -445,6 +447,7 @@ public final class ThreadStore {
     /// per-host `cacheGenerations`. Unsent outbox entries are left untouched.
     public func forgetHosts(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
+        placementUndo.remove { ids.contains($0.key.host) }
         var targetGenerations: [String: Int] = [:]
         for id in ids {
             syncs.removeValue(forKey: id)
@@ -584,6 +587,7 @@ public final class ThreadStore {
                 for key in Array(loads.keys) { cancelTranscriptLoad(key) }
             }
             connection = state
+            drainPlacementUndos()
         case .hosts(let incoming):
             let online = incoming.filter { suppressedHosts[$0.id] == nil }
             let onlineIds = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -610,6 +614,7 @@ public final class ThreadStore {
             for info in online where syncs[info.id] == nil {
                 sync(info.id)
             }
+            drainPlacementUndos()
         case .event(let host, let event, let payload):
             receive(host: host, event: event, payload: payload)
         }
@@ -681,6 +686,7 @@ public final class ThreadStore {
     /// Applies a batch of deletions, then saves each host's list they
     /// changed once.
     private func deleteThreads(_ ids: [String]) {
+        placementUndo.remove { ids.contains($0.key.thread) }
         var changed: Set<String> = []
         // A draft or upload can start after a retirement request left the phone.
         composers = composers.filter { !ids.contains($0.key.thread) || $0.value.hasUnsentWork }
@@ -728,6 +734,7 @@ public final class ThreadStore {
         syncingHosts.insert(id)
         update(host: id) { $0.error = nil }
         Task {
+            defer { drainPlacementUndos() }
             do {
                 let result = try await relay.call(host: id, "snapshot", args: ["retired": false])
                 guard syncs[id] === entry else { return }
@@ -1154,7 +1161,7 @@ public final class ThreadStore {
 
     /// Races `work` against `timeout`, cancelling `work` on timeout and preserving outer task cancellation
     /// without blocking on non-cancellable transport continuations.
-    private func withRouteTimeout<T: Sendable>(
+    func withRouteTimeout<T: Sendable>(
         _ timeout: Duration, _ work: @escaping @Sendable () async throws -> T
     ) async throws -> T? {
         try Task.checkCancellation()

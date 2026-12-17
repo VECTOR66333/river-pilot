@@ -666,6 +666,7 @@ async fn a_retry_waiting_when_its_peer_reconnects_never_reaches_the_new_link() -
 #[tokio::test(start_paused = true)]
 async fn a_transcript_read_during_a_backoff_neither_waits_nor_restarts_the_catch_up_early()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (_remote_root, remote) = crate::session_tests::core()?;
     let (_root, core) = crate::session_tests::core()?;
     let id = "33333333-3333-4333-8333-333333333333";
@@ -1311,6 +1312,7 @@ async fn items_since_names_the_items_deleted_after_a_cursor() -> Result<()> {
 /// without being sent every id.
 #[tokio::test]
 async fn a_catch_up_drops_the_items_its_owner_deleted_since_the_last() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let pair = linked(&[SNAPSHOT_SINCE])?;
     let id = thread(&pair.owner, "Theirs")?;
     pair.hub.state.view.lock().selected = Some(id.clone());
@@ -1379,6 +1381,7 @@ async fn a_catch_up_drops_the_items_its_owner_deleted_since_the_last() -> Result
 #[tokio::test]
 async fn an_item_an_event_puts_back_after_its_deletion_is_dropped_at_the_next_catch_up()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let pair = linked(&[SNAPSHOT_SINCE])?;
     let id = thread(&pair.owner, "Theirs")?;
     pair.hub.state.view.lock().selected = Some(id.clone());
@@ -1741,6 +1744,7 @@ async fn a_whole_fetch_writes_its_items_a_chunk_at_a_time() -> Result<()> {
 /// as the owner has them.
 #[tokio::test]
 async fn a_whole_fetch_is_staged_in_pages_and_ends_as_its_owner_has_it() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (pair, id) = held_in_part(false).await?;
     let pages = Arc::new(Mutex::new(Pages::default()));
     let (owner, hub, thread_id, seen) = (
@@ -1805,6 +1809,7 @@ async fn a_whole_fetch_is_staged_in_pages_and_ends_as_its_owner_has_it() -> Resu
 /// starts over.
 #[tokio::test]
 async fn a_fetch_cut_short_leaves_the_copy_held_and_continues_from_its_last_page() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (pair, id) = held_in_part(true).await?;
     let pages = Arc::new(Mutex::new(Pages::default()));
     let seen = pages.clone();
@@ -1902,6 +1907,7 @@ async fn a_fetch_cut_short_leaves_the_copy_held_and_continues_from_its_last_page
 /// completes the thread from them.
 #[tokio::test]
 async fn pages_then_a_resync_then_a_failed_page_leave_the_copy_held() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (pair, id) = held_in_part(true).await?;
     let pages = Arc::new(Mutex::new(Pages::default()));
     let (hub, host, seen) = (pair.hub.clone(), pair.host.clone(), pages.clone());
@@ -1947,6 +1953,7 @@ async fn pages_then_a_resync_then_a_failed_page_leave_the_copy_held() -> Result<
 /// answer as it always has.
 #[tokio::test]
 async fn an_owner_without_pages_is_asked_again_from_the_first_item() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (pair, id) = held_in_part(true).await?;
     let pages = Arc::new(Mutex::new(Pages::default()));
     let seen = pages.clone();
@@ -2020,6 +2027,7 @@ async fn nothing_stays_staged_once_a_replica_is_complete_or_gone() -> Result<()>
 /// staged, and a page of a fetch another replaced is not staged.
 #[tokio::test]
 async fn a_fetch_another_replaced_writes_nothing() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (pair, id) = held_in_part(true).await?;
     let peer = pair
         .hub
@@ -2100,6 +2108,7 @@ async fn a_fetch_another_replaced_writes_nothing() -> Result<()> {
 /// it held while fetching are applied to the copy held all the same.
 #[tokio::test]
 async fn a_read_whose_fetch_was_replaced_applies_the_events_it_held() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (pair, id) = held_in_part(true).await?;
     let (owner, hub, host, thread_id) = (
         pair.owner.clone(),
@@ -2287,6 +2296,7 @@ async fn a_catch_up_that_fails_as_the_control_link_drops_keeps_nothing_held() ->
 /// are no longer held for it, and later ones apply as they arrive.
 #[tokio::test]
 async fn a_transcript_read_cancelled_mid_fetch_leaves_its_thread_live() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (_remote_root, remote) = crate::session_tests::core()?;
     let (_root, core) = crate::session_tests::core()?;
     let id = "55555555-5555-4555-8555-555555555555";
@@ -2350,6 +2360,7 @@ async fn a_transcript_read_cancelled_mid_fetch_leaves_its_thread_live() -> Resul
 /// read ends, neither it nor a catch-up runs, so nothing stays held for it.
 #[tokio::test(start_paused = true)]
 async fn a_transcript_read_a_resync_superseded_lets_go_of_its_threads_events() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (_remote_root, remote) = crate::session_tests::core()?;
     let (_root, core) = crate::session_tests::core()?;
     let id = "66666666-6666-4666-8666-666666666666";
@@ -2417,6 +2428,7 @@ async fn a_transcript_read_a_resync_superseded_lets_go_of_its_threads_events() -
 /// applied after it, in order, and the room they took given back.
 #[tokio::test]
 async fn a_catch_up_holds_a_busy_hosts_events_for_minutes() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let pair = linked(&[])?;
     let id = thread(&pair.owner, "Busy")?;
     pair.hub.state.view.lock().selected = Some(id.clone());
@@ -4191,6 +4203,7 @@ async fn shared_host_cannot_hijack_personal_replica_via_snapshot_or_event() -> R
 
 #[tokio::test]
 async fn shared_host_paginated_fetch_and_failed_sync_filter_forged_items_and_needs() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     struct FailingFetchSession {
         snapshot: Value,
     }
@@ -8693,6 +8706,7 @@ async fn disconnected_or_reconnecting_peer_returns_link_error_for_capability_gat
 #[tokio::test]
 async fn transcript_page_serves_deferred_idle_replica_without_blocking_behind_peer_sync()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     struct GatedPeerSession {
         owner: Core,
         hub_host: String,
@@ -8889,6 +8903,7 @@ async fn transcript_page_serves_deferred_idle_replica_without_blocking_behind_pe
 #[tokio::test(flavor = "multi_thread")]
 async fn synced_contended_window_read_serves_cached_stale_and_emits_transcript_stale_plus_backoff()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     struct GatedOrFailingSession {
         owner: Core,
         hub_host: String,
@@ -9340,6 +9355,7 @@ async fn re_deferral_after_syncing_releases_still_emits_transcript_stale() -> Re
 
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_read_completing_awaited_fetch_still_emits_transcript_stale() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let GatedPeerFixture {
         roots,
         hub,
@@ -9419,6 +9435,7 @@ async fn agent_read_completing_awaited_fetch_still_emits_transcript_stale() -> R
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_transcript_page_waits_for_contended_owner_and_returns_complete_history() -> Result<()>
 {
+    crate::peers::copy_items_in_this_test();
     let GatedPeerFixture {
         roots,
         hub,
@@ -9489,6 +9506,7 @@ async fn cli_transcript_page_waits_for_contended_owner_and_returns_complete_hist
 
 #[tokio::test(flavor = "multi_thread")]
 async fn backoff_retry_reaches_replacement_peer_session() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     struct CountingOwnerSession {
         owner: Core,
         hub_host: String,
@@ -9643,6 +9661,7 @@ async fn backoff_retry_reaches_replacement_peer_session() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn completion_landing_at_read_wait_timeout_still_emits_transcript_stale() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let GatedPeerFixture {
         roots,
         hub,
@@ -9777,6 +9796,7 @@ async fn copying_fork_inline_window_read_does_not_emit_transcript_stale() -> Res
 #[tokio::test(flavor = "multi_thread")]
 async fn synchronous_completion_during_backoff_emits_transcript_stale_when_backoff_ends()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     struct ToggleFailSession {
         owner: Core,
         hub_host: String,
@@ -9915,6 +9935,7 @@ async fn synchronous_completion_during_backoff_emits_transcript_stale_when_backo
 
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_window_connecting_before_completion_still_gets_transcript_stale() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let GatedPeerFixture {
         roots,
         hub,
@@ -9982,6 +10003,7 @@ async fn legacy_window_connecting_before_completion_still_gets_transcript_stale(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn copying_fork_slow_window_read_does_not_emit_transcript_stale() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let GatedPeerFixture {
         roots,
         hub,
@@ -10069,6 +10091,7 @@ async fn copying_fork_slow_window_read_does_not_emit_transcript_stale() -> Resul
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failing_background_completion_stops_retrying_after_attempt_cap() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     struct FailingItemsSession {
         owner: Core,
         hub_host: String,

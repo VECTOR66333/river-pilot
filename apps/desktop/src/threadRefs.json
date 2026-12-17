@@ -70,6 +70,9 @@
     "open_document": [
       "action.id"
     ],
+    "place_with_undo": [
+      "action.id"
+    ],
     "report_error": [
       "action.id"
     ],
@@ -129,6 +132,9 @@
       "action.id"
     ],
     "stop": [
+      "action.id"
+    ],
+    "undo_placement": [
       "action.id"
     ]
   },

@@ -732,6 +732,8 @@ fn tier(action: &Action) -> Tier {
         | Action::ForkToHost { .. }
         | Action::CloseThread { .. }
         | Action::DeleteThread { .. }
+        | Action::PlaceWithUndo { .. }
+        | Action::UndoPlacement { .. }
         | Action::SetDelegate { .. }
         | Action::SetFlag { .. }
         | Action::SaveDraft { .. }
@@ -763,6 +765,8 @@ fn acting_on_another_thread_follows_one_table_of_authority() {
         json!({"action":"send_queued","id":"t","request":"r","delivery":"now"}),
         json!({"action":"send_queued","id":"t","request":"r","delivery":"now","prompt":"p"}),
         json!({"action":"set_placement","id":"t","placement":"backlog"}),
+        json!({"action":"place_with_undo","id":"t","from":"active","placement":"backlog","token":"a"}),
+        json!({"action":"undo_placement","id":"t","token":"a"}),
         json!({"action":"set_hold","id":"t","hold":"waiting"}),
         json!({"action":"set_reports_to","id":"t","thread":"c"}),
         json!({"action":"set_persistent","id":"t","persistent":null}),
@@ -1209,6 +1213,53 @@ fn caller_heard(store: &mut Store, waiting: &Waiting) -> Vec<crate::delegation::
         .filter(|event| event.request_id.as_deref() == Some(waiting.request.as_str()))
         .map(|event| event.kind)
         .collect()
+}
+
+#[tokio::test]
+async fn placement_undo_rolls_back_failed_expiry_and_retries_once_after_restart()
+-> anyhow::Result<()> {
+    use crate::placement_undo::{finalize_due, place};
+    use crate::stop_all_tests::{locked_store, reopen_with};
+    let root = tempfile::tempdir()?;
+    let mut store = locked_store(root.path())?;
+    let waiting = waiting_on_a_question(&mut store, root.path());
+    let id = waiting.id.as_str();
+    let (core, _) = collecting_core(root.path(), store);
+    let token = uuid::Uuid::new_v4().to_string();
+    place(
+        &core,
+        id,
+        Placement::Active,
+        Placement::Retired,
+        &token,
+        None,
+        core.state.agent.epochs(id),
+    )?;
+    core.state.store.lock().conn.execute_batch(
+        "UPDATE placement_undos SET expires_at='2000-01-01';
+         CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON peer_inbox BEGIN
+             SELECT RAISE(ABORT, 'delivery failed');
+         END;",
+    )?;
+    assert!(format!("{:#}", finalize_due(&core).unwrap_err()).contains("delivery failed"));
+    {
+        let mut store = core.state.store.lock();
+        assert!(store.has_deferred_retirement(id)?);
+        assert_eq!(store.pending_question(id)?.unwrap().id, waiting.question);
+        assert!(caller_heard(&mut store, &waiting).is_empty());
+    }
+    let reopened = reopen_with(core, || locked_store(root.path())).await?;
+    let (core, _) = collecting_core(root.path(), reopened);
+    assert_eq!(finalize_due(&core)?, 1);
+    assert_eq!(finalize_due(&core)?, 0);
+    let mut store = core.state.store.lock();
+    assert!(store.pending_question(id)?.is_none());
+    assert!(store.thread(id)?.queue_paused);
+    assert_eq!(
+        caller_heard(&mut store, &waiting),
+        [crate::delegation::PeerKind::Failure]
+    );
+    Ok(())
 }
 
 #[tokio::test]

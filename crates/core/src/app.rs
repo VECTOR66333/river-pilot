@@ -818,6 +818,10 @@ pub fn start(core: &Core) {
                     Ok(())
                 }),
                 (
+                    "Finalizing expired placement undo windows",
+                    crate::placement_undo::finalize_due(&worker).map(|_| ()),
+                ),
+                (
                     "Resuming persistent threads",
                     crate::sleep::resume_persistent(&worker),
                 ),

@@ -83,6 +83,11 @@ pub enum Mode {
 /// or a test's stand-in.
 pub(crate) trait Source {
     fn pointer(&self, channel: Channel) -> Result<release::Pointer>;
+    /// Reads the authoritative GitHub Releases channel pointer directly,
+    /// bypassing the CDN, to cross-check `github_channel_build` on build changes.
+    fn github_pointer(&self, channel: Channel) -> Result<release::Pointer> {
+        self.pointer(channel)
+    }
     /// GitHub's comparison status of commit `head` to commit `base`
     /// (`order::order`).
     fn compare(&self, base: &str, head: &str) -> Result<String>;
@@ -110,6 +115,10 @@ struct GitHub;
 impl Source for GitHub {
     fn pointer(&self, channel: Channel) -> Result<release::Pointer> {
         release::pointer(channel)
+    }
+
+    fn github_pointer(&self, channel: Channel) -> Result<release::Pointer> {
+        release::pointer_from_github(channel)
     }
 
     fn compare(&self, base: &str, head: &str) -> Result<String> {
@@ -611,7 +620,16 @@ fn check_and_stage(
     };
     let basis = installed.as_ref().map(|installed| installed.id.clone());
     report(Event::Checking);
-    let pointer = source.pointer(channel)?;
+    let installed_for_check = if mode == Mode::Reinstall {
+        None
+    } else {
+        installed.as_ref().map(|build| &build.id)
+    };
+    let pointer = crate::cdn_pointer::verify_against_github(
+        source.pointer(channel)?,
+        installed_for_check,
+        || source.github_pointer(channel),
+    )?;
     let published = Build {
         id: pointer.build.clone(),
         channel,
@@ -2833,6 +2851,8 @@ mod tests {
                     build: BuildId::parse("261001-aaaaaaaa").unwrap(),
                     build_timestamp: None,
                     manifest: "repos/riverai-org/river-pilot/releases/assets/1".to_owned(),
+                    from_cdn: false,
+                    github_channel_build: None,
                 })
             }
             fn compare(&self, _base: &str, _head: &str) -> Result<String> {

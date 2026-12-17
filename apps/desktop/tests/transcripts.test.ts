@@ -1467,6 +1467,26 @@ describe('transcript cache', () => {
     expect(trimmed.items.some((entry) => entry.id === 'item-2')).toBe(true);
   });
 
+  it('does not count an empty peer page as current while checking for work done elsewhere', async () => {
+    const next = deferred<TranscriptPage>();
+    const read = vi.fn().mockResolvedValueOnce(page([])).mockReturnValueOnce(next.promise);
+    const cache = createTranscriptCache(read, undefined, () => true);
+    const leave = cache.subscribe('a', vi.fn());
+    expect(cache.knownEmpty('a')).toBe(false);
+    await cache.ensure('a');
+    expect(cache.knownEmpty('a')).toBe(true);
+    leave();
+    await Promise.resolve();
+    expect(cache.knownEmpty('a')).toBe(false);
+    const stop = cache.subscribe('a', vi.fn());
+    const refresh = cache.ensure('a');
+    expect(cache.knownEmpty('a')).toBe(false);
+    next.resolve(page([item(1)]));
+    await refresh;
+    expect(cache.knownEmpty('a')).toBe(false);
+    stop();
+  });
+
   it('refreshes a warm peer thread on revisit after transcript-stale without showing a loading state', async () => {
     const first = item(1, { threadId: 'peer', kind: 'user', text: 'Run checks' });
     const finalReply = item(2, {

@@ -15,6 +15,7 @@ struct ThreadListView: View {
     @State private var scopePicker: (isStop: Bool, hosts: [HostState])?
     @State private var stopTargets: [HostState]?
     @State private var confirming: PlacementEdit?
+    @State private var reviewingMoves = false
     @State private var moveErrors: [ThreadKey: String] = [:]
 
     private var entries: [HostState] { model.knownComputerEntries }
@@ -39,6 +40,34 @@ struct ThreadListView: View {
     }
 
     var body: some View {
+        let moves = model.store.placementUndo.visible
+        VStack(spacing: 0) {
+            threadList
+                .frame(minHeight: 52) // Keep the root controls clear even with a long batch.
+                .contentMargins(.bottom, moves.isEmpty ? Theme.Metrics.dockClearance : 8, for: .scrollContent)
+            if !moves.isEmpty {
+                PlacementUndoBar(store: model.store, moves: moves, expanded: $reviewingMoves)
+                    .padding(.horizontal, Theme.Metrics.margin)
+                    .padding(.top, 8)
+                    .padding(.bottom, Theme.Metrics.dockHeight + 10)
+                    .layoutPriority(1)
+            }
+        }
+        .onChange(of: moves.count) { if moves.count < 2 { reviewingMoves = false } }
+        .rootChrome(model: model, title: placement == .backlog ? "Backlog" : "Threads", scrolled: scrolled,
+                    fadeHeight: moves.isEmpty ? 130 : 0) {
+            Menu {
+                sidebarOptions
+            } label: {
+                BarButtonLabel(systemImage: "line.3.horizontal.decrease")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Sidebar options")
+            .accessibilityIdentifier("sidebar-options")
+        }
+    }
+
+    private var threadList: some View {
         let store = model.store
         let chief = placement == .active ? model.chief : nil
         let pairedNames = Dictionary(model.pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
@@ -61,7 +90,7 @@ struct ThreadListView: View {
             fallbackHostId: fallbackHostId, hasPairings: !model.pairings.isEmpty)
         let showSyncBanner = SyncBanner.shouldShow(hasRows: !sections.isEmpty, emptyState: empty)
         let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
-        List {
+        return List {
             Group {
                 RootHeader(
                     label: placement == .backlog ? "Backlog" : "Threads",
@@ -172,20 +201,9 @@ struct ThreadListView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(14)
         .scrollContentBackground(.hidden)
-        .contentMargins(.bottom, Theme.Metrics.dockClearance, for: .scrollContent)
         .contentMargins(.top, 0, for: .scrollContent)
         .environment(\.defaultMinListRowHeight, 40)
         .onScrolledPastHeader($scrolled)
-        .rootChrome(model: model, title: placement == .backlog ? "Backlog" : "Threads", scrolled: scrolled) {
-            Menu {
-                sidebarOptions
-            } label: {
-                BarButtonLabel(systemImage: "line.3.horizontal.decrease")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Sidebar options")
-            .accessibilityIdentifier("sidebar-options")
-        }
         .sensoryFeedback(.selection, trigger: arranging?.id)
         .sheet(item: $arranging) { arrangement in
             ArrangeWarpsSheet(model: model, arrangement: arrangement)
@@ -244,6 +262,7 @@ struct ThreadListView: View {
         moveErrors[edit.key] = nil
         Task {
             do { try await model.store.applyPlacement(edit) }
+            catch is PlacementRefused { moveErrors[edit.key] = "The computer declined the move." }
             catch is PlacementChanged { moveErrors[edit.key] = "The thread or connection changed. Check the list and try again." }
             catch RelayError.hostError(_, _, let reason) { moveErrors[edit.key] = reason }
             catch RelayError.notConnected { moveErrors[edit.key] = "Not sent. Reconnect and try again." }
@@ -267,6 +286,19 @@ struct ThreadListView: View {
 
     @ViewBuilder
     private var sidebarOptions: some View {
+        let history = model.store.placementUndo
+        if !history.moves.isEmpty {
+            if let latest = history.latest {
+                Button("Undo move of “\(latest.title)”", systemImage: "arrow.uturn.backward") {
+                    model.store.undoPlacements([latest])
+                }
+            }
+            Button("Review thread moves", systemImage: "clock.arrow.circlepath") {
+                history.review()
+                reviewingMoves = history.moves.count > 1
+            }
+            Divider()
+        }
         let stopScope = ThreadListStopAllScope.resolve(model: model)
         Button("Stop all threads…") { triggerStopOrResume(isStop: true, scope: stopScope) }
             .disabled(stopScope == .disabled || model.stopAllBusy).accessibilityIdentifier("stop-all")

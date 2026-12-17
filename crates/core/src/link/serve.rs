@@ -798,6 +798,10 @@ impl Drop for Waiting<'_> {
 }
 
 impl peers::Session for Calls {
+    fn data_calls(&self) -> bool {
+        self.data.lock().is_some()
+    }
+
     fn request(
         &self,
         request: Request,
@@ -4354,6 +4358,21 @@ mod forward_tests {
             calls.state()["daemon"]["capabilities"],
             json!([crate::link::DISMISS_QUESTION])
         );
+    }
+
+    /// A daemon that dialed in carries data calls on its data connection
+    /// while that connection answers them, and on control otherwise.
+    #[test]
+    fn an_inbound_peer_carries_data_calls_while_its_data_connection_answers() {
+        use crate::peers::Session;
+        let calls = Calls::new("laptop".into());
+        assert!(!calls.data_calls());
+        let (out, _lines) = mpsc::unbounded_channel();
+        calls.data_opened(out.clone());
+        assert!(calls.data_calls());
+        calls.data_closed(&out);
+        assert!(!calls.data_calls());
+        assert!(!calls.data_lane());
     }
 
     #[test]

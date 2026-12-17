@@ -1,4 +1,4 @@
-import { hostOf, hostOffline, useHosts } from './hosts';
+import { hostOf, hostOffline, useHostDirectory } from './hosts';
 import type { Thread } from './types';
 
 /** A stable hue per host name, so a host keeps its colour across launches. */
@@ -66,16 +66,17 @@ export function HostIconPaths({ local, offline }: { local: boolean; offline: boo
  * strike-through when offline.
  */
 export function HostGlyph({ thread, size = 12 }: { thread: Pick<Thread, 'host'>; size?: number }) {
-  const hosts = useHosts();
-  if (hosts.config.hosts.length === 0) return null;
-  const link = hostOf(thread, hosts);
-  const local = link === null && (!thread.host || thread.host === hosts.self.id);
-  const name = link?.name ?? (local ? hosts.self.name : (thread.host ?? '').slice(0, 8));
+  const config = useHostDirectory((hosts) => hosts.config);
+  const self = useHostDirectory((hosts) => hosts.self);
+  const link = useHostDirectory((hosts) => hostOf(thread, hosts));
+  if (config.hosts.length === 0) return null;
+  const local = link === null && (!thread.host || thread.host === self.id);
+  const name = link?.name ?? (local ? self.name : (thread.host ?? '').slice(0, 8));
   const offline =
-    link === null ? !local && !!hosts.self.id : hostOffline(link) && link.state !== 'connecting';
+    link === null ? !local && !!self.id : hostOffline(link) && link.state !== 'connecting';
   const syncing =
     !local && !offline && link !== null && (link.state === 'connecting' || !link.synced);
-  const isDefault = (hosts.config.defaultHost || '') === (local ? '' : name);
+  const isDefault = (config.defaultHost || '') === (local ? '' : name);
   const title = offline ? `${name} offline` : syncing ? `${name} syncing` : `runs on ${name}`;
   return (
     <svg

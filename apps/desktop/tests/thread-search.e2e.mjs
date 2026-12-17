@@ -180,11 +180,18 @@ describe('Sidebar search', () => {
       timeoutMsg: '⌘⇧F did not focus the search box',
     });
 
+    // Search hides the expanded list without discarding its existing rows.
+    const row = `nav .thread-row[data-thread="${id}"]`;
+    await $(row).waitForDisplayed();
+    await browser.execute((selector) => {
+      window.originalThreadRow = document.querySelector(selector);
+    }, row);
     // A title match shows at once and opens its thread.
     await box.setValue('long HIST');
     const title = $(`section[aria-label="Threads"] [data-match-thread="${id}"]`);
     await title.waitForDisplayed();
-    assert.equal(await $('nav[aria-label="Threads"]').isExisting(), false);
+    assert.equal(await $('nav[aria-label="Threads"]').isDisplayed(), false);
+    assert.equal(await $(row).isDisplayed(), false);
     await title.click();
     await browser.waitUntil(async () => (await invoke('snapshot')).view.selected === id);
     assert.equal(await title.getAttribute('aria-current'), 'true');
@@ -193,6 +200,17 @@ describe('Sidebar search', () => {
     await $('[aria-label="Forward"]').click();
     await browser.waitUntil(async () => (await invoke('snapshot')).view.selected === id);
     assert.equal(await box.getValue(), 'long HIST');
+    await box.click();
+    await browser.keys('Escape');
+    await $(`${row}.selected`).waitForDisplayed();
+    assert.equal(
+      await browser.execute((selector) => {
+        const reused = document.querySelector(selector) === window.originalThreadRow;
+        delete window.originalThreadRow;
+        return reused;
+      }, row),
+      true,
+    );
 
     await box.setValue('"Inspect result 3" from:user');
     await browser.waitUntil(async () => (await $$('.search-hit').length) > 0, {
@@ -366,6 +384,7 @@ describe('Sidebar search', () => {
     await $('.context-menu').$('button=Rename…').click();
     const field = $(`${row} input[aria-label="Thread name"]`);
     await field.waitForDisplayed();
+    assert.equal(await $('nav input[aria-label="Thread name"]').isExisting(), false);
     await field.setValue('Shelved migration plan');
     await browser.keys('Enter');
     await browser.waitUntil(
@@ -376,6 +395,11 @@ describe('Sidebar search', () => {
     );
     await browser.waitUntil(async () => (await $(title).getText()) === 'Shelved migration plan');
     assert.equal(await box.getValue(), 'shelved');
+    await box.click();
+    await browser.keys('Escape');
+    const restored = $(`nav .thread-row[data-thread="${id}"] .thread-label`);
+    await restored.waitForDisplayed();
+    assert.equal(await restored.getText(), 'Shelved migration plan');
   });
 
   it('restores a finished subthread found by search as an independent thread', async () => {

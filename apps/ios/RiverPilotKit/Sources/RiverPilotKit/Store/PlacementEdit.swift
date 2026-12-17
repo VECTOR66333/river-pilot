@@ -5,6 +5,7 @@ public struct PlacementEdit: Equatable, Sendable {
     let title: String
     public let from: Placement
     public let to: Placement
+    let reversible: Bool
     let generation: Int
     let children: Set<ThreadKey>
     let questions: Set<String>
@@ -22,7 +23,7 @@ public struct PlacementEdit: Equatable, Sendable {
     }
 
     public var confirmation: String? {
-        guard to != .active else { return nil }
+        guard to != .active, !reversible else { return nil }
         let retiring = to == .retired
         let title = self.title.isEmpty ? "Untitled" : self.title
         var lines = [retiring
@@ -54,9 +55,11 @@ extension ThreadStore {
         var live: [ThreadKey: Int] = [:]
         var retiredTitles: [String: [String: String]] = [:]
         var questions: [ThreadKey: Set<String>] = [:]
+        var approvals = Set<ThreadKey>()
         for host in hosts {
             guard let snapshot = host.snapshot else { continue }
-            let current = hasCurrentSnapshot(host.id) && snapshot.capabilities?.placementEdits == true
+            let current = hasCurrentSnapshot(host.id)
+                && (snapshot.capabilities?.placementEdits == true || snapshot.capabilities?.placementUndo == true)
             func key(_ id: String) -> ThreadKey { ThreadKey(host: host.id, thread: id) }
             if current { retiredTitles[host.id] = snapshot.retiredTitles }
             for row in snapshot.sidebarThreads ?? [] {
@@ -67,8 +70,9 @@ extension ThreadStore {
                 rows[key(thread.id)] = thread
                 if current { live[key(thread.id)] = host.syncGeneration }
             }
-            for item in snapshot.items where item.kind == .question && item.isPendingRequest {
-                questions[key(item.threadId), default: []].insert(item.id)
+            for item in snapshot.items where item.isPendingRequest {
+                if item.kind == .approval { approvals.insert(key(item.threadId)) }
+                else { questions[key(item.threadId), default: []].insert(item.id) }
             }
         }
         let lookup = ParentLookup(keys: rows.keys)
@@ -79,8 +83,9 @@ extension ThreadStore {
             }
         }
         var result: [ThreadKey: [PlacementEdit]] = [:]
+        let busy = moving.union(placementUndo.queuedKeys)
         for (key, generation) in live {
-            guard let row = rows[key], row.parent == nil, row.placement != .retired, !moving.contains(key) else { continue }
+            guard let row = rows[key], row.parent == nil, row.placement != .retired, !busy.contains(key) else { continue }
             var descendants = Set<ThreadKey>()
             var stack = children[key] ?? []
             while let child = stack.popLast() {
@@ -90,18 +95,21 @@ extension ThreadStore {
             }
             let unknown = descendants.contains { live[$0] == nil }
             let persistent = descendants.contains { rows[$0]?.persistent != nil }
+            let capabilities = host(key.host)?.snapshot?.capabilities
             func edit(_ to: Placement) -> PlacementEdit {
-                PlacementEdit(key: key, title: row.title, from: row.placement, to: to, generation: generation,
-                              children: descendants, questions: questions[key] ?? [], status: row.status,
+                PlacementEdit(key: key, title: row.title, from: row.placement, to: to,
+                              reversible: to != .active && capabilities?.placementUndo == true,
+                              generation: generation, children: descendants, questions: questions[key] ?? [], status: row.status,
                               persistent: row.persistent != nil, persistentChildren: persistent, unknownChildren: unknown)
             }
-            if row.placement == .backlog { result[key] = [edit(.active)] }
+            if row.placement == .backlog, capabilities?.placementEdits == true { result[key] = [edit(.active)] }
             guard row.delegate != true, !descendants.contains(where: { rows[$0]?.delegate == true }) else { continue }
             if row.placement == .active { result[key] = [edit(.backlog)] }
             // The owner settles peer requests on retirement. Only work still
             // on this phone counts as unsent, not the owner's queue or callers.
-            guard !row.isRunning, !unknown, !descendants.contains(where: {
-                rows[$0]?.delegation != "finished" || rows[$0]?.isRunning == true || rows[$0]?.status == .waiting || questions[$0] != nil
+            guard !row.isRunning, !approvals.contains(key), !unknown, !descendants.contains(where: {
+                rows[$0]?.delegation != "finished" || rows[$0]?.isRunning == true || rows[$0]?.status == .waiting
+                    || questions[$0] != nil || approvals.contains($0)
             }), !descendants.union([key]).contains(where: {
                 pending[$0]?.isEmpty == false || composers[$0]?.hasUnsentWork == true
             }) else { continue }
@@ -120,8 +128,14 @@ extension ThreadStore {
             if hasCurrentSnapshot(key.host), host(key.host)?.thread(key.thread)?.placement == edit.from {
                 resync(host: key.host)
             }
+            drainPlacementUndos()
         }
-        try await performAction(host: key.host, .setPlacement(threadId: key.thread, placement: edit.to))
+        if edit.reversible {
+            try await placeWithUndo(edit)
+        } else {
+            try await performAction(host: key.host, .setPlacement(threadId: key.thread, placement: edit.to))
+            placementUndo.remove { $0.key == key }
+        }
     }
 }
 

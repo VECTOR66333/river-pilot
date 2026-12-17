@@ -1286,6 +1286,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS dissolved_warps(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS kill_receipts(thread_id TEXT NOT NULL, kill TEXT NOT NULL, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), state TEXT NOT NULL DEFAULT 'pending', error TEXT, PRIMARY KEY(thread_id,kill));
             CREATE TABLE IF NOT EXISTS command_receipts(command TEXT PRIMARY KEY, author TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'accepted', error TEXT, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+            CREATE TABLE IF NOT EXISTS placement_undos(seq INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, expires_at TEXT NOT NULL, body TEXT NOT NULL, journal_id INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS placement_undos_thread ON placement_undos(thread_id, seq DESC);
+            CREATE INDEX IF NOT EXISTS placement_undos_expires ON placement_undos(expires_at);
+            CREATE TABLE IF NOT EXISTS deferred_retirements(token TEXT NOT NULL REFERENCES placement_undos(token) ON DELETE CASCADE, thread_id TEXT NOT NULL, PRIMARY KEY(token, thread_id));
+            CREATE INDEX IF NOT EXISTS deferred_retirements_thread ON deferred_retirements(thread_id);
             CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS peer_inbox(seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
             -- Phones' push tokens, from before River Pilot stopped sending pushes. A build
@@ -1385,6 +1390,7 @@ impl Store {
                 "thread database size"
             );
             watch.lap("schema");
+            crate::placement_undo::invalidate_legacy_moves(&tx)?;
             Self::daily_schema(&tx)?;
             Self::watch_schema(&tx)?;
             Self::needs_schema(&tx)?;
@@ -1775,6 +1781,9 @@ impl Store {
             .filter(|thread| store.owns(thread) && thread.placement == Placement::Retired)
             .collect();
         for id in store.closable_ids(&retired)? {
+            if store.has_pending_placement_undo(&id)? {
+                continue;
+            }
             store.delete_closable(&id)?;
             let archive = store.forget_thread_archive(&id);
             if archive.exists() {
@@ -1869,7 +1878,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=6 => return Ok(()),
+            2..=7 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -1920,15 +1929,14 @@ impl Store {
 
     fn rebase_retired_from_zero(&self, rows: &[Thread]) -> Result<()> {
         let gap = crate::warps::RETIRED_GAP;
-        let tx = self.conn.unchecked_transaction()?;
-        let mut stmt =
-            tx.prepare("UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1")?;
-        for (i, t) in rows.iter().enumerate() {
-            stmt.execute(params![t.id, (i as i64).saturating_mul(gap)])?;
-        }
-        drop(stmt);
-        tx.commit()?;
-        Ok(())
+        atomically_conn(&self.conn, "rebase_retired", |conn| {
+            let mut stmt =
+                conn.prepare("UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1")?;
+            for (i, t) in rows.iter().enumerate() {
+                stmt.execute(params![t.id, (i as i64).saturating_mul(gap)])?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn sync_flag_schema_version(&self) -> Result<()> {
@@ -3860,6 +3868,7 @@ impl Store {
         let mark_tx = |store: &mut Self| -> Result<usize> {
             atomically_conn(&store.conn, "mark_deleted", |conn| {
                 conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
+                crate::placement_undo::invalidate_conn(conn, id)?;
                 crate::delegation::relog_owned_requests_for_flag_change(conn, id, &store.host)?;
                 let marked =
                     crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, id)?;
@@ -3911,12 +3920,22 @@ impl Store {
         Ok(())
     }
 
+    /// Storage-only tests have no runtime to notify after commit.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delete_thread(&mut self, id: &str) -> Result<Thread> {
+        self.delete_thread_with_effects(id)
+            .map(|(thread, _)| thread)
+    }
+
     /// Deletes thread `id` for good, from any placement: checks, in one
     /// savepoint with the write, that it is owned here, idle, not being set
     /// up or copied (`setting_up`), not published, and has no live
     /// subthread, then marks it deleted. Its other rows are left for
     /// `crate::purge`.
-    pub fn delete_thread(&mut self, id: &str) -> Result<Thread> {
+    pub(crate) fn delete_thread_with_effects(
+        &mut self,
+        id: &str,
+    ) -> Result<(Thread, crate::placement_undo::Settlement)> {
         // Commit under `PRAGMA synchronous = FULL` (+ macOS `fullfsync = ON`)
         // so SQLite flushes `-wal` before updating `-shm` visibility; no
         // independent replication reader (`sync::replica`) can observe and
@@ -3948,7 +3967,8 @@ impl Store {
                         if children == 1 { "" } else { "s" }
                     );
                 }
-                store.mark_deleted(id)
+                let effects = crate::placement_undo::settle_before_delete(store, &thread)?;
+                Ok((store.mark_deleted(id)?, effects))
             })
         })
     }
@@ -4045,6 +4065,12 @@ impl Store {
     }
 
     pub fn patch(&mut self, patch: Value) -> Result<Thread> {
+        self.patch_inner(patch, false)
+    }
+
+    /// Only `placement_undo` defers retirement. It records the inverse and the
+    /// work to settle on expiry in the same transaction as this patch.
+    pub(crate) fn patch_inner(&mut self, patch: Value, reversible: bool) -> Result<Thread> {
         let object = patch
             .as_object()
             .context("Thread patch must be an object")?;
@@ -4099,14 +4125,26 @@ impl Store {
             thread.nudge = None;
             thread.allowed.clear();
         }
+        let suspend_question = reversible && old.status == Status::Waiting;
         if thread.placement == Placement::Retired
+            && !suspend_question
             && old.status.busy()
             && (old.status != Status::Delegating || !self.retirement_settles(id)?)
         {
             bail!("Stop the active turn before retiring this thread");
         }
-        if thread.placement == Placement::Retired && old.status == Status::Delegating {
+        if thread.placement == Placement::Retired
+            && (old.status == Status::Delegating || suspend_question)
+        {
             thread.status = Status::Idle;
+        }
+        if reversible
+            && thread.delegated()
+            && thread.delegation == Some(crate::model::Delegation::Finished)
+            && thread.placement != Placement::Retired
+        {
+            thread.parent = None;
+            thread.delegation = None;
         }
         if thread.placement == Placement::Retired {
             self.may_retire(&thread)?;
@@ -4184,7 +4222,9 @@ impl Store {
             .filter(|child| child.id != id && family.contains(&child.id))
             .collect::<Vec<_>>();
         for (index, child) in children.iter_mut().enumerate() {
-            if child.placement != Placement::Retired || thread.placement == Placement::Retired {
+            if child.placement != Placement::Retired
+                || (!reversible && thread.placement == Placement::Retired)
+            {
                 crate::delegation::keeps_pin(child, thread.placement, child.warp.as_deref())?;
                 if child.placement != Placement::Retired && thread.placement == Placement::Retired {
                     child.last_used_at = thread.last_used_at.clone();
@@ -4193,6 +4233,15 @@ impl Store {
                 if child.placement == Placement::Retired {
                     child.sleep = None;
                     child.nudge = None;
+                    if reversible {
+                        child.persistent = None;
+                        child.reminder = None;
+                        child.retire_on_idle = false;
+                        child.allowed.clear();
+                        if matches!(child.status, Status::Waiting | Status::Delegating) {
+                            child.status = Status::Idle;
+                        }
+                    }
                 }
                 child.position = if thread.placement == Placement::Retired {
                     let offset = (index as i64 + 1)
@@ -4231,7 +4280,7 @@ impl Store {
         if self.owns(&old) {
             thread.rev = old.rev + 1;
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
             "UPDATE threads SET body=?2 WHERE id=?1",
             params![id, serde_json::to_string(&thread)?],
@@ -4241,6 +4290,15 @@ impl Store {
                 "UPDATE threads SET body=?2 WHERE id=?1",
                 params![child.id, serde_json::to_string(&child)?],
             )?;
+        }
+        if !reversible && thread.placement != old.placement {
+            crate::placement_undo::invalidate_conn(&tx, id)?;
+            for child in children
+                .iter()
+                .filter(|child| child.placement == thread.placement)
+            {
+                crate::placement_undo::invalidate_conn(&tx, &child.id)?;
+            }
         }
         for key in ["title", "hold", "model", "instructions", "instructionsFile"] {
             if let Some(new) = patch.get(key) {
@@ -4260,7 +4318,10 @@ impl Store {
         sync_flag_schema_version_for_change(&tx, !old.flags.is_empty(), !thread.flags.is_empty())?;
         tx.commit()?;
         record_flagged_thread(&self.host, &thread.id, &thread.flags);
-        if thread.placement == Placement::Retired && old.placement != Placement::Retired {
+        if !reversible
+            && thread.placement == Placement::Retired
+            && old.placement != Placement::Retired
+        {
             for retired in std::iter::once(&thread).chain(&children) {
                 if self
                     .skip_pending_question(
@@ -4428,20 +4489,21 @@ impl Store {
         .collect()
     }
 
-    /// Deletes a closable thread. Returns `None` when it holds saved content,
-    /// else the watchers whose undelivered digests about it were dropped.
+    /// Deletes a closable thread. Returns `None` when it holds saved content
+    /// or is protected by a pending placement-undo window, else the watchers
+    /// whose undelivered digests about it were dropped.
     pub fn delete_empty_thread(&mut self, id: &str) -> Result<Option<Vec<String>>> {
-        if !self.closable(&self.thread(id)?)? {
+        if self.has_pending_placement_undo(id)? || !self.closable(&self.thread(id)?)? {
             return Ok(None);
         }
         self.delete_closable(id).map(Some)
     }
 
-    fn delete_closable(&mut self, id: &str) -> Result<Vec<String>> {
+    pub(crate) fn delete_closable(&mut self, id: &str) -> Result<Vec<String>> {
         let has_shares =
             crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(&self.conn, id)?;
         let close_tx = |store: &mut Self| -> Result<(Vec<String>, usize)> {
-            let tx = store.conn.transaction()?;
+            let tx = store.conn.savepoint()?;
             let recipients = {
                 let mut statement = tx.prepare(
                     "DELETE FROM peer_inbox WHERE consumed=0 AND json_extract(body,'$.from')=?1 AND json_extract(body,'$.kind')='watch' RETURNING recipient",
@@ -4458,6 +4520,7 @@ impl Store {
             for table in ["events", "journal", "workspaces"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
             }
+            crate::placement_undo::invalidate_conn(&tx, id)?;
             tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
             let marked = crate::artifact_shares::mark_thread_shares_pending_revoke_conn(&tx, id)?;
             if marked > 0 {
@@ -5354,7 +5417,7 @@ impl Store {
             if event.get("status").is_some() {
                 let current_ver: i64 =
                     conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-                if current_ver >= 6 {
+                if current_ver == 6 {
                     sync_flag_schema_version_conn(conn)?;
                 }
             }
@@ -6040,7 +6103,8 @@ pub(crate) fn ensure_flag_schema_version_conn(
     let target = target
         .max(crate::events_archive::fence(conn)?)
         .max(crate::artifact_shares::fence(conn)?)
-        .max(crate::team_sharing::external_caller_fence(conn)?);
+        .max(crate::team_sharing::external_caller_fence(conn)?)
+        .max(crate::placement_undo::fence(conn)?);
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current != target {
         #[cfg(test)]
@@ -6052,11 +6116,9 @@ pub(crate) fn ensure_flag_schema_version_conn(
     Ok(())
 }
 
-/// Fast-path schema version maintenance for a single thread write/delete:
-/// Keeps `PRAGMA user_version` in sync with flag/external-team fences on
-/// thread writes: fast-paths normal unflagged writes when `user_version < 6`,
-/// bumps directly on flag writes, and re-evaluates fences via partial indexes
-/// when flags drop or while `user_version >= 6` (external-team state).
+/// A status change can release the external-team fence (6), but not the
+/// retirement fence (7). Settlement rechecks all fences, so ordinary thread
+/// writes need not do that work throughout the Undo window.
 pub(crate) fn sync_flag_schema_version_for_change(
     conn: &rusqlite::Connection,
     was_flagged: bool,
@@ -6069,7 +6131,7 @@ pub(crate) fn sync_flag_schema_version_for_change(
         return sync_flag_schema_version_conn(conn);
     }
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current >= 6 {
+    if current == 6 {
         return sync_flag_schema_version_conn(conn);
     }
     Ok(())

@@ -671,6 +671,9 @@ jobs:
           AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
           # As the macOS job's build: the vendor sign-ins this release offers.
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
+          RIVER_PILOT_UPDATER_CDN_URL: ${{ vars.RIVER_PILOT_UPDATER_CDN_URL }}
+          RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
+          RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
           version=$(python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" | jq -er .version)
           pnpm=(npx --yes "$(node -p 'require("./apps/desktop/package.json").packageManager')")
@@ -1016,6 +1019,9 @@ jobs:
         shell: pwsh
         env:
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
+          RIVER_PILOT_UPDATER_CDN_URL: ${{ vars.RIVER_PILOT_UPDATER_CDN_URL }}
+          RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
+          RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -1188,6 +1194,9 @@ jobs:
           # The vendor sign-ins this release offers; unset, none
           # (docs/releasing.md, "Build-time settings").
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
+          RIVER_PILOT_UPDATER_CDN_URL: ${{ vars.RIVER_PILOT_UPDATER_CDN_URL }}
+          RIVER_PILOT_HOSTED_IROH_RELAYS: ${{ vars.RIVER_PILOT_HOSTED_IROH_RELAYS }}
+          RIVER_PILOT_HOSTED_IROH_LOOKUP: ${{ vars.RIVER_PILOT_HOSTED_IROH_LOOKUP }}
         run: |
           scripts/build-macos-app.sh "$RUNNER_TEMP/river-pilot-build"
           if [ "$AUTO_RELEASE" = true ]; then
@@ -1507,6 +1516,41 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ${{ env.AUTO_RELEASE_CHECKSUMS }}
+
+      - name: Authenticate to Google Cloud for CDN pointer publish
+        id: cdn_gcp_auth
+        if: >-
+          env.RELEASE_MODE == 'publish'
+          && env.RELEASE_SKIPPED != 'true'
+          && vars.RIVER_PILOT_UPDATER_CDN_BUCKET != ''
+          && vars.RIVER_PILOT_UPDATER_CDN_WIF_PROVIDER != ''
+          && vars.RIVER_PILOT_UPDATER_CDN_SERVICE_ACCOUNT != ''
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.RIVER_PILOT_UPDATER_CDN_WIF_PROVIDER }}
+          service_account: ${{ vars.RIVER_PILOT_UPDATER_CDN_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Publish signed CDN channel pointer
+        if: >-
+          env.RELEASE_MODE == 'publish'
+          && env.RELEASE_SKIPPED != 'true'
+          && vars.RIVER_PILOT_UPDATER_CDN_BUCKET != ''
+          && vars.RIVER_PILOT_UPDATER_CDN_WIF_PROVIDER != ''
+          && vars.RIVER_PILOT_UPDATER_CDN_SERVICE_ACCOUNT != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GCS_ACCESS_TOKEN: ${{ steps.cdn_gcp_auth.outputs.access_token }}
+          RIVER_PILOT_UPDATER_CDN_BUCKET: ${{ vars.RIVER_PILOT_UPDATER_CDN_BUCKET }}
+          RIVER_PILOT_UPDATER_CDN_PREFIX: ${{ vars.RIVER_PILOT_UPDATER_CDN_PREFIX || 'river-pilot' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          args=(cdn-pointer reconcile --channel "$RIVER_PILOT_CHANNEL")
+          if [ "$AUTO_RELEASE" = true ] && [ "$RIVER_PILOT_CHANNEL" != release ]; then
+            args+=(--channel release)
+          fi
+          "$APP/Contents/MacOS/river-pilot-installer" "${args[@]}"
 
       - name: Package the unsigned app for review
         if: env.RELEASE_MODE == 'unsigned'

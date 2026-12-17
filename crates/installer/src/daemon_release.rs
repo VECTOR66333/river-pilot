@@ -65,6 +65,13 @@ impl Release {
 }
 
 pub fn published(channel: Channel) -> Result<Release> {
+    published_for(channel, None)
+}
+
+pub fn published_for(
+    channel: Channel,
+    installed: Option<&crate::state::BuildId>,
+) -> Result<Release> {
     if let Some(mirror) = crate::flavor::daemon_mirror() {
         match mirror.published(channel) {
             Ok(found) => {
@@ -86,7 +93,27 @@ pub fn published(channel: Channel) -> Result<Release> {
             }
         }
     }
-    let pointer = release::pointer(channel)?;
+    let pointer =
+        crate::cdn_pointer::verify_against_github(release::pointer(channel)?, installed, || {
+            release::pointer_from_github(channel)
+        })?;
+    // Steady-state CDN check: when the installed build already matches the
+    // signed CDN pointer, return immediately without fetching `latest.json`
+    // from GitHub so steady-state daemon polls make zero GitHub requests.
+    if pointer.from_cdn && installed == Some(&pointer.build) {
+        return Ok(Release {
+            build: Build {
+                id: pointer.build,
+                channel,
+            },
+            build_timestamp: pointer.build_timestamp,
+            link_level: None,
+            direct_archive: None,
+            archive: String::new(),
+            signature: String::new(),
+            from_mirror: false,
+        });
+    }
     let bytes = release::manifest_bytes(&pointer, channel).with_context(|| {
         format!(
             "Reading the River Pilot {} manifest for {}",

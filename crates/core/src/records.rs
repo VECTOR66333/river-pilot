@@ -126,7 +126,7 @@ pub(crate) async fn pr_index_for_workflow(
                     let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
                     let pr_keys = reader.withheld_pr_url_keys(&w)?;
                     let local_flags: std::collections::BTreeSet<String> =
-                        crate::modules::supported_thread_flags()
+                        crate::modules::supported_thread_flags_for_host(&core.state.host)
                             .into_iter()
                             .collect();
                     let lacks_flags = !pp.peer_supports_thread_flags
@@ -483,20 +483,25 @@ pub(crate) fn is_id_prefix(id: &str) -> bool {
 }
 
 #[cfg(test)]
-static TEST_RECORDS_MID_TX_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    parking_lot::Mutex::new(None);
+type RecordsMidTxHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-pub(crate) fn set_test_records_mid_tx_hook(hook: Box<dyn FnOnce() + Send>) {
-    *TEST_RECORDS_MID_TX_HOOK.lock() = Some(hook);
+static TEST_RECORDS_MID_TX_HOOKS: std::sync::LazyLock<
+    crate::test_hooks::ScopedHooks<(String, String), RecordsMidTxHook>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_test_records_mid_tx_hook(
+    host: &str,
+    thread_id: &str,
+    hook: RecordsMidTxHook,
+) -> crate::test_hooks::ScopedHookGuard<(String, String), RecordsMidTxHook> {
+    TEST_RECORDS_MID_TX_HOOKS.set((host.to_owned(), thread_id.to_owned()), hook)
 }
 
 #[cfg(test)]
-fn run_test_records_mid_tx_hook() {
-    let hook = TEST_RECORDS_MID_TX_HOOK.lock().take();
-    if let Some(hook) = hook {
-        hook();
-    }
+fn run_test_records_mid_tx_hook(host: &str, thread_id: &str) {
+    TEST_RECORDS_MID_TX_HOOKS.run_with(|| (host.to_owned(), thread_id.to_owned()));
 }
 
 impl Store {
@@ -542,10 +547,10 @@ impl Store {
         if !caller.is_empty() {
             crate::modules::allow_thread_read(self, caller, id)?;
         } else if restricted_remote {
-            crate::modules::allow_restricted_flags(&target_thread.flags)?;
+            crate::modules::allow_restricted_flags_for_host(&self.host, &target_thread.flags)?;
         }
         #[cfg(test)]
-        run_test_records_mid_tx_hook();
+        run_test_records_mid_tx_hook(&self.host, id);
         let scoped = !caller.is_empty() || restricted_remote;
         let readable_set = if !caller.is_empty() {
             crate::modules::readable_threads(self, caller)?
@@ -562,7 +567,8 @@ impl Store {
                     .ok()
                     .flatten()
                     .is_some_and(|thread| {
-                        crate::modules::allow_restricted_flags(&thread.flags).is_ok()
+                        crate::modules::allow_restricted_flags_for_host(&self.host, &thread.flags)
+                            .is_ok()
                     })
             } else {
                 true
@@ -741,7 +747,11 @@ impl Store {
                         .ok()
                         .flatten()
                         .is_some_and(|thread| {
-                            crate::modules::allow_restricted_flags(&thread.flags).is_ok()
+                            crate::modules::allow_restricted_flags_for_host(
+                                &self.host,
+                                &thread.flags,
+                            )
+                            .is_ok()
                         })
                 }
             };
@@ -2845,8 +2855,8 @@ impl Store {
         let manifest_path = directory.join("manifest.json");
         let archive: Value = serde_json::from_str(&fs_err::read_to_string(&manifest_path)?)
             .with_context(|| format!("decoding {}", manifest_path.display()))?;
-        let thread = archived_thread(&archive)?;
-        crate::modules::require_recognized_flags(&thread.flags)?;
+        let thread = archived_thread(&archive, &self.host)?;
+        crate::modules::require_recognized_flags_for_host(&self.host, &thread.flags)?;
         self.writable(&thread.id)?;
         if self.thread(&thread.id).is_ok() {
             bail!("This thread already exists; restore into a separate data directory");
@@ -2869,8 +2879,8 @@ impl Store {
         from_host: &str,
         from_name: &str,
     ) -> Result<(Import, crate::model::Thread)> {
-        let incoming = archived_thread(archive)?;
-        crate::modules::require_recognized_flags(&incoming.flags)?;
+        let incoming = archived_thread(archive, &self.host)?;
+        crate::modules::require_recognized_flags_for_host(&self.host, &incoming.flags)?;
         self.atomically("import_thread", |store| {
             store.import_thread_unatomic(archive, from_host, from_name)
         })
@@ -2880,7 +2890,7 @@ impl Store {
     /// lease and every incoming transcript item: an import of `archive`
     /// would answer `Unchanged`.
     pub fn holding(&self, archive: &Value) -> Result<Option<crate::model::Thread>> {
-        let incoming = archived_thread(archive)?;
+        let incoming = archived_thread(archive, &self.host)?;
         let Ok(local) = self.thread(&incoming.id) else {
             return Ok(None);
         };
@@ -2912,7 +2922,7 @@ impl Store {
         from_host: &str,
         from_name: &str,
     ) -> Result<(Import, crate::model::Thread)> {
-        let mut incoming = archived_thread(archive)?;
+        let mut incoming = archived_thread(archive, &self.host)?;
         let Ok(local) = self.thread(&incoming.id) else {
             incoming.moved_to = None;
             let thread = self.insert_manifest(archive, incoming)?;
@@ -4740,7 +4750,7 @@ pub enum Import {
     Forked,
 }
 
-fn archived_thread(archive: &Value) -> Result<crate::model::Thread> {
+fn archived_thread(archive: &Value, host: &str) -> Result<crate::model::Thread> {
     let schema_version = archive["schemaVersion"].as_u64();
     if !matches!(schema_version, Some(4 | 5)) {
         bail!("Unsupported archive schema; expected version 4 or 5");
@@ -4750,7 +4760,7 @@ fn archived_thread(archive: &Value) -> Result<crate::model::Thread> {
     if schema_version == Some(4) && !thread.flags.is_empty() {
         bail!("Flagged thread archives require schemaVersion 5");
     }
-    crate::modules::require_recognized_flags(&thread.flags)?;
+    crate::modules::require_recognized_flags_for_host(host, &thread.flags)?;
     Uuid::parse_str(&thread.id).context("archived thread id")?;
     if crate::fork::copying(&thread) {
         bail!(

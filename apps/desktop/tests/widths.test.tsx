@@ -15,6 +15,7 @@ import {
   useSheets,
   WORKSPACE_SHEET_BELOW,
 } from '../src/layoutMode';
+import { settleLayoutMotion } from '../src/layoutMotion';
 import { defaultConfig, type NeedsHuman, type Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
@@ -269,6 +270,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  settleLayoutMotion();
   await act(async () => root.unmount());
   container.remove();
   window.innerWidth = 1440;
@@ -488,7 +490,7 @@ it('keeps the stored widths and pane choices through every layout and back', asy
   storage.set('river-pilot-pane-right-other', 'hidden');
   await start();
   const before = { shape: shape(), columns: columns(), chosen: chosen() };
-  expect(before.columns).toBe('minmax(200px,240px) 1px minmax(280px,1fr) 1px minmax(64px,500px)');
+  expect(before.columns).toBe('minmax(200px,240px) 1px minmax(280px,1fr) 1px minmax(240px,500px)');
 
   await resizeTo(900);
   await point(button('Show right pane'));
@@ -663,7 +665,7 @@ it('works mirrored: the same sheets, from the opposite toggles and sides', async
   storage.set('river-pilot-right', '500');
   await start({ mirror: true, needsHuman: waiting });
   const before = { columns: columns(), chosen: chosen() };
-  expect(before.columns).toBe('minmax(64px,500px) 1px minmax(280px,1fr) 1px minmax(200px,240px)');
+  expect(before.columns).toBe('minmax(240px,500px) 1px minmax(280px,1fr) 1px minmax(200px,240px)');
 
   await resizeTo(900);
   expect(columns()).toBe(`0 0 minmax(${CONVERSATION_MIN}px,1fr) 1px minmax(200px,240px)`);
@@ -722,10 +724,10 @@ it.each([false, true])(
     const dragTo = (width: number) => pointer(window, 'pointermove', mirror ? 600 - width : width);
     await dragTo(240);
     expect(columns()).toContain('minmax(200px,240px)');
-    await dragTo(153);
+    await dragTo(101);
     expect(columns()).toContain('minmax(200px,200px)');
     expect(shape().left).toBe('shown');
-    await dragTo(152);
+    await dragTo(100);
     expect(shape()).toMatchObject({ left: 'hidden', right: 'shown' });
     expect(storage.get('river-pilot-pane-left')).toBe('hidden');
     expect(splitter.hasAttribute('data-dragging')).toBe(false);
@@ -737,11 +739,247 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  'holds the workspace pane at its minimum until dragged past it (mirror: %s)',
+  async (mirror) => {
+    storage.set('river-pilot-right', '400');
+    await start({ mirror });
+    Object.defineProperty(app(), 'clientWidth', { value: 1440 });
+    vi.spyOn(container.querySelector('.document-pane')!, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(mirror ? 0 : 1040, 0, 400, 800),
+    );
+    const splitter = await startDrag('Resize document pane');
+    const dragTo = (width: number) =>
+      pointer(window, 'pointermove', mirror ? 300 - (400 - width) : 300 + (400 - width));
+    await dragTo(300);
+    expect(columns()).toContain('minmax(240px,300px)');
+    await dragTo(141);
+    expect(columns()).toContain('minmax(240px,240px)');
+    expect(shape().right).toBe('shown');
+    await dragTo(140);
+    expect(shape()).toMatchObject({ left: 'shown', right: 'hidden' });
+    expect(storage.get('river-pilot-pane-shown')).toBe('hidden');
+    expect(storage.get('river-pilot-right')).toBe('240');
+    expect(splitter.hasAttribute('data-dragging')).toBe(false);
+    expect(document.querySelector('.resize-shield')).toBeNull();
+    await pointer(window, 'pointerup', 300);
+    await point(button(mirror ? 'Show left pane' : 'Show right pane'));
+    expect(shape().right).toBe('shown');
+    expect(columns()).toContain('minmax(240px,240px)');
+  },
+);
+
+it.each([
+  {
+    side: 'left' as const,
+    label: 'Resize sidebar',
+    paneSelector: '.sidebar',
+    minimum: 200,
+    collapseAt: 100,
+    toClientX: (width: number) => width,
+  },
+  {
+    side: 'right' as const,
+    label: 'Resize document pane',
+    paneSelector: '.document-pane',
+    minimum: 240,
+    collapseAt: 140,
+    toClientX: (width: number) => 300 + (400 - width),
+  },
+])('animates the $side pane sliding out when drag-to-hide kicks in', async (spec) => {
+  storage.set('river-pilot-left', '300');
+  storage.set('river-pilot-right', '400');
+  await start();
+  const rootEl = app();
+  Object.defineProperty(rootEl, 'clientWidth', { value: 1440, configurable: true });
+  rootEl.getBoundingClientRect = () => new DOMRect(0, 0, 1440, 800);
+
+  const sidebar = container.querySelector<HTMLElement>('.sidebar')!;
+  const doc = container.querySelector<HTMLElement>('.document-pane')!;
+  const trackWidth = (side: 'left' | 'right') => {
+    const match = rootEl.style.gridTemplateColumns.match(
+      side === 'left' ? /^minmax\(\d+px,(\d+(?:\.\d+)?)px\)/ : /minmax\(\d+px,(\d+(?:\.\d+)?)px\)$/,
+    );
+    return match ? Number(match[1]) : 0;
+  };
+  sidebar.getBoundingClientRect = () => {
+    const w = rootEl.dataset.left === 'hidden' ? 0 : trackWidth('left');
+    return new DOMRect(0, 0, w, 800);
+  };
+  doc.getBoundingClientRect = () => {
+    const w = rootEl.dataset.right === 'hidden' ? 0 : trackWidth('right');
+    return new DOMRect(1440 - w, 0, w, 800);
+  };
+  const realComputed = window.getComputedStyle.bind(window);
+  vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => {
+    const style = realComputed(element);
+    if (element === rootEl) {
+      return new Proxy(style, {
+        get(target, prop) {
+          if (prop === 'gridTemplateColumns') {
+            const left = rootEl.dataset.left === 'hidden' ? 0 : trackWidth('left');
+            const right = rootEl.dataset.right === 'hidden' ? 0 : trackWidth('right');
+            const leftSplit = left ? 1 : 0;
+            const rightSplit = right ? 1 : 0;
+            const middle = 1440 - left - leftSplit - right - rightSplit;
+            return `${left}px ${leftSplit}px ${middle}px ${rightSplit}px ${right}px`;
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }
+    return style;
+  });
+
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 1;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    const id = nextFrame++;
+    frames.set(id, cb);
+    return id;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    frames.delete(id);
+  });
+
+  await startDrag(spec.label);
+  await pointer(window, 'pointermove', spec.toClientX(spec.minimum));
+  const started = performance.now();
+  vi.spyOn(performance, 'now').mockReturnValue(started);
+  await pointer(window, 'pointermove', spec.toClientX(spec.collapseAt));
+
+  const pane = container.querySelector<HTMLElement>(spec.paneSelector)!;
+  expect(shape()[spec.side]).toBe('hidden');
+  expect(pane.dataset.sliding).toBe('');
+  expect(pane.style.width).toBe(`${spec.minimum}px`);
+  expect(frames.size).toBe(1);
+  const styleRule = [...document.head.querySelectorAll('style')].find((style) =>
+    style.textContent?.startsWith('.app { grid-template-columns:'),
+  );
+  expect(styleRule).toBeDefined();
+
+  // Midpoint of the 260ms slide: the collapsing track is halfway between minimum and 0.
+  const [[, midCb]] = [...frames.entries()];
+  frames.clear();
+  midCb(started + 130);
+  expect(styleRule!.textContent).toContain(`${spec.minimum / 2}px`);
+  expect(frames.size).toBe(1);
+
+  // Advance to the end of the slide animation and verify cleanup.
+  const [[, endCb]] = [...frames.entries()];
+  frames.clear();
+  endCb(started + 260);
+  expect(frames.size).toBe(0);
+  expect(pane.dataset.sliding).toBeUndefined();
+  expect(pane.style.width).toBe('');
+  expect(document.head.querySelectorAll('style')).toHaveLength(0);
+});
+
+it('preserves the pointer offset when grabbing a splitter during an opening slide', async () => {
+  storage.set('river-pilot-left', '300');
+  storage.set('river-pilot-pane-left', 'hidden');
+  await start();
+  const rootEl = app();
+  Object.defineProperty(rootEl, 'clientWidth', { value: 1440, configurable: true });
+  rootEl.getBoundingClientRect = () => new DOMRect(0, 0, 1440, 800);
+
+  const sidebar = container.querySelector<HTMLElement>('.sidebar')!;
+  const doc = container.querySelector<HTMLElement>('.document-pane')!;
+  const splitter = container.querySelector<HTMLElement>('.splitter[aria-label="Resize sidebar"]')!;
+  const slidingLeft = () => {
+    const rule = [...document.head.querySelectorAll('style')].find((style) =>
+      style.textContent?.startsWith('.app { grid-template-columns:'),
+    );
+    const match = rule?.textContent?.match(/grid-template-columns:\s*(\d+(?:\.\d+)?)px/);
+    return match ? Number(match[1]) : undefined;
+  };
+  const currentLeft = () => {
+    if (rootEl.dataset.left === 'hidden') return 0;
+    const mid = slidingLeft();
+    if (mid !== undefined) return mid;
+    const match = rootEl.style.gridTemplateColumns.match(/^minmax\(\d+px,(\d+(?:\.\d+)?)px\)/);
+    return match ? Number(match[1]) : 0;
+  };
+  sidebar.getBoundingClientRect = () => new DOMRect(0, 0, currentLeft(), 800);
+  doc.getBoundingClientRect = () => new DOMRect(1020, 0, 420, 800);
+  splitter.getBoundingClientRect = () => new DOMRect(currentLeft(), 0, 1, 800);
+  const realComputed = window.getComputedStyle.bind(window);
+  vi.spyOn(window, 'getComputedStyle').mockImplementation((element) => {
+    const style = realComputed(element);
+    if (element === rootEl) {
+      return new Proxy(style, {
+        get(target, prop) {
+          if (prop === 'gridTemplateColumns') {
+            const left = currentLeft();
+            const leftSplit = left ? 1 : 0;
+            const middle = 1440 - left - leftSplit - 1 - 420;
+            return `${left}px ${leftSplit}px ${middle}px 1px 420px`;
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }
+    return style;
+  });
+
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 1;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    const id = nextFrame++;
+    frames.set(id, cb);
+    return id;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    frames.delete(id);
+  });
+
+  const started = performance.now();
+  vi.spyOn(performance, 'now').mockReturnValue(started);
+  await point(button('Show left pane'));
+  expect(sidebar.dataset.sliding).toBe('');
+  // Advance to the midpoint (150px wide) and grab the splitter there.
+  const [[, midCb]] = [...frames.entries()];
+  frames.clear();
+  midCb(started + 130);
+  expect(splitter.getBoundingClientRect().left).toBe(150);
+
+  splitter.setPointerCapture = () => {};
+  splitter.hasPointerCapture = () => false;
+  await pointer(splitter, 'pointerdown', 150);
+  // Settling snapped the sidebar to 300px and cleared the slide, while keeping cursor-to-splitter alignment.
+  expect(sidebar.dataset.sliding).toBeUndefined();
+  expect(frames.size).toBe(0);
+  // Dragging to clientX=220 resizes to 220px (not 370px), and dragging to 100px triggers collapse.
+  await pointer(window, 'pointermove', 220);
+  expect(columns()).toContain('minmax(200px,220px)');
+  await pointer(window, 'pointermove', 100);
+  expect(shape().left).toBe('hidden');
+});
+
 it('clamps a previously saved thin sidebar without hiding it', async () => {
   storage.set('river-pilot-left', '64');
   await start();
   expect(columns()).toContain('minmax(200px,200px)');
   expect(shape().left).toBe('shown');
+});
+
+it('clamps a previously saved thin workspace pane without hiding it', async () => {
+  storage.set('river-pilot-right', '64');
+  await start();
+  expect(columns()).toContain('minmax(240px,240px)');
+  expect(shape().right).toBe('shown');
 });
 
 it('marks the sidebar and document-pane splitters as dragging while resized', async () => {

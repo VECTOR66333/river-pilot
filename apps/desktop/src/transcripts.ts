@@ -484,6 +484,13 @@ export function createTranscriptCache(
     get(threadId: string): TranscriptState {
       return entries.get(threadId)?.state ?? empty;
     },
+    /** A cached empty page is not proof while a refresh is due or in flight. */
+    knownEmpty(threadId: string): boolean {
+      const entry = entries.get(threadId);
+      if (!entry || entry.request || entry.needsRefresh) return false;
+      const { loaded, error, stale, before, items } = entry.state;
+      return loaded && !error && !stale && before === null && items.length === 0;
+    },
     subscribe(threadId: string, listener: () => void) {
       const subscriptions = listeners.get(threadId) ?? new Set();
       subscriptions.add(listener);

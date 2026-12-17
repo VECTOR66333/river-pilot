@@ -2374,7 +2374,10 @@ impl RoutedClient {
                         "Thread {thread_id} no longer exists; refusing model request."
                     ))
                 })?;
-                crate::modules::require_recognized_flags(&thread.flags)?;
+                crate::modules::require_recognized_flags_for_host(
+                    &self.core.state.host,
+                    &thread.flags,
+                )?;
                 let policy =
                     crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
                 if let Some(base_url) = policy.base_url {
@@ -2583,7 +2586,10 @@ impl ResponsesClient for RoutedClient {
                                 "Thread {thread_id} no longer exists; refusing model request."
                             ))
                         })?;
-                    crate::modules::require_recognized_flags(&thread.flags)?;
+                    crate::modules::require_recognized_flags_for_host(
+                        &self.core.state.host,
+                        &thread.flags,
+                    )?;
                     crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
                 }
                 let accounts = &self.core.state.catalog.accounts;

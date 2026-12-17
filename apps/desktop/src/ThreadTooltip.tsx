@@ -1,7 +1,23 @@
-import { useEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { grantLines } from './Approval';
 import { activeThreadBadges, activeThreadFlags, pendingThreadFlagTooltip } from './extensions';
-import { hostName, hostOf, hostOffline, useHosts } from './hosts';
+import {
+  hostName,
+  hostOf,
+  hostOffline,
+  hostsSnapshot,
+  subscribeHostDirectory,
+  subscribeHosts,
+} from './hosts';
 import { warpAccent } from './warpStyle';
 import type { Thread, ThreadActivity, Warp } from './types';
 
@@ -9,6 +25,14 @@ export const THREAD_TOOLTIP_DELAY_MS = 250;
 
 export function SidebarTooltips({ children }: { children: ReactNode }) {
   const nav = useRef<HTMLElement>(null);
+  // Activity reconnects layout effects on reveal. Start at the top as a fresh list would.
+  useLayoutEffect(() => {
+    const list = nav.current!;
+    if (list.hasAttribute('data-scrolled')) {
+      list.scrollTop = 0;
+      list.removeAttribute('data-scrolled');
+    }
+  }, []);
   useThreadTooltips(nav);
   return (
     <nav
@@ -158,6 +182,7 @@ export function ThreadTooltip(
   props: ThreadTooltipDetailsProps | { id: string; children: ReactNode },
 ) {
   const interactive = 'children' in props;
+  const [open, setOpen] = useState(false);
   return (
     <div
       id={props.id ?? (!interactive ? `thread-tooltip-${props.thread.id}` : undefined)}
@@ -165,13 +190,33 @@ export function ThreadTooltip(
       role="tooltip"
       popover="manual"
       data-interactive={interactive ? '' : undefined}
+      onToggle={interactive ? undefined : (event) => setOpen(event.newState === 'open')}
     >
-      {interactive ? props.children : <ThreadTooltipDetails {...props} />}
+      {interactive ? props.children : <ThreadTooltipDetails {...props} open={open} />}
     </div>
   );
 }
 
+// Keep the description in the DOM for aria-describedby. Only the visible host
+// line follows latency samples, without rebuilding badges and other details.
+function TooltipHost({ thread, open }: { thread: Pick<Thread, 'host'>; open: boolean }) {
+  const read = () => {
+    const hosts = hostsSnapshot();
+    if (!hosts.config.hosts.length) return null;
+    const link = hostOf(thread, hosts);
+    const suffix = hostOffline(link)
+      ? ' · offline'
+      : open && link?.state === 'connected' && link.rttMs !== undefined
+        ? ` · ${link.rttMs} ms`
+        : '';
+    return `Runs on ${hostName(thread, hosts)}${suffix}`;
+  };
+  const line = useSyncExternalStore(open ? subscribeHosts : subscribeHostDirectory, read, read);
+  return line && <div>{line}</div>;
+}
+
 function ThreadTooltipDetails({
+  open,
   thread,
   status,
   statusIcon,
@@ -180,21 +225,8 @@ function ThreadTooltipDetails({
   warp,
   edits,
   pendingFlags,
-}: ThreadTooltipDetailsProps) {
-  const hosts = useHosts();
-  const link = hostOf(thread, hosts);
-  const hostLine =
-    hosts.config.hosts.length > 0 &&
-    `Runs on ${hostName(thread, hosts)}${
-      hostOffline(link)
-        ? ' · offline'
-        : link?.state === 'connected' && link.rttMs !== undefined
-          ? ` · ${link.rttMs} ms`
-          : ''
-    }`;
+}: ThreadTooltipDetailsProps & { open: boolean }) {
   const lines = [
-    indicator?.toLocaleLowerCase() !== status.toLocaleLowerCase() && indicator,
-    hostLine,
     thread.delegate && 'Acts for you',
     ...activeThreadFlags(thread.flags).map((flag) =>
       pendingFlags?.has(flag.id) ? pendingThreadFlagTooltip(flag) : flag.tooltip,
@@ -228,6 +260,10 @@ function ThreadTooltipDetails({
           {warp ? `Warp: ${warp.name}` : 'no warp'}
         </div>
       )}
+      {indicator && indicator.toLocaleLowerCase() !== status.toLocaleLowerCase() && (
+        <div>{indicator}</div>
+      )}
+      <TooltipHost thread={thread} open={open} />
       {lines.map((line, index) => (
         <div key={index}>{line}</div>
       ))}

@@ -1,6 +1,8 @@
 use std::net::IpAddr;
 
-use crate::settings::{Connections, Listen, Lookup, Relays};
+use crate::settings::{
+    Connections, HostedRelayPreset, Listen, Lookup, PUBLISH_ALSO_ENV, RELAYS_ENV, Relays,
+};
 
 fn parse(text: &str) -> Result<Connections, String> {
     toml::from_str(text).map_err(|error| error.to_string())
@@ -229,4 +231,315 @@ fn phones_tri_state_stays_distinct_across_load_and_save() {
     let on_written = toml::to_string(&on).unwrap();
     assert!(on_written.contains("phones = true"), "{on_written}");
     assert_eq!(parse(&on_written).unwrap().phones, Some(true));
+}
+
+#[test]
+fn hosted_relay_preset_is_opt_in_and_supports_multi_region_fleet() {
+    // Default connections stay strictly on Relays::Public when unset.
+    assert_eq!(Connections::default().relays, Relays::Public);
+    assert_eq!(Connections::default().lookup(), Lookup::Public);
+    assert!(HostedRelayPreset::parse_env_values(None, None).is_none());
+    assert!(HostedRelayPreset::parse_env_values(Some("   "), None).is_none());
+
+    let preset = HostedRelayPreset::parse_env_values(
+        Some(
+            "https://us-west.relay.example.com, https://eu.relay.example.com, https://apac.relay.example.com",
+        ),
+        Some("https://dns.example.com/pkarr"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(preset.relays.len(), 3);
+    assert_eq!(
+        preset.lookup.pkarr_url().unwrap().as_str(),
+        "https://dns.example.com/pkarr"
+    );
+
+    // Even when a build carries a hosted preset, defaults stay on Public until opted in.
+    let default_resolved = Connections::default()
+        .resolve_env_from(|_| None, Some(&preset))
+        .unwrap();
+    assert_eq!(default_resolved.relays, Relays::Public);
+    assert_eq!(default_resolved.lookup, Lookup::Public);
+    assert!(default_resolved.extra_pkarr_publishers.is_empty());
+    assert_eq!(
+        default_resolved.dns_origin(),
+        Some(iroh::address_lookup::dns::N0_DNS_ENDPOINT_ORIGIN_PROD)
+    );
+
+    // Opting in via `RIVER_PILOT_IROH_RELAYS=hosted` activates the 3-region
+    // relay fleet while keeping primary lookup on Public (100% compatible with
+    // N-1 pre-feature binary rollback) and dual-publishing to the hosted pkarr
+    // server in parallel.
+    let hosted_resolved = Connections::default()
+        .resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some("hosted".to_owned()),
+                _ => None,
+            },
+            Some(&preset),
+        )
+        .unwrap();
+    assert_eq!(hosted_resolved.relays.urls(), preset.relays);
+    assert_eq!(hosted_resolved.lookup, Lookup::Public);
+    assert_eq!(
+        hosted_resolved.dns_origin(),
+        Some(iroh::address_lookup::dns::N0_DNS_ENDPOINT_ORIGIN_PROD)
+    );
+    assert_eq!(
+        hosted_resolved.extra_pkarr_publishers,
+        vec![preset.lookup.pkarr_url().unwrap()]
+    );
+
+    // Explicit `RIVER_PILOT_IROH_PUBLISH_ALSO=hosted` dual-publishes on Public relays too.
+    let dual_on_public = Connections::default()
+        .resolve_env_from(
+            |key| match key {
+                PUBLISH_ALSO_ENV => Some("hosted".to_owned()),
+                _ => None,
+            },
+            Some(&preset),
+        )
+        .unwrap();
+    assert_eq!(dual_on_public.relays, Relays::Public);
+    assert_eq!(dual_on_public.lookup, Lookup::Public);
+    assert_eq!(
+        dual_on_public.extra_pkarr_publishers,
+        vec![preset.lookup.pkarr_url().unwrap()]
+    );
+
+    // Explicit `RIVER_PILOT_IROH_PUBLISH_ALSO=none` suppresses automatic dual-publish,
+    // and saved `lookup = "none"` or `RELAYS_ENV=none` never leaks extra publishers.
+    let suppressed = Connections::default()
+        .resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some("hosted".to_owned()),
+                PUBLISH_ALSO_ENV => Some("none".to_owned()),
+                _ => None,
+            },
+            Some(&preset),
+        )
+        .unwrap();
+    assert!(suppressed.extra_pkarr_publishers.is_empty());
+
+    // Replacing relays when address lookup is disabled (`lookup = "none"` or
+    // custom relays with omitted lookup) is refused so existing paired phones
+    // without a lookup service cannot be stranded across override or rollback.
+    assert!(
+        parse("lookup = \"none\"")
+            .unwrap()
+            .resolve_env_from(
+                |key| match key {
+                    RELAYS_ENV => Some("hosted".to_owned()),
+                    _ => None,
+                },
+                Some(&preset),
+            )
+            .is_err()
+    );
+    assert!(
+        parse("relays = [\"https://old.relay.example.com\"]")
+            .unwrap()
+            .resolve_env_from(
+                |key| match key {
+                    RELAYS_ENV => Some("hosted".to_owned()),
+                    _ => None,
+                },
+                Some(&preset),
+            )
+            .is_err()
+    );
+    // An explicit custom pkarr lookup in `connections.toml` keeps discovery alive,
+    // so replacing relays with `hosted` succeeds and preserves that lookup.
+    let custom_with_lookup = parse(
+        "relays = [\"https://old.relay.example.com\"]\nlookup = \"https://old-dns.example.com/pkarr\"",
+    )
+    .unwrap()
+    .resolve_env_from(
+        |key| match key {
+            RELAYS_ENV => Some("hosted".to_owned()),
+            _ => None,
+        },
+        Some(&preset),
+    )
+    .unwrap();
+    assert_eq!(custom_with_lookup.relays.urls(), preset.relays);
+    assert_eq!(
+        custom_with_lookup.lookup.pkarr_url().unwrap().as_str(),
+        "https://old-dns.example.com/pkarr"
+    );
+    assert_eq!(
+        custom_with_lookup.extra_pkarr_publishers,
+        vec![preset.lookup.pkarr_url().unwrap()]
+    );
+
+    assert!(
+        Connections::default()
+            .resolve_env_from(
+                |key| match key {
+                    RELAYS_ENV => Some("none".to_owned()),
+                    PUBLISH_ALSO_ENV => Some("hosted".to_owned()),
+                    _ => None,
+                },
+                Some(&preset),
+            )
+            .is_err()
+    );
+
+    // Requesting `hosted` without a configured build preset fails cleanly.
+    assert!(
+        Connections::default()
+            .resolve_env_from(
+                |key| match key {
+                    RELAYS_ENV => Some("hosted".to_owned()),
+                    _ => None,
+                },
+                None,
+            )
+            .is_err()
+    );
+
+    // Invalid relay URL or missing/"none" lookup are refused.
+    assert!(
+        HostedRelayPreset::new(
+            &["http://us-west.relay.example.com"],
+            Some("https://dns.example.com/pkarr"),
+        )
+        .is_err()
+    );
+    assert!(
+        HostedRelayPreset::new(&["https://us-west.relay.example.com"], None).is_err(),
+        "hosted preset without pkarr lookup would drop discovery for existing pairings"
+    );
+    assert!(HostedRelayPreset::new(&["https://us-west.relay.example.com"], Some("none")).is_err());
+}
+
+#[test]
+fn env_overrides_leave_defaults_untouched_when_unset_and_validate_values() {
+    let base = Connections::default();
+    let unchanged = base.resolve_env_from(|_| None, None).unwrap();
+    assert_eq!(unchanged.relays, Relays::Public);
+    assert_eq!(unchanged.lookup, Lookup::Public);
+
+    // Enabling an explicit relay URL override preserves the saved/default
+    // primary lookup so existing paired phones keep discovery both when
+    // enabling the override and when removing it; saved `lookup = "none"`
+    // still disables lookup for private deployments.
+    let overridden = base
+        .resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some(
+                    "https://us-west.relay.example.com,https://eu.relay.example.com,https://apac.relay.example.com"
+                        .to_owned(),
+                ),
+                PUBLISH_ALSO_ENV => Some("https://dns.example.com/pkarr".to_owned()),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(overridden.relays.urls().len(), 3);
+    assert_eq!(overridden.lookup, Lookup::Public);
+    assert_eq!(
+        overridden.extra_pkarr_publishers[0].as_str(),
+        "https://dns.example.com/pkarr"
+    );
+
+    let reverted = base.resolve_env_from(|_| None, None).unwrap();
+    assert_eq!(reverted.relays, Relays::Public);
+    assert_eq!(reverted.lookup, Lookup::Public);
+    assert!(reverted.extra_pkarr_publishers.is_empty());
+
+    // Replacing relays with explicit URLs or `public` when address lookup is
+    // disabled is also refused; a no-op override matching saved relays still works.
+    assert!(
+        parse("lookup = \"none\"")
+            .unwrap()
+            .resolve_env_from(
+                |key| match key {
+                    RELAYS_ENV => Some("https://private.relay.example.com".to_owned()),
+                    _ => None,
+                },
+                None,
+            )
+            .is_err()
+    );
+    assert!(
+        parse("relays = [\"https://private.relay.example.com\"]")
+            .unwrap()
+            .resolve_env_from(
+                |key| match key {
+                    RELAYS_ENV => Some("public".to_owned()),
+                    _ => None,
+                },
+                None,
+            )
+            .is_err()
+    );
+    let noop_none = parse("relays = \"none\"")
+        .unwrap()
+        .resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some("none".to_owned()),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(noop_none.relays, Relays::None);
+    assert_eq!(noop_none.lookup, Lookup::None);
+
+    // Disabling relays at runtime (`RELAYS_ENV=none`) on a default install
+    // preserves `Lookup::Public` so phones connecting locally keep their saved
+    // discovery across override removal or N-1 binary rollback.
+    let disabled = base
+        .resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some("none".to_owned()),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(disabled.relays, Relays::None);
+    assert_eq!(disabled.lookup, Lookup::Public);
+    assert!(disabled.extra_pkarr_publishers.is_empty());
+
+    assert!(
+        base.resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some("http://insecure.example.com".to_owned()),
+                _ => None,
+            },
+            None,
+        )
+        .is_err()
+    );
+
+    // Explicit `lookup` paired with `relays = "none"` is preserved unchanged when
+    // no env override is set (matching `Connections::lookup`).
+    let direct_with_public_lookup = parse("relays = \"none\"\nlookup = \"public\"").unwrap();
+    let preserved = direct_with_public_lookup
+        .resolve_env_from(|_| None, None)
+        .unwrap();
+    assert_eq!(preserved.relays, Relays::None);
+    assert_eq!(preserved.lookup, Lookup::Public);
+
+    // A malformed unused build-time hosted preset must never break default public endpoints.
+    let bad_preset_unused = Connections::default()
+        .resolve_env_with(
+            |_| None,
+            || HostedRelayPreset::parse_env_values(Some("http://bad-scheme.example.com"), None),
+        )
+        .unwrap();
+    assert_eq!(bad_preset_unused.relays, Relays::Public);
+    assert_eq!(bad_preset_unused.lookup, Lookup::Public);
+    assert!(
+        Connections::default()
+            .resolve_env_with(
+                |key| (key == RELAYS_ENV).then(|| "hosted".to_owned()),
+                || HostedRelayPreset::parse_env_values(Some("http://bad-scheme.example.com"), None),
+            )
+            .is_err()
+    );
 }

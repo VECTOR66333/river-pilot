@@ -46,6 +46,7 @@ NOT_BUILD_INPUTS = (
     ".github/workflows/desktop-scenarios.yml",
     ".github/workflows/network-tests.yml",
     ".github/workflows/reuse.yml",
+    ".github/workflows/river-pilot-cdn-reconcile.yml",
     "AGENTS.md",
     "CLAUDE.md",
     "CONTRIBUTING.md",

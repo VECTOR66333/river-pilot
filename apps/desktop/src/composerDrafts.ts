@@ -66,10 +66,12 @@ let version = 0;
 let composeHosts: ReadonlySet<string> | undefined;
 subscribeHosts(() => {
   const hosts = knownHostIds();
-  if (hosts.size) {
-    composeHosts = hosts;
-    changed();
-  }
+  // Outbox selectors use this set's identity. A latency sample changes
+  // neither draft visibility nor the questions held for delivery.
+  if (!hosts.size) return;
+  if (hosts.size === composeHosts?.size && [...hosts].every((id) => composeHosts?.has(id))) return;
+  composeHosts = hosts;
+  changed();
 });
 const subscribe = (listener: () => void) => {
   listeners.add(listener);

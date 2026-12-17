@@ -407,7 +407,9 @@ async fn linked_worktree(operation: &Operation, cwd: &str) -> Option<(String, St
 pub(crate) fn busy(store: &Store, thread: &Thread) -> Result<Option<String>> {
     let id = &thread.id;
     Ok(Some(
-        if thread.persistent.is_some() {
+        if store.has_deferred_retirement(id)? {
+            "its thread can still undo retirement"
+        } else if thread.persistent.is_some() {
             "a persistent thread uses it"
         } else if thread.moved_to.is_some() {
             "its thread is moving to another host"

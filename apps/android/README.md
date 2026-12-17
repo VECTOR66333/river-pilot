@@ -19,6 +19,13 @@ selected sidebar and placement. The sidebar menu opens **Needs you**, the inbox
 of what waits on you across all computers. Swipe a thread toward the start, or
 long-press it, then choose Read, Unread or Stop. Stop appears on running turns.
 
+Long-press a thread to move it to Backlog or retire it. If its computer supports
+`placementUndo`, the move starts immediately. Tap **Undo** above the dock or
+expand the summary to undo individual moves or the entire batch. After the bar
+closes, use **Review thread moves** in the sidebar menu. Each move stays available
+for five minutes in this app session. Outside text fields, Ctrl+Z or ⌘Z undoes
+the latest move. Older computers that support moves ask for confirmation instead.
+
 Docs shows your selected computer's Plans and Briefs as a grid of page cards,
 reading each document's start as its card comes on screen, with an illustrated
 empty state once the computer has answered. Pull requests groups open PRs by
@@ -117,10 +124,9 @@ keep a touch target of at least 48 dp as the text grows.
 
 ## Install
 
-On the phone, open
-<https://github.com/riverai-org/river-pilot/releases/tag/river-pilot-android/latest>
-and tap **Download river-pilot-android.apk**. Open the file and allow
-your browser to install apps when Android asks.
+On the phone, download
+<https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk>.
+Open the file and allow your browser to install apps when Android asks.
 
 Once installed, signed release builds check `river-pilot-android/latest`
 automatically in the background (and on demand under **Settings → Updates**).

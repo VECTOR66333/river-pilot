@@ -148,6 +148,9 @@ pub const LOCAL: &[&str] = &[
     "replica_unconfirmed",
     "peer_outbox",
     "peers",
+    // Active reversible Backlog/Retire undo entries owned by this host (`crate::placement_undo`).
+    "placement_undos",
+    "deferred_retirements",
     // `crate::process` samples of this host's own processes.
     "process_samples",
     // Deleted threads whose rows this host has purged; each host purges

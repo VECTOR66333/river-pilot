@@ -9,7 +9,6 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use minisign_verify::{PublicKey, Signature};
 use reqwest::{
     StatusCode,
     header::{ACCEPT, AUTHORIZATION, LOCATION, USER_AGENT},
@@ -36,7 +35,7 @@ pub fn repository() -> &'static str {
 /// writes it. A fresh checkout carries a placeholder, which verifies nothing;
 /// the release setup in docs/releasing.md replaces it.
 const PUBLIC_KEY: &str = include_str!("updater.pub");
-const PUBLIC_KEY_PLACEHOLDER: &str = "UPDATER_PUBLIC_KEY_PLACEHOLDER";
+pub(crate) const PUBLIC_KEY_PLACEHOLDER: &str = "UPDATER_PUBLIC_KEY_PLACEHOLDER";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(60);
@@ -45,7 +44,8 @@ const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_COMPARE_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-const USER_AGENT_VALUE: &str = concat!("river-pilot-installer/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT_VALUE: &str =
+    concat!("river-pilot-installer/", env!("CARGO_PKG_VERSION"));
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 
@@ -102,6 +102,13 @@ pub struct Pointer {
     /// or validated direct public download URL
     /// (`https://github.com/{repo}/releases/download/{tag}/{file}`).
     pub manifest: String,
+    /// True when this pointer came from the signed static HTTPS CDN rather than
+    /// directly from the GitHub Releases API.
+    pub from_cdn: bool,
+    /// When `from_cdn` is true, the GitHub channel pointer build
+    /// (`river-pilot/latest` or `river-pilot/main`) this signed CDN pointer was
+    /// published against, used to detect GitHub-only rollbacks on build changes.
+    pub github_channel_build: Option<BuildId>,
 }
 
 #[derive(Debug)]
@@ -240,6 +247,23 @@ fn is_github_release_host(host: &str) -> bool {
 }
 
 pub fn pointer(channel: Channel) -> Result<Pointer> {
+    if let Some(base_url) = crate::cdn_pointer::configured_base_url() {
+        match crate::cdn_pointer::fetch_pointer(&base_url, channel, repository()) {
+            Ok(ptr) => return Ok(ptr),
+            Err(error) => {
+                tracing::warn!(
+                    channel = channel.name(),
+                    error = %format!("{error:#}"),
+                    "signed CDN pointer unavailable or invalid; falling back to GitHub Releases"
+                );
+            }
+        }
+    }
+    pointer_from_github(channel)
+}
+
+/// Reads the channel pointer directly from GitHub Releases, bypassing the CDN.
+pub(crate) fn pointer_from_github(channel: Channel) -> Result<Pointer> {
     let tag = channel.pointer_tag();
     pointer_for_tag(&tag)
         .with_context(|| format!("Reading the River Pilot {} channel ({tag})", channel.name()))
@@ -277,6 +301,8 @@ fn pointer_for_tag_with(transport: &Transport, repo: &str, tag: &str) -> Result<
         build: BuildId::parse(&body.build_id)?,
         build_timestamp: body.build_timestamp.filter(|&ts| ts > 0),
         manifest,
+        from_cdn: false,
+        github_channel_build: None,
     })
 }
 
@@ -512,24 +538,22 @@ fn download_with(
     result
 }
 
-pub fn verify(bytes: &[u8], signature: &str) -> Result<()> {
-    let public_key = crate::flavor::current()
-        .updater_public_key
-        .unwrap_or(PUBLIC_KEY);
-    ensure!(
-        public_key.trim() != PUBLIC_KEY_PLACEHOLDER,
-        "This build has no updater public key, so it cannot verify an update; set crates/installer/src/updater.pub (docs/releasing.md)"
-    );
-    let key = decode_text(public_key.trim()).context("Decoding the updater public key")?;
-    let key = PublicKey::decode(&key).context("Parsing the updater public key")?;
-    let signature = decode_text(signature.trim()).context("Decoding the archive signature")?;
-    let signature = Signature::decode(&signature).context("Parsing the archive signature")?;
-    key.verify(bytes, &signature, true)
-        .context("The archive signature does not match the River Pilot updater key")?;
-    Ok(())
+pub(crate) fn default_public_key() -> &'static str {
+    PUBLIC_KEY
 }
 
-fn decode_text(base64: &str) -> Result<String> {
+pub fn verify(bytes: &[u8], signature: &str) -> Result<()> {
+    let keys = crate::cdn_pointer::pinned_public_keys();
+    ensure!(
+        keys.iter()
+            .any(|k| !k.trim().is_empty() && k.trim() != PUBLIC_KEY_PLACEHOLDER),
+        "This build has no updater public key, so it cannot verify an update; set crates/installer/src/updater.pub (docs/releasing.md)"
+    );
+    crate::cdn_pointer::verify_detached_minisign(bytes, signature, &keys, false)
+        .context("The archive signature does not match the River Pilot updater key")
+}
+
+pub(crate) fn decode_text(base64: &str) -> Result<String> {
     Ok(String::from_utf8(STANDARD.decode(base64)?)?)
 }
 
@@ -2074,6 +2098,8 @@ mod tests {
             build: BuildId::parse(id).unwrap(),
             build_timestamp: None,
             manifest: "repos/riverai-org/river-pilot/releases/assets/1".to_owned(),
+            from_cdn: false,
+            github_channel_build: None,
         }
     }
 
@@ -2196,7 +2222,7 @@ mod tests {
             return;
         }
         let key = decode_text(PUBLIC_KEY.trim()).unwrap();
-        PublicKey::decode(&key).unwrap();
+        minisign_verify::PublicKey::decode(&key).unwrap();
     }
 
     #[test]

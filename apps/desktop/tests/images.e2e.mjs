@@ -409,7 +409,8 @@ describe('Image previews', () => {
     await screenshot('test-results/images-inline.png');
     await thumbnail.click();
     await $('.image-lightbox[open]').waitForDisplayed();
-    await decoded('.image-lightbox img');
+    // ZoomLightbox fits and centers the decoded image on the next animation frame.
+    await decoded('.image-lightbox img[data-placed]');
     const modal = await browser.execute(() => {
       const dialog = document.querySelector('.image-lightbox');
       const inline = document.querySelector('#message-png-preview .image-thumbnail img');

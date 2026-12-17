@@ -4,9 +4,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { act as appAction, backend, type ThreadPatch } from '../src/api';
+import { CLOSE_IF_UNTITLED } from '../src/closeThread';
+import { setHostsForTest } from '../src/hosts';
 import { LinkError } from '../src/linkError';
 import { showToast } from '../src/Toast';
-import { defaultConfig, type Action, type Thread } from '../src/types';
+import { defaultConfig, type Action, type Item, type Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -108,12 +110,16 @@ function entry(row: Thread) {
   return { tbl: 'threads', key: row.id, thread: row.id, seq: 1, row: { id: row.id, body: row } };
 }
 
-async function start(closable: string[], answer: (action: Action) => Promise<unknown>) {
+async function start(
+  closable: string[],
+  answer: (action: Action) => Promise<unknown>,
+  peerItems: Item[] = [],
+) {
   storage.set('river-pilot-selected', local.id);
   vi.mocked(appAction).mockImplementation(answer);
   native.invoke.mockImplementation(async (command, args) => {
     if (command === 'rows') return { entries: [remote, local].map(entry), through: 1 };
-    if (command === 'views') return { outstandingRequests: [], closable };
+    if (command === 'views') return { outstandingRequests: [], closable, discards: true };
     if (command === 'snapshot')
       return {
         warps: [],
@@ -125,7 +131,10 @@ async function start(closable: string[], answer: (action: Action) => Promise<unk
         launchThreads: null,
         error: null,
       };
-    if (command === 'transcript_page') return { threadId: args?.threadId, items: [], before: null };
+    if (command === 'transcript_page') {
+      const threadId = args?.threadId;
+      return { threadId, items: threadId === remote.id ? peerItems : [], before: null };
+    }
     if (
       [
         'frontend_loaded',
@@ -195,6 +204,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  setHostsForTest({});
   native.listeners.clear();
   vi.clearAllMocks();
   vi.restoreAllMocks();
@@ -218,6 +228,47 @@ it("retires a linked host's thread its replica calls unused, never closing it", 
   ]);
   expect(sent('close_thread')).toEqual([]);
 });
+
+it.each([true, false])(
+  'leaving an untitled peer thread the hub calls unused (has messages: %s)',
+  async (used) => {
+    setHostsForTest({
+      self: { id: 'local', name: 'local' },
+      hosts: [
+        {
+          id: remote.host,
+          name: 'peer',
+          state: 'connected',
+          daemon: { capabilities: [CLOSE_IF_UNTITLED] },
+        },
+      ],
+    });
+    const item: Item = {
+      id: 'reply',
+      threadId: remote.id,
+      kind: 'assistant',
+      text: 'Reply',
+      state: 'complete',
+    };
+    await start([remote.id], () => new Promise(() => {}), used ? [item] : []);
+    const select = (id: string) =>
+      act(async () =>
+        container.querySelector<HTMLButtonElement>(`[data-thread="${id}"] .thread-select`)!.click(),
+      );
+    await select(remote.id);
+    expect(container.querySelector('.thread-row.selected')?.getAttribute('data-thread')).toBe(
+      remote.id,
+    );
+    if (used) expect(container.querySelector('#message-reply')).not.toBeNull();
+    await select(local.id);
+    expect(container.querySelector('.thread-row.selected')?.getAttribute('data-thread')).toBe(
+      local.id,
+    );
+    expect(sent('close_thread')).toEqual(
+      used ? [] : [{ action: 'close_thread', id: remote.id, ifUntitled: true }],
+    );
+  },
+);
 
 it('shows a toast when the host refuses a close', async () => {
   await start(['Local'], (action) =>

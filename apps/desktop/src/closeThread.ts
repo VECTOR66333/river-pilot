@@ -80,12 +80,12 @@ export function createLeaves() {
   const left = new Map<string, number>();
   return {
     /**
-     * Records the threads on screen now, holding those `untitled` names
-     * that left. Returns the read to make for the waiting threads, or 0
-     * when none waits.
+     * Holds candidates as they leave and cancels pending closes on return.
+     * Returns the read to make for the waiting threads, or 0 when none waits.
      */
-    show(now: readonly string[], untitled: (id: string) => boolean): number {
-      for (const id of shown) if (!now.includes(id) && untitled(id)) left.set(id, reads + 1);
+    show(now: readonly string[], candidate: (id: string) => boolean): number {
+      for (const id of now) left.delete(id);
+      for (const id of shown) if (!now.includes(id) && candidate(id)) left.set(id, reads + 1);
       shown = now;
       return left.size ? ++reads : 0;
     },
@@ -98,7 +98,7 @@ export function createLeaves() {
       for (const [id, before] of left) {
         if (before > read) continue;
         left.delete(id);
-        if (!shown.includes(id) && discards(id)) gone.push(id);
+        if (discards(id)) gone.push(id);
       }
       return gone;
     },

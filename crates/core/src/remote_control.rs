@@ -479,7 +479,7 @@ fn with_own_host_name(
 }
 
 fn phone_capabilities() -> Value {
-    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "documents": true})
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "placementUndo": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "documents": true})
 }
 
 fn is_shared_hub(core: &Core) -> bool {
@@ -523,6 +523,7 @@ fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Val
         "warpEdits": true,
         "rootWarpMoves": peer.runs(crate::link::ROOT_WARP_MOVES),
         "placementEdits": peer.runs(crate::link::COMMAND_SET_PLACEMENT),
+        "placementUndo": peer.runs(crate::link::PLACEMENT_UNDO),
         "newThreads": false,
         "modelSettings": false,
         "needs": true,
@@ -970,6 +971,11 @@ fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Resu
         }
     }
     match action {
+        Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. }
+            if !peer.runs(crate::link::PLACEMENT_UNDO) =>
+        {
+            bail!("Linked host {} cannot undo thread moves", peer.host);
+        }
         Action::SetPlacement { .. } if !peer.runs(crate::link::COMMAND_SET_PLACEMENT) => {
             bail!(
                 "Linked host {} does not support phone placement edits",
@@ -1014,7 +1020,11 @@ fn filter_proxied_action_reply(peer_host: &str, action: &Action, mut reply: Valu
             }
         }
         Action::SetPlacement { .. }
-            if reply.is_object() && reply[crate::receipts::REPEATED] != true =>
+        | Action::PlaceWithUndo { .. }
+        | Action::UndoPlacement { .. }
+            if reply.is_object()
+                && reply[crate::receipts::REPEATED] != true
+                && reply != json!({"placementRefused": true}) =>
         {
             phone_thread(&mut reply);
         }
@@ -1126,6 +1136,8 @@ async fn answer_peer(
             let request = Request::Act {
                 action: action.clone(),
             };
+            // Reversible moves carry a gesture token. The owner derives the
+            // same receipt id from it whether the phone calls here or directly.
             let request = if matches!(action, Action::SetPlacement { .. }) {
                 request.once(Some(crate::receipts::Command {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -1359,15 +1371,27 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             .await
             .context("joining a body chunk")?
         }
-        "act" => {
-            let ActArgs { action } = serde_json::from_value(args)?;
-            crate::session::handle_in(core, Actor::RemoteControl, Request::Act { action }, None)
-                .await
-        }
-        "command" => {
-            let CommandArgs { command, action } = serde_json::from_value(args)?;
-            let request = Request::Act { action }.once(Some(command));
-            crate::session::handle_in(core, Actor::RemoteControl, request, None).await
+        "act" | "command" => {
+            let (command, action) = if call == "command" {
+                let CommandArgs { command, action } = serde_json::from_value(args)?;
+                (Some(command), action)
+            } else {
+                (None, serde_json::from_value::<ActArgs>(args)?.action)
+            };
+            let reversible = matches!(
+                action,
+                Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. }
+            );
+            let request = Request::Act { action }.once(command);
+            let mut reply =
+                crate::session::handle_in(core, Actor::RemoteControl, request, None).await?;
+            if reversible
+                && reply[crate::receipts::REPEATED] != true
+                && reply != json!({"placementRefused": true})
+            {
+                phone_thread(&mut reply);
+            }
+            Ok(reply)
         }
         "models" => models(core).await,
         "answer_question" => {

@@ -209,7 +209,7 @@ describe('Workspace view menu', () => {
     await $('.file-picker').waitForExist({ reverse: true });
   });
 
-  it('keeps Views reachable at the 64px minimum width with pinned tabs', async () => {
+  it('keeps Views reachable at the 240px minimum width with pinned tabs', async () => {
     await openView('Scratchpad');
     await openView('Work Log');
     for (const tabId of ['scratchpad', 'work']) {
@@ -239,18 +239,18 @@ describe('Workspace view menu', () => {
     await row.waitForExist({ timeout: 15_000 });
     await row.click();
     await browser.waitUntil(async () => (await $('.title-bar h1').getText()) === 'Narrow', {
-      timeoutMsg: 'the thread never opened at 64px',
+      timeoutMsg: 'the thread never opened at the minimum width',
     });
     const show = $('button[aria-label="Show right pane"]');
     if (await show.isExisting()) {
       await show.click();
       await $('.document-pane[data-sliding]').waitForExist({
         reverse: true,
-        timeoutMsg: 'the 64px workspace pane never finished sliding into place',
+        timeoutMsg: 'the minimum-width workspace pane never finished sliding into place',
       });
     }
     await $('.editor-tabs-pinned .editor-tab[data-tab="work"]').waitForExist();
-    await expectChooserReachable({ minWidth: 64, maxWidth: 72 });
+    await expectChooserReachable({ minWidth: 240, maxWidth: 248 });
   });
 
   it('keeps Views and strip tools reachable in a narrow 280px takeover column with a long thread title', async () => {
@@ -329,7 +329,7 @@ describe('Workspace view menu', () => {
   });
 });
 
-async function expectChooserReachable({ minWidth = 150, maxWidth = 200 } = {}) {
+async function expectChooserReachable({ minWidth = 240, maxWidth = 248 } = {}) {
   const chooser = $('button[aria-label="Views"]');
   await chooser.waitForExist();
   const layout = await browser.execute(() => {

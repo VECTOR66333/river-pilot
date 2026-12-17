@@ -11,7 +11,11 @@
 //! the migration of `phones.toml`, which keeps every row. Then revocation
 //! across both paths, and the pairing generation rule.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,7 +24,7 @@ use river_pilot_phone_client::{
 };
 use river_pilot_relay_protocol::direct::{CLOSE_NOT_PAIRED, Platform};
 use serde_json::{Value, json};
-use tokio::time::timeout;
+use tokio::{net::TcpSocket, time::timeout};
 
 use crate::{
     app::Core,
@@ -154,32 +158,69 @@ fn direct_only(port: u16) -> Value {
     })
 }
 
-/// A port free for all a moved computer binds on it: `wss://` on TCP, and
-/// the endpoint on UDP on every interface. A probe of TCP alone left the
-/// endpoint to find the UDP port held by another test's socket, which the
-/// daemon reports and never swaps. The UDP probe binds `[::]`, which on
-/// Linux and macOS holds IPv4 too, or IPv4's every interface on a machine
-/// without IPv6.
-///
-/// Another process may hold the TCP side of a port the system offers free
-/// for UDP, so it asks again, up to 16 times, keeping each port it tried
-/// so every ask gets a fresh one. That picks a test resource; it is not a
-/// retry of behaviour under test.
-fn free_port() -> Result<u16> {
+// Settings-only tests never start a supervisor. Their port numbers are data.
+const CONFIG_PORT: u16 = 9001;
+
+// The phone test guard serializes supervisors and clears unused reservations.
+static WSS_SOCKET: parking_lot::Mutex<Option<TcpSocket>> = parking_lot::Mutex::new(None);
+static ENDPOINT_SOCKET: parking_lot::Mutex<Option<UdpSocket>> = parking_lot::Mutex::new(None);
+
+/// `phones.toml` disables WSS at port zero. Let TCP pick its port instead of
+/// trying numbers from UDP, which can fall in a Windows TCP exclusion range.
+/// Bind without listening: a rollback must still be able to prove WSS is off.
+fn reserve_wss_port(udp: Option<Ipv4Addr>) -> Result<u16> {
+    let bind = |tcp: &TcpSocket| -> std::io::Result<_> {
+        tcp.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        let port = tcp.local_addr()?.port();
+        let socket = udp.map(|ip| UdpSocket::bind((ip, port))).transpose()?;
+        Ok((port, socket))
+    };
     let mut tried = Vec::new();
-    let mut last = None;
-    for _ in 0..16 {
-        let udp = std::net::UdpSocket::bind("[::]:0")
-            .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?;
-        let port = udp.local_addr()?.port();
-        match std::net::TcpListener::bind(("127.0.0.1", port)) {
-            Ok(_tcp) => return Ok(port),
-            Err(error) => last = Some((port, error)),
+    loop {
+        let tcp = TcpSocket::new_v4()?;
+        match bind(&tcp) {
+            Ok((port, socket)) => {
+                *ENDPOINT_SOCKET.lock() = socket;
+                *WSS_SOCKET.lock() = Some(tcp);
+                return Ok(port);
+            }
+            Err(error) => {
+                let busy = error.kind() == std::io::ErrorKind::AddrInUse
+                    || cfg!(windows) && error.raw_os_error() == Some(10013);
+                if !busy || tried.len() + 1 == 16 {
+                    return Err(error).context("reserving a phone test port");
+                }
+                // Keep rejected sockets bound so TCP picks a different port.
+                tried.push(tcp);
+            }
         }
-        tried.push(udp);
     }
-    let (port, error) = last.context("no port tried")?;
-    Err(error).with_context(|| format!("TCP port {port}, free for UDP, after 16 tries"))
+}
+
+/// The supervisor listens on the original socket, with no close/rebind gap.
+pub(crate) fn reserved_listener(address: SocketAddr) -> Result<Option<tokio::net::TcpListener>> {
+    let Some(socket) = WSS_SOCKET
+        .lock()
+        .take_if(|s| s.local_addr().ok() == Some(address))
+    else {
+        return Ok(None);
+    };
+    // Match Tokio's listener on Unix so the supervisor can restart on this port.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    Ok(Some(socket.listen(1024)?))
+}
+
+/// Iroh binds its own sockets. Keep the UDP reservation until that bind.
+pub(crate) fn release_udp(port: u16) {
+    ENDPOINT_SOCKET
+        .lock()
+        .take_if(|s| s.local_addr().is_ok_and(|addr| addr.port() == port));
+}
+
+pub(crate) fn reset_ports() {
+    *WSS_SOCKET.lock() = None;
+    *ENDPOINT_SOCKET.lock() = None;
 }
 
 /// A port free for both paths below every system's ephemeral range
@@ -261,9 +302,7 @@ async fn live() -> Result<Live> {
     let root = tempfile::tempdir()?;
     let statuses = Arc::new(Statuses::default());
     let core = core_with(root.path(), statuses.clone())?;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
+    let port = reserve_wss_port(None)?;
     // connections.toml first, with the move's marker: a computer that moved
     // to Iroh from phones.toml, as its first start writes them.
     crate::config::patch(&core, json!({"connections": direct_only(0)})).await?;
@@ -1443,7 +1482,7 @@ async fn a_connections_change_is_refused_while_the_move_waits_and_older_phones_s
     crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = free_port()?;
+    let port = reserve_wss_port(None)?;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -1597,7 +1636,7 @@ async fn turning_phones_off_and_on_while_the_move_waits_keeps_the_older_path() -
     crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = free_port()?;
+    let port = reserve_wss_port(Some(Ipv4Addr::LOCALHOST))?;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -1721,7 +1760,7 @@ async fn phone_migrate_moves_now_with_the_chosen_listen_and_port_mapping_off() -
     crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = free_port()?;
+    let port = reserve_wss_port(Some(Ipv4Addr::UNSPECIFIED))?;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -1835,7 +1874,7 @@ async fn phones_moved_says_a_computer_came_from_phones_toml() -> Result<()> {
     fs_err::remove_file(crate::config::connections_path(&file))?;
     crate::config::patch(
         &core,
-        json!({"phones": {"enabled": false, "address": "0.0.0.0", "port": free_port()?}}),
+        json!({"phones": {"enabled": false, "address": "0.0.0.0", "port": CONFIG_PORT}}),
     )
     .await?;
     assert!(!moved(&core), "not moved yet");
@@ -1955,7 +1994,7 @@ async fn the_move_takes_phones_toml_as_it_is_when_it_writes() -> Result<()> {
     crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = free_port()?;
+    let port = CONFIG_PORT;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -1999,7 +2038,7 @@ async fn phones_on_at_no_address_move_with_phones_off() -> Result<()> {
     let core = core(root.path())?;
     crate::config::patch(
         &core,
-        json!({"phones": {"enabled": true, "address": "", "port": free_port()?}}),
+        json!({"phones": {"enabled": true, "address": "", "port": CONFIG_PORT}}),
     )
     .await?;
     crate::phones::migrate(&core, None).await;
@@ -2517,12 +2556,8 @@ async fn tcp_open(port: u16) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_computer_provides_a_rollback_fallback_and_a_rollback_serves_it() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = free_port()?;
-    let (root, core, supervise) = fresh(json!({
-        "phones": true, "relays": "none", "lookup": "none",
-        "listen": ["127.0.0.1"], "port": port,
-    }))
-    .await?;
+    let port = reserve_wss_port(Some(Ipv4Addr::LOCALHOST))?;
+    let (root, core, supervise) = fresh(direct_only(port)).await?;
     assert_eq!(
         older_phones()?,
         None,
@@ -2620,7 +2655,7 @@ async fn a_list_computer_provides_a_rollback_fallback_and_a_rollback_serves_it()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_computer_on_every_network_provides_nothing_for_a_rollback() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = free_port()?;
+    let port = reserve_wss_port(Some(Ipv4Addr::UNSPECIFIED))?;
     let (root, core, supervise) = fresh(json!({
         "phones": true, "relays": "none", "lookup": "none",
         "listen": "all", "port": port, "portMapping": false,
@@ -2649,12 +2684,7 @@ async fn a_computer_on_every_network_provides_nothing_for_a_rollback() -> Result
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_run_before_the_pairings_row_keeps_its_fallback() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = free_port()?;
-    let (_root, core, supervise) = fresh(json!({
-        "phones": true, "relays": "none", "lookup": "none",
-        "listen": ["127.0.0.1"], "port": port,
-    }))
-    .await?;
+    let (_root, core, supervise) = fresh(direct_only(0)).await?;
     crate::phones::provide_fallback(core.clone(), crate::phones::Provide::Pairing).await;
     let provided = crate::phone_endpoint::reach().fallback;
     assert!(provided.is_some(), "a pairing provides it");
@@ -2842,12 +2872,7 @@ async fn told_now(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_whose_transport_key_another_took_never_marks_the_computer() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = free_port()?;
-    let (root, core, supervise) = fresh(json!({
-        "phones": true, "relays": "none", "lookup": "none",
-        "listen": ["127.0.0.1"], "port": port,
-    }))
-    .await?;
+    let (root, core, supervise) = fresh(direct_only(0)).await?;
     let (ada, bea) = (Phone::new()?, Phone::new()?);
     let row = |phone: &Phone, name: &str| PairedPhone {
         id: phone.id(),
@@ -3219,6 +3244,22 @@ async fn a_thread_a_phone_creates_across_a_stop_is_made_with_its_message() -> Re
     Ok(())
 }
 
+#[tokio::test]
+async fn the_reserved_phone_port_listens_only_when_the_server_starts() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let port = reserve_wss_port(Some(Ipv4Addr::LOCALHOST))?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    assert!(std::net::TcpListener::bind(address).is_err());
+    assert!(UdpSocket::bind(address).is_err());
+    assert!(!tcp_open(port).await);
+
+    let listeners = crate::phone_server::bind(&[address.ip()], port).await?;
+    assert_eq!(listeners[0].local_addr()?, address);
+    assert!(tcp_open(port).await);
+    assert!(UdpSocket::bind(address).is_err());
+    Ok(())
+}
+
 /// A port a test chose stays reserved: asked again for a port from a range
 /// holding only that one, nothing is free, though nothing is bound there.
 #[test]
@@ -3331,7 +3372,7 @@ async fn a_move_and_a_key_reset_are_refused_while_river_pilot_runs_closed() -> R
     let file = crate::config::file();
     crate::config::patch(
         &core,
-        json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": free_port()?}}),
+        json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": CONFIG_PORT}}),
     )
     .await?;
     crate::iroh_key::load_or_create(root.path(), &core.state.host)?;
@@ -6623,16 +6664,6 @@ fn saved_phones_switch() -> Result<Option<bool>> {
     Ok(connections.phones)
 }
 
-fn other_free_port(avoid: u16) -> Result<u16> {
-    for _ in 0..16 {
-        let port = free_port()?;
-        if port != avoid {
-            return Ok(port);
-        }
-    }
-    bail!("could not pick a port different from {avoid}")
-}
-
 fn arm_provision_gate() -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     let reached = Arc::new(tokio::sync::Notify::new());
     let go = Arc::new(tokio::sync::Notify::new());
@@ -6650,7 +6681,7 @@ async fn fallback_provisioning_race_never_overwrites_newer_phones_enable() -> Re
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     seed_paired_phone(&core)?;
-    let port = free_port()?;
+    let port = CONFIG_PORT;
     crate::config::patch(&core, json!({"connections": direct_only(port)})).await?;
     timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
     assert_eq!(older_phones()?.context("initial fallback")?.port, port);
@@ -6660,7 +6691,7 @@ async fn fallback_provisioning_race_never_overwrites_newer_phones_enable() -> Re
     assert_eq!(older_phones()?.map(|p| p.enabled), Some(false));
 
     let (reached, go) = arm_provision_gate();
-    let next = other_free_port(port)?;
+    let next = port + 1;
     crate::config::patch(&core, json!({"connections": {"port": next}})).await?;
     timeout(WAIT, reached.notified()).await?;
 
@@ -6714,13 +6745,13 @@ async fn fallback_provisioning_race_never_restores_stale_enabled_after_phones_di
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     seed_paired_phone(&core)?;
-    let port = free_port()?;
+    let port = CONFIG_PORT;
     crate::config::patch(&core, json!({"connections": direct_only(port)})).await?;
     timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
     assert_eq!(older_phones()?.map(|p| p.enabled), Some(true));
 
     let (reached, go) = arm_provision_gate();
-    let next = other_free_port(port)?;
+    let next = port + 1;
     crate::config::patch(&core, json!({"connections": {"port": next}})).await?;
     timeout(WAIT, reached.notified()).await?;
 
@@ -6768,7 +6799,7 @@ async fn fallback_provisioning_keeps_unset_phones_none() -> Result<()> {
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     seed_paired_phone(&core)?;
-    let port = free_port()?;
+    let port = CONFIG_PORT;
     let mut connections = direct_only(port);
     connections.as_object_mut().unwrap().remove("phones");
 
@@ -6816,7 +6847,7 @@ async fn fallback_provisioning_keeps_explicit_phones_false() -> Result<()> {
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     seed_paired_phone(&core)?;
-    let port = free_port()?;
+    let port = CONFIG_PORT;
     let mut connections = direct_only(port);
     connections["phones"] = json!(false);
 
@@ -6832,7 +6863,7 @@ async fn fallback_provisioning_keeps_explicit_phones_false() -> Result<()> {
         })
     );
 
-    let next = other_free_port(port)?;
+    let next = port + 1;
     crate::config::patch(&core, json!({"connections": {"port": next}})).await?;
     timeout(WAIT, crate::phones::wait_after_settings_idle()).await?;
     assert_eq!(saved_phones_switch()?, Some(false));
@@ -6869,7 +6900,7 @@ async fn fallback_provisioning_updates_owned_port_and_address() -> Result<()> {
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
     seed_paired_phone(&core)?;
-    let port1 = free_port()?;
+    let port1 = CONFIG_PORT;
     let mut connections = direct_only(port1);
     connections.as_object_mut().unwrap().remove("phones");
 
@@ -6892,7 +6923,7 @@ async fn fallback_provisioning_updates_owned_port_and_address() -> Result<()> {
     );
     assert_eq!(saved_phones_switch()?, None);
 
-    let port2 = other_free_port(port1)?;
+    let port2 = port1 + 1;
     crate::config::patch(
         &core,
         json!({"connections": {"listen": ["127.0.0.2"], "port": port2}}),

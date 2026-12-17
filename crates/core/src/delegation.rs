@@ -941,7 +941,8 @@ impl Store {
                     .ok()
                     .flatten()
                     .is_some_and(|thread| {
-                        crate::modules::allow_restricted_flags(&thread.flags).is_ok()
+                        crate::modules::allow_restricted_flags_for_host(&self.host, &thread.flags)
+                            .is_ok()
                     })
             }
         };
@@ -1064,7 +1065,12 @@ impl Store {
             Some(parent) => JournalActor::Thread(parent.to_owned()),
             None => JournalActor::Human,
         };
-        self.with_journal_actor(actor, |store| store.save_thread(&thread))?;
+        self.with_journal_actor(actor, |store| {
+            store.atomically("finish_delegation", |store| {
+                store.save_thread(&thread)?;
+                crate::placement_undo::invalidate_conn(&store.conn, child)
+            })
+        })?;
         Ok(thread)
     }
 
@@ -1147,7 +1153,8 @@ impl Store {
 
     pub fn save_thread(&self, thread: &Thread) -> Result<()> {
         let now_flagged = !thread.flags.is_empty();
-        let blocked_for_sharing = crate::artifact_shares::is_thread_blocked_for_sharing(thread);
+        let blocked_for_sharing =
+            crate::artifact_shares::is_thread_blocked_for_sharing_on_host(&self.host, thread);
         let revoked_shares = crate::store::atomically_conn(&self.conn, "save_thread", |conn| {
             self.writable(&thread.id)?;
             // Preserve one-way `privacy_locked` and its locked model if a stale
@@ -1843,7 +1850,7 @@ impl Store {
             })
             .collect::<Vec<_>>();
         let at = self.now()?;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let mut cleared_external_team = false;
         for (caller, request) in queued {
             if dequeue(&tx, id, &request.id)? == 0 {
@@ -2349,45 +2356,44 @@ impl Store {
             .map(serde_json::from_value::<WorkRequest>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let at = self.now()?;
-        let tx = self.conn.write_transaction()?;
-        for request in requests {
-            let recipient = &request.thread_id;
-            if deleted(&tx, recipient)? {
-                continue;
-            }
-            if request.state == RequestState::Queued && dequeue(&tx, recipient, &request.id)? == 0 {
-                continue;
-            }
-            let text = format!(
-                "{RETIRED_NOTE}: {title} ({id}) retired and cancelled request {} to this thread. Stop work on it; its result will not be delivered.",
-                request.id
-            );
-            if thread_open(&tx, recipient)? {
-                insert_peer(
-                    &tx,
-                    &self.host,
-                    recipient,
-                    &settlement_event(id, &request.id, PeerKind::Message, &text, &at),
+        crate::store::atomically_conn(&self.conn, "cancel_outgoing", |tx| {
+            for request in requests {
+                let recipient = &request.thread_id;
+                if deleted(tx, recipient)? {
+                    continue;
+                }
+                if request.state == RequestState::Queued
+                    && dequeue(tx, recipient, &request.id)? == 0
+                {
+                    continue;
+                }
+                let text = format!(
+                    "{RETIRED_NOTE}: {title} ({id}) retired and cancelled request {} to this thread. Stop work on it; its result will not be delivered.",
+                    request.id
+                );
+                if thread_open(tx, recipient)? {
+                    insert_peer(
+                        tx,
+                        &self.host,
+                        recipient,
+                        &settlement_event(id, &request.id, PeerKind::Message, &text, &at),
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id=?1",
+                    [&request.id],
+                )?;
+                let note = format!(
+                    "{RETIRED_NOTE}: cancelled request {} to {recipient}",
+                    request.id
+                );
+                tx.execute(
+                    "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'request_settled',?2,?3)",
+                    params![id, note, json!({"request":request}).to_string()],
                 )?;
             }
-            tx.execute(
-                "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id=?1",
-                [&request.id],
-            )?;
-            tx.execute(
-                "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'request_settled',?2,?3)",
-                params![
-                    id,
-                    format!(
-                        "{RETIRED_NOTE}: cancelled request {} to {recipient}",
-                        request.id
-                    ),
-                    json!({"request":request}).to_string()
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// One failure event per caller for the requests a restart interrupted,
@@ -2598,16 +2604,20 @@ fn sending(conn: &rusqlite::Connection, thread: &str, request: &str) -> Result<b
 }
 
 /// Removes a queued request that delivery has not claimed; returns the rows removed.
-fn dequeue(tx: &Transaction<'_>, thread: &str, request: &str) -> Result<usize> {
+fn dequeue(tx: &rusqlite::Connection, thread: &str, request: &str) -> Result<usize> {
     Ok(tx.execute(
         "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2 AND json_extract(body,'$.state')!='sending'",
         [thread, request],
     )?)
 }
 
+// A suspended caller still owns its result. Keep it in the inbox;
+// input_available prevents a wake until the caller is restored.
 fn thread_open(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND json_extract(body,'$.placement')!='retired')",
+        "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND json_extract(body,'$.deleted') IS NOT 1
+             AND (json_extract(body,'$.placement')!='retired'
+                  OR EXISTS(SELECT 1 FROM deferred_retirements WHERE thread_id=?1)))",
         [id],
         |row| row.get(0),
     )?)
@@ -3264,17 +3274,22 @@ impl Store {
         if allowed {
             thread.allowed.push(rule);
         }
-        self.save_thread(&thread)?;
-        self.journal(
-            id,
-            "settings",
-            if allowed {
-                "approvals: allowed for this thread"
-            } else {
-                "approvals: asks again"
-            },
-            json!({"rule": rule, "allowed": allowed}),
-        )?;
+        self.atomically("set_allowed", |store| {
+            store.save_thread(&thread)?;
+            if !allowed {
+                store.revoke_placement_undo_grant(id, rule)?;
+            }
+            store.journal(
+                id,
+                "settings",
+                if allowed {
+                    "approvals: allowed for this thread"
+                } else {
+                    "approvals: asks again"
+                },
+                json!({"rule": rule, "allowed": allowed}),
+            )
+        })?;
         Ok(thread)
     }
 

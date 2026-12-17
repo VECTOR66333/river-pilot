@@ -401,6 +401,10 @@ pub const COMMAND_SET_TITLE: &str = "command_set_title";
 /// `set_placement` on a thread it owns.
 pub const COMMAND_SET_PLACEMENT: &str = "command_set_placement";
 
+/// The owner keeps moves reversible and accepts `place_with_undo` and
+/// `undo_placement`. A hub forwards their receipts to that owner.
+pub const PLACEMENT_UNDO: &str = "placement_undo";
+
 /// A daemon capability: it answers `process_memory`, its own memory and its
 /// machine's now (`crate::process::Memory`).
 pub const PROCESS_MEMORY: &str = "process_memory";

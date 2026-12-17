@@ -263,6 +263,20 @@ export function dragSidebar({
             .closest<HTMLElement>('.thread-family')!;
     home = gap.parentElement!;
     next = gap.nextSibling;
+    // A folded warp's deferred rows may not yet match the latest order.
+    // Use the header's current roots for drop positions in the inert preview.
+    for (const warp of preview.querySelectorAll<HTMLElement>('[data-folded-roots]')) {
+      for (const family of warp.querySelectorAll(':scope > .thread-family')) family.remove();
+      for (const id of JSON.parse(warp.dataset.foldedRoots!) as string[]) {
+        const root = document.createElement('div');
+        root.className = 'thread-family';
+        root.dataset.depth = '0';
+        const row = document.createElement('div');
+        row.dataset.thread = id;
+        root.append(row);
+        warp.append(root);
+      }
+    }
     homeNext = home.nextSibling;
     emptySource = kind === 'thread' ? gap.closest<HTMLElement>('.warp') : null;
     ghost = source.cloneNode(true) as HTMLElement;

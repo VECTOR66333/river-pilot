@@ -22,6 +22,114 @@ use iroh::{RelayConfig, RelayMap, RelayUrl, address_lookup::pkarr::N0_DNS_PKARR_
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use url::Url;
 
+/// Optional build-time hosted Iroh relay URLs (comma-separated `https://`
+/// regional endpoints, e.g. US-West, EU, APAC). Empty/unset keeps the default
+/// [`Relays::Public`] unchanged until explicitly flipped.
+const BUILTIN_HOSTED_RELAYS: Option<&str> = option_env!("RIVER_PILOT_HOSTED_IROH_RELAYS");
+/// Optional build-time hosted pkarr lookup URL (`https://<dns-host>/pkarr`).
+const BUILTIN_HOSTED_LOOKUP: Option<&str> = option_env!("RIVER_PILOT_HOSTED_IROH_LOOKUP");
+
+/// Runtime environment override for `connections.toml`'s `relays` setting:
+/// `"public"`, `"none"`, `"hosted"` (the build-time [`HostedRelayPreset`]), or
+/// a comma-separated list of `https://` relay URLs. Primary `lookup` always
+/// stays on `connections.toml`'s saved/default value so rolling back the
+/// daemon binary to a pre-feature N-1 release never strands paired phones.
+pub const RELAYS_ENV: &str = "RIVER_PILOT_IROH_RELAYS";
+/// Optional secondary pkarr publisher URL (`"hosted"`, `"public"`, `"none"`, or
+/// `https://...`). When `RIVER_PILOT_IROH_RELAYS=hosted` is set, the hosted
+/// preset's pkarr server is automatically added as a secondary publisher so it
+/// receives live home-relay announcements while primary lookup remains
+/// N-1-compatible; set to `"none"` to suppress automatic dual-publishing.
+pub const PUBLISH_ALSO_ENV: &str = "RIVER_PILOT_IROH_PUBLISH_ALSO";
+
+/// Effective relay and address-lookup configuration resolved for an endpoint
+/// after applying optional runtime environment overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedConnections {
+    pub relays: Relays,
+    pub lookup: Lookup,
+    /// Additional pkarr servers to publish this host's home relay to alongside
+    /// the primary lookup server.
+    pub extra_pkarr_publishers: Vec<Url>,
+}
+
+impl ResolvedConnections {
+    /// Builds a direct (unoverridden) resolution from saved [`Connections`].
+    pub fn from_connections(connections: &Connections) -> Self {
+        Self {
+            relays: connections.relays.clone(),
+            lookup: connections.lookup(),
+            extra_pkarr_publishers: Vec::new(),
+        }
+    }
+
+    /// DNS address-lookup origin to register alongside pkarr when available
+    /// (iroh's public origin for [`Lookup::Public`]).
+    pub fn dns_origin(&self) -> Option<&str> {
+        match &self.lookup {
+            Lookup::Public => Some(iroh::address_lookup::dns::N0_DNS_ENDPOINT_ORIGIN_PROD),
+            Lookup::Custom(_) | Lookup::None => None,
+        }
+    }
+}
+
+/// Validated self-hosted Iroh relay and pkarr preset (for example a
+/// multi-region relay fleet spanning US-West, EU, and APAC). Strictly opt-in:
+/// [`Connections::default`] remains [`Relays::Public`] until explicitly applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedRelayPreset {
+    pub relays: Vec<RelayUrl>,
+    pub lookup: Lookup,
+}
+
+impl HostedRelayPreset {
+    /// Builds a validated preset from one or more `https://` relay URLs and a
+    /// required pkarr lookup (`"public"` or `https://...`, never `"none"` so
+    /// switching to the hosted preset cannot drop discovery).
+    pub fn new<S: AsRef<str>>(relays: &[S], lookup: Option<&str>) -> Result<Self, Invalid> {
+        let Relays::Custom(relays) = Relays::custom(relays)? else {
+            unreachable!("Relays::custom always returns Relays::Custom");
+        };
+        let lookup: Lookup = match lookup.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => text.parse()?,
+            None => {
+                return Err(Invalid(
+                    "hosted relay preset requires a pkarr lookup URL (RIVER_PILOT_HOSTED_IROH_LOOKUP)"
+                        .into(),
+                ));
+            }
+        };
+        if lookup.pkarr_url().is_none() {
+            return Err(Invalid(
+                "hosted relay preset lookup must resolve to a pkarr URL, not \"none\"".into(),
+            ));
+        }
+        Ok(Self { relays, lookup })
+    }
+
+    /// Reads the optional build-time hosted relay preset
+    /// (`RIVER_PILOT_HOSTED_IROH_RELAYS`, `RIVER_PILOT_HOSTED_IROH_LOOKUP`).
+    /// Returns `None` when unset.
+    pub fn from_build_env() -> Option<Result<Self, Invalid>> {
+        Self::parse_env_values(BUILTIN_HOSTED_RELAYS, BUILTIN_HOSTED_LOOKUP)
+    }
+
+    /// Parses optional environment-style values (comma-separated relay URLs and
+    /// lookup URL/word). Returns `None` when `relays` is unset or blank.
+    pub fn parse_env_values(
+        relays: Option<&str>,
+        lookup: Option<&str>,
+    ) -> Option<Result<Self, Invalid>> {
+        let raw_relays = relays.map(str::trim).filter(|s| !s.is_empty())?;
+        let list: Vec<&str> = raw_relays
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        Some(Self::new(&list, lookup))
+    }
+}
+
 /// Whether a fresh install with `portMapping` absent asks the router to
 /// forward its UDP port while listening on every interface.
 ///
@@ -108,6 +216,132 @@ impl Connections {
     /// off the router too.
     pub fn maps_router_port(&self) -> bool {
         matches!(self.listen, Listen::All) && self.port_mapping.unwrap_or(DEFAULT_PORT_MAPPING)
+    }
+
+    /// Resolves the effective relay and pkarr publisher settings for endpoint
+    /// startup, applying optional runtime environment overrides ([`RELAYS_ENV`],
+    /// [`PUBLISH_ALSO_ENV`]). Leaves saved settings completely unchanged
+    /// (defaulting to [`Relays::Public`] and [`Lookup::Public`]) when no
+    /// override variable is set, preserves primary `lookup` across N-1 binary
+    /// rollbacks, and parses the optional build-time hosted preset lazily only
+    /// when `hosted` is requested.
+    pub fn resolve_env(&self) -> Result<ResolvedConnections, Invalid> {
+        self.resolve_env_with(
+            |key| std::env::var(key).ok(),
+            HostedRelayPreset::from_build_env,
+        )
+    }
+
+    /// Like [`Self::resolve_env`], reading overrides from `get` and an explicit
+    /// optional `hosted_preset` instead of the process and build environment.
+    pub fn resolve_env_from<F>(
+        &self,
+        get: F,
+        hosted_preset: Option<&HostedRelayPreset>,
+    ) -> Result<ResolvedConnections, Invalid>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.resolve_env_with(get, || hosted_preset.cloned().map(Ok))
+    }
+
+    /// Like [`Self::resolve_env`], reading overrides from `get` and loading
+    /// the hosted preset lazily via `load_hosted` only when `"hosted"` is asked.
+    pub fn resolve_env_with<F, H>(
+        &self,
+        get: F,
+        load_hosted: H,
+    ) -> Result<ResolvedConnections, Invalid>
+    where
+        F: Fn(&str) -> Option<String>,
+        H: FnOnce() -> Option<Result<HostedRelayPreset, Invalid>>,
+    {
+        let mut relays = self.relays.clone();
+        // Primary `lookup` always comes from `connections.toml` (`self.lookup()`)
+        // across every runtime `RIVER_PILOT_IROH_RELAYS` override (`hosted`,
+        // `public`, `none`, or explicit URLs) so paired phones never lose
+        // discovery when an override is added, removed, or rolled back to an
+        // N-1 daemon binary.
+        let resolved_lookup = self.lookup();
+        let mut extra_pkarr_publishers: Vec<Url> = Vec::new();
+        let mut warm_hosted_pkarr: Option<Url> = None;
+        let mut load_hosted = Some(load_hosted);
+        let mut cached_preset: Option<HostedRelayPreset> = None;
+
+        let mut require_hosted = |env_name: &str| -> Result<HostedRelayPreset, Invalid> {
+            if cached_preset.is_none() {
+                let loaded = load_hosted
+                    .take()
+                    .and_then(|loader| loader())
+                    .ok_or_else(|| {
+                        Invalid(format!(
+                            "{env_name}=hosted requested, but this build has no hosted relay preset configured"
+                        ))
+                    })??;
+                cached_preset = Some(loaded);
+            }
+            Ok(cached_preset.clone().expect("preset populated above"))
+        };
+
+        if let Some(raw) = get(RELAYS_ENV).filter(|s| !s.trim().is_empty()) {
+            let trimmed = raw.trim();
+            if trimmed == "hosted" {
+                let preset = require_hosted(RELAYS_ENV)?;
+                relays = Relays::Custom(preset.relays.clone());
+                warm_hosted_pkarr = preset.lookup.pkarr_url();
+            } else if matches!(trimmed, "public" | "none") {
+                relays = trimmed.parse()?;
+            } else {
+                let urls: Vec<&str> = trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                relays = Relays::custom(&urls)?;
+            }
+            if relays != self.relays && resolved_lookup.pkarr_url().is_none() {
+                return Err(Invalid(format!(
+                    "{RELAYS_ENV} cannot replace saved relays when address lookup is disabled; configure a pkarr lookup in connections.toml first"
+                )));
+            }
+        }
+        let primary_pkarr = resolved_lookup.pkarr_url();
+        let publish_also = get(PUBLISH_ALSO_ENV)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let suppress_auto_dual_publish = publish_also.as_deref() == Some("none");
+        let mut push_extra_pkarr = |url: Url| {
+            if primary_pkarr.as_ref() != Some(&url) && !extra_pkarr_publishers.contains(&url) {
+                extra_pkarr_publishers.push(url);
+            }
+        };
+        if !suppress_auto_dual_publish
+            && primary_pkarr.is_some()
+            && !matches!(relays, Relays::None)
+            && let Some(hosted_pkarr) = warm_hosted_pkarr
+        {
+            push_extra_pkarr(hosted_pkarr);
+        }
+        if let Some(trimmed) = publish_also.as_deref().filter(|s| *s != "none") {
+            let extra_lookup: Lookup = if trimmed == "hosted" {
+                require_hosted(PUBLISH_ALSO_ENV)?.lookup
+            } else {
+                trimmed.parse()?
+            };
+            if let Some(url) = extra_lookup.pkarr_url() {
+                if primary_pkarr.is_none() || matches!(relays, Relays::None) {
+                    return Err(Invalid(format!(
+                        "{PUBLISH_ALSO_ENV} requires active relays and primary lookup"
+                    )));
+                }
+                push_extra_pkarr(url);
+            }
+        }
+        Ok(ResolvedConnections {
+            relays,
+            lookup: resolved_lookup,
+            extra_pkarr_publishers,
+        })
     }
 }
 

@@ -51,6 +51,7 @@ struct RootView: View {
                 }
             }
         }
+        .background { PlacementUndoShortcut(store: model.store) }
         .overlay(alignment: .bottom) {
             // The keyboard takes the dock's place.
             if model.path(model.selectedTab).isEmpty, !keyboardUp {
@@ -164,6 +165,7 @@ struct TabDock: View {
             .accessibilityIdentifier("new-message")
         }
         .padding(.bottom, 4)
+        .frame(height: Theme.Metrics.dockHeight)
     }
 }
 
@@ -188,12 +190,13 @@ struct RootChrome<Trailing: View>: ViewModifier {
     let title: String
     let scrolled: Bool
     let trailing: Trailing
+    var fadeHeight: CGFloat = 130
     @Environment(SampleMode.self) private var sample: SampleMode?
 
     func body(content: Content) -> some View {
         content
             // The page runs under the tab bar and fades toward the screen's foot, as the transcript does under the message box.
-            .fadesTowardFoot()
+            .fadesTowardFoot(height: fadeHeight)
             .background(Theme.Palette.page)
             .navigationTitle(title)
             .toolbar(.hidden, for: .navigationBar)
@@ -261,8 +264,8 @@ extension View {
         modifier(RootChrome(model: model, title: title, scrolled: scrolled, trailing: EmptyView()))
     }
 
-    func rootChrome(model: AppModel, title: String, scrolled: Bool, @ViewBuilder trailing: () -> some View) -> some View {
-        modifier(RootChrome(model: model, title: title, scrolled: scrolled, trailing: trailing()))
+    func rootChrome(model: AppModel, title: String, scrolled: Bool, fadeHeight: CGFloat = 130, @ViewBuilder trailing: () -> some View) -> some View {
+        modifier(RootChrome(model: model, title: title, scrolled: scrolled, trailing: trailing(), fadeHeight: fadeHeight))
     }
 
     /// Reports whether the page has scrolled past its headline.

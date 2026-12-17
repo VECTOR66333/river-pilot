@@ -207,6 +207,27 @@ pub enum Action {
         id: String,
         placement: Placement,
     },
+    /// A separate action so an older owner can never apply a move while
+    /// ignoring the request to keep it reversible. `from` is the placement
+    /// the user saw; the client supplies the same token on every retry.
+    PlaceWithUndo {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        from: Placement,
+        placement: Placement,
+        token: String,
+        /// Original gesture time in Unix milliseconds, required without a command envelope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
+    },
+    UndoPlacement {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        token: String,
+        /// When the user pressed Undo, required without a command envelope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
+    },
     SetHold {
         #[schemars(transform = thread_ref)]
         id: String,
@@ -599,6 +620,8 @@ impl Action {
             | Self::CloseThread { id, .. }
             | Self::DeleteThread { id }
             | Self::SetPlacement { id, .. }
+            | Self::PlaceWithUndo { id, .. }
+            | Self::UndoPlacement { id, .. }
             | Self::SetHold { id, .. }
             | Self::SetReportsTo { id, .. }
             | Self::SetPersistent { id, .. }
@@ -702,6 +725,8 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::DismissError { .. }
             | Action::SetModel { .. }
             | Action::SetPlacement { .. }
+            | Action::PlaceWithUndo { .. }
+            | Action::UndoPlacement { .. }
             // The phone rearranges and renames warps from a sheet; threads stay in the desktop's order.
             | Action::MoveWarp { .. }
             | Action::UpdateWarp { .. } => true,
@@ -824,7 +849,16 @@ fn warp_home(core: &Core, threads: &[String]) -> Result<Option<String>> {
         },
     }
 }
-pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value> {
+pub fn dispatch(core: &Core, actor: Actor, action: Action) -> impl Future<Output = Result<Value>> {
+    dispatch_with_receipt(core, actor, action, None)
+}
+
+pub(crate) async fn dispatch_with_receipt(
+    core: &Core,
+    actor: Actor,
+    action: Action,
+    receipt: Option<&str>,
+) -> Result<Value> {
     let dispatch_started = std::time::Instant::now();
     authorize(&actor, &action)?;
     let state = &core.state;
@@ -1106,6 +1140,10 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 let mut store = state.store.lock();
                 if if_untitled && (older_host || !store.thread(&id)?.untitled) {
                     None
+                } else if !if_untitled && store.has_pending_placement_undo(&id)? {
+                    bail!(
+                        "This thread can still be moved back. Undo the move or wait for Undo to expire before closing it."
+                    );
                 } else {
                     store.delete_empty_thread(&id)?
                 }
@@ -1121,6 +1159,28 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 ),
             }
         }
+        Action::PlaceWithUndo {
+            id,
+            from,
+            placement,
+            token,
+            ..
+        } => crate::placement_undo::place(
+            core,
+            &id,
+            from,
+            placement,
+            &token,
+            receipt,
+            pressed.context("the counts as the user acted")?,
+        )?,
+        Action::UndoPlacement { id, token, .. } => crate::placement_undo::undo(
+            core,
+            &id,
+            &token,
+            receipt,
+            pressed.context("the counts as the user acted")?,
+        )?,
         Action::SetPlacement { id, placement } => {
             let epochs = pressed.context("the counts as the user acted")?;
             if matches!(actor, Actor::Agent(_)) && placement == Placement::Retired {
@@ -1156,17 +1216,8 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 let restored = (placement != Placement::Retired)
                     .then(|| state.store.lock().thread(&id))
                     .transpose()?;
-                if let Some(restored) = restored.filter(|restored| restored.memory_agent) {
-                    crate::memory_agent::request_missing_filings(core)?;
-                    // And what already waited in its queue runs, unless a
-                    // hold — memory's, or the user's pause or Stop — stands.
-                    if !restored.memory_hold
-                        && !restored.queue_paused
-                        && !restored.stopped_by_user
-                        && !restored.stopped_by_all
-                    {
-                        queue::advance(core, &id, None, Delivery::Queue, epochs);
-                    }
+                if let Some(restored) = restored {
+                    resume_memory_agent(core, &restored, epochs)?;
                 }
                 patched
             }
@@ -1856,8 +1907,8 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             }
             totals
         }
-        Action::KillThread { id } => kill_thread(core, &id, false, None).await?,
-        Action::KillThreadAndTools { id } => kill_thread(core, &id, true, None).await?,
+        Action::KillThread { id } => kill_thread(core, &id, false, Kill::Direct).await?,
+        Action::KillThreadAndTools { id } => kill_thread(core, &id, true, Kill::Direct).await?,
         Action::KillRequest {
             id,
             kill,
@@ -1874,7 +1925,7 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                     -age / 1000
                 );
             }
-            kill_thread(core, &id, tools, Some(&kill)).await?
+            kill_thread(core, &id, tools, Kill::Request(&kill)).await?
         }
         Action::CancelTool { id, call } => {
             state.agent.cancel_tool(&id, &call)?;
@@ -2071,8 +2122,8 @@ async fn delete_thread(core: &Core, id: &str) -> Result<Value> {
         };
         crate::warps::emit_threads(core, std::slice::from_ref(&child))?;
     }
-    kill_thread(core, id, true, None).await?;
-    let (thread, queues) = {
+    kill_thread(core, id, true, Kill::Delete).await?;
+    let (thread, effects) = {
         let mut store = state.store.lock();
         let current = store.thread(id)?;
         if current.status.busy() || current.active_turn {
@@ -2083,30 +2134,11 @@ async fn delete_thread(core: &Core, id: &str) -> Result<Value> {
         state.agent.request_stop(id);
         state.agent.fence(id);
         store.release_sending(id)?;
-        let queues = if current.placement == Placement::Retired {
-            Vec::new()
-        } else {
-            let mut queues = store.queued_recipients(id)?;
-            queues.push(id.to_owned());
-            if store
-                .skip_pending_question(id, None, crate::questions::SKIPPED_BY_RETIREMENT.into())?
-                .is_some()
-            {
-                store.complete_requests(id, Status::Killed, None)?;
-            }
-            store.settle_retired_requests(id)?;
-            queues
-        };
-        let thread = store.delete_thread(id)?;
+        let deleted = store.delete_thread_with_effects(id)?;
         state.agent.forget_wake_failure(id);
-        (thread, queues)
+        deleted
     };
-    if !queues.is_empty() {
-        for thread_id in &queues {
-            queue::emit(core, thread_id)?;
-        }
-        state.agent.wake_recipients(core, id)?;
-    }
+    effects.emit(core)?;
     if let Err(error) = crate::artifact_shares::revoke_thread_shares(core, id) {
         tracing::warn!(thread = %id, error = %format!("{error:#}"), "revoking artifact shares for deleted thread");
     }
@@ -2116,6 +2148,13 @@ async fn delete_thread(core: &Core, id: &str) -> Result<Value> {
     // A simulator only it owned is shut down, as for a thread that retires.
     crate::simulator::lifecycle::threads_retired(core);
     Ok(json!(thread))
+}
+
+#[derive(Clone, Copy)]
+enum Kill<'a> {
+    Direct,
+    Request(&'a str),
+    Delete,
 }
 
 /// Kills thread `id`: Stop, the Stop shortcut, and Kill all end here.
@@ -2133,13 +2172,13 @@ async fn delete_thread(core: &Core, id: &str) -> Result<Value> {
 /// A `kill` a window may send again (`Action::KillRequest`) runs once: the
 /// same step records its receipt first, and a repeat changes nothing and
 /// answers with the thread as it is.
-async fn kill_thread(core: &Core, id: &str, tools: bool, kill: Option<&str>) -> Result<Value> {
+async fn kill_thread(core: &Core, id: &str, tools: bool, kill: Kill<'_>) -> Result<Value> {
     let Some(admitted) = admit_kill(core, id, kill)? else {
         let store = core.state.store.lock();
         return Ok(serde_json::to_value(store.view(&store.thread(id)?)?)?);
     };
     let killed = end_and_reap(core, id, tools, admitted).await;
-    if let Some(kill) = kill {
+    if let Kill::Request(kill) = kill {
         core.state.store.lock().conn.execute(
             "UPDATE kill_receipts SET state=?3, error=?4 WHERE thread_id=?1 AND kill=?2",
             rusqlite::params![
@@ -2226,20 +2265,28 @@ pub(crate) type FallibleHook = Box<dyn FnOnce() -> Result<()>>;
 fn admit_kill<'a>(
     core: &'a Core,
     id: &str,
-    kill: Option<&str>,
+    kill: Kill<'_>,
 ) -> Result<Option<Result<crate::agent::Cleanup<'a>>>> {
     let state = &core.state;
     let mut store = state.store.lock();
-    if let Some(kill) = kill
+    if let Kill::Request(kill) = kill
         && !take_receipt(&mut store, id, kill)?
     {
         return Ok(None);
     }
+    let suspended = matches!(kill, Kill::Delete)
+        && store.has_deferred_retirement(id)?
+        && store.thread(id)?.placement == Placement::Retired;
     // Like Stop, a kill cancels a delivery waiting on setup and supersedes
     // a Stop All, so Resume All does not restart this thread's queue.
     state.agent.request_stop(id);
     state.agent.fence(id);
     let cleanup = state.agent.cleanup(id);
+    if suspended {
+        // Still reap the session and its tools. A Killed status would finish
+        // the held request even if the tombstone later rolls back.
+        return Ok(Some(Ok(cleanup)));
+    }
     let stopped = (|| -> Result<()> {
         store.pause_queue(id)?;
         store.release_sending(id)?;
@@ -2382,7 +2429,7 @@ fn patch_thread_with(
 ) -> Result<Value> {
     let state = &core.state;
     let order = crate::warps::ANNOUNCE.lock();
-    let (thread, deleted, changed, skipped, queues, moved) = {
+    let (thread, deleted, changed, skipped, queues, retiring) = {
         let mut store = state.store.lock();
         let mut patch = patch(&mut store)?;
         patch["id"] = json!(id);
@@ -2424,7 +2471,7 @@ fn patch_thread_with(
         } else {
             vec![thread.clone()]
         };
-        (thread, deleted, changed, skipped, queues, moved)
+        (thread, deleted, changed, skipped, queues, retiring)
     };
     if let Some(recipients) = &deleted {
         emit_thread_deleted(core, id, recipients)?;
@@ -2451,7 +2498,7 @@ fn patch_thread_with(
         .cloned()
         .unwrap_or(thread);
     crate::warps::emit_threads(core, &changed)?;
-    if moved && thread.placement == Placement::Retired && deleted.is_none() {
+    if retiring && deleted.is_none() {
         crate::delegation::retired(core, id);
         for thread_id in &queues {
             queue::emit(core, thread_id)?;
@@ -2464,7 +2511,7 @@ fn patch_thread_with(
 /// Announces a deleted thread, then removes its archive folder in the
 /// background: the archiver lock waits out a sweep's rewrite of an archive,
 /// and a caller holds `ANNOUNCE`, which every status emit takes.
-fn emit_thread_deleted(core: &Core, id: &str, recipients: &[String]) -> Result<()> {
+pub(crate) fn emit_thread_deleted(core: &Core, id: &str, recipients: &[String]) -> Result<()> {
     // A simulator only it booted or used is shut down, as for a thread that retires: an empty
     // thread retired (deleted at once) or closed never reaches `delegation::retired`.
     crate::simulator::lifecycle::threads_retired(core);
@@ -2503,6 +2550,27 @@ fn emit_thread_deleted(core: &Core, id: &str, recipients: &[String]) -> Result<(
 pub fn emit_view(core: &Core) -> Result<()> {
     let view = core.state.view.lock().clone();
     core.emit("river-pilot-view", &view)?;
+    Ok(())
+}
+
+pub(crate) fn resume_memory_agent(
+    core: &Core,
+    restored: &Thread,
+    epochs: crate::agent::Epochs,
+) -> Result<()> {
+    if !restored.memory_agent {
+        return Ok(());
+    }
+    crate::memory_agent::request_missing_filings(core)?;
+    // And what already waited in its queue runs, unless a
+    // hold — memory's, or the user's pause or Stop — stands.
+    if !restored.memory_hold
+        && !restored.queue_paused
+        && !restored.stopped_by_user
+        && !restored.stopped_by_all
+    {
+        queue::advance(core, &restored.id, None, Delivery::Queue, epochs);
+    }
     Ok(())
 }
 

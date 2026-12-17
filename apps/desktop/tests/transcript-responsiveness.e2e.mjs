@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 import { seedThreadOnReload } from './navigation-fixture.mjs';
+import { forgetHostRows, hostRows } from './host-rows.mjs';
 import { seedLongTranscript } from './transcript-fixture.mjs';
 
 async function invoke(command, args = {}) {
@@ -37,6 +38,67 @@ async function fold(open) {
 }
 
 describe('Large transcript responsiveness', () => {
+  it('keeps the reading position and accepts input as one large reply grows', async () => {
+    await $('.status-bar').waitForExist();
+    const threadId = randomUUID();
+    await invoke('workflow', {
+      threadId,
+      operation: 'create',
+      input: { title: 'Growing reply', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+    });
+    await $(`[data-thread="${threadId}"] .thread-select`).click();
+    await $('.messages[data-history-loaded="true"]').waitForExist();
+    const item = {
+      threadId,
+      id: 'growing',
+      seq: 1,
+      kind: 'assistant',
+      state: 'running',
+      rev: 1,
+      text: '*Paragraph.*\n\n'.repeat(2040),
+    };
+    await invoke('plugin:event|emit', { event: 'river-pilot-live', payload: { threadId, item } });
+    await $('#message-growing em').waitForExist();
+    await browser.waitUntil(() =>
+      browser.execute(() => {
+        const viewport = document.querySelector('.messages');
+        return viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 2;
+      }),
+    );
+    const anchor = await browser.execute(() => {
+      const viewport = document.querySelector('.messages');
+      viewport.scrollTop -= 1500;
+      viewport.dispatchEvent(new Event('scroll'));
+      return viewport.scrollTop;
+    });
+    await $('[aria-label="Scroll to latest"]').waitForExist();
+    const input = await $('[aria-label="Message"]');
+    for (let i = 0; i < 4; i++) {
+      item.text += `**Update ${i}**\n\n`.repeat(4);
+      item.rev++;
+      await invoke('plugin:event|emit', { event: 'river-pilot-live', payload: { threadId, item } });
+      await input.addValue('a');
+      await browser.waitUntil(async () => (await count('#message-growing strong')) === (i + 1) * 4);
+    }
+    try {
+      await invoke(
+        'plugin:event|emit',
+        hostRows({
+          threadId,
+          item: { ...item, state: 'complete', rev: item.rev + 1, text: item.text + '## Finished' },
+        }),
+      );
+      await $('#message-growing h2').waitForExist();
+      assert.equal(await count('#message-growing em'), 2040);
+      assert.equal(await count('#message-growing strong'), 16);
+      assert.equal(await input.getValue(), 'aaaa');
+      const scroll = await browser.execute(() => document.querySelector('.messages').scrollTop);
+      assert.ok(Math.abs(scroll - anchor) < 2, JSON.stringify({ scroll, anchor }));
+    } finally {
+      await invoke('plugin:event|emit', forgetHostRows);
+    }
+  });
+
   it('releases folded content and avoids transcript mutations while typing', async () => {
     await $('.status-bar').waitForExist();
     const id = randomUUID();

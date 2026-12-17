@@ -82,6 +82,8 @@ pub(crate) struct Named {
     other_deliveries: Vec<String>,
     /// `Request::replay_safe`: a command cut short may run again.
     replay_safe: bool,
+    /// Only the owner can distinguish a refused edit from a lost reply.
+    placement: bool,
 }
 
 impl Named {
@@ -110,6 +112,12 @@ impl Named {
             digest: digest(request)?,
             other_deliveries,
             replay_safe: request.replay_safe(),
+            placement: matches!(
+                request,
+                Request::Act {
+                    action: Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. },
+                }
+            ),
         })
     }
 }
@@ -164,8 +172,28 @@ pub(crate) async fn run(
         settled: false,
     };
     let result = request.await;
-    open.settle(&result)?;
+    let recorded = open.settle(&result)?;
+    // A failure to announce a committed move must not be called a refusal.
+    // Only the transition from accepted to failed proves nothing committed.
+    if named.placement && result.is_err() && recorded {
+        return Ok(json!({"placementRefused": true}));
+    }
     result
+}
+
+/// Mark a reversible edit done in the transaction that applies it. If the
+/// owner stops between commit and reply, the client can still recover the
+/// result by repeating the command. In-process edits may have no receipt.
+pub(crate) fn committed(store: &Store, command: Option<&str>) -> Result<()> {
+    if let Some(command) = command {
+        ensure!(!store.conn.is_autocommit(), "Expected a transaction");
+        let count = store.conn.execute(
+            "UPDATE command_receipts SET state='done' WHERE command=?1 AND state='accepted'",
+            [command],
+        )?;
+        ensure!(count == 1, "The move no longer has a pending receipt");
+    }
+    Ok(())
 }
 
 /// Marks every command a stopped daemon left running as interrupted.
@@ -190,6 +218,7 @@ fn take(
         digest,
         other_deliveries,
         replay_safe,
+        placement,
     } = named;
     ensure!(name.len() <= NAME, "a command names a known action");
     store.conn.execute(
@@ -214,6 +243,7 @@ fn take(
     }
     Ok(Some(match state.as_str() {
         "done" => Ok(json!({REPEATED: true})),
+        "failed" if *placement => Ok(json!({"placementRefused": true})),
         "failed" => Err(anyhow!(error.unwrap_or_default())),
         "interrupted" if *replay_safe => {
             store.conn.execute(
@@ -236,7 +266,7 @@ struct Open<'a> {
 }
 
 impl Open<'_> {
-    fn settle(&mut self, result: &Result<Value>) -> Result<()> {
+    fn settle(&mut self, result: &Result<Value>) -> Result<bool> {
         let (state, error) = match result {
             Ok(_) => ("done", None),
             Err(error) => {
@@ -249,12 +279,12 @@ impl Open<'_> {
                 ("failed", Some(text))
             }
         };
-        self.core.state.store.lock().conn.execute(
-            "UPDATE command_receipts SET state=?2, error=?3 WHERE command=?1",
+        let recorded = self.core.state.store.lock().conn.execute(
+            "UPDATE command_receipts SET state=?2, error=?3 WHERE command=?1 AND state='accepted'",
             params![self.command, state, error],
         )?;
         self.settled = true;
-        Ok(())
+        Ok(recorded == 1)
     }
 }
 

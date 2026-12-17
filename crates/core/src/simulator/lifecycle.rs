@@ -2382,12 +2382,18 @@ pub fn threads_retired(core: &crate::app::Core) {
     }
     let core = core.clone();
     core.runtime().spawn_blocking(move || {
-        lifecycle.sweep(|id| match core.state.store.lock().find_thread(id) {
-            Ok(Some(thread)) => thread.placement == crate::model::Placement::Retired,
-            Ok(None) => true,
-            Err(error) => {
-                tracing::warn!(%id, error = format!("{error:#}"), "cannot tell whether the thread retired");
-                false
+        lifecycle.sweep(|id| {
+            let store = core.state.store.lock();
+            match store.find_thread(id) {
+                Ok(Some(thread)) => {
+                    thread.placement == crate::model::Placement::Retired
+                        && !store.has_deferred_retirement(id).unwrap_or(true)
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    tracing::warn!(%id, error = format!("{error:#}"), "cannot tell whether the thread retired");
+                    false
+                }
             }
         });
     });

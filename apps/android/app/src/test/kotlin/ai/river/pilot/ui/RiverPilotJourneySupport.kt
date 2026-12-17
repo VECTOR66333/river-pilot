@@ -320,6 +320,7 @@ class MobileFixtureHost(
     val actionCalls = LinkedBlockingQueue<Pair<String, JsonObject>>()
     /** Optional per-host snapshot transform `(hostId, baseSnapshot) -> snapshot`. */
     @Volatile var snapshotOverride: ((String, JsonObject) -> JsonObject)? = null
+    @Volatile var replyToCommand: ((String, JsonObject) -> JsonElement)? = null
     val imageReads = LinkedBlockingQueue<JsonObject>()
     val bodyReads = LinkedBlockingQueue<JsonObject>()
 
@@ -704,7 +705,8 @@ class MobileFixtureHost(
     }
 
     private fun snapshotResult(): JsonObject {
-        val supported = snapshot.getValue("capabilities").jsonObject - "turns" - "items"
+        val supported =
+            snapshot.getValue("capabilities").jsonObject - "turns" - "items" - "placementUndo"
         val capabilities =
             (if (commands) supported else supported - "commands")
                 .let { if (steers) it else it - "steers" }
@@ -884,7 +886,8 @@ class MobileFixtureHost(
                 "command" -> {
                     check(commands)
                     sends.add(frame)
-                    JsonObject(emptyMap())
+                    replyToCommand?.invoke(frame.getValue("host").jsonPrimitive.content, args)
+                        ?: JsonObject(emptyMap())
                 }
                 "needs" -> {
                     if (holdNeeds) {

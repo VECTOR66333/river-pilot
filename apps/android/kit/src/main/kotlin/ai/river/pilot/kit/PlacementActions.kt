@@ -20,7 +20,7 @@ data class FamilyPersistence(
 )
 
 /**
- * Placement actions offered for [thread] when its owning host advertises `placementEdits`.
+ * Placement actions offered for [thread] when its owner advertises placement editing or undo.
  *
  * Mirrors desktop `threadMenu.tsx` for the placements Android lists (Active and Backlog):
  * - Subthreads (`parent != null`) and retired threads are omitted (Android has no Retired list).
@@ -32,25 +32,24 @@ data class FamilyPersistence(
 fun placementActions(
     thread: RiverPilotThread,
     canEditPlacement: Boolean,
+    pendingApproval: Boolean = false,
 ): List<PlacementMenuAction> {
     if (!canEditPlacement || thread.parent != null || thread.placement == Placement.Retired) {
         return emptyList()
     }
     return buildList {
-        when (thread.placement) {
-            Placement.Active -> {
-                if (thread.delegate != true) {
-                    add(PlacementMenuAction(Placement.Backlog, enabled = true))
-                    add(PlacementMenuAction(Placement.Retired, enabled = !thread.isRunning))
-                }
-            }
-            Placement.Backlog -> {
-                add(PlacementMenuAction(Placement.Active, enabled = true))
-                if (thread.delegate != true) {
-                    add(PlacementMenuAction(Placement.Retired, enabled = !thread.isRunning))
-                }
-            }
-            Placement.Retired -> Unit
+        if (thread.placement == Placement.Backlog) {
+            add(PlacementMenuAction(Placement.Active, enabled = true))
+        } else if (thread.delegate != true) {
+            add(PlacementMenuAction(Placement.Backlog, enabled = true))
+        }
+        if (thread.delegate != true) {
+            add(
+                PlacementMenuAction(
+                    Placement.Retired,
+                    enabled = !thread.isRunning && !pendingApproval,
+                )
+            )
         }
     }
 }
@@ -144,7 +143,7 @@ fun familyPersistence(
     )
 }
 
-/** Every move to Backlog or Retired asks first. Moving back to Active is immediate. */
+/** On a legacy host, Backlog and Retire ask first. Moving back to Active is immediate. */
 fun placementConfirmation(
     thread: RiverPilotThread,
     target: Placement,

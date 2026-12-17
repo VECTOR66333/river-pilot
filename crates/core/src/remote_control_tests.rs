@@ -2881,6 +2881,185 @@ impl crate::peers::Session for SharedSpy {
 }
 
 #[tokio::test]
+async fn placement_undo_routes_to_one_owner_and_keeps_its_receipts_across_routes() -> Result<()> {
+    use crate::session::{Request, handle_in};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let (hub_dir, peer_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let hub = crate::projector_tests::core(hub_dir.path())?;
+    let owner = crate::projector_tests::core(peer_dir.path())?;
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        owner.state.host.clone(),
+        "VM".into(),
+        Arc::new(TestPeerSession {
+            peer_core: owner.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Default::default(),
+            seen_deliveries: Default::default(),
+        }),
+    )))?;
+    let id = crate::projector_tests::thread(&owner, "Monitor")?;
+    owner.state.store.lock().set_scratchpad(&id, "private", 0)?;
+    let command = |action| {
+        json!({
+            "command": {"id": Uuid::new_v4().to_string(), "at": chrono::Utc::now().timestamp_millis()},
+            "action": action,
+        })
+    };
+    let pair = || {
+        let token = Uuid::new_v4().to_string();
+        [
+            command(
+                json!({"action":"place_with_undo", "id":id, "from":"active", "placement":"retired", "token":token}),
+            ),
+            command(json!({"action":"undo_placement", "id":id, "token":token})),
+        ]
+    };
+    let bare = |edit: serde_json::Value| {
+        let mut action = edit["action"].clone();
+        action["at"] = edit["command"]["at"].clone();
+        json!({"action": action})
+    };
+    for (route, retry) in [(&owner, &hub), (&hub, &owner)] {
+        let call = |name, args| {
+            crate::remote_control::answer_for_host(
+                route,
+                &route.state.host,
+                &owner.state.host,
+                "phone",
+                name,
+                args,
+            )
+        };
+        let snapshot = call("snapshot", json!({"retired":false})).await?;
+        assert_eq!(snapshot["capabilities"]["placementUndo"], true);
+        let [mut stale, unknown] = pair();
+        stale["action"]["from"] = json!("backlog");
+        for refused in [stale, unknown] {
+            assert_eq!(
+                call("command", refused.clone()).await?,
+                json!({"placementRefused": true})
+            );
+            let repeated = crate::remote_control::answer_for_host(
+                retry,
+                &retry.state.host,
+                &owner.state.host,
+                "phone",
+                "command",
+                refused,
+            )
+            .await?;
+            assert_eq!(repeated, json!({"placementRefused": true}));
+        }
+        for method in ["command", "act"] {
+            let edits = if method == "act" {
+                pair().map(bare)
+            } else {
+                pair()
+            };
+            for (edit, placement) in edits.iter().zip(["retired", "active"]) {
+                let reply = call(method, edit.clone()).await?;
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["placement"], placement);
+                assert!(reply.get("scratchpad").is_none());
+            }
+            // Both replies were lost. Even though Undo consumed the inverse,
+            // retrying it must not report refusal or let a late retire run again.
+            for edit in edits.iter().rev() {
+                let reply = crate::remote_control::answer_for_host(
+                    retry,
+                    &retry.state.host,
+                    &owner.state.host,
+                    "phone",
+                    method,
+                    edit.clone(),
+                )
+                .await?;
+                assert_eq!(reply[crate::receipts::REPEATED], true, "{method}: {reply}");
+            }
+            if method == "act" {
+                // Advance the gestures and the owner's receipts together past
+                // retention. Another command prunes them before the old retry.
+                let old = chrono::Utc::now() - chrono::TimeDelta::days(8);
+                owner
+                    .state
+                    .store
+                    .lock()
+                    .conn
+                    .execute("UPDATE command_receipts SET at=?1", [old.to_rfc3339()])?;
+                assert_eq!(
+                    call("command", pair()[1].clone()).await?,
+                    json!({"placementRefused":true})
+                );
+                let remaining: i64 = owner.state.store.lock().conn.query_row(
+                    "SELECT count(*) FROM command_receipts",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(remaining, 1);
+                for mut edit in edits {
+                    edit["action"]["at"] = json!(old.timestamp_millis());
+                    assert!(call("act", edit.clone()).await.is_err());
+                    edit["action"]
+                        .as_object_mut()
+                        .context("action")?
+                        .remove("at");
+                    assert!(call("act", edit).await.is_err());
+                }
+            }
+            assert_eq!(
+                owner.state.store.lock().thread(&id)?.placement,
+                crate::model::Placement::Active
+            );
+        }
+    }
+
+    // A desktop submits to its own daemon. The owner still records the
+    // receipt, and its thread's position and draft on the hub stay local.
+    crate::projector_tests::thread(&hub, "Local first")?;
+    let replicate = || -> Result<_> {
+        let row = owner.state.store.lock().thread(&id)?;
+        let mut store = hub.state.store.lock();
+        store.replica_put_thread(&row)?;
+        store.thread(&id)
+    };
+    let original = replicate()?;
+    assert_ne!(
+        original.position,
+        owner.state.store.lock().thread(&id)?.position
+    );
+    for (edit, placement) in pair()
+        .into_iter()
+        .chain(pair().map(bare))
+        .zip(["retired", "active", "retired", "active"])
+    {
+        let act = Request::Act {
+            action: serde_json::from_value(edit["action"].clone())?,
+        };
+        assert_eq!(act.requires(), Some(crate::link::PLACEMENT_UNDO));
+        assert!(act.replay_safe());
+        let request = act.once(serde_json::from_value(edit["command"].clone())?);
+        assert_eq!(request.requires(), Some(crate::link::PLACEMENT_UNDO));
+        assert!(
+            handle_in(&hub, Actor::Peer("other".into()), request.clone(), None)
+                .await
+                .is_err()
+        );
+        let answer = handle_in(&hub, Actor::User, request.clone(), None).await?;
+        assert_eq!(answer["placement"], placement);
+        assert_eq!(answer["position"], original.position);
+        assert_eq!(replicate()?.position, original.position);
+        let repeat = handle_in(&owner, Actor::User, request, None).await?;
+        assert_eq!(repeat[crate::receipts::REPEATED], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn phone_set_placement_moves_retires_clears_persistence_and_enforces_refusals() -> Result<()>
 {
     use std::sync::Arc;
@@ -3334,6 +3513,20 @@ async fn hub_proxy_set_placement_enforces_capability_ownership_privacy_and_share
     .await?;
     assert_eq!(new_snap["capabilities"]["placementEdits"], json!(true));
     assert_eq!(new_snap["threads"][0]["persistent"]["tickSecs"], json!(900));
+    // A pre-Undo owner understands set_placement, not reversible edits.
+    assert_eq!(new_snap["capabilities"]["placementUndo"], false);
+    let before = new_peer_calls.load(Ordering::SeqCst);
+    for action in [
+        json!({"action":"place_with_undo", "id":peer_tid, "from":"active", "placement":"retired", "token":Uuid::new_v4().to_string()}),
+        json!({"action":"undo_placement", "id":peer_tid, "token":Uuid::new_v4().to_string()}),
+    ] {
+        let result = crate::remote_control::answer_for_host(
+            &hub, &hub.state.host, &new_peer.state.host, "device", "command",
+            json!({"command":{"id":"refused", "at":chrono::Utc::now().timestamp_millis()}, "action":action}),
+        ).await;
+        assert!(result.is_err());
+    }
+    assert_eq!(new_peer_calls.load(Ordering::SeqCst), before);
 
     // 3. Proxied SetPlacement works on peer's personal thread, trims desktop-only fields, clears persistence on retire, and preserves command repeat replies.
     let backlogged = crate::remote_control::answer_for_host(

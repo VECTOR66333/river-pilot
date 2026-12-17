@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { hostOf, useHosts, useOwnerSilence } from './hosts';
+import { hostOf, useHostDirectory, useOwnerSilence } from './hosts';
 import { animateThreadSpinners } from './threadSpinner';
 import type { Status, Thread } from './types';
 import { formatWakeTime, sleepLabel } from './threadSleep';
@@ -139,9 +139,10 @@ export function ThreadIndicator({
   ...props
 }: Parameters<typeof threadIndicatorState>[0] & { nativeTooltip?: boolean; host?: string }) {
   const { status, unread } = props;
-  const hosts = useHosts();
-  const link = host ? hostOf({ host }, hosts) : null;
-  const silent = useOwnerSilence(link) !== null && status === 'running';
+  const link = useHostDirectory((hosts) =>
+    status === 'running' && host ? hostOf({ host }, hosts) : null,
+  );
+  const silent = useOwnerSilence(link, 'threshold') !== null;
   const indicator = threadIndicatorState(
     silent ? { ...props, working: `${link?.name} not responding` } : props,
   );

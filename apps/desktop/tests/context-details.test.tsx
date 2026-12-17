@@ -171,8 +171,18 @@ it('marks a reply from the hub replica as owner offline and refetches when hosts
     );
   }
   const details = (skillsRead: string[], ownerOffline?: boolean) =>
-    ({ stats: { skillsRead }, ownerOffline }) as ThreadDetails;
-  const hosts = () => act(async () => pending.listeners.get('river-pilot-hosts')!({ payload: {} }));
+    ({ thread: { host: 'vm' }, stats: { skillsRead }, ownerOffline }) as ThreadDetails;
+  const hosts = (state: 'reconnecting' | 'connected', rttMs: number) =>
+    act(async () =>
+      pending.listeners.get('river-pilot-hosts')!({
+        payload: {
+          hosts: [
+            { id: 'vm', state },
+            { id: 'other', state: 'connected', rttMs },
+          ],
+        },
+      }),
+    );
   vi.useFakeTimers();
   let seq = 2_000_000;
   const prsChanged = () =>
@@ -190,12 +200,15 @@ it('marks a reply from the hub replica as owner offline and refetches when hosts
     await act(async () => root.render(<Probe />));
     await act(async () => pending.requests.shift()!(details(['release'])));
     expect(container.textContent).toBe('release');
-    await hosts();
+    await hosts('connected', 12);
     expect(pending.requests).toHaveLength(0);
     await prsChanged();
     await act(async () => pending.requests.shift()!(details([], true)));
     expect(container.textContent).toBe('owner offline');
-    await hosts();
+    await hosts('reconnecting', 12);
+    await hosts('reconnecting', 16);
+    expect(pending.requests).toHaveLength(0);
+    await hosts('connected', 16);
     await act(async () => pending.requests.shift()!(details(['release', 'ship'])));
     expect(container.textContent).toBe('release,ship');
   } finally {

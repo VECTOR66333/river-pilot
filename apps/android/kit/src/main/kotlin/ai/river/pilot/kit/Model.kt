@@ -445,6 +445,8 @@ data class Capabilities(
     val rootWarpMoves: Boolean? = null,
     /** The host permits `Action.SetPlacement` from a phone. */
     val placementEdits: Boolean? = null,
+    /** The owner accepts reversible Backlog and Retire commands and restores them by token. */
+    val placementUndo: Boolean? = null,
     /** The host serves `models`. */
     val models: Boolean? = null,
     /** A thread's row carries its effort and context window, and `models` each model's choices of both. */
@@ -739,6 +741,10 @@ data class Snapshot(
 
     private val sidebarById: Map<String, SidebarThread> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         sidebarThreads.orEmpty().associateByFirst { it.id }
+    }
+
+    val threadsWithApproval: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        items.asSequence().filter { it.kind == ItemKind.Approval && it.isPendingRequest }.map { it.threadId }.toSet()
     }
 
     internal fun threadById(id: String): RiverPilotThread? = threadsById[id]

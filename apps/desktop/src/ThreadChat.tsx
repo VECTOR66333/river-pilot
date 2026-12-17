@@ -116,8 +116,7 @@ import {
   hostName,
   hostOf,
   hostOffline,
-  isLocal,
-  useHosts,
+  useHostDirectory,
   useOwnerSilence,
 } from './hosts';
 import {
@@ -522,10 +521,8 @@ export function ThreadChat({
   const [usageOpen, setUsageOpen] = useState(false);
   const [showLatest, setShowLatest] = useState(false);
   const transcriptId = useId();
-  const hosts = useHosts();
-  const ownerLink = hostOf(thread, hosts);
+  const ownerLink = useHostDirectory((hosts) => hostOf(thread, hosts));
   const ownerOffline = !!details?.ownerOffline || hostOffline(ownerLink);
-  const silentMs = useOwnerSilence(ownerLink);
   const stats = useOwnerStats(thread.id, details?.stats, ownerOffline);
   const read = new Set(stats?.skillsRead ?? []);
   // A string key keeps the lists stable across detail refreshes, so the transcript does not rerender.
@@ -558,7 +555,8 @@ export function ThreadChat({
   const model = thread.model || config.defaultModel;
   // Asked of the host that runs the thread: a linked host's providers are
   // its own, not this computer's.
-  const modelHost = fileHost(thread, hosts);
+  const modelHost = useHostDirectory((hosts) => fileHost(thread, hosts));
+  const modelHostName = useHostDirectory((hosts) => hostName(thread, hosts));
   // Its windows too: the host reads the model by its own providers.
   const providers = windowProviders(config, modelHost, useLoadedModels(config, modelHost));
   const windowText = windowLabel(
@@ -1243,8 +1241,9 @@ export function ThreadChat({
     thread.status === 'idle' &&
     !thread.setup &&
     !thread.parent;
+  const silentMs = useOwnerSilence(live || sending ? ownerLink : null);
   const silent =
-    (live || sending) && silentMs !== null && ownerLink
+    silentMs !== null && ownerLink
       ? `${ownerLink.name} not responding for ${formatGap(silentMs)}`
       : null;
   const slot: SlotStatus =
@@ -1483,7 +1482,7 @@ export function ThreadChat({
     [items, suggestNext, history.loaded, history.before, backgroundWork],
   );
   const [composing, setComposing] = useState(false);
-  const local = isLocal(thread, hosts);
+  const local = modelHost === undefined;
   const idleReason = idleBlockReason(thread);
   const blockedOnOutstanding = !backgroundWork && outstandingRequests.length > 0;
   const suggestionEligible =
@@ -1773,7 +1772,7 @@ export function ThreadChat({
                           cwd={workspacePath(thread)}
                           items={heldItems}
                           threadId={thread.id}
-                          threadHost={fileHost(thread, hosts)}
+                          threadHost={modelHost}
                           status={thread.status}
                           retryable={resumesOutage && canRetry(thread)}
                           recovery={recovery}
@@ -1957,7 +1956,7 @@ export function ThreadChat({
             config={config}
             thread={thread}
             host={modelHost}
-            hostName={modelHost ? hostName(thread, hosts) : undefined}
+            hostName={modelHost ? modelHostName : undefined}
             model={model}
             availability={unavailable}
             choose={() => {
@@ -2038,7 +2037,7 @@ export function ThreadChat({
               aria-label="Model"
               title={
                 unavailable
-                  ? `${unavailable.reason ?? `No provider ${modelHost ? `on ${hostName(thread, hosts)}` : 'here'} serves ${model}.`} Choose a model with ${label(config, 'model_palette')}.`
+                  ? `${unavailable.reason ?? `No provider ${modelHost ? `on ${modelHostName}` : 'here'} serves ${model}.`} Choose a model with ${label(config, 'model_palette')}.`
                   : `${[model, thread.effort, windowText].filter(Boolean).join(' · ')} · Choose model with ${label(config, 'model_palette')}`
               }
               onClick={() => {

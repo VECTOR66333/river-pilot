@@ -439,6 +439,7 @@ async fn a_catch_up_that_runs_for_minutes_leaves_local_threads_running() -> Resu
     let (host, fake) = fake_peer(fake_home.path(), false)?;
     let probe = disk_probe(fake_home.path(), &fake.snapshot, &host)?;
     let (core, events, _provider, launched, _git) = launch(home.path()).await?;
+    core.state.peers.copies_items.set(true);
     link(&core, &host, &fake)?;
     eventually("the peer's snapshot write to hold the store", || {
         Ok(fake.snapshots.load(Ordering::Relaxed) == 1 && core.state.store.try_lock().is_none())
@@ -469,6 +470,7 @@ async fn a_host_that_drops_mid_sync_leaves_local_threads_running() -> Result<()>
     let (host, fake) = fake_peer(fake_home.path(), true)?;
     let probe = disk_probe(fake_home.path(), &fake.snapshot, &host)?;
     let (core, events, _provider, launched, _git) = launch(home.path()).await?;
+    core.state.peers.copies_items.set(true);
     link(&core, &host, &fake)?;
     local_thread_runs(&core, &events, home.path(), launched, &probe).await?;
     eventually("the catch-up to drop and start over", || {

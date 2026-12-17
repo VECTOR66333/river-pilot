@@ -259,6 +259,9 @@ mod phones_live_tests;
 mod phones_tests;
 #[cfg(test)]
 mod pin_tests;
+pub mod placement_undo;
+#[cfg(test)]
+mod placement_undo_tests;
 pub mod plans;
 #[cfg(test)]
 mod plans_tests;
@@ -388,6 +391,8 @@ pub mod sync;
 #[cfg(test)]
 mod sync_tests;
 pub mod team_sharing;
+#[cfg(test)]
+pub(crate) mod test_hooks;
 #[cfg(test)]
 mod test_process;
 pub mod thread_diff;

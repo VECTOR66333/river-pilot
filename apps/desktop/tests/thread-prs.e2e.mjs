@@ -272,7 +272,7 @@ describe('Thread PRs side panel', () => {
       );
     }
 
-    // Narrow pane: at 150px width, Views (+) stays unobstructed AND the PRs pane renders cleanly without overflow.
+    // Narrow pane: a legacy 150px stored width clamps to the 240px minimum; Views (+) stays unobstructed AND the PRs pane renders cleanly without overflow.
     await browser.execute(() => window.localStorage.setItem('river-pilot-right', '150'));
     await browser.refresh();
     await $(`.thread-row[data-thread="${id}"] .thread-select`).waitForExist({ timeout: 15_000 });
@@ -286,7 +286,11 @@ describe('Thread PRs side panel', () => {
       const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       return !!top && (top === btn || btn.contains(top));
     });
-    assert.equal(hitSelf, true, 'Views (+) button must stay unobstructed at 150px narrow pane');
+    assert.equal(
+      hitSelf,
+      true,
+      'Views (+) button must stay unobstructed at the 240px minimum pane width',
+    );
     await $('.thread-prs-pane').waitForDisplayed({ timeout: 15_000 });
     const narrowMetrics = await browser.execute(() => {
       const el = document.querySelector('.thread-prs-pane');

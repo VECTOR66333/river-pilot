@@ -35,14 +35,12 @@ export function SetupTrail({ step }: { step: (typeof steps)[number] }) {
 /**
  * The setup wizard's frame, the same for every step: on one side the trail,
  * at the head where the workspace's tabs are once setup is over, and the
- * step's own content under it; on the other, how River Pilot works. `alone` says no
- * thread exists, so the thread list has nothing to show beside it.
+ * step's own content under it; on the other, how River Pilot works.
  */
 export function SetupFrame({
   step,
   label,
   className,
-  alone = false,
   busy,
   back,
   children,
@@ -52,7 +50,6 @@ export function SetupFrame({
   step: (typeof steps)[number];
   label: string;
   className?: string;
-  alone?: boolean;
   busy?: boolean;
   children: ReactNode;
 }) {
@@ -72,7 +69,6 @@ export function SetupFrame({
       className={className ? `first-run ${className}` : 'first-run'}
       aria-label={label}
       aria-busy={busy}
-      data-alone={alone || undefined}
     >
       <div className="first-run-body">
         <div className="first-run-main">
@@ -92,25 +88,23 @@ export function SetupFrame({
 export function FirstRun({
   current,
   suggested = '',
-  alone,
   next,
 }: {
   /** The folder chosen so far; empty until there is one. */
   current: string;
   /** Where the folder dialog starts while none is chosen, such as the folder River Pilot was opened on. */
   suggested?: string;
-  alone: boolean;
   next(): void;
 }) {
   return (
-    <SetupFrame step="Folder" label="Workspace setup" alone={alone}>
+    <SetupFrame step="Folder" label="Workspace setup">
       <h2>
         <img src={riverPilotIcon} alt="" />
         River Pilot
       </h2>
       <p className="first-run-what">
-        River Pilot runs coding agents on your projects. Each task is a thread: you write what you want,
-        an agent does the work in your project folder, and it asks when it needs you.
+        River Pilot runs coding agents on your projects. Each task is a thread: you write what you
+        want, an agent does the work in your project folder, and it asks when it needs you.
       </p>
       <WorkingFolder
         current={current || suggested}

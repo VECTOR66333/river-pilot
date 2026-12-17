@@ -800,13 +800,25 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
     // 1. Mid-read revoke_share
     let root_path = dir.path().to_path_buf();
     let sid = share.id.clone();
-    set_test_external_read_mid_tx_hook(Box::new(move || {
-        TeamSharingDb::open_if_exists(&root_path)
-            .unwrap()
-            .unwrap()
-            .revoke_share(&sid)
-            .unwrap();
-    }));
+    let hook = set_test_external_read_mid_tx_hook(
+        &core.state.host,
+        Box::new(move || {
+            TeamSharingDb::open_if_exists(&root_path)
+                .unwrap()
+                .unwrap()
+                .revoke_share(&sid)
+                .unwrap();
+        }),
+    );
+    let other_dir = tempfile::tempdir()?;
+    let other_core = crate::projector_tests::core(other_dir.path())?;
+    TeamSharingDb::open(other_dir.path(), &other_core.state.host)?;
+    let _ = ctx.list_grants_for_caller(&other_core, &peer)?;
+    assert!(
+        hook.is_pending(),
+        "unrelated core must not steal external-read mid-tx hook"
+    );
+    other_core.state.agent.shutdown();
     assert_eq!(
         ctx.read_thread(
             &core,
@@ -815,6 +827,7 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         .unwrap_err(),
         AuthDenyReason::ShareNotFound
     );
+    assert!(hook.completed());
 
     // 2. Mid-read ACL peer removal
     let share2 = TeamSharingDb::open(dir.path(), &host_id)?.upsert_share(UpsertShareInput {
@@ -840,25 +853,28 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
     let s2_id = share2.id.clone();
     let t_main_c = t_main.clone();
     let host_c = host_id.clone();
-    set_test_external_read_mid_tx_hook(Box::new(move || {
-        TeamSharingDb::open_if_exists(&root_path)
-            .unwrap()
-            .unwrap()
-            .upsert_share(UpsertShareInput {
-                id: Some(s2_id),
-                target_kind: ShareTargetKind::Thread,
-                target_id: t_main_c,
-                host_ids: vec![host_c],
-                audience_kind: AudienceKind::Peers,
-                permission: SharePermission::Read,
-                writes_paused: false,
-                acl: vec![AclRecipient {
-                    kind: RecipientKind::Peer,
-                    id: "peer-carol".into(),
-                }],
-            })
-            .unwrap();
-    }));
+    let hook = set_test_external_read_mid_tx_hook(
+        &core.state.host,
+        Box::new(move || {
+            TeamSharingDb::open_if_exists(&root_path)
+                .unwrap()
+                .unwrap()
+                .upsert_share(UpsertShareInput {
+                    id: Some(s2_id),
+                    target_kind: ShareTargetKind::Thread,
+                    target_id: t_main_c,
+                    host_ids: vec![host_c],
+                    audience_kind: AudienceKind::Peers,
+                    permission: SharePermission::Read,
+                    writes_paused: false,
+                    acl: vec![AclRecipient {
+                        kind: RecipientKind::Peer,
+                        id: "peer-carol".into(),
+                    }],
+                })
+                .unwrap();
+        }),
+    );
     assert_eq!(
         ctx.read_thread(
             &core,
@@ -867,6 +883,7 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         .unwrap_err(),
         AuthDenyReason::PeerNotAdmitted
     );
+    assert!(hook.completed());
 
     // 3. Mid-read `iroh_enabled = Some(false)`
     let share3 = TeamSharingDb::open(dir.path(), &host_id)?.upsert_share(UpsertShareInput {
@@ -883,9 +900,12 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         }],
     })?;
     let core_c = core.clone();
-    set_test_external_read_mid_tx_hook(Box::new(move || {
-        core_c.state.config.lock().team_sharing.iroh_enabled = Some(false);
-    }));
+    let hook = set_test_external_read_mid_tx_hook(
+        &core.state.host,
+        Box::new(move || {
+            core_c.state.config.lock().team_sharing.iroh_enabled = Some(false);
+        }),
+    );
     assert_eq!(
         ctx.read_thread(
             &core,
@@ -894,19 +914,23 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         .unwrap_err(),
         AuthDenyReason::SharingOff
     );
+    assert!(hook.completed());
     core.state.config.lock().team_sharing.iroh_enabled = None;
 
     // 4. Mid-read `local_only` flip
     let core_c = core.clone();
     let t_main_c = t_main.clone();
-    set_test_external_read_mid_tx_hook(Box::new(move || {
-        core_c
-            .state
-            .store
-            .lock()
-            .set_flag(&t_main_c, LOCAL_ONLY_FLAG, true)
-            .unwrap();
-    }));
+    let hook = set_test_external_read_mid_tx_hook(
+        &core.state.host,
+        Box::new(move || {
+            core_c
+                .state
+                .store
+                .lock()
+                .set_flag(&t_main_c, LOCAL_ONLY_FLAG, true)
+                .unwrap();
+        }),
+    );
     assert_eq!(
         ctx.read_thread(
             &core,
@@ -915,6 +939,7 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         .unwrap_err(),
         AuthDenyReason::ThreadBlocked
     );
+    assert!(hook.completed());
 
     // 5. Mid-read `list_grants_for_caller` revocation returns empty post-snapshot.
     core.state
@@ -923,14 +948,18 @@ async fn external_auth_context_uses_readers_and_proves_post_snapshot_recheck_rac
         .set_flag(&t_main, LOCAL_ONLY_FLAG, false)?;
     let root_path = dir.path().to_path_buf();
     let s3_id = share3.id.clone();
-    set_test_external_read_mid_tx_hook(Box::new(move || {
-        TeamSharingDb::open_if_exists(&root_path)
-            .unwrap()
-            .unwrap()
-            .revoke_share(&s3_id)
-            .unwrap();
-    }));
+    let hook = set_test_external_read_mid_tx_hook(
+        &core.state.host,
+        Box::new(move || {
+            TeamSharingDb::open_if_exists(&root_path)
+                .unwrap()
+                .unwrap()
+                .revoke_share(&s3_id)
+                .unwrap();
+        }),
+    );
     let raced_grants = ctx.list_grants_for_caller(&core, &peer)?.expect("ok");
+    assert!(hook.completed());
     assert!(raced_grants.grants.is_empty());
 
     core.state.agent.shutdown();

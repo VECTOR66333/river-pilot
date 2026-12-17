@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { HostGlyph, hostHue } from '../src/HostGlyph';
-import { setHostsForTest, type HostLink } from '../src/hosts';
+import { setHostsForTest, UNRESPONSIVE_MS, type HostLink } from '../src/hosts';
+import { ThreadIndicator } from '../src/ThreadIndicator';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -44,6 +45,64 @@ afterEach(() => {
   });
   container.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it('skips RTT samples and changes only the glyph whose link went down', () => {
+  const renders: string[] = [];
+  const peer: HostLink = { id: 'peer', name: 'devbox', state: 'connected', synced: true };
+  const other: HostLink = { ...peer, id: 'other', name: 'other' };
+  configureHosts([peer, other]);
+  act(() =>
+    root.render(
+      ['mac', 'peer', 'other'].map((host) => (
+        <Profiler key={host} id={host} onRender={(id) => renders.push(id)}>
+          <HostGlyph thread={{ host }} />
+          <ThreadIndicator host={host} status="idle" unread={false} />
+        </Profiler>
+      )),
+    ),
+  );
+  renders.length = 0;
+  for (const rttMs of [30, 15, 20]) {
+    act(() => configureHosts([{ ...peer, rttMs, samples: [rttMs] }, { ...other }]));
+  }
+  expect(renders).toEqual([]);
+  act(() => configureHosts([{ ...peer, state: 'reconnecting' }, { ...other }]));
+  expect(renders).toEqual(['peer']);
+  expect(container.querySelector('.offline')?.getAttribute('aria-label')).toBe('devbox offline');
+});
+
+it('shares one silence clock and updates only running indicators at the threshold and recovery', () => {
+  vi.useFakeTimers();
+  const renders: string[] = [];
+  const peer: HostLink = { id: 'peer', name: 'devbox', state: 'connected', synced: true };
+  configureHosts([peer]);
+  act(() =>
+    root.render(
+      ['idle', 'one', 'two'].map((id) => (
+        <Profiler key={id} id={id} onRender={(id) => renders.push(id)}>
+          <ThreadIndicator host="peer" status={id === 'idle' ? 'idle' : 'running'} unread={false} />
+        </Profiler>
+      )),
+    ),
+  );
+  const spinnerTimers = vi.getTimerCount();
+  act(() => configureHosts([{ ...peer, quietSince: new Date().toISOString() }]));
+  expect(vi.getTimerCount()).toBe(spinnerTimers + 1);
+  renders.length = 0;
+  act(() => vi.advanceTimersByTime(UNRESPONSIVE_MS - 1));
+  expect(renders).toEqual([]);
+  act(() => vi.advanceTimersByTime(1));
+  expect(renders).toEqual(['one', 'two']);
+  expect(container.querySelectorAll('.host-silent')).toHaveLength(2);
+  renders.length = 0;
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(renders).toEqual([]);
+  act(() => configureHosts([peer]));
+  expect(renders).toEqual(['one', 'two']);
+  expect(container.querySelectorAll('.host-silent')).toHaveLength(0);
+  expect(vi.getTimerCount()).toBe(spinnerTimers);
 });
 
 it('renders a synced default host as quiet static default and preserves hue on non-default hosts', () => {

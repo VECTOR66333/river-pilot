@@ -1144,7 +1144,7 @@ pub(crate) fn union_local_flags(
     for id in ids {
         if let Some(thread) = store.find_thread(id)? {
             flags.extend(thread.flags.iter().cloned());
-            flags.extend(crate::modules::inherited_thread_flags(&thread));
+            flags.extend(crate::modules::inherited_thread_flags(&store.host, &thread));
         }
     }
     Ok(flags)
@@ -1185,7 +1185,8 @@ fn foreign_target(
                 let store = core.state.store.lock();
                 match store.find_thread(caller)? {
                     Some(parent) => {
-                        let inherited = crate::modules::inherited_thread_flags(&parent);
+                        let inherited =
+                            crate::modules::inherited_thread_flags(&store.host, &parent);
                         let mut required = parent.flags.clone();
                         required.extend(inherited.iter().cloned());
                         (required, inherited, parent.model)

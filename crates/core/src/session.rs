@@ -467,6 +467,10 @@ fn action_replay(action: &Action) -> Replay {
         | Action::SetModel { .. }
         | Action::SetUnread { .. }
         | Action::SetPlacement { .. }
+        // Both mutations and their tokens commit together. A retry after an
+        // interruption before commit can safely perform the missing edit.
+        | Action::PlaceWithUndo { .. }
+        | Action::UndoPlacement { .. }
         | Action::SetHold { .. }
         | Action::SetInstructions { .. }
         | Action::KillRequest { .. }
@@ -668,6 +672,9 @@ impl Request {
                 _ => None,
             }
             .or_else(|| run.requires()),
+            Request::Act {
+                action: Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. },
+            } => Some(crate::link::PLACEMENT_UNDO),
             // A daemon without `page_reply` would drop `page` and take the
             // reply as words the user typed, without its framing.
             Request::Act {
@@ -2619,36 +2626,49 @@ fn filter_status_activity_by_withheld_threads(
 type PreReadHook = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
 
 #[cfg(test)]
-static TEST_PRE_READ_HOOK: parking_lot::Mutex<Option<PreReadHook>> = parking_lot::Mutex::new(None);
+type PreReadHookKey = (String, Option<String>);
 
 #[cfg(test)]
-pub(crate) fn set_test_pre_read_hook(hook: PreReadHook) {
-    *TEST_PRE_READ_HOOK.lock() = Some(hook);
+static TEST_PRE_READ_HOOKS: std::sync::LazyLock<
+    crate::test_hooks::ScopedHooks<PreReadHookKey, PreReadHook>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_test_pre_read_hook(
+    host: &str,
+    thread_id: Option<&str>,
+    hook: PreReadHook,
+) -> crate::test_hooks::ScopedHookGuard<PreReadHookKey, PreReadHook> {
+    TEST_PRE_READ_HOOKS.set((host.to_owned(), thread_id.map(str::to_owned)), hook)
 }
 
 #[cfg(test)]
-async fn run_test_pre_read_hook() {
-    let hook = TEST_PRE_READ_HOOK.lock().take();
-    if let Some(hook) = hook {
-        hook().await;
-    }
+async fn run_test_pre_read_hook(host: &str, thread_id: Option<&str>) {
+    TEST_PRE_READ_HOOKS
+        .run_async_with(|| (host.to_owned(), thread_id.map(str::to_owned)))
+        .await;
 }
 
 #[cfg(test)]
-static TEST_MID_TX_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    parking_lot::Mutex::new(None);
+type MidTxHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-pub(crate) fn set_test_mid_tx_hook(hook: Box<dyn FnOnce() + Send>) {
-    *TEST_MID_TX_HOOK.lock() = Some(hook);
+static TEST_MID_TX_HOOKS: std::sync::LazyLock<
+    crate::test_hooks::ScopedHooks<(String, String), MidTxHook>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_test_mid_tx_hook(
+    host: &str,
+    thread_id: &str,
+    hook: MidTxHook,
+) -> crate::test_hooks::ScopedHookGuard<(String, String), MidTxHook> {
+    TEST_MID_TX_HOOKS.set((host.to_owned(), thread_id.to_owned()), hook)
 }
 
 #[cfg(test)]
-fn run_test_mid_tx_hook() {
-    let hook = TEST_MID_TX_HOOK.lock().take();
-    if let Some(hook) = hook {
-        hook();
-    }
+fn run_test_mid_tx_hook(host: &str, thread_id: &str) {
+    TEST_MID_TX_HOOKS.run_with(|| (host.to_owned(), thread_id.to_owned()));
 }
 
 async fn pull_for_session(
@@ -2711,7 +2731,7 @@ async fn pull_for_session(
         want.retain(|id| id.as_str().is_none_or(|id| !withheld_before.contains(id)));
     }
     #[cfg(test)]
-    run_test_pre_read_hook().await;
+    run_test_pre_read_hook(&core.state.host, None).await;
     // Serve only this host's own `directory`, `sync`, and `turns` rows to peers;
     // never relay or serve cached `peer_turns` for a third-party host.
     let mut reply = crate::sync::answer(core, call, args).await?;
@@ -2998,6 +3018,22 @@ pub(crate) async fn handle_in_with_session_policy(
             command.fresh()?;
             (Some(command), *run)
         }
+        // Bare actions can retry on a different link after a lost reply. The
+        // inverse is gone after Undo, so use the owner's receipt for both
+        // directions. Never renew the gesture time on arrival: a repeat must
+        // stop being eligible before its receipt can be pruned.
+        Request::Act {
+            action:
+                Action::PlaceWithUndo { ref token, at, .. }
+                | Action::UndoPlacement { ref token, at, .. },
+        } => {
+            let command = crate::receipts::Command {
+                id: format!("{}:{token}", request.label()),
+                at: at.context("a reversible placement requires a command or its original time")?,
+            };
+            command.fresh()?;
+            (Some(command), request)
+        }
         request => (None, request),
     };
     enforce_shared_client_policy(&request, shared_client)?;
@@ -3172,6 +3208,17 @@ pub(crate) async fn handle_in_with_session_policy(
         }
         debug!(request = request.name(), %host, "forwarding to the thread's host");
         if let Some(command) = command {
+            // Only a desktop may route these commands through its hub. The
+            // owner records the receipt; a linked daemon cannot forward it
+            // again. A phone addresses its owner through `answer_for_host`.
+            if actor == Actor::User && request.requires() == Some(crate::link::PLACEMENT_UNDO) {
+                return Box::pin(crate::peers::forward(
+                    core,
+                    &host,
+                    request.once(Some(command)),
+                ))
+                .await;
+            }
             anyhow::bail!(
                 "command {}: {} names a thread on {host}; a command runs on the host that owns its thread",
                 command.id,
@@ -3221,14 +3268,35 @@ pub(crate) async fn handle_in_with_session_policy(
             _ => (None, Vec::new()),
         };
         let named = crate::receipts::Named::of(&request)?;
-        let run = Box::pin(handle_in_with_session_policy(
-            core,
-            actor.clone(),
-            request,
-            watches,
-            policy.clone(),
-            shared_client,
-        ));
+        // A reversible move commits its receipt in the same transaction
+        // as the edit. Policy and ownership are checked above, before the
+        // receipt is taken, and the reply is filtered below for peers.
+        let run = async {
+            match request {
+                Request::Act {
+                    action: action @ (Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. }),
+                } => {
+                    Box::pin(crate::action::dispatch_with_receipt(
+                        core,
+                        actor.clone(),
+                        action,
+                        Some(&command.id),
+                    ))
+                    .await
+                }
+                request => {
+                    Box::pin(handle_in_with_session_policy(
+                        core,
+                        actor.clone(),
+                        request,
+                        watches,
+                        policy.clone(),
+                        shared_client,
+                    ))
+                    .await
+                }
+            }
+        };
         let mut answer = crate::receipts::run(core, &actor, &command.id, named, run).await?;
         if matches!(actor, Actor::Peer(_)) {
             sanitize_peer_thread_reply(
@@ -3358,7 +3426,7 @@ pub(crate) async fn handle_in_with_session_policy(
                 }
                 policy.require_thread_flags(&actor, &thread.flags)?;
                 #[cfg(test)]
-                run_test_mid_tx_hook();
+                run_test_mid_tx_hook(&core.state.host, &thread_id);
                 let mut answer = if let Some(limit) = limit_bytes {
                     reader.items_page(&thread_id, after_seq, limit.clamp(1, ITEMS_PAGE_MAX))?
                 } else {
@@ -5401,7 +5469,7 @@ async fn transcript_page_for_session(
         }
     }
     #[cfg(test)]
-    run_test_pre_read_hook().await;
+    run_test_pre_read_hook(&core.state.host, Some(&thread_id)).await;
     let peer_owner = match crate::peers::owner(core, &thread_id) {
         crate::peers::Owner::Peer(host) => {
             if matches!(actor, Actor::Peer(_)) {
@@ -5452,7 +5520,7 @@ async fn transcript_page_for_session(
                 .is_some_and(|thread| !store.owns(thread) && !thread.deleted)
             && !store.replica_complete(&thread_id)?;
         #[cfg(test)]
-        run_test_mid_tx_hook();
+        run_test_mid_tx_hook(&core.state.host, &thread_id);
         let started = std::time::Instant::now();
         let page = store.transcript_page(&thread_id, before);
         drop(_snapshot);

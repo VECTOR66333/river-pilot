@@ -261,8 +261,8 @@ impl ExtensionModule for TestShareIsolatedFlagModule {
     }
 }
 
-fn ensure_test_flag_module() {
-    let _ = crate::modules::register(Arc::new(TestShareIsolatedFlagModule));
+fn scope_test_flag_module(host: &str) -> crate::modules::HostModuleGuard {
+    crate::modules::register_for_hosts(&[host], Arc::new(TestShareIsolatedFlagModule))
 }
 
 fn make_core_with_store(root: &Path, store: Store) -> Result<(Core, Arc<RecordingEvents>)> {
@@ -328,10 +328,10 @@ fn protected_dirs_for(home: &Path, pilot_data: &Path) -> ProtectedDirs {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn private_thread_artifact_never_uploaded_on_any_provider() -> Result<()> {
-    ensure_test_flag_module();
     let root = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
     let (core, _events) = make_core(root.path())?;
+    let _flag_module = scope_test_flag_module(&core.state.host);
 
     let provider_a = MockShareProvider::new("cloud-a", "Cloud Provider A");
     let provider_b = MockShareProvider::new("cloud-b", "Cloud Provider B");
@@ -461,14 +461,14 @@ async fn private_thread_artifact_never_uploaded_on_any_provider() -> Result<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn mark_private_auto_revokes_stops_sync_and_recovers_after_crash_from_tombstone() -> Result<()>
 {
-    ensure_test_flag_module();
     let root = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
     let file_path = ws.path().join("live-doc.md");
     fs_err::write(&file_path, "# Initial report\nClean content\n")?;
 
-    let (share_id, tombstone_ms) = {
+    let (share_id, tombstone_ms, _flag_module) = {
         let (core, events) = make_core(root.path())?;
+        let flag_module = scope_test_flag_module(&core.state.host);
         let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
         // Simulate remote revoke outage when thread is marked private -> simulates crash before remote revoke succeeds!
         provider.set_fail_revoke(true);
@@ -564,7 +564,7 @@ async fn mark_private_auto_revokes_stops_sync_and_recovers_after_crash_from_tomb
         // Simulate daemon crash before remote revoke succeeds.
         core.state.agent.shutdown();
         core.state.shares.stop_all_watchers();
-        (share_id, tombstone_ms)
+        (share_id, tombstone_ms, flag_module)
     };
 
     // Reopen fresh Core against the same SQLite store with a healthy provider and run startup recovery.
@@ -8626,7 +8626,6 @@ async fn advance_past_grace(by: Duration) {
 #[tokio::test(start_paused = true)]
 async fn uncertain_upload_timeout_and_retry_commit_waits_monotonic_grace_while_clean_share_revokes_immediately()
 -> Result<()> {
-    ensure_test_flag_module();
     let root = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
     let doc_clean = ws.path().join("clean.md");
@@ -8639,6 +8638,7 @@ async fn uncertain_upload_timeout_and_retry_commit_waits_monotonic_grace_while_c
     fs_err::write(&doc_forget, "# Forget v1\n")?;
 
     let (core, _events) = make_core(root.path())?;
+    let _flag_module = scope_test_flag_module(&core.state.host);
     let provider = GraceTestProvider::new("grace-prov");
     core.state.shares.set_test_providers(vec![provider.clone()]);
     core.state
@@ -9065,10 +9065,10 @@ async fn daemon_restart_rearms_full_monotonic_grace_for_uncertain_and_crashed_up
 
 #[tokio::test(start_paused = true)]
 async fn schema_sync_and_plan_delegation_never_clear_upload_uncertain() -> Result<()> {
-    ensure_test_flag_module();
     let root = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
     let (core, _events) = make_core(root.path())?;
+    let _flag_module = scope_test_flag_module(&core.state.host);
     let provider = GraceTestProvider::new("deleg-prov");
     core.state.shares.set_test_providers(vec![provider.clone()]);
     core.state
@@ -9183,7 +9183,6 @@ async fn schema_sync_and_plan_delegation_never_clear_upload_uncertain() -> Resul
 #[tokio::test(start_paused = true)]
 async fn upload_started_at_ms_precedes_revoked_at_ms_on_pre_wake_private_and_backward_clock_jump()
 -> Result<()> {
-    ensure_test_flag_module();
     let root1 = tempfile::tempdir()?;
     let root2 = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
@@ -9192,6 +9191,7 @@ async fn upload_started_at_ms_precedes_revoked_at_ms_on_pre_wake_private_and_bac
 
     // Part A: Privacy change fires AFTER `begin_share_create_upload` and BEFORE `provider.publish` wakes!
     let (core, _e1) = make_core(root1.path())?;
+    let _flag_module = scope_test_flag_module(&core.state.host);
     let provider = GraceTestProvider::new("ts-prov");
     core.state.shares.set_test_providers(vec![provider.clone()]);
     let tid = create_thread(&core, "TS Race Thread", ws.path())?;
@@ -10108,13 +10108,13 @@ async fn remote_gone_after_prior_uncertain_timeout_retains_grace_pending_revoke(
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_gone_during_mid_flight_privacy_change_still_runs_pending_revoke_tombstone()
 -> Result<()> {
-    ensure_test_flag_module();
     let root = tempfile::tempdir()?;
     let ws = tempfile::tempdir()?;
     let doc = ws.path().join("secret.md");
     fs_err::write(&doc, "v1\n")?;
 
     let (core, _events) = make_core(root.path())?;
+    let _flag_module = scope_test_flag_module(&core.state.host);
     let provider = GraceTestProvider::new("gone-priv-prov");
     core.state.shares.set_test_providers(vec![provider.clone()]);
     let tid = create_thread(&core, "Shared Thread", ws.path())?;
@@ -11897,7 +11897,6 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
     //     refused for a peer lacking that flag (`CallerUnauthorized`), and peer `share_update`
     //     / `share_set_live_sync` NEVER auto-revokes the local user's valid share.
     const TEST_PEER_ONLY_FLAG: &str = "test_share_peer_only";
-    static REGISTER_PEER_ONLY_FLAG: std::sync::Once = std::sync::Once::new();
     struct TestPeerOnlyFlagModule;
     impl ExtensionModule for TestPeerOnlyFlagModule {
         fn id(&self) -> &'static str {
@@ -11907,9 +11906,10 @@ async fn peer_artifact_shares_refusal_matrix_enforced_on_owning_computer() -> Re
             vec![TEST_PEER_ONLY_FLAG]
         }
     }
-    REGISTER_PEER_ONLY_FLAG.call_once(|| {
-        let _ = crate::modules::register(Arc::new(TestPeerOnlyFlagModule));
-    });
+    let _peer_only_flag_module = crate::modules::register_for_hosts(
+        &[&owner.state.host, &hub.state.host],
+        Arc::new(TestPeerOnlyFlagModule),
+    );
     let peer_hidden_tid = create_thread(&owner, "AlphaPeerOnlySecretTitle", owner_ws.path())?;
     owner
         .state
@@ -12294,7 +12294,6 @@ async fn peer_artifact_shares_compatibility_matrix_and_event_relay() -> Result<(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_created_shares_preserve_owning_computer_guarantees() -> Result<()> {
-    ensure_test_flag_module();
     let hub_root = tempfile::tempdir()?;
     let owner_root = tempfile::tempdir()?;
     let owner_ws = tempfile::tempdir()?;
@@ -12303,6 +12302,10 @@ async fn peer_created_shares_preserve_owning_computer_guarantees() -> Result<()>
 
     let (hub, _) = make_core(hub_root.path())?;
     let (owner, owner_events) = make_core(owner_root.path())?;
+    let _flag_module = crate::modules::register_for_hosts(
+        &[&hub.state.host, &owner.state.host],
+        Arc::new(TestShareIsolatedFlagModule),
+    );
     let provider = MockShareProvider::new("cloud-a", "Cloud A");
     owner
         .state

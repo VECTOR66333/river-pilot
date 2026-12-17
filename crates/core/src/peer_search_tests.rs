@@ -18,6 +18,9 @@ struct Owner {
     core: Core,
     capabilities: Vec<&'static str>,
     dialed: bool,
+    /// Whether an owner that dialed the hub answers calls on its data
+    /// connection.
+    answers_on_data: bool,
 }
 
 impl Session for Owner {
@@ -43,6 +46,10 @@ impl Session for Owner {
 
     fn data_lane(&self) -> bool {
         self.dialed
+    }
+
+    fn data_calls(&self) -> bool {
+        self.dialed || self.answers_on_data
     }
 }
 
@@ -105,6 +112,7 @@ async fn a_hub_finds_an_owners_message_it_does_not_hold_by_asking_the_owner() ->
             core: vm.clone(),
             capabilities: vec![SEARCH_OWNED],
             dialed: true,
+            answers_on_data: false,
         }),
     )))?;
 
@@ -148,6 +156,7 @@ async fn an_owner_that_cannot_search_its_threads_is_not_asked() -> Result<()> {
             core: vm.clone(),
             capabilities: Vec::new(),
             dialed: true,
+            answers_on_data: false,
         }),
     )))?;
 
@@ -163,31 +172,42 @@ async fn an_owner_that_cannot_search_its_threads_is_not_asked() -> Result<()> {
     Ok(())
 }
 
-/// An owner that dialed this hub sends every request on control, so a
-/// search's answer would queue ahead of control replies: it is not asked.
+/// An owner that dialed this hub is asked while its data connection
+/// answers calls, where the search then travels. Without one the search
+/// would go on control and queue ahead of control replies: it is not asked.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_owner_that_dialed_the_hub_is_not_asked() -> Result<()> {
-    let (_hub_root, hub) = crate::session_tests::core()?;
-    let (vm_root, vm) = crate::session_tests::core()?;
-    let theirs = create(&mut vm.state.store.lock(), vm_root.path())?;
-    let replica = vm.state.store.lock().thread(&theirs)?;
-    hub.state.store.lock().replica_put_thread(&replica)?;
-    let vm_host = replica.host.clone();
-    hub.state.peers.register(Arc::new(Peer::new(
-        vm_host.clone(),
-        "vm-ada".into(),
-        Arc::new(Owner {
-            core: vm.clone(),
-            capabilities: vec![SEARCH_OWNED],
-            dialed: false,
-        }),
-    )))?;
+async fn an_owner_that_dialed_the_hub_is_asked_on_its_data_connection() -> Result<()> {
+    for answers_on_data in [false, true] {
+        let (_hub_root, hub) = crate::session_tests::core()?;
+        let (vm_root, vm) = crate::session_tests::core()?;
+        let theirs = create(&mut vm.state.store.lock(), vm_root.path())?;
+        said(&vm, &theirs, "t", "the gateway on the vm")?;
+        let replica = vm.state.store.lock().thread(&theirs)?;
+        hub.state.store.lock().replica_put_thread(&replica)?;
+        let vm_host = replica.host.clone();
+        hub.state.peers.register(Arc::new(Peer::new(
+            vm_host.clone(),
+            "vm-ada".into(),
+            Arc::new(Owner {
+                core: vm.clone(),
+                capabilities: vec![SEARCH_OWNED],
+                dialed: false,
+                answers_on_data,
+            }),
+        )))?;
 
-    let local = search(&hub, json!({"query": "gateway"})).await?;
-    assert_eq!(local["hosts"], json!([{"host": vm_host, "askable": false}]));
-    let refused = search(&hub, json!({"query": "gateway", "host": vm_host}))
-        .await
-        .expect_err("an owner that dialed in is not asked");
-    assert!(format!("{refused:#}").contains("on control"), "{refused:#}");
+        let local = search(&hub, json!({"query": "gateway"})).await?;
+        assert_eq!(
+            local["hosts"],
+            json!([{"host": vm_host, "askable": answers_on_data}])
+        );
+        let asked = search(&hub, json!({"query": "gateway", "host": vm_host})).await;
+        if answers_on_data {
+            assert_eq!(threads(&asked?), std::slice::from_ref(&theirs));
+        } else {
+            let refused = asked.expect_err("a search that would travel on control");
+            assert!(format!("{refused:#}").contains("on control"), "{refused:#}");
+        }
+    }
     Ok(())
 }

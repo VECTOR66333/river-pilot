@@ -1,5 +1,5 @@
 import { listen } from '@tauri-apps/api/event';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { backend } from './api';
 import { clearDocumentCache, evictCachedDocumentsForHost } from './documentCache';
 import type { Thread } from './types';
@@ -167,6 +167,36 @@ export function hostEpoch(host: string): number {
   return hostEpochs.get(host) ?? 0;
 }
 
+// A sample replaces every link on the wire. Compare once per host, not once per
+// thread. Diagnostics still receive every sample through the full store.
+let directory = empty;
+const directoryListeners = new Set<() => void>();
+
+function reuse<T>(previous: T, next: T): T {
+  return previous === next || JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+}
+
+function updateDirectory(next: HostsState) {
+  const self = reuse(directory.self, next.self);
+  const config = reuse(directory.config, next.config);
+  const hosts = next.hosts.map((link, index) => {
+    const entry = { ...link };
+    delete entry.rttMs;
+    delete entry.samples;
+    const previous = directory.hosts[index];
+    return previous ? reuse(previous, entry) : entry;
+  });
+  if (
+    self === directory.self &&
+    config === directory.config &&
+    hosts.length === directory.hosts.length &&
+    hosts.every((link, index) => link === directory.hosts[index])
+  )
+    return;
+  directory = { self, config, hosts };
+  for (const listener of directoryListeners) listener();
+}
+
 function set(next: HostsState) {
   const prev = state;
   state = next;
@@ -188,6 +218,7 @@ function set(next: HostsState) {
       hostEpochs.set(link.id, (hostEpochs.get(link.id) ?? 0) + 1);
     }
   }
+  updateDirectory(next);
   for (const listener of listeners) listener();
 }
 
@@ -263,16 +294,20 @@ export function selfHostId(hosts: HostsState = state): string {
 }
 
 export function useHosts(): HostsState {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    () => state,
-    () => state,
-  );
+  return useSyncExternalStore(subscribeHosts, hostsSnapshot, hostsSnapshot);
+}
+
+export function subscribeHostDirectory(listener: () => void) {
+  directoryListeners.add(listener);
+  return () => {
+    directoryListeners.delete(listener);
+  };
+}
+
+/** Select a stable value without subscribing to latency samples or Iroh routes. */
+export function useHostDirectory<T>(select: (hosts: HostsState) => T): T {
+  const read = () => select(directory);
+  return useSyncExternalStore(subscribeHostDirectory, read, read);
 }
 
 /** The link a thread runs over, or `null` for a thread on this machine. */
@@ -324,26 +359,48 @@ export function isLocal(thread: Pick<Thread, 'host'> | undefined, hosts: HostsSt
 /** How long a host must stay silent before its threads stop reading as live. */
 export const UNRESPONSIVE_MS = 15_000;
 
-/**
- * How long `link`'s host has not answered, once that passes
- * `UNRESPONSIVE_MS`; `null` while it answers or for this machine.
- */
-export function useOwnerSilence(link: HostLink | null): number | null {
+const silenceListeners = new Set<() => void>();
+let silenceTimer: ReturnType<typeof setInterval> | undefined;
+let silenceNow: number | undefined;
+
+function subscribeSilence(listener: () => void) {
+  silenceListeners.add(listener);
+  silenceNow ??= Date.now();
+  silenceTimer ??= setInterval(() => {
+    silenceNow = Date.now();
+    silenceListeners.forEach((notify) => notify());
+  }, 1_000);
+  return () => {
+    silenceListeners.delete(listener);
+    if (silenceListeners.size) return;
+    clearInterval(silenceTimer);
+    silenceTimer = undefined;
+    silenceNow = undefined;
+  };
+}
+
+const noClock = () => () => {};
+
+/** Only the active chat displays a duration. Indicators just cross the threshold. */
+export function useOwnerSilence(
+  link: HostLink | null,
+  mode: 'elapsed' | 'threshold' = 'elapsed',
+): number | null {
   const since =
     link?.state === 'connected'
       ? link.quietSince
       : link?.state === 'reconnecting'
         ? link.since
         : undefined;
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!since) return;
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [since]);
-  if (!since) return null;
-  const silent = now - Date.parse(since);
-  return silent >= UNRESPONSIVE_MS ? silent : null;
+  const [mountedAt] = useState(Date.now);
+  const start = since ? Date.parse(since) : NaN;
+  const read = () => {
+    if (!Number.isFinite(start)) return null;
+    const silent = (silenceNow ?? mountedAt) - start;
+    if (silent < UNRESPONSIVE_MS) return null;
+    return mode === 'threshold' ? UNRESPONSIVE_MS : silent;
+  };
+  return useSyncExternalStore(Number.isFinite(start) ? subscribeSilence : noClock, read, read);
 }
 
 export function hostOffline(link: HostLink | null): boolean {

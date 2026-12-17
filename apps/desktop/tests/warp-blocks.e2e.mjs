@@ -171,12 +171,12 @@ describe('Warp blocks in the sidebar', () => {
     ]);
   });
 
-  it('still drags a thread row to a new place in its warp', async () => {
+  async function drag(from, selector) {
     await $('.sidebar-preview').waitForExist({ reverse: true });
     await browser.execute(
-      (from, to) => {
+      (from, selector) => {
         const source = document.querySelector(`[data-thread="${from}"]`);
-        const target = document.querySelector(`[data-thread="${to}"]`);
+        const target = document.querySelector(selector);
         const start = source.getBoundingClientRect();
         const end = target.getBoundingClientRect();
         const startY = start.top + start.height / 2;
@@ -196,10 +196,14 @@ describe('Warp blocks in the sidebar', () => {
           pointer('pointermove', startY + ((endY - startY) * step) / 6, window);
         pointer('pointerup', endY, window);
       },
-      janitor,
-      worker,
+      from,
+      selector,
     );
     await $('.sidebar-preview').waitForExist({ reverse: true });
+  }
+
+  it('still drags a thread row to a new place in its warp', async () => {
+    await drag(janitor, `[data-thread="${worker}"]`);
     await browser.waitUntil(
       async () => (await threadById(janitor)).position < (await threadById(worker)).position,
     );
@@ -207,6 +211,20 @@ describe('Warp blocks in the sidebar', () => {
     assert.deepEqual(await sidebar(), [
       { warp: inception.id, rows: [chief] },
       { warp: staff.id, rows: [janitor, worker, reviewer] },
+    ]);
+  });
+
+  it('drops onto a folded warp after the last hidden root without unfolding it', async () => {
+    const group = `.warp[data-warp="${inception.id}"]`;
+    await $(`${group} .warp-toggle`).click();
+    await $(`${group}[data-collapsed="true"]`).waitForExist();
+    assert.equal(await $(`${group} .thread-row`).isDisplayed(), false);
+    await drag(worker, `${group} .warp-header`);
+    await browser.waitUntil(async () => (await threadById(worker)).warp === inception.id);
+    await $(`${group} .warp-toggle`).click();
+    await blocksBecome([
+      { warp: inception.id, rows: [chief, worker] },
+      { warp: staff.id, rows: [janitor, reviewer] },
     ]);
   });
 });

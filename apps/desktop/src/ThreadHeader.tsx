@@ -8,7 +8,7 @@ import { listen } from '@tauri-apps/api/event';
 import { workflow } from './api';
 import { rowsStore, watchRows } from './rows';
 import { isLinkError } from './linkError';
-import { hostOf, hostOffline, useHosts } from './hosts';
+import { hostOf, hostOffline, useHostDirectory, type HostLink } from './hosts';
 import { usePeerRead } from './usePeerRead';
 import type { RuntimeEvent, Thread, ThreadDetails } from './types';
 
@@ -44,7 +44,7 @@ export function useDetails(id: string | undefined) {
     let contextRevision = 0;
     let compactionRevision = 0;
     let liveCompactions: number | undefined;
-    let fromReplica = false;
+    let replica: ThreadDetails | undefined;
     let loaded = false;
     let early: RuntimeEvent[] = [];
     const refresh = () => {
@@ -57,7 +57,7 @@ export function useDetails(id: string | undefined) {
         (d) => {
           warmDetails.set(id, d);
           if (active && requested === request) {
-            fromReplica = !!d.ownerOffline;
+            replica = d.ownerOffline ? d : undefined;
             if (compactionRevision !== compactionAtRequest) d.stats.compactions = liveCompactions;
             const missed = early;
             setCached((cache) => {
@@ -147,9 +147,13 @@ export function useDetails(id: string | undefined) {
         if (event.threadId === id && LIVE_STATS.includes(String(event.body.kind)))
           live(event.body as unknown as RuntimeEvent);
     });
-    // Details read from the hub's replica wait for the owning host to answer again.
-    const hosts = listen('river-pilot-hosts', () => {
-      if (active && fromReplica) void refresh();
+    // Another host's latency sample can't restore an offline owner. Once the
+    // link returns, keep retrying until the owner itself answers.
+    const hosts = listen<{ hosts: HostLink[] }>('river-pilot-hosts', ({ payload }) => {
+      if (!active || !replica) return;
+      const owner = replica.thread.host;
+      if (owner && payload.hosts.some((link) => link.id === owner && hostOffline(link))) return;
+      void refresh();
     });
     const live = (payload: RuntimeEvent) => {
       if (!active) return;
@@ -256,8 +260,7 @@ export const ThreadHeader = memo(function ThreadHeader({
     workspaceCwd.current = thread.cwd;
     refreshWorkspace();
   }, [thread.cwd, refreshWorkspace]);
-  const hosts = useHosts();
-  const owner = hostOf(thread, hosts);
+  const owner = useHostDirectory((hosts) => hostOf(thread, hosts));
   const ownerOffline = !!details?.ownerOffline || hostOffline(owner);
   const offline = ownerOffline || workspace.error === 'offline' || isLinkError(detailsError);
   const notice = offline ? `${owner?.name ?? 'Its host'} is offline; retrying` : '';

@@ -70,6 +70,13 @@ pub trait Session: Send + Sync {
     fn data_lane(&self) -> bool {
         false
     }
+    /// Whether a request whose `Request::lane` is data travels on the data
+    /// connection now: always over a link this daemon dialed, and over one
+    /// a peer opened while that peer's data connection answers calls
+    /// (`link::DATA_CALLS`).
+    fn data_calls(&self) -> bool {
+        self.data_lane()
+    }
     /// How long ago a sleep first closed this link since the last catch-up
     /// asked. `None` for a link the peer opened.
     fn woke(&self) -> Option<Duration> {
@@ -705,19 +712,34 @@ pub struct Peers {
 }
 
 /// `RIVER_PILOT_LEGACY_REPLICA_FETCH=1`, read once: this daemon copies the
-/// transcript items of every peer whose log it tails, as daemons did before
-/// `reads_through`. Delete with the copies, once every supported daemon
-/// runs `link::wire::PEER_TAIL`.
+/// transcript items of every peer, as daemons did before `reads_through`.
+/// Delete with the copies.
 static LEGACY_REPLICA_FETCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os("RIVER_PILOT_LEGACY_REPLICA_FETCH").is_some_and(|value| value == "1")
 });
 
-/// `LEGACY_REPLICA_FETCH`, unless a test sets it.
+#[cfg(test)]
+thread_local! {
+    static COPIES_IN_THIS_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes every daemon this test's thread makes from here on copy its
+/// peers' transcript items: what a test of the copy path calls first.
+#[cfg(test)]
+pub(crate) fn copy_items_in_this_test() {
+    COPIES_IN_THIS_TEST.set(true);
+}
+
+/// `LEGACY_REPLICA_FETCH`, unless a test of the copy path sets it.
 pub struct CopiesItems(std::sync::atomic::AtomicBool);
 
 impl Default for CopiesItems {
     fn default() -> Self {
-        Self(std::sync::atomic::AtomicBool::new(*LEGACY_REPLICA_FETCH))
+        #[cfg(test)]
+        let copies = *LEGACY_REPLICA_FETCH || COPIES_IN_THIS_TEST.get();
+        #[cfg(not(test))]
+        let copies = *LEGACY_REPLICA_FETCH;
+        Self(std::sync::atomic::AtomicBool::new(copies))
     }
 }
 
@@ -726,8 +748,7 @@ impl CopiesItems {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set(&self, copies: bool) {
+    pub fn set(&self, copies: bool) {
         self.0.store(copies, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1279,7 +1300,12 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
     {
         let store = core.state.store.lock();
         let mut ids: Vec<String> = Vec::new();
-        match &request {
+        // A forwarded placement command needs the same flag checks as a bare action.
+        let inner = match &request {
+            Request::Command { run, .. } => run.as_ref(),
+            request => request,
+        };
+        match inner {
             Request::Warp { caller, input } => {
                 ids.push(caller.clone());
                 if let Some(t) = input["thread"].as_str() {
@@ -1362,8 +1388,9 @@ const SEARCH_WAIT: Duration = Duration::from_secs(10);
 const SEARCH_HITS: usize = 10;
 
 /// Every host whose threads this daemon holds replicas of, and whether its
-/// owner can be asked to search them (`search`): over a link this daemon
-/// dialed, so a search's answer never queues ahead of control replies.
+/// owner can be asked to search them (`search`): while the link carries
+/// the search on its data connection (`Session::data_calls`), so its
+/// answer never queues ahead of control replies.
 pub fn search_hosts(core: &Core) -> Vec<Value> {
     let hosts: BTreeSet<String> = core.state.replicas.lock().values().cloned().collect();
     hosts
@@ -1371,7 +1398,7 @@ pub fn search_hosts(core: &Core) -> Vec<Value> {
         .map(|host| {
             let askable = core.state.peers.get(&host).is_some_and(|peer| {
                 peer.session.connected()
-                    && peer.session.data_lane()
+                    && peer.session.data_calls()
                     && peer.runs(link::SEARCH_OWNED)
             });
             json!({"host": host, "askable": askable})
@@ -1469,9 +1496,9 @@ pub async fn search(core: &Core, host: &str, mut params: Value) -> Result<Value>
         Some(false) => bail!("{} cannot search its own threads", peer.name),
         None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
     }
-    if !peer.session.data_lane() {
+    if !peer.session.data_calls() {
         bail!(
-            "{} dialed this daemon, and a search over its link would travel on control",
+            "{} answers no calls on its data connection, and a search over its link would travel on control",
             peer.name
         );
     }
@@ -1647,7 +1674,7 @@ pub fn selection_changed(core: &Core, thread: Option<&str>) {
     if let (Some(id), Some((peer, seq))) = (thread, selected_peer)
         && tails(core, &peer)
     {
-        if !reads_through(core, &peer)
+        if !reads_through(core)
             && let Err(error) = defer_items(core, &peer, &[id.to_owned()])
         {
             debug!(thread = %id, error = %format!("{error:#}"), "deferring a shown thread's items");
@@ -1710,7 +1737,7 @@ fn confirm_selection(core: &Core, peer: &Arc<Peer>, thread_id: String, seq: u64)
         // A page the window read before the owner heard `ControlMsg::Focus`
         // may miss the items emitted between the two: it is read again now
         // that every later item is forwarded.
-        if reads_through(&core, &peer) {
+        if reads_through(&core) {
             if peer.mark_selection_confirmed(&thread_id, seq) {
                 emit_transcript_stale(&core, &peer.host, &[thread_id]);
             }
@@ -2041,6 +2068,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::SEARCH_OWNED,
     link::COMMAND_SET_TITLE,
     link::COMMAND_SET_PLACEMENT,
+    link::PLACEMENT_UNDO,
     link::PULL,
     link::wire::PEER_TAIL,
     link::wire::THREAD_HANDOFF,
@@ -3895,9 +3923,14 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
             || peer.generation.load(std::sync::atomic::Ordering::Relaxed) != generation
     };
     let flags_digest = flag_capability_digest(peer);
+    let through = reads_through(core);
     let (cursor, refresh) = {
         let store = core.state.store.lock();
-        store.replica_copied(host)?;
+        if through {
+            store.replica_read_through(host)?;
+        } else {
+            store.replica_copied(host)?;
+        }
         (store.peer_cursor(host)?, store.unconfirmed(host)?)
     };
     let since = match cursor {
@@ -3963,6 +3996,7 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
         retry_sync(core, peer);
         return Ok(());
     }
+    let catch_up = if through { Vec::new() } else { catch_up };
     let snap_fence = snapshot["emitSeq"].as_u64();
     *peer.needs_human.lock() =
         filter_peer_needs(&core.state.store.lock(), host, &snapshot["needsHuman"]);
@@ -4310,18 +4344,17 @@ pub fn tails(core: &Core, peer: &Peer) -> bool {
         && !core.state.peers.is_shared()
 }
 
-/// Whether this daemon reads `peer`'s transcripts through: a page of one of
-/// its threads is asked of `peer` (`owner_page`), and the items its runtime
-/// events carry go to the windows unwritten (`replica::apply_runtime`), so
-/// this store holds no copy of them to keep current. It does when it tails
-/// the peer's log (`tails`), unless it was told to copy
-/// (`Peers::copies_items`).
-pub fn reads_through(core: &Core, peer: &Peer) -> bool {
-    tails(core, peer) && !core.state.peers.copies_items.get()
+/// Whether this daemon reads its peers' transcripts through: a page of a
+/// peer's thread is asked of the peer (`owner_page`), and the items a
+/// peer's runtime events carry go to the windows unwritten
+/// (`replica::apply_runtime`), so this store holds no copy of them to keep
+/// current. It does unless it was told to copy (`Peers::copies_items`).
+pub fn reads_through(core: &Core) -> bool {
+    !core.state.peers.copies_items.get()
 }
 
 /// The transcript page of `thread_id` before `before`, asked of the peer
-/// that owns it when this daemon reads that peer through (`reads_through`);
+/// that owns it when this daemon reads its peers through (`reads_through`);
 /// `None` for a thread whose items this store holds. A peer whose link is
 /// down or gone is read through if it was when this daemon last caught up
 /// with it (`Store::replica_reads_through`); the read then fails, as it
@@ -4341,7 +4374,7 @@ pub async fn owner_page(
         .get(&host)
         .filter(|peer| peer.session.connected());
     let through = match &linked {
-        Some(peer) => reads_through(core, peer),
+        Some(_) => reads_through(core),
         None => core.state.reader.lock().replica_reads_through(&host)?,
     };
     if !through {
@@ -4495,7 +4528,7 @@ fn schedule_shown_gap_reconcile(core: &Core, peer: &Arc<Peer>, thread_id: String
         {
             return;
         }
-        if reads_through(&core, &peer) {
+        if reads_through(&core) {
             let legacy_windows = core
                 .state
                 .legacy_stale_windows
@@ -5348,7 +5381,7 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
     let Some(peer) = core.state.peers.get(host) else {
         return Ok((0, Vec::new(), None));
     };
-    if reads_through(core, &peer) {
+    if reads_through(core) {
         let (stale, shown_gap) = settle_read_through(core, &peer, items)?;
         return Ok((0, stale, shown_gap));
     }
@@ -5531,7 +5564,7 @@ pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) ->
         .store(false, std::sync::atomic::Ordering::Release);
     // Recorded before the pass reads anything: a pass that fails part way
     // has moved this store's cursor past changes it did not copy.
-    let through = reads_through(core, peer);
+    let through = reads_through(core);
     {
         let store = core.state.store.lock();
         if through {

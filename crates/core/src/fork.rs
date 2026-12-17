@@ -91,7 +91,7 @@ impl Store {
             params![source, boundary],
             |row| row.get::<_, i64>(0),
         )? + crate::events_archive::count_through(&tx, source, boundary)?;
-        let inherited_flags = crate::modules::inherited_thread_flags(&thread);
+        let inherited_flags = crate::modules::inherited_thread_flags(&self.host, &thread);
         thread.id = Uuid::new_v4().to_string();
         thread.title = format!("{} (fork)", thread.title);
         fresh_identity(&mut thread);

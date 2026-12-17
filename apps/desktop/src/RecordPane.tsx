@@ -26,7 +26,7 @@ import { NavigationContext } from './navigation';
 import { BrowserPage, browserCall } from './BrowserPage';
 import { copyText } from './clipboard';
 import { invoke } from '@tauri-apps/api/core';
-import { fileArgs, fileHost, hostName, hostsSnapshot, isLocal, useHosts } from './hosts';
+import { fileArgs, fileHost, hostName, hostsSnapshot, isLocal, useHostDirectory } from './hosts';
 import { listen } from '@tauri-apps/api/event';
 import { openFileDialog } from './fileDialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -1584,7 +1584,7 @@ export function RecordPane({
         (/\.(md|markdown|html?)$/i.test(activeTab.path) || Boolean(activeTab.alternateHost)))),
   );
   const sharedClient = useContext(SharedClient);
-  const hostsState = useHosts();
+  const hostsState = useHostDirectory((hosts) => hosts);
   const activeThreadFileHost = thread ? (fileHost(thread) ?? null) : null;
   const fileTabHost = (tab: Extract<WorkspaceTab, { kind: 'file' }>) =>
     tab.host ? (fileHost({ host: tab.host }) ?? null) : null;

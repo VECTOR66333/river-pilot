@@ -801,6 +801,7 @@ pub fn build_plan(
 
 fn reopen_threads(conn: &rusqlite::Connection, reopen: &[(String, Placement)]) -> Result<()> {
     for (id, placement) in reopen {
+        crate::placement_undo::invalidate_conn(conn, id)?;
         conn.execute(
             "UPDATE threads SET body=json_set(body,'$.placement',?2,'$.retireOnIdle',json('false')) WHERE id=?1 AND json_extract(body,'$.deleted') IS NOT 1",
             params![id, serde_json::to_value(placement)?.as_str()],
@@ -2132,6 +2133,28 @@ impl Store {
         })
     }
 
+    // A caller can still undo its retirement. Leave its requests in place,
+    // but do not start them or hold up other threads' work behind them.
+    fn next_deliverable(
+        &self,
+        id: &str,
+        steer: bool,
+        editing: bool,
+    ) -> Result<Option<QueuedMessage>> {
+        let body = self.conn.query_row(
+            "SELECT q.body FROM queued_messages q
+             WHERE q.thread_id=?1 AND json_extract(q.body,'$.answerTo') IS NULL
+               AND (NOT ?2 OR (json_extract(q.body,'$.steer') AND json_extract(q.body,'$.state')!='sending'
+                    AND (?3 OR json_extract(q.body,'$.state')!='editing')))
+               AND NOT EXISTS(SELECT 1 FROM deferred_retirements d JOIN threads t ON t.id=d.thread_id
+                              WHERE d.thread_id=json_extract(q.body,'$.from') AND json_extract(t.body,'$.placement')='retired')
+             ORDER BY q.rowid LIMIT 1",
+            params![id, steer, editing], |row| row.get::<_, String>(0),
+        ).optional()?;
+        body.map(|body| Ok(serde_json::from_str(&body)?))
+            .transpose()
+    }
+
     pub fn claim_queued(
         &mut self,
         id: &str,
@@ -2150,12 +2173,18 @@ impl Store {
             if message.state == QueueState::Sending {
                 bail!("This message is already being sent");
             }
+            if let Some(caller) = &message.from
+                && self.has_deferred_retirement(caller)?
+                && self.thread(caller)?.placement == Placement::Retired
+            {
+                return Ok(None);
+            }
             message
         } else {
             if thread.status.busy() || thread.queue_paused || thread.memory_hold {
                 return Ok(None);
             }
-            let Some(message) = self.queued(Some(id))?.into_iter().next() else {
+            let Some(message) = self.next_deliverable(id, false, false)? else {
                 return Ok(None);
             };
             if message.state != QueueState::Queued {
@@ -2211,25 +2240,10 @@ impl Store {
     }
 
     fn claim_oldest_steer(&mut self, id: &str, editing: bool) -> Result<Option<QueuedMessage>> {
-        let thread = self.thread(id)?;
-        if thread.placement == Placement::Retired
-            || thread.sleep.is_some()
-            || thread.moved_to.is_some()
-        {
-            return Ok(None);
-        }
-        let Some(request) = self
-            .conn
-            .query_row(
-                "SELECT id FROM queued_messages WHERE thread_id=?1 AND json_extract(body,'$.steer') AND json_extract(body,'$.answerTo') IS NULL AND json_extract(body,'$.state')!='sending' AND (?2 OR json_extract(body,'$.state')!='editing') ORDER BY rowid LIMIT 1",
-                params![id, editing],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-        else {
+        let Some(message) = self.next_deliverable(id, true, editing)? else {
             return Ok(None);
         };
-        self.claim_queued(id, Some(&request))
+        self.claim_queued(id, Some(&message.id))
     }
 
     /// Returns a message the session deferred behind a pending question to

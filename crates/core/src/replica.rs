@@ -614,7 +614,8 @@ impl Store {
     ) -> Result<()> {
         let body = serde_json::to_string(thread)?;
         let now_flagged = !thread.flags.is_empty();
-        let blocked_for_sharing = crate::artifact_shares::is_thread_blocked_for_sharing(thread);
+        let blocked_for_sharing =
+            crate::artifact_shares::is_thread_blocked_for_sharing_on_host(&self.host, thread);
         let write_fn = |store: &mut Self| -> Result<usize> {
             crate::store::atomically_conn(&store.conn, "replica_write", |conn| {
                 conn.execute(
@@ -1824,7 +1825,7 @@ pub fn apply_runtime(core: &Core, peer: &str, mut payloads: Vec<Value>) -> Vec<R
         .state
         .peers
         .get(peer)
-        .filter(|linked| crate::peers::reads_through(core, linked));
+        .filter(|_| crate::peers::reads_through(core));
     let Some(linked) = through else {
         return write_and_emit(core, peer, payloads, Items::Copied)
             .into_iter()
@@ -1843,7 +1844,8 @@ pub fn apply_runtime(core: &Core, peer: &str, mut payloads: Vec<Value>) -> Vec<R
             Some((payload["threadId"].as_str()?.to_owned(), seq))
         })
         .collect();
-    let shown = if payloads.iter().all(writes_nothing) {
+    // A shared host's events take the ownership checks of `write_runtime`.
+    let shown = if !linked.is_shared() && payloads.iter().all(writes_nothing) {
         pass_items(core, peer, std::mem::take(&mut payloads))
     } else {
         write_and_emit(core, peer, payloads, Items::Passed)
@@ -2728,10 +2730,16 @@ fn write_snapshot(
     } else {
         snapshot.get("items").and_then(Value::as_array)
     };
+    // Of a peer read through, only what asks or alerts is kept
+    // (`asks_or_alerts`): no event would end a tool call written here.
+    let through = store.replica_reads_through(peer)?;
     let mut open_by_thread: std::collections::HashMap<String, Vec<Value>> =
         std::collections::HashMap::new();
     if let Some(open_items) = open_items_source {
         for item in open_items {
+            if through && !asks_or_alerts(item) {
+                continue;
+            }
             if let Some(tid) = item["threadId"].as_str() {
                 open_by_thread
                     .entry(tid.to_owned())
@@ -2826,7 +2834,7 @@ fn write_snapshot(
             if needs_items {
                 let defer = has_emit_seq
                     && open_items_source.is_some()
-                    && eager.is_some_and(|eager| !eager.contains(&thread.id));
+                    && (through || eager.is_some_and(|eager| !eager.contains(&thread.id)));
                 if defer {
                     store.replica_clear_complete(&thread.id)?;
                     deferred.push((thread.id.clone(), cu));
@@ -3410,7 +3418,7 @@ fn incomplete_owner(
         .state
         .peers
         .get(&host)
-        .filter(|peer| peer.session.connected() && !crate::peers::reads_through(core, peer)))
+        .filter(|peer| peer.session.connected() && !crate::peers::reads_through(core)))
 }
 
 async fn complete_from(

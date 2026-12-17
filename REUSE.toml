@@ -81,9 +81,9 @@ SPDX-License-Identifier = "LicenseRef-Provider-Mark"
 
 # River Pilot's own README download buttons, except the single-colour platform
 # marks inside them, marked as snippets in each SVG from Simple Icons
-# (https://simpleicons.org, CC0-1.0: `apple`, `linux`, and `windows11` from
-# v11.15.0). Platform logos are trademarks of their respective owners, used to
-# indicate platform compatibility.
+# (https://simpleicons.org, CC0-1.0: `android`, `apple`, `linux`, and
+# `windows11` from v11.15.0). Platform logos are trademarks of their respective
+# owners, used to indicate platform compatibility.
 [[annotations]]
 path = "docs/assets/download-*.svg"
 precedence = "aggregate"

@@ -5,12 +5,22 @@ import ai.river.pilot.ui.RootScreen
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+
+// Compose reports a text input session on the focused Android view, even with a hidden IME.
+internal fun KeyEvent.isPlacementUndo(focus: View?, ime: Boolean): Boolean =
+    action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_Z && repeatCount == 0 &&
+        (hasModifiers(KeyEvent.META_CTRL_ON) || hasModifiers(KeyEvent.META_META_ON)) &&
+        flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0 && !ime && focus?.onCheckIsTextEditor() != true
 
 class MainActivity : ComponentActivity() {
     private val model
@@ -39,6 +49,15 @@ class MainActivity : ComponentActivity() {
             }
             RiverPilotTheme(dark) { RootScreen(model) }
         }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // Focused views get the event first. Even if an empty editor declined it, leave it alone.
+        if (keyCode == KeyEvent.KEYCODE_Z) {
+            val ime = ViewCompat.getRootWindowInsets(window.decorView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            if (event.isPlacementUndo(currentFocus, ime) && model.store.placementUndo.undoLatest()) return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

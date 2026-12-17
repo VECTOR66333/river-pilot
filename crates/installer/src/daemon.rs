@@ -143,6 +143,13 @@ pub const BUILD_TIMESTAMP: &str = "build-timestamp";
 /// Effects outside the daemon directory: the channel's release and systemd.
 pub trait Host {
     fn published(&self, channel: Channel) -> Result<daemon_release::Release>;
+    fn published_for(
+        &self,
+        channel: Channel,
+        _installed: Option<&BuildId>,
+    ) -> Result<daemon_release::Release> {
+        self.published(channel)
+    }
     /// The verified archive bytes of `release`.
     fn fetch(
         &self,
@@ -271,6 +278,14 @@ pub struct System;
 impl Host for System {
     fn published(&self, channel: Channel) -> Result<daemon_release::Release> {
         daemon_release::published(channel)
+    }
+
+    fn published_for(
+        &self,
+        channel: Channel,
+        installed: Option<&BuildId>,
+    ) -> Result<daemon_release::Release> {
+        daemon_release::published_for(channel, installed)
     }
 
     fn fetch(
@@ -762,7 +777,8 @@ fn upgrade(
     {
         promote_quietly(paths, host, locked, state, &running);
     }
-    let release = match host.published(state.channel.unwrap_or_default()) {
+    let current = current_build(&root);
+    let release = match host.published_for(state.channel.unwrap_or_default(), current.as_ref()) {
         Ok(release) => release,
         Err(error)
             if error.downcast_ref::<crate::release::AccessError>()
@@ -778,7 +794,6 @@ fn upgrade(
     };
     let id = release.build.id.clone();
     let now = crate::state::now();
-    let current = current_build(&root);
     let current_ts = current_timestamp(&root);
     let newer = current.as_ref().is_none_or(|current| {
         order::is_daemon_newer(
@@ -1375,8 +1390,6 @@ fn update(
         return Ok(());
     }
     let root = paths.daemon_root();
-    let release = host.published(state.channel.unwrap_or_default())?;
-    let published = release.build.clone();
     let installed = current_directory(&root)
         .and_then(|directory| Some((build_of(OsStr::new(&directory))?, directory)))
         .filter(|(build, _)| {
@@ -1387,6 +1400,13 @@ fn update(
                     })
                     .is_ok()
         });
+    let installed_for_check = if force {
+        None
+    } else {
+        installed.as_ref().map(|(build, _)| build)
+    };
+    let release = host.published_for(state.channel.unwrap_or_default(), installed_for_check)?;
+    let published = release.build.clone();
     if installed.as_ref().map(|(build, _)| build) == Some(&published.id) {
         info!(build = %published, "river-pilot-daemon is current");
         if state.installed.as_ref() != Some(&published) {
@@ -1486,7 +1506,10 @@ fn flip(
 /// against the updater key as an app update is, into `<directory>/<build>`,
 /// and returns its executable. Tests use it to start the published daemon.
 pub fn fetch(channel: Channel, directory: &Path) -> Result<PathBuf> {
-    let pointer = release::pointer(channel)?;
+    let pointer =
+        crate::cdn_pointer::verify_against_github(release::pointer(channel)?, None, || {
+            release::pointer_from_github(channel)
+        })?;
     let manifest = release::manifest(&pointer, channel, Target::Daemon.platform())?;
     let bytes = release::download(&manifest, directory, &mut |_, _| {})?;
     let unpacked = unpack(&bytes, directory, &pointer.build)?;

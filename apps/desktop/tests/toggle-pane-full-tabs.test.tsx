@@ -369,7 +369,7 @@ describe('with the tabs full size in the chat’s place', () => {
       // A sidebar from now on, open in every thread, after a restart too.
       expect(storage.get('river-pilot-pane-start')).toBe('beside');
       expect(storage.get('river-pilot-pane-shown')).toBe('shown');
-      expect(app().style.gridTemplateColumns).toMatch(/1px minmax\(64px,\d+px\)$/);
+      expect(app().style.gridTemplateColumns).toMatch(/1px minmax\(240px,\d+px\)$/);
     },
   );
 

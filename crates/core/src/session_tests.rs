@@ -501,6 +501,7 @@ async fn the_needs_human_filter_lists_a_linked_hosts_threads() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn a_thread_created_on_a_peer_reads_its_transcript_while_a_catch_up_holds_the_link()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (remote_root, remote) = core()?;
     let (_root, core) = core()?;
     let id = "22222222-2222-4222-8222-222222222222";
@@ -608,6 +609,7 @@ impl crate::peers::Session for CompletingSession {
 
 #[tokio::test]
 async fn an_agents_read_thread_completes_a_replica_never_brought_current() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (remote_root, remote) = core()?;
     let (_root, core) = core()?;
     let id = "44444444-4444-4444-8444-444444444444";
@@ -988,6 +990,7 @@ impl crate::peers::Session for TwoThreadsSession {
 
 #[tokio::test]
 async fn a_sync_of_many_threads_resyncs_the_app_once() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (_remote_root, remote) = core()?;
     let (_root, original) = core()?;
     let events = Arc::new(RecordedEvents::default());
@@ -2175,6 +2178,7 @@ async fn every_way_a_peer_thread_arrives_keeps_this_hubs_position() -> Result<()
 
 #[tokio::test]
 async fn a_thread_the_owner_deleted_during_a_catch_up_is_skipped_not_restarted() -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (_remote_root, remote) = core()?;
     let (_root, core) = core()?;
     let workspace = crate::model::Workspace {
@@ -2898,6 +2902,7 @@ impl crate::peers::Session for CompletesDuringFetch {
 #[tokio::test]
 async fn a_fork_copy_that_completes_during_a_transcript_fetch_leaves_the_replica_incomplete()
 -> Result<()> {
+    crate::peers::copy_items_in_this_test();
     let (_root, core) = core()?;
     let host = "fork-owner";
     let id = "77777777-7777-4777-8777-777777777777";
@@ -3243,6 +3248,48 @@ async fn a_command_a_restart_cut_short_runs_again_only_if_a_repeat_is_safe() -> 
     );
     assert!(!core.state.store.lock().thread(thread)?.stopped_by_user);
     core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A move or undo may be interrupted before or after commit. A retry
+/// performs a missing edit, but never repeats an edit already committed.
+#[tokio::test]
+async fn placement_undo_survives_a_restart_before_the_reply() -> Result<()> {
+    use crate::{action::Action, model::Placement};
+    for committed in [false, true] {
+        let (root, mut core) = core()?;
+        let id = crate::projector_tests::thread(&core, "Unused")?;
+        let token = uuid::Uuid::new_v4().to_string();
+        let retire = Action::PlaceWithUndo {
+            id: id.clone(),
+            from: Placement::Active,
+            placement: Placement::Retired,
+            token: token.clone(),
+            at: None,
+        };
+        let undo = Action::UndoPlacement {
+            id: id.clone(),
+            token,
+            at: None,
+        };
+        for (name, action, expected) in [
+            ("retire", retire, Placement::Retired),
+            ("undo", undo, Placement::Active),
+        ] {
+            let request = Request::Act {
+                action: action.clone(),
+            };
+            die_while_running(&core, name, &request).await?;
+            if committed {
+                crate::action::dispatch_with_receipt(&core, Actor::User, action, Some(name))
+                    .await?;
+            }
+            core = reopen_with(core, || core_at(root.path())).await?;
+            let reply = handle(&core, Actor::User, request.once(command(name))).await?;
+            assert_eq!(repeated(&reply), committed);
+            assert_eq!(core.state.store.lock().thread(&id)?.placement, expected);
+        }
+    }
     Ok(())
 }
 
@@ -7292,7 +7339,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             Ok(Some(allowed))
         }
     }
-    let _ = crate::modules::register(std::sync::Arc::new(InheritTestFlagModule));
+    let _inherit_core_mod = crate::modules::register_for_hosts(
+        &[&core.state.host],
+        std::sync::Arc::new(InheritTestFlagModule),
+    );
     let delegated = {
         let mut store = core.state.store.lock();
         let flag_parent_id = uuid::Uuid::new_v4().to_string();
@@ -7400,6 +7450,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
     // 11. Concurrent privacy toggle overlapping delayed `Pull` (when initial `withheld` is empty!)
     // and delayed `TranscriptPage`: both must revalidate after async suspension and withhold/refuse.
     let (_race_root, race_core) = self::core()?;
+    let _inherit_race_mod = crate::modules::register_for_hosts(
+        &[&race_core.state.host],
+        std::sync::Arc::new(InheritTestFlagModule),
+    );
     crate::projector::spawn(&race_core);
     let race_tid = uuid::Uuid::new_v4().to_string();
     race_core
@@ -7414,28 +7468,32 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
     {
         let hook_core = race_core.clone();
         let hook_tid = race_tid.clone();
-        crate::session::set_test_pre_read_hook(Box::new(move || {
-            Box::pin(async move {
-                {
-                    let mut store = hook_core.state.store.lock();
-                    store.set_flag(&hook_tid, "private", true).unwrap();
-                    store
-                        .event(&json!({
-                            "threadId": hook_tid,
-                            "kind": "item",
-                            "item": {
-                                "id": "race-secret-1",
+        let hook = crate::session::set_test_pre_read_hook(
+            &race_core.state.host,
+            None,
+            Box::new(move || {
+                Box::pin(async move {
+                    {
+                        let mut store = hook_core.state.store.lock();
+                        store.set_flag(&hook_tid, "private", true).unwrap();
+                        store
+                            .event(&json!({
                                 "threadId": hook_tid,
-                                "kind": "assistant",
-                                "state": "complete",
-                                "text": "RACE_DIRECTORY_SECRET"
-                            }
-                        }))
-                        .unwrap();
-                }
-                crate::projector::compared(&hook_core).await.unwrap();
-            })
-        }));
+                                "kind": "item",
+                                "item": {
+                                    "id": "race-secret-1",
+                                    "threadId": hook_tid,
+                                    "kind": "assistant",
+                                    "state": "complete",
+                                    "text": "RACE_DIRECTORY_SECRET"
+                                }
+                            }))
+                            .unwrap();
+                    }
+                    crate::projector::compared(&hook_core).await.unwrap();
+                })
+            }),
+        );
         let pull_dir = crate::session::handle_in_with_policy(
             &race_core,
             Actor::Peer("remote-peer".into()),
@@ -7448,6 +7506,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             oss_peer.clone(),
         )
         .await?;
+        assert!(
+            hook.completed(),
+            "pre-read hook for Pull(directory) must complete on the target core"
+        );
         let pull_dir_json = serde_json::to_string(&pull_dir)?;
         assert!(
             !pull_dir_json.contains(&race_tid) && !pull_dir_json.contains("RACE_DIRECTORY_SECRET"),
@@ -7466,25 +7528,29 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
     {
         let hook_core = race_core.clone();
         let hook_tid = race_tid2.clone();
-        crate::session::set_test_pre_read_hook(Box::new(move || {
-            Box::pin(async move {
-                let mut store = hook_core.state.store.lock();
-                store.set_flag(&hook_tid, "private", true).unwrap();
-                store
-                    .event(&json!({
-                        "threadId": hook_tid,
-                        "kind": "item",
-                        "item": {
-                            "id": "race-secret-2",
+        let hook = crate::session::set_test_pre_read_hook(
+            &race_core.state.host,
+            Some(&race_tid2),
+            Box::new(move || {
+                Box::pin(async move {
+                    let mut store = hook_core.state.store.lock();
+                    store.set_flag(&hook_tid, "private", true).unwrap();
+                    store
+                        .event(&json!({
                             "threadId": hook_tid,
-                            "kind": "assistant",
-                            "state": "complete",
-                            "text": "RACE_TRANSCRIPT_SECRET"
-                        }
-                    }))
-                    .unwrap();
-            })
-        }));
+                            "kind": "item",
+                            "item": {
+                                "id": "race-secret-2",
+                                "threadId": hook_tid,
+                                "kind": "assistant",
+                                "state": "complete",
+                                "text": "RACE_TRANSCRIPT_SECRET"
+                            }
+                        }))
+                        .unwrap();
+                })
+            }),
+        );
         let page_res = crate::session::handle_in_with_policy(
             &race_core,
             Actor::Peer("remote-peer".into()),
@@ -7497,6 +7563,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             oss_peer.clone(),
         )
         .await;
+        assert!(
+            hook.completed(),
+            "pre-read hook for TranscriptPage must complete on the target thread"
+        );
         assert!(
             page_res.is_err(),
             "delayed TranscriptPage overlapping privacy toggle must refuse newly-private thread, got {page_res:?}"
@@ -7527,23 +7597,27 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
     {
         let hook_core = race_core.clone();
         let hook_tid = race_tid3.clone();
-        crate::session::set_test_mid_tx_hook(Box::new(move || {
-            let mut store = hook_core.state.store.lock();
-            store.set_flag(&hook_tid, "private", true).unwrap();
-            store
-                .event(&json!({
-                    "threadId": hook_tid,
-                    "kind": "item",
-                    "item": {
-                        "id": "mid-tx-secret-tp",
+        let hook = crate::session::set_test_mid_tx_hook(
+            &race_core.state.host,
+            &race_tid3,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+                store
+                    .event(&json!({
                         "threadId": hook_tid,
-                        "kind": "assistant",
-                        "state": "complete",
-                        "text": "MID_TX_TRANSCRIPT_SECRET"
-                    }
-                }))
-                .unwrap();
-        }));
+                        "kind": "item",
+                        "item": {
+                            "id": "mid-tx-secret-tp",
+                            "threadId": hook_tid,
+                            "kind": "assistant",
+                            "state": "complete",
+                            "text": "MID_TX_TRANSCRIPT_SECRET"
+                        }
+                    }))
+                    .unwrap();
+            }),
+        );
         let tp_snapshot = crate::session::handle_in_with_policy(
             &race_core,
             Actor::Peer("remote-peer".into()),
@@ -7556,6 +7630,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             oss_peer.clone(),
         )
         .await?;
+        assert!(
+            hook.completed(),
+            "mid-tx hook for TranscriptPage must complete on the target thread"
+        );
         let tp_json = serde_json::to_string(&tp_snapshot)?;
         assert!(
             tp_json.contains("PUBLIC_BEFORE_TOGGLE")
@@ -7599,23 +7677,27 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
     {
         let hook_core = race_core.clone();
         let hook_tid = race_tid4.clone();
-        crate::session::set_test_mid_tx_hook(Box::new(move || {
-            let mut store = hook_core.state.store.lock();
-            store.set_flag(&hook_tid, "private", true).unwrap();
-            store
-                .event(&json!({
-                    "threadId": hook_tid,
-                    "kind": "item",
-                    "item": {
-                        "id": "mid-tx-secret-is",
+        let hook = crate::session::set_test_mid_tx_hook(
+            &race_core.state.host,
+            &race_tid4,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+                store
+                    .event(&json!({
                         "threadId": hook_tid,
-                        "kind": "assistant",
-                        "state": "complete",
-                        "text": "MID_TX_ITEMS_SINCE_SECRET"
-                    }
-                }))
-                .unwrap();
-        }));
+                        "kind": "item",
+                        "item": {
+                            "id": "mid-tx-secret-is",
+                            "threadId": hook_tid,
+                            "kind": "assistant",
+                            "state": "complete",
+                            "text": "MID_TX_ITEMS_SINCE_SECRET"
+                        }
+                    }))
+                    .unwrap();
+            }),
+        );
         let is_snapshot = crate::session::handle_in_with_policy(
             &race_core,
             Actor::Peer("remote-peer".into()),
@@ -7632,6 +7714,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             oss_peer.clone(),
         )
         .await?;
+        assert!(
+            hook.completed(),
+            "mid-tx hook for ItemsSince must complete on the target thread"
+        );
         let is_json = serde_json::to_string(&is_snapshot)?;
         assert!(
             is_json.contains("PUBLIC_ITEMS_BEFORE")
@@ -7665,6 +7751,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
     // `FLAGGED_THREADS` are committed in the very first SQLite write, and retrying `"create"`
     // with flags against an unflagged existing ID fails closed.
     let (_create_root, create_core) = self::core()?;
+    let _inherit_create_mod = crate::modules::register_for_hosts(
+        &[&create_core.state.host],
+        std::sync::Arc::new(InheritTestFlagModule),
+    );
     let atomic_tid = uuid::Uuid::new_v4().to_string();
     {
         let mut store = create_core.state.store.lock();
@@ -7725,23 +7815,27 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
         )?;
         let hook_core = race_core.clone();
         let hook_tid = details_tid.clone();
-        crate::records::set_test_records_mid_tx_hook(Box::new(move || {
-            let mut store = hook_core.state.store.lock();
-            store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
-            store
-                .event(&json!({
-                    "threadId": hook_tid,
-                    "kind": "item",
-                    "item": {
-                        "id": format!("details-race-{view}"),
+        let hook = crate::records::set_test_records_mid_tx_hook(
+            &race_core.state.host,
+            &details_tid,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
+                store
+                    .event(&json!({
                         "threadId": hook_tid,
-                        "kind": "assistant",
-                        "state": "complete",
-                        "text": "DETAILS_INCOMPATIBLE_RACE_SECRET"
-                    }
-                }))
-                .unwrap();
-        }));
+                        "kind": "item",
+                        "item": {
+                            "id": format!("details-race-{view}"),
+                            "threadId": hook_tid,
+                            "kind": "assistant",
+                            "state": "complete",
+                            "text": "DETAILS_INCOMPATIBLE_RACE_SECRET"
+                        }
+                    }))
+                    .unwrap();
+            }),
+        );
         let res = crate::session::handle_in_with_policy(
             &race_core,
             Actor::Peer("remote-peer".into()),
@@ -7759,6 +7853,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             oss_peer.clone(),
         )
         .await;
+        assert!(
+            hook.completed(),
+            "records mid-tx hook for details(view={view}) must complete on the target thread"
+        );
         assert!(
             res.is_err(),
             "incompatible peer Workflow details(view={view}) must reject thread toggled mid-read, got {res:?}"
@@ -7799,35 +7897,39 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
         }
         let hook_core = race_core.clone();
         let hook_tid = restricted_tid.clone();
-        crate::records::set_test_records_mid_tx_hook(Box::new(move || {
-            let mut store = hook_core.state.store.lock();
-            store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
-            store
-                .event(&json!({
-                    "threadId": hook_tid,
-                    "kind": "item",
-                    "item": {
-                        "id": format!("restricted-secret-{view}"),
+        let hook = crate::records::set_test_records_mid_tx_hook(
+            &race_core.state.host,
+            &restricted_tid,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
+                store
+                    .event(&json!({
                         "threadId": hook_tid,
-                        "kind": "assistant",
-                        "state": "complete",
-                        "text": "POST_TOGGLE_RESTRICTED_SECRET"
-                    }
-                }))
-                .unwrap();
-            store
-                .ask(
-                    &hook_tid,
-                    json!({
-                        "questions": [{
-                            "question": "POST_TOGGLE_RESTRICTED_QUESTION?",
-                            "blocked_on": "Confidential",
-                            "context": "Confidential"
-                        }]
-                    }),
-                )
-                .unwrap();
-        }));
+                        "kind": "item",
+                        "item": {
+                            "id": format!("restricted-secret-{view}"),
+                            "threadId": hook_tid,
+                            "kind": "assistant",
+                            "state": "complete",
+                            "text": "POST_TOGGLE_RESTRICTED_SECRET"
+                        }
+                    }))
+                    .unwrap();
+                store
+                    .ask(
+                        &hook_tid,
+                        json!({
+                            "questions": [{
+                                "question": "POST_TOGGLE_RESTRICTED_QUESTION?",
+                                "blocked_on": "Confidential",
+                                "context": "Confidential"
+                            }]
+                        }),
+                    )
+                    .unwrap();
+            }),
+        );
         let pre_snapshot = crate::session::handle_in_with_policy(
             &race_core,
             Actor::Peer("capable-peer".into()),
@@ -7845,6 +7947,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             capable_peer.clone(),
         )
         .await?;
+        assert!(
+            hook.completed(),
+            "records mid-tx hook for restricted details(view={view}) must complete on the target thread"
+        );
         let pre_json = serde_json::to_string(&pre_snapshot)?;
         assert!(
             !pre_json.contains("POST_TOGGLE_RESTRICTED_SECRET")
@@ -8044,23 +8150,30 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
         let hook_core = race_core.clone();
         let hook_tid = brief_race_sibling.clone();
         let out_id = race_brief_id.clone();
-        crate::briefs::set_test_briefs_mid_tx_hook(Box::new(move || {
-            let mut store = hook_core.state.store.lock();
-            store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
-            let brief = store
-                .create_brief(
-                    &hook_tid,
-                    json!({
-                        "title": "SENSITIVE_MID_TX_BRIEF_TITLE",
-                        "summary": "SENSITIVE_MID_TX_BRIEF_SUMMARY",
-                        "text": "SENSITIVE_MID_TX_BRIEF_BODY"
-                    }),
-                )
-                .unwrap();
-            *out_id.lock() = brief["id"].as_str().unwrap().to_owned();
-        }));
+        let hook = crate::briefs::set_test_briefs_mid_tx_hook(
+            &race_core.state.host,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
+                let brief = store
+                    .create_brief(
+                        &hook_tid,
+                        json!({
+                            "title": "SENSITIVE_MID_TX_BRIEF_TITLE",
+                            "summary": "SENSITIVE_MID_TX_BRIEF_SUMMARY",
+                            "text": "SENSITIVE_MID_TX_BRIEF_BODY"
+                        }),
+                    )
+                    .unwrap();
+                *out_id.lock() = brief["id"].as_str().unwrap().to_owned();
+            }),
+        );
         let in_flight_list =
             crate::briefs::read_for(&race_core, Some(brief_caller_id), json!({})).await?;
+        assert!(
+            hook.completed(),
+            "briefs mid-tx hook must complete on the target core"
+        );
         let in_flight_json = serde_json::to_string(&in_flight_list)?;
         assert!(
             in_flight_json.contains("PUBLIC_SIBLING_BRIEF")
@@ -8134,6 +8247,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
 
     let (_owner_a_root, owner_a) = self::core()?;
     let (_hub_b_root, hub_b) = self::core()?;
+    let _inherit_relay_mod = crate::modules::register_for_hosts(
+        &[&owner_a.state.host, &hub_b.state.host],
+        std::sync::Arc::new(InheritTestFlagModule),
+    );
     crate::projector::spawn(&hub_b);
     let owner_a_host = owner_a.state.host.clone();
     let hub_b_host = hub_b.state.host.clone();
@@ -8358,6 +8475,10 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
 
         let restore_dir = tempfile::tempdir()?;
         let mut restore_store = crate::store::Store::open(restore_dir.path())?;
+        let _inherit_restore_mod = crate::modules::register_for_hosts(
+            &[&restore_store.host],
+            std::sync::Arc::new(InheritTestFlagModule),
+        );
         let restored_pub = restore_store.restore_archive(&store.archive_dir(&archive_pub_tid))?;
         assert!(restored_pub.flags.is_empty());
         let restored_priv = restore_store.restore_archive(&store.archive_dir(&archive_priv_tid))?;
@@ -13206,7 +13327,7 @@ async fn peer_paged_pr_index_never_leaks_private_rows_urls_or_cursors_across_all
     let full_peer = crate::session::CallPolicy {
         require_simulator_probe: false,
         peer_supports_thread_flags: true,
-        peer_supported_flags: crate::modules::supported_thread_flags()
+        peer_supported_flags: crate::modules::supported_thread_flags_for_host(&core.state.host)
             .into_iter()
             .chain(std::iter::once("private".to_owned()))
             .collect(),
@@ -13650,6 +13771,415 @@ async fn peer_paged_pr_index_never_leaks_private_rows_urls_or_cursors_across_all
             .iter()
             .any(|p| p["url"] == newly_public_url),
         "newly unflagged PR must appear in full page: {after_unflag}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn privacy_race_test_hooks_are_scoped_to_their_host_and_thread() -> Result<()> {
+    let (_root_a, core_a) = self::core()?;
+    let (_root_b, core_b) = self::core()?;
+    let workspace = tempfile::tempdir()?;
+    let ws = || crate::model::Workspace {
+        cwd: workspace.path().display().to_string(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let tid_a = uuid::Uuid::new_v4().to_string();
+    let other_tid_a = uuid::Uuid::new_v4().to_string();
+    let tid_b = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core_a.state.store.lock();
+        store.create(&tid_a, "Public Before Details Race", ws())?;
+        store.create(&other_tid_a, "Same Core Sibling Thread", ws())?;
+    }
+    core_b
+        .state
+        .store
+        .lock()
+        .create(&tid_b, "Unrelated Core Thread", ws())?;
+
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+
+    // 1. `records` mid-tx hook: reads on another core or another thread on the same core
+    // must never steal `tid_a`'s hook.
+    {
+        let hook_core = core_a.clone();
+        let hook_tid = tid_a.clone();
+        let hook = crate::records::set_test_records_mid_tx_hook(
+            &core_a.state.host,
+            &tid_a,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+            }),
+        );
+        core_b.state.reader.lock().read_thread(
+            &tid_b,
+            crate::records::ReadThread {
+                id: Some(tid_b.clone()),
+                view: Some(crate::records::ThreadView::Records),
+                before: None,
+            },
+        )?;
+        assert!(
+            hook.is_pending(),
+            "unrelated core read_thread must not steal records mid-tx hook"
+        );
+        core_a.state.reader.lock().read_thread(
+            &other_tid_a,
+            crate::records::ReadThread {
+                id: Some(other_tid_a.clone()),
+                view: Some(crate::records::ThreadView::State),
+                before: None,
+            },
+        )?;
+        assert!(
+            hook.is_pending(),
+            "sibling thread read_thread on same core must not steal records mid-tx hook"
+        );
+        let res = crate::session::handle_in_with_policy(
+            &core_a,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "details".into(),
+                input: Some(json!({
+                    "id": tid_a,
+                    "view": "state",
+                    "agentRead": true,
+                    "restrictedRead": false
+                })),
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            hook.completed() && !hook.is_pending(),
+            "target details(view=state) must run hook to completion"
+        );
+        assert!(
+            res.is_err(),
+            "incompatible peer Workflow details(view=state) must reject thread toggled mid-read, got {res:?}"
+        );
+    }
+
+    // 2. `session` pre-read hook: another core's TranscriptPage, a sibling thread's
+    // TranscriptPage on the same core, or a Pull on the same core must not steal `pre_tid`'s hook.
+    crate::projector::spawn(&core_a);
+    let pre_tid = uuid::Uuid::new_v4().to_string();
+    core_a
+        .state
+        .store
+        .lock()
+        .create(&pre_tid, "Pre-Read Target", ws())?;
+    crate::projector::compared(&core_a).await?;
+    {
+        let hook_core = core_a.clone();
+        let hook_tid = pre_tid.clone();
+        let hook = crate::session::set_test_pre_read_hook(
+            &core_a.state.host,
+            Some(&pre_tid),
+            Box::new(move || {
+                Box::pin(async move {
+                    let mut store = hook_core.state.store.lock();
+                    store.set_flag(&hook_tid, "private", true).unwrap();
+                })
+            }),
+        );
+        for (target_core, target_tid) in [(&core_b, &tid_b), (&core_a, &other_tid_a)] {
+            let _ = crate::session::handle_in_with_policy(
+                target_core,
+                Actor::Peer("remote-peer".into()),
+                Request::TranscriptPage {
+                    thread_id: target_tid.clone(),
+                    before: None,
+                    allow_stale: false,
+                },
+                None,
+                oss_peer.clone(),
+            )
+            .await?;
+            assert!(
+                hook.is_pending() && !hook.completed(),
+                "unrelated TranscriptPage must not steal session pre-read hook"
+            );
+        }
+        let _ = crate::session::handle_in_with_policy(
+            &core_a,
+            Actor::Peer("remote-peer".into()),
+            Request::Pull {
+                call: "directory".into(),
+                args: json!({}),
+                bulk: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await?;
+        assert!(
+            hook.is_pending() && !hook.completed(),
+            "Pull on same core must not steal thread-scoped TranscriptPage pre-read hook"
+        );
+        let res = crate::session::handle_in_with_policy(
+            &core_a,
+            Actor::Peer("remote-peer".into()),
+            Request::TranscriptPage {
+                thread_id: pre_tid.clone(),
+                before: None,
+                allow_stale: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            hook.completed() && !hook.is_pending(),
+            "target TranscriptPage must run pre-read hook to completion"
+        );
+        assert!(res.is_err(), "toggled TranscriptPage must be refused");
+    }
+
+    // 3. `session` mid-tx hook: another core or another thread on `core_a` must not steal it.
+    let items_tid = uuid::Uuid::new_v4().to_string();
+    core_a
+        .state
+        .store
+        .lock()
+        .create(&items_tid, "ItemsSince Target", ws())?;
+    {
+        let hook_core = core_a.clone();
+        let hook_tid = items_tid.clone();
+        let hook = crate::session::set_test_mid_tx_hook(
+            &core_a.state.host,
+            &items_tid,
+            Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+            }),
+        );
+        for (target_core, target_tid) in [(&core_b, &tid_b), (&core_a, &other_tid_a)] {
+            let _ = crate::session::handle_in_with_policy(
+                target_core,
+                Actor::Peer("remote-peer".into()),
+                Request::ItemsSince {
+                    thread_id: target_tid.clone(),
+                    after_seq: 0,
+                    refresh: vec![],
+                    gone_after: None,
+                    confirm: vec![],
+                    limit_bytes: None,
+                    changed: false,
+                },
+                None,
+                oss_peer.clone(),
+            )
+            .await?;
+            assert!(
+                hook.is_pending(),
+                "unrelated ItemsSince must not steal session mid-tx hook"
+            );
+        }
+        let _ = crate::session::handle_in_with_policy(
+            &core_a,
+            Actor::Peer("remote-peer".into()),
+            Request::ItemsSince {
+                thread_id: items_tid.clone(),
+                after_seq: 0,
+                refresh: vec![],
+                gone_after: None,
+                confirm: vec![],
+                limit_bytes: None,
+                changed: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await?;
+        assert!(
+            hook.completed() && !hook.is_pending(),
+            "target ItemsSince must run mid-tx hook to completion"
+        );
+        let after = crate::session::handle_in_with_policy(
+            &core_a,
+            Actor::Peer("remote-peer".into()),
+            Request::ItemsSince {
+                thread_id: items_tid.clone(),
+                after_seq: 0,
+                refresh: vec![],
+                gone_after: None,
+                confirm: vec![],
+                limit_bytes: None,
+                changed: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            after.is_err(),
+            "subsequent ItemsSince after toggle must fail"
+        );
+    }
+
+    // 4. `briefs` mid-tx hook: another core's brief listing must not steal `core_a`'s hook,
+    // and dropping an unused guard must disarm it cleanly.
+    {
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_bg = fired.clone();
+        let hook = crate::briefs::set_test_briefs_mid_tx_hook(
+            &core_a.state.host,
+            Box::new(move || {
+                fired_bg.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        );
+        let _ = crate::briefs::read_for(&core_b, None, json!({})).await?;
+        assert!(
+            hook.is_pending() && !fired.load(std::sync::atomic::Ordering::Acquire),
+            "unrelated core briefs::read_for must not steal briefs mid-tx hook"
+        );
+        let _ = crate::briefs::read_for(&core_a, None, json!({})).await?;
+        assert!(
+            !hook.is_pending()
+                && hook.completed()
+                && fired.load(std::sync::atomic::Ordering::Acquire),
+            "target core briefs::read_for must fire briefs mid-tx hook"
+        );
+
+        let dropped_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped_bg = dropped_fired.clone();
+        let guard = crate::briefs::set_test_briefs_mid_tx_hook(
+            &core_a.state.host,
+            Box::new(move || {
+                dropped_bg.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        );
+        drop(guard);
+        let _ = crate::briefs::read_for(&core_a, None, json!({})).await?;
+        assert!(
+            !dropped_fired.load(std::sync::atomic::Ordering::Acquire),
+            "dropping a hook guard must disarm the hook"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_scoped_test_modules_do_not_leak_flags_across_cores() -> Result<()> {
+    const SCOPED_FLAG: &str = "session_test_scoped_only_flag";
+    struct ScopedFlagModule;
+    impl crate::modules::ExtensionModule for ScopedFlagModule {
+        fn id(&self) -> &'static str {
+            "test-scoped-flag-isolation"
+        }
+        fn supported_thread_flags(&self) -> Vec<&'static str> {
+            vec![SCOPED_FLAG]
+        }
+    }
+
+    let (_root_a, core_a) = self::core()?;
+    let (_root_b, core_b) = self::core()?;
+    let ws_dir = tempfile::tempdir()?;
+    let tid_b = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store_b = core_b.state.store.lock();
+        store_b.create(
+            &tid_b,
+            "Unrelated Core Thread",
+            crate::model::Workspace {
+                cwd: ws_dir.path().display().to_string(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        store_b.save_pr(
+            &tid_b,
+            json!({
+                "id": "https://github.com/acme/repo/pull/1",
+                "url": "https://github.com/acme/repo/pull/1",
+                "number": 1,
+                "title": "Public PR",
+                "state": "OPEN",
+            }),
+        )?;
+    }
+
+    let full_peer_b = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: crate::modules::supported_thread_flags_for_host(&core_b.state.host)
+            .into_iter()
+            .chain(std::iter::once("private".to_owned()))
+            .collect(),
+    };
+
+    {
+        let _guard_a =
+            crate::modules::register_for_hosts(&[&core_a.state.host], Arc::new(ScopedFlagModule));
+        assert!(
+            crate::modules::supported_thread_flags_for_host(&core_a.state.host)
+                .contains(SCOPED_FLAG),
+            "target host must see its own scoped test module flag"
+        );
+        assert!(
+            !crate::modules::supported_thread_flags_for_host(&core_b.state.host)
+                .contains(SCOPED_FLAG),
+            "unrelated host must not see another host's scoped test module flag"
+        );
+        assert!(
+            !crate::modules::supported_thread_flags().contains(SCOPED_FLAG),
+            "process-global supported_thread_flags must not include host-scoped test modules"
+        );
+
+        // Duplicate registration on the same host must panic without mutating the table.
+        let host_a = core_a.state.host.clone();
+        let dup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _dup = crate::modules::register_for_hosts(&[&host_a], Arc::new(ScopedFlagModule));
+        }));
+        assert!(dup.is_err(), "duplicate host test module must panic");
+        assert!(
+            crate::modules::supported_thread_flags_for_host(&core_a.state.host)
+                .contains(SCOPED_FLAG),
+            "failed duplicate registration must leave the original guard's module intact"
+        );
+
+        // Compatible peer on core_b must still see `filtered` omitted on paged pr_index.
+        let page = crate::session::handle_in_with_policy(
+            &core_b,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "pr_index".into(),
+                input: Some(json!({"maxBytes": 4096})),
+            },
+            None,
+            full_peer_b,
+        )
+        .await?;
+        assert!(
+            page.get("filtered").is_none(),
+            "unrelated core's compatible peer pr_index must not be marked filtered: {page}"
+        );
+    }
+
+    assert!(
+        !crate::modules::supported_thread_flags_for_host(&core_a.state.host).contains(SCOPED_FLAG),
+        "dropping HostModuleGuard must unregister the host-scoped test module"
     );
 
     Ok(())

@@ -1968,6 +1968,15 @@ export type Action =
   | { action: 'delete_warp'; warp: string }
   | { action: 'close_thread'; id: string; ifUntitled?: boolean }
   | { action: 'set_placement'; id: string; placement: Thread['placement'] }
+  | {
+      action: 'place_with_undo';
+      id: string;
+      from: Thread['placement'];
+      placement: 'backlog' | 'retired';
+      token: string;
+      at?: number;
+    }
+  | { action: 'undo_placement'; id: string; token: string; at?: number }
   | { action: 'set_hold'; id: string; hold: string }
   | { action: 'set_persistent'; id: string; persistent: { tickSecs: number } | null }
   | {

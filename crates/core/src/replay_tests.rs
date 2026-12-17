@@ -177,6 +177,8 @@ fn actions() -> Vec<Action> {
         json!({"action": "close_thread", "id": "t"}),
         json!({"action": "delete_thread", "id": "t"}),
         json!({"action": "set_placement", "id": "t", "placement": "backlog"}),
+        json!({"action": "place_with_undo", "id": "t", "from": "active", "placement": "backlog", "token": "u", "at": 1}),
+        json!({"action": "undo_placement", "id": "t", "token": "u", "at": 2}),
         json!({"action": "set_hold", "id": "t", "hold": "waiting"}),
         json!({"action": "set_reports_to", "id": "t", "thread": "c"}),
         json!({"action": "set_persistent", "id": "t", "persistent": null}),
@@ -500,9 +502,14 @@ fn every_request_replays_as_it_did_but_methods_that_only_read() {
     assert_eq!(tags(&acts, "action"), variants::<Action>("action"));
     let mut changed = Vec::new();
     for request in &requests {
-        let before = replay_safe_before(request);
         let now = request.replay_safe();
-        if before != now {
+        // These actions postdate the baseline. Both commit with their receipt.
+        if let Request::Act {
+            action: Action::PlaceWithUndo { .. } | Action::UndoPlacement { .. },
+        } = request
+        {
+            assert!(now, "{request:?} must be replay-safe");
+        } else if replay_safe_before(request) != now {
             changed.push(request.clone());
         }
     }

@@ -111,6 +111,8 @@ enum Theme {
         static let turnGap: CGFloat = 14
         /// What a root page leaves clear at its foot for the tab bar.
         static let dockClearance: CGFloat = 96
+        /// The floating dock including its bottom padding.
+        static let dockHeight: CGFloat = 58
         /// The Mac's mark and the round buttons at a root page's top: one size, smaller than the bar's own.
         static let barButton: CGFloat = 34
     }

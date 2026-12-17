@@ -20,7 +20,9 @@
 .app[data-pane='takeover']:has(> .conversation > .first-run) > .conversation {
   padding-top: 0;
 }
-.app:has(> .conversation > .first-run[data-alone]) > .sidebar > :not(.sidebar-top) {
+/* Keep this selector local: an app-wide :has() with a negated target makes Chromium
+   recalculate styles throughout the chat on each keystroke. */
+.sidebar[data-empty-setup='folder'] > :not(.sidebar-top) {
   visibility: hidden;
 }
 

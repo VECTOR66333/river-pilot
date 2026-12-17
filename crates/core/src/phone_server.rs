@@ -1448,6 +1448,11 @@ pub(crate) async fn bind(addresses: &[IpAddr], port: u16) -> Result<Vec<TcpListe
     let mut listeners = Vec::new();
     for address in addresses {
         let address = SocketAddr::new(*address, port);
+        #[cfg(test)]
+        if let Some(listener) = crate::phones_live_tests::reserved_listener(address)? {
+            listeners.push(listener);
+            continue;
+        }
         listeners.push(
             TcpListener::bind(address)
                 .await

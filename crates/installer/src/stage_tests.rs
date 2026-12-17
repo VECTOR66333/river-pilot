@@ -141,6 +141,8 @@ impl Source for Channels {
             build: BuildId::parse(id)?,
             build_timestamp,
             manifest: String::new(),
+            from_cdn: false,
+            github_channel_build: None,
         })
     }
 
@@ -2377,4 +2379,159 @@ fn corrected_pointer_timestamp_invalidates_cached_behind_verdict() {
     assert_eq!(setup.app_build(), CANDIDATE_TODAY);
     assert_eq!(setup.state().behind, None);
     assert!(setup.channels.compared.borrow().is_empty());
+}
+
+#[test]
+fn cdn_github_only_rollback_prevents_installing_withdrawn_build_and_steady_state_skips_github() {
+    struct CdnAndGitHubSource {
+        inner: Channels,
+        cdn_build: RefCell<String>,
+        cdn_recorded_gh: RefCell<String>,
+        gh_build: RefCell<String>,
+        gh_calls: std::cell::Cell<usize>,
+    }
+    impl Source for CdnAndGitHubSource {
+        fn pointer(&self, _channel: Channel) -> Result<Pointer> {
+            Ok(Pointer {
+                build: BuildId::parse(&self.cdn_build.borrow())?,
+                build_timestamp: None,
+                manifest: String::new(),
+                from_cdn: true,
+                github_channel_build: Some(BuildId::parse(&self.cdn_recorded_gh.borrow())?),
+            })
+        }
+        fn github_pointer(&self, _channel: Channel) -> Result<Pointer> {
+            self.gh_calls.set(self.gh_calls.get() + 1);
+            Ok(Pointer {
+                build: BuildId::parse(&self.gh_build.borrow())?,
+                build_timestamp: None,
+                manifest: String::new(),
+                from_cdn: false,
+                github_channel_build: None,
+            })
+        }
+        fn compare(&self, base: &str, head: &str) -> Result<String> {
+            self.inner.compare(base, head)
+        }
+        fn fetch(
+            &self,
+            pointer: &Pointer,
+            channel: Channel,
+            downloads: &Path,
+            report: &mut dyn FnMut(Event),
+        ) -> Result<Fetched> {
+            self.inner.fetch(pointer, channel, downloads, report)
+        }
+    }
+
+    let setup = Setup::new();
+    let source = CdnAndGitHubSource {
+        inner: Channels::new(setup.root.path()),
+        cdn_build: RefCell::new(INSTALLED.to_owned()),
+        cdn_recorded_gh: RefCell::new(INSTALLED.to_owned()),
+        gh_build: RefCell::new(INSTALLED.to_owned()),
+        gh_calls: std::cell::Cell::new(0),
+    };
+
+    // 1. Steady state (`cdn_build == INSTALLED`): ZERO GitHub calls.
+    install::heal_from(&setup.paths, &setup.machine, &source).unwrap();
+    assert_eq!(source.gh_calls.get(), 0);
+    assert_eq!(setup.app_build(), INSTALLED);
+
+    // 2. GitHub-only rollback left CDN advertising withdrawn NEWER while GitHub
+    //    points back at INSTALLED: client detects divergence, ignores CDN, and
+    //    never downloads or installs withdrawn NEWER.
+    *source.cdn_build.borrow_mut() = NEWER.to_owned();
+    *source.cdn_recorded_gh.borrow_mut() = NEWER.to_owned();
+    *source.gh_build.borrow_mut() = INSTALLED.to_owned();
+    source.inner.publish(Channel::Release, NEWER, Ok("ahead"));
+    install::heal_from(&setup.paths, &setup.machine, &source).unwrap();
+    assert_eq!(source.gh_calls.get(), 1);
+    assert_eq!(setup.app_build(), INSTALLED);
+    assert!(source.inner.fetched.borrow().is_empty());
+
+    // 3. When GitHub agrees with NEWER, forward upgrade succeeds normally.
+    *source.gh_build.borrow_mut() = NEWER.to_owned();
+    install::heal_from(&setup.paths, &setup.machine, &source).unwrap();
+    assert_eq!(setup.app_build(), NEWER);
+}
+
+#[test]
+fn cdn_rollback_to_older_build_produces_identical_behind_prompt_as_github_only() {
+    struct RollbackCdnSource {
+        inner: Channels,
+        from_cdn: bool,
+    }
+    impl Source for RollbackCdnSource {
+        fn pointer(&self, channel: Channel) -> Result<Pointer> {
+            let mut ptr = self.inner.pointer(channel)?;
+            ptr.from_cdn = self.from_cdn;
+            if self.from_cdn {
+                ptr.github_channel_build = Some(ptr.build.clone());
+            }
+            Ok(ptr)
+        }
+        fn github_pointer(&self, channel: Channel) -> Result<Pointer> {
+            self.inner.pointer(channel)
+        }
+        fn compare(&self, base: &str, head: &str) -> Result<String> {
+            self.inner.compare(base, head)
+        }
+        fn fetch(
+            &self,
+            pointer: &Pointer,
+            channel: Channel,
+            downloads: &Path,
+            report: &mut dyn FnMut(Event),
+        ) -> Result<Fetched> {
+            self.inner.fetch(pointer, channel, downloads, report)
+        }
+    }
+
+    let cdn_setup = Setup::new();
+    let cdn_src = RollbackCdnSource {
+        inner: Channels::new(cdn_setup.root.path()),
+        from_cdn: true,
+    };
+    cdn_src.inner.publish(Channel::Release, OLDER, Ok("behind"));
+    let mut cdn_events = Vec::new();
+    let cdn_outcome = install::stage_from(
+        &cdn_setup.paths,
+        &cdn_setup.machine,
+        &cdn_src,
+        None,
+        Mode::Update,
+        &mut |e| cdn_events.push(e),
+    )
+    .unwrap();
+
+    let gh_setup = Setup::new();
+    let gh_src = RollbackCdnSource {
+        inner: Channels::new(gh_setup.root.path()),
+        from_cdn: false,
+    };
+    gh_src.inner.publish(Channel::Release, OLDER, Ok("behind"));
+    let mut gh_events = Vec::new();
+    let gh_outcome = install::stage_from(
+        &gh_setup.paths,
+        &gh_setup.machine,
+        &gh_src,
+        None,
+        Mode::Update,
+        &mut |e| gh_events.push(e),
+    )
+    .unwrap();
+
+    // Identical Outcome::Current, Event::Behind, State::behind, and zero forced downgrade.
+    assert!(matches!(cdn_outcome, Outcome::Current));
+    assert!(matches!(gh_outcome, Outcome::Current));
+    assert!(matches!(cdn_events.last(), Some(Event::Behind { .. })));
+    assert!(matches!(gh_events.last(), Some(Event::Behind { .. })));
+    assert_eq!(
+        cdn_setup.state().behind.as_ref().map(|b| &b.channel),
+        gh_setup.state().behind.as_ref().map(|b| &b.channel)
+    );
+    assert_eq!(cdn_setup.app_build(), INSTALLED);
+    assert_eq!(gh_setup.app_build(), INSTALLED);
+    assert!(cdn_src.inner.fetched.borrow().is_empty());
 }

@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
-import { act, useRef } from 'react';
+import { act, Profiler, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { SidebarTooltips, THREAD_TOOLTIP_DELAY_MS, useThreadTooltips } from '../src/ThreadTooltip';
+import {
+  SidebarTooltips,
+  THREAD_TOOLTIP_DELAY_MS,
+  ThreadTooltip,
+  useThreadTooltips,
+} from '../src/ThreadTooltip';
+import { setHostsForTest } from '../src/hosts';
 
 let root: Root;
 let container: HTMLDivElement;
@@ -67,12 +73,60 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  setHostsForTest({});
   container.remove();
   Reflect.deleteProperty(HTMLElement.prototype, 'showPopover');
   Reflect.deleteProperty(HTMLElement.prototype, 'hidePopover');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('keeps the open tooltip latency live without updating other tooltips for the same host', () => {
+  const renders: string[] = [];
+  const sample = (rttMs: number, other = 'local') =>
+    act(() =>
+      setHostsForTest({
+        self: { id: 'mac', name: other },
+        hosts: [{ id: 'vm', name: 'devbox', state: 'connected', rttMs, samples: [rttMs] }],
+        config: { defaultHost: '', hosts: [{ name: 'devbox', workspace: '', command: [] }] },
+      }),
+    );
+  sample(10);
+  act(() =>
+    root.render(
+      <SidebarTooltips>
+        {['one', 'two'].map((id) => (
+          <Profiler key={id} id={id} onRender={(id) => renders.push(id)}>
+            <button id={id} className="thread-select" aria-describedby={`thread-tooltip-${id}`} />
+            <ThreadTooltip thread={{ id, title: id, host: 'vm' }} status="Idle" />
+          </Profiler>
+        ))}
+      </SidebarTooltips>,
+    ),
+  );
+  renders.length = 0;
+  sample(20);
+  expect(renders).toEqual([]);
+  enter();
+  advance(THREAD_TOOLTIP_DELAY_MS);
+  act(() => {
+    open()!.dispatchEvent(Object.assign(new Event('toggle'), { newState: 'open' }));
+  });
+  expect(open()?.textContent).toContain('Runs on devbox · 20 ms');
+  renders.length = 0;
+  sample(30);
+  expect(open()?.textContent).toContain('Runs on devbox · 30 ms');
+  expect(renders).toEqual(['one']);
+  const tooltip = open()!;
+  leave();
+  act(() => {
+    tooltip.dispatchEvent(Object.assign(new Event('toggle'), { newState: 'closed' }));
+  });
+  renders.length = 0;
+  sample(40);
+  sample(40, 'Renamed Mac');
+  expect(renders).toEqual([]);
 });
 
 it('opens at 250 ms, not before, 8px right of the sidebar and centered on the row', () => {

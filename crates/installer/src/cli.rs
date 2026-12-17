@@ -48,6 +48,9 @@ Usage: river-pilot-installer <command>
                       leaving a pin set by hand as it is
   licenses            Print the licenses and notices of the third-party
                       software this build carries
+  cdn-pointer reconcile [--channel release|main ...] [--updater-pub PATH]
+                      Publish or reconcile signed static CDN channel pointers
+                      from GitHub Releases (no-op when CDN bucket env is unset)
 
   --daemon            With install, heal, disable, enable, or follow: manage the
                       Linux river-pilot-daemon as a systemd --user service
@@ -115,6 +118,9 @@ fn run(args: &[String]) -> Result<()> {
         ensure!(flags.is_empty(), "licenses takes no flags\n\n{USAGE}");
         print!("{}", crate::notices::text());
         return Ok(());
+    }
+    if command == "cdn-pointer" {
+        return run_cdn_pointer(flags);
     }
     // `follow on|off`: the automatic-update setting's one operation.
     let (follow, flags) = match (command.as_str(), flags) {
@@ -281,6 +287,46 @@ fn stdin_archive() -> Result<(Vec<u8>, String)> {
     let mut archive = Vec::new();
     std::io::Read::read_to_end(&mut stdin, &mut archive)?;
     Ok((archive, signature))
+}
+
+fn run_cdn_pointer(args: &[String]) -> Result<()> {
+    let Some((subcommand, rest)) = args.split_first() else {
+        bail!("cdn-pointer requires a subcommand (reconcile)\n\n{USAGE}");
+    };
+    ensure!(
+        subcommand == "reconcile",
+        "Unknown cdn-pointer subcommand {subcommand:?}; expected \"reconcile\"\n\n{USAGE}"
+    );
+    let mut channels = Vec::new();
+    let mut updater_pub = std::path::PathBuf::from("crates/installer/src/updater.pub");
+    let mut ttl_secs = crate::cdn_publish::DEFAULT_TTL_SECS;
+    let mut refresh_window_secs = crate::cdn_publish::REFRESH_WINDOW_SECS;
+    let mut iter = rest.iter();
+    while let Some(flag) = iter.next() {
+        let value = iter
+            .next()
+            .with_context(|| format!("{flag} takes a value\n\n{USAGE}"))?;
+        match flag.as_str() {
+            "--channel" => channels.push(Channel::parse(value)?),
+            "--updater-pub" => updater_pub = std::path::PathBuf::from(value),
+            "--ttl-secs" => {
+                ttl_secs = value
+                    .parse()
+                    .with_context(|| format!("Invalid --ttl-secs {value:?}"))?;
+            }
+            "--refresh-window-secs" => {
+                refresh_window_secs = value
+                    .parse()
+                    .with_context(|| format!("Invalid --refresh-window-secs {value:?}"))?;
+            }
+            other => bail!("Unknown flag {other:?} for cdn-pointer reconcile\n\n{USAGE}"),
+        }
+    }
+    if channels.is_empty() {
+        channels.push(Channel::Release);
+        channels.push(Channel::Main);
+    }
+    crate::cdn_publish::run_reconcile_cli(&channels, &updater_pub, ttl_secs, refresh_window_secs)
 }
 
 /// `install::apply`, holding the drain of the daemon at `drain` throughout:

@@ -2406,6 +2406,13 @@ impl Agent {
         })
     }
 
+    /// Whether `thread_id` currently has any live in-turn or external approval waiter.
+    pub(crate) fn has_live_approval(&self, thread_id: &str) -> bool {
+        self.awaits_turn_approval(thread_id)
+            || self.holds_turn_approval(thread_id)
+            || self.has_external_approval(thread_id)
+    }
+
     /// Allows what `thread_id` already waits on under `rule`, once the
     /// thread holds a standing approval for it. A claimed approval is
     /// answered by its claim.
@@ -5556,7 +5563,11 @@ pub(crate) fn sweep_tmpdirs(core: &Core) {
                 };
                 let id = match thread {
                     Ok(Some(thread))
-                        if thread.placement == Placement::Retired && store.owns(&thread) =>
+                        if thread.placement == Placement::Retired
+                            && store.owns(&thread)
+                            && !store
+                                .has_deferred_retirement(&thread.id)
+                                .unwrap_or(true) =>
                     {
                         thread.id
                     }

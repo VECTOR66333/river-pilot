@@ -29,19 +29,24 @@ const MAX_ANCESTOR_DEPTH: usize = 64;
 pub type AuthOutcome<T> = std::result::Result<T, AuthDenyReason>;
 
 #[cfg(test)]
-static TEST_EXTERNAL_READ_MID_TX_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    parking_lot::Mutex::new(None);
+type ExternalReadMidTxHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-pub(crate) fn set_test_external_read_mid_tx_hook(hook: Box<dyn FnOnce() + Send>) {
-    *TEST_EXTERNAL_READ_MID_TX_HOOK.lock() = Some(hook);
+static TEST_EXTERNAL_READ_MID_TX_HOOKS: std::sync::LazyLock<
+    crate::test_hooks::ScopedHooks<String, ExternalReadMidTxHook>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_test_external_read_mid_tx_hook(
+    host: &str,
+    hook: ExternalReadMidTxHook,
+) -> crate::test_hooks::ScopedHookGuard<String, ExternalReadMidTxHook> {
+    TEST_EXTERNAL_READ_MID_TX_HOOKS.set(host.to_owned(), hook)
 }
 
 #[cfg(test)]
-fn run_test_external_read_mid_tx_hook() {
-    if let Some(hook) = TEST_EXTERNAL_READ_MID_TX_HOOK.lock().take() {
-        hook();
-    }
+fn run_test_external_read_mid_tx_hook(host: &str) {
+    TEST_EXTERNAL_READ_MID_TX_HOOKS.run(host);
 }
 
 /// Authenticated identity of an external teammate caller.
@@ -492,7 +497,7 @@ impl ExternalTeamAuthContext {
             // Hook fires AFTER `read_fn` has materialized the WAL read snapshot
             // and succeeded, so race tests prove the post-snapshot re-check itself.
             #[cfg(test)]
-            run_test_external_read_mid_tx_hook();
+            run_test_external_read_mid_tx_hook(&core.state.host);
             (ver, val)
         };
         // Snapshot closed: re-check live committed state in both DBs before emitting bytes.
@@ -748,7 +753,7 @@ impl ExternalTeamAuthContext {
                 }
             }
             #[cfg(test)]
-            run_test_external_read_mid_tx_hook();
+            run_test_external_read_mid_tx_hook(&core.state.host);
             (ver, ids)
         };
         // Post-snapshot committed re-check on both DBs and live config.

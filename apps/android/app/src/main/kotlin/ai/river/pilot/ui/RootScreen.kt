@@ -207,6 +207,13 @@ private fun PairedShell(model: AppModel) {
     val page = if (tab == AppTab.Threads) "tab/Threads/$placement/${model.orderingHost}" else "tab/${tab.name}"
     var headerScrolled by remember(page) { mutableStateOf(false) }
     val pageColor = RiverPilotPalette.page
+    val history = model.store.placementUndo
+    val moves by history.moves.collectAsStateWithLifecycle()
+    val batch = remember(moves) { moves.filter { it.visible } }
+    val showBar = threads && batch.isNotEmpty()
+    if (threads) PlacementErrors(history)
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(showBar) { if (!showBar) expanded = false }
     val notices = remember { SnackbarHostState() }
     LaunchedEffect(model) {
         model.stopAllNotice.filterNotNull().collectLatest { message ->
@@ -217,7 +224,7 @@ private fun PairedShell(model: AppModel) {
     }
     Scaffold(containerColor = pageColor, contentColor = MaterialTheme.colorScheme.onSurface,
         // Above the floating dock, which the page draws over its own content.
-        snackbarHost = { SnackbarHost(notices, Modifier.padding(bottom = if (keyboard) 0.dp else floatingDockClearance)) },
+        snackbarHost = { if (!showBar) SnackbarHost(notices, Modifier.padding(bottom = if (keyboard) 0.dp else floatingDockClearance)) },
         topBar = {
             Box(
                 Modifier.fillMaxWidth().background(pageColor).windowInsetsPadding(TopAppBarDefaults.windowInsets)
@@ -247,7 +254,10 @@ private fun PairedShell(model: AppModel) {
                         )
                     }
                     if (threads) Box {
-                        SidebarOptions(model, placement, { placement = it }, { questions = true })
+                        SidebarOptions(model, placement, { placement = it }, { questions = true }) {
+                            history.review()
+                            expanded = true
+                        }
                     }
                 }
             }
@@ -260,12 +270,16 @@ private fun PairedShell(model: AppModel) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     screens.SaveableStateProvider(page) {
                         when (tab) {
-                            AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance, notices) { headerScrolled = it }
+                            AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, if (showBar) 8.dp else bottomClearance, notices) { headerScrolled = it }
                             AppTab.Docs -> DocsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
                         }
                     }
+                }
+                if (showBar) {
+                    SnackbarHost(notices)
+                    PlacementUndoBar(history, batch, expanded, { expanded = !expanded }, Modifier.padding(bottom = bottomClearance))
                 }
             }
             if (!keyboard) FloatingDock(tab, waitingCount, model::select, { composing = true }, Modifier.align(Alignment.BottomCenter))
@@ -281,6 +295,7 @@ private fun SidebarOptions(
     placement: Placement,
     onPlacement: (Placement) -> Unit,
     onQuestions: () -> Unit,
+    onReviewMoves: () -> Unit,
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
@@ -322,6 +337,17 @@ private fun SidebarOptions(
     }
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
         DropdownMenuItem(text = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) }, onClick = { open = false; onQuestions() }, modifier = Modifier.testTag("needs-inbox"))
+        val history = model.store.placementUndo
+        val moves by history.moves.collectAsStateWithLifecycle()
+        moves.firstOrNull { !it.undoing }?.let { latest ->
+            DropdownMenuItem(
+                text = { Text("Undo move of “${latest.title}”", maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                onClick = { open = false; history.undo(latest.token) },
+            )
+        }
+        if (moves.isNotEmpty()) {
+            DropdownMenuItem(text = { Text("Review thread moves") }, onClick = { open = false; onReviewMoves() })
+        }
         HorizontalDivider()
         DropdownMenuItem(text = { Text(stringResource(R.string.sidebar_stop_threads)) }, enabled = reachable, onClick = {
             open = false

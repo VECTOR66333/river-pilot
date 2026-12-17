@@ -1,5 +1,5 @@
 import type { Root } from 'hast';
-import { unified } from 'unified';
+import { unified, type PluggableList } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
 import { remarkNextTask, remarkTaskInProgress } from './taskLists';
@@ -13,34 +13,49 @@ import { getUrlScheme } from './extensions';
 import remarkRehype from 'remark-rehype';
 import { visit } from 'unist-util-visit';
 
-const processor = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkWindowsPaths)
-  .use(remarkWebLinks)
-  .use(remarkTaskInProgress)
-  .use(remarkNextTask)
-  .use(mathPlugins)
-  .use(remarkPlanIds)
-  .use(remarkLocalTimes)
-  .use(remarkRehype, { allowDangerousHtml: true });
+export const markdownPlugins: PluggableList = [
+  remarkGfm,
+  remarkWindowsPaths,
+  remarkWebLinks,
+  remarkTaskInProgress,
+  remarkNextTask,
+  ...mathPlugins,
+];
 
-export function parseMarkdownTree(text: string): Root {
-  const tree = processor.runSync(processor.parse(text), text);
-  visit(tree, (node, index, parent) => {
-    if (node.type !== 'element' || node.tagName !== 'code') delete node.position;
-    if (node.type === 'raw' && parent && index !== undefined) {
-      parent.children[index] = { type: 'text', value: node.value };
-      return index;
-    }
-    if (node.type === 'element') {
-      for (const key of ['href', 'src']) {
-        const value = node.properties[key];
-        if (value !== undefined) node.properties[key] = markdownUrl(String(value), key);
+export const parseMarkdownTree = createMarkdownParser([
+  ...markdownPlugins,
+  remarkPlanIds,
+  remarkLocalTimes,
+]);
+
+export function createMarkdownParser(plugins: PluggableList, { keepBlockPositions = false } = {}) {
+  const parser = unified()
+    .use(remarkParse)
+    .use(plugins)
+    .use(remarkRehype, { allowDangerousHtml: true });
+  return (text: string): Root => {
+    const tree = parser.runSync(parser.parse(text), text);
+    visit(tree, (node, index, parent) => {
+      // Streaming uses top-level end offsets to find completed paragraphs. Documents
+      // cross a worker boundary and only need positions for inline code.
+      if (
+        (!keepBlockPositions || parent !== tree) &&
+        (node.type !== 'element' || node.tagName !== 'code')
+      )
+        delete node.position;
+      if (node.type === 'raw' && parent && index !== undefined) {
+        parent.children[index] = { type: 'text', value: node.value };
+        return index;
       }
-    }
-  });
-  return tree;
+      if (node.type === 'element') {
+        for (const key of ['href', 'src']) {
+          const value = node.properties[key];
+          if (value !== undefined) node.properties[key] = markdownUrl(String(value), key);
+        }
+      }
+    });
+    return tree;
+  };
 }
 
 const APP_SCHEME = getUrlScheme().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -19,6 +19,7 @@
       "needs": true,
       "newThreads": true,
       "placementEdits": true,
+      "placementUndo": true,
       "questionBatches": true,
       "questionDismiss": true,
       "rootWarpMoves": true,

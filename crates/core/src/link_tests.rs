@@ -1264,6 +1264,7 @@ mod catch_up {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replaced_control_connection_beside_an_open_data_connection_is_caught_up()
     -> Result<()> {
+        crate::peers::copy_items_in_this_test();
         let (_far_root, far) = crate::session_tests::core()?;
         let (_root, core) = crate::session_tests::core()?;
         let host = far.state.store.lock().host.clone();

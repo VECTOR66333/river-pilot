@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -392,6 +393,34 @@ it('shows the thread list during unfinished setup once real threads exist', asyn
     emit({ kind: 'thread', threadId: arrived.id, thread: { ...arrived, deleted: true } }),
   );
   expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('hidden');
+});
+
+it('hides empty sidebar sections only on the folder step and restores them when a thread arrives', async ({
+  onTestFinished,
+}) => {
+  const style = document.createElement('style');
+  style.textContent = readFileSync(`${import.meta.dirname}/../src/firstrun.css`, 'utf8');
+  document.head.append(style);
+  onTestFinished(() => style.remove());
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete({ threadId: null, dismissed: false }, '/tmp/project', []));
+  const back = () =>
+    container.querySelector<HTMLButtonElement>('.title-bar [aria-label="Back"]')!.click();
+  const visibility = (selector: string) =>
+    getComputedStyle(container.querySelector(selector)!).visibility;
+  expect(visibility('.sidebar-focus')).toBe('visible');
+  await act(back);
+  expect(visibility('.sidebar-focus')).toBe('visible');
+  await act(back);
+  expect(container.querySelector('[aria-label="Workspace setup"]')).not.toBeNull();
+  expect(visibility('.sidebar-top')).toBe('visible');
+  expect(visibility('.sidebar-focus')).toBe('hidden');
+  const arrived = thread('real-thread');
+  await act(async () => emit({ kind: 'thread', threadId: arrived.id, thread: arrived }));
+  expect(visibility('.sidebar-focus')).toBe('visible');
+  expect(visibility('[data-thread="real-thread"]')).toBe('visible');
 });
 
 it('goes back through setup’s steps from the window’s own Back', async () => {
@@ -1743,6 +1772,67 @@ it('keeps resolved control items pruned against snapshot.needsHuman across resyn
   expect(container.querySelector('[data-thread="selected"] .thread-needs-human')).toBeNull();
 });
 
+it('reuses expanded rows after search and reveals updates received while hidden', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const box = container.querySelector<HTMLInputElement>('.thread-search')!;
+  const row = () => container.querySelector<HTMLElement>('nav .thread-row[data-thread="other"]')!;
+  const original = row();
+  const nav = original.closest('nav')!;
+  nav.scrollTop = 300;
+  nav.dispatchEvent(new Event('scroll'));
+  expect(nav.hasAttribute('data-scrolled')).toBe(true);
+  const search = (value: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(box, value);
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  await search('other');
+  expect(container.querySelector('.search-pane')).not.toBeNull();
+  expect(nav.style.display).toBe('none');
+  await act(async () =>
+    emit({ kind: 'thread', threadId: 'other', thread: { ...thread('other'), title: 'New title' } }),
+  );
+  await search('');
+  expect(container.querySelector('.search-pane')).toBeNull();
+  expect(row()).toBe(original);
+  expect(nav.style.display).not.toBe('none');
+  expect(nav.scrollTop).toBe(0);
+  expect(nav.hasAttribute('data-scrolled')).toBe(false);
+  expect(row().querySelector('.thread-label')!.textContent).toContain('New title');
+});
+
+it('keeps the open chief identifiable to Sortie while its warp is folded', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(
+      undefined,
+      undefined,
+      [{ ...thread('selected'), delegate: true, warp: 'staff' }],
+      [{ id: 'staff', name: 'Staff', color: 1 }],
+    ),
+  );
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-warp="staff"] .warp-toggle')!.click(),
+  );
+  const original = document.documentElement.getAttribute('data-palette');
+  try {
+    await act(async () => document.documentElement.setAttribute('data-palette', 'sortie'));
+    const agent = container.querySelector<HTMLElement>('.sidebar .thread-row.selected');
+    expect(agent?.dataset.thread).toBe('selected');
+    expect(agent?.dataset.status).toBe('idle');
+    expect(agent?.querySelector('.thread-delegate')).not.toBeNull();
+    expect(agent?.closest<HTMLElement>('.thread-family')?.style.display).toBe('none');
+  } finally {
+    await act(async () => {
+      if (original === null) document.documentElement.removeAttribute('data-palette');
+      else document.documentElement.setAttribute('data-palette', original);
+    });
+  }
+});
+
 it('rolls hidden thread badges onto a collapsed warp header and clears it when expanded', async () => {
   const pending = startup();
   await act(async () => root.render(<App />));
@@ -1797,13 +1887,29 @@ it('rolls hidden thread badges onto a collapsed warp header and clears it when e
   const warpBadge = container.querySelector<HTMLButtonElement>(
     '[data-warp="infra"] .warp-header .thread-needs-human',
   );
+  const family = container.querySelector<HTMLElement>('[data-warp="infra"] .thread-family')!;
+  expect(family.style.display).toBe('none');
   expect(warpBadge?.textContent).toBe('3');
   expect(warpBadge?.getAttribute('title')).toBe('3 need you in Infra · Expand');
   expect(container.querySelector('[data-thread="chief"] .thread-needs-human')?.textContent).toBe(
     '1',
   );
+  // Rows can change while folded. On reveal the badge and current title must agree.
+  await act(async () =>
+    emit({
+      kind: 'thread',
+      threadId: 'worker-b',
+      thread: { ...thread('worker-b'), title: 'Updated B', warp: 'infra' },
+    }),
+  );
+  expect(family.style.display).toBe('none');
   // Clicking the collapsed warp badge expands the warp and removes the header badge.
   await act(async () => warpBadge!.click());
+  expect(container.querySelector('[data-warp="infra"] .thread-family')).toBe(family);
+  expect(family.style.display).not.toBe('none');
+  expect(container.querySelector('[data-thread="worker-b"] .thread-label')?.textContent).toContain(
+    'Updated B',
+  );
   expect(
     container.querySelector('[data-warp="infra"] .warp-header .thread-needs-human'),
   ).toBeNull();

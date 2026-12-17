@@ -1270,35 +1270,43 @@ async fn execute_inner(
                         "Cannot read remote thread {target} while its owner {host} is unreachable or cannot verify thread privacy"
                     );
                 }
-                if online {
-                    let _ = crate::replica::complete_before_read(core, &target).await;
-                }
-                // This store holds no transcript of a thread read through, so its reply is stale.
-                let synced = peer.as_ref().is_some_and(|peer| {
-                    online && peer.synced() && !crate::peers::reads_through(core, peer)
-                });
-                let reconcile_core = core.clone();
-                tokio::task::spawn_blocking(move || {
-                    crate::needs_human::reconcile(&reconcile_core)?;
-                    let reader = reconcile_core.state.reader.lock();
-                    let _snapshot = reader
-                        .conn
-                        .is_autocommit()
-                        .then(|| reader.conn.unchecked_transaction())
-                        .transpose()?;
-                    reader.read_thread(&caller, request)
-                })
-                .await
-                .context("Joining read_thread")?
-                .map(|mut reply| {
-                    if !synced {
-                        reply["stale"] = json!(true);
-                        if !online {
-                            reply["ownerOffline"] = json!(true);
-                        }
+                if online
+                    && matches!(request.view, Some(crate::records::ThreadView::Transcript))
+                    && let Some(page) =
+                        crate::peers::owner_page(core, &target, request.before).await?
+                {
+                    page
+                } else {
+                    if online {
+                        let _ = crate::replica::complete_before_read(core, &target).await;
                     }
-                    reply
-                })?
+                    // This store holds no transcript of a thread read through, so its reply is stale.
+                    let synced = peer.as_ref().is_some_and(|peer| {
+                        online && peer.synced() && !crate::peers::reads_through(core)
+                    });
+                    let reconcile_core = core.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::needs_human::reconcile(&reconcile_core)?;
+                        let reader = reconcile_core.state.reader.lock();
+                        let _snapshot = reader
+                            .conn
+                            .is_autocommit()
+                            .then(|| reader.conn.unchecked_transaction())
+                            .transpose()?;
+                        reader.read_thread(&caller, request)
+                    })
+                    .await
+                    .context("Joining read_thread")?
+                    .map(|mut reply| {
+                        if !synced {
+                            reply["stale"] = json!(true);
+                            if !online {
+                                reply["ownerOffline"] = json!(true);
+                            }
+                        }
+                        reply
+                    })?
+                }
             } else {
                 if agent {
                     crate::replica::complete_before_read(core, &target).await?;
@@ -2508,7 +2516,7 @@ async fn execute_inner(
                 let Some(thread) = reader.find_thread(thread_id)? else {
                     bail!("Artifact's owning thread {thread_id} is unavailable");
                 };
-                crate::modules::allow_restricted_flags(&thread.flags)?;
+                crate::modules::allow_restricted_flags_for_host(&core.state.host, &thread.flags)?;
             }
             plan
         }
@@ -3301,13 +3309,16 @@ async fn execute_inner(
                         .context("Inherited thread flags must be strings")?;
                     inherited.insert(flag.to_owned());
                 }
-                crate::modules::require_recognized_flags(&inherited)?;
+                crate::modules::require_recognized_flags_for_host(&core.state.host, &inherited)?;
                 initial_flags.extend(inherited);
             }
             if let Some(creator) = input["creator"].as_str()
                 && let Some(parent) = state.store.lock().find_thread(creator)?
             {
-                initial_flags.extend(crate::modules::inherited_thread_flags(&parent));
+                initial_flags.extend(crate::modules::inherited_thread_flags(
+                    &core.state.host,
+                    &parent,
+                ));
             }
             if let Ok(thread) = state.store.lock().thread(id) {
                 if !initial_flags.is_subset(&thread.flags) {
@@ -3383,7 +3394,8 @@ async fn execute_inner(
                 if let Some(creator) = input["creator"].as_str()
                     && let Some(parent) = store.find_thread(creator)?
                 {
-                    initial_flags.extend(crate::modules::inherited_thread_flags(&parent));
+                    initial_flags
+                        .extend(crate::modules::inherited_thread_flags(&store.host, &parent));
                 }
                 store.create_in_with_flags(id, title, workspace, warp, initial_flags)?;
                 if human {
@@ -4269,7 +4281,7 @@ pub(crate) fn filter_remote_read_reply(
                 flags_from_value(&reply["threadFlags"])
             }
         };
-        crate::modules::allow_restricted_flags(&authoritative_flags)?;
+        crate::modules::allow_restricted_flags_for_host(&store.host, &authoritative_flags)?;
     }
     if let Some(obj) = reply.as_object_mut() {
         obj.remove("threadFlags");
@@ -4306,7 +4318,9 @@ pub(crate) fn filter_remote_read_reply(
                             return false;
                         }
                         let flags = flags_from_value(&child["flags"]);
-                        if crate::modules::allow_restricted_flags(&flags).is_err() {
+                        if crate::modules::allow_restricted_flags_for_host(&store.host, &flags)
+                            .is_err()
+                        {
                             return false;
                         }
                     }
@@ -4401,7 +4415,7 @@ pub(crate) fn filter_restricted_plan_index(
 ) -> Result<()> {
     let mut blocked = std::collections::HashSet::new();
     for (id, _, flags) in reader.flagged_threads()? {
-        if crate::modules::allow_restricted_flags(&flags).is_err() {
+        if crate::modules::allow_restricted_flags_for_host(&reader.host, &flags).is_err() {
             blocked.insert(id);
         }
     }
@@ -4416,7 +4430,9 @@ pub(crate) fn filter_restricted_plan_index(
             .find_thread(thread_id)
             .ok()
             .flatten()
-            .is_some_and(|thread| crate::modules::allow_restricted_flags(&thread.flags).is_ok())
+            .is_some_and(|thread| {
+                crate::modules::allow_restricted_flags_for_host(&reader.host, &thread.flags).is_ok()
+            })
     };
     if let Some(plans) = index["plans"].as_array_mut() {
         plans.retain(|artifact| thread_allowed(artifact["threadId"].as_str()));

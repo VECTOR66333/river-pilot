@@ -7,22 +7,15 @@
 <p align="center">A desktop harness for teams of coding agents that keep working while you're away.</p>
 
 <p align="center">
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-macos-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-macos-light.svg" /><img alt="Download River Pilot for macOS" src="docs/assets/download-macos-light.svg" width="184" height="50" /></picture></a>&nbsp;
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-desktop-x86_64.tar.gz"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-linux-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-linux-light.svg" /><img alt="Download River Pilot for Linux (x86_64)" src="docs/assets/download-linux-light.svg" width="184" height="50" /></picture></a>&nbsp;
+  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot.dmg"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-macos-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-macos-light.svg" /><img alt="Download River Pilot for macOS" src="docs/assets/download-macos-light.svg" width="184" height="50" /></picture></a>
+  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.deb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-linux-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-linux-light.svg" /><img alt="Download River Pilot for Linux (x86_64 .deb)" src="docs/assets/download-linux-light.svg" width="184" height="50" /></picture></a>
   <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64-setup.exe"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-windows-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-windows-light.svg" /><img alt="Download River Pilot for Windows" src="docs/assets/download-windows-light.svg" width="184" height="50" /></picture></a>
+  <a href="https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/download-android-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="docs/assets/download-android-light.svg" /><img alt="Download River Pilot for Android" src="docs/assets/download-android-light.svg" width="184" height="50" /></picture></a>
 </p>
 
 <p align="center">
-  Linux .deb (<a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.deb">x86_64</a> / <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.deb">ARM64</a>) ·
-  Linux .rpm (<a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.rpm">x86_64</a> / <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.rpm">ARM64</a>) ·
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-desktop-aarch64.tar.gz">Linux ARM64 (.tar.gz)</a> ·
-  <a href="docs/install.md#the-linux-desktop">Linux install.sh</a> ·
-  <a href="https://github.com/riverai-org/river-pilot/releases/latest">Windows MSI / ZIP &amp; All releases</a>
-</p>
-
-<p align="center">
-  <a href="docs/install.md">Install</a> ·
-  <a href="docs/use-river-pilot-from-your-phone.md">Phones</a> ·
+  <a href="#install">More downloads</a> (.rpm, ARM64, .msi, install scripts) ·
+  <a href="docs/use-river-pilot-from-your-phone.md">iPhone and pairing</a> ·
   <a href="docs/README.md">Docs</a>
 </p>
 
@@ -91,81 +84,45 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
 
 ## Install
 
-### Desktop app
+| Platform | Download | Other ways to install |
+| :-- | :-- | :-- |
+| **macOS**<br><sub>Apple silicon, macOS 14 or newer</sub> | **[River-Pilot.dmg](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot.dmg)** | [`install.sh`](docs/install.md#from-a-terminal) from a terminal |
+| **Windows**<br><sub>Windows 10 or 11, x86_64 (Windows 11 on ARM64 through emulation)</sub> | **[Installer (.exe)](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64-setup.exe)** | [.msi](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64.msi) · [.zip](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-windows-x86_64.zip) · [PowerShell](docs/install.md#from-powershell) |
+| **Linux**<br><sub>glibc 2.35 and WebKitGTK 4.1 or newer</sub> | x86_64: **[.deb](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.deb)** · **[.rpm](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-x86_64.rpm)**<br>ARM64: **[.deb](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.deb)** · **[.rpm](https://github.com/riverai-org/river-pilot/releases/latest/download/River-Pilot-linux-aarch64.rpm)** | [`install.sh`](docs/install.md#rootless-per-user-install-installsh): no root, updates itself |
+| **Android**<br><sub>Android 8 or newer</sub> | **[river-pilot-android.apk](https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk)** | [Pair it with your computer](docs/use-river-pilot-from-your-phone.md) |
+| **iPhone** | TestFlight | [Build it with Xcode](apps/ios/README.md) |
 
-- **macOS** (Apple silicon, macOS 14 or newer): download **`River-Pilot.dmg`** from
-  the [latest release](https://github.com/riverai-org/river-pilot/releases/latest),
-  open it, and drag River Pilot to Applications.
-- **Windows** (x86_64, Windows 10/11; also runs on Windows 11 ARM64 via Prism):
-  download **`River-Pilot-windows-x86_64-setup.exe`** (per-user NSIS installer),
-  **`River-Pilot-windows-x86_64.msi`**, or **`River-Pilot-windows-x86_64.zip`**
-  (portable bundle including `river-pilot.exe` and `river-pilot-daemon.exe`) from the
-  [latest release](https://github.com/riverai-org/river-pilot/releases/latest), or
-  install from PowerShell (requires `minisign` via `winget install jedisct1.minisign`
-  or the [GitHub CLI](https://cli.github.com) signed in with `gh auth login` for
-  cryptographic signature verification):
+`.deb` and `.rpm` installs update through your package manager. The other
+desktop installs update themselves, and the Android app offers each new
+release ([Updates](docs/updates.md)). The [install guide](docs/install.md) has
+each platform's requirements, how to verify a download, and what Windows
+SmartScreen shows for an installer that is not Authenticode-signed. Every
+build is on the [Releases page](https://github.com/riverai-org/river-pilot/releases).
 
-  ```powershell
-  irm https://raw.githubusercontent.com/riverai-org/river-pilot/main/install.ps1 | iex
-  ```
+**Install scripts.** Both check the release's signature, so install `minisign`
+first; on macOS and Windows a signed-in GitHub CLI also works. The install
+guide lists each system's packages.
 
-  Windows releases are verified with `SHA256SUMS`, minisign updater signatures, and
-  GitHub SLSA build provenance attestations. If an installer is not Authenticode-signed,
-  Windows SmartScreen may display an "Unknown publisher" prompt on first launch; verify
-  the download against `SHA256SUMS` or `gh attestation verify` before proceeding.
-- **Linux** (x86_64 or aarch64, glibc 2.35 and WebKitGTK 4.1 — Ubuntu 22.04/24.04+,
-  Debian 12/13+, Fedora 38+, openSUSE Leap 15.6+ / Tumbleweed, and
-  RHEL/Rocky/AlmaLinux 10 with EPEL 10): download the native package for your distribution from the
-  [latest release](https://github.com/riverai-org/river-pilot/releases/latest)
-  (**`River-Pilot-linux-x86_64.deb`** / **`River-Pilot-linux-aarch64.deb`** for
-  Debian/Ubuntu, or **`River-Pilot-linux-x86_64.rpm`** /
-  **`River-Pilot-linux-aarch64.rpm`** for Fedora/openSUSE/RHEL/Rocky/AlmaLinux 10):
+```sh
+# macOS, a Linux desktop, or a Linux server without one (installs the daemon)
+curl -fsSL https://raw.githubusercontent.com/riverai-org/river-pilot/main/install.sh | sh
+```
 
-  ```sh
-  # Debian / Ubuntu (replace x86_64 with aarch64 on ARM64)
-  sudo apt install ./River-Pilot-linux-x86_64.deb
+```powershell
+irm https://raw.githubusercontent.com/riverai-org/river-pilot/main/install.ps1 | iex
+```
 
-  # Fedora / RHEL 10 / Rocky 10 / AlmaLinux 10 (with EPEL 10)
-  sudo dnf install ./River-Pilot-linux-x86_64.rpm
-  ```
-
-  Or, for a rootless per-user self-updating install from a graphical session, run `install.sh`:
-
-  ```sh
-  sudo apt-get install -y curl jq minisign libwebkit2gtk-4.1-0 libayatana-appindicator3-1
-  curl -fsSL https://raw.githubusercontent.com/riverai-org/river-pilot/main/install.sh | sh
-  ```
-
-  On a Mac, the same command installs the app from a terminal (after
-  `brew install minisign`).
-
-Self-updating installs (macOS, Windows, and Linux `install.sh`) update themselves
-directly over HTTPS from GitHub releases (no GitHub CLI required); `.deb` and
-`.rpm` installs are upgraded through your system package manager. See
-[Updates](docs/updates.md).
-
-### Linux daemon
-
-On a Linux x86_64 or aarch64 server or cloud VM without a desktop session,
-the same `install.sh` command installs `river-pilot-daemon` as a systemd user
-service. From your computer, add any Linux x86_64 or aarch64 machine you
-reach over SSH in **Settings → Hosts**: River Pilot checks it and
-offers to install or update its daemon there. `river-pilot daemon install <host>`
+**Servers.** From your computer, add any Linux x86_64 or aarch64 machine you
+reach over SSH in **Settings → Hosts**: River Pilot checks it and offers to
+install or update `river-pilot-daemon` there. `river-pilot daemon install <host>`
 does the same from a terminal. See [Hosts](docs/hosts.md).
 
-### Phone
+**Phone.** Open the APK on your Android phone and allow the install when
+Android asks, then
+[pair the phone with your computer](docs/use-river-pilot-from-your-phone.md).
 
-Android: the APK from the
-[`river-pilot-android/latest`](https://github.com/riverai-org/river-pilot/releases/tag/river-pilot-android/latest)
-release. iPhone: releases go out through TestFlight, or build it yourself with
-Xcode ([apps/ios](apps/ios/README.md)). Then pair the phone with your computer:
-[Use River Pilot from your phone](docs/use-river-pilot-from-your-phone.md).
-
-### From source
-
-The desktop app, the daemon and the phone apps all build from this
-repository; [Building River Pilot](docs/building.md) lists each platform's
-prerequisites.
+**From source.** The desktop app, the daemon and the phone apps all build from
+this repository: see [Building River Pilot](docs/building.md).
 
 ## First run
 

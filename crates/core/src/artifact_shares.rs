@@ -1372,22 +1372,41 @@ fn monotonic_now_ms_at_least(floor_ms: i64) -> i64 {
 
 /// Whether a thread's flag set blocks artifact sharing.
 pub fn is_flags_blocked_for_sharing(flags: &BTreeSet<String>) -> bool {
+    is_flags_blocked_for_sharing_for_host(None, flags)
+}
+
+pub(crate) fn is_flags_blocked_for_sharing_for_host(
+    host: Option<&str>,
+    flags: &BTreeSet<String>,
+) -> bool {
     if flags.is_empty() {
         return false;
     }
+    let restricted = || match host {
+        Some(h) => crate::modules::allow_restricted_flags_for_host(h, flags).is_err(),
+        None => crate::modules::allow_restricted_flags(flags).is_err(),
+    };
+    let unrecognized = || match host {
+        Some(h) => crate::modules::require_recognized_flags_for_host(h, flags).is_err(),
+        None => crate::modules::require_recognized_flags(flags).is_err(),
+    };
     flags.contains("private")
         || crate::team_sharing::is_local_only_flags(flags)
-        || crate::modules::allow_restricted_flags(flags).is_err()
-        || crate::modules::require_recognized_flags(flags).is_err()
+        || restricted()
+        || unrecognized()
 }
 
 /// Whether `thread` is deleted, isolated, private, or carries
 /// restricted/unrecognized flags and therefore must never have artifacts shared
 /// externally.
 pub fn is_thread_blocked_for_sharing(thread: &Thread) -> bool {
+    is_thread_blocked_for_sharing_on_host(&thread.host, thread)
+}
+
+pub(crate) fn is_thread_blocked_for_sharing_on_host(host: &str, thread: &Thread) -> bool {
     thread.deleted
-        || crate::modules::is_thread_isolated(thread)
-        || is_flags_blocked_for_sharing(&thread.flags)
+        || crate::modules::is_thread_isolated_for_host(host, thread)
+        || is_flags_blocked_for_sharing_for_host(Some(host), &thread.flags)
 }
 
 /// Returns whether any share provider is registered via extension modules
@@ -1682,8 +1701,10 @@ fn collect_withheld_for_sharing(
     let mut withheld_ids = HashSet::new();
     for (tid, _host, flags) in reader.flagged_threads()? {
         let thread = reader.find_thread(&tid)?;
-        let blocked = thread.as_ref().is_some_and(is_thread_blocked_for_sharing)
-            || is_flags_blocked_for_sharing(&flags);
+        let blocked = thread
+            .as_ref()
+            .is_some_and(|t| is_thread_blocked_for_sharing_on_host(host, t))
+            || is_flags_blocked_for_sharing_for_host(Some(host), &flags);
         if blocked {
             withheld_ids.insert(tid);
         }

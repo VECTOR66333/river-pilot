@@ -660,6 +660,35 @@ describe('Split view', () => {
     assert.equal(await $('.thread-row.split-pair').isExisting(), false);
   });
 
+  it('drags a split pill out of a folded warp without unfolding it', async () => {
+    const left = await create('Left outside');
+    const right = await create('Right in warp');
+    const sibling = await create('Stays folded');
+    const destination = await create('Drop here');
+    const group = await invoke('act', {
+      action: { action: 'create_warp', name: 'Folded source', threads: [right, sibling] },
+    });
+    const warp = `.warp[data-warp="${group.id}"]`;
+    await $(`${warp} [data-thread="${right}"]`).waitForExist();
+    await $(`.thread-row[data-thread="${left}"] .thread-select`).click();
+    const split = await dragOnto(right, left, 'middle');
+    await release(split);
+    await $('.sidebar-preview').waitForExist({ reverse: true });
+    await expectSplit(left, right, right);
+    await $(`${warp} .warp-toggle`).click();
+    await $(`${warp}[data-collapsed="true"]`).waitForExist();
+    const out = await dragOnto(right, destination, 'top', true);
+    await $('.sidebar-preview').waitForExist();
+    await release(out);
+    await $('.sidebar-preview').waitForExist({ reverse: true });
+    await browser.waitUntil(async () => {
+      const { threads } = await invoke('snapshot');
+      const index = threads.findIndex((t) => t.id === right);
+      return index >= 0 && !threads[index].warp && threads[index + 1]?.id === destination;
+    });
+    assert.equal(await $(`${warp}[data-collapsed="true"]`).isExisting(), true);
+  });
+
   it('keeps an unused new thread while its pill is dragged out, and discards it once left', async () => {
     const fresh = randomUUID();
     await invoke('workflow', {

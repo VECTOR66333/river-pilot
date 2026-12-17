@@ -1,0 +1,94 @@
+name: River Pilot CDN pointer reconcile
+
+# Keeps the signed static HTTPS CDN channel pointers ({prefix}/release.json and
+# {prefix}/main.json plus .minisig) synchronized with GitHub Releases using the
+# Rust `river-pilot-installer cdn-pointer reconcile` subcommand (sharing one
+# pointer schema and verifier with the client).
+#
+# Invariants:
+# - Only runs on the canonical repository when the CDN repository variables are
+#   configured; forks and unconfigured runs skip the job cleanly.
+# - Only signs what GitHub already names (`river-pilot/latest` and
+#   `river-pilot/main`), after verifying that release's `SHA256SUMS` +
+#   `SHA256SUMS.sig` and `latest.json` against committed `updater.pub`.
+# - Refreshes daily (`expires_at` = 24h, re-signs only on divergence or < 6h
+#   remaining), so quiet periods do not touch the signing key every 30 minutes.
+# - Withdraws the CDN pointer + `.minisig` conditionally via ifGenerationMatch
+#   on any verification, signing, or upload doubt so clients fall back to GitHub
+#   Releases instead of following a stale build.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_run:
+    workflows: [River Pilot]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Action pins are full-length commit SHAs.
+jobs:
+  reconcile:
+    name: Reconcile signed CDN pointers
+    if: >-
+      github.repository == 'riverai-org/river-pilot'
+      && vars.RIVER_PILOT_UPDATER_CDN_BUCKET != ''
+      && vars.RIVER_PILOT_UPDATER_CDN_WIF_PROVIDER != ''
+      && vars.RIVER_PILOT_UPDATER_CDN_SERVICE_ACCOUNT != ''
+      && (github.event_name != 'workflow_run'
+          || (github.event.workflow_run.head_repository.full_name == github.repository
+              && (github.event.workflow_run.event == 'push'
+                  || github.event.workflow_run.event == 'workflow_dispatch')))
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: river-pilot-cdn-reconcile
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+
+      - name: Restore the Cargo cache (read-only)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
+        with:
+          prefix-key: river-pilot-linux
+          shared-key: linux
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
+          save-if: false
+
+      - name: Authenticate to Google Cloud
+        id: gcp_auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.RIVER_PILOT_UPDATER_CDN_WIF_PROVIDER }}
+          service_account: ${{ vars.RIVER_PILOT_UPDATER_CDN_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Reconcile release and main CDN pointers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GCS_ACCESS_TOKEN: ${{ steps.gcp_auth.outputs.access_token }}
+          RIVER_PILOT_UPDATER_CDN_BUCKET: ${{ vars.RIVER_PILOT_UPDATER_CDN_BUCKET }}
+          RIVER_PILOT_UPDATER_CDN_PREFIX: ${{ vars.RIVER_PILOT_UPDATER_CDN_PREFIX || 'river-pilot' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: >-
+          cargo run --locked -p river-pilot-installer --
+          cdn-pointer reconcile --channel release --channel main

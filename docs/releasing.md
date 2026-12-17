@@ -192,6 +192,51 @@ value.
 | Name | Default | What |
 | --- | --- | --- |
 | `RIVER_PILOT_PROVIDER_SIGNIN` | empty: no vendor sign-in | The sign-in to a vendor's own account the build offers beside API keys: `openai` (ChatGPT sign-in, `crates/core/src/chatgpt.rs`, and its preset, tool and desktop commands). A build without it contains no code that offers it, and leaves it out of the default providers and Settings. The release workflow passes the repository variable of this name when set; unset, released builds omit vendor sign-in. CI runs the tests with and without it. |
+| `RIVER_PILOT_UPDATER_CDN_URL` | empty: GitHub Releases only | Optional `https://` static CDN pointer base URL (for example `https://updates.example.com/river-pilot`). Read directly from the exported build environment via `option_env!` (not `.env.local`). Unset on forks and default builds, keeping updater checks on GitHub Releases directly. When set, clients verify `{base}/{channel}.json` + `.minisig` against pinned `updater.pub` (+ `ROTATION_PUBLIC_KEYS` on the default flavor) before parsing JSON, cross-check GitHub on build changes, and fall back to GitHub on any error. |
+| `RIVER_PILOT_HOSTED_IROH_RELAYS`, `RIVER_PILOT_HOSTED_IROH_LOOKUP` | empty: public Iroh defaults | Optional build-time self-hosted multi-region Iroh relay URLs (comma-separated `https://`) and pkarr lookup URL (`https://<host>/pkarr`), read directly from the exported build environment via `option_env!` (not `.env.local`). Strictly opt-in via `RIVER_PILOT_IROH_RELAYS=hosted`; unset or unrequested, endpoints stay on `Relays::Public` + `Lookup::Public`. |
+
+### Signed CDN channel pointers, key custody, and rotation
+
+Publishing signed CDN pointers is strictly optional and gated on repository
+variables (`RIVER_PILOT_UPDATER_CDN_BUCKET`, `RIVER_PILOT_UPDATER_CDN_WIF_PROVIDER`,
+`RIVER_PILOT_UPDATER_CDN_SERVICE_ACCOUNT`, and optional
+`RIVER_PILOT_UPDATER_CDN_PREFIX` defaulting to `river-pilot`). When those
+variables are unset (including on forks), both `river-pilot.yml` and
+`river-pilot-cdn-reconcile.yml` skip every CDN step cleanly and GitHub Releases
+remain unchanged.
+
+- **Key custody:** Signed CDN pointers reuse `TAURI_SIGNING_PRIVATE_KEY` (and
+  optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), stored online only in the
+  protected `release` GitHub Environment, with an offline break-glass copy of
+  the private key and passphrase in the maintainer vault.
+- **Rotation (`ROTATION_PUBLIC_KEYS` — expand -> bridge -> swap -> contract):**
+  `ROTATION_PUBLIC_KEYS` in `crates/installer/src/cdn_pointer.rs` is checked by
+  **both** release archive verification (`release::verify`) and signed CDN
+  pointer verification on the default flavor so existing installs and rollback
+  archives keep verifying seamlessly across key swaps:
+  1. Add the new base64-encoded public key to `ROTATION_PUBLIC_KEYS` and ship a
+     dual-key bridge release signed with the old key.
+  2. Once supported installations have rolled onto the bridge release, swap
+     `TAURI_SIGNING_PRIVATE_KEY` in the `release` environment, promote the new
+     public key into `crates/installer/src/updater.pub` (and update the
+     embedded public keys in `install.sh` and `install.ps1` so `release.sh`
+     pin checks match), and keep the old key in `ROTATION_PUBLIC_KEYS` during
+     the rollback window.
+  3. Remove the retired key from `ROTATION_PUBLIC_KEYS` once the rollback
+     window closes.
+- **Reconciliation and withdraw-on-doubt:** `river-pilot-installer cdn-pointer reconcile`
+  (run both after `scripts/release.sh publish` and every 30 minutes / after
+  completed `River Pilot` runs via `river-pilot-cdn-reconcile.yml`) shares
+  `CdnPointerBody` and minisign verification directly with the client in
+  `crates/installer`. It only signs the build that GitHub
+  `river-pilot/{latest,main}` already names, after verifying its `SHA256SUMS` +
+  `SHA256SUMS.sig` and `latest.json` against `updater.pub`. It sets a 24-hour
+  `expires_at` and skips signing when GCS already matches GitHub with at least
+  6 hours remaining (refreshing daily during quiet periods). If GitHub and GCS
+  disagree and verification or signing fails, it withdraws both
+  `{prefix}/{channel}.json` and `.minisig` from GCS conditionally via
+  `ifGenerationMatch` so clients fall back to GitHub immediately rather than
+  following a stale pointer.
 
 Cargo rebuilds when one of these environment variables or an existing `.env`
 file changes. After creating a `.env` or `.env.local` that was not there

@@ -8,11 +8,11 @@ that can't read it. You don't need a River Pilot account.
 
 ## 0. Install the app
 
-- **Android:** on the phone, open the
-  [`river-pilot-android/latest`](https://github.com/riverai-org/river-pilot/releases/tag/river-pilot-android/latest)
-  release and download `river-pilot-android.apk`, then allow your browser to
-  install apps when Android asks. A later release installs over it the same
-  way; the app does not update itself.
+- **Android:** on the phone, download
+  [`river-pilot-android.apk`](https://github.com/riverai-org/river-pilot/releases/download/river-pilot-android/latest/river-pilot-android.apk),
+  open it, and allow your browser to install apps when Android asks. The app
+  then checks for new releases and offers each one as an update
+  (**Settings → Updates**).
 - **iPhone:** releases go out through TestFlight. To build and install it
   yourself with Xcode, see [apps/ios/README.md](../apps/ios/README.md).
 

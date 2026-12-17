@@ -45,13 +45,12 @@ Each link is an `ssh -T vm-ada` running that host's `river-pilot-daemon link`
 the window, so it is up whether or not the app is. Links are
 symmetric: both daemons call each other, each keeps a replica of the
 other's threads in its own store, and each catches up when the link
-returns. The daemon that dialed the link keeps each thread's row, its
-queue and the items that ask or alert you, and reads the transcript from
-the owner a page at a time; the owner's events stream back to the window.
-Sends and edits are forwarded to the owner. `RIVER_PILOT_LEGACY_REPLICA_FETCH=1`
-in a daemon's environment makes it copy transcripts into its own store
-instead, as a daemon the peer dialed, a shared daemon's link and a peer
-from before log tailing still do. A Chief of Staff on a server can spawn,
+returns. Of a peer's thread a daemon keeps the row, its queue and the
+items that ask or alert you, and reads the transcript from the owner a
+page at a time; the owner's events stream back to the window. Sends and
+edits are forwarded to the owner. `RIVER_PILOT_LEGACY_REPLICA_FETCH=1` in a
+daemon's environment makes it copy transcripts into its own store
+instead. A Chief of Staff on a server can spawn,
 message, watch, and wait on threads on the laptop the same way, through
 the `host` argument of `warp spawn` and plain thread ids, and answer their
 questions with `answer_question`: the owner records the answer as that

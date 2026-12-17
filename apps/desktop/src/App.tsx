@@ -1,7 +1,10 @@
 import {
+  Activity,
   type CSSProperties,
   Fragment,
+  memo,
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -532,7 +535,7 @@ const UNCONFIRMED_MS = 30_000;
 function rowAnchor(threadId: string): HTMLElement | null {
   return (
     [...document.querySelectorAll<HTMLElement>('.thread-row[data-thread]')].find(
-      (row) => row.dataset.thread === threadId,
+      (row) => row.dataset.thread === threadId && row.getClientRects().length > 0,
     ) ?? document.querySelector<HTMLElement>('.status-bar')
   );
 }
@@ -572,8 +575,8 @@ const BOOTSTRAP_RETRY_MS = 1_000;
 const CHIEF_HINT_KEY = 'river-pilot-chief-hint';
 
 const SIDEBAR_MIN = 200;
-const SIDEBAR_COLLAPSE_DISTANCE = 48;
-const WORKSPACE_MIN = 64;
+const WORKSPACE_MIN = 240;
+const PANE_COLLAPSE_DISTANCE = 100;
 
 export function App() {
   useDraftPresence();
@@ -892,7 +895,7 @@ export function App() {
   const [fullScreen, setFullScreen] = useState<FullScreen>('none');
   const [widths, setWidths] = useState({
     left: Math.max(SIDEBAR_MIN, Number(localStorage.getItem('river-pilot-left')) || 260),
-    right: Number(localStorage.getItem('river-pilot-right')) || 420,
+    right: Math.max(WORKSPACE_MIN, Number(localStorage.getItem('river-pilot-right')) || 420),
   });
   const [leftPane, setLeftPane] = useState(
     () => localStorage.getItem('river-pilot-pane-left') !== 'hidden',
@@ -2273,9 +2276,12 @@ export function App() {
     .filter(Boolean)
     .join(' ');
   const [leaves] = useState(createLeaves);
-  const untitledThread = useEffectEvent(
-    (id: string) => !!state.threads.find((entry) => entry.id === id)?.untitled,
-  );
+  // The hub can list a peer thread as closable because it no longer copies its messages.
+  const mayBeUnused = (thread: Thread) => isLocal(thread) || transcripts.knownEmpty(thread.id);
+  const canDiscard = useEffectEvent((id: string) => {
+    const thread = state.threads.find((entry) => entry.id === id);
+    return !!thread?.untitled && mayBeUnused(thread);
+  });
   const weighLeaves = useEffectEvent(
     (read: number, closableIds: readonly string[], hubDiscards: boolean) => {
       const hub = capabilities.current;
@@ -2291,8 +2297,9 @@ export function App() {
       for (const id of leaves.weigh(read, discards)) closeThread(id, true);
     },
   );
-  useEffect(() => {
-    const read = leaves.show(shownKey ? shownKey.split(' ') : [], untitledThread);
+  useLayoutEffect(() => {
+    // Check the page as it leaves, before unsubscribe marks it for a refresh.
+    const read = leaves.show(shownKey ? shownKey.split(' ') : [], canDiscard);
     if (!read) return;
     // A failed read leaves them waiting for the read after the next change.
     // `discards` is false while a host this daemon has linked with may run an
@@ -3110,6 +3117,7 @@ export function App() {
     if (
       !source ||
       !closableNow.current.has(thread) ||
+      !mayBeUnused(source) ||
       cachedComposerDraft(thread)?.attachments.length
     ) {
       setCreating({ host });
@@ -3261,6 +3269,7 @@ export function App() {
       }
     };
     const applyRows = (batch: Batch) => {
+      const previous = rowsStore.get();
       const changes = rowsStore.apply(batch);
       transcripts.applyRows(changes);
       for (const thread of changes.threads) confirm(thread);
@@ -3273,7 +3282,15 @@ export function App() {
       const rows = rowsStore.get();
       if (changes.items.length)
         setResolvedControls((current) => updateResolvedControls(current, changes.items));
-      showRows(rows, changes.items);
+      // Events and turn history have their own subscribers. Don't re-merge
+      // linked threads or invalidate the whole window for those batches.
+      if (
+        rows.threads !== previous.threads ||
+        rows.items !== previous.items ||
+        rows.queued !== previous.queued ||
+        rows.inbox !== previous.inbox
+      )
+        showRows(rows, changes.items);
       if (changes.touched.has('warps')) setWarps(warpsOf(rows));
       if (changes.events.some(({ body }) => body.kind === 'usage' && body.estimated === false))
         setWelcome((value) => (value ? { ...value, dismissed: true } : value));
@@ -4505,8 +4522,10 @@ export function App() {
     event.preventDefault();
     endResize.current?.();
     const handle = event.currentTarget;
+    const handleBefore = handle.getBoundingClientRect().left;
+    settleLayoutMotion();
     const pointer = event.pointerId;
-    const start = event.clientX;
+    const start = event.clientX + (handle.getBoundingClientRect().left - handleBefore);
     handle.setPointerCapture(pointer);
     const app = handle.parentElement!;
     const own = app.querySelector(side === 'left' ? '.sidebar' : '.document-pane')!;
@@ -4531,10 +4550,10 @@ export function App() {
     const drag = (e: PointerEvent) => {
       if (e.pointerId !== pointer) return;
       const requested = width + (e.clientX - start) * direction;
-      if (side === 'left' && requested <= SIDEBAR_MIN - SIDEBAR_COLLAPSE_DISTANCE) {
-        next.left = SIDEBAR_MIN;
+      if (requested <= minimum - PANE_COLLAPSE_DISTANCE) {
+        next = { ...next, [side]: minimum };
         stop();
-        togglePane('left');
+        moving(() => togglePane(side));
         return;
       }
       const value = Math.max(minimum, Math.min(maximum, requested));
@@ -4860,38 +4879,24 @@ export function App() {
       from,
     );
   }
+  // A row reads these only from event handlers. Keep the latest committed
+  // closures without making every navigation invalidate all sibling rows.
+  const handlers = {
+    beginSort,
+    swallowSortedClick,
+    openFromSidebar,
+    openThreadMenu,
+    setRenaming,
+    closeThread,
+    place,
+    fail,
+  };
+  const rowHandlers = useRef(handlers);
+  useLayoutEffect(() => {
+    rowHandlers.current = handlers;
+  });
   function threadActions(t: Thread) {
-    const closes = offersClose(t, closable);
-    return (
-      <div className="thread-actions">
-        {movable(t) &&
-          PLACEMENTS.filter((entry) => entry.placement !== t.placement).map((entry) => (
-            <button
-              key={entry.placement}
-              aria-label={`${entry.placement === 'retired' && closes ? 'Close' : entry.verb} ${t.title}`}
-              title={
-                entry.placement === 'retired' && closes
-                  ? 'Close unused thread without saving it'
-                  : t.parent
-                    ? `${entry.verb}, as a thread independent of its parent`
-                    : entry.verb
-              }
-              onClick={(event) => {
-                if (entry.placement === 'retired' && closes) closeThread(t.id);
-                else void place(t, entry.placement, event.currentTarget).catch(fail);
-              }}
-            >
-              <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
-                {entry.placement === 'retired' && closes ? (
-                  <path d="m3 3 8 8M11 3l-8 8" stroke="currentColor" />
-                ) : (
-                  entry.icon
-                )}
-              </svg>
-            </button>
-          ))}
-      </div>
-    );
+    return <ThreadActions t={t} closes={offersClose(t, closable)} handlers={rowHandlers} />;
   }
   function renameField(t: Thread) {
     if (renaming?.id !== t.id) return undefined;
@@ -4973,7 +4978,16 @@ export function App() {
                 {arranged.folded ? `${arranged.quiet} idle` : 'Hide idle'}
               </button>
             );
-          const rows = (arranged?.shown ?? segment.branches).map((branch) => {
+          const branches = arranged?.shown ?? segment.branches;
+          const warp = compact ? undefined : segment.warp;
+          const populated = branches.length > 0;
+          const collapsed = !!warp && populated && collapsedWarps.has(warp.id);
+          // Pulling a split pill out needs its original family for the drag
+          // preview, even when the other pill hosted the pair in another warp.
+          const lifting =
+            draggedOut && branches.some((branch) => branchContains(branch, draggedOut));
+          const folded = collapsed && !lifting;
+          const rows = branches.map((branch) => {
             return (
               <ThreadFamily
                 key={branch.thread.id}
@@ -4997,189 +5011,59 @@ export function App() {
                     return pairRow(pairShown, compact);
                   }
                   const rowWarp = compact ? warps.find((warp) => warp.id === t.warp) : undefined;
-                  const summary = [
-                    counts.working ? `${counts.working} working` : '',
-                    counts.ready ? `${counts.ready} awaiting review` : '',
-                    counts.blocked ? `${counts.blocked} needs attention` : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ');
-                  const requests = outstandingByCaller.get(t.id) ?? EMPTY_REQUESTS;
-                  const waitLabel = threadWaitLabel(requests, titles);
-                  const inboxPending = state.inboxPending?.[t.id] ?? 0;
-                  const status = t.sleep
-                    ? sleepLabel(t.sleep)
-                    : t.delegation === 'finished'
-                      ? 'Finished'
-                      : t.status === 'delegating' && requests.length
-                        ? [waitLabel, summary].filter(Boolean).join(' · ')
-                        : (t.status === 'idle' || t.status === 'delegating') && summary
-                          ? summary
-                          : t.delegation === 'result_ready' &&
-                              !t.acknowledged &&
-                              t.status === 'idle'
-                            ? 'Awaiting parent review'
-                            : t.status === 'running'
-                              ? workingLabel(t)
-                              : t.status === 'delegating'
-                                ? waitLabel
-                                : t.status === 'idle' && t.queuePaused && inboxPending
-                                  ? `paused · ${inboxPending} waiting`
-                                  : t.status;
-                  const edits = state.activity[t.id];
-                  const needs = threadBadgeNeeds.get(t.id) ?? 0;
-                  const rowSelected = selected === t.id && !activity;
-                  const needsLabel =
-                    needs > 0
-                      ? `${needs} ${needs === 1 ? 'needs' : 'need'} you · ${rowSelected ? 'Open Needs you' : 'Open thread'}`
-                      : undefined;
-                  const indicator = {
-                    status: t.status,
-                    working: workingLabel(t),
-                    waitingOn: requests.length ? waitLabel : undefined,
-                    alerts: state.alerts[t.id] ?? 0,
-                    unread: shownUnread(t, viewedId, markedUnread),
-                    draft: hasComposerDraft(t) ? 'draft' : '',
-                    sleep: t.sleep,
-                    persistent: t.persistent,
-                    nudge: t.nudge,
-                    queuePaused: t.queuePaused,
-                    parent: t.parent
-                      ? (titles[t.parent] ?? 'Unavailable thread')
-                      : t.role?.kind === 'reviewer'
-                        ? titles[t.role.author]
-                        : undefined,
-                    delegation: t.delegation,
-                    acknowledged: t.acknowledged,
-                    delegatedStatus: counts.blocked
-                      ? 'blocked'
-                      : counts.working
-                        ? 'working'
-                        : counts.ready
-                          ? 'ready'
-                          : undefined,
-                  } satisfies Parameters<typeof threadIndicatorState>[0];
-                  const RowControl = renaming?.id === t.id ? 'div' : 'button';
+                  const requests = outstandingByCaller.get(t.id);
                   return (
-                    <div
-                      key={t.id}
-                      data-thread={t.id}
-                      data-status={t.status}
-                      data-unread={shownUnread(t, viewedId, markedUnread) || undefined}
-                      data-retired={t.placement === 'retired' || undefined}
-                      data-confirming={confirmingMove?.thread.id === t.id || undefined}
-                      data-unconfirmed={unconfirmed.has(t.id) || undefined}
-                      data-quiet={
-                        (sorting && attention(t, context) === Attention.Quiet) || undefined
-                      }
-                      className={`thread-row ${compact ? 'compact' : ''} ${selected === t.id && !activity ? 'selected' : ''} ${t.movedTo ? 'moved' : ''}`}
-                      style={threadStyleProperties(t, rowWarp)}
-                      onPointerDown={depth ? undefined : (e) => beginSort(e, t)}
-                      onClickCapture={swallowSortedClick}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        openThreadMenu(t.id, e.clientX, e.clientY, e.currentTarget);
-                      }}
-                      onDoubleClick={(e) => {
-                        // On the title, not on the row's buttons, which have their own clicks.
-                        if (!(e.target as Element).closest('.thread-select')) return;
-                        setRenaming({ id: t.id, value: t.title });
-                      }}
-                    >
-                      <RowControl
-                        className="thread-select"
-                        aria-describedby={`thread-tooltip-${t.id}`}
-                        onClick={renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)}
-                        aria-current={selected === t.id ? 'page' : undefined}
-                      >
-                        {!compact && (
-                          <ThreadIndicator {...indicator} host={t.host} nativeTooltip={false} />
-                        )}
-                        <ThreadLabel
-                          thread={t}
-                          warp={rowWarp}
-                          pendingFlags={pendingFlags.get(t.id)}
-                        >
-                          {renameField(t)}
-                        </ThreadLabel>
-                      </RowControl>
-                      <ThreadTooltip
-                        thread={t}
-                        warp={rowWarp}
-                        pendingFlags={pendingFlags.get(t.id)}
-                        indicator={!compact ? threadIndicatorState(indicator).label : undefined}
-                        status={[status, !['idle', 'delegating'].includes(t.status) && summary]
-                          .filter(Boolean)
-                          .join(' · ')}
-                        edits={edits}
-                        details={
-                          unconfirmed.has(t.id)
-                            ? [
-                                unanswered.has(t.id) || lostCreates.has(t.id)
-                                  ? `Not confirmed yet: ${hostName(t)} has not answered`
-                                  : `Not confirmed yet: ${hostName(t)} accepted it; waiting for its updated row`,
-                              ]
+                    <SidebarThread
+                      t={t}
+                      rowWarp={rowWarp}
+                      compact={compact}
+                      nested={depth > 0}
+                      working={counts.working}
+                      ready={counts.ready}
+                      blocked={counts.blocked}
+                      waitingOn={requests?.length ? threadWaitLabel(requests, titles) : undefined}
+                      inboxPending={state.inboxPending?.[t.id] ?? 0}
+                      alerts={state.alerts[t.id] ?? 0}
+                      unread={shownUnread(t, viewedId, markedUnread)}
+                      draft={hasComposerDraft(t)}
+                      parent={
+                        t.parent
+                          ? (titles[t.parent] ?? 'Unavailable thread')
+                          : t.role?.kind === 'reviewer'
+                            ? titles[t.role.author]
                             : undefined
-                        }
-                      />
-                      {unconfirmed.has(t.id) ? (
-                        <span className="thread-meta thread-pending">Pending</span>
-                      ) : (
-                        !compact && (
-                          <ThreadMeta
-                            thread={t}
-                            onClick={
-                              renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)
-                            }
-                          />
-                        )
-                      )}
-                      {needs > 0 && (
-                        <button
-                          className="thread-needs-human"
-                          title={needsLabel}
-                          aria-label={needsLabel}
-                          onClick={() => {
-                            if (rowSelected) {
-                              window.dispatchEvent(
-                                new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }),
-                              );
-                            } else {
-                              openFromSidebar(t.id);
-                            }
-                          }}
-                        >
-                          {needs}
-                        </button>
-                      )}
-                      <ThreadPullRequests threadId={t.id} />
-                      <ThreadSimulators threadId={t.id} />
-                      <span
-                        className="thread-host"
-                        aria-describedby={`thread-tooltip-${t.id}`}
-                        onClick={renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)}
-                      >
-                        <HostGlyph thread={t} />
-                      </span>
-                      {threadActions(t)}
-                    </div>
+                      }
+                      edits={state.activity[t.id]}
+                      needs={threadBadgeNeeds.get(t.id) ?? 0}
+                      current={selected === t.id}
+                      rowSelected={selected === t.id && !activity}
+                      pendingFlags={pendingFlags.get(t.id)}
+                      confirming={confirmingMove?.thread.id === t.id}
+                      pending={
+                        unconfirmed.has(t.id)
+                          ? `${hostName(t)} ${unanswered.has(t.id) || lostCreates.has(t.id) ? 'has not answered' : 'accepted it; waiting for its updated row'}`
+                          : undefined
+                      }
+                      quiet={sorting && attention(t, context) === Attention.Quiet}
+                      rename={searching ? undefined : renameField(t)}
+                      closes={offersClose(t, closable)}
+                      handlers={rowHandlers}
+                    />
                   );
                 }}
               />
             );
           });
-          const warp = compact ? undefined : segment.warp;
-          const populated = rows.length > 0;
-          const collapsed = !!warp && populated && collapsedWarps.has(warp.id);
-          const warpNeeds = collapsed
-            ? branchNeeds(arranged?.shown ?? segment.branches, threadBadgeNeeds, selected)
-            : 0;
+          const warpNeeds = collapsed ? branchNeeds(branches, threadBadgeNeeds, selected) : 0;
           return warp ? (
             <section
               key={warp.id}
               className="warp"
               data-warp={warp.id}
               data-collapsed={collapsed}
+              data-folded-roots={
+                folded ? JSON.stringify(branches.map(({ thread }) => thread.id)) : undefined
+              }
               onClickCapture={swallowSortedClick}
               aria-label={`Warp ${warp.name}`}
               style={warpStyleProperties(warp)}
@@ -5204,7 +5088,9 @@ export function App() {
                 openMenu={(x, y) => setMenu({ id: warp.id, x, y, warp: true })}
                 fail={fail}
               />
-              {rows}
+              {/* Disconnect effects and defer folded rendering, but keep the DOM
+                  warm: rebuilding hundreds of rows on expansion stalls WebKit. */}
+              <Activity mode={folded ? 'hidden' : 'visible'}>{rows}</Activity>
               {!collapsed && fold}
             </section>
           ) : (
@@ -5460,7 +5346,7 @@ export function App() {
           )}
         </div>
       </header>
-      <aside className="sidebar">
+      <aside className="sidebar" data-empty-setup={setupHidesList ? setupStep : undefined}>
         <RenderFailure part="thread list">
           {warpFilter && (
             <div className="sidebar-warp-filter" data-warp-filter={warpFilter}>
@@ -5606,7 +5492,7 @@ export function App() {
               shortcut={label(config, 'open_search')}
             />
           </div>
-          {searching ? (
+          {searching && (
             <SearchPane
               ref={searchPane}
               query={query}
@@ -5630,7 +5516,9 @@ export function App() {
                 navigate({ ...savedThreadLocation(threadId), item: itemId });
               }}
             />
-          ) : (
+          )}
+          {/* Keep the rows for clear-search, but stop hidden subscriptions and polling. */}
+          <Activity mode={searching ? 'hidden' : 'visible'}>
             <SidebarPullRequests fail={fail}>
               <SidebarSimulators
                 agentActivity={agentSimulatorCalls}
@@ -5694,7 +5582,7 @@ export function App() {
                 </SidebarTooltips>
               </SidebarSimulators>
             </SidebarPullRequests>
-          )}
+          </Activity>
         </RenderFailure>
       </aside>
       <div
@@ -5751,7 +5639,6 @@ export function App() {
               key={launched?.root}
               current={config.defaultWorkspace}
               suggested={launched?.root ?? ''}
-              alone={!hasReachableThreads}
               next={() => setSetupStep('appearance')}
             />
           ) : !initialized ? null : destination ? (
@@ -5870,11 +5757,7 @@ export function App() {
               </ThreadTitles.Provider>
             </OpenThread.Provider>
           ) : welcome && !welcome.dismissed && setupStep === 'folder' ? (
-            <FirstRun
-              current={config.defaultWorkspace}
-              alone={!hasReachableThreads}
-              next={() => setSetupStep('appearance')}
-            />
+            <FirstRun current={config.defaultWorkspace} next={() => setSetupStep('appearance')} />
           ) : welcome && !welcome.dismissed && setupStep === 'appearance' ? (
             <SetupAppearance
               back={() => setSetupStep('folder')}
@@ -6352,6 +6235,239 @@ export function App() {
     </KeyConfig>
   );
 }
+
+interface SidebarHandlers {
+  beginSort(event: React.PointerEvent<HTMLDivElement>, thread: Thread): void;
+  swallowSortedClick(event: React.MouseEvent): void;
+  openFromSidebar(id: string): void;
+  openThreadMenu(id: string, x: number, y: number, row: Element): void;
+  setRenaming(value: { id: string; value: string }): void;
+  closeThread(id: string): void;
+  place(thread: Thread, placement: Thread['placement'], from: Element): Promise<unknown>;
+  fail(error: unknown): void;
+}
+
+interface ThreadActionProps {
+  t: Thread;
+  closes: boolean;
+  handlers: RefObject<SidebarHandlers>;
+}
+
+function ThreadActions({ t, closes, handlers }: ThreadActionProps) {
+  return (
+    <div className="thread-actions">
+      {movable(t) &&
+        PLACEMENTS.filter((entry) => entry.placement !== t.placement).map((entry) => (
+          <button
+            key={entry.placement}
+            aria-label={`${entry.placement === 'retired' && closes ? 'Close' : entry.verb} ${t.title}`}
+            title={
+              entry.placement === 'retired' && closes
+                ? 'Close unused thread without saving it'
+                : t.parent
+                  ? `${entry.verb}, as a thread independent of its parent`
+                  : entry.verb
+            }
+            onClick={(event) => {
+              const { closeThread, place, fail } = handlers.current;
+              if (entry.placement === 'retired' && closes) closeThread(t.id);
+              else void place(t, entry.placement, event.currentTarget).catch(fail);
+            }}
+          >
+            <svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+              {entry.placement === 'retired' && closes ? (
+                <path d="m3 3 8 8M11 3l-8 8" stroke="currentColor" />
+              ) : (
+                entry.icon
+              )}
+            </svg>
+          </button>
+        ))}
+    </div>
+  );
+}
+
+interface SidebarThreadProps extends ThreadActionProps {
+  rowWarp?: Warp;
+  compact: boolean;
+  nested: boolean;
+  working: number;
+  ready: number;
+  blocked: number;
+  waitingOn?: string;
+  inboxPending: number;
+  alerts: number;
+  unread: boolean;
+  draft: boolean;
+  parent?: string;
+  edits?: ThreadActivity;
+  needs: number;
+  current: boolean;
+  rowSelected: boolean;
+  pendingFlags?: ReadonlySet<string>;
+  confirming: boolean;
+  pending?: string;
+  quiet: boolean;
+  rename?: ReactNode;
+}
+
+// Pass only this row's values, not the maps and branch objects rebuilt by App.
+const SidebarThread = memo(function SidebarThread({
+  t,
+  rowWarp,
+  compact,
+  nested,
+  working,
+  ready,
+  blocked,
+  waitingOn,
+  inboxPending,
+  alerts,
+  unread,
+  draft,
+  parent,
+  edits,
+  needs,
+  current,
+  rowSelected,
+  pendingFlags,
+  confirming,
+  pending,
+  quiet,
+  rename,
+  closes,
+  handlers,
+}: SidebarThreadProps) {
+  const counts = { working, ready, blocked };
+  const summary = [
+    counts.working ? `${counts.working} working` : '',
+    counts.ready ? `${counts.ready} awaiting review` : '',
+    counts.blocked ? `${counts.blocked} needs attention` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const waitLabel = waitingOn ?? 'Waiting on threads';
+  const status = t.sleep
+    ? sleepLabel(t.sleep)
+    : t.delegation === 'finished'
+      ? 'Finished'
+      : t.status === 'delegating' && waitingOn
+        ? [waitLabel, summary].filter(Boolean).join(' · ')
+        : (t.status === 'idle' || t.status === 'delegating') && summary
+          ? summary
+          : t.delegation === 'result_ready' && !t.acknowledged && t.status === 'idle'
+            ? 'Awaiting parent review'
+            : t.status === 'running'
+              ? workingLabel(t)
+              : t.status === 'delegating'
+                ? waitLabel
+                : t.status === 'idle' && t.queuePaused && inboxPending
+                  ? `paused · ${inboxPending} waiting`
+                  : t.status;
+  const needsLabel =
+    needs > 0
+      ? `${needs} ${needs === 1 ? 'needs' : 'need'} you · ${rowSelected ? 'Open Needs you' : 'Open thread'}`
+      : undefined;
+  const indicator = {
+    status: t.status,
+    working: workingLabel(t),
+    waitingOn,
+    alerts,
+    unread,
+    draft: draft ? 'draft' : '',
+    sleep: t.sleep,
+    persistent: t.persistent,
+    nudge: t.nudge,
+    queuePaused: t.queuePaused,
+    parent,
+    delegation: t.delegation,
+    acknowledged: t.acknowledged,
+    delegatedStatus: counts.blocked
+      ? 'blocked'
+      : counts.working
+        ? 'working'
+        : counts.ready
+          ? 'ready'
+          : undefined,
+  } satisfies Parameters<typeof threadIndicatorState>[0];
+  const RowControl = rename ? 'div' : 'button';
+  const open = rename ? undefined : () => handlers.current.openFromSidebar(t.id);
+  return (
+    <div
+      key={t.id}
+      data-thread={t.id}
+      data-status={t.status}
+      data-unread={unread || undefined}
+      data-retired={t.placement === 'retired' || undefined}
+      data-confirming={confirming || undefined}
+      data-unconfirmed={pending ? true : undefined}
+      data-quiet={quiet || undefined}
+      className={`thread-row ${compact ? 'compact' : ''} ${rowSelected ? 'selected' : ''} ${t.movedTo ? 'moved' : ''}`}
+      style={threadStyleProperties(t, rowWarp)}
+      onPointerDown={nested ? undefined : (e) => handlers.current.beginSort(e, t)}
+      onClickCapture={(e) => handlers.current.swallowSortedClick(e)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        handlers.current.openThreadMenu(t.id, e.clientX, e.clientY, e.currentTarget);
+      }}
+      onDoubleClick={(e) => {
+        // On the title, not on the row's buttons, which have their own clicks.
+        if (!(e.target as Element).closest('.thread-select')) return;
+        handlers.current.setRenaming({ id: t.id, value: t.title });
+      }}
+    >
+      <RowControl
+        className="thread-select"
+        aria-describedby={`thread-tooltip-${t.id}`}
+        onClick={open}
+        aria-current={current ? 'page' : undefined}
+      >
+        {!compact && <ThreadIndicator {...indicator} host={t.host} nativeTooltip={false} />}
+        <ThreadLabel thread={t} warp={rowWarp} pendingFlags={pendingFlags}>
+          {rename}
+        </ThreadLabel>
+      </RowControl>
+      <ThreadTooltip
+        thread={t}
+        warp={rowWarp}
+        pendingFlags={pendingFlags}
+        indicator={!compact ? threadIndicatorState(indicator).label : undefined}
+        status={[status, !['idle', 'delegating'].includes(t.status) && summary]
+          .filter(Boolean)
+          .join(' · ')}
+        edits={edits}
+        details={pending ? [`Not confirmed yet: ${pending}`] : undefined}
+      />
+      {pending ? (
+        <span className="thread-meta thread-pending">Pending</span>
+      ) : (
+        !compact && <ThreadMeta thread={t} onClick={open} />
+      )}
+      {needs > 0 && (
+        <button
+          className="thread-needs-human"
+          title={needsLabel}
+          aria-label={needsLabel}
+          onClick={() => {
+            if (rowSelected) {
+              window.dispatchEvent(new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }));
+            } else {
+              handlers.current.openFromSidebar(t.id);
+            }
+          }}
+        >
+          {needs}
+        </button>
+      )}
+      <ThreadPullRequests threadId={t.id} />
+      <ThreadSimulators threadId={t.id} />
+      <span className="thread-host" aria-describedby={`thread-tooltip-${t.id}`} onClick={open}>
+        <HostGlyph thread={t} />
+      </span>
+      <ThreadActions t={t} closes={closes} handlers={handlers} />
+    </div>
+  );
+});
 
 /** A warp's header count: the rows' own shapes, each with how many threads wear it. */
 function WarpCounts({ waiting, working }: { waiting: number; working: number }) {

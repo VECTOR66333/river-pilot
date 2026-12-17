@@ -8,6 +8,7 @@ import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlacementConfirmation
+import ai.river.pilot.kit.PlacementUndo
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
@@ -329,6 +330,8 @@ fun ThreadListScreen(
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val owners = remember(hosts) { hosts.associateBy { it.id } }
     val fullRowIds = remember(hosts) { hosts.associate { h -> h.id to h.snapshot?.threads.orEmpty().mapTo(HashSet()) { it.id } } }
+    val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
+    val busy = remember(moves) { moves.filter { it.pending || it.undoing }.mapTo(HashSet()) { it.key } }
     val scope = rememberCoroutineScope()
     val counts = remember(sections) { sections.flatMap { it.rows }.groupingBy { it.overviewState }.eachCount() }
     val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
@@ -404,7 +407,10 @@ fun ThreadListScreen(
                         // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
                         // can never bypass confirmation or pin rules.
                         val hasFullRow = row.thread.id in fullRowIds[row.hostId].orEmpty()
-                        val canEditPlacement = online && hasFullRow && owner?.snapshot?.capabilities?.placementEdits == true
+                        val capabilities = owner?.snapshot?.capabilities
+                        val reversible = capabilities?.placementUndo == true
+                        val canEditPlacement = online && hasFullRow && row.key !in busy && owner?.hasCurrentSnapshot == true &&
+                            (reversible || capabilities?.placementEdits == true)
                         SectionSurface(
                             section.color, first = !project && index == 0,
                             last = index == fold.members.lastIndex && fold.quiet == 0,
@@ -416,12 +422,16 @@ fun ThreadListScreen(
                                 showHost = showHost,
                                 online = online,
                                 canEditPlacement = canEditPlacement,
+                                pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
                                 onOpen = { model.open(row.key) },
                                 onAction = { action -> scope.launch { model.store.act(row.hostId, action) } },
                                 onSetPlacement = { target ->
-                                    val confirm = placementConfirmation(row.thread, target, hosts, row.hostId)
-                                    if (confirm != null) {
-                                        confirmingMove = row.hostId to confirm
+                                    if (target != Placement.Active && reversible) {
+                                        model.store.placementUndo.place(row.key, row.thread.placement, target, model::hasUnsentWork)
+                                    } else if (target != Placement.Active) {
+                                        placementConfirmation(row.thread, target, hosts, row.hostId)?.let {
+                                            confirmingMove = row.hostId to it
+                                        }
                                     } else {
                                         scope.launch {
                                             try {
@@ -465,12 +475,14 @@ fun ThreadListScreen(
             thread = owners[hostId]?.snapshot?.threads?.firstOrNull { it.id == confirmation.thread.id } ?: confirmation.thread,
             onDismiss = { confirmingMove = null },
             onConfirm = {
+                val rootKey = ThreadKey(hostId, confirmation.thread.id)
+                if (model.store.host(hostId)?.snapshot?.capabilities?.placementUndo == true) {
+                    model.store.placementUndo.place(rootKey, confirmation.thread.placement, confirmation.target, model::hasUnsentWork)
+                    return@PlacementConfirmDialog
+                }
                 if (confirmation.target == Placement.Retired) {
-                    val rootKey = ThreadKey(hostId, confirmation.thread.id)
                     if (model.hasUnsentWork(listOf(rootKey))) {
-                        throw IllegalStateException(
-                            "This thread has an unsent message or draft. Send, copy, or clear it before retiring the thread."
-                        )
+                        throw IllegalStateException(PlacementUndo.UNSENT_WORK)
                     }
                     val descendants = confirmation.familyKeys - rootKey
                     if (descendants.isNotEmpty() && model.hasUnsentWork(descendants)) {
@@ -721,6 +733,7 @@ internal fun ThreadRowView(
     onOpen: () -> Unit,
     onAction: (Action) -> Unit,
     canEditPlacement: Boolean = false,
+    pendingApproval: Boolean = false,
     onSetPlacement: ((Placement) -> Unit)? = null,
 ) {
     val thread = row.thread
@@ -744,8 +757,8 @@ internal fun ThreadRowView(
     val readLabel = if (thread.unread) "Mark as read" else "Mark as unread"
     val changeRead = { perform(Action.SetUnread(thread.id, !thread.unread)) }
     val stop = { perform(Action.Stop(thread.id)) }
-    val moves = remember(thread, canEditPlacement, onSetPlacement != null) {
-        if (onSetPlacement == null) emptyList() else placementActions(thread, canEditPlacement)
+    val moves = remember(thread, canEditPlacement, pendingApproval, onSetPlacement != null) {
+        if (onSetPlacement == null) emptyList() else placementActions(thread, canEditPlacement, pendingApproval)
     }
     val indent = threadIndent(depth)
     val windowWidth = LocalWindowInfo.current.containerSize.width

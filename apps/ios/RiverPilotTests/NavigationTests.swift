@@ -7,6 +7,17 @@ import UIKit
 
 @MainActor
 struct NavigationTests {
+    @Test func placementShortcutYieldsToEmptyEditorsAndTheirInputViews() {
+        let field = UITextField()
+        let composer = UITextView()
+        let input = UIView()
+        composer.addSubview(input)
+        #expect(PlacementUndoShortcut.editingText(in: field))
+        #expect(PlacementUndoShortcut.editingText(in: composer))
+        #expect(PlacementUndoShortcut.editingText(in: input))
+        #expect(!PlacementUndoShortcut.editingText(in: UIButton()))
+    }
+
     /// The app draws its own tab bar, so the system's stays hidden, and no
     /// root page has a large title.
     @Test func theShellHidesTheSystemTabBarAndHasNoLargeTitles() {

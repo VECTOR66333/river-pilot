@@ -313,9 +313,9 @@ impl ExtensionModule for DenyTitledThreads {
 
 #[test]
 fn denied_threads_hide_their_items_and_their_titles_as_authors() -> Result<()> {
-    let _ = crate::modules::register(Arc::new(DenyTitledThreads));
     let data = tempfile::tempdir()?;
     let mut store = Store::open(data.path())?;
+    let _deny_mod = crate::modules::register_for_hosts(&[&store.host], Arc::new(DenyTitledThreads));
     let caller = create(&mut store, "Caller")?;
     let denied = create(&mut store, DENIED_TITLE)?;
     let open = create(&mut store, "Open")?;
@@ -596,9 +596,9 @@ fn a_peer_event_stores_its_linked_items_once_for_every_build() -> Result<()> {
 
 #[test]
 fn stored_item_context_is_limited_to_what_the_recipient_may_read() -> Result<()> {
-    let _ = crate::modules::register(Arc::new(DenyTitledThreads));
     let data = tempfile::tempdir()?;
     let mut store = Store::open(data.path())?;
+    let _deny_mod = crate::modules::register_for_hosts(&[&store.host], Arc::new(DenyTitledThreads));
     let restricted = create(&mut store, RESTRICTED_TITLE)?;
     let captain = create(&mut store, "Captain")?;
     item(

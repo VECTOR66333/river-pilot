@@ -2479,20 +2479,24 @@ pub(crate) async fn read_with_bound(core: &Core, input: Value, bound: Duration) 
 }
 
 #[cfg(test)]
-static TEST_BRIEFS_MID_TX_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    parking_lot::Mutex::new(None);
+type BriefsMidTxHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-pub(crate) fn set_test_briefs_mid_tx_hook(hook: Box<dyn FnOnce() + Send>) {
-    *TEST_BRIEFS_MID_TX_HOOK.lock() = Some(hook);
+static TEST_BRIEFS_MID_TX_HOOKS: std::sync::LazyLock<
+    crate::test_hooks::ScopedHooks<String, BriefsMidTxHook>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_test_briefs_mid_tx_hook(
+    host: &str,
+    hook: BriefsMidTxHook,
+) -> crate::test_hooks::ScopedHookGuard<String, BriefsMidTxHook> {
+    TEST_BRIEFS_MID_TX_HOOKS.set(host.to_owned(), hook)
 }
 
 #[cfg(test)]
-fn run_test_briefs_mid_tx_hook() {
-    let hook = TEST_BRIEFS_MID_TX_HOOK.lock().take();
-    if let Some(hook) = hook {
-        hook();
-    }
+fn run_test_briefs_mid_tx_hook(host: &str) {
+    TEST_BRIEFS_MID_TX_HOOKS.run(host);
 }
 
 async fn read_for_with_bound(
@@ -2517,7 +2521,7 @@ async fn read_for_with_bound(
             None => None,
         };
         #[cfg(test)]
-        run_test_briefs_mid_tx_hook();
+        run_test_briefs_mid_tx_hook(&core.state.host);
         let mut local_index = reader.plan_summaries()?;
         if allowed.is_some() {
             crate::workflow::filter_restricted_plan_index(&reader, &mut local_index)?;
@@ -2584,7 +2588,7 @@ async fn read_one(core: &Core, caller: Option<&str>, raw: &str, bound: Duration)
         };
         let restricted = allowed.is_some();
         #[cfg(test)]
-        run_test_briefs_mid_tx_hook();
+        run_test_briefs_mid_tx_hook(&core.state.host);
         let local_matches = reader.plans_matching(id)?;
         for item in local_matches {
             let Some(thread) = item["threadId"].as_str() else {
@@ -2609,8 +2613,11 @@ async fn read_one(core: &Core, caller: Option<&str>, raw: &str, bound: Duration)
                                     }
                                     continue;
                                 };
-                                if crate::modules::allow_restricted_flags(&local_thread.flags)
-                                    .is_err()
+                                if crate::modules::allow_restricted_flags_for_host(
+                                    &core.state.host,
+                                    &local_thread.flags,
+                                )
+                                .is_err()
                                 {
                                     if exact {
                                         blocked_exact = true;

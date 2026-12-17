@@ -6,7 +6,6 @@ import { URL, fileURLToPath } from 'node:url';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 import { setTheme } from './theme.mjs';
-import { readTranscript } from './transcript.mjs';
 
 async function invoke(command, args = {}) {
   const response = await browser.executeAsync(
@@ -72,12 +71,22 @@ describe('An image on a peer that was offline', () => {
     await invoke('act', {
       action: { action: 'send', id: threadId, prompt: `peer image fixture ${image}` },
     });
+    // A transcript read goes to the owner. A first open offline needs the local
+    // thread row and the cached turn, not just a reply available on the peer.
+    await $(`[data-thread="${threadId}"] .thread-select`).waitForExist();
     await browser.waitUntil(
-      async () =>
-        (await readTranscript(invoke, threadId)).some(
-          (item) => item.kind === 'assistant' && item.text.includes('![kind mode]'),
-        ),
-      { timeout: 30_000, timeoutMsg: 'the peer never replied with the image' },
+      async () => {
+        const page = await invoke('pull', { call: 'turns', args: { threadId } });
+        return (
+          page.held &&
+          page.entries.some(({ row }) =>
+            row.body.entries.some(
+              (item) => item.kind === 'assistant' && item.text.includes('![kind mode]'),
+            ),
+          )
+        );
+      },
+      { timeout: 30_000, timeoutMsg: 'the hub never cached the reply with the image' },
     );
 
     await writeFile(join(control, 'blackhole'), '');

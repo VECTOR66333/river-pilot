@@ -523,6 +523,112 @@ fn registered_modules() -> Vec<Arc<dyn ExtensionModule>> {
     registry().read().modules.clone()
 }
 
+#[cfg(test)]
+struct HostTestModule {
+    id: u64,
+    module: Arc<dyn ExtensionModule>,
+}
+
+#[cfg(test)]
+static HOST_TEST_MODULES: std::sync::LazyLock<
+    RwLock<std::collections::HashMap<String, Vec<HostTestModule>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+static NEXT_HOST_TEST_MODULE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+#[must_use]
+pub(crate) struct HostModuleGuard {
+    hosts: Vec<String>,
+    id: u64,
+}
+
+#[cfg(test)]
+impl Drop for HostModuleGuard {
+    fn drop(&mut self) {
+        let mut map = HOST_TEST_MODULES.write();
+        for host in &self.hosts {
+            if let Some(entries) = map.get_mut(host) {
+                entries.retain(|entry| entry.id != self.id);
+                if entries.is_empty() {
+                    map.remove(host);
+                }
+            }
+        }
+    }
+}
+
+/// Registers a test [`ExtensionModule`] scoped strictly to `hosts`, disarming
+/// automatically on drop. Keeps single-process multi-threaded unit tests from
+/// mutating the process-global module registry and leaking flags or policies
+/// into concurrent tests.
+#[cfg(test)]
+pub(crate) fn register_for_hosts(
+    hosts: &[&str],
+    module: Arc<dyn ExtensionModule>,
+) -> HostModuleGuard {
+    assert!(
+        hosts.iter().all(|host| !host.is_empty()),
+        "host test module {:?} requires non-empty host IDs",
+        module.id()
+    );
+    assert!(
+        registry()
+            .read()
+            .modules
+            .iter()
+            .all(|existing| existing.id() != module.id()),
+        "host test module {:?} conflicts with a globally registered module",
+        module.id()
+    );
+    let id = NEXT_HOST_TEST_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unique_hosts: Vec<String> = {
+        let mut seen = HashSet::new();
+        hosts
+            .iter()
+            .filter(|host| seen.insert(**host))
+            .map(|host| (*host).to_owned())
+            .collect()
+    };
+    let mut map = HOST_TEST_MODULES.write();
+    for host in &unique_hosts {
+        assert!(
+            map.get(host)
+                .is_none_or(|entries| entries.iter().all(|entry| entry.module.id() != module.id())),
+            "host test module {:?} is already registered for host {host}",
+            module.id()
+        );
+    }
+    for host in &unique_hosts {
+        map.entry(host.clone()).or_default().push(HostTestModule {
+            id,
+            module: module.clone(),
+        });
+    }
+    HostModuleGuard {
+        hosts: unique_hosts,
+        id,
+    }
+}
+
+#[cfg(test)]
+fn registered_modules_for_host(host: Option<&str>) -> Vec<Arc<dyn ExtensionModule>> {
+    let mut modules = registered_modules();
+    if let Some(host) = host.filter(|h| !h.is_empty())
+        && let Some(entries) = HOST_TEST_MODULES.read().get(host)
+    {
+        modules.extend(entries.iter().map(|entry| entry.module.clone()));
+    }
+    modules
+}
+
+#[cfg(not(test))]
+fn registered_modules_for_host(_host: Option<&str>) -> Vec<Arc<dyn ExtensionModule>> {
+    registered_modules()
+}
+
 pub(crate) fn shared_config_folders() -> Vec<&'static str> {
     registered_modules()
         .into_iter()
@@ -596,21 +702,23 @@ pub(crate) fn allow_thread_read(store: &Store, caller: &str, target: &str) -> Re
             );
         }
     }
-    for module in registered_modules() {
+    let modules = registered_modules_for_host(Some(&store.host));
+    for module in &modules {
         module.allow_thread_read(store, caller, target)?;
     }
     if caller != target {
         let target_thread = store.thread(target)?;
-        if crate::artifact_shares::is_thread_blocked_for_sharing(&target_thread) {
+        if crate::artifact_shares::is_thread_blocked_for_sharing_on_host(
+            &store.host,
+            &target_thread,
+        ) {
             let reader = store.thread(caller)?;
             let scoped = reader.published.is_some()
-                || registered_modules()
-                    .into_iter()
-                    .try_fold(false, |acc, module| {
-                        Ok::<bool, anyhow::Error>(
-                            acc || module.readable_threads(store, caller)?.is_some(),
-                        )
-                    })?;
+                || modules.iter().try_fold(false, |acc, module| {
+                    Ok::<bool, anyhow::Error>(
+                        acc || module.readable_threads(store, caller)?.is_some(),
+                    )
+                })?;
             if scoped {
                 bail!("Restricted threads cannot be read externally");
             }
@@ -621,7 +729,7 @@ pub(crate) fn allow_thread_read(store: &Store, caller: &str, target: &str) -> Re
 
 pub(crate) fn readable_threads(store: &Store, caller: &str) -> Result<Option<HashSet<String>>> {
     let mut restricted: Option<HashSet<String>> = None;
-    for module in registered_modules() {
+    for module in registered_modules_for_host(Some(&store.host)) {
         if let Some(allowed) = module.readable_threads(store, caller)? {
             restricted = Some(match restricted {
                 Some(current) => current.intersection(&allowed).cloned().collect(),
@@ -641,7 +749,12 @@ pub(crate) fn readable_threads(store: &Store, caller: &str) -> Result<Option<Has
             tid == caller
                 || store
                     .thread(tid)
-                    .map(|t| !crate::artifact_shares::is_thread_blocked_for_sharing(&t))
+                    .map(|t| {
+                        !crate::artifact_shares::is_thread_blocked_for_sharing_on_host(
+                            &store.host,
+                            &t,
+                        )
+                    })
                     .unwrap_or(false)
         });
     }
@@ -649,10 +762,18 @@ pub(crate) fn readable_threads(store: &Store, caller: &str) -> Result<Option<Has
 }
 
 pub(crate) fn allow_restricted_flags(flags: &BTreeSet<String>) -> Result<()> {
+    allow_restricted_flags_impl(None, flags)
+}
+
+pub(crate) fn allow_restricted_flags_for_host(host: &str, flags: &BTreeSet<String>) -> Result<()> {
+    allow_restricted_flags_impl(Some(host), flags)
+}
+
+fn allow_restricted_flags_impl(host: Option<&str>, flags: &BTreeSet<String>) -> Result<()> {
     if crate::team_sharing::is_local_only_flags(flags) {
         bail!("Local-only threads cannot be read externally");
     }
-    for module in registered_modules() {
+    for module in registered_modules_for_host(host) {
         module.allow_restricted_flags(flags)?;
     }
     Ok(())
@@ -721,8 +842,16 @@ pub(crate) fn on_thread_purged(root: &Path, thread_id: &str) -> Result<()> {
 
 /// All thread flags recognized and enforceable by registered modules in this binary.
 pub fn supported_thread_flags() -> BTreeSet<String> {
+    supported_thread_flags_impl(None)
+}
+
+pub(crate) fn supported_thread_flags_for_host(host: &str) -> BTreeSet<String> {
+    supported_thread_flags_impl(Some(host))
+}
+
+fn supported_thread_flags_impl(host: Option<&str>) -> BTreeSet<String> {
     let mut flags = BTreeSet::new();
-    for module in registered_modules() {
+    for module in registered_modules_for_host(host) {
         for flag in module.supported_thread_flags() {
             flags.insert(flag.to_owned());
         }
@@ -731,10 +860,22 @@ pub fn supported_thread_flags() -> BTreeSet<String> {
 }
 
 pub fn require_recognized_flags(flags: &BTreeSet<String>) -> Result<()> {
+    require_recognized_flags_impl(None, flags)
+}
+
+pub(crate) fn require_recognized_flags_for_host(
+    host: &str,
+    flags: &BTreeSet<String>,
+) -> Result<()> {
+    require_recognized_flags_impl(Some(host), flags)
+}
+
+fn require_recognized_flags_impl(host: Option<&str>, flags: &BTreeSet<String>) -> Result<()> {
+    let modules = registered_modules_for_host(host);
     for flag in flags {
         let known = flag == crate::team_sharing::LOCAL_ONLY_FLAG
-            || registered_modules()
-                .into_iter()
+            || modules
+                .iter()
                 .any(|module| module.recognizes_thread_flag(flag));
         if !known {
             bail!(
@@ -761,7 +902,7 @@ pub fn validate_thread_flag(
         }
         claimed = true;
     }
-    for module in registered_modules() {
+    for module in registered_modules_for_host(Some(&core.state.host)) {
         if module.validate_thread_flag(core, thread, flag, enabled)? {
             claimed = true;
         }
@@ -772,19 +913,23 @@ pub fn validate_thread_flag(
     Ok(())
 }
 
-pub(crate) fn inherited_thread_flags(parent: &Thread) -> BTreeSet<String> {
+pub(crate) fn inherited_thread_flags(host: &str, parent: &Thread) -> BTreeSet<String> {
     let mut inherited = BTreeSet::new();
     if crate::team_sharing::is_local_only(parent) {
         inherited.insert(crate::team_sharing::LOCAL_ONLY_FLAG.to_owned());
     }
-    for module in registered_modules() {
+    for module in registered_modules_for_host(Some(host)) {
         inherited.extend(module.inherited_thread_flags(parent));
     }
     inherited
 }
 
 pub(crate) fn is_thread_isolated(thread: &Thread) -> bool {
-    registered_modules()
+    is_thread_isolated_for_host(&thread.host, thread)
+}
+
+pub(crate) fn is_thread_isolated_for_host(host: &str, thread: &Thread) -> bool {
+    registered_modules_for_host(Some(host))
         .into_iter()
         .any(|module| module.is_thread_isolated(thread))
 }
