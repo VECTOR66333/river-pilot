@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Actions, localActions } from '../src/hooks';
@@ -12,6 +13,8 @@ import {
 } from '../src/threadAlerts';
 import { ThreadChat } from '../src/ThreadChat';
 import { ThreadIndicator } from '../src/ThreadIndicator';
+import { ThreadAlertBanner } from '../src/ThreadAlertBanner';
+import { ThreadPanes } from '../src/ThreadPanes';
 import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
 import { defaultConfig, type Action, type Item, type Snapshot, type Thread } from '../src/types';
 
@@ -121,6 +124,48 @@ afterEach(async () => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('leaves the focused thread alone for a banner dismissal or a portal, but follows Jump', async () => {
+  const focus = vi.fn();
+  const jump = vi.fn();
+  const alerts = [systemAlert('other', 1, 'a', 'First'), systemAlert('other', 2, 'b', 'Second')];
+  await act(async () =>
+    root.render(
+      <ThreadPanes
+        panes={[
+          { thread: makeThread('current'), side: 'left', focused: true },
+          { thread: makeThread('other'), side: 'right', focused: false },
+        ]}
+        ratio={0.5}
+        focus={focus}
+        close={vi.fn()}
+        swap={vi.fn()}
+        setRatio={vi.fn()}
+        chat={(_, focused) =>
+          focused ? null : (
+            <>
+              <ThreadAlertBanner alerts={alerts} fail={fail} onJump={jump} />
+              {createPortal(<button className="outside-pane">Dismiss</button>, document.body)}
+            </>
+          )
+        }
+      />,
+    ),
+  );
+  const press = (selector: string) =>
+    act(async () => {
+      const target = document.querySelector<HTMLElement>(selector)!;
+      target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      target.click();
+    });
+  await press('.outside-pane');
+  await press('.thread-alert-dismiss');
+  await press('.thread-alert-dismiss-all');
+  expect(focus).not.toHaveBeenCalled();
+  await press('.thread-alert-jump');
+  expect(jump).toHaveBeenCalledWith('a');
+  expect(focus).toHaveBeenCalledWith('other');
 });
 
 describe('threadAlerts pure helpers', () => {

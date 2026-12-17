@@ -3422,7 +3422,7 @@ impl Host for RiverPilotHost {
         let store = state.store.lock();
         Ok(store.answers_nobody(&store.thread(&self.thread_id)?)?
             || store.user_notified(&self.thread_id)?
-            || store.tick_only_turn(&self.thread_id)?)
+            || store.requests_allow_silence(&self.thread_id)?)
     }
 
     fn awaits_answer(&self) -> Result<bool> {

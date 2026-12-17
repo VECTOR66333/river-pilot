@@ -171,7 +171,12 @@ describe('Sidebar density', () => {
         const row = document.querySelector(`[data-thread="${id}"] .thread-select`);
         return document.getElementById(row.getAttribute('aria-describedby')).textContent;
       }, id);
-    assert.match(await tooltipText(ids[12]), /\+1,102 −537 · 5 files/);
+    // WebKit and the Node test driver can have different default locales.
+    const [added, removed, files] = await browser.execute(() =>
+      [1102, 537, 5].map((n) => n.toLocaleString()),
+    );
+    const tooltip = await tooltipText(ids[12]);
+    assert.ok(tooltip.includes(`+${added} −${removed} · ${files} files`), tooltip);
     const restingRow = await browser.execute((id) => {
       const row = document.querySelector(`[data-thread="${id}"]`);
       const tooltip = row.querySelector('[role="tooltip"]');
@@ -181,13 +186,13 @@ describe('Sidebar density', () => {
         tooltipHeight: tooltip.getBoundingClientRect().height,
       };
     }, ids[12]);
-    assert.equal(restingRow.text.includes('+1,102'), false);
+    assert.equal(restingRow.text.includes(`+${added}`), false);
     assert.equal(restingRow.tooltipOpen, false);
     assert.equal(restingRow.tooltipHeight, 0);
     assert.ok((await tooltipText(ids[15])).startsWith(examples[15][1]));
     const layout = await browser.execute((ids) => {
       const chief = document.querySelector(`[data-thread="${ids[0]}"]`);
-      const title = chief.querySelector('strong').getBoundingClientRect();
+      const title = chief.querySelector('.thread-label strong');
       const marker = chief.querySelector('.thread-delegate').getBoundingClientRect();
       const needs = chief.querySelector('.thread-needs-human').getBoundingClientRect();
       const actions = chief.querySelector('.thread-actions').getBoundingClientRect();
@@ -196,7 +201,11 @@ describe('Sidebar density', () => {
       const prNeeds = prRow.querySelector('.thread-needs-human').getBoundingClientRect();
       const longTitle = document.querySelector(`[data-thread="${ids[15]}"] strong`);
       return {
-        titleFits: title.right <= marker.left && title.width > 80,
+        titleFits:
+          title.textContent === 'Chief of Staff' &&
+          title.clientWidth > 0 &&
+          title.scrollWidth <= title.clientWidth &&
+          title.getBoundingClientRect().right <= marker.left,
         // The Needs-you badge keeps the row's right edge; the actions
         // appear to its left, so nothing under the pointer moves on hover.
         controlsFit:

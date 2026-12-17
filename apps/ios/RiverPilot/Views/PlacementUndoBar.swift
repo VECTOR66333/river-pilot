@@ -84,7 +84,7 @@ struct PlacementUndoBar: View {
         if moves.count > 1 {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 6) {
-                    description(batchTitle, "Last: \(latest.title) · \(status(latest))")
+                    description(batchTitle, "Latest: \(latest.title) · \(status(latest))")
                     Image(systemName: expanded ? "chevron.down" : "chevron.up")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Theme.Palette.muted)

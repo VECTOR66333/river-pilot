@@ -153,8 +153,11 @@ describe('Retired sidebar', () => {
     await $(`[data-thread="${ids[3]}"]`).waitForExist({ reverse: true });
     assert.equal(await activeWarp().getAttribute('data-collapsed'), 'false');
     await $('[aria-label="Search threads"]').setValue('Recent warp');
-    await $(`[data-match-thread="${ids[1]}"]`).waitForDisplayed();
-    assert.equal(await $(`[data-thread="${ids[1]}"]`).isExisting(), false);
+    // Search rows also carry the thread ID as a file-drop target. The list stays collapsed.
+    const result = $(`.search-thread-row[data-thread="${ids[1]}"] [data-match-thread="${ids[1]}"]`);
+    await result.waitForDisplayed();
+    assert.equal(await result.$('.search-placement').getText(), 'Retired');
+    assert.equal(await $(`.thread-row[data-thread="${ids[1]}"]`).isExisting(), false);
     await $('[aria-label="Search threads"]').setValue('');
     await $(`[data-match-thread="${ids[1]}"]`).waitForExist({ reverse: true });
     assert.equal(await $(`[data-thread="${ids[1]}"]`).isExisting(), false);

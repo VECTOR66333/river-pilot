@@ -81,6 +81,7 @@ export function PlacementUndoBar({
       onFocus={() => focused(true)}
       onBlur={(event) => focused(event.currentTarget.contains(event.relatedTarget))}
       onMouseDown={(event) => event.preventDefault()}
+      onClick={(event) => event.stopPropagation()}
     >
       <div className="undo-head">
         <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -120,7 +121,7 @@ export function PlacementUndoBar({
             <div className="undo-row" key={move.token}>
               {caption(move)}
               <button
-                className={move === latest ? 'undo-primary' : undefined}
+                className={move === latest ? 'primary' : undefined}
                 disabled={move.phase === 'restoring' || first.get(move.id) !== move.token}
                 aria-label={`Undo move of ${move.title}`}
                 onClick={() => undo([move])}
@@ -135,7 +136,7 @@ export function PlacementUndoBar({
         <div className="undo-foot">
           {!expanded && caption(latest ?? moves[0])}
           <button
-            className={expanded ? 'undo-all' : 'undo-primary'}
+            className={expanded ? 'undo-all' : 'primary'}
             disabled={!latest}
             onClick={() => undo(expanded ? moves : latest ? [latest] : [])}
           >

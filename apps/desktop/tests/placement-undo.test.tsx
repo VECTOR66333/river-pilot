@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PlacementUndoBar } from '../src/PlacementUndoBar';
+import { showToast, Toast } from '../src/Toast';
+import { contrast, rgb, TEXT_CONTRAST } from '../src/themeContrast';
 import { type PlacementResult, usePlacementUndo } from '../src/placementUndo';
 import type { Thread } from '../src/types';
 
@@ -79,6 +83,83 @@ function key(target: EventTarget = document, init: KeyboardEventInit = {}) {
 }
 const undos = () =>
   send.mock.calls.map(([call]) => call).filter((call) => call.action === 'undo_placement');
+
+function loadStyles() {
+  const style = document.createElement('style');
+  style.textContent = ['style', 'placementUndo', 'answer']
+    .map((name) => readFileSync(resolve(import.meta.dirname, `../src/${name}.css`), 'utf8'))
+    .join('\n')
+    .replaceAll(':hover', '.hover');
+  container.prepend(style);
+}
+
+it('keeps a row toast between the pointer and the thread under it, without taking focus', async () => {
+  await act(async () =>
+    root.render(
+      <>
+        <button>Row</button>
+        <Toast />
+      </>,
+    ),
+  );
+  loadStyles();
+  const row = find('button');
+  row.focus();
+  await act(async () => {
+    showToast('Waiting for the host', row);
+  });
+  const toast = document.querySelector<HTMLElement>('.toast')!;
+  expect(getComputedStyle(toast).pointerEvents).not.toBe('none');
+  const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+  toast.dispatchEvent(press);
+  expect(press.defaultPrevented).toBe(true);
+  await tick(2000);
+  expect(toast.isConnected).toBe(false);
+});
+
+it.each(['light', 'dark'])('keeps the button ink on shortcut hints in %s', async (theme) => {
+  loadStyles();
+  document.documentElement.dataset.theme = theme;
+  try {
+    await move('A');
+    const check = (hint: HTMLElement) => {
+      const button = hint.closest('button')!;
+      for (const hover of [false, true]) {
+        button.classList.toggle('hover', hover);
+        const label = getComputedStyle(hint);
+        const fill = getComputedStyle(button);
+        const color = (value: string) => rgb(fill.getPropertyValue(value.slice(4, -1)).trim());
+        expect(label.color).toBe(fill.color);
+        expect(Number(label.opacity || 1)).toBe(1);
+        expect(contrast(color(label.color), color(fill.background))).toBeGreaterThanOrEqual(
+          TEXT_CONTRAST,
+        );
+      }
+    };
+    check(find('.undo-foot kbd'));
+    await move('B', 'backlog');
+    await click('[aria-label="Show moves"]');
+    check(find('.undo-row kbd'));
+    const approval = document.createElement('button');
+    approval.className = 'primary';
+    approval.innerHTML = '<kbd class="approval-key"></kbd>';
+    container.append(approval);
+    check(find('.approval-key'));
+  } finally {
+    delete document.documentElement.dataset.theme;
+  }
+});
+
+it('does not show hover feedback while waiting for an Undo receipt', async () => {
+  loadStyles();
+  await move('A');
+  send.mockImplementationOnce(() => new Promise(() => {}));
+  await click('.undo-foot button');
+  const button = find('.undo-foot button:disabled');
+  const resting = getComputedStyle(button).background;
+  button.classList.add('hover');
+  expect(getComputedStyle(button).background).toBe(resting);
+});
 
 it('summarizes mixed moves, preserves scroll and undoes only the chosen row, then the visible batch newest first', async () => {
   await move('earlier');

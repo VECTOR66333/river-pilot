@@ -171,8 +171,6 @@
 /* Drawn, not text: the button's name stays "Allow once". */
 .approval-key {
   margin-left: 0;
-  color: inherit;
-  opacity: 0.7;
 }
 .approval-key::after {
   content: '↵';

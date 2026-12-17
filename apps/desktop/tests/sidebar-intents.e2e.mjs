@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 
@@ -73,9 +74,52 @@ const samples = () =>
 const seen = (values) =>
   values.filter((value, index) => index === 0 || value !== values[index - 1]);
 
-const gone = async (id) => !(await snapshot()).threads.some((t) => t.id === id);
+const thread = async (id) => (await snapshot()).threads.find((t) => t.id === id);
+
+async function expectUndo(title) {
+  const card = $('.sidebar .placement-undo');
+  assert.equal(await card.$('.undo-caption span').getText(), title);
+  const undo = card.$('.undo-foot button');
+  assert.ok(await undo.isDisplayed());
+  assert.ok(await undo.isEnabled());
+  return undo;
+}
+
+async function expireClose(id, timeout) {
+  await browser.waitUntil(async () => (await thread(id))?.placement === 'retired', {
+    timeout,
+    timeoutMsg: 'the host never retired the thread',
+  });
+  // Advance only this move's deadline in the scenario's disposable database.
+  // The host's scheduler must still perform the deletion.
+  const db = new DatabaseSync(join(process.env.RIVER_PILOT_DATA_DIR, 'threads.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    const expired = db
+      .prepare('UPDATE placement_undos SET expires_at=? WHERE thread_id=? AND expires_at>?')
+      .run(new Date(Date.now() - 1000).toISOString(), id, new Date().toISOString());
+    assert.equal(expired.changes, 1, 'one unexpired move for the closed thread');
+  } finally {
+    db.close();
+  }
+  await browser.waitUntil(async () => !(await thread(id)), {
+    timeout: 15_000,
+    timeoutMsg: 'the host never deleted the empty thread after expiry',
+  });
+}
 
 describe('Closing a thread over a slow link', () => {
+  it('restores the same empty thread when the user undoes Close', async () => {
+    const id = await unusedThread('Restore');
+    await close('Restore');
+    await browser.waitUntil(async () => (await thread(id))?.placement === 'retired');
+    assert.equal(await $(row(id)).isExisting(), false);
+    const undo = await expectUndo('Restore');
+    await undo.click();
+    await browser.waitUntil(async () => (await thread(id))?.placement === 'active');
+    await $(`.thread-list[data-placement="active"] ${row(id)}`).waitForDisplayed();
+  });
+
   it('hides the row on click while its host holds the close', async () => {
     const id = await unusedThread('Held');
     await sample(id);
@@ -84,10 +128,11 @@ describe('Closing a thread over a slow link', () => {
       await close('Held');
       await browser.pause(1_500);
       assert.equal(await $(row(id)).isExisting(), false, 'hidden while no answer has come');
+      await expectUndo('Held');
     } finally {
       rmSync(control('stall-control'), { force: true });
     }
-    await browser.waitUntil(() => gone(id), { timeout: 15_000, timeoutMsg: 'never closed' });
+    await expireClose(id, 15_000);
     const frames = await samples();
     assert.deepEqual(seen(frames.map((frame) => frame.shown)), [true, false], 'never back');
   });
@@ -96,15 +141,17 @@ describe('Closing a thread over a slow link', () => {
     const id = await unusedThread('Blackhole');
     await sample(id);
     linkControl('blackhole-control', '');
-    await close('Blackhole');
-    await browser.pause(300);
-    const hiddenAtOnce = !(await $(row(id)).isExisting());
-    await browser.pause(2_700);
-    rmSync(control('blackhole-control'), { force: true });
-    await browser.waitUntil(() => gone(id), {
-      timeout: 45_000,
-      timeoutMsg: 'the swallowed close was never sent again',
-    });
+    let hiddenAtOnce;
+    try {
+      await close('Blackhole');
+      await browser.pause(300);
+      hiddenAtOnce = !(await $(row(id)).isExisting());
+      await expectUndo('Blackhole');
+      await browser.pause(2_700);
+    } finally {
+      rmSync(control('blackhole-control'), { force: true });
+    }
+    await expireClose(id, 45_000);
     const frames = await samples();
     assert.deepEqual(
       {

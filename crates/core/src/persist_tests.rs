@@ -2330,8 +2330,7 @@ fn e2e_overnight_multi_thread_cos_wake_count_before_and_after() -> Result<()> {
 }
 
 #[test]
-fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_answer() -> Result<()>
-{
+fn harness_allows_silent_notices_but_requires_answers_to_work_requests() -> Result<()> {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2345,7 +2344,7 @@ fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_a
     use tokio::sync::mpsc;
 
     struct ScriptedClient {
-        replies: Mutex<VecDeque<Completion>>,
+        replies: Mutex<VecDeque<Vec<Item>>>,
         calls: AtomicUsize,
     }
 
@@ -2357,17 +2356,13 @@ fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_a
         ) -> BoxFuture<'a, Result<Completion>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(self
-                    .replies
-                    .lock()
-                    .pop_front()
-                    .unwrap_or_else(|| Completion {
-                        items: Vec::new(),
-                        usage: Usage::default(),
-                        response_id: "r-empty".into(),
-                        truncated: false,
-                        paused: false,
-                    }))
+                Ok(Completion {
+                    items: self.replies.lock().pop_front().unwrap_or_default(),
+                    usage: Usage::default(),
+                    response_id: Uuid::new_v4().to_string(),
+                    truncated: false,
+                    paused: false,
+                })
             })
         }
     }
@@ -2379,56 +2374,28 @@ fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_a
     drop(store);
 
     let (core, runtime) = reopen(root.path())?;
-    let tick_msg = {
+    let peer = create(&mut core.state.store.lock())?;
+    let start_tick = || -> Result<_> {
         let mut store = core.state.store.lock();
-        let woke = store.wake_requests_due(FAR)?;
+        let mut woke = store.wake_requests_due(FAR)?;
         assert_eq!(woke.len(), 1);
-        let tick_msg = woke[0].1.clone();
-        // Claim and persist the `Notice::Tick` user item just as `Agent` does.
-        store.claim_queued(&id, Some(&tick_msg.id))?;
-        store.event(&json!({"kind":"modelItem","threadId":id,"item":{
-            "type":"message","id":tick_msg.id,"role":"user","content":[{"type":"input_text","text":tick_msg.prompt}]
-        }}))?;
-        store.event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
-        assert!(store.tick_only_turn(&id)?);
-        tick_msg
+        consume(&mut store, &id)?;
+        running(&mut store, &id)?;
+        assert!(store.requests_allow_silence(&id)?);
+        Ok(woke.pop().unwrap().1)
     };
+    let tick = start_tick()?;
     let thread = core.state.store.lock().thread(&id)?;
     let host = crate::agent::test_river_pilot_host(&core, &thread);
-    let reply_item: Item = serde_json::from_value(json!({
-        "type": "message",
-        "id": "msg-human-reply",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": "All clear."}]
-    }))?;
+    let assistant = |text: &str| -> Item {
+        serde_json::from_value(json!({
+            "type": "message", "id": Uuid::new_v4().to_string(), "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]
+        }))
+        .unwrap()
+    };
     let client = Arc::new(ScriptedClient {
-        replies: Mutex::new(VecDeque::from([
-            // Turn 1 (Notice::Tick): model returns empty completion — must end
-            // in 1 call with NO final-answer reminder.
-            Completion {
-                items: Vec::new(),
-                usage: Usage::default(),
-                response_id: "r-tick-silent".into(),
-                truncated: false,
-                paused: false,
-            },
-            // Turn 2 (Human message): model returns empty completion first,
-            // harness MUST inject final-answer reminder and call model again.
-            Completion {
-                items: Vec::new(),
-                usage: Usage::default(),
-                response_id: "r-human-empty".into(),
-                truncated: false,
-                paused: false,
-            },
-            Completion {
-                items: vec![reply_item],
-                usage: Usage::default(),
-                response_id: "r-human-reply".into(),
-                truncated: false,
-                paused: false,
-            },
-        ])),
+        replies: Mutex::new(VecDeque::new()),
         calls: AtomicUsize::new(0),
     });
     let executor = Arc::new(LocalExecutor::new(
@@ -2438,22 +2405,7 @@ fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_a
     ));
 
     runtime.block_on(async {
-        let (events_tx, mut raw_rx) = mpsc::channel(64);
-        let (fwd_tx, mut events_rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            while let Some(event) = raw_rx.recv().await {
-                match event {
-                    Event::Persist { receipt, .. } | Event::Held { receipt, .. } => {
-                        let _ = receipt.send(Ok(()));
-                    }
-                    other => {
-                        if fwd_tx.send(other).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+        let (events_tx, mut events_rx) = mpsc::channel(64);
         let handle = river_pilot_harness::spawn(
             Settings {
                 thread_id: id.clone(),
@@ -2487,78 +2439,142 @@ fn harness_quiet_tick_ends_silently_without_reminder_while_human_turn_requires_a
             events_tx,
         );
 
-        // 1. Quiet safety-net tick: ends silently in exactly 1 model call.
-        handle
-            .send(Input::User {
-                id: Some(tick_msg.id.clone()),
-                text: tick_msg.prompt.clone(),
-                attachments: Vec::new(),
-                skills: Vec::new(),
-                fold_if_silent: false,
-            })
-            .await
-            .expect("send tick");
-        while let Some(event) = events_rx.recv().await {
-            if matches!(event, Event::Status(HarnessStatus::Idle)) {
-                break;
+        let user = |id, text| Input::User {
+            id: Some(id),
+            text,
+            attachments: Vec::new(),
+            skills: Vec::new(),
+            fold_if_silent: false,
+        };
+        let mut turn = async |input, mut update: Option<PeerKind>| {
+            handle.send(input).await.unwrap();
+            let mut replied = false;
+            loop {
+                match events_rx.recv().await.expect("turn ended without status") {
+                    Event::Persist { item, receipt, .. } => {
+                        // Deliver the digest after the model sampled but before the
+                        // coordinator checks for more work. It must take one more call.
+                        if item.assistant_text().is_some()
+                            && let Some(kind) = update.take()
+                        {
+                            core.state.store.lock().post_peer(
+                                &id,
+                                &peer,
+                                None,
+                                kind,
+                                "Worker settled",
+                            )?;
+                        }
+                        receipt.send(Ok(())).unwrap();
+                    }
+                    Event::Held { receipt, .. } => receipt.send(Ok(())).unwrap(),
+                    Event::Reply { .. } => replied = true,
+                    Event::Status(status) if status != HarnessStatus::Running => {
+                        assert!(update.is_none());
+                        assert!(!core.state.store.lock().has_pending_peers(&id)?);
+                        return Ok::<_, anyhow::Error>((
+                            status,
+                            client.calls.swap(0, Ordering::SeqCst),
+                            replied,
+                        ));
+                    }
+                    _ => {}
+                }
             }
-        }
-        assert_eq!(
-            client.calls.load(Ordering::SeqCst),
-            1,
-            "quiet tick must end silently in 1 call with no final-answer reminder"
-        );
-        {
+        };
+        let settle = |status: Status| -> Result<_> {
             let mut store = core.state.store.lock();
-            store
-                .event(&json!({"kind":"status","threadId":id,"status":"idle"}))
-                .expect("settle tick idle");
-            assert_eq!(
-                store.thread(&id).unwrap().persistent.unwrap().quiet_ticks,
-                1
-            );
+            store.event(&json!({"kind":"status","threadId":id,"status":status}))?;
+            Ok(store.thread(&id)?.persistent.unwrap().quiet_ticks)
+        };
+
+        let silent = (HarnessStatus::Idle, 1, false);
+        assert_eq!(turn(user(tick.id, tick.prompt), None).await?, silent);
+        assert_eq!(settle(Status::Idle)?, 1);
+
+        // A watch digest resets backoff but requires no reply, even without a phase.
+        let tick = start_tick()?;
+        client
+            .replies
+            .lock()
+            .extend([vec![assistant("\n")], vec![assistant("")]]);
+        assert_eq!(
+            turn(user(tick.id, tick.prompt), Some(PeerKind::Watch)).await?,
+            (HarnessStatus::Idle, 2, false)
+        );
+        assert_eq!(settle(Status::Idle)?, 0);
+
+        let restart = {
+            let mut store = core.state.store.lock();
+            let notice = crate::message::Notice::Restart {
+                text: "Restarted".into(),
+            };
+            let msg = store.enqueue_reminder(&id, notice)?;
+            consume(&mut store, &id)?;
+            running(&mut store, &id)?;
+            msg
+        };
+        assert_eq!(turn(user(restart.id, restart.prompt), None).await?, silent);
+        assert_eq!(settle(Status::Idle)?, 0);
+
+        // A request can stay open across sessions. On a peer wake, only the
+        // store knows that the previous session already gave its final reply.
+        for caller in [
+            Caller::User,
+            Caller::Thread {
+                thread: peer.clone(),
+            },
+        ] {
+            {
+                let mut store = core.state.store.lock();
+                let request = accept(&mut store, &id, caller)?;
+                let reply = Uuid::new_v4().to_string();
+                store.event(&json!({"kind":"item","threadId":id,"item":{
+                    "id":reply,"threadId":id,"kind":"assistant","state":"complete","text":"Ready"
+                }}))?;
+                assert!(!store.requests_allow_silence(&id)?);
+                store.event(
+                    &json!({"kind":"reply","threadId":id,"inputId":request,"itemId":reply}),
+                )?;
+                store.post_peer(&id, &peer, None, PeerKind::Message, "Worker settled")?;
+            }
+            assert_eq!(turn(Input::PeerWake, None).await?, silent);
+            assert_eq!(settle(Status::Idle)?, 0);
         }
 
-        // 2. Normal human message: empty output still triggers final-answer
-        //    reminder and a 2nd model call, resetting quiet backoff.
-        let human_id = {
-            let mut store = core.state.store.lock();
-            let id_msg = accept(&mut store, &id, Caller::User).expect("accept human");
-            assert!(!store.tick_only_turn(&id).unwrap());
-            id_msg
-        };
-        handle
-            .send(Input::User {
-                id: Some(human_id),
-                text: "Status?".into(),
-                attachments: Vec::new(),
-                skills: Vec::new(),
-                fold_if_silent: false,
-            })
-            .await
-            .expect("send human");
-        while let Some(event) = events_rx.recv().await {
-            if matches!(event, Event::Status(HarnessStatus::Idle)) {
-                break;
-            }
-        }
+        // An empty human response still gets one reminder and can recover.
+        let human = accept(&mut core.state.store.lock(), &id, Caller::User)?;
+        client
+            .replies
+            .lock()
+            .extend([vec![], vec![assistant("All clear.")]]);
         assert_eq!(
-            client.calls.load(Ordering::SeqCst),
-            3,
-            "human request with empty first reply must still trigger reminder + 2nd call"
+            turn(user(human, "Do work".into()), None).await?,
+            (HarnessStatus::Idle, 2, true)
         );
-        {
-            let mut store = core.state.store.lock();
-            store
-                .event(&json!({"kind":"status","threadId":id,"status":"idle"}))
-                .expect("settle human idle");
+        assert_eq!(settle(Status::Idle)?, 0);
+
+        // Repeated empty completions fail both a real human turn and a thread
+        // request that joined an otherwise silent tick.
+        for caller in [
+            Caller::User,
+            Caller::Thread {
+                thread: peer.clone(),
+            },
+        ] {
+            if matches!(caller, Caller::Thread { .. }) {
+                start_tick()?;
+            }
+            let request = accept(&mut core.state.store.lock(), &id, caller)?;
+            assert!(!core.state.store.lock().requests_allow_silence(&id)?);
             assert_eq!(
-                store.thread(&id).unwrap().persistent.unwrap().quiet_ticks,
-                0
+                turn(user(request, "Do work".into()), None).await?,
+                (HarnessStatus::Failed, 2, false)
             );
+            settle(Status::Failed)?;
         }
-        drop(handle);
-    });
+        Ok::<_, anyhow::Error>(())
+    })?;
     core.state.agent.shutdown();
     Ok(())
 }
@@ -2748,7 +2764,7 @@ fn explicit_resume_and_resume_all_clear_quota_cooldown_through_action_path() -> 
 fn answer_delivered_during_tick_disables_silent_tick_and_deferred_quota_resume_is_idempotent()
 -> Result<()> {
     // 1. A human answer delivered mid-tick replaces `requests.inputId` without
-    //    creating a new request; `tick_only_turn` must immediately return false
+    //    creating a new request; `requests_allow_silence` must immediately return false
     //    so the harness still enforces a final answer.
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
@@ -2761,7 +2777,7 @@ fn answer_delivered_during_tick_disables_silent_tick_and_deferred_quota_resume_i
         "type":"message","id":tick_msg.id,"role":"user","content":[{"type":"input_text","text":tick_msg.prompt}]
     }}))?;
     store.event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
-    assert!(store.tick_only_turn(&id)?);
+    assert!(store.requests_allow_silence(&id)?);
 
     let question = store.ask_question(&id, json!({"questions":[{"question":"Proceed?"}]}))?;
     let qid = question.request.expect("request").questions[0].id.clone();
@@ -2769,7 +2785,7 @@ fn answer_delivered_during_tick_disables_silent_tick_and_deferred_quota_resume_i
     store.answer_question(&id, &question.id, answers)?;
     let _ = store.take_answers(&id, &Default::default())?;
     assert!(
-        !store.tick_only_turn(&id)?,
+        !store.requests_allow_silence(&id)?,
         "a human answer delivered during a tick must disable silent-tick completion"
     );
 

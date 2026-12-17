@@ -50,9 +50,11 @@
   flex: none;
   padding: 5px 8px;
   border: 0;
-  color: var(--text);
   font-weight: 550;
   border-radius: 6px;
+}
+.placement-undo button:where(:not(.primary)) {
+  color: var(--text);
   background: transparent;
 }
 .placement-undo .undo-head button {
@@ -89,15 +91,8 @@
   padding: 0 4px;
   border-radius: 4px;
 }
-.placement-undo button:enabled:hover {
+.placement-undo button:not(.primary):enabled:hover {
   background: var(--hover);
-}
-.placement-undo .undo-primary {
-  background: var(--accent);
-  color: var(--accent-ink);
-}
-.placement-undo .undo-primary:enabled:hover {
-  background: var(--accent-hover);
 }
 .placement-undo .undo-time {
   flex: none;

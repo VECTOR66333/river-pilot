@@ -569,6 +569,52 @@ it.each([false, true])(
   },
 );
 
+it.each([
+  ['sidebar', 'bar'],
+  ['sidebar', 'keyboard'],
+  ['number shortcut', 'bar'],
+  ['chief shortcut', 'bar'],
+  ['chief icon', 'bar'],
+])(
+  'keeps the surviving thread when explicitly picked with the %s before Undo via %s',
+  async (pick, source) => {
+    const split = { left: 'selected', right: 'other', ratio: 0.4, focus: 'left' };
+    localStorage.setItem('river-pilot-split', JSON.stringify(split));
+    await start();
+    await link(connected(1, ['placement_undo']));
+    actReply = ({ action, id }) => ({ id, rev: action === 'undo_placement' ? 3 : 2 });
+    await threadAction('retire');
+    await publishRows(
+      2,
+      thread('selected', { rev: 2, placement: 'retired' }),
+      thread('other', { rev: 2, delegate: pick === 'chief shortcut' || pick === 'chief icon' }),
+    );
+    expect(selected()).toBe('other');
+    const shortcut = (key: string, shiftKey = false) =>
+      act(async () => {
+        const event = new KeyboardEvent('keydown', {
+          key,
+          shiftKey,
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        document.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+      });
+    if (pick === 'sidebar') await click('[data-thread="other"] .thread-select');
+    else if (pick === 'chief icon') await click('.chief-icon > button');
+    else if (pick === 'number shortcut') await shortcut('1');
+    else await shortcut('c', true);
+    if (source === 'bar') await click('.undo-foot kbd');
+    else await shortcut('z');
+    expect(acts('undo_placement')).toBe(1);
+    await publishRows(3, thread('selected', { rev: 3 }));
+    expect(selected()).toBe('other');
+    expect(pills()).toBe(0);
+  },
+);
+
 it.each([false, true])(
   'waits for the restored row before restoring a split (navigated: %s)',
   async (navigated) => {

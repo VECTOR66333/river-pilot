@@ -199,9 +199,14 @@ function ThreadPane({
   // keeps the conversation-wide drop zone.
   const [slot] = useState(dropSlot);
   const zone = useFileDropZone(slot.target);
-  // Swap and Close act on the split, not on this pane's thread.
+  // React captures portal events here too. Only a press inside this pane
+  // can select it. Dismissing an alert, like Swap and Close, isn't navigation.
   const focusFrom = (event: React.SyntheticEvent) => {
-    if (!(event.target as Element).closest('.split-pane-button')) focus(thread.id);
+    const target = event.target as Element;
+    if (!event.currentTarget.contains(target)) return;
+    if (target.closest('.split-pane-button, .thread-alert-dismiss, .thread-alert-dismiss-all'))
+      return;
+    focus(thread.id);
   };
   const style: CSSProperties | undefined =
     split && side ? { gridColumn: side === 'left' ? 1 : 3 } : undefined;

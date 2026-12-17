@@ -29,7 +29,12 @@ export function Toast() {
   }, [current]);
   return current
     ? createPortal(
-        <div className="toast" role="status" ref={element}>
+        <div
+          className="toast"
+          role="status"
+          ref={element}
+          onMouseDown={(event) => event.preventDefault()}
+        >
           {current.text}
         </div>,
         // A modal dialog covers the body, so a toast for something in one shows inside it.

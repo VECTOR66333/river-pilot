@@ -260,12 +260,12 @@ it.each([
         },
       });
     });
+    const activate = vi.fn();
+    document.addEventListener('click', activate);
     await act(async () => rowButton('Retire Remote')!.click());
     if (hub && owner) {
       expect(sent('place_with_undo')).toHaveLength(1);
-      await act(async () =>
-        container.querySelector<HTMLButtonElement>('.undo-foot button')!.click(),
-      );
+      await act(async () => container.querySelector<HTMLElement>('.undo-foot kbd')!.click());
       const commands = vi.mocked(appAction).mock.calls.filter(([action]) => 'token' in action);
       expect(commands.map(([a]) => a.action)).toEqual(['place_with_undo', 'undo_placement']);
       expect(commands.every(([, command]) => command?.id)).toBe(true);
@@ -273,6 +273,11 @@ it.each([
       expect(sent('place_with_undo')).toEqual([]);
       expect(document.querySelector('.placement-confirm')).not.toBeNull();
     }
+    document.removeEventListener('click', activate);
+    expect(activate).not.toHaveBeenCalled();
+    expect(container.querySelector('.thread-row.selected')?.getAttribute('data-thread')).toBe(
+      local.id,
+    );
   },
 );
 

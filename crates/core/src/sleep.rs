@@ -221,17 +221,11 @@ pub(crate) fn quota_retry_after(
     Some(now + chrono::Duration::seconds(cooldown as i64))
 }
 
-fn is_tick_user_item(item: &Value) -> bool {
-    item.get("message")
-        .and_then(|value| serde_json::from_value::<Message>(value.clone()).ok())
-        .is_some_and(|message| {
-            matches!(
-                message,
-                Message::Notice {
-                    notice: Notice::Tick { .. }
-                }
-            )
-        })
+fn item_notice(item: &Value) -> Option<Notice> {
+    match serde_json::from_value::<Message>(item.get("message")?.clone()).ok()? {
+        Message::Notice { notice } => Some(notice),
+        _ => None,
+    }
 }
 
 /// How long after thread `id` on `host` goes idle, or fails, its tick
@@ -458,67 +452,52 @@ impl Store {
         Ok(thread)
     }
 
-    /// Whether every currently active request on thread `id` is a scheduled
-    /// safety-net `Notice::Tick` with no subsequent human, answer, or peer
-    /// inputs (so the harness allows a silent completion without injecting a
-    /// final-answer reminder, while human messages, delivered answers,
-    /// thread-caller requests, and reminders still require an answer).
-    pub(crate) fn tick_only_turn(&self, id: &str) -> Result<bool> {
+    /// Peer events reset tick backoff but don't ask for a reply. A peer work
+    /// request, unlike an event, joins the active requests checked here.
+    pub(crate) fn requests_allow_silence(&self, id: &str) -> Result<bool> {
         let active = self.requests(id, RequestState::Active)?;
-        if active.is_empty()
-            || active
-                .iter()
-                .any(|request| !matches!(request.caller, Caller::User))
-        {
+        if active.is_empty() {
             return Ok(false);
         }
-        let mut min_seq: Option<i64> = None;
-        let mut tick_ids = HashSet::with_capacity(active.len());
+        // A peer wake can start a fresh session while a request stays open.
+        // Its final reply survives the session, but accepting a new input
+        // (including a question answer) clears completionReplyId.
+        let mut input = self.conn.prepare(
+            "SELECT i.id, i.seq, i.body, json_extract(r.body,'$.completionReplyId') IS NOT NULL
+             FROM requests r JOIN items i ON i.thread_id=r.thread_id
+               AND i.id=coalesce(json_extract(r.body,'$.inputId'),r.id)
+             WHERE r.thread_id=?1 AND r.id=?2",
+        )?;
+        let mut first = i64::MAX;
+        let mut inputs = HashSet::with_capacity(active.len());
         for request in &active {
-            let input_id: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT json_extract(body,'$.inputId') FROM requests WHERE thread_id=?1 AND id=?2",
-                    params![id, request.id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .flatten();
-            if let Some(input_id) = input_id.as_deref()
-                && input_id != request.id
-            {
-                return Ok(false);
-            }
-            let row: Option<(i64, String)> = self
-                .conn
-                .query_row(
-                    "SELECT seq, body FROM items WHERE thread_id=?1 AND id=?2",
-                    params![id, request.id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let Some((item_seq, body)) = row else {
+            let mut rows = input.query(params![id, request.id])?;
+            let Some(row) = rows.next()? else {
                 return Ok(false);
             };
-            let item: Value = serde_json::from_str(&body)?;
-            if !is_tick_user_item(&item) {
-                return Ok(false);
+            let input_id: String = row.get(0)?;
+            let answered: bool = row.get(3)?;
+            if !answered {
+                if !matches!(request.caller, Caller::User) || input_id != request.id {
+                    return Ok(false);
+                }
+                let item = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                if !matches!(
+                    item_notice(&item),
+                    Some(Notice::Tick { .. } | Notice::Restart { .. })
+                ) {
+                    return Ok(false);
+                }
             }
-            min_seq = Some(min_seq.map_or(item_seq, |cur| cur.min(item_seq)));
-            tick_ids.insert(request.id.as_str());
+            first = first.min(row.get(1)?);
+            inputs.insert(input_id);
         }
-        let turn_start_seq = min_seq.unwrap_or(0);
         let mut stmt = self.conn.prepare(
-            "SELECT id, json_extract(body,'$.kind') FROM items WHERE thread_id=?1 AND seq>?2",
+            "SELECT id FROM items WHERE thread_id=?1 AND seq>?2 AND json_extract(body,'$.kind')='user'",
         )?;
-        let mut rows = stmt.query(params![id, turn_start_seq])?;
+        let mut rows = stmt.query(params![id, first])?;
         while let Some(row) = rows.next()? {
-            let item_id: String = row.get(0)?;
-            if tick_ids.contains(item_id.as_str()) {
-                continue;
-            }
-            let kind: Option<String> = row.get(1)?;
-            if matches!(kind.as_deref(), Some("user" | "peer")) {
+            if !inputs.contains(&row.get::<_, String>(0)?) {
                 return Ok(false);
             }
         }
@@ -569,7 +548,7 @@ impl Store {
                 return Ok(false);
             };
             let item: Value = serde_json::from_str(&body)?;
-            if !is_tick_user_item(&item) {
+            if !matches!(item_notice(&item), Some(Notice::Tick { .. })) {
                 return Ok(false);
             }
             let started_seq: i64 = self

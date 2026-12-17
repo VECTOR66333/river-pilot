@@ -2071,20 +2071,20 @@ export function App() {
   // several times. Only navigation or layout changes outside those moves
   // invalidate their saved selections, even if the user ends up back here.
   const placementView = useRef({ automatic: false, generation: 0, waiting: new Set<() => void>() });
-  useEffect(() => {
+  const forgetPlacementSelection = useCallback(() => {
     const view = placementView.current;
-    const changed = () => {
-      if (view.automatic) return;
-      view.generation++;
-      view.waiting.clear();
-    };
-    const stopNavigation = navigation.subscribe(changed);
-    const stopSplit = splitStore.subscribe(changed);
+    if (view.automatic) return;
+    view.generation++;
+    view.waiting.clear();
+  }, []);
+  useEffect(() => {
+    const stopNavigation = navigation.subscribe(forgetPlacementSelection);
+    const stopSplit = splitStore.subscribe(forgetPlacementSelection);
     return () => {
       stopNavigation();
       stopSplit();
     };
-  }, [navigation, splitStore]);
+  }, [navigation, splitStore, forgetPlacementSelection]);
   const showPlacementView = useCallback(
     (location: Location, split?: SplitView) => {
       const view = placementView.current;
@@ -2255,9 +2255,14 @@ export function App() {
   );
   const navigate = useCallback(
     (location: Location, options?: NavigateOptions) => {
+      // A link or search result can point to the already visible thread.
+      // Navigation won't notify subscribers for an unchanged location.
+      const before = navigation.getMove();
       navigation.navigate(location, options);
+      if (location.thread && !options?.replace && navigation.getMove() === before)
+        forgetPlacementSelection();
     },
-    [navigation],
+    [navigation, forgetPlacementSelection],
   );
   const select = useCallback(
     (id: string, options?: NavigateOptions) => {
@@ -2266,10 +2271,15 @@ export function App() {
       setSurface('chat');
       closeSheet('threads');
       const current = navigation.getState().current.location;
-      if (id === current.thread && !current.destination) return;
+      if (id === current.thread && !current.destination) {
+        // Picking the survivor of a closed split is a choice too. Navigation
+        // won't publish a change, but Undo mustn't replace that selection.
+        forgetPlacementSelection();
+        return;
+      }
       navigate({ ...savedThreadLocation(id), warpFilter: current.warpFilter }, options);
     },
-    [navigate, navigation, closeSheet, setSurface],
+    [navigate, navigation, closeSheet, setSurface, forgetPlacementSelection],
   );
   /** Reveals the active thread's chatbox, closing any covering workspace sheet or takeover tab. */
   const revealChat = useCallback(() => {
@@ -2330,6 +2340,7 @@ export function App() {
         return;
       }
       if (id === current.thread && !current.destination) {
+        forgetPlacementSelection();
         if (takeover && current.document) showChat();
         else setChatFront(true);
         return;
@@ -2353,6 +2364,7 @@ export function App() {
       closeSheet,
       takeover,
       navigate,
+      forgetPlacementSelection,
       focusPane,
       showChat,
       select,
@@ -4382,6 +4394,9 @@ export function App() {
       const take = () => {
         e.preventDefault();
       };
+      const pickThread = (showing: boolean, open: () => void) => {
+        if (!openPlace(e, showing, open)) forgetPlacementSelection();
+      };
       const local = thread;
       const active = roots
         .filter((branch) => branch.thread.placement === 'active')
@@ -4398,7 +4413,7 @@ export function App() {
           openPlace(e, destinationShows('prs'), () => showDestination('prs'));
           break;
         case 'open_chief':
-          openPlace(e, chiefShows(), openChief);
+          pickThread(chiefShows(), openChief);
           break;
         case 'settings':
           // The menu bar's item, its key where the menu does not take it, or the palette.
@@ -4465,7 +4480,7 @@ export function App() {
         case 'select_thread': {
           const next = active[hit.n - 1];
           if (next)
-            openPlace(e, local?.id === next.id && !activity, () => {
+            pickThread(local?.id === next.id && !activity, () => {
               if (next.warp) setWarpCollapsed(next.warp, false);
               select(next.id);
             });
@@ -4769,6 +4784,7 @@ export function App() {
     config,
     roots,
     select,
+    forgetPlacementSelection,
     destinationShows,
     creating,
     importing,
@@ -5680,6 +5696,7 @@ export function App() {
       <aside
         className="sidebar"
         data-empty-setup={setupHidesList ? setupStep : undefined}
+        onClickCapture={menu ? () => setMenu(undefined) : undefined}
         {...sidebarFileDrop}
       >
         <RenderFailure part="thread list">
@@ -6602,7 +6619,7 @@ interface ThreadActionProps {
 
 function ThreadActions({ t, closes, handlers }: ThreadActionProps) {
   return (
-    <div className="thread-actions">
+    <div className="thread-actions" onClick={(event) => event.stopPropagation()}>
       {movable(t) &&
         PLACEMENTS.filter((entry) => entry.placement !== t.placement).map((entry) => (
           <button
