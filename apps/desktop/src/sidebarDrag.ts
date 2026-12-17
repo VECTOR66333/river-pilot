@@ -1,4 +1,5 @@
 import { sidebarDrop, splitDrop } from './sidebarDrop';
+import { registerThreadSpinner } from './threadSpinner';
 
 interface Drop {
   to: number;
@@ -78,6 +79,7 @@ export function dragSidebar({
   let splitTarget: (typeof splitRows)[number] | null = null;
   let gapBounds = sourceBox;
   const animations = new Map<HTMLElement, Animation>();
+  const stopSpinners: (() => void)[] = [];
   const rows = () =>
     [...preview.querySelectorAll<HTMLElement>('.thread-family[data-depth="0"]')].filter(
       (row) => row !== gap && !gap.contains(row),
@@ -301,6 +303,13 @@ export function dragSidebar({
     list.before(preview);
     list.style.display = 'none';
     document.body.append(ghost);
+    for (const root of [preview, ghost]) {
+      for (const arc of root.querySelectorAll(
+        '.thread-indicator.running .thread-spinner-arc[data-visible="true"]',
+      )) {
+        stopSpinners.push(registerThreadSpinner(arc));
+      }
+    }
     nav.scrollTop = scrollStart;
     measure();
     paint();
@@ -326,6 +335,7 @@ export function dragSidebar({
     window.removeEventListener('resize', cancel);
     window.removeEventListener('keydown', key);
     for (const animation of animations.values()) animation.cancel();
+    while (stopSpinners.length) stopSpinners.pop()!();
     preview?.remove();
     ghost?.remove();
     list.style.display = display;

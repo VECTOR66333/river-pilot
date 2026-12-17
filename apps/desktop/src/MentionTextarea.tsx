@@ -33,7 +33,13 @@ type Props = Omit<
   /** Append an offered suggestion as one undoable edit, preserving attachment chips. */
   appendSuggestion?: Ref<(text: string) => boolean>;
   /** Insert written text (e.g. a completion or brief reference) as one undoable edit. */
-  insertWritten?: Ref<(text: string, range?: { start: number; end: number }) => boolean>;
+  insertWritten?: Ref<
+    (
+      text: string,
+      range?: { start: number; end: number },
+      options?: { append?: boolean },
+    ) => boolean
+  >;
 };
 
 const MIRRORED = [
@@ -254,39 +260,40 @@ export function MentionTextarea({
 
   useImperativeHandle(
     insertWritten,
-    () => (snippet: string, range?: { start: number; end: number }) => {
-      const element = input.current;
-      if (!element || element.readOnly || element.disabled) return false;
-      let from: number;
-      let to: number;
-      let inserted = snippet;
-      if (range) {
-        from = range.start;
-        to = range.end;
-      } else {
-        const focused = document.activeElement === element;
-        const selStart = focused ? element.selectionStart : view.shown.length;
-        const selEnd = focused ? element.selectionEnd : view.shown.length;
-        from = writtenOffset(view, selStart, selStart === selEnd ? 'end' : 'start');
-        to = writtenOffset(view, selEnd, 'end');
-        const before = value.slice(0, from);
-        const after = value.slice(to);
-        const lead = before && !/\s$/.test(before) ? ' ' : '';
-        const trail = /^\s/.test(after) ? '' : ' ';
-        inserted = `${lead}${snippet}${trail}`;
-      }
-      const next = value.slice(0, from) + inserted + value.slice(to);
-      const nextView = composerText(next);
-      const caret = from + inserted.length;
-      const shownCaret = shownOffset(nextView, caret);
-      element.focus({ preventScroll: true });
-      commit(
-        { text: next, caret, shown: nextView.shown, shownCaret, from, to, inserted },
-        'insertReplacementText',
-        shownCaret,
-      );
-      return true;
-    },
+    () =>
+      (snippet: string, range?: { start: number; end: number }, options?: { append?: boolean }) => {
+        const element = input.current;
+        if (!element || element.readOnly || element.disabled) return false;
+        let from: number;
+        let to: number;
+        let inserted = snippet;
+        if (range) {
+          from = range.start;
+          to = range.end;
+        } else {
+          const focused = !options?.append && document.activeElement === element;
+          const selStart = focused ? element.selectionStart : view.shown.length;
+          const selEnd = focused ? element.selectionEnd : view.shown.length;
+          from = writtenOffset(view, selStart, selStart === selEnd ? 'end' : 'start');
+          to = writtenOffset(view, selEnd, 'end');
+          const before = value.slice(0, from);
+          const after = value.slice(to);
+          const lead = before && !/\s$/.test(before) ? ' ' : '';
+          const trail = /^\s/.test(after) ? '' : ' ';
+          inserted = `${lead}${snippet}${trail}`;
+        }
+        const next = value.slice(0, from) + inserted + value.slice(to);
+        const nextView = composerText(next);
+        const caret = from + inserted.length;
+        const shownCaret = shownOffset(nextView, caret);
+        if (!options?.append) element.focus({ preventScroll: true });
+        commit(
+          { text: next, caret, shown: nextView.shown, shownCaret, from, to, inserted },
+          'insertReplacementText',
+          shownCaret,
+        );
+        return true;
+      },
   );
 
   function travel(direction: 'undo' | 'redo') {

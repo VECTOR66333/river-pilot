@@ -1,6 +1,7 @@
 import {
   type CSSProperties,
   type RefObject,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -8,7 +9,9 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { act } from './api';
+import { ThreadTitles } from './hooks';
 import { workingLabel } from './ThreadIndicator';
+import { useSpinner } from './threadSpinner';
 import { duration, toolLabel, useNow } from './Trace';
 import type { Item, Thread } from './types';
 
@@ -35,6 +38,7 @@ export function RunningWork({
   fail(error: unknown): void;
 }) {
   const calls = runningCalls(thread, items);
+  const titles = useContext(ThreadTitles);
   const [open, setOpen] = useState(false);
   const visible = useVisibleCalls(scroller, calls);
   const now = useNow(open);
@@ -42,6 +46,7 @@ export function RunningWork({
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const place = usePlacement(open, trigger, popover);
+  const spinner = useSpinner();
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {
@@ -78,7 +83,7 @@ export function RunningWork({
           setOpen(!open);
         }}
       >
-        <span className="running-spinner" aria-hidden="true" />
+        <span ref={spinner} className="running-spinner" aria-hidden="true" />
         {thread.waitingOnTools
           ? workingLabel(thread)
           : `${count} ${count === 1 ? 'tool' : 'tools'} running`}
@@ -93,7 +98,7 @@ export function RunningWork({
             style={place}
           >
             {calls.map((item) => {
-              const label = toolLabel(item);
+              const label = toolLabel(item, titles);
               return (
                 <div key={item.id} className="running-row" data-running-call={item.id}>
                   <span className="running-title" title={label}>

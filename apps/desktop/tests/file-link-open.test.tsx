@@ -1173,6 +1173,17 @@ describe('remote-host file link opening, error reporting, and zero-jump loading'
     await act(async () => root.render(<Harness history={history} readImage={readImage} />));
     expect(activeTabId()).toBe('tab-instructions');
 
+    // Inactive restored FileEditor tabs stay unmounted until activated; open chart.png once
+    // and switch back to Instructions so it represents an already-opened tab watching in the background.
+    expect(mockFileErrorCallbacks.get(chartPath)).toBeUndefined();
+    await act(async () => {
+      document.getElementById(`tab-${chartTabId}`)!.click();
+    });
+    await act(async () => {
+      document.getElementById('tab-instructions')!.click();
+    });
+    expect(activeTabId()).toBe('tab-instructions');
+
     // Simulate FileEditor's watcher failing with "not editable text" after PNG bytes were written.
     const reportEditorError = mockFileErrorCallbacks.get(chartPath);
     expect(reportEditorError).toBeDefined();

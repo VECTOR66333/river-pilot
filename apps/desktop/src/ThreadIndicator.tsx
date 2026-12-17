@@ -1,6 +1,5 @@
-import { useEffect } from 'react';
 import { hostOf, useHostDirectory, useOwnerSilence } from './hosts';
-import { animateThreadSpinners } from './threadSpinner';
+import { useThreadSpinner } from './threadSpinner';
 import type { Status, Thread } from './types';
 import { formatWakeTime, sleepLabel } from './threadSleep';
 import { threadShape } from './threadShape';
@@ -162,9 +161,7 @@ export function ThreadIndicator({
     review,
     subthreads: waiting || undefined,
   });
-  useEffect(() => {
-    if (running) return animateThreadSpinners();
-  }, [running]);
+  const arc = useThreadSpinner(shape === 'arc');
   return (
     <span
       className={`thread-indicator ${sleeping ? 'sleeping' : status}${silent ? ' host-silent' : ''}${unread ? ' unread' : ''}${hasDraft ? ' draft' : ''}${hasAlert ? ' alert' : ''}${openTask ? ' open-task' : ''}${armed ? ' armed' : ''}${paused ? ' persistent-paused' : ''}${review ? ' review' : ''}${waiting === 'blocked' ? ' blocked' : ''}`}
@@ -186,6 +183,7 @@ export function ThreadIndicator({
           // repaints the row without replacing its glyphs.
           <>
             <circle
+              ref={arc}
               className="thread-status-glyph thread-spinner-arc"
               data-indicator="spinner"
               data-visible={shape === 'arc'}

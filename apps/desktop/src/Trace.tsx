@@ -325,6 +325,8 @@ function subject(
         finish: 'Accept thread result',
         report: 'Report to thread',
       };
+      if (waitTargets(tool).length)
+        return { verb: tense('Waiting on', 'Waited on'), object: '', detail: '' };
       return {
         verb: labels[str(a.op)] || 'Manage warp',
         object: str(a.op === 'spawn' ? a.title : a.op === 'create' ? a.name : undefined),
@@ -416,15 +418,46 @@ function fields(tool: Tool): [string, string][] {
     ]);
 }
 
-/** One line naming what a tool call does. */
-export function toolLabel(item: Item): string {
-  const tool = toolOf(item);
+function commandTitle(tool: Tool, running: boolean): string {
   const a = args(tool);
-  if (tool.name === 'bash' || tool.name === 'shell') {
-    const command = preview(a.command).trim().replace(/\s+/g, ' ');
-    return str(a.description).trim() || command.slice(0, 90) || 'Command';
-  }
+  const line = preview(a.command).trim().replace(/\s+/g, ' ');
+  return (
+    str(a.description).trim() ||
+    line.slice(0, 90) ||
+    (running ? 'Generating command…' : 'Command unavailable')
+  );
+}
+
+/** The threads a `warp` wait names, each once. */
+function waitTargets(tool: Tool): string[] {
+  const a = args(tool);
+  if (tool.name !== 'warp' || a.op !== 'wait' || !Array.isArray(a.threads)) return [];
+  return [...new Set(a.threads.filter((id): id is string => typeof id === 'string' && !!id))];
+}
+
+/**
+ * The heading a tool call's row shows in the transcript: what it does and to
+ * what. A command's heading is its description or its command line, with no
+ * verb. `titles` names the threads a wait waits on.
+ */
+export function toolHeading(
+  item: Item,
+  titles: Record<string, string>,
+): { verb: string; object: string } {
+  const tool = toolOf(item);
+  const running = item.state === 'running' || item.state === 'pending';
+  if (tool.name === 'bash' || tool.name === 'shell')
+    return { verb: '', object: commandTitle(tool, running) };
   const { verb, object } = subject(tool, item.state);
+  const targets = waitTargets(tool);
+  if (targets.length)
+    return { verb, object: targets.map((id) => titles[id] || 'Unavailable thread').join(', ') };
+  return { verb, object };
+}
+
+/** One line naming what a tool call does. */
+export function toolLabel(item: Item, titles: Record<string, string>): string {
+  const { verb, object } = toolHeading(item, titles);
   return [verb, object].filter(Boolean).join(' ');
 }
 
@@ -535,8 +568,7 @@ export function RunBlock({ item }: { item: Item }) {
   const running = item.state === 'running' || item.state === 'pending';
   const description = str(a.description).trim();
   const line = command.trim().replace(/\s+/g, ' ');
-  const title =
-    description || line.slice(0, 90) || (running ? 'Generating command…' : 'Command unavailable');
+  const title = commandTitle(tool, running);
   const folder = str(a.cwd) || str(a.workdir);
   const used = programs(command);
   const output = stripAnsi(tool.output ?? '').trimEnd();
@@ -640,16 +672,7 @@ export function ToolLine({
   const titles = useContext(ThreadTitles);
   const openThread = useContext(OpenThread);
   const tool = toolOf(item);
-  const parameters = args(tool);
-  const waiting = tool.name === 'warp' && parameters.op === 'wait';
-  const targets =
-    waiting && Array.isArray(parameters.threads)
-      ? [
-          ...new Set(
-            parameters.threads.filter((id): id is string => typeof id === 'string' && !!id),
-          ),
-        ]
-      : [];
+  const targets = waitTargets(tool);
   if (!nested && (tool.name === 'bash' || tool.name === 'shell')) return <RunBlock item={item} />;
   const url = prUrl(tool);
   if (url) return <PrToolLine item={item} tool={tool} url={url} nested={nested} />;
@@ -666,9 +689,7 @@ export function ToolLine({
     >
       <summary title={localTimestamp(item.at)}>
         <strong>
-          <span className={running ? 'shimmer' : undefined}>
-            {waiting && targets.length ? (running ? 'Waiting on' : 'Waited on') : verb}
-          </span>
+          <span className={running ? 'shimmer' : undefined}>{verb}</span>
         </strong>
         {targets.map((id) => (
           <button

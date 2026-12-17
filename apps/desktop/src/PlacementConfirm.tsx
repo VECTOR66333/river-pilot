@@ -130,15 +130,27 @@ export function PlacementConfirm({
   const blocked = retiring && running;
   // Default to Cancel on open, after a refusal, and when live work disables Retire.
   useLayoutEffect(() => cancel.current!.focus({ preventScroll: true }), [refusal, blocked]);
-  // Focus goes back to `returnFocus`, if it is still there, once the popover
-  // closes. A layout cleanup, so a confirmation that replaces this one takes
-  // focus after it.
-  useLayoutEffect(
-    () => () => {
-      if (returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus();
-    },
-    [returnFocus],
-  );
+  // A replacement confirmation takes focus after this cleanup. Don't take
+  // it back from an editor the user entered while the move was pending.
+  useLayoutEffect(() => {
+    const dialog = box.current!;
+    return () => {
+      const active = document.activeElement;
+      if (active && active !== document.body && !dialog.contains(active)) return;
+      if (
+        returnFocus instanceof HTMLElement &&
+        returnFocus.isConnected &&
+        returnFocus !== document.body
+      ) {
+        returnFocus.focus({ preventScroll: true });
+        if (document.activeElement === returnFocus) return;
+      }
+      // The initiating menu may have closed or the move removed its row.
+      document
+        .querySelector<HTMLElement>('.sidebar-focus [aria-checked="true"]')
+        ?.focus({ preventScroll: true });
+    };
+  }, [returnFocus]);
   // Tab stays on the popover's two buttons while it is open, and on the
   // popover itself while a move waits with both buttons off.
   const trap = (event: KeyboardEvent<HTMLDivElement>) => {

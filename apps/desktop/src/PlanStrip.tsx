@@ -3,6 +3,7 @@ import { activePlan, planProgress } from './composerAssist';
 import { usePlans } from './planStore';
 import type { Artifact, PlanTask } from './types';
 import { openPlanClicked } from './planButtons';
+import { useSpinner } from './threadSpinner';
 
 /**
  * The plan a thread is working through, above the composer: each task with
@@ -60,8 +61,9 @@ const marks: Record<PlanTask['status'], string> = {
 
 /** A task's state as a small mark: a check, a spinner, or an empty circle still to fill. */
 function TaskMark({ status }: { status: PlanTask['status'] }) {
+  const spinner = useSpinner(status === 'in_progress');
   return (
-    <span className="plan-task-mark" role="img" aria-label={marks[status]}>
+    <span ref={spinner} className="plan-task-mark" role="img" aria-label={marks[status]}>
       {status === 'completed' && (
         <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
           <path

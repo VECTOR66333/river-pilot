@@ -53,6 +53,13 @@ function clearThreadPageData(threadId: string) {
 }
 import { clearPigeons, createPigeonPost } from './pigeonPost';
 import { useFileDropZone, type FileDropTarget } from './fileDrop';
+import {
+  canDropFilesOnThread,
+  createThreadDropBus,
+  useSidebarFileDrop,
+  type ThreadDropPayload,
+  type ThreadDropRecipient,
+} from './sidebarFileDrop';
 import { SessionContext } from './session';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -67,6 +74,14 @@ import { type FullScreen, type WindowFit, watchWindowFit } from './windowWatch';
 import { confirm } from '@tauri-apps/plugin-dialog';
 import { ChangeWorkspace } from './ChangeWorkspace';
 import { workflow } from './api';
+import {
+  PLACEMENT_UNDO,
+  focusPlacement,
+  placementReceipt,
+  type PlacementResult,
+  usePlacementUndo,
+} from './placementUndo';
+import { PlacementUndoBar } from './PlacementUndoBar';
 import { watchHistory, type HistoryState } from './localHistory';
 import {
   applyIntent,
@@ -87,6 +102,7 @@ import {
   refuse,
   repeatable,
   commandOf,
+  expiredPlacement,
   isRepeated,
   sendsCommand,
   showingHost,
@@ -180,6 +196,7 @@ import {
   fileHost,
   hostIdOf,
   hostName,
+  hostsSnapshot,
   hostWorkspace,
   isLocal,
   loadHosts,
@@ -213,7 +230,7 @@ import { closeSender } from './closes';
 import { isLinkError, refusedAsRepeat } from './linkError';
 import { windowDoes } from './windowCapabilities';
 import { attachReachable, linkEpoch, linkReturns, noteSync } from './linkEpoch';
-import { dismissNotice, errorText, reportUnscoped, showNotice } from './report';
+import { dismissNotice, errorText, report, reportUnscoped, showNotice } from './report';
 import {
   NoticeCards,
   SHORTCUTS_NOT_APPLIED,
@@ -531,6 +548,18 @@ const HOLD_AFTER_LEAVE_MS = 10_000;
 /** How long a sent edit waits for its host before its row says it is not confirmed yet. */
 const UNCONFIRMED_MS = 30_000;
 
+function awaitingDraft(intent: Intent) {
+  return (
+    intent.sentAt === undefined &&
+    intent.action.action === 'place_with_undo' &&
+    intent.action.placement === 'retired'
+  );
+}
+
+function canUndo(thread: Thread, hub: readonly string[]) {
+  return hub.includes(PLACEMENT_UNDO) && ownerSupports(thread.host, PLACEMENT_UNDO, hub);
+}
+
 /** Where a toast about thread `threadId` points: its sidebar row, else the status bar. */
 function rowAnchor(threadId: string): HTMLElement | null {
   return (
@@ -696,6 +725,13 @@ export function App() {
       if (fileDrop.current === target) fileDrop.current = null;
     };
   }, []);
+  const [threadDropBus] = useState(createThreadDropBus);
+  useEffect(() => () => threadDropBus.dispose(), [threadDropBus]);
+  const registerThreadDrop = useCallback(
+    (threadId: string, recipient: ThreadDropRecipient) =>
+      threadDropBus.register(threadId, recipient),
+    [threadDropBus],
+  );
   useEffect(() => {
     if (!initialized) return;
     startupTranscript.current?.();
@@ -1422,7 +1458,7 @@ export function App() {
   );
   /** Threads with an edit sent `UNCONFIRMED_MS` ago or more that has not settled. */
   const [unconfirmed, setUnconfirmed] = useState<ReadonlySet<string>>(() => new Set());
-  /** Of `unconfirmed`, the threads with an edit their host has not answered at all. */
+  /** Threads with an edit their host has not answered at all. */
   const [unanswered, setUnanswered] = useState<ReadonlySet<string>>(() => new Set());
   /** Created threads whose create answer a dropped link lost (`uncertainCreates`), for the Discard item. */
   const [lostCreates, setLostCreates] = useState<ReadonlySet<string>>(() => new Set());
@@ -1445,13 +1481,16 @@ export function App() {
     )) {
       announcedIntents.current.add(intent.id);
       const thread = stateRef.current.threads.find((entry) => entry.id === intent.threadId);
-      showToast(pendingNote(intent.action, hostName(thread)), rowAnchor(intent.threadId));
+      if (intent.action.action !== 'place_with_undo' && intent.action.action !== 'undo_placement')
+        showToast(pendingNote(intent.action, hostName(thread)), rowAnchor(intent.threadId));
     }
     for (const id of lost) ids.add(id);
     const unchanged = (next: Set<string>) => (current: ReadonlySet<string>) =>
       current.size === next.size && [...next].every((id) => current.has(id)) ? current : next;
     setUnconfirmed(unchanged(ids));
-    setUnanswered(unchanged(unansweredThreads(pendingIntents.current.values(), due)));
+    setUnanswered(
+      unchanged(unansweredThreads(pendingIntents.current.values(), due, Date.now() - 3_000)),
+    );
     setLostCreates(unchanged(lost));
     const nextFlags = pendingThreadFlags(pendingIntents.current.values());
     setPendingFlags((current) => {
@@ -1465,10 +1504,6 @@ export function App() {
       return current;
     });
   });
-  useEffect(() => {
-    const timer = setInterval(() => markUnconfirmed.current(), 1_000);
-    return () => clearInterval(timer);
-  }, []);
   /**
    * Every local-first edit, in the order it was made, until its thread's
    * host settles it. Order matters within one thread, so each thread's
@@ -1489,7 +1524,7 @@ export function App() {
    * thread. Never at once, and never on the link's every sample, which only
    * compares, so a handler that always fails runs once per change.
    */
-  const parkedIntents = useRef<Map<string, string>>(new Map());
+  const parkedIntents = useRef(new Map<string, { sent: string; intent: Intent }>());
   /** Edits committed for each thread with edits queued: a new one is a change for its thread. */
   const threadEdits = useRef<Map<string, number>>(new Map());
   /**
@@ -1500,7 +1535,14 @@ export function App() {
    */
   const changesOf = (threadId: string) =>
     `${linkEpoch()}/${threadEdits.current.get(threadId) ?? 0}`;
-  const persistQueue = () => saveDeferred(localStorage, 'hub', intentQueue.current);
+  // Don't replay a retirement after a window restart if the draft check
+  // hadn't passed yet. Once sent, replay only the original command.
+  const persistQueue = () =>
+    saveDeferred(
+      localStorage,
+      'hub',
+      intentQueue.current.filter((intent) => !awaitingDraft(intent)),
+    );
   /** Shows the host's row of `id` with the edits still pending laid over it. */
   const showHost = useCallback((id: string) => {
     setState((current) => showingHost(current, hostThreads.current, pendingIntents.current, id));
@@ -1510,14 +1552,26 @@ export function App() {
    * actions asked from menus, copies): they end with the window.
    */
   const windowWaits = useWaitOwner();
+  const placementAnswers = useRef(new Map<string, (result: PlacementResult) => void>());
   const pumpIntents = useCallback(() => {
+    const answer = (intent: Intent, result: PlacementResult) => {
+      placementAnswers.current.get(intent.id)?.(result);
+      placementAnswers.current.delete(intent.id);
+    };
+    const rejectPlacement = (intent: Intent) => {
+      pendingIntents.current.delete(intent.id);
+      setState((current) => refuse(current, hostThreads.current, pendingIntents.current, intent));
+      markUnconfirmed.current();
+      answer(intent, 'refused');
+    };
     const threads = new Set(intentQueue.current.map((intent) => intent.threadId));
     for (const threadId of threads) {
       if (pumping.current.has(threadId)) continue;
       const parked = parkedIntents.current.get(threadId);
       if (parked !== undefined) {
         // Parked by a "may have run" answer: nothing has changed since.
-        if (parked === changesOf(threadId)) continue;
+        if (parked.sent === changesOf(threadId) && !expiredPlacement(parked.intent, Date.now()))
+          continue;
         parkedIntents.current.delete(threadId);
       }
       pumping.current.add(threadId);
@@ -1531,6 +1585,18 @@ export function App() {
           threadEdits.current.delete(threadId);
           return;
         }
+        // The owner checks command age before looking up a receipt. Once
+        // expired, stop replaying and show the host row without guessing
+        // whether the gesture committed or sending a replacement mutation.
+        if (expiredPlacement(intent, Date.now())) {
+          intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+          persistQueue();
+          pendingIntents.current.delete(intent.id);
+          showHost(threadId);
+          markUnconfirmed.current();
+          answer(intent, 'expired');
+          continue;
+        }
         let stop = false;
         let resend = false;
         // An edit naming a thread its host has not confirmed, its own or
@@ -1543,6 +1609,7 @@ export function App() {
         // The window is going: the edit stays queued for the next one.
         if (exists === undefined) return;
         if (!exists) {
+          answer(intent, 'refused');
           pendingIntents.current.delete(intent.id);
           if (intent.action.action === 'set_flag') {
             failFlagChange(
@@ -1557,6 +1624,22 @@ export function App() {
           markUnconfirmed.current();
           continue;
         }
+        // The row already moved. Only sending the retirement waits for
+        // this thread's last draft save, never an unrelated thread's edit.
+        if (awaitingDraft(intent)) {
+          try {
+            await flushDrafts(threadId);
+            refuseUnsavedClose(threadId);
+          } catch (error) {
+            void report(error);
+            rejectPlacement(intent);
+            intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+            persistQueue();
+            continue;
+          }
+          intent.sentAt = Date.now();
+          persistQueue();
+        }
         intent.sentAt ??= Date.now();
         if (intent.command === undefined) {
           const thread = stateRef.current.threads.find((entry) => entry.id === threadId);
@@ -1566,18 +1649,40 @@ export function App() {
           persistQueue();
         }
         const sent = changesOf(threadId);
+        const reversible =
+          intent.action.action === 'undo_placement' || intent.action.action === 'place_with_undo';
+        const park = () => {
+          if (changesOf(threadId) !== sent) resend = true;
+          else {
+            parkedIntents.current.set(threadId, { sent, intent });
+            stop = true;
+          }
+        };
         await act(intent.action, commandOf(intent)).then(
           (reply) => {
+            if (reversible) {
+              const receipt = placementReceipt(threadId, reply);
+              if (receipt === 'unknown') return park();
+              if (receipt === 'refused') return rejectPlacement(intent);
+            }
             // The answer can beat the owner's row: the edit stays shown until
             // a row that includes it arrives.
             receiveAnswer(hostThreads.current, pendingIntents.current, intent, reply);
             if (intent.action.action === 'set_flag') {
               confirmFlagChange(intent.threadId, intent.id);
             }
-            if (isRepeated(reply)) showHost(threadId);
+            if (
+              isRepeated(reply) ||
+              (reversible && intent.rev !== undefined && !pendingIntents.current.has(intent.id))
+            )
+              showHost(threadId);
             markUnconfirmed.current();
           },
           (error: unknown) => {
+            if (reversible) {
+              void report(error);
+              return park();
+            }
             if (isLinkError(error)) {
               // The host is away: this thread's edits wait as they are.
               stop = true;
@@ -1592,12 +1697,8 @@ export function App() {
               // it does (`parks_may_have_run`): a daemon tells a window that
               // does not only of a link that dropped, never of a handler
               // that failed, which it refuses.
-              if (!windowDoes('parks_may_have_run') || changesOf(threadId) !== sent) {
-                resend = true;
-              } else {
-                parkedIntents.current.set(threadId, sent);
-                stop = true;
-              }
+              if (!windowDoes('parks_may_have_run')) resend = true;
+              else park();
               return;
             }
             pendingIntents.current.delete(intent.id);
@@ -1615,11 +1716,25 @@ export function App() {
         if (resend) continue;
         intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
         persistQueue();
+        // Let this pump release the thread before a waiting Undo queues
+        // its own edit, even on an immediately repeated receipt.
+        if (placementAnswers.current.has(intent.id)) queueMicrotask(() => answer(intent, 'done'));
       }
     }
   }, [showHost, windowWaits]);
+  useEffect(() => {
+    const timer = setInterval(() => {
+      markUnconfirmed.current();
+      // A parked command can age out even without another link event.
+      const now = Date.now();
+      for (const { intent } of parkedIntents.current.values()) {
+        if (expiredPlacement(intent, now)) return pumpIntents();
+      }
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [pumpIntents]);
   const commit = useCallback(
-    (action: Action) => {
+    (action: Action, onAnswer?: (result: PlacementResult) => void) => {
       if (!isLocalAction(action)) {
         // Once the host has every thread it names (`provisional.ts`); the
         // same action asked again meanwhile replaces this one.
@@ -1640,6 +1755,11 @@ export function App() {
           [...pendingIntents.current.values()].filter((entry) => entry.threadId === action.id),
         ),
       };
+      if (action.action === 'place_with_undo' || action.action === 'undo_placement') {
+        // The hub forwards this command to the owner, including on replay.
+        intent.command = true;
+        if (onAnswer) placementAnswers.current.set(intent.id, onAnswer);
+      }
       pendingIntents.current.set(intent.id, intent);
       if (action.action === 'set_flag') {
         beginFlagChange(intent.threadId, intent.id);
@@ -1930,6 +2050,64 @@ export function App() {
     if (!initialized) return;
     performance.mark('river-pilot-startup-committed');
   }, [initialized]);
+  const sendPlacement = useCallback(
+    (action: Action) => new Promise<PlacementResult>((resolve) => commit(action, resolve)),
+    [commit],
+  );
+  const {
+    move: reversibleMove,
+    reconcile,
+    bar,
+    undoMenu,
+    protects,
+    refused,
+  } = usePlacementUndo(sendPlacement, unanswered);
+  useEffect(() => {
+    reconcile(hostThreads.current, pendingIntents.current.values());
+  }, [reconcile, state.threads]);
+  const [automaticSelection, setAutomaticSelection] = useState<number>();
+  const autoFocusChat = automaticSelection !== navigation.getMove();
+  // Closing both sides of a split and undoing both moves changes the view
+  // several times. Only navigation or layout changes outside those moves
+  // invalidate their saved selections, even if the user ends up back here.
+  const placementView = useRef({ automatic: false, generation: 0, waiting: new Set<() => void>() });
+  useEffect(() => {
+    const view = placementView.current;
+    const changed = () => {
+      if (view.automatic) return;
+      view.generation++;
+      view.waiting.clear();
+    };
+    const stopNavigation = navigation.subscribe(changed);
+    const stopSplit = splitStore.subscribe(changed);
+    return () => {
+      stopNavigation();
+      stopSplit();
+    };
+  }, [navigation, splitStore]);
+  const showPlacementView = useCallback(
+    (location: Location, split?: SplitView) => {
+      const view = placementView.current;
+      view.automatic = true;
+      try {
+        splitStore.set(split);
+        navigation.navigate(location, { replace: true });
+        setAutomaticSelection(navigation.getMove());
+      } finally {
+        view.automatic = false;
+      }
+    },
+    [navigation, splitStore],
+  );
+  // More than one Undo receipt can beat its rows. Reopening a split while
+  // one side still looks retired would immediately prune it again.
+  useEffect(() => {
+    const { waiting } = placementView.current;
+    for (const retry of [...waiting]) {
+      waiting.delete(retry);
+      retry();
+    }
+  }, [state.threads]);
   const apply = useCallback(
     async (patch: ThreadPatch) => {
       if (patch.placement === 'retired') {
@@ -1961,7 +2139,66 @@ export function App() {
     },
     [commit],
   );
-  // Hold the entire move, including any detach, until the user confirms it.
+  // Older owners still need a confirmation. Never retry a refused reversible
+  // move as a legacy (potentially destructive) one.
+  const moveNow = useCallback(
+    async (thread: Thread, placement: 'retired' | 'backlog', close: boolean) => {
+      const { id } = thread;
+      const before = navigation.getState().current.location;
+      const split = splitStore.get();
+      if (placement === 'retired') {
+        const approval = stateRef.current.items.some(
+          (item) => item.threadId === id && item.kind === 'approval' && item.state === 'pending',
+        );
+        if (approval || thread.status === 'running' || thread.status === 'delegating') {
+          refused(
+            approval
+              ? 'Respond to the approval before retiring this thread.'
+              : 'Stop the thread before retiring it.',
+          );
+          return;
+        }
+        try {
+          refuseUnsavedClose(id);
+        } catch (error) {
+          void report(error);
+          await flushDrafts(id).catch(reportUnscoped);
+          refused('Save or clear unsaved work before retiring this thread.');
+          return;
+        }
+      }
+      focusPlacement();
+      // Prune the whole family now, before a descendant's retirement row
+      // can close its pane and select the survivor outside this move.
+      const children =
+        placement === 'retired' && split ? movingSubthreads(stateRef.current.threads, id) : [];
+      const moving = (target?: string) => target === id || children.some((t) => t.id === target);
+      const inSplit = split && (moving(split.left) || moving(split.right));
+      const leaving = placement === 'retired' && (inSplit || (close && before.thread === id));
+      const view = placementView.current;
+      const generation = view.generation;
+      if (leaving) {
+        const other = inSplit && split[otherSide(split.focus)];
+        const next = other && !moving(other) ? savedThreadLocation(other) : {};
+        showPlacementView(
+          moving(before.thread) ? { ...next, warpFilter: before.warpFilter } : before,
+        );
+      }
+      reversibleMove(thread, placement, function reselect() {
+        if (!leaving || generation !== view.generation || splitStore.get()) return;
+        const threads = stateRef.current.threads;
+        if (
+          !threads.some((t) => t.id === id && t.placement !== 'retired') ||
+          (inSplit && !pruneSplit(split, threads).split)
+        ) {
+          view.waiting.add(reselect);
+          return;
+        }
+        showPlacementView(before, split);
+      });
+    },
+    [navigation, refused, reversibleMove, showPlacementView, splitStore],
+  );
   const moveOrAsk = useCallback(
     <T,>(
       thread: Thread,
@@ -1971,6 +2208,10 @@ export function App() {
     ) => {
       const asked = departure(thread.placement, to);
       if (!asked) return run();
+      if (asked !== 'finished' && canUndo(thread, capabilities.current))
+        return moveNow(thread, asked, offersClose(thread, closableNow.current)).then(
+          () => undefined,
+        );
       moveKey.current += 1;
       const next = {
         key: moveKey.current,
@@ -1989,7 +2230,7 @@ export function App() {
       }));
       return Promise.resolve(undefined);
     },
-    [],
+    [moveNow],
   );
   // Every edit the user makes in the window comes through here; `from` is
   // the control that asked for it.
@@ -2052,6 +2293,85 @@ export function App() {
   );
   /** Focuses the pane holding `id` without adding a history entry. */
   const focusPane = useCallback((id: string) => select(id, { replace: true }), [select]);
+  useEffect(() => {
+    threadDropBus.prune(
+      new Set(state.threads.filter((entry) => !entry.deleted).map((entry) => entry.id)),
+    );
+  }, [state.threads, threadDropBus]);
+  const selectThreadForDrop = useCallback(
+    (id: string) => {
+      const current = navigation.getState().current.location;
+      const currentSplit = splitStore.get();
+      setSurface('chat');
+      closeSheet();
+      const inSplit =
+        !current.destination &&
+        !!currentSplit &&
+        (currentSplit.left === id || currentSplit.right === id);
+      if (inSplit) {
+        setChatFront(true);
+        if (current.thread !== id) {
+          if (takeover) {
+            navigate(
+              {
+                ...savedThreadLocation(id),
+                destination: undefined,
+                document: undefined,
+                warpFilter: current.warpFilter,
+              },
+              { replace: true },
+            );
+          } else {
+            focusPane(id);
+          }
+        } else if (takeover && current.document) {
+          showChat();
+        }
+        return;
+      }
+      if (id === current.thread && !current.destination) {
+        if (takeover && current.document) showChat();
+        else setChatFront(true);
+        return;
+      }
+      if (takeover) {
+        setChatFront(true);
+        navigate({
+          ...savedThreadLocation(id),
+          destination: undefined,
+          document: undefined,
+          warpFilter: current.warpFilter,
+        });
+        return;
+      }
+      select(id);
+    },
+    [
+      navigation,
+      splitStore,
+      setSurface,
+      closeSheet,
+      takeover,
+      navigate,
+      focusPane,
+      showChat,
+      select,
+    ],
+  );
+  const sidebarFileDrop = useSidebarFileDrop({
+    canDrop(threadId) {
+      const target = stateRef.current.threads.find((entry) => entry.id === threadId);
+      if (!target) return false;
+      const daemonReachable =
+        attachRef.current.state === 'local' ||
+        (attachRef.current.state === 'connected' && attachRef.current.data !== 'down');
+      return canDropFilesOnThread(target, hostsSnapshot(), daemonReachable);
+    },
+    onDrop(threadId: string, payload: ThreadDropPayload) {
+      threadDropBus.deliver(threadId, payload);
+      selectThreadForDrop(threadId);
+    },
+  });
   const closeSplitPane = useCallback(
     (side: SplitSide) => {
       const current = splitStore.get();
@@ -2209,13 +2529,22 @@ export function App() {
     [forgetCreated, navigation, navigate],
   );
   const closeThread = useCallback(
-    (id: string, quiet = false) => {
+    (id: string, mode: 'user' | 'leave' | 'transfer' = 'user') => {
+      const quiet = mode === 'leave';
       if (closing.current.has(id)) return;
+      const target = stateRef.current.threads.find((entry) => entry.id === id);
       // Its host refused to create it: there is nothing to close there.
       // Closing it here leaves its unsent text on the Status board.
-      if (stateRef.current.threads.find((t) => t.id === id)?.provisional?.failed !== undefined) {
+      if (target?.provisional?.failed !== undefined) {
         if (!quiet) discardCreated(id);
         return;
+      }
+      if (mode === 'user') {
+        if (!target || !offersClose(target, closableNow.current)) return;
+        if (canUndo(target, capabilities.current)) {
+          void moveNow(target, 'retired', true);
+          return;
+        }
       }
       try {
         refuseUnsavedClose(id);
@@ -2261,7 +2590,7 @@ export function App() {
       );
       closeRetries.current.set(id, close);
     },
-    [fail, forgetCreated, discardCreated],
+    [fail, forgetCreated, discardCreated, moveNow],
   );
   // Leaving a new thread before using it discards it (`discardsOnLeave`).
   // A thread leaves when neither the selection, the pane beside it, nor a
@@ -2290,11 +2619,12 @@ export function App() {
         return (
           hubDiscards &&
           closableIds.includes(id) &&
+          !protects(id) &&
           discardsOnLeave(thread) &&
           ownerSupports(thread?.host, CLOSE_IF_UNTITLED, hub)
         );
       };
-      for (const id of leaves.weigh(read, discards)) closeThread(id, true);
+      for (const id of leaves.weigh(read, discards)) closeThread(id, 'leave');
     },
   );
   useLayoutEffect(() => {
@@ -3137,7 +3467,7 @@ export function App() {
       if (cachedComposerDraft(thread) !== draft || uploading(thread)) return;
       updateComposerDraft(thread, (current) => ({ ...current, text: '' }));
     }
-    closeThread(thread);
+    closeThread(thread, 'transfer');
   });
   useEffect(() => {
     const open = (event: Event) =>
@@ -5296,6 +5626,7 @@ export function App() {
             <CustomMenuBar
               config={config}
               hasThread={!!thread}
+              undoMove={undoMenu}
               canOpenFile={!!thread && isLocal(thread)}
               canSplit={!!thread && !activity && thread.placement !== 'retired'}
               inSplit={!!split && !activity}
@@ -5346,7 +5677,11 @@ export function App() {
           )}
         </div>
       </header>
-      <aside className="sidebar" data-empty-setup={setupHidesList ? setupStep : undefined}>
+      <aside
+        className="sidebar"
+        data-empty-setup={setupHidesList ? setupStep : undefined}
+        {...sidebarFileDrop}
+      >
         <RenderFailure part="thread list">
           {warpFilter && (
             <div className="sidebar-warp-filter" data-warp-filter={warpFilter}>
@@ -5584,6 +5919,16 @@ export function App() {
             </SidebarPullRequests>
           </Activity>
         </RenderFailure>
+        {(bar.moves.length > 0 || bar.message) && (
+          <PlacementUndoBar
+            {...bar}
+            unanswered={unanswered}
+            retry={(id) => {
+              parkedIntents.current.delete(id);
+              pumpIntents();
+            }}
+          />
+        )}
       </aside>
       <div
         role="separator"
@@ -5699,11 +6044,13 @@ export function App() {
                               <ThreadFiles thread={shown}>
                                 <Actions.Provider value={chatActions}>
                                   <ThreadChat
+                                    autoFocus={autoFocusChat}
                                     key={revealHere ? `${shown.id}:${revealHere.nonce}` : shown.id}
                                     reveal={revealHere?.itemId}
                                     revealNeed={revealHere?.needId}
                                     revealLatest={!!revealHere && !revealHere.itemId}
                                     fileDrop={paneDrop ?? registerFileDrop}
+                                    threadDrop={registerThreadDrop}
                                     repoUrl={state.repoUrls?.[shown.id]}
                                     outstandingRequests={
                                       outstandingByCaller.get(shown.id) ?? EMPTY_REQUESTS
@@ -5776,7 +6123,7 @@ export function App() {
             />
           ) : (
             <div className="welcome" data-tauri-drag-region="deep">
-              <NewThreadBar start={startThread} fail={fail} />
+              <NewThreadBar start={startThread} fail={fail} autoFocus={autoFocusChat} />
             </div>
           )}
         </RenderFailure>

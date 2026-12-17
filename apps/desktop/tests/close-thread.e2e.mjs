@@ -47,54 +47,23 @@ async function create() {
   return created.id;
 }
 
-/**
- * Runs `action` and waits for the refused-close unsaved-work toast, observing the DOM before
- * acting so a toast that dismisses between WebDriver polls is never missed.
- */
-async function expectUnsavedToast(action) {
-  await $('.toast').waitForExist({ reverse: true });
-  await browser.execute(() => {
-    window.__observedToasts = [];
-    const visibleToastText = () => {
-      const toast = document.querySelector('.toast[role="status"]');
-      return toast && !toast.hidden ? (toast.textContent ?? '') : '';
-    };
-    const record = () => {
-      const text = visibleToastText();
-      if (text) window.__observedToasts.push(text);
-    };
-    window.__toastObserver?.disconnect();
-    window.__toastObserver = new window.MutationObserver(record);
-    window.__toastObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ['hidden'],
-    });
-  });
-  try {
-    const result = await action();
-    await browser.waitUntil(
-      () =>
-        browser.execute(() => {
-          const toast = document.querySelector('.toast[role="status"]');
-          const live = toast && !toast.hidden ? (toast.textContent ?? '') : '';
-          return (
-            live.includes('unsaved work') ||
-            (window.__observedToasts ?? []).some((entry) => entry.includes('unsaved work'))
-          );
-        }),
-      { timeoutMsg: 'refused close did not show the unsaved-work toast' },
-    );
-    return result;
-  } finally {
-    await browser.execute(() => {
-      window.__toastObserver?.disconnect();
-      delete window.__toastObserver;
-      delete window.__observedToasts;
-    });
-  }
+async function expectUnsaved(action) {
+  const result = await action();
+  const card = $('.sidebar .placement-undo');
+  await card.waitForDisplayed();
+  assert.match(await card.getText(), /unsaved work/);
+  assert.equal(await card.$('.undo-foot').isExisting(), false);
+  await card.$('[aria-label="Dismiss thread moves"]').click();
+  return result;
+}
+
+async function undoClose(id) {
+  const current = async () => (await invoke('snapshot')).threads.find((t) => t.id === id);
+  await browser.waitUntil(async () => (await current())?.placement === 'retired');
+  await $('.sidebar .placement-undo .undo-foot button').click();
+  await browser.waitUntil(async () => (await current())?.placement === 'active');
+  await $(`.thread-row[data-thread="${id}"]`).waitForExist();
+  return current();
 }
 
 /** Clicks the row's Close button, which shows only on hover. */
@@ -157,18 +126,104 @@ function assertDeleted(id) {
 }
 
 describe('Close unused threads', () => {
-  it('discards a new thread, including exported records, without retiring it', async () => {
+  it('keeps exported records while Close is reversible and restores selection', async () => {
     const id = await create();
     const exported = await invoke('workflow', { threadId: id, operation: 'export' });
     assert.ok(existsSync(exported.transcript));
     const row = $(`.thread-row[data-thread="${id}"]`);
     await closeRow(id);
     await row.waitForExist({ reverse: true });
-    await deletedOnHost(id);
-    assert.equal((await invoke('snapshot')).view.selected, null);
-    assertDeleted(id);
-    assert.equal(existsSync(dirname(exported.transcript)), false);
+    await browser.waitUntil(async () => (await invoke('snapshot')).view.selected === null);
+    assert.equal(existsSync(dirname(exported.transcript)), true);
+    await undoClose(id);
+    await browser.waitUntil(async () => (await invoke('snapshot')).view.selected === id);
+    assert.equal(existsSync(exported.transcript), true);
     assert.equal(existsSync(process.env.RIVER_PILOT_TEST_WORKSPACE), true);
+  });
+
+  it('reserves editing shortcuts for the composer, then restores the dismissed batch from the sidebar', async () => {
+    const id = await create();
+    const other = randomUUID();
+    await invoke('workflow', {
+      threadId: other,
+      operation: 'create',
+      input: { title: 'Undo destination', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+    });
+    const placement = async () =>
+      (await invoke('snapshot')).threads.find((thread) => thread.id === id)?.placement;
+    await closeRow(id);
+    await browser.waitUntil(async () => (await placement()) === 'retired');
+    await $('.placement-undo [aria-label="Dismiss thread moves"]').click();
+    await $(`.thread-row[data-thread="${other}"] .thread-select`).click();
+    await $('.messages[data-history-loaded="true"]').waitForExist();
+    const editor = $('[aria-label="Message"]');
+    await editor.click();
+    const undo = () => browser.keys([process.platform === 'darwin' ? 'Meta' : 'Control', 'z']);
+    await undo();
+    assert.equal(await placement(), 'retired');
+    if (process.platform === 'linux' || process.platform === 'win32') {
+      await browser.execute(() => document.execCommand('insertText', false, 'a'));
+      assert.equal(await editor.getValue(), 'a');
+      await $('.custom-menu-trigger=Edit').click();
+      await browser.keys('ArrowDown');
+      await browser.keys('Enter');
+      await browser.waitUntil(async () => (await editor.getValue()) === '', {
+        timeoutMsg: 'Edit → Undo should undo typing even when the menu has focus',
+      });
+      assert.equal(await placement(), 'retired');
+    }
+    await browser.execute(() => document.querySelector('.sidebar-focus button').focus());
+    await undo();
+    await browser.waitUntil(async () => (await placement()) === 'active', {
+      timeoutMsg: 'Undo from the sidebar should work even after dismissing the card',
+    });
+    assert.equal((await invoke('snapshot')).view.selected, other);
+  });
+
+  it('expands a burst of moves within the sidebar, scrolls just the rows, then undoes the batch', async () => {
+    const ids = Array.from({ length: 24 }, () => randomUUID());
+    for (const id of ids)
+      await invoke('workflow', {
+        threadId: id,
+        operation: 'create',
+        input: { title: `Recent ${id}`, cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+      });
+    await $(`[aria-label="Backlog Recent ${ids.at(-1)}"]`).waitForExist();
+    const selection = (await invoke('snapshot')).view.selected;
+    await browser.execute((ids) => {
+      for (const id of ids) document.querySelector(`[aria-label="Backlog Recent ${id}"]`).click();
+    }, ids);
+    const allAt = async (placement) => {
+      const { threads } = await invoke('snapshot');
+      return ids.every((id) => threads.find((t) => t.id === id)?.placement === placement);
+    };
+    await browser.waitUntil(() => allAt('backlog'));
+    const expand = $('.placement-undo [aria-label="Show moves"]');
+    await expand.click();
+    const layout = await browser.execute(() => {
+      const rows = document.querySelector('.undo-rows');
+      rows.scrollTop = 100;
+      const rect = (selector) => document.querySelector(selector).getBoundingClientRect();
+      return {
+        top: rect('.placement-undo').top - rect('.sidebar-focus').bottom,
+        bottom: rect('.sidebar').bottom - rect('.placement-undo').bottom,
+        head: rect('.undo-head').bottom <= rect('.undo-rows').top,
+        foot: rect('.undo-foot').top >= rect('.undo-rows').bottom,
+        scroll: rows.scrollTop,
+      };
+    });
+    assert.ok(layout.top >= 0 && layout.top < 24 && layout.bottom >= 0, JSON.stringify(layout));
+    assert.ok(layout.head && layout.foot && layout.scroll > 0, JSON.stringify(layout));
+    await $('[aria-label="Collapse moves"]').click();
+    await expand.click();
+    assert.equal(
+      await browser.execute(() => document.querySelector('.undo-rows').scrollTop),
+      layout.scroll,
+    );
+    await $('.undo-all').click();
+    await browser.waitUntil(() => allAt('active'));
+    await $('.placement-undo').waitForExist({ reverse: true });
+    assert.equal((await invoke('snapshot')).view.selected, selection);
   });
 
   it('closes an empty thread created in a watched warp on a shared workspace', async () => {
@@ -206,19 +261,31 @@ describe('Close unused threads', () => {
     await closeRow(created.id);
     await row.waitForExist({ reverse: true });
     const banner = $('[aria-label="Reported error"]');
-    assert.equal(await banner.isExisting(), false, await banner.getText().catch(() => ''));
-    await deletedOnHost(created.id);
-    assertDeleted(created.id);
+    assert.equal(await banner.isExisting(), false);
+    const restored = await undoClose(created.id);
+    assert.equal(restored.warp, group.id);
+    assert.equal(restored.cwd, created.cwd);
   });
 
-  it('can clean up an older unused thread from its context menu', async () => {
+  it('offers Close once for an unused thread and keeps Delete behind confirmation', async () => {
     const id = await create();
     await invoke('act', { action: { action: 'set_title', id, title: 'Unused named thread' } });
     await menu(id);
     await $('[role="menuitem"]=Close unused thread').click();
     await $(`.thread-row[data-thread="${id}"]`).waitForExist({ reverse: true });
-    await deletedOnHost(id);
-    assertDeleted(id);
+
+    const retired = $('button.section-toggle*=Retired');
+    await retired.click();
+    await $(`.thread-list[data-placement="retired"] [data-thread="${id}"]`).waitForExist();
+    await menu(id);
+    const remove = $('[role="menuitem"]=Delete…');
+    await remove.waitForDisplayed();
+    assert.equal(await $('[role="menuitem"]=Close unused thread').isExisting(), false);
+    await remove.click();
+    await $('.delete-dialog').$('button=Cancel').click();
+    await retired.click();
+    const restored = await undoClose(id);
+    assert.equal(restored.title, 'Unused named thread');
   });
 
   it('discards a new thread left unused, and keeps one with a draft or a name', async () => {
@@ -242,7 +309,7 @@ describe('Close unused threads', () => {
     await leave();
     await discarded(unused);
     const banner = $('[aria-label="Reported error"]');
-    assert.equal(await banner.isExisting(), false, await banner.getText().catch(() => ''));
+    assert.equal(await banner.isExisting(), false);
 
     const drafted = await create();
     await $('[aria-label="Message"]').setValue('Not sent yet');
@@ -294,7 +361,7 @@ describe('Close unused threads', () => {
       false,
       'the row of a thread in use stayed in the list',
     );
-    assert.equal(await banner.isExisting(), false, await banner.getText().catch(() => ''));
+    assert.equal(await banner.isExisting(), false);
     await releaseGate('title-kept');
   });
 
@@ -389,7 +456,7 @@ describe('Close unused threads', () => {
         '',
       );
       const close = $(`.thread-row[data-thread="${id}"] [aria-label="Close New thread"]`);
-      await expectUnsavedToast(() => closeRow(id));
+      await expectUnsaved(() => closeRow(id));
       assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
       await browser.waitUntil(async () => await close.isEnabled());
       const thread = (await invoke('snapshot')).threads.find((thread) => thread.id === id);
@@ -410,7 +477,7 @@ describe('Close unused threads', () => {
     await openView('Plans');
     await $('[aria-label="New plan"]').click();
     await $('[aria-label="Plan Markdown"]').waitForDisplayed();
-    const before = await expectUnsavedToast(() =>
+    const before = await expectUnsaved(() =>
       browser.executeAsync(
         (id, key, text, done) => {
           const input = document.querySelector('[aria-label="Plan Markdown"]');
@@ -441,7 +508,7 @@ describe('Close unused threads', () => {
       ).plan.includes(text),
     );
     await create();
-    await expectUnsavedToast(async () => {
+    await expectUnsaved(async () => {
       await menu(id);
       await $('[role="menuitem"]=Close unused thread').click();
     });
@@ -454,7 +521,7 @@ describe('Close unused threads', () => {
 
   it('preserves a typed draft when closed before its debounced save', async () => {
     const id = await create();
-    await expectUnsavedToast(async () => {
+    await expectUnsaved(async () => {
       await menu(id);
       await browser.execute(() => {
         const input = document.querySelector('[aria-label="Message"]');

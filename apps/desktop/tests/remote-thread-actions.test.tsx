@@ -229,6 +229,53 @@ it("retires a linked host's thread its replica calls unused, never closing it", 
   expect(sent('close_thread')).toEqual([]);
 });
 
+it.each([
+  [true, true],
+  [true, false],
+  [false, true],
+])(
+  'gates remote Undo on both hub %s and owner %s and sends both as commands',
+  async (hub, owner) => {
+    await start([], async (action) => ({
+      id: 'Remote',
+      rev: action.action === 'undo_placement' ? 3 : 2,
+    }));
+    const capabilities = ['placement_undo'];
+    await act(async () => {
+      setHostsForTest({
+        hosts: [
+          {
+            id: remote.host,
+            name: 'Linked computer',
+            state: 'connected',
+            daemon: { capabilities: owner ? capabilities : [] },
+          },
+        ],
+      });
+      native.listeners.get('river-pilot-attach')!({
+        payload: {
+          state: 'connected',
+          host: 'hub',
+          daemon: { host: 'hub', name: 'hub', version: '1', capabilities: hub ? capabilities : [] },
+        },
+      });
+    });
+    await act(async () => rowButton('Retire Remote')!.click());
+    if (hub && owner) {
+      expect(sent('place_with_undo')).toHaveLength(1);
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('.undo-foot button')!.click(),
+      );
+      const commands = vi.mocked(appAction).mock.calls.filter(([action]) => 'token' in action);
+      expect(commands.map(([a]) => a.action)).toEqual(['place_with_undo', 'undo_placement']);
+      expect(commands.every(([, command]) => command?.id)).toBe(true);
+    } else {
+      expect(sent('place_with_undo')).toEqual([]);
+      expect(document.querySelector('.placement-confirm')).not.toBeNull();
+    }
+  },
+);
+
 it.each([true, false])(
   'leaving an untitled peer thread the hub calls unused (has messages: %s)',
   async (used) => {

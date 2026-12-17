@@ -414,9 +414,11 @@ holds reads its other pages alone.
 
 A PR is polled every `RIVER_PILOT_PR_POLL_SECS` (20) while it changes, doubling up
 to eight times that while it does not; PRs due within a quarter interval join
-the same tick. A one-shot reader reuses a poll from the last five seconds
-(thirty for the **PRs** tab refresh) and otherwise asks for a new one. When
-GitHub reports under a fifth of the hourly GraphQL points left, polling
+the same tick. `pr_status`, `pr_check_log`, and `attach_pr` can reuse a poll
+from the last five seconds. Automatic PR refreshes can reuse one from the
+last thirty seconds, or five while GitHub computes mergeability. A manual
+**Refresh** asks the poller for a new read instead of reusing a cached result.
+When GitHub reports under a fifth of the hourly GraphQL points left, polling
 stops until the window resets, and one-shot readers get the latest snapshot
 with a note saying how old it is. A failed poll never ends
 a `watch_pr`: the poller retries with backoff (until the window resets after a

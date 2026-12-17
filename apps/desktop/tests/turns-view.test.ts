@@ -34,6 +34,21 @@ describe('fromTurns', () => {
     });
   });
 
+  it('names the newest work by its last tool, since a row cannot say which held call that is', () => {
+    const running: Item = {
+      kind: 'tool',
+      id: 'older',
+      threadId: 'a',
+      seq: 2,
+      text: '',
+      state: 'running',
+      tool: { name: 'bash', arguments: { command: 'sleep 60' } },
+    };
+    const rows = fromTurns('a', [prompt, { ...work, unfinished: 1 }], [running], true);
+    expect(rows[1]).toMatchObject({ kind: 'collapsed', lastTool: 'bash' });
+    expect(rows[1]).not.toHaveProperty('lastCall');
+  });
+
   it('joins hidden rows to the work they time without crossing a reply', () => {
     const hidden = (seq: number): TurnEntry => ({
       kind: 'work',

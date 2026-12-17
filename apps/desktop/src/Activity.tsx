@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { copyText } from './clipboard';
 import { DestinationHeader } from './DestinationHeader';
 import { historySummary } from './destinations';
@@ -57,10 +57,13 @@ export function Activity({
   dates,
   setDates,
   page = false,
+  active = true,
 }: {
   select(id: string): void;
   /** Shown as the History destination: every thread's work under the page's own header. */
   page?: boolean;
+  /** Whether this view is currently visible; hidden views defer fetches until revealed. */
+  active?: boolean;
   dates: { from: string; to: string };
   setDates(dates: { from: string; to: string }): void;
   threadId?: string;
@@ -77,42 +80,86 @@ export function Activity({
       })?.[0] ?? 'custom');
   const [report, setReport] = useState<WorkReport>();
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(true);
+  const [busy, setBusy] = useState(active);
   const [copied, setCopied] = useState(false);
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<WorkKind>();
-  useEffect(() => {
-    let active = true;
-    let request = 0;
-    const load = async (refresh = false) => {
-      if (!refresh) {
+  const sessionRef = useRef<{ active: boolean; inFlightKey: string }>({
+    active: true,
+    inFlightKey: '',
+  });
+  const activeRef = useRef(active);
+  const datesRef = useRef(dates);
+  const lastDatesKeyRef = useRef(`${dates.from}\n${dates.to}`);
+  const loadedKeyRef = useRef('');
+  const dirtyRef = useRef(false);
+  const requestRef = useRef(0);
+  const load = useCallback(async (refresh = false) => {
+    const session = sessionRef.current;
+    const { from, to } = datesRef.current;
+    const key = `${from}\n${to}`;
+    if (!refresh) {
+      loadedKeyRef.current = '';
+      setReport(undefined);
+      setCopied(false);
+    }
+    const version = ++requestRef.current;
+    dirtyRef.current = false;
+    session.inFlightKey = key;
+    setBusy(true);
+    setError('');
+    try {
+      const next = await workflow<WorkReport>('', 'activity', workBounds(from, to));
+      if (session.active && requestRef.current === version) {
+        loadedKeyRef.current = key;
+        setReport(next);
+      }
+    } catch (error) {
+      if (session.active && requestRef.current === version) {
+        loadedKeyRef.current = '';
         setReport(undefined);
-        setCopied(false);
+        setError(String(error));
       }
-      const version = ++request;
-      setBusy(true);
-      setError('');
-      try {
-        const next = await workflow<WorkReport>('', 'activity', workBounds(dates.from, dates.to));
-        if (active && request === version) setReport(next);
-      } catch (error) {
-        if (active && request === version) {
-          setReport(undefined);
-          setError(String(error));
-        }
-      } finally {
-        if (active && request === version) setBusy(false);
+    } finally {
+      if (session.active && requestRef.current === version) {
+        session.inFlightKey = '';
+        setBusy(false);
       }
-    };
-    void load();
-    const stop = watchRows(['milestones', 'milestone_revisions', 'prs'], undefined, () =>
-      load(true),
-    );
+    }
+  }, []);
+  useEffect(() => {
+    const session = { active: true, inFlightKey: '' };
+    sessionRef.current = session;
+    const stop = watchRows(['milestones', 'milestone_revisions', 'prs'], undefined, () => {
+      if (activeRef.current) return load(true);
+      dirtyRef.current = true;
+    });
     return () => {
-      active = false;
+      session.active = false;
+      session.inFlightKey = '';
       stop();
     };
-  }, [dates.from, dates.to]);
+  }, [load]);
+  useEffect(() => {
+    const key = `${dates.from}\n${dates.to}`;
+    const session = sessionRef.current;
+    activeRef.current = active;
+    datesRef.current = { from: dates.from, to: dates.to };
+    if (lastDatesKeyRef.current !== key) {
+      if (session.inFlightKey && session.inFlightKey === loadedKeyRef.current) {
+        dirtyRef.current = true;
+      }
+      lastDatesKeyRef.current = key;
+      session.inFlightKey = '';
+      requestRef.current++;
+    }
+    if (!active) return;
+    if (loadedKeyRef.current !== key) {
+      if (session.inFlightKey !== key || dirtyRef.current) void load(false);
+    } else if (dirtyRef.current) {
+      void load(true);
+    }
+  }, [active, dates.from, dates.to, load]);
   const entries = useMemo(
     () => (report ? workEntries(report, filterThreadId) : []),
     [report, filterThreadId],

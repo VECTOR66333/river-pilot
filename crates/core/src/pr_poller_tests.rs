@@ -280,6 +280,34 @@ async fn a_reader_asking_for_no_staleness_forces_a_read() {
     assert_eq!(fake.reads(), 2, "merge_pr's zero staleness forces a read");
 }
 
+#[tokio::test(start_paused = true)]
+async fn manual_refresh_sees_a_merge_immediately_after_attach() -> Result<()> {
+    use crate::{
+        needs_human::{REFRESH_INTERVAL, UNKNOWN_RETRY},
+        workflow::pr_refresh_max_age,
+    };
+
+    for interval in [REFRESH_INTERVAL, UNKNOWN_RETRY] {
+        let fake = Fake::new(
+            vec![open(None), merged()],
+            quota(5000, Duration::from_secs(3600)),
+        );
+        let pollers = fake.pollers();
+        let attached = pollers.fresh("/tmp", URL, Duration::ZERO).await?;
+        assert_eq!(attached.state, "OPEN");
+        let background = pollers
+            .fresh("/tmp", URL, pr_refresh_max_age(true, interval))
+            .await?;
+        assert_eq!(background.state, "OPEN");
+        let manual = pollers
+            .fresh("/tmp", URL, pr_refresh_max_age(false, interval))
+            .await?;
+        assert_eq!(manual.state, "MERGED");
+        assert_eq!(fake.reads(), 2);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchanged_pr_backs_off() {
     let fake = Fake::new(vec![open(None)], quota(5000, Duration::from_secs(3600)));

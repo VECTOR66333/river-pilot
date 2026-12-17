@@ -1,4 +1,12 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   briefArchived,
   briefUnread,
@@ -8,12 +16,20 @@ import {
   type BriefTarget,
 } from './briefState';
 import { FileList, type FileColumn } from './FileList';
-import { prefetchBriefs, useBriefSearchBodies, type PlanIndex } from './planStore';
+import {
+  cancelPrefetchSource,
+  prefetchBriefs,
+  useBriefSearchBodies,
+  type PlanIndex,
+  type PrefetchCandidate,
+} from './planStore';
 import { Timestamp } from './Timestamp';
 import type { PlanSummary } from './types';
 import { warpAccent } from './warpStyle';
 
 export type BriefFilter = 'all' | 'unread' | 'archived';
+
+const EMPTY_SELECTED_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * Gmail-style list of briefs in `index`: clicking a row opens the brief in-place
@@ -43,7 +59,8 @@ export function BriefList({
   referenceBrief?(brief: PlanSummary): void;
   fail?(error: unknown): void;
 }) {
-  useBriefState();
+  const briefStateVersion = useBriefState();
+  const searchSource = useId();
   const [all, setAll] = useState(true);
   const [filter, setFilter] = useState<BriefFilter>('all');
   const [lastActiveFilter, setLastActiveFilter] = useState<'all' | 'unread'>('all');
@@ -81,14 +98,20 @@ export function BriefList({
   const updateState = (brief: PlanSummary, patch: { unread?: boolean; archived?: boolean }) => {
     void setBriefState(targetOf(brief), patch).catch((err) => fail?.(err));
   };
-  const scoped = (
-    index?.plans.filter((plan) => plan.kind === 'brief' && (all || plan.threadId === threadId)) ??
-    []
-  ).map((brief) => ({
-    brief,
-    unread: briefUnread(brief),
-    archived: briefArchived(brief),
-  }));
+  const scopedBriefs = useMemo(
+    () =>
+      index?.plans.filter((plan) => plan.kind === 'brief' && (all || plan.threadId === threadId)) ??
+      [],
+    [index?.plans, all, threadId],
+  );
+  const scoped = useMemo(() => {
+    void briefStateVersion;
+    return scopedBriefs.map((brief) => ({
+      brief,
+      unread: briefUnread(brief),
+      archived: briefArchived(brief),
+    }));
+  }, [scopedBriefs, briefStateVersion]);
   let activeCount = 0;
   let unreadCount = 0;
   let archivedCount = 0;
@@ -99,50 +122,89 @@ export function BriefList({
       if (item.unread) unreadCount++;
     }
   }
-  const rows = scoped.filter((item) => {
-    if (filter === 'archived') return item.archived;
-    if (item.archived) return false;
-    return filter === 'unread' ? item.unread : true;
-  });
-  const searchActive = !hidden && Boolean(searchQuery);
-  const scopedBriefs = useMemo(
+  const rows = useMemo(
     () =>
-      index?.plans.filter((plan) => plan.kind === 'brief' && (all || plan.threadId === threadId)) ??
-      [],
-    [index?.plans, all, threadId],
+      scoped.filter((item) => {
+        if (filter === 'archived') return item.archived;
+        if (item.archived) return false;
+        return filter === 'unread' ? item.unread : true;
+      }),
+    [scoped, filter],
   );
+  const searchActive = !hidden && Boolean(searchQuery);
   const { bodies: bodyTextById, recovery: bodyRecovery } = useBriefSearchBodies(
     scopedBriefs,
     searchActive,
   );
-  const missingBodyTargets = searchActive
-    ? rows
-        .filter(({ brief }) => {
-          const indexed = bodyTextById.get(brief.id);
-          return !indexed || indexed.revision < brief.revision;
-        })
-        .map(({ brief }) => ({
-          id: brief.id,
-          revision: brief.revision,
-          threadId: brief.threadId,
-          allowLegacyFallback: true,
-        }))
-    : [];
-  const missingBodyKey = missingBodyTargets
-    .map((item) => `${item.id}:${item.revision}:${item.threadId}`)
-    .join('\n');
-  const queueMissingBodies = useEffectEvent(() => {
-    if (missingBodyTargets.length > 0) prefetchBriefs(missingBodyTargets);
+  const enqueuedRevisionsRef = useRef<Map<string, string>>(new Map());
+  const searchPrefetchActiveRef = useRef(false);
+  const lastRecoveryRef = useRef(bodyRecovery);
+  const lastScopeRef = useRef('');
+  const queueMissingBodies = useEffectEvent((reprioritize: boolean) => {
+    const targets: PrefetchCandidate[] = [];
+    const enqueued = enqueuedRevisionsRef.current;
+    const currentIds = new Set<string>();
+    for (const { brief } of rows) {
+      currentIds.add(brief.id);
+      const indexed = bodyTextById.get(brief.id);
+      if (indexed && indexed.revision >= brief.revision) continue;
+      const token = `${brief.revision}:${brief.threadId}`;
+      if (!reprioritize && enqueued.get(brief.id) === token) continue;
+      enqueued.set(brief.id, token);
+      targets.push({
+        id: brief.id,
+        revision: brief.revision,
+        threadId: brief.threadId,
+        allowLegacyFallback: true,
+      });
+    }
+    for (const id of enqueued.keys()) {
+      if (!currentIds.has(id)) enqueued.delete(id);
+    }
+    if (targets.length > 0) {
+      searchPrefetchActiveRef.current = true;
+      prefetchBriefs(targets, searchSource);
+    }
   });
   useEffect(() => {
-    if (!missingBodyKey) return;
-    queueMissingBodies();
-  }, [missingBodyKey, bodyRecovery]);
+    if (!searchActive) {
+      enqueuedRevisionsRef.current.clear();
+      lastScopeRef.current = '';
+      if (searchPrefetchActiveRef.current) {
+        searchPrefetchActiveRef.current = false;
+        cancelPrefetchSource(searchSource);
+      }
+      return;
+    }
+    const scope = `${filter}:${all ? 1 : 0}:${threadId}`;
+    const reprioritize = lastScopeRef.current !== '' && lastScopeRef.current !== scope;
+    const recovered = lastRecoveryRef.current !== bodyRecovery;
+    lastScopeRef.current = scope;
+    lastRecoveryRef.current = bodyRecovery;
+    if (recovered) enqueuedRevisionsRef.current.clear();
+    queueMissingBodies(reprioritize);
+  }, [searchActive, rows, bodyRecovery, filter, all, threadId, searchSource]);
+  useEffect(
+    () => () => {
+      enqueuedRevisionsRef.current.clear();
+      if (searchPrefetchActiveRef.current) {
+        searchPrefetchActiveRef.current = false;
+        cancelPrefetchSource(searchSource);
+      }
+    },
+    [searchSource],
+  );
   type BriefRow = (typeof scoped)[number];
   // Intersect selection with currently visible rows so switching filters or thread scope
   // can never bulk-mutate hidden briefs.
-  const selectedRows = rows.filter((item) => selectedIds.has(item.brief.id));
-  const selectedVisibleKeys = new Set(selectedRows.map((item) => item.brief.id));
+  const selectedVisibleKeys = useMemo(() => {
+    if (selectedIds.size === 0) return EMPTY_SELECTED_KEYS;
+    const visible = new Set<string>();
+    for (const item of rows) {
+      if (selectedIds.has(item.brief.id)) visible.add(item.brief.id);
+    }
+    return visible;
+  }, [rows, selectedIds]);
   const selectFilter = (next: BriefFilter) => {
     if (next !== 'archived') setLastActiveFilter(next);
     setFilter(next);
@@ -295,6 +357,7 @@ export function BriefList({
       {index && (
         <FileList
           label="Briefs"
+          hidden={hidden}
           rows={rows}
           columns={columns}
           preferenceKey="river-pilot-brief-hidden-columns"

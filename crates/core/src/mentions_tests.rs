@@ -446,6 +446,48 @@ fn an_item_of_a_remote_thread_points_at_its_owner() -> Result<()> {
 }
 
 #[test]
+fn a_mention_of_a_remote_thread_points_at_its_owner() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let caller = create(&mut store, "Caller")?;
+    let remote_id = Uuid::new_v4().to_string();
+    let mut remote = store.new_thread(
+        &remote_id,
+        "Remote",
+        &Workspace {
+            cwd: "/tmp/checkout".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    remote.host = "remote-owner-host".into();
+    store.replica_put_thread(&remote)?;
+    let empty = with_mentioned_context(&store, &caller, &format!("See [r](thread:{remote_id})."))?;
+    assert!(empty.contains("held on host remote-owner-host"), "{empty}");
+    assert!(!empty.contains("no messages yet"), "{empty}");
+
+    store.conn.execute(
+        "INSERT INTO items(thread_id,id,body,seq) VALUES(?1,'old-1',?2,1)",
+        rusqlite::params![
+            remote_id,
+            json!({"id":"old-1","threadId":remote_id,"kind":"assistant","text":"STALE REPLY","state":"complete"}).to_string()
+        ],
+    )?;
+    let stale = with_mentioned_context(&store, &caller, &format!("See [r](thread:{remote_id})."))?;
+    assert!(stale.contains("held on host remote-owner-host"), "{stale}");
+    assert!(!stale.contains("STALE REPLY"), "{stale}");
+    assert!(
+        stale.contains(&format!("read_thread with id={remote_id}")),
+        "{stale}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_linked_answer_keeps_its_scope_after_its_decision_is_declared_again() -> Result<()> {
     let data = tempfile::tempdir()?;
     let mut store = Store::open(data.path())?;

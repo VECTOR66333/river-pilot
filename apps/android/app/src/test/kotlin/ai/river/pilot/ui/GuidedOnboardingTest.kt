@@ -12,17 +12,24 @@ import ai.river.pilot.kit.base64Url
 import android.app.Application
 import android.graphics.Rect
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.ColorUtils
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
@@ -319,6 +326,83 @@ class GuidedOnboardingTest {
         compose.waitForIdle()
         compose.onNodeWithTag("pairing-digits").assertTextEquals("418 207")
         compose.onNodeWithTag("pairing-cancel").assertExists()
+    }
+
+    @Test
+    fun awaitingApprovalDrawsAbstractToyQuestionWithoutDuplicateWordsOrDigits() {
+        val dial = HoldingDial()
+        val model = track(AppModel(app, routes = { dial }))
+        compose.setContent { RiverPilotTheme { PairingScreen(model) } }
+
+        compose.runOnIdle { model.pair(parsedLink) }
+        dial.digits.trySend("418207")
+        settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "418207" }
+        compose.waitForIdle()
+
+        // The real confirmation digits appear once in the footer; the toy desktop draws an abstract
+        // toy question with no words, digits, or real buttons so nobody taps or reads from it.
+        compose.onNodeWithTag("pairing-digits").assertTextEquals("418 207")
+        compose.onNodeWithTag("pairing-toy-question", useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithText("418 207", useUnmergedTree = true).assertCountEquals(1)
+        compose.onAllNodesWithText("Allow this phone?", useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodesWithText("Deny", useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodesWithText("Allow", useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun toyDesktopWindowRespectsTrailingMarginAndNeverShiftsPastRightPadding() {
+        val model = track(AppModel(app))
+        compose.setContent {
+            RiverPilotTheme { PairingScreen(model, initialPage = PairingPage.Computer) }
+        }
+        compose.waitForIdle()
+
+        val screen = compose.onNodeWithTag("pairing-screen")
+        val demoNode = compose.onNodeWithTag("pairing-desktop-demo").fetchSemanticsNode()
+        val bitmap = screen.captureToImage().asAndroidBitmap()
+        // Sample inside the 24dp trailing margin (16dp from the right edge) at the demo's vertical
+        // midpoint: it must show the dark navy LaunchGround, never the light toy desktop window.
+        val sampleX = (bitmap.width - with(demoNode.layoutInfo.density) { 16.dp.toPx() }).toInt()
+        val sampleY = demoNode.boundsInRoot.center.y.toInt().coerceIn(0, bitmap.height - 1)
+        val marginLuminance = ColorUtils.calculateLuminance(bitmap.getPixel(sampleX, sampleY))
+        assertTrue(
+            "Toy desktop window overflowed into the 24dp trailing margin (luminance=$marginLuminance)",
+            marginLuminance < 0.15,
+        )
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h620dp")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun toyDesktopWindowStaysVisibleAndWithinMarginUnderShortRtlLayout() {
+        val model = track(AppModel(app))
+        compose.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                RiverPilotTheme { PairingScreen(model, initialPage = PairingPage.Computer) }
+            }
+        }
+        compose.waitForIdle()
+
+        val screen = compose.onNodeWithTag("pairing-screen")
+        val demoNode = compose.onNodeWithTag("pairing-desktop-demo").fetchSemanticsNode()
+        val bitmap = screen.captureToImage().asAndroidBitmap()
+        val midY = demoNode.boundsInRoot.center.y.toInt().coerceIn(0, bitmap.height - 1)
+        // Under RTL the toy desktop illustration stays LTR: running off the physical left edge
+        // with its top-right corner visible and its physical 24dp right margin preserved.
+        val windowSampleX = (bitmap.width / 2).coerceIn(0, bitmap.width - 1)
+        val windowLuminance = ColorUtils.calculateLuminance(bitmap.getPixel(windowSampleX, midY))
+        assertTrue(
+            "Toy desktop window disappeared under short RTL layout (luminance=$windowLuminance)",
+            windowLuminance > 0.5,
+        )
+        val marginSampleX =
+            (bitmap.width - with(demoNode.layoutInfo.density) { 16.dp.toPx() }).toInt()
+        val marginLuminance = ColorUtils.calculateLuminance(bitmap.getPixel(marginSampleX, midY))
+        assertTrue(
+            "Toy desktop window overflowed physical right margin under RTL (luminance=$marginLuminance)",
+            marginLuminance < 0.15,
+        )
     }
 
     @Test

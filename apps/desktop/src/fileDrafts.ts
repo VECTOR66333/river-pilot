@@ -1,6 +1,7 @@
 import type { FileBuffer } from './fileBuffer';
 
 const drafts = new Map<string, FileBuffer>();
+const storedDirtyCache = new Map<string, { raw: string; dirty: boolean }>();
 export const unsavedDraftErrors = new Map<string, string>();
 
 /**
@@ -25,17 +26,60 @@ export function recoverFileDraft(
   return JSON.parse(moved) as FileBuffer;
 }
 
+function isDirtyFileBuffer(buffer: FileBuffer | undefined): boolean {
+  return !!buffer && (!!buffer.retainText || buffer.text !== buffer.base.content);
+}
+
+/**
+ * Whether `path` (or its `legacy` pre-host key) currently holds an unsaved file draft
+ * in memory or recovery storage, without mutating storage or mounting an editor.
+ */
+export function hasFileDraft(
+  path: string,
+  storage: Pick<Storage, 'getItem'>,
+  legacy?: string,
+): boolean {
+  const memory = drafts.get(path);
+  if (memory) return isDirtyFileBuffer(memory);
+  const storedDirty = (key: string) => {
+    const storageKey = `river-pilot-file-draft-${key}`;
+    const raw = storage.getItem(storageKey);
+    if (!raw) {
+      storedDirtyCache.delete(storageKey);
+      return false;
+    }
+    const cached = storedDirtyCache.get(storageKey);
+    if (cached && cached.raw === raw) return cached.dirty;
+    let dirty: boolean;
+    try {
+      dirty = isDirtyFileBuffer(JSON.parse(raw) as FileBuffer);
+    } catch {
+      dirty = false;
+    }
+    storedDirtyCache.set(storageKey, { raw, dirty });
+    return dirty;
+  };
+  return storedDirty(path) || (!!legacy && legacy !== path && storedDirty(legacy));
+}
+
 export function preserveFileDraft(
   path: string,
   buffer: FileBuffer,
   storage: Pick<Storage, 'setItem' | 'removeItem'>,
 ): string {
-  const dirty = buffer.retainText || buffer.text !== buffer.base.content;
+  const dirty = isDirtyFileBuffer(buffer);
+  const storageKey = `river-pilot-file-draft-${path}`;
   if (dirty) drafts.set(path, buffer);
   else drafts.delete(path);
+  storedDirtyCache.delete(storageKey);
   try {
-    if (dirty) storage.setItem(`river-pilot-file-draft-${path}`, JSON.stringify(buffer));
-    else storage.removeItem(`river-pilot-file-draft-${path}`);
+    if (dirty) {
+      const serialized = JSON.stringify(buffer);
+      storage.setItem(storageKey, serialized);
+      storedDirtyCache.set(storageKey, { raw: serialized, dirty: true });
+    } else {
+      storage.removeItem(storageKey);
+    }
     unsavedDraftErrors.delete(path);
     return '';
   } catch (error) {

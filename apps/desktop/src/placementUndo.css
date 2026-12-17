@@ -1,0 +1,118 @@
+.placement-undo {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin: 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 94%, var(--text));
+  box-shadow: 0 2px 7px #0001;
+  overflow: hidden;
+  font-size: 12px;
+}
+.placement-undo :is(.undo-head, .undo-row, .undo-foot) {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  padding: 7px 10px;
+}
+.placement-undo .undo-caption {
+  flex: 1;
+  min-width: 0;
+}
+.placement-undo .undo-caption > *,
+.placement-undo strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.placement-undo p {
+  margin: 4px 10px;
+  overflow-wrap: anywhere;
+}
+.placement-undo small,
+.placement-undo .undo-head > svg {
+  font-size: 11px;
+  color: var(--muted);
+}
+.placement-undo .undo-rows {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  border-bottom: 1px solid var(--border);
+}
+.placement-undo .undo-row {
+  border-top: 1px solid var(--border);
+}
+.placement-undo button {
+  flex: none;
+  padding: 5px 8px;
+  border: 0;
+  color: var(--text);
+  font-weight: 550;
+  border-radius: 6px;
+  background: transparent;
+}
+.placement-undo .undo-head button {
+  padding: 3px;
+  color: var(--muted);
+}
+.placement-undo .undo-head button:last-child {
+  margin-left: auto;
+}
+.placement-undo svg {
+  display: block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.placement-undo .undo-foot {
+  padding: 4px 9px 9px;
+}
+.placement-undo .undo-all {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+.placement-undo kbd {
+  margin-left: 7px;
+  font: inherit;
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.placement-undo button:enabled:hover {
+  background: var(--hover);
+}
+.placement-undo .undo-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.placement-undo .undo-primary:enabled:hover {
+  background: var(--accent-hover);
+}
+.placement-undo .undo-time {
+  flex: none;
+  height: 2px;
+  background: var(--subtle);
+  transform-origin: left;
+  animation: undo-time linear forwards;
+}
+@keyframes undo-time {
+  to {
+    transform: scaleX(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .placement-undo .undo-time {
+    animation-timing-function: steps(8);
+  }
+}

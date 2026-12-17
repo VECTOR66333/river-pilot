@@ -1,6 +1,7 @@
 import { Fzf, extendedMatch } from 'fzf';
 import {
   Fragment,
+  memo,
   useEffect,
   useEffectEvent,
   useRef,
@@ -55,6 +56,8 @@ export interface FileListProps<T> {
   detail?(row: T): ReactNode;
   section?(row: T): string | undefined;
   rowClassName?(row: T): string | undefined;
+  /** While hidden, skips row sorting, filtering, and cell formatting while preserving list state. */
+  hidden?: boolean;
   empty: ReactNode;
 }
 
@@ -79,13 +82,13 @@ function readWidths(key: string): Record<string, number> {
 
 const collate = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-export function FileList<T>(p: FileListProps<T>) {
+function FileListContent<T>(p: FileListProps<T>) {
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState(p.defaultSort);
   const column = p.columns.find((c) => c.id === sort)!;
   const [desc, setDesc] = useState(!!column.descending);
   const [byScore, setByScore] = useState(true);
-  const [hidden, setHidden] = useState(() =>
+  const [hiddenColumns, setHiddenColumns] = useState(() =>
     (localStorage.getItem(p.preferenceKey) ?? '').split(','),
   );
   const [widths, setWidths] = useState<Record<string, number>>(() => readWidths(p.preferenceKey));
@@ -170,7 +173,7 @@ export function FileList<T>(p: FileListProps<T>) {
     window.addEventListener('blur', onBlur);
     handle.addEventListener('lostpointercapture', onLostCapture);
   };
-  const visible = p.columns.filter((c) => !hidden.includes(c.id));
+  const visible = p.columns.filter((c) => !hiddenColumns.includes(c.id));
   // Only fixed-width columns to the left of the flexible column resize intuitively
   // from their right edge; columns to the right (like Time) would grow leftward.
   const flexIndex = visible.findIndex((c) => c.width === undefined);
@@ -535,7 +538,7 @@ export function FileList<T>(p: FileListProps<T>) {
     );
   };
   return (
-    <div className="file-list">
+    <>
       <div className="index-filters">
         <div className="file-list-search">
           <input
@@ -590,14 +593,14 @@ export function FileList<T>(p: FileListProps<T>) {
                 <label key={c.id}>
                   <input
                     type="checkbox"
-                    checked={!hidden.includes(c.id)}
+                    checked={!hiddenColumns.includes(c.id)}
                     disabled={visible.length === 1 && visible[0] === c}
                     onChange={() => {
-                      const next = hidden.includes(c.id)
-                        ? hidden.filter((id) => id !== c.id)
-                        : [...hidden, c.id];
+                      const next = hiddenColumns.includes(c.id)
+                        ? hiddenColumns.filter((id) => id !== c.id)
+                        : [...hiddenColumns, c.id];
                       localStorage.setItem(p.preferenceKey, next.join(','));
-                      setHidden(next);
+                      setHiddenColumns(next);
                     }}
                   />
                   {c.label}
@@ -625,6 +628,20 @@ export function FileList<T>(p: FileListProps<T>) {
           {term ? `No ${p.label.toLowerCase()} match.` : p.empty}
         </p>
       )}
+    </>
+  );
+}
+
+const MemoFileListContent = memo(FileListContent, (_prev, next) =>
+  Boolean(next.hidden),
+) as typeof FileListContent;
+
+export function FileList<T>(p: FileListProps<T>) {
+  const [everVisible, setEverVisible] = useState(!p.hidden);
+  if (!p.hidden && !everVisible) setEverVisible(true);
+  return (
+    <div className="file-list" hidden={p.hidden || undefined}>
+      {everVisible && <MemoFileListContent {...p} />}
     </div>
   );
 }

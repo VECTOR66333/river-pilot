@@ -22,6 +22,7 @@ import {
   OwnerSilent,
   RunningCalls,
   ShowTranscriptItem,
+  ThreadTitles,
   ToolFiles,
   useDelayedFlag,
 } from './hooks';
@@ -40,6 +41,7 @@ import { ThreadWaits } from './ThreadWaits';
 import { type SlotStatus, SilentLine, StatusLine, StatusSlot, slotStatus } from './StatusSlot';
 import { closeWithMotion, useOpenMotion } from './heightMotion';
 import { Markdown } from './Markdown';
+import { LiveTasks } from './threadSpinner';
 import { withoutCitationMarkers } from './citationMarkers';
 import { declaredNeedId, latestHumanItem } from './needNavigation';
 import { MessageMeta } from './MessageMeta';
@@ -126,6 +128,7 @@ import {
   type DeferredDropBatch,
   type FileDropTarget,
 } from './fileDrop';
+import type { ThreadDropRecipient } from './sidebarFileDrop';
 import {
   acknowledge,
   acknowledgeListed,
@@ -199,7 +202,8 @@ import {
   type CollapsedSpan,
   type TurnEntry,
 } from './transcriptView';
-import { formatDuration, useNow } from './Trace';
+import { formatDuration, toolHeading, useNow } from './Trace';
+import { ActionLine, type LinePart } from './ActionLine';
 import { ActivityTiming } from './ActivityTiming';
 import { ContextRing, ContextUsage, useOwnerStats } from './ContextUsage';
 import { contextSummary, SkillsDialog, type ThreadContext } from './SkillsDialog';
@@ -279,7 +283,7 @@ import type {
 const CONTEXT_RETRY_MS = 1_000;
 const CONTEXT_RETRY_MAX_MS = 30_000;
 const CONTEXT_RETRIES = 6;
-/** Maximum items loaded automatically, to restore a passive saved scroll anchor or to fill the viewport. */
+/** Maximum items loaded automatically when restoring a passive saved scroll anchor. */
 const MAX_AUTO_LOAD_ITEMS = 500;
 
 const noContext: ThreadContext = { docs: [], skills: [], invalidSkills: [] };
@@ -324,12 +328,14 @@ export function ThreadChat({
   blockedThreads = none,
   hasOpenNeed = false,
   fileDrop,
+  threadDrop,
   reveal: requestedReveal,
   revealNeed,
   revealLatest = false,
   repoUrl,
   stopping = false,
   focused = true,
+  autoFocus = true,
   discard,
   devDebug = false,
   openNextMessageDebug,
@@ -346,6 +352,8 @@ export function ThreadChat({
   hasOpenNeed?: boolean;
   /** Registers this thread's handlers for files dropped on the conversation; returns their removal. */
   fileDrop?: (target: FileDropTarget) => () => void;
+  /** Registers this thread's composer for files dropped onto its sidebar row; returns its removal. */
+  threadDrop?: (threadId: string, recipient: ThreadDropRecipient) => () => void;
   details?: ThreadDetails;
   detailsError: string;
   transcripts: TranscriptCache;
@@ -361,6 +369,7 @@ export function ThreadChat({
    * focus on its own; the other pane of a split view leaves it where it is.
    */
   focused?: boolean;
+  autoFocus?: boolean;
   /** Drops a thread whose host refused to create it; its unsent text stays on the Status board. */
   discard?(threadId: string): void;
   /** True only in dev builds; gates optional inline Tab debug pill. */
@@ -382,6 +391,9 @@ export function ThreadChat({
   // after the reply to it: drawn from that row, the message would sit below
   // its reply, then move above it.
   const items = history.items;
+  // Rows with earlier history above them stand on the dock, and stay there once it all loads.
+  const [tail, setTail] = useState(false);
+  if (!tail && history.loaded && history.before !== null) setTail(true);
   const [latestTarget, setLatestTarget] = useState<string>();
   const latestItem =
     revealLatest && !latestTarget && history.loaded ? latestHumanItem(items)?.id : undefined;
@@ -630,7 +642,7 @@ export function ThreadChat({
     !!requestedReveal && dockDecisions.some((decision) => decision.item.id === requestedReveal);
   const composer = useComposerPosition(
     thread.id,
-    focused && !pendingApprovals.length && !revealsDocked,
+    autoFocus && focused && !pendingApprovals.length && !revealsDocked,
   );
   const chatFontSize = config.chat?.fontSize ?? 14;
   useGrowWithText(composer, draft, chatFontSize);
@@ -750,7 +762,12 @@ export function ThreadChat({
     setCompletion(undefined);
   }
   const insertWritten = useRef<
-    ((text: string, range?: { start: number; end: number }) => boolean) | null
+    | ((
+        text: string,
+        range?: { start: number; end: number },
+        options?: { append?: boolean },
+      ) => boolean)
+    | null
   >(null);
   function complete(option: CompletionOption) {
     if (!completion || composerLocked) return;
@@ -802,7 +819,7 @@ export function ThreadChat({
   // link to it in the text where it was put; the upload to the host runs
   // behind them, and Send waits only for uploads still in flight.
   const [uploading, setUploading] = useState<Upload[]>([]);
-  async function attach(given: Iterable<AttachInput>, waitForActiveSend = true) {
+  async function attach(given: Iterable<AttachInput>, waitForActiveSend = true, append = false) {
     const files = [...given].map((file) => ({
       file,
       id: crypto.randomUUID(),
@@ -816,7 +833,7 @@ export function ThreadChat({
       files.filter(({ file }) => isPicture(attachmentMediaType(file))).map(({ id }) => id),
     );
     const others = files.filter(({ id }) => !pictures.has(id));
-    const linked = linkFiles(others);
+    const linked = linkFiles(others, append);
     // Snapshot whether a Send is already in flight before any await: if not,
     // track this attach synchronously so a Send pressed right after a drop
     // waits for deferred reads and uploads to finish before submitting.
@@ -1034,7 +1051,7 @@ export function ThreadChat({
    * message box does not have the focus, as for a drop. Returns false when
    * the box is locked, as while a message is sent, and took none.
    */
-  function linkFiles(files: { id: string; name: string }[]) {
+  function linkFiles(files: { id: string; name: string }[], append = false) {
     const input = composer.current;
     if (!input || input.readOnly) return false;
     if (!files.length) return true;
@@ -1042,8 +1059,8 @@ export function ThreadChat({
     // Insert through MentionTextarea so drops into an unfocused window (e.g.
     // from Windows File Explorer into WebView2) record one undoable edit
     // without relying on `document.execCommand('insertText')`.
-    if (insertWritten.current?.(links)) return true;
-    if (document.activeElement !== input) {
+    if (insertWritten.current?.(links, undefined, { append })) return true;
+    if (append || document.activeElement !== input) {
       input.focus({ preventScroll: true });
       input.setSelectionRange(input.value.length, input.value.length);
     }
@@ -1090,7 +1107,7 @@ export function ThreadChat({
   useLayoutEffect(() => {
     insertDroppedUrisLatest.current = insertDroppedUris;
   });
-  function attachPending(batch: DeferredDropBatch) {
+  function attachPending(batch: DeferredDropBatch, append = false) {
     // Snapshot synchronously at drop_start whether this landed on the composer
     // itself: other editable fields inside the conversation pane (e.g. Find)
     // must receive delayed URLs directly rather than mutating the draft.
@@ -1100,7 +1117,7 @@ export function ThreadChat({
     const start = () => {
       const promise = batch.ready.then((result) => {
         if (result.kind === 'files' && result.files.length) {
-          return attachLatest.current(result.files, false);
+          return attachLatest.current(result.files, false, append);
         }
         if (result.kind === 'uris' && result.uris.length) {
           if (droppedOnComposer) {
@@ -1128,6 +1145,26 @@ export function ThreadChat({
         setDropping,
       }),
     [fileDrop, fail],
+  );
+  useEffect(
+    () =>
+      threadDrop?.(thread.id, {
+        // Sidebar drops always append at the end so restoring a saved selection
+        // when switching into a thread never overwrites its unsent draft.
+        attach: (files) => void attachLatest.current(files, true, true).catch(fail),
+        attachPending: (batch) => void attachPendingLatest.current(batch, true).catch(fail),
+        focusComposer: () => {
+          const input = composer.current;
+          if (!input) return;
+          input.focus({ preventScroll: true });
+          if (document.activeElement !== input) {
+            requestAnimationFrame(() => {
+              composer.current?.focus({ preventScroll: true });
+            });
+          }
+        },
+      }),
+    [threadDrop, thread.id, fail, composer],
   );
   const list = useRef<HTMLDivElement>(null);
   const contentMenu = useRef<ContentContextMenuHandle>(null);
@@ -1396,11 +1433,9 @@ export function ThreadChat({
       history.error ||
       restoring
     )
-      return false;
+      return;
     loadEarlier();
-    return true;
   }
-  const filledFrom = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (restoreAnchor.current) {
       restoreAnchor.current();
@@ -1409,20 +1444,6 @@ export function ThreadChat({
     }
     motion.current?.update();
   }, [items, busy, queuedIds, outbox, history.before]);
-  useEffect(() => {
-    if (history.before !== filledFrom.current) filledFrom.current = null;
-    const viewport = list.current;
-    if (
-      viewport &&
-      viewport.clientHeight > 0 &&
-      viewport.scrollHeight <= viewport.clientHeight &&
-      history.items.length < MAX_AUTO_LOAD_ITEMS &&
-      filledFrom.current === null &&
-      approachHistory()
-    )
-      filledFrom.current = history.before;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, history.loaded, history.loading, history.before, history.error, restoring]);
   const submissionToReveal = pending.find((message) => message.state !== 'failed')?.item.id;
   useLayoutEffect(() => {
     if (!submissionToReveal) return;
@@ -1682,6 +1703,7 @@ export function ThreadChat({
           id={transcriptId}
           className={config.chatTables?.fullWidth ? 'messages full-width-tables' : 'messages'}
           data-history-loaded={history.loaded && !restoring}
+          data-tail={tail ? '' : undefined}
           // An enlarged image steps through the thread's images with the arrow keys.
           data-image-gallery=""
           ref={list}
@@ -2721,15 +2743,17 @@ export const Transcript = memo(function Transcript({
           <p className="muted">{entry.text}</p>
         ) : (
           <div className="markdown">
-            <Markdown
-              text={entry.text}
-              at={entry.at}
-              cwd={cwd}
-              // River Pilot's and the agent's words link their references; a person's stay as typed.
-              {...(entry.kind === 'assistant' || entry.kind === 'system' ? references : {})}
-              streaming={entry.state === 'running' || entry.state === 'pending'}
-              openDocument={openDocument}
-            />
+            <LiveTasks.Provider value={entry.id === liveTasks}>
+              <Markdown
+                text={entry.text}
+                at={entry.at}
+                cwd={cwd}
+                // River Pilot's and the agent's words link their references; a person's stay as typed.
+                {...(entry.kind === 'assistant' || entry.kind === 'system' ? references : {})}
+                streaming={entry.state === 'running' || entry.state === 'pending'}
+                openDocument={openDocument}
+              />
+            </LiveTasks.Provider>
           </div>
         )}
         {totals && entry.id === latest && conclusions.has(entry.id) && (
@@ -2970,14 +2994,16 @@ function CollapsedEntry({
         </div>
       )}
       <div className="markdown">
-        <Markdown
-          text={entry.text}
-          at={entry.at}
-          cwd={cwd}
-          {...(entry.kind === 'assistant' || entry.kind === 'system' ? references : {})}
-          streaming={entry.state === 'running' || entry.state === 'pending'}
-          openDocument={openDocument}
-        />
+        <LiveTasks.Provider value={entry.id === liveTasks}>
+          <Markdown
+            text={entry.text}
+            at={entry.at}
+            cwd={cwd}
+            {...(entry.kind === 'assistant' || entry.kind === 'system' ? references : {})}
+            streaming={entry.state === 'running' || entry.state === 'pending'}
+            openDocument={openDocument}
+          />
+        </LiveTasks.Provider>
       </div>
       <MessageMeta item={entry} text={entry.text} fail={fail} fork={fork} />
     </article>
@@ -2994,6 +3020,24 @@ function openedPreview(opened: OpenedPreviews, item: Item) {
   if (item.seq === undefined) return;
   for (const [id, { seq, through }] of opened)
     if (item.seq >= seq && item.seq <= through) return id;
+}
+
+/** What an active span's header says it is doing: its latest call's heading, or that call's name. */
+function currentAction(
+  span: CollapsedSpan,
+  titles: Record<string, string>,
+): { id: string; parts: LinePart[] } | undefined {
+  if (!span.lastCall)
+    return span.lastTool ? { id: span.lastTool, parts: [{ text: span.lastTool }] } : undefined;
+  const { verb, object } = toolHeading(span.lastCall, titles);
+  const id = span.lastCall.id;
+  if (!object) return { id, parts: [{ text: verb }] };
+  const objectPart = { text: object, className: 'current-action-object' };
+  if (!verb) return { id, parts: [objectPart] };
+  return {
+    id,
+    parts: [{ text: verb }, { text: ' · ', className: 'current-action-separator' }, objectPart],
+  };
 }
 
 const CollapsedUpdates = memo(
@@ -3027,6 +3071,8 @@ const CollapsedUpdates = memo(
     // Finished work says what it did; nothing is counted while any of it runs.
     const unfinished = items.some((item) => item.state === 'running' || item.state === 'pending');
     const done = span.active || unfinished ? '' : workDone(items);
+    const titles = useContext(ThreadTitles);
+    const heading = span.active ? currentAction(span, titles) : undefined;
     const openedPreviews = useContext(OpenedPreviews);
     if (!expanded && items.some((item) => openedPreview(openedPreviews, item))) setExpanded(true);
     useEffect(() => {
@@ -3078,7 +3124,12 @@ const CollapsedUpdates = memo(
                       {elapsed ? ` ${elapsed}` : ''}
                     </span>
                   )}
-                  {span.lastTool ? ` · ${span.lastTool}` : ''}
+                  {heading && (
+                    <>
+                      {' · '}
+                      <ActionLine id={heading.id} parts={heading.parts} />
+                    </>
+                  )}
                 </>
               ) : (
                 <>
@@ -3129,6 +3180,7 @@ const CollapsedUpdates = memo(
     previous.span.startAt === next.span.startAt &&
     previous.span.endAt === next.span.endAt &&
     previous.span.lastTool === next.span.lastTool &&
+    previous.span.lastCall === next.span.lastCall &&
     previous.span.itemId === next.span.itemId &&
     previous.span.seqs?.seq === next.span.seqs?.seq &&
     previous.span.seqs?.through === next.span.seqs?.through &&

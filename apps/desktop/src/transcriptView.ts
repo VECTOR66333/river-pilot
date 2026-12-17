@@ -21,6 +21,8 @@ export interface CollapsedSpan {
   active: boolean;
   /** The name of the span's latest tool call. */
   lastTool?: string;
+  /** The span's latest tool call, when the span holds its items. */
+  lastCall?: Item;
   /** The first item of the work a span read from `turns` rows stands for; it holds no entries. */
   itemId?: string;
   /** The seqs of the first and last item of the work a span read from `turns` rows stands for. */
@@ -189,7 +191,10 @@ function includeTime(span: CollapsedSpan, start?: string | null, end?: string | 
 function includeItem(span: CollapsedSpan, item: Item) {
   if (item.kind !== 'reasoning' || item.text.trim()) span.events++;
   includeTime(span, item.at, item.doneAt ?? item.at);
-  if (item.kind === 'tool' && item.tool?.name) span.lastTool = item.tool.name;
+  if (item.kind === 'tool' && item.tool?.name) {
+    span.lastTool = item.tool.name;
+    span.lastCall = item;
+  }
 }
 
 /**

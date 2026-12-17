@@ -9,7 +9,6 @@ import { startPerfProbe } from './perfProbe';
 import { listenForReload } from './reload';
 import { RenderFailure, reportCarriedFailure } from './RenderFailure';
 import { refreshUserThemes } from './userThemes';
-import { turnSpinners } from './threadSpinner';
 import './style.css';
 import './turn.css';
 import './states.css';
@@ -39,7 +38,6 @@ import './sortie.css';
 import './userthemes.css';
 
 export function mount() {
-  turnSpinners();
   keepEscapeInApp();
   startPerfProbe();
   trackInputModality();

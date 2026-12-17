@@ -52,6 +52,50 @@ const DIALOGS =
 /** A menu covers only where it is, and so do link/PR/outline popovers and one-time hints whose buttons must be reached. */
 const MENUS =
   '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover[data-state="open"], [data-browser-overlay]';
+/** Elements whose mount, unmount, visibility, or attribute changes can cover or uncover the page. */
+const OVERLAY_ELEMENTS =
+  'dialog, [aria-modal="true"], [role="dialog"], .modal-backdrop, .app[data-sheet="threads"], [role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover, [data-browser-overlay]';
+/** Floating overlays whose child or visibility changes can resize them into or out of the page frame. */
+const MENU_ELEMENTS =
+  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover, [data-browser-overlay]';
+
+function hasOverlay(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return (
+    node.matches(OVERLAY_ELEMENTS) ||
+    (node.firstElementChild !== null && node.querySelector(OVERLAY_ELEMENTS) !== null)
+  );
+}
+
+function recordAffectsCover(record: MutationRecord, layout: Element | null): boolean {
+  if (record.type === 'attributes') {
+    const target = record.target;
+    if (!(target instanceof Element)) return false;
+    if (target === layout) return true;
+    if (record.attributeName === 'hidden') {
+      return hasOverlay(target) || target.closest(MENU_ELEMENTS) !== null;
+    }
+    if (record.attributeName === 'open') {
+      return target.tagName === 'DIALOG' || hasOverlay(target);
+    }
+    return target.matches(OVERLAY_ELEMENTS);
+  }
+  if (record.type === 'childList') {
+    for (const node of record.addedNodes) {
+      if (hasOverlay(node)) return true;
+    }
+    for (const node of record.removedNodes) {
+      if (hasOverlay(node)) return true;
+    }
+    const target = record.target;
+    return (
+      target instanceof Element &&
+      target !== target.ownerDocument.body &&
+      target.closest(MENU_ELEMENTS) !== null
+    );
+  }
+  return false;
+}
 
 /**
  * Whether something of the window's lies over `box`. A web page is a native view above the
@@ -217,25 +261,33 @@ export function BrowserPage({
     });
     sizes.observe(frame.current!);
     sizes.observe(window.document.documentElement);
+    // The window's layout moves the frame without resizing it: mirrored, or a pane shown.
+    const layout = window.document.querySelector('.app');
     // A menu or dialog opening anywhere in the window may lie over the page,
     // and floating overlays can change visibility or move without being remounted.
-    const covers = new MutationObserver(queue);
+    // Ignore unrelated DOM churn (such as streamed chat appends) so it never schedules
+    // global overlay queries or frame geometry reads.
+    const covers = new MutationObserver((records) => {
+      if (records.some((record) => recordAffectsCover(record, layout))) queue();
+    });
     covers.observe(window.document.body, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ['hidden', 'open', 'data-state', 'data-side'],
     });
-    // The window's layout moves the frame without resizing it: mirrored, or a pane shown.
-    const layout = window.document.querySelector('.app');
     if (layout) covers.observe(layout, { attributes: true });
+    const onToggle = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && hasOverlay(target)) queue();
+    };
     window.addEventListener('resize', queue);
     window.addEventListener('mousemove', pointer);
     window.addEventListener('focus', picture);
     // A popover already in the document opens and closes without changing it.
-    window.document.addEventListener('toggle', queue, true);
+    window.document.addEventListener('toggle', onToggle, true);
     return () => {
-      window.document.removeEventListener('toggle', queue, true);
+      window.document.removeEventListener('toggle', onToggle, true);
       clearTimeout(resized);
       window.removeEventListener('mousemove', pointer);
       window.removeEventListener('focus', picture);

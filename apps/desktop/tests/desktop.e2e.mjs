@@ -649,11 +649,21 @@ describe('River Pilot desktop', () => {
     });
     await threadButton('Thread 10').moveTo();
     await withThreadActions('Thread 10', () => $('button[aria-label="Backlog Thread 10"]').click());
-    await $('.placement-confirm').$('button=Move to Backlog').click();
+    await $('.sidebar .placement-undo').waitForDisplayed();
     await browser.waitUntil(
       async () =>
         (await invoke('snapshot')).threads.find((thread) => thread.id === held.id).position === 0,
     );
+    await browser.waitUntil(async () => !(await threadButton('Thread 10').isExisting()));
+    await browser.keys([process.platform === 'darwin' ? 'Meta' : 'Control', 'z']);
+    await browser.waitUntil(
+      async () => {
+        const target = (await invoke('snapshot')).threads.find((thread) => thread.id === held.id);
+        return target.placement === 'active' && target.position === held.position;
+      },
+      { timeoutMsg: 'Keyboard Undo restores the sidebar position' },
+    );
+    await withThreadActions('Thread 10', () => $('button[aria-label="Backlog Thread 10"]').click());
     await browser.waitUntil(async () => !(await threadButton('Thread 10').isExisting()));
     await $('button*=Backlog').click();
     await threadButton('Thread 10').waitForDisplayed();
@@ -664,7 +674,7 @@ describe('River Pilot desktop', () => {
     );
     assert.ok(!(await $('button[aria-label="Backlog Thread 10"]').isExisting()));
     await withThreadActions('Thread 10', () => $('button[aria-label="Retire Thread 10"]').click());
-    await $('.placement-confirm').$('button=Retire').click();
+    assert.equal(await $('.placement-confirm').isExisting(), false);
     await browser.waitUntil(
       async () =>
         (await invoke('snapshot')).threads.find((t) => t.title === 'Thread 10').placement ===
@@ -672,7 +682,7 @@ describe('River Pilot desktop', () => {
     );
     await $('button*=Retired').click();
     await withThreadActions('Thread 10', () => $('button[aria-label="Backlog Thread 10"]').click());
-    await $('.placement-confirm').$('button=Move to Backlog').click();
+    await $('.sidebar .placement-undo').waitForDisplayed();
     await browser.waitUntil(
       async () =>
         (await invoke('snapshot')).threads.find((t) => t.title === 'Thread 10').placement ===
@@ -819,15 +829,21 @@ describe('River Pilot desktop', () => {
         window.fetch = fetch;
       };
     });
+    // Tool links select the PR in the thread's PRs tab (#31982). The browser
+    // action in #33044 belongs to the chat link's hover card.
+    const selectedPr = `.thread-prs-inspector a[href="${url}"]`;
     try {
       assert.equal(await prToggle.getAttribute('aria-expanded'), 'false');
       await prLink.click();
-      assert.deepEqual(await browser.execute(() => window.prLinkOpens), [url]);
+      await $(selectedPr).waitForDisplayed();
       assert.equal(await prToggle.getAttribute('aria-expanded'), 'false');
+      await $('button.close-tab[aria-label="Close PRs"]').click();
+      await $(selectedPr).waitForExist({ reverse: true });
       await prToggle.click();
       assert.equal(await prToggle.getAttribute('aria-expanded'), 'true');
       await prLink.click();
-      assert.deepEqual(await browser.execute(() => window.prLinkOpens), [url, url]);
+      await $(selectedPr).waitForDisplayed();
+      assert.deepEqual(await browser.execute(() => window.prLinkOpens), []);
       assert.equal(await prToggle.getAttribute('aria-expanded'), 'true');
       await prToggle.click();
       assert.equal(await prToggle.getAttribute('aria-expanded'), 'false');
@@ -916,9 +932,15 @@ describe('River Pilot desktop', () => {
     await $('.pr-tool-toggle*=Watched').waitForDisplayed();
     assert.equal(await $('.pr-tool-line').getAttribute('aria-busy'), 'false');
     await browser.waitUntil(async () => (await threadStatus('Thread 7')).includes('idle'));
-    await send(`merge the pr ${url}`);
-    await completedReplies(3);
-    await browser.waitUntil(async () => (await threadStatus('Thread 7')).includes('idle'));
+    // Let the agent finish its waiting reply before approving each merge request.
+    const requestMerge = async (waitingReply) => {
+      await send(`merge the pr ${url}`);
+      await completedReplies(waitingReply);
+      await $('button=Allow once').click();
+      await completedReplies(waitingReply + 1);
+      await browser.waitUntil(async () => (await threadStatus('Thread 7')).includes('idle'));
+    };
+    await requestMerge(3);
     const armed = JSON.parse(await readFile(process.env.RIVER_PILOT_TEST_FORGE, 'utf8'));
     assert.equal(armed[url].state, 'OPEN', 'a PR awaiting its review is armed, not merged');
     assert.deepEqual(armed[url].mergedWith, ['--squash', '--auto']);
@@ -933,9 +955,7 @@ describe('River Pilot desktop', () => {
     armed[url].reviewDecision = 'APPROVED';
     armed[url].mergeStateStatus = 'CLEAN';
     await writeForge(armed);
-    await send(`merge the pr ${url}`);
-    await completedReplies(4);
-    await browser.waitUntil(async () => (await threadStatus('Thread 7')).includes('idle'));
+    await requestMerge(5);
     const merged = JSON.parse(await readFile(process.env.RIVER_PILOT_TEST_FORGE, 'utf8'))[url];
     assert.equal(merged.state, 'MERGED');
     assert.deepEqual(merged.mergedWith, ['--squash', '--delete-branch']);
@@ -2133,25 +2153,33 @@ describe('River Pilot sidebar', () => {
 });
 
 describe('River Pilot retirement', () => {
-  it('deletes an empty thread and clears its selection', async () => {
+  it('retains an empty thread for Undo, restoring its original identity and selection', async () => {
     await create('Empty retirement');
     await browser.waitUntil(
       async () =>
         !(await invoke('snapshot')).threads.find((t) => t.title === 'Empty retirement').setup,
     );
+    const id = (await invoke('snapshot')).view.selected;
     await threadContextMenu('Empty retirement');
     await $('[role="menuitem"]=Retire').click();
-    await $('.placement-confirm').$('p*=delete it permanently').waitForDisplayed();
-    await $('.placement-confirm').$('button=Retire').click();
+    await $('.sidebar .placement-undo').waitForDisplayed();
     await browser.waitUntil(
-      async () => !(await invoke('snapshot')).threads.some((t) => t.title === 'Empty retirement'),
+      async () =>
+        (await invoke('snapshot')).threads.find((t) => t.id === id)?.placement === 'retired',
     );
-    await browser.waitUntil(async () => !(await threadButton('Empty retirement').isExisting()));
-    assert.ok(!(await $('.messages').isExisting()));
-    assert.ok(!(await $('[aria-label="Reported error"]').isExisting()));
+    assert.equal(await $('.placement-confirm').isExisting(), false);
+    assert.equal(await $('.messages').isExisting(), false);
+    await $('.placement-undo .undo-foot button').click();
+    await browser.waitUntil(async () => {
+      const snapshot = await invoke('snapshot');
+      return (
+        snapshot.view.selected === id &&
+        snapshot.threads.find((t) => t.id === id)?.placement === 'active'
+      );
+    });
     await browser.refresh();
-    await $('button.new-thread').waitForDisplayed();
-    assert.ok(!(await invoke('snapshot')).threads.some((t) => t.title === 'Empty retirement'));
+    await threadButton('Empty retirement').waitForDisplayed();
+    assert.ok(!(await $('[aria-label="Reported error"]').isExisting()));
   });
 
   it('refuses to retire a thread whose draft is still unsent', async () => {
@@ -2159,11 +2187,10 @@ describe('River Pilot retirement', () => {
     await message().setValue('Keep this unsent request');
     await threadContextMenu('Draft retirement');
     await $('[role="menuitem"]=Retire').click();
-    await $('.placement-confirm').$('button=Retire').click();
-    const refusal = $('.placement-confirm [role="alert"]');
+    const refusal = $('.sidebar .placement-undo p[role="status"]');
     await refusal.waitForDisplayed();
-    assert.match(await refusal.getText(), /unsent message or draft/);
-    await $('.placement-confirm').$('button=Cancel').click();
+    assert.match(await refusal.getText(), /unsaved work/);
+    assert.equal(await $('.placement-undo .undo-foot').isExisting(), false);
     assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
     const thread = (await invoke('snapshot')).threads.find((t) => t.title === 'Draft retirement');
     assert.equal(thread.placement, 'active');

@@ -35,16 +35,15 @@ function unsavedWork(id: string): boolean {
 }
 
 /**
- * Whether the window offers Close in place of Retire on `thread`: its own
- * daemon, which owns it, lists it in `closable`. A daemon decides a
- * replica's closability without the owner's history, so the owner may
- * refuse that close; a thread another host owns is retired instead.
+ * The daemon can still list an empty retired thread as closable during Undo.
+ * Offer Close only on live local threads. A replica lacks the owner's history,
+ * so the window offers Retire instead.
  */
 export function offersClose(
-  thread: Pick<Thread, 'id' | 'host'>,
+  thread: Pick<Thread, 'id' | 'host' | 'placement'>,
   closable: ReadonlySet<string>,
 ): boolean {
-  return closable.has(thread.id) && isLocal(thread);
+  return thread.placement !== 'retired' && closable.has(thread.id) && isLocal(thread);
 }
 
 /** A close this window refused because the thread holds something to keep. */

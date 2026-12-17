@@ -5193,23 +5193,14 @@ async fn create_worktree_with(
     if let Some(parent) = Path::new(destination).parent() {
         machine.create_dir_all(&parent.to_string_lossy()).await?;
     }
-    machine
-        .run_within(
-            operation,
-            limit,
-            "git",
-            cwd,
-            &["fetch", "--prune", "--no-recurse-submodules", "origin"],
-        )
-        .await
-        .context("Fetching fresh default branch failed; no worktree created")?;
     let refs = crate::git::run_inspect(
         machine,
         operation,
         cwd,
         &["ls-remote", "--symref", "origin", "HEAD"],
     )
-    .await?;
+    .await
+    .context("Reading origin's default branch failed; no worktree created")?;
     let default = refs
         .lines()
         .find_map(|line| {
@@ -5217,6 +5208,21 @@ async fn create_worktree_with(
                 .and_then(|s| s.strip_suffix("\tHEAD"))
         })
         .context("Remote did not identify its default branch")?;
+    machine
+        .run_within(
+            operation,
+            limit,
+            "git",
+            cwd,
+            &[
+                "fetch",
+                "--no-recurse-submodules",
+                "origin",
+                &format!("+refs/heads/{default}:refs/remotes/origin/{default}"),
+            ],
+        )
+        .await
+        .context("Fetching fresh default branch failed; no worktree created")?;
     let base = crate::git::run_inspect(
         machine,
         operation,
@@ -5811,8 +5817,7 @@ pub(crate) async fn gh_place(core: &Core, id: &str) -> Result<(Machine, String)>
 /// How stale a shared poll may be for `pr_status` and `pr_check_log`.
 const PR_STATUS_MAX_AGE: Duration = Duration::from_secs(5);
 
-/// How stale a shared poll may be for the Record pane's PR refresh and a chat
-/// link's PR preview.
+/// How stale a shared poll may be for the regular background PR refresh.
 const PR_REFRESH_MAX_AGE: Duration = Duration::from_secs(30);
 
 async fn read_pr(cwd: &str, url: &str, max_age: Duration) -> Result<Value> {
@@ -6170,6 +6175,17 @@ pub(crate) fn record_pr(core: &Core, caller: &str, pr: Value) -> Result<()> {
     Ok(())
 }
 
+/// A click on Refresh must not reuse a snapshot from before the click.
+pub(crate) fn pr_refresh_max_age(automatic: bool, interval: chrono::TimeDelta) -> Duration {
+    if !automatic {
+        Duration::ZERO
+    } else if interval < crate::needs_human::REFRESH_INTERVAL {
+        PR_STATUS_MAX_AGE
+    } else {
+        PR_REFRESH_MAX_AGE
+    }
+}
+
 /// Reads thread `id`'s attached PRs from GitHub and records them: every
 /// one, or with `automatic` only the open ones due a read
 /// (`needs_human::refresh_interval`). Returns how many it read, or `None`
@@ -6205,11 +6221,6 @@ async fn refresh_thread_prs(
     };
     let now = crate::store::utc_now();
     let (_, cwd) = gh_place(core, id).await?;
-    let max_age = if automatic {
-        PR_REFRESH_MAX_AGE
-    } else {
-        PR_STATUS_MAX_AGE
-    };
     let mut due = Vec::new();
     for pr in &prs {
         let interval = crate::needs_human::refresh_interval(pr);
@@ -6225,11 +6236,7 @@ async fn refresh_thread_prs(
                 continue;
             }
         }
-        let max_age = if interval < crate::needs_human::REFRESH_INTERVAL {
-            PR_STATUS_MAX_AGE
-        } else {
-            max_age
-        };
+        let max_age = pr_refresh_max_age(automatic, interval);
         due.push((required(pr, "id")?, required(pr, "url")?, max_age));
     }
     let results = futures_util::future::join_all(due.into_iter().map(|(pr_id, url, max_age)| {

@@ -49,7 +49,7 @@ describe('River Pilot tool summaries', () => {
       const verb = state === 'complete' ? 'Planned' : 'Planning';
       expect(html.match(/<summary[^>]*>(.*?)<\/summary>/s)![1]).toContain(`>${verb}</span>`);
       expect(html.includes('shimmer')).toBe(state !== 'complete');
-      expect(toolLabel(item)).toBe(`${verb} Remote executor`);
+      expect(toolLabel(item, {})).toBe(`${verb} Remote executor`);
     },
   );
 
@@ -94,7 +94,7 @@ describe('River Pilot tool summaries', () => {
       expect(html).toContain(`>${verb}</span>`);
       expect(html.includes('shimmer')).toBe(running);
       expect(html).toContain(`aria-busy="${running}"`);
-      expect(toolLabel(item)).toMatch(new RegExp(`^${verb}( |$)`));
+      expect(toolLabel(item, {})).toMatch(new RegExp(`^${verb}( |$)`));
     }
   });
 
@@ -547,6 +547,15 @@ describe('edit traces', () => {
     expect(single).toContain('1 file');
   });
 
+  it('names the threads a wait waits on by their titles', () => {
+    const wait: Item = {
+      ...message('w', 'tool'),
+      state: 'running',
+      tool: { name: 'warp', arguments: { op: 'wait', threads: ['t1', 't2', 't1'] } },
+    };
+    expect(toolLabel(wait, { t1: 'Alpha', t2: 'Beta' })).toBe('Waiting on Alpha, Beta');
+  });
+
   it('names every file of an edit call that lists several edits', () => {
     const edit = (id: string, value: unknown): Item => ({
       ...message(id, 'tool'),
@@ -562,9 +571,9 @@ describe('edit traces', () => {
         { path: 'src/a.ts', old_string: 'y', new_string: 'z' },
       ],
     });
-    expect(toolLabel(single)).toBe('Edited a.ts');
-    expect(toolLabel(multi)).toBe('Edited 2 files');
-    expect(toolLabel(edit('c', { edits: [{ path: 'src/c.ts' }] }))).toBe('Edited c.ts');
+    expect(toolLabel(single, {})).toBe('Edited a.ts');
+    expect(toolLabel(multi, {})).toBe('Edited 2 files');
+    expect(toolLabel(edit('c', { edits: [{ path: 'src/c.ts' }] }), {})).toBe('Edited c.ts');
     const html = renderToStaticMarkup(createElement(EditGroup, { items: [single, multi] }));
     expect(html).toContain('2 files');
     expect(html).toContain('src/b.ts');

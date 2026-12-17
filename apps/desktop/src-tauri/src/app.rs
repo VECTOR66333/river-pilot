@@ -804,7 +804,7 @@ where
                     .map(|instance| instance.id.as_str()),
             );
             #[cfg(target_os = "macos")]
-            menu(app, app_display_name)?;
+            let edit = menu(app, app_display_name)?;
             let background = river_pilot_core::agent::hands_off();
             let mut window = window_scripts.add(
                 tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
@@ -882,6 +882,8 @@ where
                 initialized: tokio::sync::OnceCell::new(),
             });
             let window = window.build()?;
+            #[cfg(target_os = "macos")]
+            app.manage(EditMenu::new(edit, window.ns_window()?));
             #[cfg(target_os = "macos")]
             crate::startup::swipe_between_pages(&window)?;
             #[cfg(target_os = "macos")]
@@ -1020,6 +1022,7 @@ where
             set_menu_keys,
             set_frame_keys_ready,
             set_thread_menu,
+            set_placement_undo,
             set_tray_state,
             crate::platform::installed_font_families,
             crate::browser::browser_show,
@@ -1121,7 +1124,11 @@ where
         })
         .on_window_event(|window, event| match event {
             _ if window.app_handle().try_state::<StartupFailed>().is_some() => {},
-            // A browser tab's page is a window of its own, which is not the app's window.
+            // A browser tab owns its own window, but shares the app's Edit menu.
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::Focused(_) if crate::browser::is_page(window.label()) => {
+                refresh_edit_menu(window.app_handle(), None);
+            }
             _ if crate::browser::is_page(window.label()) => {},
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
@@ -1163,6 +1170,8 @@ where
                 if *focused {
                     crate::browser::set_main_hidden(window.app_handle(), false);
                 }
+                #[cfg(target_os = "macos")]
+                refresh_edit_menu(window.app_handle(), None);
                 crate::window_events::focused(window.app_handle(), *focused);
                 if let Some(hub) = window.app_handle().try_state::<Hub>() {
                     hub.0.focused(*focused);
@@ -1467,6 +1476,95 @@ fn set_menu_keys(bindings: BTreeMap<String, Vec<String>>) -> Result<(), String> 
     Ok(())
 }
 
+/// The Edit menu is app-wide. A browser tab has its own key window, but
+/// changing windows need not change the main document's active element.
+#[cfg(target_os = "macos")]
+pub struct EditMenu<R: tauri::Runtime = tauri::Wry> {
+    menu: Submenu<R>,
+    // Identity only, never dereferenced. Closing the main window hides it.
+    main: usize,
+    available: AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl<R: tauri::Runtime> EditMenu<R> {
+    pub fn new(menu: Submenu<R>, main: *const std::ffi::c_void) -> Self {
+        Self {
+            menu,
+            main: main.addr(),
+            available: AtomicBool::new(false),
+        }
+    }
+
+    fn owns_undo(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+            && objc2::MainThreadMarker::new()
+                .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow())
+                .is_some_and(|key| objc2::rc::Retained::as_ptr(&key).addr() == self.main)
+    }
+
+    /// Only a message from the main webview changes availability. On focus
+    /// transitions keep that choice and change who owns ⌘Z synchronously.
+    pub fn update(&self, available: Option<bool>) -> tauri::Result<()> {
+        if let Some(available) = available {
+            self.available.store(available, Ordering::Relaxed);
+        }
+        let enabled = self.owns_undo();
+        let menu = &self.menu;
+        if menu.get("undo-placement").is_some() != enabled {
+            if enabled {
+                let item = MenuItemBuilder::with_id("undo-placement", "Undo Thread Move")
+                    .accelerator("Cmd+Z")
+                    .build(menu.app_handle())?;
+                menu.prepend(&item)?;
+            } else {
+                menu.prepend(&PredefinedMenuItem::undo(menu.app_handle(), None)?)?;
+            }
+            menu.remove_at(1)?;
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(&self) -> tauri::Result<()> {
+        if self.owns_undo() {
+            return self
+                .menu
+                .app_handle()
+                .emit_to("main", "river-pilot-undo-placement", ());
+        }
+        // Tauri queues menu events. If ownership changed meanwhile, use the
+        // same nil-target action as the predefined item, never the main DOM.
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            if app.keyWindow().is_some() {
+                // SAFETY: undo: is AppKit's standard single-sender action.
+                unsafe { app.sendAction_to_from(objc2::sel!(undo:), None, None) };
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_edit_menu(app: &tauri::AppHandle, available: Option<bool>) {
+    if let Some(edit) = app.try_state::<EditMenu>()
+        && let Err(err) = edit.update(available)
+    {
+        error!(%err, "updating Edit → Undo");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn set_placement_undo(app: tauri::AppHandle, enabled: bool) -> tauri::Result<()> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || refresh_edit_menu(&handle, Some(enabled)))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn set_placement_undo() {}
+
 /// The Thread menu of the menu bar, which the window fills for the thread on
 /// screen.
 #[cfg(target_os = "macos")]
@@ -1637,7 +1735,7 @@ fn fill_thread_menu(
 }
 
 #[cfg(target_os = "macos")]
-fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
+fn menu(app: &tauri::App, app_display_name: &str) -> Result<Submenu<tauri::Wry>> {
     let mut keyed = Vec::new();
     let mut item = |id: &str, text: &str, action: &'static str| -> Result<MenuItem<tauri::Wry>> {
         let mut builder = MenuItemBuilder::with_id(id, text);
@@ -1811,6 +1909,11 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     help.set_as_help_menu_for_nsapp()?;
     app.on_menu_event(|app, event| match event.id().as_ref() {
+        "undo-placement" => {
+            if let Err(err) = app.state::<EditMenu>().dispatch() {
+                error!(%err, "dispatching Edit → Undo");
+            }
+        }
         "settings" => {
             let _ = app.emit("river-pilot-open-settings", ());
         }
@@ -1856,7 +1959,7 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
             }
         }
     });
-    Ok(())
+    Ok(edit)
 }
 
 fn open_config_file() -> Result<()> {

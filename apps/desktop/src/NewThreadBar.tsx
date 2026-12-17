@@ -34,7 +34,9 @@ export async function startThreadWith(
 export function NewThreadBar({
   start,
   fail,
+  autoFocus = true,
 }: {
+  autoFocus?: boolean;
   /** Starts a thread with `prompt` as its first message; false when no thread was started. */
   start(prompt: string): Promise<boolean>;
   fail(error: unknown): void;
@@ -65,7 +67,7 @@ export function NewThreadBar({
         aria-label="Message"
         placeholder="Tell your agent what to do…"
         rows={1}
-        autoFocus
+        autoFocus={autoFocus}
         value={text}
         readOnly={starting}
         onChange={(e) => setText(e.target.value)}

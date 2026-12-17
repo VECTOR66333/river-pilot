@@ -80,7 +80,39 @@ interface IndexFetch {
   invalidated: IndexInvalidation;
 }
 
+const DEFAULT_PREFETCH_SOURCE = '';
+
+interface QueuedPrefetch extends Omit<PrefetchCandidate, 'allowLegacyFallback'> {
+  /** Maps each active caller source to whether it permits full-index legacy fallback. */
+  sources: Map<string, boolean>;
+}
+
+function allowsLegacyFallback(sources: ReadonlyMap<string, boolean>): boolean {
+  for (const allow of sources.values()) {
+    if (allow) return true;
+  }
+  return false;
+}
+
+function legacyFallbackSourcesOf(sources: ReadonlyMap<string, boolean>): Set<string> {
+  const allowed = new Set<string>();
+  for (const [source, allow] of sources) {
+    if (allow) allowed.add(source);
+  }
+  return allowed;
+}
+
+function addLegacyFallbackSource(id: string, source: string) {
+  let set = legacyFallbackRequested.get(id);
+  if (!set) {
+    set = new Set();
+    legacyFallbackRequested.set(id, set);
+  }
+  set.add(source);
+}
+
 const plans = new Map<string, Load<Artifact | null>>();
+const summaryById = new Map<string, PlanSummary>();
 const briefSearchBodies = new Map<string, { revision: number; lower: string }>();
 const pinnedSearchIds = new Map<string, number>();
 let searchBodyChars = 0;
@@ -97,16 +129,20 @@ const planLoads = new Set<string>();
 const inFlightRevision = new Map<string, number>();
 const activeUserLoads = new Set<string>();
 const activePrefetches = new Set<string>();
-const prefetchQueue: PrefetchCandidate[] = [];
+const prefetchQueue = new Map<string, QueuedPrefetch>();
 const prefetchFailedRevision = new Map<string, number>();
 const legacyPlanOwners = new Set<string>();
-const legacyFallbackRequested = new Set<string>();
-const pendingPrefetchRevisions = new Map<string, PrefetchCandidate>();
+const legacyFallbackRequested = new Map<string, Set<string>>();
+const pendingPrefetchRevisions = new Map<string, QueuedPrefetch>();
 let legacyFullPlansFetch: Promise<FullPlansReply> | undefined;
 let recoveryVersion = 0;
 let listening = false;
-let version = 0;
-const subscribers = new Set<() => void>();
+let indexVersion = 0;
+let plansVersion = 0;
+let searchVersion = 0;
+const indexSubscribers = new Set<() => void>();
+const planSubscribers = new Set<() => void>();
+const searchSubscribers = new Set<() => void>();
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const noopSubscribe = () => () => {};
@@ -127,35 +163,66 @@ function hasBody(value: Artifact | PlanSummary | null | undefined): value is Art
 function indexBriefSearchBody(
   artifact: Artifact | PlanSummary | null | undefined,
   protect?: ReadonlySet<string>,
-) {
-  if (!hasBody(artifact)) return;
+): boolean {
+  if (!hasBody(artifact)) return false;
   const existing = briefSearchBodies.get(artifact.id);
-  if (existing && existing.revision >= artifact.revision) return;
+  if (existing && existing.revision >= artifact.revision) return false;
   const lower = cachedBriefSearchBody(artifact).toLowerCase();
   if (existing) searchBodyChars -= existing.lower.length;
   briefSearchBodies.delete(artifact.id);
   briefSearchBodies.set(artifact.id, { revision: artifact.revision, lower });
   searchBodyChars += lower.length;
-  if (searchBodyChars <= MAX_SEARCH_BODY_CHARS) return;
+  if (searchBodyChars <= MAX_SEARCH_BODY_CHARS) return true;
   for (const [id, entry] of briefSearchBodies) {
     if (searchBodyChars <= MAX_SEARCH_BODY_CHARS) break;
     if (pinnedSearchIds.has(id) || protect?.has(id)) continue;
     briefSearchBodies.delete(id);
     searchBodyChars -= entry.lower.length;
   }
+  return true;
 }
 
-function publish() {
-  version++;
-  for (const subscriber of subscribers) subscriber();
+function setIndexValue(reply: PlanIndexReply | undefined) {
+  index.value = reply;
+  summaryById.clear();
+  if (reply) {
+    for (const plan of reply.plans) summaryById.set(plan.id, plan);
+  }
 }
 
-function subscribe(subscriber: () => void) {
-  subscribers.add(subscriber);
-  return () => void subscribers.delete(subscriber);
+function publishIndex() {
+  indexVersion++;
+  for (const subscriber of indexSubscribers) subscriber();
 }
 
-const snapshot = () => version;
+function publishPlans() {
+  plansVersion++;
+  for (const subscriber of planSubscribers) subscriber();
+}
+
+function publishSearch() {
+  searchVersion++;
+  for (const subscriber of searchSubscribers) subscriber();
+}
+
+function subscribeIndex(subscriber: () => void) {
+  indexSubscribers.add(subscriber);
+  return () => void indexSubscribers.delete(subscriber);
+}
+
+function subscribePlans(subscriber: () => void) {
+  planSubscribers.add(subscriber);
+  return () => void planSubscribers.delete(subscriber);
+}
+
+function subscribeSearch(subscriber: () => void) {
+  searchSubscribers.add(subscriber);
+  return () => void searchSubscribers.delete(subscriber);
+}
+
+const indexSnapshot = () => indexVersion;
+const plansSnapshot = () => plansVersion;
+const searchSnapshot = () => searchVersion;
 
 // One cache per daemon this window is a client of: a store that moved to
 // another machine is another daemon, with plans of its own.
@@ -224,7 +291,7 @@ function pruneMemoryCache() {
 }
 
 function summaryOf(id: string): PlanSummary | undefined {
-  return index.value?.plans.find((plan) => plan.id === id);
+  return summaryById.get(id);
 }
 
 function summaryRevision(id: string): number | undefined {
@@ -246,8 +313,15 @@ function needsFetch(load: Load<Artifact | null>, targetRevision?: number): boole
 }
 
 function removeFromPrefetchQueue(id: string) {
-  const idx = prefetchQueue.findIndex((item) => item.id === id);
-  if (idx >= 0) prefetchQueue.splice(idx, 1);
+  prefetchQueue.delete(id);
+}
+
+function prependToPrefetchQueue(candidate: QueuedPrefetch) {
+  prefetchQueue.delete(candidate.id);
+  const rest = [...prefetchQueue.entries()];
+  prefetchQueue.clear();
+  prefetchQueue.set(candidate.id, candidate);
+  for (const [id, item] of rest) prefetchQueue.set(id, item);
 }
 
 function emptyInvalidation(): IndexInvalidation {
@@ -327,7 +401,7 @@ function listenOnce() {
       load.stale = true;
       if (load.watchers) void loadPlan(id);
     }
-    if (hadFailures || pinnedSearchIds.size > 0) publish();
+    if (hadFailures || pinnedSearchIds.size > 0) publishSearch();
   };
   void listen('river-pilot-resync', reloadAll).catch((error) =>
     console.debug('planStore resync listener unavailable:', error),
@@ -349,7 +423,7 @@ function startFetch(): IndexFetch {
   current.promise = (async () => {
     try {
       const reply = await workflow<PlanIndexReply>('', 'plans', { summaries: true });
-      index.value = reply;
+      setIndexValue(reply);
       index.error = '';
       index.offline = false;
       current.plans = reply.plans;
@@ -384,7 +458,8 @@ function startFetch(): IndexFetch {
     } finally {
       if (indexFetch === current) indexFetch = undefined;
     }
-    publish();
+    publishIndex();
+    publishPlans();
   })();
   return current;
 }
@@ -419,9 +494,11 @@ function resolveLegacyPlan(id: string, reply: FullPlansReply): Artifact | null {
 /** A daemon without the `plan` operation: find the plan in a fresh index. */
 async function planFromIndex(id: string): Promise<Artifact | null> {
   const reply = await workflow<FullPlansReply>('', 'plans');
+  let indexedAny = false;
   for (const item of reply.plans) {
-    if (hasBody(item)) indexBriefSearchBody(item);
+    if (hasBody(item) && indexBriefSearchBody(item)) indexedAny = true;
   }
+  if (indexedAny) publishSearch();
   return resolveLegacyPlan(id, reply);
 }
 
@@ -441,16 +518,22 @@ function hasIndexedSearchBody(id: string, targetRevision?: number): boolean {
 async function fetchLegacySearchBody(id: string): Promise<Artifact | null> {
   const inflight = (legacyFullPlansFetch ??= workflow<FullPlansReply>('', 'plans')
     .then((reply) => {
+      let indexedAny = false;
       for (const item of reply.plans) {
-        if (hasBody(item)) indexBriefSearchBody(item);
+        if (hasBody(item) && indexBriefSearchBody(item)) indexedAny = true;
       }
-      for (let i = prefetchQueue.length - 1; i >= 0; i--) {
-        const queued = prefetchQueue[i];
-        if (queued.allowLegacyFallback && hasIndexedSearchBody(queued.id, queued.revision)) {
-          prefetchQueue.splice(i, 1);
+      for (const [queuedId, queued] of prefetchQueue) {
+        if (
+          allowsLegacyFallback(queued.sources) &&
+          hasIndexedSearchBody(queuedId, queued.revision)
+        ) {
+          for (const [source, allow] of queued.sources) {
+            if (allow) queued.sources.delete(source);
+          }
+          if (queued.sources.size === 0) prefetchQueue.delete(queuedId);
         }
       }
-      publish();
+      if (indexedAny) publishSearch();
       return reply;
     })
     .finally(() => {
@@ -469,26 +552,30 @@ function ownerKeyOf(id: string, threadIdHint?: string): string {
 
 function drainPrefetchQueue() {
   if (activeUserLoads.size > 0) return;
-  while (activePrefetches.size < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
-    const next = prefetchQueue.shift()!;
+  while (activePrefetches.size < PREFETCH_CONCURRENCY && prefetchQueue.size > 0) {
+    const first = prefetchQueue.entries().next();
+    if (first.done) break;
+    const [nextId, next] = first.value;
+    prefetchQueue.delete(nextId);
     const load = entry(next.id);
     if (load.watchers > 0 || planLoads.has(next.id)) continue;
     const rev = next.revision ?? summaryRevision(next.id) ?? 0;
     if (prefetchFailedRevision.get(next.id) === rev) continue;
-    if (next.allowLegacyFallback && hasIndexedSearchBody(next.id, next.revision)) continue;
+    if (allowsLegacyFallback(next.sources) && hasIndexedSearchBody(next.id, next.revision))
+      continue;
     if (!needsFetch(load, next.revision)) continue;
     void runPlanFetch(
       next.id,
       'prefetch',
       next.threadId,
       next.revision,
-      next.allowLegacyFallback === true,
+      legacyFallbackSourcesOf(next.sources),
     );
   }
 }
 
 function loadPlan(id: string, threadIdHint?: string) {
-  return runPlanFetch(id, 'user', threadIdHint, undefined, true);
+  return runPlanFetch(id, 'user', threadIdHint, undefined);
 }
 
 async function runPlanFetch(
@@ -496,7 +583,7 @@ async function runPlanFetch(
   initialMode: 'user' | 'prefetch',
   threadIdHint?: string,
   targetRevision?: number,
-  allowLegacyFallback = false,
+  initialLegacyFallbackSources?: ReadonlySet<string>,
 ) {
   const load = entry(id);
   removeFromPrefetchQueue(id);
@@ -510,8 +597,13 @@ async function runPlanFetch(
   planLoads.add(id);
   if (initialMode === 'user') activeUserLoads.add(id);
   else activePrefetches.add(id);
+  if (initialLegacyFallbackSources?.size) {
+    for (const source of initialLegacyFallbackSources) addLegacyFallbackSource(id, source);
+  }
 
   let mode: 'user' | 'prefetch' = initialMode;
+  const hasLiveLegacyFallback = () =>
+    mode === 'user' || load.watchers > 0 || (legacyFallbackRequested.get(id)?.size ?? 0) > 0;
   try {
     let shouldRun =
       mode === 'user' ? load.stale && load.watchers > 0 : needsFetch(load, targetRevision);
@@ -523,8 +615,7 @@ async function runPlanFetch(
       const ownerKey = ownerKeyOf(id, threadIdHint);
       const idKey = `id:${id}`;
       const legacy = legacyPlanOwners.has(ownerKey) || legacyPlanOwners.has(idKey);
-      const fallbackAllowed = allowLegacyFallback || legacyFallbackRequested.has(id);
-      if (legacy && mode === 'prefetch' && load.watchers === 0 && !fallbackAllowed) {
+      if (legacy && mode === 'prefetch' && load.watchers === 0 && !hasLiveLegacyFallback()) {
         load.stale = true;
         break;
       }
@@ -534,8 +625,7 @@ async function runPlanFetch(
             ? await planFromIndex(id)
             : await fetchLegacySearchBody(id)
           : await (() => {
-              const summaryThreadId =
-                threadIdHint ?? index.value?.plans.find((plan) => plan.id === id)?.threadId;
+              const summaryThreadId = threadIdHint ?? summaryOf(id)?.threadId;
               return workflow<Artifact | null>(
                 '',
                 'plan',
@@ -557,14 +647,17 @@ async function runPlanFetch(
         load.error = '';
         load.offline = false;
         prefetchFailedRevision.delete(id);
-        if (load.value && (mode === 'user' || load.watchers > 0)) remember(load.value);
+        const isWatched = mode === 'user' || load.watchers > 0;
+        if (load.value && isWatched) remember(load.value);
+        let searchIndexed = false;
         if (hasBody(load.value)) {
-          indexBriefSearchBody(load.value);
+          searchIndexed = indexBriefSearchBody(load.value);
         } else if (mode === 'prefetch' && load.watchers === 0) {
           prefetchFailedRevision.set(id, targetRevision ?? summaryRevision(id) ?? 0);
         }
         touchEntry(id, load);
-        publish();
+        if (isWatched) publishPlans();
+        if (searchIndexed) publishSearch();
       } catch (error) {
         if (!legacy && message(error).includes(UNKNOWN_OPERATION)) {
           legacyPlanOwners.add(ownerKey);
@@ -576,14 +669,14 @@ async function runPlanFetch(
             activeUserLoads.add(id);
             continue;
           }
-          if (allowLegacyFallback || legacyFallbackRequested.has(id)) continue;
+          if (hasLiveLegacyFallback()) continue;
           break;
         }
         const isUser = mode === 'user' || load.watchers > 0;
         if (isUser) {
           load.error = message(error);
           load.offline = isLinkError(error);
-          publish();
+          publishPlans();
         } else {
           load.stale = true;
           prefetchFailedRevision.set(id, targetRevision ?? summaryRevision(id) ?? 0);
@@ -609,8 +702,7 @@ async function runPlanFetch(
     if (pendingNext && needsFetch(load, pendingNext.revision)) {
       const pendingRev = pendingNext.revision ?? summaryRevision(id) ?? 0;
       if (prefetchFailedRevision.get(id) !== pendingRev) {
-        removeFromPrefetchQueue(id);
-        prefetchQueue.unshift(pendingNext);
+        prependToPrefetchQueue(pendingNext);
       }
     }
     pruneMemoryCache();
@@ -619,20 +711,45 @@ async function runPlanFetch(
 }
 
 /**
+ * Cancels queued background prefetches owned exclusively by `source` (e.g. a
+ * hidden `BriefList` suspending cold search) and revokes its legacy-fallback
+ * permission on any shared queued or in-flight fetches, while preserving
+ * entries that another active caller still needs.
+ */
+export function cancelPrefetchSource(source: string): void {
+  for (const [id, item] of prefetchQueue) {
+    item.sources.delete(source);
+    if (item.sources.size === 0) prefetchQueue.delete(id);
+  }
+  for (const [id, item] of pendingPrefetchRevisions) {
+    item.sources.delete(source);
+    if (item.sources.size === 0) pendingPrefetchRevisions.delete(id);
+  }
+  for (const [id, sources] of legacyFallbackRequested) {
+    sources.delete(source);
+    if (sources.size === 0) legacyFallbackRequested.delete(id);
+  }
+}
+
+/**
  * Queues cold or outdated brief bodies for background prefetch in priority
  * order with bounded concurrency, yielding while any explicit user-selected
  * plan/brief fetch is in flight and deduplicating against in-flight requests.
  */
-export function prefetchBriefs(candidates: readonly PrefetchCandidate[]): void {
+export function prefetchBriefs(
+  candidates: readonly PrefetchCandidate[],
+  source = DEFAULT_PREFETCH_SOURCE,
+): void {
   if (candidates.length === 0) return;
   listenOnce();
   const seen = new Set<string>();
-  const nextQueue: PrefetchCandidate[] = [];
+  const nextQueue = new Map<string, QueuedPrefetch>();
   for (const candidate of candidates) {
     if (!candidate.id || seen.has(candidate.id)) continue;
     seen.add(candidate.id);
+    const allowFallback = candidate.allowLegacyFallback === true;
     if (planLoads.has(candidate.id)) {
-      if (candidate.allowLegacyFallback) legacyFallbackRequested.add(candidate.id);
+      if (allowFallback) addLegacyFallbackSource(candidate.id, source);
       const startedRev = inFlightRevision.get(candidate.id);
       if (
         candidate.revision !== undefined &&
@@ -640,16 +757,21 @@ export function prefetchBriefs(candidates: readonly PrefetchCandidate[]): void {
       ) {
         const prevPending = pendingPrefetchRevisions.get(candidate.id);
         if (!prevPending || (prevPending.revision ?? 0) <= candidate.revision) {
+          const sources = prevPending ? new Map(prevPending.sources) : new Map<string, boolean>();
+          sources.set(source, allowFallback);
           pendingPrefetchRevisions.set(candidate.id, {
-            ...candidate,
-            allowLegacyFallback:
-              candidate.allowLegacyFallback === true || prevPending?.allowLegacyFallback === true,
+            id: candidate.id,
+            revision: candidate.revision,
+            threadId: candidate.threadId,
+            sources,
           });
+        } else {
+          prevPending.sources.set(source, allowFallback);
         }
       }
       continue;
     }
-    if (candidate.allowLegacyFallback && hasIndexedSearchBody(candidate.id, candidate.revision)) {
+    if (allowFallback && hasIndexedSearchBody(candidate.id, candidate.revision)) {
       continue;
     }
     const existing = plans.get(candidate.id);
@@ -676,18 +798,25 @@ export function prefetchBriefs(candidates: readonly PrefetchCandidate[]): void {
     }
     const rev = candidate.revision ?? summaryRevision(candidate.id) ?? 0;
     if (prefetchFailedRevision.get(candidate.id) === rev) continue;
-    nextQueue.push(candidate);
+    const prev = prefetchQueue.get(candidate.id);
+    const sources = prev ? new Map(prev.sources) : new Map<string, boolean>();
+    sources.set(source, allowFallback);
+    nextQueue.set(candidate.id, {
+      id: candidate.id,
+      revision: candidate.revision,
+      threadId: candidate.threadId,
+      sources,
+    });
   }
   // Preserve previously queued items not superseded by this batch so concurrent
   // callers (e.g. BriefList search and RecordPane neighbor prefetch) never drop each other.
-  for (const existing of prefetchQueue) {
-    if (!seen.has(existing.id)) {
-      seen.add(existing.id);
-      nextQueue.push(existing);
+  for (const [id, existing] of prefetchQueue) {
+    if (!seen.has(id)) {
+      nextQueue.set(id, existing);
     }
   }
-  prefetchQueue.length = 0;
-  prefetchQueue.push(...nextQueue);
+  prefetchQueue.clear();
+  for (const [id, item] of nextQueue) prefetchQueue.set(id, item);
   drainPrefetchQueue();
 }
 
@@ -697,7 +826,7 @@ export function prefetchBriefs(candidates: readonly PrefetchCandidate[]): void {
  * or a resync, refreshes it. Remounting refetches nothing that is current.
  */
 export function usePlans(ids: readonly string[], threadHints?: ReadonlyMap<string, string>) {
-  useSyncExternalStore(subscribe, snapshot);
+  useSyncExternalStore(subscribePlans, plansSnapshot);
   const key = [...new Set(ids.filter(Boolean))].join('\n');
   const watchedRef = useRef<readonly string[]>([]);
   const hintsRef = useRef(threadHints);
@@ -774,7 +903,7 @@ export function usePlans(ids: readonly string[], threadHints?: ReadonlyMap<strin
       const load = entry(id);
       return {
         plan: load.value,
-        summary: index.value?.plans.find((plan) => plan.id === id),
+        summary: summaryOf(id),
         error: load.error,
         offline: load.offline,
       };
@@ -856,7 +985,7 @@ export async function resolvePlanReference(
  * every host's plans, so a chip asks the host for nothing of its own.
  */
 export function usePlanReference(reference: string): PlanSummary | undefined {
-  useSyncExternalStore(subscribe, snapshot, snapshot);
+  useSyncExternalStore(subscribeIndex, indexSnapshot, indexSnapshot);
   useEffect(() => {
     listenOnce();
     index.watchers++;
@@ -890,7 +1019,7 @@ function planIndex(reply: PlanIndexReply, threads: Thread[], warps: Warp[]): Pla
  * warp changes never refetch it.
  */
 export function usePlanIndex(enabled: boolean, threads: Thread[], warps: Warp[]) {
-  useSyncExternalStore(subscribe, snapshot);
+  useSyncExternalStore(subscribeIndex, indexSnapshot);
   const reply = index.value;
   const value = useMemo(() => reply && planIndex(reply, threads, warps), [reply, threads, warps]);
   useEffect(() => {
@@ -919,8 +1048,8 @@ export function usePlanIndex(enabled: boolean, threads: Thread[], warps: Warp[])
  */
 export function useBriefSummaries(enabled: boolean): readonly PlanSummary[] {
   useSyncExternalStore(
-    enabled ? subscribe : noopSubscribe,
-    enabled ? snapshot : zeroSnapshot,
+    enabled ? subscribeIndex : noopSubscribe,
+    enabled ? indexSnapshot : zeroSnapshot,
     zeroSnapshot,
   );
   useEffect(() => {
@@ -951,14 +1080,17 @@ export function useBriefSearchBodies(
   enabled: boolean,
 ): { bodies: ReadonlyMap<string, { revision: number; lower: string }>; recovery: number } {
   const storeVersion = useSyncExternalStore(
-    enabled ? subscribe : noopSubscribe,
-    enabled ? snapshot : zeroSnapshot,
+    enabled ? subscribeSearch : noopSubscribe,
+    enabled ? searchSnapshot : zeroSnapshot,
     zeroSnapshot,
   );
-  const key = enabled ? summaries.map((item) => item.id).join('\n') : '';
+  const key = useMemo(
+    () => (enabled ? summaries.map((item) => item.id).join('\n') : ''),
+    [enabled, summaries],
+  );
+  const ids = useMemo(() => (key ? key.split('\n') : []), [key]);
   useEffect(() => {
-    if (!enabled || !key) return;
-    const ids = key.split('\n');
+    if (!enabled || ids.length === 0) return;
     for (const id of ids) pinnedSearchIds.set(id, (pinnedSearchIds.get(id) ?? 0) + 1);
     return () => {
       for (const id of ids) {
@@ -967,15 +1099,14 @@ export function useBriefSearchBodies(
         else pinnedSearchIds.delete(id);
       }
     };
-  }, [enabled, key]);
+  }, [enabled, ids]);
   const summaryMap = useMemo(
     () => (enabled ? new Map(summaries.map((item) => [item.id, item])) : undefined),
     [enabled, summaries],
   );
   return useMemo(() => {
-    if (!enabled || !key) return { bodies: EMPTY_SEARCH_BODIES, recovery: 0 };
+    if (!enabled || ids.length === 0) return { bodies: EMPTY_SEARCH_BODIES, recovery: 0 };
     void storeVersion;
-    const ids = key.split('\n');
     const protect = new Set(ids);
     const persisted = cached();
     const result = new Map<string, { revision: number; lower: string }>();
@@ -988,7 +1119,7 @@ export function useBriefSearchBodies(
       if (indexed) result.set(id, indexed);
     }
     return { bodies: result, recovery: recoveryVersion };
-  }, [enabled, key, storeVersion, summaryMap]);
+  }, [enabled, ids, storeVersion, summaryMap]);
 }
 
 /**
@@ -999,21 +1130,23 @@ export function patchBriefSummary(
   id: string,
   patch: { unread?: boolean; archived?: boolean },
 ): void {
-  let changed = false;
+  let indexChanged = false;
+  let planChanged = false;
   if (index.value) {
     const next = index.value.plans.map((plan) => (plan.id === id ? { ...plan, ...patch } : plan));
     if (next.some((plan, i) => plan !== index.value!.plans[i])) {
-      index.value = { ...index.value, plans: next };
-      changed = true;
+      setIndexValue({ ...index.value, plans: next });
+      indexChanged = true;
     }
   }
   const open = plans.get(id);
   if (open?.value) {
     open.value = { ...open.value, ...patch };
     remember(open.value);
-    changed = true;
+    planChanged = true;
   }
-  if (changed) publish();
+  if (indexChanged) publishIndex();
+  if (planChanged || indexChanged) publishPlans();
 }
 
 /**
@@ -1024,9 +1157,9 @@ export function patchBriefSummaries(
   patches: ReadonlyMap<string, { unread?: boolean; archived?: boolean }>,
 ): void {
   if (patches.size === 0) return;
-  let changed = false;
+  let listChanged = false;
+  let planChanged = false;
   if (index.value) {
-    let listChanged = false;
     const next = index.value.plans.map((plan) => {
       const patch = patches.get(plan.id);
       if (!patch) return plan;
@@ -1034,8 +1167,7 @@ export function patchBriefSummaries(
       return { ...plan, ...patch };
     });
     if (listChanged) {
-      index.value = { ...index.value, plans: next };
-      changed = true;
+      setIndexValue({ ...index.value, plans: next });
     }
   }
   let cacheChanged = false;
@@ -1047,16 +1179,17 @@ export function patchBriefSummaries(
       persisted.delete(open.value.id);
       persisted.set(open.value.id, open.value);
       cacheChanged = true;
-      changed = true;
+      planChanged = true;
     }
   }
   if (cacheChanged) flushPlanCache(persisted);
-  if (changed) publish();
+  if (listChanged) publishIndex();
+  if (planChanged || listChanged) publishPlans();
 }
 
 /** Updates the cached artifact immediately once the editor or host confirms a save. */
 export function rememberSavedPlan(plan: Artifact): void {
-  indexBriefSearchBody(plan);
+  const searchIndexed = indexBriefSearchBody(plan);
   const existing = plans.get(plan.id);
   const open = existing ?? entry(plan.id);
   if (!open.value || plan.revision >= open.value.revision) {
@@ -1069,17 +1202,19 @@ export function rememberSavedPlan(plan: Artifact): void {
     touchEntry(plan.id, open);
     remember(plan);
     pruneMemoryCache();
-    publish();
+    publishPlans();
   }
+  if (searchIndexed) publishSearch();
 }
 
 /** Clears in-memory caches, index state, and prefetch queues between tests. */
 export function resetPlanStoreForTest(): void {
   plans.clear();
+  summaryById.clear();
   briefSearchBodies.clear();
   pinnedSearchIds.clear();
   searchBodyChars = 0;
-  index.value = undefined;
+  setIndexValue(undefined);
   index.error = '';
   index.offline = false;
   index.stale = true;
@@ -1091,12 +1226,14 @@ export function resetPlanStoreForTest(): void {
   inFlightRevision.clear();
   activeUserLoads.clear();
   activePrefetches.clear();
-  prefetchQueue.length = 0;
+  prefetchQueue.clear();
   prefetchFailedRevision.clear();
   legacyPlanOwners.clear();
   legacyFallbackRequested.clear();
   pendingPrefetchRevisions.clear();
   legacyFullPlansFetch = undefined;
   recoveryVersion = 0;
-  publish();
+  publishIndex();
+  publishPlans();
+  publishSearch();
 }

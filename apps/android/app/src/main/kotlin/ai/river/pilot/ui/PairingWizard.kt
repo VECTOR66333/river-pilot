@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +38,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -68,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -275,31 +278,19 @@ fun PairingScreen(
                 Modifier.fillMaxWidth()
                     .statusBarsPadding()
                     .heightIn(min = RiverPilotMetrics.topBarHeight)
-                    .padding(horizontal = 4.dp)
+                    .padding(horizontal = 12.dp)
             ) {
                 if (previous != null) {
-                    IconButton(
+                    LaunchBackButton(
                         onClick = { page = previous },
                         modifier = Modifier.align(Alignment.CenterStart).testTag("pairing-back"),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.inbox_back),
-                            tint = LaunchTheme.ink,
-                        )
-                    }
+                    )
                 } else if (adding && onClose != null) {
-                    IconButton(
+                    LaunchBackButton(
                         onClick = onClose,
                         modifier =
                             Modifier.align(Alignment.CenterStart).testTag("add-computer-back"),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.inbox_back),
-                            tint = LaunchTheme.ink,
-                        )
-                    }
+                    )
                 }
                 if (adding) {
                     Text(
@@ -352,8 +343,8 @@ private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit) {
                 Modifier.fillMaxSize().clearAndSetSemantics {},
                 contentAlignment = Alignment.Center,
             ) {
-                WelcomeAppIcon(
-                    Modifier.size(112.dp).graphicsLayer {
+                WelcomeMark(
+                    Modifier.size(96.dp).graphicsLayer {
                         scaleX = scale
                         scaleY = scale
                         alpha = iconAlpha
@@ -373,9 +364,9 @@ private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit) {
                     TextStyle(
                         brush = LaunchTheme.headlineBrush,
                         fontSize = headlineSize,
-                        lineHeight = (headlineSize.value * 1.06f).sp,
+                        lineHeight = (headlineSize.value * 1.12f).sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = (-1.4).sp,
+                        letterSpacing = (-1.6).sp,
                     ),
             )
             Spacer(Modifier.height(10.dp))
@@ -392,29 +383,41 @@ private fun PairingWelcome(reducedMotion: Boolean, onNext: () -> Unit) {
     )
 }
 
-/** River Pilot's app icon mark rendered cleanly on the welcome stage. */
+/** River Pilot's mark on a clear-glass tile, matching iOS's 96dp `WelcomeMark`. */
 @Composable
-private fun WelcomeAppIcon(modifier: Modifier = Modifier) {
+private fun WelcomeMark(modifier: Modifier = Modifier) {
     val shape = RoundedCornerShape(26.dp)
     Box(
         modifier
             .shadow(
-                elevation = 22.dp,
+                elevation = 18.dp,
                 shape = shape,
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.45f),
-                spotColor = Color.Black.copy(alpha = 0.45f),
+                ambientColor = Color.Black.copy(alpha = 0.25f),
+                spotColor = Color.Black.copy(alpha = 0.25f),
             )
             .clip(shape)
-            .background(Brush.linearGradient(colors = listOf(Color(0xFF1F4296), Color(0xFF0A1438))))
-            .border(1.dp, Color.White.copy(alpha = 0.2f), shape),
+            .background(
+                Brush.verticalGradient(
+                    colors =
+                        listOf(Color.White.copy(alpha = 0.19f), Color.White.copy(alpha = 0.11f))
+                )
+            )
+            .border(
+                1.dp,
+                Brush.verticalGradient(
+                    colors =
+                        listOf(Color.White.copy(alpha = 0.42f), Color.White.copy(alpha = 0.18f))
+                ),
+                shape,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             painter = painterResource(R.drawable.ic_river_pilot_mark),
             contentDescription = null,
             tint = Color.White,
-            modifier = Modifier.size(64.dp),
+            modifier = Modifier.size(61.dp),
         )
     }
 }
@@ -462,7 +465,7 @@ private fun PairingComputerStep(
             } else {
                 PairingDesktopDemo(
                     beat = beat,
-                    modifier = Modifier.padding(end = 24.dp, top = 14.dp, bottom = 22.dp),
+                    modifier = Modifier.absolutePadding(right = 24.dp, top = 14.dp, bottom = 26.dp),
                 )
             }
         },
@@ -863,8 +866,8 @@ private fun PairingProgress(model: AppModel, state: AppModel.PairingState.Pairin
     val accessibilityLarge = density.fontScale >= 1.5f
     val digits = state.digits
     val shownDigits = digits?.let(::formatPairingDigits)
-    // Scale with fontScale up to a 74dp visual cap without applying fontScale twice.
-    val maxFigureSp = 58f.coerceAtMost(74f / density.fontScale.coerceAtLeast(0.5f))
+    // Scale with fontScale up to an 80dp visual cap without applying fontScale twice.
+    val maxFigureSp = 64f.coerceAtMost(80f / density.fontScale.coerceAtLeast(0.5f))
 
     LaunchPage(
         stage = {
@@ -873,8 +876,8 @@ private fun PairingProgress(model: AppModel, state: AppModel.PairingState.Pairin
             } else {
                 PairingDesktopDemo(
                     beat = PairingDemoBeat.Code,
-                    asking = shownDigits,
-                    modifier = Modifier.padding(end = 24.dp, top = 14.dp, bottom = 22.dp),
+                    asking = digits != null,
+                    modifier = Modifier.absolutePadding(right = 24.dp, top = 14.dp, bottom = 26.dp),
                 )
             }
         },
@@ -945,7 +948,7 @@ private fun FittingDigitsText(
                 fontSize = maxSp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
-                letterSpacing = (-1.5).sp,
+                letterSpacing = (-2).sp,
                 color = LaunchTheme.ink,
             ),
         maxLines = 1,
@@ -1016,7 +1019,7 @@ private fun LaunchPage(stage: @Composable () -> Unit, foot: @Composable ColumnSc
             Modifier.fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 26.dp)
-                .padding(bottom = 16.dp),
+                .padding(bottom = 12.dp),
             horizontalAlignment = Alignment.Start,
             content = foot,
         )
@@ -1094,7 +1097,67 @@ private fun LaunchPasteButton(
                 disabledContentColor = Color.White.copy(alpha = 0.6f),
             ),
     ) {
-        Text("Paste", style = MaterialTheme.typography.titleMedium, maxLines = 1)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            PasteClipboardIcon(
+                color = if (enabled) Color.White else Color.White.copy(alpha = 0.6f),
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text("Paste", style = MaterialTheme.typography.titleMedium, maxLines = 1)
+        }
+    }
+}
+
+/** Floating circular translucent glass back button over the launch ground or live camera. */
+@Composable
+private fun LaunchBackButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    IconButton(onClick = onClick, modifier = modifier) {
+        Box(
+            Modifier.size(40.dp)
+                .clip(CircleShape)
+                .background(LaunchTheme.glassFill)
+                .border(1.dp, LaunchTheme.glassBorder, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = stringResource(R.string.inbox_back),
+                tint = LaunchTheme.ink,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/** Crisp clipboard outline icon for [LaunchPasteButton], matching iOS's `UIPasteControl`. */
+@Composable
+private fun PasteClipboardIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val stroke = 1.4.dp.toPx()
+        val inset = stroke / 2f
+        val boardTop = size.height * 0.16f
+        val boardLeft = size.width * 0.14f
+        val boardRight = size.width * 0.86f
+        val boardBottom = size.height - inset
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(boardLeft, boardTop),
+            size = Size(boardRight - boardLeft, boardBottom - boardTop),
+            cornerRadius = CornerRadius(2.dp.toPx()),
+            style = Stroke(stroke),
+        )
+        val clipW = size.width * 0.34f
+        val clipH = size.height * 0.18f
+        drawRoundRect(
+            color = color,
+            topLeft = Offset((size.width - clipW) / 2f, inset),
+            size = Size(clipW, clipH),
+            cornerRadius = CornerRadius(1.2.dp.toPx()),
+            style = Stroke(stroke),
+        )
     }
 }
 

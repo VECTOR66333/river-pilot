@@ -20,7 +20,7 @@ export function settleLayoutMotion() {
 }
 
 /** Runs `steps` from 0 to 1 over the movement's time, then `undo`. */
-function run(steps: Move[], undo: (() => void)[]) {
+function run(steps: Move[], undo: (() => void)[], frames: AnimationFrameProvider) {
   if (!steps.length) {
     for (const restore of undo) restore();
     return;
@@ -33,14 +33,14 @@ function run(steps: Move[], undo: (() => void)[]) {
     if (done) return;
     const progress = Math.min((now - started) / DURATION, 1);
     for (const move of steps) move(ease(progress));
-    if (progress < 1) frame = requestAnimationFrame(step);
+    if (progress < 1) frame = frames.requestAnimationFrame(step);
     else settle?.();
   };
   settle = () => {
     if (done) return;
     done = true;
     window.removeEventListener('resize', finish);
-    cancelAnimationFrame(frame);
+    frames.cancelAnimationFrame(frame);
     for (const restore of undo) restore();
     settle = undefined;
   };
@@ -55,7 +55,7 @@ function run(steps: Move[], undo: (() => void)[]) {
  * driven by a test, or where the window is not laid out, the change is at once. Moving the
  * pane between a sidebar and the chat's place is no movement: it is simply there.
  */
-export function moving(change: () => void) {
+export function moving(change: () => void, frames: AnimationFrameProvider = window) {
   const app = document.querySelector<HTMLElement>('.app');
   if (
     !app ||
@@ -112,5 +112,5 @@ export function moving(change: () => void) {
     rule.textContent = `.app { grid-template-columns: ${columns.map((width) => `${width}px`).join(' ')} !important; }`;
   });
   undo.push(() => rule.remove());
-  run(steps, undo);
+  run(steps, undo, frames);
 }

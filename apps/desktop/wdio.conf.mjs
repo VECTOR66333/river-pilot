@@ -98,6 +98,7 @@ export const config = {
         './tests/transcript-transitions.e2e.mjs',
         './tests/transcript-scroll-stability.e2e.mjs',
         './tests/status-slot.e2e.mjs',
+        './tests/transcript-tail.e2e.mjs',
         './tests/trace-activity.e2e.mjs',
         './tests/composer-position.e2e.mjs',
         './tests/composer-scroll-stability.e2e.mjs',

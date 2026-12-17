@@ -64,4 +64,7 @@ mod update;
 mod window_events;
 mod window_fit;
 
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use app::EditMenu;
 pub use app::run_with_context;

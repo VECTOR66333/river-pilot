@@ -71,6 +71,7 @@ import { LinkContextMenu, type LinkMenuTarget } from './LinkContextMenu';
 import { isLocalAbsolutePath } from './workspace';
 import { placeAbove } from './placement';
 import { PlanReference, remarkPlanIds } from './PlanReference';
+import { LiveTasks, useSpinner } from './threadSpinner';
 import { ThreadReference } from './ThreadReference';
 import { useLinkOpeners } from './useLinkOpeners';
 import { useWorkspaceBasenameIndex } from './workspaceFiles';
@@ -98,6 +99,8 @@ function renderTree(tree: Root) {
 const InsideLink = createContext(false);
 /** Outer link `href` around a Markdown image (`[![alt](img)](href)`). */
 const ImageLinkHref = createContext<string | undefined>(undefined);
+/** State of the enclosing Markdown `.task-list-item`, so its `.task-mark` registers when spinning. */
+const TaskItemState = createContext<'in_progress' | 'next' | undefined>(undefined);
 
 const MarkdownContext = createContext<{
   cwd?: string;
@@ -1183,14 +1186,40 @@ const components: Components = {
   a: MarkdownLink,
   img: MarkdownImage,
   time: LocalTime,
+  li: MarkdownListItem,
   input: TaskMark,
 };
 
+function MarkdownListItem({
+  children,
+  className,
+  id,
+  value,
+  'data-state': dataState,
+  'data-next': dataNext,
+}: ComponentProps<'li'> & { 'data-state'?: string; 'data-next'?: string }) {
+  const item = (
+    <li className={className} id={id} value={value} data-state={dataState} data-next={dataNext}>
+      {children}
+    </li>
+  );
+  if (!className?.includes('task-list-item')) return item;
+  const state =
+    dataState === 'in_progress' ? 'in_progress' : dataNext !== undefined ? 'next' : undefined;
+  return <TaskItemState.Provider value={state}>{item}</TaskItemState.Provider>;
+}
+
 /** A task list's checkbox, drawn as a mark: a filled check when done, an empty circle when open, a spinner under way (from its item). */
 function TaskMark({ type, checked }: ComponentProps<'input'>) {
+  const state = useContext(TaskItemState);
+  const live = useContext(LiveTasks);
+  const spinning =
+    type === 'checkbox' && !checked && (state === 'in_progress' || (state === 'next' && live));
+  const spinner = useSpinner(spinning);
   if (type !== 'checkbox') return null;
   return (
     <span
+      ref={spinner}
       className="task-mark"
       data-checked={checked ? '' : undefined}
       role="img"

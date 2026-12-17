@@ -426,7 +426,7 @@ describe('Transcript spans', () => {
     await browser.waitUntil(async () => (await thread(threadId)).status === 'idle');
   });
 
-  it('keeps the collapsed Working row alive with a ticking timer and the last tool', async () => {
+  it('keeps the collapsed Working row alive with a ticking timer and the latest call heading', async () => {
     await $(`.thread-row[data-thread="${id}"] .thread-select`).click();
     await browser.waitUntil(async () => (await collapsedRows()).length > 0);
     const before = (await collapsedRows()).length;
@@ -438,9 +438,12 @@ describe('Transcript spans', () => {
     await browser.waitUntil(async () => (await lastSummary()).live, {
       timeoutMsg: 'the active collapsed row never showed the live class',
     });
+    const heading = /^\d+ events? · Working( \S+)? · Read(ing)? · thread record$/;
+    await browser.waitUntil(async () => heading.test((await lastSummary()).text), {
+      timeoutMsg: 'the active collapsed row never showed its latest call heading',
+    });
     const first = await lastSummary();
     assert.equal(first.active, 'true', JSON.stringify(first));
-    assert.match(first.text, /^\d+ events? · Working( \S+)? · read_thread$/, first.text);
     await browser.waitUntil(
       async () => workingSeconds((await lastSummary()).text) >= workingSeconds(first.text) + 1,
       { timeout: 5000, timeoutMsg: 'the Working timer never advanced' },

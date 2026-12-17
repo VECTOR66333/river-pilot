@@ -287,6 +287,17 @@ it('a click inside the popover does not close it', () => {
   expect(close).not.toHaveBeenCalled();
 });
 
+it('does not take focus from an editor entered while the move was pending', () => {
+  const before = document.createElement('button');
+  const editor = document.createElement('textarea');
+  document.body.append(before, editor);
+  show('retired', () => new Promise(() => {}), { returnFocus: before });
+  act(() => button('Retire').click());
+  editor.focus();
+  act(() => root.render(null));
+  expect(document.activeElement).toBe(editor);
+});
+
 it('Tab and Shift+Tab stay on its two buttons', () => {
   show('retired', vi.fn());
   key(document.activeElement!, { key: 'Tab' });

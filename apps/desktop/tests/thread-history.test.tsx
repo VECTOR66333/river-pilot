@@ -135,9 +135,9 @@ function render(
   );
 }
 
-function transcriptLayout(rowHeight = () => 100) {
+function transcriptLayout() {
   const height = () =>
-    40 + container.querySelectorAll('.messages-content > [data-item-id]').length * rowHeight();
+    40 + container.querySelectorAll('.messages-content > [data-item-id]').length * 100;
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (
     this: HTMLElement,
   ) {
@@ -158,7 +158,7 @@ function transcriptLayout(rowHeight = () => 100) {
     if (this.hasAttribute('data-transcript-history')) return new DOMRect(0, -top, 600, 40);
     if (this.hasAttribute('data-item-id')) {
       const rows = [...container.querySelectorAll('.messages-content > [data-item-id]')];
-      return new DOMRect(0, 40 + rows.indexOf(this) * rowHeight() - top, 600, rowHeight());
+      return new DOMRect(0, 40 + rows.indexOf(this) * 100 - top, 600, 100);
     }
     return new DOMRect();
   });
@@ -709,20 +709,7 @@ it('stops automatic requests after an error and retries the same cursor explicit
   expect(fetch).toHaveBeenCalledTimes(3);
 });
 
-async function settle() {
-  for (let i = 0; i < 10; i++) await act(async () => {});
-}
-
-function atNewest() {
-  const viewport = container.querySelector<HTMLElement>('.messages')!;
-  return {
-    overflows: viewport.scrollHeight > viewport.clientHeight,
-    gap: viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
-  };
-}
-
-it('fills a short viewport from earlier pages, then loads more only on upward input', async () => {
-  transcriptLayout();
+it('does not drain short pages on mount or completion and accepts upward input at the top', async () => {
   const thread = makeThread();
   const fetch = vi.fn(async (threadId: string, before?: number) => ({
     threadId,
@@ -731,102 +718,53 @@ it('fills a short viewport from earlier pages, then loads more only on upward in
   }));
   const transcripts = createTranscriptCache(fetch);
   await render(thread, transcripts);
-  await settle();
-  expect(fetch).toHaveBeenCalledTimes(4);
-  expect(atNewest()).toEqual({ overflows: true, gap: 0 });
+  expect(fetch).toHaveBeenCalledTimes(1);
   await scrollHistory(0);
-  await settle();
-  expect(fetch).toHaveBeenCalledTimes(5);
-  await act(async () => {
-    const viewport = container.querySelector<HTMLElement>('.messages')!;
-    viewport.scrollTop = 0;
-    viewport.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
-  });
-  await settle();
-  expect(fetch).toHaveBeenCalledTimes(6);
-  expect(transcripts.get(thread.id).items).toHaveLength(6);
-});
-
-it('stops filling when an earlier page does not move the cursor', async () => {
-  transcriptLayout();
-  const thread = makeThread();
-  const fetch = vi.fn(async (threadId: string, before?: number) => ({
-    threadId,
-    items: before ? [] : [message(threadId, 100)],
-    before: 100,
-  }));
-  const transcripts = createTranscriptCache(fetch);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await act(async () =>
+    container
+      .querySelector('.messages')!
+      .dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true })),
+  );
+  expect(fetch).toHaveBeenCalledTimes(2);
   await render(thread, transcripts);
-  await settle();
-  expect(fetch.mock.calls).toEqual([
-    [thread.id, undefined],
-    [thread.id, 100],
-  ]);
+  await scrollHistory(0);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () =>
+    container
+      .querySelector('.messages')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true })),
+  );
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(transcripts.get(thread.id).items).toHaveLength(3);
 });
 
-it('opens a thread whose latest page folds into a few rows at its newest message, on first open and on return', async () => {
-  transcriptLayout();
+it('stands a page with earlier history on the dock, on first open, on return, and once all history has loaded', async () => {
   const thread = makeThread();
-  const other = makeThread();
+  const short = makeThread();
   const fetch = vi.fn(async (threadId: string, before?: number) =>
-    threadId === other.id
+    threadId === short.id
       ? { threadId, items: [message(threadId, 1)], before: null }
       : before
-        ? {
-            threadId,
-            items: Array.from({ length: 20 }, (_, i) => message(threadId, i + 80)),
-            before: 80,
-          }
+        ? { threadId, items: [message(threadId, 1)], before: null }
         : { threadId, items: [message(threadId, 100), message(threadId, 101)], before: 100 },
   );
+  const tail = () => container.querySelector('.messages')!.hasAttribute('data-tail');
   const transcripts = createTranscriptCache(fetch);
+  await render(short, transcripts);
+  expect(tail()).toBe(false);
   await render(thread, transcripts);
-  await settle();
-  expect(fetch.mock.calls).toEqual([
-    [thread.id, undefined],
-    [thread.id, 100],
-  ]);
-  expect(atNewest()).toEqual({ overflows: true, gap: 0 });
-  await render(other, transcripts);
-  await settle();
+  expect(tail()).toBe(true);
+  await render(short, transcripts);
   await render(thread, transcripts);
-  await settle();
-  expect(fetch).toHaveBeenCalledTimes(3);
-  expect(atNewest()).toEqual({ overflows: true, gap: 0 });
-});
-
-it('fills again when a live update folds a full transcript below the viewport', async () => {
-  let rowHeight = 100;
-  transcriptLayout(() => rowHeight);
-  const thread = makeThread();
-  const fetch = vi.fn(async (threadId: string, before?: number) =>
-    before
-      ? {
-          threadId,
-          items: Array.from({ length: 20 }, (_, i) => message(threadId, i + 80)),
-          before: 80,
-        }
-      : {
-          threadId,
-          items: Array.from({ length: 6 }, (_, i) => message(threadId, i + 100)),
-          before: 100,
-        },
-  );
-  const transcripts = createTranscriptCache(fetch);
-  await render(thread, transcripts);
-  await settle();
-  expect(fetch).toHaveBeenCalledTimes(1);
-  expect(atNewest()).toEqual({ overflows: true, gap: 0 });
-  rowHeight = 40;
+  expect(tail()).toBe(true);
   await act(async () =>
-    transcripts.apply({ kind: 'item', threadId: thread.id, item: message(thread.id, 106) }),
+    container
+      .querySelector('.messages')!
+      .dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true })),
   );
-  await settle();
-  expect(fetch.mock.calls).toEqual([
-    [thread.id, undefined],
-    [thread.id, 100],
-  ]);
-  expect(atNewest()).toEqual({ overflows: true, gap: 0 });
+  expect(transcripts.get(thread.id).before).toBeNull();
+  expect(tail()).toBe(true);
 });
 
 it('retries a turn that could not reach its server from its own error', async () => {

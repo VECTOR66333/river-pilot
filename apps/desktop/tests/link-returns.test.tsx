@@ -3,6 +3,7 @@ import { act, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
+import { flushDrafts } from '../src/composerDrafts';
 import type { AttachState } from '../src/HostChip';
 import { linkReturns } from '../src/linkEpoch';
 import { LINK_PREFIX } from '../src/linkError';
@@ -54,7 +55,10 @@ vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({ setZoom: vi.fn(async () => {}) }),
 }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn(async () => {}) }));
-vi.mock('../src/windowWatch', () => ({ watchWindowFit: () => () => {} }));
+vi.mock('../src/windowWatch', () => ({
+  watchWindowFit: () => () => {},
+  watchWindow: () => () => {},
+}));
 // A drag is dropped where a test says, without pointer moves to lay out.
 vi.mock('../src/sidebarDrag', () => ({
   dragSidebar: (options: typeof native.drag) => {
@@ -216,6 +220,8 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'compose_send':
     case 'compose_save_draft':
       return true;
+    case 'execute_edit_command':
+    case 'page_preview_delete_thread':
     case 'frontend_loaded':
     case 'attach_resumed':
     case 'attach_sync_progress':
@@ -298,6 +304,7 @@ afterEach(async () => {
   vi.useRealTimers();
   await act(async () => root.unmount());
   container.remove();
+  delete document.documentElement.dataset.customHeader;
   native.listeners.clear();
   hosted.length = 0;
   hostedWarps.length = 0;
@@ -352,6 +359,484 @@ async function bounce(rttMs: number, capabilities?: string[]) {
   });
   await act(async () => {});
 }
+
+const composer = () =>
+  container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+
+it('keeps Undo with the composer when keyboard navigation focuses the Edit menu', async () => {
+  document.documentElement.dataset.customHeader = '';
+  await start();
+  await link(connected(1, ['placement_undo']));
+  actReply = () => thread('other', { placement: 'retired' });
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label="Retire other"]')!.click(),
+  );
+  expect(acts('place_with_undo', 'other')).toBe(1);
+  const edit = [...container.querySelectorAll<HTMLButtonElement>('.custom-menu-trigger')].find(
+    (trigger) => trigger.textContent === 'Edit',
+  )!;
+  const key = (key: string) =>
+    act(async () => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+      );
+    });
+  await act(async () => composer().focus());
+  await act(async () => {
+    edit.click();
+    // WebKit can focus the trigger after delivering its click.
+    edit.focus();
+  });
+  await key('ArrowDown');
+  expect(document.activeElement).toBe(document.querySelector('.custom-header-menu'));
+  await key('Enter');
+  expect(acts('undo_placement', 'other')).toBe(0);
+  expect(native.invoke).toHaveBeenCalledWith('execute_edit_command', { command: 'undo' });
+  expect(document.activeElement).toBe(composer());
+  // The same gesture from a non-editor can still undo the move.
+  await act(async () => composer().blur());
+  await act(async () => edit.click());
+  await key('ArrowDown');
+  await key('Enter');
+  expect(acts('undo_placement', 'other')).toBe(1);
+});
+
+const publishRows = (seq: number, ...threads: Thread[]) =>
+  act(async () =>
+    native.listeners.get('river-pilot-rows')!({
+      payload: { entries: threads.map((t) => rowEntry(t, seq)), through: seq },
+    }),
+  );
+const selected = () => localStorage.getItem('river-pilot-selected');
+const pills = () => container.querySelectorAll('.split-pill').length;
+const click = (selector: string) =>
+  act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+
+it.each([false, true])(
+  'skips a reopened thread in Undo history even if the host row beats its receipt (row first: %s)',
+  async (rowFirst) => {
+    await start();
+    await link(connected(1, ['placement_undo']));
+    actReply = ({ id }) => ({ id, rev: 2 });
+    await click('[aria-label="Retire other"]');
+    await publishRows(2, thread('other', { rev: 2, placement: 'retired' }));
+    await threadAction('move_backlog');
+    await publishRows(3, thread('selected', { rev: 2, placement: 'backlog' }));
+    let confirm!: () => void;
+    actReply = ({ id }) => new Promise((resolve) => (confirm = () => resolve({ id, rev: 3 })));
+    await threadAction('retire');
+    if (!rowFirst) await act(async () => confirm());
+    await publishRows(4, thread('selected', { rev: 3, placement: 'retired' }));
+    expect(container.querySelector('[aria-label="Show moves"]')).not.toBeNull();
+    expect(container.querySelector('.undo-foot .undo-caption span')!.textContent).toBe('selected');
+    // Sending to a retired thread reopens it and invalidates both its moves.
+    await publishRows(5, thread('selected', { rev: 4 }));
+    if (rowFirst) {
+      expect(container.querySelector('.undo-foot .undo-caption span')!.textContent).toBe(
+        'selected',
+      );
+      await act(async () => confirm());
+    }
+    expect(container.querySelector('[aria-label="Retire selected"]')).not.toBeNull();
+    expect(container.querySelector('.undo-foot .undo-caption span')!.textContent).toBe('other');
+    expect(container.querySelector('[aria-label="Show moves"]')).toBeNull();
+    actReply = ({ id }) => ({ id, rev: 3 });
+    await act(async () =>
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }),
+      ),
+    );
+    expect(acts('undo_placement')).toBe(0);
+    expect(acts('undo_placement', 'other')).toBe(1);
+    expect(container.querySelector('.placement-undo')).toBeNull();
+  },
+);
+
+it('keeps both moves across late rows, a move on another device and a refused Undo', async () => {
+  await start();
+  await link(connected(1, ['placement_undo']));
+  const row = (rev: number, placement: Thread['placement']) =>
+    publishRows(rev, thread('selected', { rev, placement }));
+  const card = () => container.querySelector('.placement-undo');
+  const undo = () => click('.undo-foot button');
+  await row(2, 'active');
+  actReply = () => ({ repeated: true });
+  await threadAction('move_backlog');
+  expect(card()).not.toBeNull();
+  await row(3, 'backlog');
+  actReply = ({ id }) => ({ id, rev: 5 });
+  await threadAction('retire');
+  await row(4, 'backlog'); // Not yet the revision in the receipt.
+  expect(container.querySelector('[aria-label="Show moves"]')).not.toBeNull();
+  await row(5, 'retired');
+  await row(6, 'backlog'); // Another device moves it, then undoes that move.
+  expect(card()).toBeNull();
+  await row(7, 'retired');
+  expect(container.querySelector('[aria-label="Show moves"]')).not.toBeNull();
+  actReply = () => ({ placementRefused: true });
+  await undo();
+  actReply = ({ id }) => ({ id, rev: 8 });
+  await undo();
+  expect(card()).not.toBeNull(); // Still waiting for the first restore's row.
+  await row(8, 'backlog');
+  actReply = ({ id }) => ({ id, rev: 9 });
+  await undo();
+  expect(acts('undo_placement')).toBe(3);
+  expect(card()).toBeNull();
+});
+
+it('removes a deleted thread from Undo when its tombstone overtakes the retirement row', async () => {
+  const id = 'permanently-deleted';
+  hosted.push(thread(id));
+  await start();
+  await link(connected(1, ['placement_undo']));
+  actReply = () => ({ id, rev: 2 });
+  await click(`[aria-label="Retire ${id}"]`);
+  expect(container.querySelector('.placement-undo')).not.toBeNull();
+  await publishRows(3, thread(id, { rev: 3, placement: 'retired', deleted: true }));
+  expect(container.querySelector('.placement-undo')).toBeNull();
+});
+
+it.each([false, true])(
+  'unwinds consecutive closes with Undo all unless the user navigated between them (navigated: %s)',
+  async (navigated) => {
+    const split = { left: 'selected', right: 'other', ratio: 0.4, focus: 'left' };
+    localStorage.setItem('river-pilot-split', JSON.stringify(split));
+    closable = ['selected', 'other'];
+    hosted.push(thread('third'));
+    await start();
+    await link(connected(1, ['placement_undo']));
+    actReply = ({ action, id }) => ({ id, rev: action === 'undo_placement' ? 3 : 2 });
+    await threadAction('close_unused');
+    await publishRows(2, thread('selected', { rev: 2, placement: 'retired' }));
+    expect(selected()).toBe('other');
+    if (navigated) {
+      await click('[data-thread="third"] .thread-select');
+      await click('[data-thread="other"] .thread-select');
+    }
+    await threadAction('close_unused');
+    await publishRows(3, thread('other', { rev: 2, placement: 'retired' }));
+    expect(selected()).toBe('');
+    await click('[aria-label="Show moves"]');
+    await click('.undo-all');
+    expect(acts('undo_placement', 'other')).toBe(1);
+    expect(acts('undo_placement', 'selected')).toBe(1);
+    await publishRows(4, thread('other', { rev: 3 }));
+    expect(selected()).toBe('other');
+    await publishRows(5, thread('selected', { rev: 3 }));
+    expect(selected()).toBe(navigated ? 'other' : 'selected');
+    expect(pills()).toBe(navigated ? 0 : 2);
+    if (!navigated) expect(JSON.parse(localStorage.getItem('river-pilot-split')!)).toEqual(split);
+  },
+);
+
+it.each([false, true])(
+  'restores a focused descendant and its split after retiring the parent (both panes move: %s)',
+  async (both) => {
+    const child = thread('child', { parent: 'parent' });
+    const grandchild = thread('grandchild', { parent: child.id });
+    const split = {
+      left: both ? child.id : 'other',
+      right: grandchild.id,
+      ratio: 0.6,
+      focus: 'right',
+    };
+    localStorage.setItem('river-pilot-selected', grandchild.id);
+    localStorage.setItem('river-pilot-split', JSON.stringify(split));
+    hosted.push(thread('parent'), child, grandchild);
+    await start();
+    await link(connected(1, ['placement_undo']));
+    expect(pills()).toBe(2);
+    actReply = ({ action }) => ({ id: 'parent', rev: action === 'undo_placement' ? 3 : 2 });
+    await click('[aria-label="Retire parent"]');
+    expect(selected()).toBe(both ? '' : 'other');
+    await publishRows(
+      2,
+      thread('parent', { rev: 2, placement: 'retired' }),
+      { ...child, rev: 2, placement: 'retired' },
+      { ...grandchild, rev: 2, placement: 'retired' },
+    );
+    expect(pills()).toBe(0);
+    expect(selected()).toBe(both ? '' : 'other');
+    await click('.undo-foot button');
+    expect(acts('undo_placement', 'parent')).toBe(1);
+    await publishRows(3, thread('parent', { rev: 3 }), { ...child, rev: 3 });
+    expect(pills()).toBe(0);
+    await publishRows(4, { ...grandchild, rev: 3 });
+    expect(selected()).toBe(grandchild.id);
+    expect(JSON.parse(localStorage.getItem('river-pilot-split')!)).toEqual(split);
+    expect(pills()).toBe(2);
+  },
+);
+
+it.each([false, true])(
+  'waits for the restored row before restoring a split (navigated: %s)',
+  async (navigated) => {
+    const split = { left: 'selected', right: 'other', ratio: 0.4, focus: 'left' };
+    localStorage.setItem('river-pilot-split', JSON.stringify(split));
+    hosted.push(thread('third'));
+    await start();
+    await link(connected(1, ['placement_undo']));
+    const row = (rev: number, placement: Thread['placement']) =>
+      publishRows(rev, thread('selected', { rev, placement }));
+    expect(pills()).toBe(2);
+    actReply = ({ action }) =>
+      action === 'undo_placement'
+        ? thread('selected', { rev: 3 })
+        : thread('selected', { rev: 2, placement: 'retired' });
+    await threadAction('retire');
+    await row(2, 'retired');
+    expect(selected()).toBe('other');
+    await click('.undo-foot button');
+    expect(acts('undo_placement')).toBe(1);
+    expect(pills()).toBe(0);
+    expect(selected()).toBe('other');
+    if (navigated) {
+      // Even returning to the same thread is a new navigation generation.
+      for (const id of ['third', 'other']) {
+        await click(`[data-thread="${id}"] .thread-select`);
+        expect(selected()).toBe(id);
+      }
+    }
+    await row(3, 'active');
+    expect(selected()).toBe(navigated ? 'other' : 'selected');
+    expect(pills()).toBe(navigated ? 0 : 2);
+    if (!navigated) expect(JSON.parse(localStorage.getItem('river-pilot-split')!)).toEqual(split);
+  },
+);
+
+it.each([false, true])(
+  'moves the row before the cleared draft reaches disk (save fails: %s)',
+  async (fails) => {
+    await start();
+    await link(connected(1, ['placement_undo']));
+    let finish!: () => void;
+    const save = new Promise<boolean>((resolve, reject) => {
+      finish = () => (fails ? reject(new Error('disk unavailable')) : resolve(true));
+    });
+    native.invoke.mockImplementation(async (command, args) =>
+      command === 'compose_save_draft' ? save : respond(command, args),
+    );
+    const input = composer();
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    for (const text of ['draft', '']) {
+      await act(async () => {
+        setter.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    const retire = () => container.querySelector('button[aria-label="Retire selected"]');
+    expect(retire()).not.toBeNull();
+    actReply = () => thread('selected', { placement: 'retired', rev: 2 });
+    await threadAction('retire');
+    expect(native.invoke).toHaveBeenCalledWith('compose_save_draft', {
+      draft: expect.objectContaining({ threadId: 'selected', text: '' }),
+    });
+    expect(acts('place_with_undo')).toBe(0);
+    expect(retire()).toBeNull();
+    expect(container.querySelector('.placement-undo')).not.toBeNull();
+    expect(localStorage.getItem('river-pilot-pending-intents:hub')).toBeNull();
+    if (fails) {
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('.undo-foot button')!.click(),
+      );
+    }
+    await act(async () => finish());
+    native.invoke.mockImplementation(async (command, args) => respond(command, args));
+    if (fails) await flushDrafts('selected');
+    expect(acts('place_with_undo')).toBe(fails ? 0 : 1);
+    expect(acts('undo_placement')).toBe(0);
+    expect(!!retire()).toBe(fails);
+    expect(container.textContent).not.toContain('disk unavailable');
+  },
+);
+
+it.each([true, false])(
+  'ignores a stale Close on a retired thread but still closes it from Backlog (Undo: %s)',
+  async (undo) => {
+    closable = ['selected'];
+    await start();
+    await link(connected(1, undo ? ['placement_undo'] : []));
+    // The owner still lists the empty thread as closable after it retires.
+    await publishRows(2, thread('selected', { rev: 2, placement: 'retired' }));
+    await threadAction('close_unused');
+    expect(acts('place_with_undo')).toBe(0);
+    expect(acts('close_thread')).toBe(0);
+    expect(selected()).toBe('selected');
+
+    await publishRows(3, thread('selected', { rev: 3, placement: 'backlog' }));
+    actReply = () => thread('selected', { rev: 4, placement: 'retired' });
+    await threadAction('close_unused');
+    expect(acts('place_with_undo')).toBe(undo ? 1 : 0);
+    expect(acts('close_thread')).toBe(undo ? 0 : 1);
+  },
+);
+
+it('resends the same reversible close and Undo commands on link return, recovering the selection only if untouched', async () => {
+  closable = ['selected'];
+  await start();
+  const capabilities = ['placement_undo'];
+  await link(connected(1, capabilities));
+  const attempts = new Map<string, number>();
+  actReply = ({ action }) => {
+    if (action !== 'place_with_undo' && action !== 'undo_placement') return {};
+    attempts.set(action, (attempts.get(action) ?? 0) + 1);
+    if (attempts.get(action) === 1) throw `${LINK_PREFIX}unreachable`;
+    return { id: 'selected', rev: action === 'place_with_undo' ? 2 : 3, repeated: true };
+  };
+  await threadAction('close_unused');
+  expect(acts('close_thread')).toBe(0);
+  expect(acts('place_with_undo')).toBe(1);
+  expect(localStorage.getItem('river-pilot-selected')).toBe('');
+  expect(document.activeElement?.tagName).not.toBe('TEXTAREA');
+  const undo = new KeyboardEvent('keydown', {
+    ctrlKey: true,
+    key: 'z',
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(async () => document.dispatchEvent(undo));
+  expect(undo.defaultPrevented).toBe(true);
+  expect(acts('undo_placement')).toBe(0);
+  await bounce(2, capabilities);
+  expect(acts('place_with_undo')).toBe(2);
+  expect(acts('undo_placement')).toBe(1);
+  await bounce(3, capabilities);
+  expect(acts('undo_placement')).toBe(2);
+  // Neither repeated receipt includes a thread row. Wait for the owner's
+  // restored row rather than selecting the optimistic retirement.
+  expect(localStorage.getItem('river-pilot-selected')).toBe('');
+  await act(async () =>
+    native.listeners.get('river-pilot-rows')!({
+      payload: { entries: [rowEntry(thread('selected', { rev: 3 }), 3)], through: 3 },
+    }),
+  );
+  expect(localStorage.getItem('river-pilot-selected')).toBe('selected');
+  expect(document.activeElement?.tagName).not.toBe('TEXTAREA');
+  const commands = native.invoke.mock.calls
+    .filter(([name, args]) => name === 'act' && args?.command)
+    .map(([, args]) => args);
+  expect(commands).toHaveLength(4);
+  expect(commands[0]).toEqual(commands[1]);
+  expect(commands[2]).toEqual(commands[3]);
+  expect(commands[0]?.command).not.toEqual(commands[2]?.command);
+});
+
+it.each(['place_with_undo', 'undo_placement'])(
+  'discards expired %s after a restart without sending it or blocking the next edit',
+  async (action) => {
+    const at = Date.now() - 25 * 60 * 60 * 1000;
+    const key = 'river-pilot-pending-intents:hub';
+    localStorage.setItem(
+      key,
+      JSON.stringify([
+        {
+          id: 'lost',
+          threadId: 'selected',
+          action: { action, id: 'selected', token: 'old', from: 'active', placement: 'retired' },
+          at,
+          sentAt: at,
+          command: true,
+        },
+        {
+          id: 'later',
+          threadId: 'selected',
+          action: { action: 'set_title', id: 'selected', title: 'Later' },
+          at: Date.now(),
+        },
+      ]),
+    );
+    await start();
+    await link(connected(1, ['placement_undo']));
+    await bounce(2, ['placement_undo']);
+    expect(acts(action)).toBe(0);
+    expect(acts('set_placement')).toBe(0);
+    expect(acts('set_title')).toBe(1);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(container.querySelector('[data-thread="selected"]')).not.toBeNull();
+  },
+);
+
+it.each(['place_with_undo', 'undo_placement'])(
+  'releases a parked %s and a waiting Undo at the receipt deadline without claiming refusal',
+  async (lost) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    closable = ['selected'];
+    await start();
+    await link(connected(1, ['placement_undo']));
+    actReply = ({ action }) => {
+      if (action === lost) throw new Error('Lost reply');
+      return thread('selected', { placement: 'retired' });
+    };
+    await threadAction('close_unused');
+    await act(async () => container.querySelector<HTMLButtonElement>('.undo-foot button')!.click());
+    const key = 'river-pilot-pending-intents:hub';
+    expect(localStorage.getItem(key)).not.toBeNull();
+    vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
+    if (lost === 'place_with_undo') await bounce(2, ['placement_undo']);
+    else await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(acts(lost)).toBe(1);
+    expect(acts('undo_placement')).toBe(lost === 'undo_placement' ? 1 : 0);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(container.querySelector('.placement-undo')).toBeNull();
+    expect(container.querySelector('[data-thread="selected"]')).not.toBeNull();
+    expect(localStorage.getItem('river-pilot-selected')).toBe('');
+  },
+);
+
+it('rolls back only a confirmed failed forward receipt and does not run a waiting Undo', async () => {
+  closable = ['selected'];
+  await start();
+  const capabilities = ['placement_undo'];
+  await link(connected(1, capabilities));
+  actReply = ({ action }) => {
+    if (action === 'place_with_undo') throw new Error('Failed to forward');
+    return {};
+  };
+  await threadAction('close_unused');
+  await act(async () => container.querySelector<HTMLButtonElement>('.undo-foot button')!.click());
+  expect(acts('place_with_undo')).toBe(1);
+  expect(acts('undo_placement')).toBe(0);
+  expect(container.textContent).not.toContain('Failed to forward');
+  actReply = () => ({ placementRefused: true });
+  await bounce(2, capabilities);
+  await bounce(3, capabilities);
+  expect(acts('place_with_undo')).toBe(2);
+  expect(acts('undo_placement')).toBe(0);
+  expect(container.querySelector('.undo-foot')).toBeNull();
+  expect(localStorage.getItem('river-pilot-selected')).toBe('selected');
+  expect(container.querySelector('[data-thread="selected"]')).not.toBeNull();
+});
+
+it('replays an uncertain inverse with the same command but retries a refused one with a fresh command', async () => {
+  closable = ['selected'];
+  await start();
+  const capabilities = ['placement_undo'];
+  await link(connected(1, capabilities));
+  const replies = [{}, { placementRefused: true }, { repeated: true }];
+  actReply = ({ action }) =>
+    action === 'undo_placement' ? replies.shift() : thread('selected', { placement: 'retired' });
+  await threadAction('close_unused');
+  const undo = () =>
+    act(async () => container.querySelector<HTMLButtonElement>('.undo-foot button')!.click());
+  await undo();
+  expect(acts('undo_placement')).toBe(1);
+  expect(localStorage.getItem('river-pilot-selected')).toBe('');
+  await bounce(2, capabilities);
+  expect(localStorage.getItem('river-pilot-selected')).toBe('');
+  await undo();
+  expect(localStorage.getItem('river-pilot-selected')).toBe('selected');
+  const attempts = native.invoke.mock.calls
+    .filter(
+      ([name, args]) =>
+        name === 'act' && (args?.action as { action: string }).action === 'undo_placement',
+    )
+    .map(([, args]) => args!);
+  expect(attempts).toHaveLength(3);
+  expect(attempts[0]).toEqual(attempts[1]);
+  expect(attempts[2].action).toEqual(attempts[1].action);
+  expect(attempts[2].command).not.toEqual(attempts[1].command);
+});
 
 it('sends a close its dropped link left unanswered again at once when the link comes back in one render', async () => {
   closable = ['selected'];

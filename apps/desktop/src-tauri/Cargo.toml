@@ -71,9 +71,11 @@ block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSApplication",
     "NSEvent",
     "NSResponder",
     "NSView",
+    "NSWindow",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -126,17 +128,22 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-# The key hook's test makes AppKit events (`frame_keys.rs`).
+# The key hook and Edit menu tests make AppKit events.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSEvent",
+    "NSGraphics",
     "NSGraphicsContext",
+    "NSMenu",
+    "NSRunningApplication",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSData",
+    "NSDate",
     "NSDictionary",
     "NSGeometry",
+    "NSRunLoop",
     "NSStream",
     "NSURLRequest",
     "NSURLResponse",
@@ -151,6 +158,10 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
 
 [[test]]
 name = "browser_url_macos"
+harness = false
+
+[[test]]
+name = "edit_menu_macos"
 harness = false
 
 [[test]]

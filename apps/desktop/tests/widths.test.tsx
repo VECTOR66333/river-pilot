@@ -15,7 +15,7 @@ import {
   useSheets,
   WORKSPACE_SHEET_BELOW,
 } from '../src/layoutMode';
-import { settleLayoutMotion } from '../src/layoutMotion';
+import * as layoutMotion from '../src/layoutMotion';
 import { defaultConfig, type NeedsHuman, type Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
@@ -270,7 +270,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  settleLayoutMotion();
+  layoutMotion.settleLayoutMotion();
   await act(async () => root.unmount());
   container.remove();
   window.innerWidth = 1440;
@@ -769,6 +769,44 @@ it.each([false, true])(
   },
 );
 
+// The same pointerdown can queue a frame for the transcript's quote button.
+// Count and advance only the frames the pane slide requests.
+function trackSlide() {
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  // Use whole milliseconds so the midpoint and end are exact after subtraction.
+  const started = Math.ceil(performance.now());
+  vi.spyOn(performance, 'now').mockReturnValue(started);
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 1;
+  const provider: AnimationFrameProvider = {
+    requestAnimationFrame(callback) {
+      const id = nextFrame++;
+      frames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      frames.delete(id);
+    },
+  };
+  const { moving } = layoutMotion;
+  vi.spyOn(layoutMotion, 'moving').mockImplementation((change) => moving(change, provider));
+  return {
+    get pending() {
+      return frames.size;
+    },
+    advanceTo(elapsed: number) {
+      expect(frames.size).toBe(1);
+      const [[id, step]] = frames;
+      frames.delete(id);
+      step(started + elapsed);
+    },
+  };
+}
+
 it.each([
   {
     side: 'left' as const,
@@ -832,50 +870,27 @@ it.each([
     return style;
   });
 
-  vi.stubGlobal('matchMedia', () => ({
-    matches: false,
-    addEventListener() {},
-    removeEventListener() {},
-  }));
-  const frames = new Map<number, FrameRequestCallback>();
-  let nextFrame = 1;
-  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
-    const id = nextFrame++;
-    frames.set(id, cb);
-    return id;
-  });
-  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
-    frames.delete(id);
-  });
-
+  const slide = trackSlide();
   await startDrag(spec.label);
   await pointer(window, 'pointermove', spec.toClientX(spec.minimum));
-  const started = performance.now();
-  vi.spyOn(performance, 'now').mockReturnValue(started);
   await pointer(window, 'pointermove', spec.toClientX(spec.collapseAt));
 
   const pane = container.querySelector<HTMLElement>(spec.paneSelector)!;
   expect(shape()[spec.side]).toBe('hidden');
   expect(pane.dataset.sliding).toBe('');
   expect(pane.style.width).toBe(`${spec.minimum}px`);
-  expect(frames.size).toBe(1);
   const styleRule = [...document.head.querySelectorAll('style')].find((style) =>
     style.textContent?.startsWith('.app { grid-template-columns:'),
   );
   expect(styleRule).toBeDefined();
 
   // Midpoint of the 260ms slide: the collapsing track is halfway between minimum and 0.
-  const [[, midCb]] = [...frames.entries()];
-  frames.clear();
-  midCb(started + 130);
+  slide.advanceTo(130);
   expect(styleRule!.textContent).toContain(`${spec.minimum / 2}px`);
-  expect(frames.size).toBe(1);
 
   // Advance to the end of the slide animation and verify cleanup.
-  const [[, endCb]] = [...frames.entries()];
-  frames.clear();
-  endCb(started + 260);
-  expect(frames.size).toBe(0);
+  slide.advanceTo(260);
+  expect(slide.pending).toBe(0);
   expect(pane.dataset.sliding).toBeUndefined();
   expect(pane.style.width).toBe('');
   expect(document.head.querySelectorAll('style')).toHaveLength(0);
@@ -929,30 +944,12 @@ it('preserves the pointer offset when grabbing a splitter during an opening slid
     return style;
   });
 
-  vi.stubGlobal('matchMedia', () => ({
-    matches: false,
-    addEventListener() {},
-    removeEventListener() {},
-  }));
-  const frames = new Map<number, FrameRequestCallback>();
-  let nextFrame = 1;
-  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
-    const id = nextFrame++;
-    frames.set(id, cb);
-    return id;
-  });
-  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
-    frames.delete(id);
-  });
-
-  const started = performance.now();
-  vi.spyOn(performance, 'now').mockReturnValue(started);
+  const slide = trackSlide();
   await point(button('Show left pane'));
   expect(sidebar.dataset.sliding).toBe('');
   // Advance to the midpoint (150px wide) and grab the splitter there.
-  const [[, midCb]] = [...frames.entries()];
-  frames.clear();
-  midCb(started + 130);
+  slide.advanceTo(130);
+  expect(slide.pending).toBe(1);
   expect(splitter.getBoundingClientRect().left).toBe(150);
 
   splitter.setPointerCapture = () => {};
@@ -960,7 +957,7 @@ it('preserves the pointer offset when grabbing a splitter during an opening slid
   await pointer(splitter, 'pointerdown', 150);
   // Settling snapped the sidebar to 300px and cleared the slide, while keeping cursor-to-splitter alignment.
   expect(sidebar.dataset.sliding).toBeUndefined();
-  expect(frames.size).toBe(0);
+  expect(slide.pending).toBe(0);
   // Dragging to clientX=220 resizes to 220px (not 370px), and dragging to 100px triggers collapse.
   await pointer(window, 'pointermove', 220);
   expect(columns()).toContain('minmax(200px,220px)');

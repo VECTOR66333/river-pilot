@@ -19,6 +19,7 @@ import {
   subscribeHosts,
 } from './hosts';
 import { warpAccent } from './warpStyle';
+import { SpinnersActive } from './threadSpinner';
 import type { Thread, ThreadActivity, Warp } from './types';
 
 export const THREAD_TOOLTIP_DELAY_MS = 250;
@@ -246,7 +247,7 @@ function ThreadTooltipDetails({
     <>
       <strong>{thread.title}</strong>
       <div className="thread-tooltip-status">
-        {statusIcon}
+        <SpinnersActive.Provider value={open}>{statusIcon}</SpinnersActive.Provider>
         {status}
       </div>
       {(warp !== undefined || thread.warp === null) && (

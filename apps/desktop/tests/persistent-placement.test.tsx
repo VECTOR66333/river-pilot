@@ -311,9 +311,60 @@ afterEach(async () => {
 });
 
 it.each(paths)(
-  'a persistent thread asks before $path moves it, and Cancel changes nothing',
+  'with placement undo, $path moves it immediately and submits matching commands',
   async ({ placement, take }) => {
     await start(standing);
+    await act(async () =>
+      native.listeners.get('river-pilot-attach')!({
+        payload: {
+          state: 'connected',
+          host: 'self',
+          daemon: { host: 'self', name: 'self', version: '1', capabilities: ['placement_undo'] },
+        },
+      }),
+    );
+    vi.mocked(appAction).mockResolvedValue(standing);
+    const editor = container.querySelector<HTMLElement>('textarea[aria-label="Message"]')!;
+    await act(async () => editor.focus());
+    expect(document.activeElement).toBe(editor);
+    await take(standing);
+    const [move] = sent('place_with_undo');
+    if (move.action !== 'place_with_undo') throw new Error('Missing move');
+    expect(move).toMatchObject({
+      id: standing.id,
+      placement,
+      from: 'active',
+      token: expect.any(String),
+    });
+    expect(moves()).toEqual([]);
+    expect(dialog()).toBeNull();
+    const undo = container.querySelector<HTMLButtonElement>(
+      '.sidebar > .placement-undo .undo-foot button',
+    );
+    expect(undo).not.toBeNull();
+    // Choosing a placement command ends editing even when WebKit left focus
+    // in the composer. The very next Undo belongs to that command.
+    expect(document.activeElement).not.toBe(editor);
+    await act(async () => undo!.click());
+    expect(sent('undo_placement')).toEqual([
+      { action: 'undo_placement', id: standing.id, token: move.token },
+    ]);
+    const ids = vi
+      .mocked(appAction)
+      .mock.calls.filter(([a]) => 'token' in a)
+      .map(([, command]) => command?.id);
+    expect(new Set([...ids, move.token]).size).toBe(3);
+    expect(ids).not.toContain(undefined);
+    expect(container.querySelector('.placement-undo')).toBeNull();
+  },
+);
+
+it.each(paths)(
+  'on a legacy host a persistent thread asks before $path moves it, and Cancel changes nothing',
+  async ({ placement, take }) => {
+    await start(standing);
+    const previous = container.querySelector<HTMLElement>('[data-thread="Plain"] .thread-select')!;
+    await act(async () => previous.focus());
     await take(standing);
     const open = dialog();
     expect(open).not.toBeNull();
@@ -324,6 +375,7 @@ it.each(paths)(
     expect(moves()).toEqual([]);
 
     await act(async () => button(open!, 'Cancel').click());
+    expect(document.activeElement).toBe(previous);
     expect(dialog()).toBeNull();
     expect(moves()).toEqual([]);
     expect(
@@ -381,6 +433,19 @@ it.each(paths)(
     }
   },
 );
+
+it('returns focus to the sidebar when the initiating control went away', async () => {
+  await start(standing);
+  const toggle = document.createElement('button');
+  document.body.append(toggle);
+  toggle.focus();
+  await paths[1].take(standing);
+  toggle.remove();
+  await act(async () => button(dialog()!, 'Cancel').click());
+  expect(document.activeElement).toBe(
+    container.querySelector('.sidebar-focus [aria-checked="true"]'),
+  );
+});
 
 it('while it waits, the thread’s row keeps its buttons showing for the pointer to point at', async () => {
   await start(standing);

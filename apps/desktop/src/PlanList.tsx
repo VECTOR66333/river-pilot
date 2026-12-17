@@ -88,6 +88,7 @@ export function PlanList({
   delegate = false,
   needs = [],
   selectThread,
+  hidden = false,
 }: {
   index?: PlanIndex;
   error: string;
@@ -99,6 +100,8 @@ export function PlanList({
   delegate?: boolean;
   needs?: readonly NeedsHuman[];
   selectThread?(id: string): void;
+  /** While hidden in an inactive workspace tab, skips row sorting and timestamp rendering. */
+  hidden?: boolean;
 }) {
   const hosts = useHosts();
   /** A plan's row in the list, clicked or opened from the keyboard. */
@@ -315,6 +318,7 @@ export function PlanList({
       {index && (
         <FileList
           label="Plans"
+          hidden={hidden}
           rows={rows}
           columns={columns}
           preferenceKey="river-pilot-plan-hidden-columns"

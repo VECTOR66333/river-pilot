@@ -25,6 +25,7 @@ export interface CustomMenuBarProps {
   hasThread: boolean;
   canOpenFile: boolean;
   canSplit: boolean;
+  undoMove?(): void;
   inSplit: boolean;
   canNavigateBack: boolean;
   canNavigateForward: boolean;
@@ -52,6 +53,7 @@ interface MenuDefinition {
 }
 
 interface OpenMenu {
+  editTarget: Element | null;
   id: TopMenuId | 'root';
   place: MenuPlace;
   compact: boolean;
@@ -92,6 +94,7 @@ export const CustomMenuBar = memo(function CustomMenuBar({
   resumeAll,
   openSettings,
   quit,
+  undoMove,
   refreshThread,
   refreshAll,
   openAllWork,
@@ -120,11 +123,17 @@ export const CustomMenuBar = memo(function CustomMenuBar({
 
   const open = openState && openState.compact === compact ? openState : null;
 
+  const editTarget = open?.editTarget;
   const runEdit = useCallback(
     (command: EditCommand) => {
+      // Keyboard navigation can focus the menu or its trigger. Dispatch to
+      // the original editor, before the menu unmounts and restores focus.
+      if (command === 'undo' && editTarget instanceof HTMLElement && editTarget.isConnected) {
+        editTarget.focus({ preventScroll: true });
+      }
       void invoke('execute_edit_command', { command }).catch(fail);
     },
-    [fail],
+    [editTarget, fail],
   );
 
   const reloadWindow = useCallback(() => {
@@ -211,7 +220,11 @@ export const CustomMenuBar = memo(function CustomMenuBar({
         id: 'edit',
         label: 'Edit',
         actions: [
-          { label: 'Undo', shortcut: 'Ctrl+Z', run: () => runEdit('undo') },
+          {
+            label: undoMove ? 'Undo Thread Move' : 'Undo',
+            shortcut: 'Ctrl+Z',
+            run: undoMove ?? (() => runEdit('undo')),
+          },
           { label: 'Redo', shortcut: redoShortcut, run: () => runEdit('redo') },
           { label: 'Cut', shortcut: 'Ctrl+X', separator: true, run: () => runEdit('cut') },
           { label: 'Copy', shortcut: 'Ctrl+C', run: () => runEdit('copy') },
@@ -447,6 +460,7 @@ export const CustomMenuBar = memo(function CustomMenuBar({
     openSettings,
     quit,
     runEdit,
+    undoMove,
     redoShortcut,
     refreshThread,
     refreshAll,
@@ -471,7 +485,7 @@ export const CustomMenuBar = memo(function CustomMenuBar({
       const next = menus[(index + delta + menus.length) % menus.length];
       const button = triggerRefs.current[next.id];
       if (button) {
-        setOpenState({ id: next.id, place: below(button), compact: false });
+        setOpenState({ ...open, id: next.id, place: below(button) });
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -483,30 +497,30 @@ export const CustomMenuBar = memo(function CustomMenuBar({
   const activeMenu =
     open && open.id !== 'root' ? menus.find((menu) => menu.id === open.id) : undefined;
 
-  const compactPlace = open?.compact ? open.place : null;
+  const compactMenu = open?.compact ? open : null;
 
   const compactRootActions = useMemo<MenuAction[]>(
     () =>
-      compactPlace
+      compactMenu
         ? menus.map((menu) => ({
             label: `${menu.label} ▸`,
-            run: () => setOpenState({ id: menu.id, place: compactPlace, compact: true }),
+            run: () => setOpenState({ ...compactMenu, id: menu.id }),
           }))
         : [],
-    [menus, compactPlace],
+    [menus, compactMenu],
   );
 
   const compactSubmenuActions = useMemo<MenuAction[]>(() => {
-    if (!activeMenu || !compactPlace) return [];
+    if (!activeMenu || !compactMenu) return [];
     const [first, ...rest] = activeMenu.actions;
     return [
       {
         label: '← All Menus',
-        run: () => setOpenState({ id: 'root', place: compactPlace, compact: true }),
+        run: () => setOpenState({ ...compactMenu, id: 'root' }),
       },
       ...(first ? [{ ...first, separator: true }, ...rest] : []),
     ];
-  }, [activeMenu, compactPlace]);
+  }, [activeMenu, compactMenu]);
 
   return (
     <div
@@ -528,10 +542,15 @@ export const CustomMenuBar = memo(function CustomMenuBar({
           onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
             const button = event.currentTarget;
-            setOpenState((current) =>
-              current && current.compact
+            setOpenState(
+              open
                 ? null
-                : { id: 'root', place: below(button), compact: true },
+                : {
+                    id: 'root',
+                    place: below(button),
+                    compact: true,
+                    editTarget: document.activeElement,
+                  },
             );
           }}
         >
@@ -562,15 +581,20 @@ export const CustomMenuBar = memo(function CustomMenuBar({
               onMouseDown={(event) => event.preventDefault()}
               onClick={(event) => {
                 const button = event.currentTarget;
-                setOpenState((current) =>
-                  current && !current.compact && current.id === menu.id
+                setOpenState(
+                  isOpen
                     ? null
-                    : { id: menu.id, place: below(button), compact: false },
+                    : {
+                        id: menu.id,
+                        place: below(button),
+                        compact: false,
+                        editTarget: open ? open.editTarget : document.activeElement,
+                      },
                 );
               }}
               onMouseEnter={(event) => {
                 if (open && !open.compact && open.id !== menu.id) {
-                  setOpenState({ id: menu.id, place: below(event.currentTarget), compact: false });
+                  setOpenState({ ...open, id: menu.id, place: below(event.currentTarget) });
                 }
               }}
             >

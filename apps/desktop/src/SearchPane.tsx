@@ -205,6 +205,7 @@ function ThreadRow({
   return (
     <div
       className="search-thread-row"
+      data-thread={thread.id}
       data-confirming={controls.confirming === thread.id || undefined}
       onContextMenu={(event) => {
         event.preventDefault();

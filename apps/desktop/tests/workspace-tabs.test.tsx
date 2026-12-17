@@ -490,9 +490,19 @@ describe('RecordPane tab management', () => {
       document: '',
     });
 
-    // Wait for both lazy FileEditor instances to mount and finish watch_document.
+    // Only the active restored FileEditor mounts initially; inactive tabs defer until activated.
+    await vi.waitFor(() => {
+      expect(container.querySelectorAll('.cm-content').length).toBe(1);
+    });
+    // Activate beta.ts once so both FileEditors are loaded and preserved when switching back to alpha.ts.
+    await act(async () => {
+      tabEl(fileB.id).querySelector<HTMLButtonElement>('[role="tab"]')!.click();
+    });
     await vi.waitFor(() => {
       expect(container.querySelectorAll('.cm-content').length).toBe(2);
+    });
+    await act(async () => {
+      tabEl(fileA.id).querySelector<HTMLButtonElement>('[role="tab"]')!.click();
     });
     const panelFor = (id: string) =>
       [...container.querySelectorAll<HTMLElement>('.workspace-panel')].find(

@@ -548,31 +548,37 @@ impl Store {
             .collect(),
             &mut out,
         );
-        let total: i64 = self.conn.query_row(
-            "SELECT count(*) FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('user','assistant') AND json_extract(body,'$.text')!=''",
-            [id],
-            |row| row.get(0),
-        )?;
-        let mut recent = rows(
-            &self.conn,
-            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('user','assistant') AND json_extract(body,'$.text')!='' ORDER BY seq DESC LIMIT ?2",
-            params![id, RECENT_MESSAGES as i64],
-        )?;
-        recent.reverse();
-        if recent.is_empty() {
-            out.push_str("Conversation: no messages yet.\n");
-        } else {
+        if let crate::peers::Owner::Peer(host) = crate::peers::owner_in(self, id) {
             out.push_str(&format!(
-                "Recent conversation (latest {} of {total} messages; tool calls omitted):\n",
-                recent.len()
+                "Conversation: held on host {host}; this host's copy of it may be stale or missing.\n"
             ));
-            for item in &recent {
-                let role = if item["kind"] == "user" {
-                    "User"
-                } else {
-                    "Agent"
-                };
-                out.push_str(&format!("{role}: {}\n", excerpt(field(item, "text"))));
+        } else {
+            let total: i64 = self.conn.query_row(
+                "SELECT count(*) FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('user','assistant') AND json_extract(body,'$.text')!=''",
+                [id],
+                |row| row.get(0),
+            )?;
+            let mut recent = rows(
+                &self.conn,
+                "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('user','assistant') AND json_extract(body,'$.text')!='' ORDER BY seq DESC LIMIT ?2",
+                params![id, RECENT_MESSAGES as i64],
+            )?;
+            recent.reverse();
+            if recent.is_empty() {
+                out.push_str("Conversation: no messages yet.\n");
+            } else {
+                out.push_str(&format!(
+                    "Recent conversation (latest {} of {total} messages; tool calls omitted):\n",
+                    recent.len()
+                ));
+                for item in &recent {
+                    let role = if item["kind"] == "user" {
+                        "User"
+                    } else {
+                        "Agent"
+                    };
+                    out.push_str(&format!("{role}: {}\n", excerpt(field(item, "text"))));
+                }
             }
         }
         out.push_str(&format!(

@@ -338,7 +338,7 @@ export const THREAD_MENU: ThreadMenuItem[] = [
     id: 'close_unused',
     group: 'organise',
     label: 'Close unused thread',
-    title: 'Delete this thread; it has no saved content',
+    title: 'Close this thread; it has no saved content',
     shown: ({ thread, closable }) => offersClose(thread, closable),
     run: ({ thread, closeThread }) => closeThread(thread.id),
   },

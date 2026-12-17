@@ -179,8 +179,8 @@ export function applyEvent(state: Snapshot, event: RuntimeEvent): Snapshot {
  * applies it to its own state on the same frame and sends it. An answer that
  * names a revision holds it until a row that new arrives (`rowIncludes`); one
  * that names none settles it. A refusal reverts it, and a dead link keeps it
- * pending for replay. Only field edits live here: they are idempotent, so
- * sending one twice after a reconnect is harmless.
+ * pending for replay. A reversible move is safe to resend only with the
+ * same command id; unlike a field edit, it must never go as a bare action.
  */
 export interface Intent {
   id: string;
@@ -219,12 +219,17 @@ export function commandCapability(action: Action): string | undefined {
   }
 }
 
-/**
- * How long after the user made an edit it may still go as a command: an
- * owner refuses one made more than 24 hours from its clock (`Command::fresh`
- * in core's `receipts.rs`), and this leaves an hour for the clocks to differ.
- */
-export const COMMAND_FOR_MS = 23 * 60 * 60 * 1000;
+/** `Command::fresh` in core's `receipts.rs`, measured from the original gesture. */
+const COMMAND_LIFETIME_MS = 24 * 60 * 60 * 1000;
+/** Leave an hour for the clocks to differ when choosing the initial transport. */
+export const COMMAND_FOR_MS = COMMAND_LIFETIME_MS - 60 * 60 * 1000;
+
+export function expiredPlacement(intent: Intent, now: number): boolean {
+  return (
+    (intent.action.action === 'place_with_undo' || intent.action.action === 'undo_placement') &&
+    Math.abs(now - intent.at) > COMMAND_LIFETIME_MS
+  );
+}
 
 /**
  * Whether `intent` goes as a command at `now`: only to the daemon that owns
@@ -308,6 +313,8 @@ export function settledBy(pending: Iterable<Intent>, thread: Thread): Intent[] {
 /** Whether running `action` twice leaves what one run does: not a move or a tick re-armed. */
 export function resendable(action: Action): boolean {
   switch (action.action) {
+    case 'place_with_undo':
+    case 'undo_placement':
     case 'move_thread':
     case 'assign_warp':
     case 'set_persistent':
@@ -387,13 +394,23 @@ export function settleWithoutHubRev(pending: Map<string, Intent>): Set<string> {
   return threads;
 }
 
-/** The threads with an edit sent at or before `due` that has not settled. */
-/** The threads of `unconfirmedThreads` with an edit their host has not answered at all. */
-export function unansweredThreads(pending: Iterable<Intent>, due: number): Set<string> {
+/** Threads with an unanswered edit. Show Retry before the Undo card times out. */
+export function unansweredThreads(
+  pending: Iterable<Intent>,
+  due: number,
+  placementDue = due,
+): Set<string> {
   const threads = new Set<string>();
-  for (const intent of pending)
-    if (intent.sentAt !== undefined && intent.sentAt <= due && intent.rev === undefined)
+  for (const intent of pending) {
+    const placement =
+      intent.action.action === 'place_with_undo' || intent.action.action === 'undo_placement';
+    if (
+      intent.sentAt !== undefined &&
+      intent.sentAt <= (placement ? placementDue : due) &&
+      intent.rev === undefined
+    )
       threads.add(intent.threadId);
+  }
   return threads;
 }
 
@@ -462,6 +479,8 @@ export type LocalAction = Extract<
     action:
       | 'set_title'
       | 'set_placement'
+      | 'place_with_undo'
+      | 'undo_placement'
       | 'set_hold'
       | 'set_model'
       | 'set_unread'
@@ -482,6 +501,8 @@ export function isLocalAction(action: Action): action is LocalAction {
   switch (action.action) {
     case 'set_title':
     case 'set_placement':
+    case 'place_with_undo':
+    case 'undo_placement':
     case 'set_hold':
     case 'set_model':
     case 'set_unread':
@@ -521,7 +542,11 @@ export function applyIntent(state: Snapshot, action: LocalAction): Snapshot {
           ? thread
           : { ...thread, title: action.title, untitled: false },
       );
+    case 'undo_placement':
+      // Only the owner knows the original placement and the rest of the family.
+      return state;
     case 'set_placement':
+    case 'place_with_undo':
       return patch((thread) =>
         thread.placement === action.placement ? thread : { ...thread, placement: action.placement },
       );
@@ -736,6 +761,8 @@ function touchedFields(action: Action): (keyof Thread)[] {
     case 'set_title':
       return ['title', 'untitled'];
     case 'set_placement':
+    case 'place_with_undo':
+    case 'undo_placement':
       return ['placement'];
     case 'set_hold':
       return ['hold'];
@@ -821,6 +848,8 @@ function editName(action: Action): string {
     close_thread: 'close',
     set_title: 'rename',
     set_placement: 'move',
+    place_with_undo: 'move',
+    undo_placement: 'undo',
     set_hold: 'hold change',
     set_model: 'model change',
     set_unread: 'read-state change',

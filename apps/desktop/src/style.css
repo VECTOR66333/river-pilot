@@ -381,6 +381,19 @@ nav {
 .thread-row:not(.selected):focus-within {
   background: color-mix(in srgb, var(--selected) 65%, var(--sidebar));
 }
+.thread-row[data-file-drop],
+.thread-row.selected[data-file-drop],
+.split-pill[data-file-drop],
+.search-thread-row[data-file-drop] {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--unread) 14%, var(--sidebar));
+  outline: 1.5px dashed var(--unread);
+  outline-offset: -1.5px;
+}
+.thread-row[data-file-drop] .thread-label strong,
+.split-pill[data-file-drop] .thread-label strong {
+  color: var(--text);
+}
 .thread-row .thread-select {
   display: flex;
   align-items: center;
@@ -1011,6 +1024,8 @@ nav {
 }
 .messages {
   flex: 1;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
   contain: layout style;
@@ -1113,9 +1128,15 @@ nav {
   color: #1c1c1c;
 }
 .messages-floor {
+  flex: none;
+  width: 100%;
   max-width: var(--column-width);
   margin-left: auto;
   margin-right: auto;
+}
+/* A short tail of a longer history stands on the dock, not under the header. */
+.messages[data-tail] > .messages-floor {
+  margin-top: auto;
 }
 .messages-content {
   display: flow-root;
@@ -3584,6 +3605,44 @@ a.pr-status-token:hover {
   }
   to {
     background-position: 0% 0;
+  }
+}
+.current-action-separator {
+  color: var(--subtle);
+}
+.current-action-object {
+  color: var(--text);
+}
+.action-line {
+  display: inline-grid;
+  clip-path: inset(0);
+}
+.action-line > span {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+}
+.action-line-enter {
+  animation: action-line-in 180ms ease-out both;
+}
+.action-line-leave {
+  animation: action-line-out 180ms ease-out both;
+}
+@keyframes action-line-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.6em);
+  }
+}
+@keyframes action-line-out {
+  to {
+    opacity: 0;
+    transform: translateY(-0.6em);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .action-line-enter,
+  .action-line-leave {
+    animation: none;
   }
 }
 [data-owner-silent] .shimmer {

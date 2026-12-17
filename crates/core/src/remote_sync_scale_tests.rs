@@ -9033,6 +9033,85 @@ async fn read_through_rolls_back_to_copied_items() -> Result<()> {
     Ok(())
 }
 
+/// A first pass that reads through fails after one of its pages moved the
+/// cursor past a transcript change it did not copy, and the daemon is told
+/// to copy again at once: the copy does not count as complete, so its next
+/// read brings the change from the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_through_rolls_back_after_a_pass_that_failed_past_its_first_page() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    hub.state.peers.copies_items.set(true);
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let id = Uuid::new_v4().to_string();
+    let mut others = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&id, "Rolled back", ws("/work", None, None))?;
+        for n in 0..300 {
+            let other = Uuid::new_v4().to_string();
+            store.create(&other, &format!("O{n}"), ws("/work", None, None))?;
+            others.push(other);
+        }
+    }
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "m0", "copied", ItemState::Complete),
+    );
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+    let copied = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert_eq!(page_ids(&copied), ["m0"]);
+    until("the copy is whole", || {
+        hub.state.store.lock().replica_complete(&id)
+    })
+    .await?;
+    let generation = peer.generation.load(Ordering::Relaxed);
+
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "m1", "not copied", ItemState::Complete),
+    );
+    // Enough changes after the item's that the pass reads two pages.
+    for other in &others {
+        remote
+            .state
+            .store
+            .lock()
+            .patch(json!({"id": other, "title": "Renamed"}))?;
+    }
+    let cursor = hub.state.store.lock().peer_cursor(&peer.host)?;
+    hub.state.peers.copies_items.set(false);
+    session.fail_replica.store(
+        session.replica_calls.load(Ordering::Relaxed) + 2,
+        Ordering::Relaxed,
+    );
+    assert!(
+        crate::peers::tail_sync(&hub, &peer, generation)
+            .await
+            .is_err()
+    );
+    assert_ne!(
+        hub.state.store.lock().peer_cursor(&peer.host)?,
+        cursor,
+        "the failed pass committed no page"
+    );
+    assert_eq!(held_ids(&hub, &id)?, ["m0"]);
+    assert!(!hub.state.store.lock().replica_complete(&id)?);
+
+    hub.state.peers.copies_items.set(true);
+    crate::peers::tail_sync(&hub, &peer, generation).await?;
+    let _ = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    until("the copy catches up", || {
+        Ok(held_ids(&hub, &id)? == ["m0", "m1"])
+    })
+    .await?;
+    Ok(())
+}
+
 /// Disconnecting a peer whose transcripts this daemon copies leaves them
 /// readable from this store: only a peer read through fails the read.
 #[tokio::test(flavor = "multi_thread")]

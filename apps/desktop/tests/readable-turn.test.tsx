@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { DWELL_MS } from '../src/ActionLine';
 import { ToolFiles } from '../src/hooks';
 import { EditGroup, RunBlock, ToolLine, workCounts } from '../src/Trace';
 import { Transcript } from '../src/ThreadChat';
@@ -121,10 +122,31 @@ describe('work summary', () => {
     expect(block.querySelector('.work-content')).toBeNull();
   });
 
+  it('heads running work with the heading its latest call shows when opened', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const plan = {
+      ...tool('plan', 'create_plan', { name: 'Reviewer trials warp', overview: '' }),
+      state: 'running' as const,
+    };
+    const block = await span([edit('one', 'a.ts'), plan], 'running');
+    expect(block.querySelector('summary')?.textContent).toMatch(
+      /^2 events · Working.* · Planning · Reviewer trials warp$/,
+    );
+    const skill = tool('skill', 'skill_use', { name: 'warp-captain-policy' });
+    const done = await span([edit('one', 'a.ts'), plan, skill], 'running');
+    await act(async () => vi.advanceTimersByTime(DWELL_MS));
+    vi.useRealTimers();
+    expect(done.querySelector('summary')?.textContent).toMatch(
+      / · Loaded skill · warp-captain-policy$/,
+    );
+  });
+
   it('counts nothing while any of the work runs', async () => {
     const running = { ...tool('test', 'bash', { command: 'npm test' }), state: 'running' as const };
     const block = await span([edit('one', 'a.ts'), running], 'running');
-    expect(block.querySelector('summary')?.textContent).toMatch(/^2 events · Working.* · bash$/);
+    expect(block.querySelector('summary')?.textContent).toMatch(
+      /^2 events · Working.* · npm test$/,
+    );
     // A call still running in a span above the turn's newest one.
     await span(
       [
