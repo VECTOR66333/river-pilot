@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { act as appAction, backend } from '../src/api';
+import type { HostLink } from '../src/hosts';
 import { toggleFavoriteModel } from '../src/model-favorites';
 import { defaultConfig, type Action, type Config, type ModelList, type Thread } from '../src/types';
 
@@ -60,6 +61,8 @@ let root: Root;
 let storage: Map<string, string>;
 let run = 0;
 let rowSeq = 1;
+/** The hosts this window links to. */
+let linked: HostLink[] = [];
 
 function makeThread(id: string, model: string, effort: string): Thread {
   return {
@@ -113,6 +116,7 @@ function deferred<T>() {
 beforeEach(() => {
   run++;
   rowSeq = 1;
+  linked = [];
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   Element.prototype.scrollIntoView = vi.fn();
   vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
@@ -205,7 +209,7 @@ async function mountApp(
         daemon: { capabilities: ['model_availability', 'host_models'] },
       };
     if (method === 'hosts')
-      return { self: { id: 'self', name: 'devbox' }, hosts: [], config: { hosts: [] } };
+      return { self: { id: 'self', name: 'devbox' }, hosts: linked, config: { hosts: [] } };
     return { docs: [], skills: [], invalidSkills: [] };
   });
   native.invoke.mockImplementation(async (command, args) => {
@@ -495,4 +499,44 @@ it('discards pending cold-fetch presses when an overlay opens and closes before 
     });
   });
   expect(actions).toEqual([]);
+});
+
+it('cycles a linked-host thread through the windows that host gives its model', async () => {
+  // The host has a Gemini provider; this computer, only Hosted.
+  linked = [{ id: 'vm-host', name: 'vm-ada', state: 'connected', data: 'up' }];
+  const thread = { ...makeThread('t-linked', 'gemini/gemini-4-carbon', 'high'), host: 'vm-host' };
+  const { actions } = await mountApp(thread, async () => ({ models: [], errors: [] }));
+
+  // 1M, the host's default, to its other tier, then back to the default as no choice.
+  await act(async () => {
+    press("'", 'Quote');
+  });
+  expect(actions.at(-1)).toMatchObject({ id: 't-linked', contextWindow: 200_000 });
+  await act(async () => {
+    press("'", 'Quote');
+  });
+  expect(actions.at(-1)).toMatchObject({ id: 't-linked', contextWindow: null });
+  expect(actions).toHaveLength(2);
+});
+
+it('cycles a linked-host thread by the providers that host’s loaded list names', async () => {
+  linked = [{ id: 'vm-host', name: 'vm-ada', state: 'connected', data: 'up' }];
+  const thread = { ...makeThread('t-listed', 'gemini/gemini-4-carbon', 'high'), host: 'vm-host' };
+  // The host has no Gemini provider: its daemon reads the reference whole.
+  const { actions } = await mountApp(thread, async () => ({
+    models: [],
+    errors: [],
+    providers: ['hosted'],
+  }));
+  // An effort press lists the host's models first.
+  await act(async () => {
+    press('.', 'Period');
+  });
+  expect(backend).toHaveBeenCalledWith('models', { host: 'vm-host' });
+  await vi.waitFor(() => expect(actions).toHaveLength(1));
+  // The generic tiers there: 200K, the default, to 1M.
+  await act(async () => {
+    press("'", 'Quote');
+  });
+  expect(actions.at(-1)).toMatchObject({ id: 't-listed', contextWindow: 1_000_000 });
 });

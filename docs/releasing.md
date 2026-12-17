@@ -280,6 +280,8 @@ before, including a `.env.local` beside an existing `.env`, run
   **River Pilot Android** on `main` with **release** builds, signs, verifies,
   and publishes `river-pilot-android/<version code>` and moves
   `river-pilot-android/latest`. A dispatch without **release** never publishes.
+  After each run, **River Pilot Android latest APK** gives the latest page its
+  own copy of the APK it names (`apps/android/README.md`).
 - iOS: dispatch **River Pilot iOS**, or push the tag; it uploads to TestFlight.
 
 ## How builds are published

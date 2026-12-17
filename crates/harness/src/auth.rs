@@ -212,6 +212,10 @@ pub trait SessionAuth: Send + Sync {
         rejected: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<SessionCredentials>> + Send + 'a>>;
 
+    /// Optional service advice on the final response. Unlike a header policy,
+    /// this cannot reject, consume, or retry the request.
+    fn observe_response(&self, _url: &reqwest::Url, _headers: &reqwest::header::HeaderMap) {}
+
     /// Whether a refused response says the access token itself was
     /// rejected, so one refresh and retry may succeed.
     fn rejected(&self, status: reqwest::StatusCode, _headers: &reqwest::header::HeaderMap) -> bool {
@@ -406,6 +410,9 @@ impl Authorizer {
                 }
                 continue;
             }
+            if let Some(session) = &self.session {
+                session.observe_response(response.url(), response.headers());
+            }
             return Ok(SentResponse { response, sent_at });
         }
     }
@@ -430,6 +437,9 @@ impl Authorizer {
             RequestError::from_send(error, message, &self.endpoint.base_url)
         })?;
         self.header_policy.verify_response(response.headers())?;
+        if let Some(session) = &self.session {
+            session.observe_response(response.url(), response.headers());
+        }
         Ok(SentResponse { response, sent_at })
     }
 

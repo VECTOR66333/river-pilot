@@ -87,8 +87,13 @@ export function unservedOn(
   return `${lead.name || lead.id} isn’t set up on ${hostName}`;
 }
 
-export function modelWindow(config: Config, model: string): number {
-  return windowChoices(config, model)[0];
+/** The window `model` runs with when none is chosen: its first `windowChoices`. */
+export function modelWindow(
+  config: Config,
+  model: string,
+  providers: readonly string[] | null,
+): number {
+  return windowChoices(config, model, providers)[0];
 }
 
 export function windowLabel(tokens: number): string {
@@ -96,12 +101,36 @@ export function windowLabel(tokens: number): string {
 }
 
 /**
- * The context windows `model` offers, as `Config::model_info` in
- * crates/core/src/config.rs reads them: an exact key, else the longest
- * matching `prefix*`, for the whole `<provider>/<model>` reference first and
- * then for the model id alone.
+ * The providers, by id, of the host that runs a thread, as `windowChoices`
+ * reads its model by them: this computer's (`host` undefined), else the
+ * linked host's, as its model `list` names every one; `null` while they are
+ * not known: before that list loads, or from a host older than lists that
+ * name them, whose list leaves out a provider that listed no model.
  */
-export function windowChoices(config: Config, model: string): number[] {
+export function windowProviders(
+  config: Config,
+  host: string | undefined,
+  list: ModelList | undefined,
+): string[] | null {
+  if (!host) return (config.providers ?? []).map((provider) => provider.id);
+  return list?.providers ?? null;
+}
+
+/**
+ * The context windows `model` offers on the host whose provider ids are
+ * `providers` (`windowProviders`), as `Config::model_info` in
+ * crates/core/src/config.rs reads them there: an exact key, else the
+ * longest matching `prefix*`, for the whole `<provider>/<model>` reference
+ * first and then, when its provider is one of that host's, for the model id
+ * alone. While a linked host's providers are not known (`null`), the
+ * reference's prefix is taken to name one of them, as the picker's
+ * references do; an exact key for the whole reference still wins.
+ */
+export function windowChoices(
+  config: Config,
+  model: string,
+  providers: readonly string[] | null,
+): number[] {
   const lookup = (name: string) => {
     const exact = config.models[name];
     if (exact) return exact.contextWindows;
@@ -117,9 +146,10 @@ export function windowChoices(config: Config, model: string): number[] {
   };
   const slash = model.indexOf('/');
   const provider = slash > 0 ? model.slice(0, slash) : '';
-  const bare = (config.providers ?? []).some((entry) => entry.id === provider)
-    ? model.slice(slash + 1)
-    : undefined;
+  const bare =
+    provider && (providers === null || providers.includes(provider))
+      ? model.slice(slash + 1)
+      : undefined;
   return lookup(model) ?? (bare ? lookup(bare) : undefined) ?? [200_000, 1_000_000];
 }
 
@@ -455,9 +485,10 @@ export function Palette({
   };
   const efforts = modelEfforts(highlighted ?? current, host);
   const selectedEffort = modelEffort(highlighted ?? current, effort, host);
-  const windows = windowChoices(config, highlighted ?? current);
+  const providers = windowProviders(config, host, list);
+  const windows = windowChoices(config, highlighted ?? current, providers);
   /** The window the model runs with when none is chosen. */
-  const defaultWindow = modelWindow(config, highlighted ?? current);
+  const defaultWindow = modelWindow(config, highlighted ?? current, providers);
   const selectedWindow =
     chosenWindow !== null && windows.includes(chosenWindow) ? chosenWindow : null;
   if (windowModel !== (highlighted ?? current)) {

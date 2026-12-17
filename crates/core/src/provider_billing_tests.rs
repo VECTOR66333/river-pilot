@@ -40,6 +40,7 @@ impl Events for Silent {
 
 struct MockBillingState {
     account_status: StatusCode,
+    account_headers: HeaderMap,
     account_body: Value,
     plans_status: StatusCode,
     plans_body: Value,
@@ -60,6 +61,7 @@ impl Default for MockBillingState {
     fn default() -> Self {
         Self {
             account_status: StatusCode::OK,
+            account_headers: HeaderMap::new(),
             account_body: json!({
                 "stripe_enabled": false,
                 "payg_eligible": false,
@@ -162,11 +164,11 @@ async fn spawn_mock_billing() -> (String, Arc<Mutex<MockBillingState>>) {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or_default();
                     if auth != "Bearer test-token" {
-                        return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                        return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Json(json!({})));
                     }
                     let mut g = st.lock().unwrap();
                     g.hits.push(("GET /billing/v1/account".into(), None));
-                    (g.account_status, Json(g.account_body.clone()))
+                    (g.account_status, g.account_headers.clone(), Json(g.account_body.clone()))
                 },
             ),
         )
@@ -299,6 +301,7 @@ fn billing_preset(origin: &str) -> Preset {
             checkout_topup_url: format!("{origin}/billing/v1/checkout/topup"),
             portal_url: format!("{origin}/billing/v1/portal"),
             product: "pilot".into(),
+            min_client_version_header: String::new(),
         }),
         team: None,
         chat_cache_key: false,
@@ -432,6 +435,98 @@ credential = "env:KEY"
         err_key.contains("only a preset that signs in through [oauth] exposes billing"),
         "{err_key}"
     );
+}
+
+#[tokio::test]
+async fn payment_status_survives_free_or_missing_effective_plan_and_optional_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let (origin, state) = spawn_mock_billing().await;
+    let presets = [billing_preset(&origin)];
+    let core = core_for_billing(root.path(), &presets[0], true);
+    let deadline = 1_900_000_000_000_i64;
+    for (field, value, status, expected) in [
+        (
+            "grace_until_ms",
+            json!(deadline),
+            "past_due",
+            Some(deadline),
+        ),
+        ("graceUntilMs", json!(deadline), "paused", Some(deadline)),
+        ("grace_until_ms", json!("bad"), "past_due", None),
+    ] {
+        {
+            let mut server = state.lock().unwrap();
+            server.account_body["subscription"] = json!({
+                "id": "sub123", "plan_id": "paid", "rail": "stripe", "status": status,
+                field: value,
+            });
+        }
+        let answer = read_all_in(&core, &presets).await;
+        let sub = &json!(answer.billing[0])["subscription"];
+        assert_eq!(sub["status"], status);
+        assert_eq!(sub["graceUntilMs"], json!(expected));
+        state.lock().unwrap().account_body["effective_plans"]["pilot"] = Value::Null;
+    }
+}
+
+#[tokio::test]
+async fn minimum_version_is_optional_advice_even_when_the_window_is_unavailable() {
+    #[derive(Default)]
+    struct Detached(Mutex<Vec<Value>>);
+    impl Events for Detached {
+        fn emit(&self, event: &str, payload: Value) -> Result<()> {
+            if event == crate::provider_billing::VERSION_EVENT {
+                self.0.lock().unwrap().push(payload);
+                anyhow::bail!("detached");
+            }
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (origin, state) = spawn_mock_billing().await;
+    let mut presets = [billing_preset(&origin)];
+    let mut core = core_for_billing(root.path(), &presets[0], true);
+    let events = Arc::new(Detached::default());
+    core.events = events.clone();
+    let header = "x-example-min-client-version";
+    state
+        .lock()
+        .unwrap()
+        .account_headers
+        .insert(header, "2.3.4".parse().unwrap());
+    let previous = read_all_in(&core, &presets).await;
+    assert_eq!(previous.billing.len(), 1);
+    assert!(events.0.lock().unwrap().is_empty());
+    presets[0]
+        .billing
+        .as_mut()
+        .unwrap()
+        .min_client_version_header = "X-Example-Min-Client-Version".into();
+    let normal = read_all_in(&core, &presets).await;
+    assert_eq!(normal.billing.len(), 1);
+    assert_eq!(*events.0.lock().unwrap(), [json!("2.3.4")]);
+    for malformed in ["not a version", "2.0.0, 3.0.0", ""] {
+        state
+            .lock()
+            .unwrap()
+            .account_headers
+            .insert(header, malformed.parse().unwrap());
+        assert_eq!(read_all_in(&core, &presets).await, normal);
+    }
+    assert_eq!(events.0.lock().unwrap().len(), 1);
+    state
+        .lock()
+        .unwrap()
+        .account_headers
+        .insert(header, "2.4.0".parse().unwrap());
+    state.lock().unwrap().account_status = StatusCode::SERVICE_UNAVAILABLE;
+    assert!(
+        read_all_in(&core, &presets)
+            .await
+            .transient
+            .contains_key("hosted")
+    );
+    assert_eq!(*events.0.lock().unwrap(), [json!("2.3.4"), json!("2.4.0")]);
 }
 
 #[tokio::test]

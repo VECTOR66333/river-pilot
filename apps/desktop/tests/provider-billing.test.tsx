@@ -146,6 +146,91 @@ describe('ProviderBilling', () => {
     expect(host.textContent).not.toContain('Credits');
   });
 
+  it.each(['past_due', 'paused', 'active'])(
+    'keeps payment recovery visible on a free fallback (%s)',
+    async (status) => {
+      const grace = Date.UTC(2032, 5, 4, 13, 0);
+      const subscription = {
+        status,
+        rail: 'stripe',
+        id: 'sub_private',
+        planId: 'plan_private',
+        planDisplayName: 'Private plan name',
+        currentPeriodEndMs: grace,
+        cancelAtPeriodEnd: false,
+        graceUntilMs: status === 'paused' ? null : grace,
+      };
+      backendMock.mockResolvedValue({
+        accounts: ['hosted'],
+        billing: [{ ...FREE_SNAPSHOT, subscription }],
+      });
+      function LoadedCard() {
+        const billing = useAccountBilling('hosted');
+        return billing ? <ProviderBillingCard billing={billing} /> : null;
+      }
+      await act(async () => root.render(<LoadedCard />));
+      const warning = host.querySelector('.billing-warning');
+      expect(warning?.textContent).toContain(status === 'paused' ? 'paused' : '2032');
+      expect(host.textContent).toContain('Starter Free');
+      expect(host.textContent).not.toMatch(/Renews|Manage billing|private|Private plan/);
+      const update = warning!.querySelector<HTMLButtonElement>('button.primary')!;
+      expect(update.textContent).toBe('Update payment method');
+      const url = 'https://billing.example.com/portal/private';
+      backendMock.mockResolvedValueOnce({ url });
+      await act(async () => update.click());
+      expect(backendMock).toHaveBeenLastCalledWith('provider_billing_portal', {
+        account: 'hosted',
+        signIn: 1,
+      });
+      expect(openWebUrlMock).toHaveBeenCalledWith(url);
+      expect(host.innerHTML).not.toContain('private');
+      openWebUrlMock.mockRejectedValueOnce(new Error('Could not open: ' + url));
+      await act(async () => update.click());
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      expect(host.innerHTML).not.toContain('private');
+      backendMock.mockRejectedValueOnce(new Error('sub_private: ' + url));
+      await act(async () => update.click());
+      expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      expect(host.innerHTML).not.toContain('private');
+    },
+  );
+
+  it.each([true, false])('points a frozen account to support (checkout %s)', (checkoutEnabled) => {
+    const billing = {
+      ...FREE_SNAPSHOT,
+      checkoutEnabled,
+      credits: { balanceMicroUsd: 0, overagePaused: true },
+      subscription: {
+        status: 'paused',
+        rail: 'stripe',
+        id: 'private',
+        planId: 'private',
+        cancelAtPeriodEnd: false,
+      },
+    };
+    render(<ProviderBillingCard billing={billing} />);
+    expect(host.querySelector('.billing-warning')?.textContent).toContain('Contact support');
+    expect(host.innerHTML).not.toMatch(/Update payment method|private/);
+    expect(host.textContent!.includes('Manage billing')).toBe(checkoutEnabled);
+  });
+
+  it('never advertises a renewal on a paused subscription or a portal the host lacks', () => {
+    const subscription = {
+      status: 'paused',
+      rail: 'stripe',
+      id: 'private',
+      planId: 'pilot_free',
+      currentPeriodEndMs: 1_900_000_000_000,
+      cancelAtPeriodEnd: false,
+      graceUntilMs: Number.MAX_VALUE,
+    };
+    render(
+      <ProviderBillingCard billing={{ ...FREE_SNAPSHOT, subscription, canOpenPortal: false }} />,
+    );
+    expect(host.textContent).toContain('Contact support');
+    expect(host.textContent).not.toMatch(/Renews|Update payment method|Invalid Date/);
+  });
+
   it('launches Upgrade checkout, integer-cent top-up, and portal with bound signIn', async () => {
     backendMock.mockImplementation((method: string) => {
       if (method === 'provider_billing_checkout_subscription') {
@@ -207,6 +292,22 @@ describe('ProviderBilling', () => {
       signIn: 1,
     });
     expect(openWebUrlMock).toHaveBeenCalledWith('https://billing.example.com/portal/1');
+  });
+
+  it('keeps the same checkout available when the browser cannot open it', async () => {
+    const url = 'https://checkout.example.com/sub/1';
+    backendMock.mockResolvedValue({ url });
+    openWebUrlMock.mockRejectedValueOnce(new Error('open failed'));
+    render(<ProviderBillingCard billing={UPGRADEABLE_SNAPSHOT} />);
+    const upgrade = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Upgrade')!;
+    await act(async () => upgrade.click());
+    const retry = host.querySelector<HTMLAnchorElement>('a')!;
+    expect(retry.href).toBe(url);
+    expect(host.textContent).toContain('Could not open');
+    await act(async () => retry.click());
+    expect(backendMock).toHaveBeenCalledTimes(1);
+    expect(openWebUrlMock).toHaveBeenCalledTimes(2);
+    expect(openWebUrlMock).toHaveBeenLastCalledWith(url);
   });
 
   it('rejects unsafe redirect URLs without opening the browser', async () => {

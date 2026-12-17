@@ -1273,7 +1273,10 @@ async fn execute_inner(
                 if online {
                     let _ = crate::replica::complete_before_read(core, &target).await;
                 }
-                let synced = peer.as_ref().is_some_and(|peer| online && peer.synced());
+                // This store holds no transcript of a thread read through, so its reply is stale.
+                let synced = peer.as_ref().is_some_and(|peer| {
+                    online && peer.synced() && !crate::peers::reads_through(core, peer)
+                });
                 let reconcile_core = core.clone();
                 tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&reconcile_core)?;

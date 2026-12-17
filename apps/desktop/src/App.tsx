@@ -368,9 +368,10 @@ import { Welcome, type WelcomeState } from './Welcome';
 import { PrivacyPrompt, promptUpdates } from './PrivacySettings';
 import { usePresets } from './ProviderSettings';
 import { useModelAvailability } from './model-availability';
-import { ensureModelCatalog, HOST_MODELS } from './model-catalog';
+import { ensureModelCatalog, HOST_MODELS, loadedModels } from './model-catalog';
 import { needsSetup, ProviderSetup, SetupPrompt } from './SetupPrompt';
 import { UpdateDialog, useUpdates } from './UpdateControls';
+import { UpdateSuggestion } from './UpdateSuggestion';
 import { DebugPanel } from './DebugPanel';
 import { showInlineTabStatus, suggestMyNextMessage } from './draftSuggestion';
 import { showToast, Toast } from './Toast';
@@ -389,7 +390,7 @@ import { RenameDialog } from './RenameDialog';
 import { WarpDialog, type WarpDialogTarget } from './WarpDialog';
 import { workRange } from './workLog';
 import { threadStyleProperties, warpStyleProperties } from './warpStyle';
-import { modelWindow, Palette, windowChoices } from './Palette';
+import { modelWindow, Palette, windowChoices, windowProviders } from './Palette';
 import { CommandPalette } from './CommandPalette';
 import { modelEffort, modelEfforts, threadContextWindow } from './models';
 import { ContextMenu } from './ContextMenu';
@@ -1205,9 +1206,16 @@ export function App() {
   const [setupFlow, setSetupFlow] = useState(false);
   // Settings takes over from the prompt, whatever is set up there.
   if (settings && setupFlow) setSetupFlow(false);
+  const sharedClient = Boolean(attach.clientOnly || updates.status?.clientOnly);
   const providerSetup = useMemo(
-    () => ({ needed: setupNeeded, open: () => setSetupAway(false) }),
-    [setupNeeded],
+    () => ({
+      needed: setupNeeded,
+      open: () => setSetupAway(false),
+      openBilling: sharedClient
+        ? undefined
+        : (providerId: string) => setSettings({ page: 'endpoints', providerId }),
+    }),
+    [setupNeeded, sharedClient],
   );
   const setUpWelcome = useCallback(async (patch: Record<string, unknown>) => {
     await act({ action: 'set_config', patch });
@@ -4159,6 +4167,8 @@ export function App() {
           const initialWindow = threadContextWindow(local);
           // The efforts a model takes on the host that runs the thread.
           const host = fileHost(local);
+          // Whether this window's daemon can list that host's models.
+          const canListHost = !host || daemonCapabilities.includes(HOST_MODELS);
           // Accumulate successive cycle shortcuts while a catalog load for this
           // thread is already in flight so every press applies in order.
           const existing = pendingCycle.current;
@@ -4187,12 +4197,19 @@ export function App() {
             let model = target.model || currentConfig.defaultModel;
             let effort = target.effort || currentConfig.defaultEffort;
             let contextWindow = threadContextWindow(target);
+            // The windows a model offers on that host, by its providers, as
+            // `useLoadedModels` reads them.
+            const providers = windowProviders(
+              currentConfig,
+              host,
+              canListHost ? loadedModels(currentConfig, host) : undefined,
+            );
             // What the thread runs with now, as each choice takes effect.
             const effective = (model: string, effort: string, contextWindow: number | null) =>
               [
                 model,
                 modelEffort(model, effort, host),
-                contextWindow ?? modelWindow(currentConfig, model),
+                contextWindow ?? modelWindow(currentConfig, model, providers),
               ].join('\u0000');
             const before = effective(model, effort, contextWindow);
             for (const step of actions) {
@@ -4203,7 +4220,7 @@ export function App() {
                 effort = modelEffort(model, effort, host);
                 if (
                   contextWindow !== null &&
-                  !windowChoices(currentConfig, model).includes(contextWindow)
+                  !windowChoices(currentConfig, model, providers).includes(contextWindow)
                 )
                   contextWindow = null;
               } else if (step === 'cycle_effort') {
@@ -4212,8 +4229,8 @@ export function App() {
                 effort =
                   efforts[(efforts.indexOf(modelEffort(model, effort, host)) + 1) % efforts.length];
               } else {
-                const windows = windowChoices(currentConfig, model);
-                const defaultWindow = modelWindow(currentConfig, model);
+                const windows = windowChoices(currentConfig, model, providers);
+                const defaultWindow = modelWindow(currentConfig, model, providers);
                 const next =
                   windows[(windows.indexOf(contextWindow ?? defaultWindow) + 1) % windows.length];
                 contextWindow = next === defaultWindow ? null : next;
@@ -4226,7 +4243,6 @@ export function App() {
           };
           // Ensure listed effort metadata is loaded before cycling efforts or
           // switching to a favorite model on a cold launch without the picker.
-          const canListHost = !host || daemonCapabilities.includes(HOST_MODELS);
           const loading =
             action !== 'cycle_context' && canListHost
               ? ensureModelCatalog(config, host)
@@ -5322,7 +5338,13 @@ export function App() {
         <PaneIcon side={side} />
       </button>
     );
-  const sharedClient = Boolean(attach.clientOnly || updates.status?.clientOnly);
+  const canUpdate =
+    !!updates.status &&
+    !updates.status.development &&
+    !updates.status.renamedInstance &&
+    !updates.status.packageManager &&
+    !updates.status.clientOnly;
+  const checkUpdate = canUpdate ? () => void updates.check() : undefined;
   const content = (
     <div
       className="app"
@@ -5709,21 +5731,14 @@ export function App() {
         {...fileDropZone}
       >
         {forking && <div role="status">Forking thread…</div>}
+        <UpdateSuggestion checkUpdate={checkUpdate} />
         <NoticeCards
           notices={[...notices, ...appNotices, ...shortcutNotices]}
           fail={fail}
           settingUp={settingUp}
           config={config}
           openProviders={() => setSettings('endpoints')}
-          checkUpdate={
-            updates.status &&
-            !updates.status.development &&
-            !updates.status.renamedInstance &&
-            !updates.status.packageManager &&
-            !updates.status.clientOnly
-              ? () => void updates.check()
-              : undefined
-          }
+          checkUpdate={checkUpdate}
           dismissApp={(id) =>
             id === appNotice(SHORTCUTS_NOT_APPLIED).id
               ? setKeyErrorsDismissed(keyErrors)
@@ -5979,14 +5994,7 @@ export function App() {
       )}
       <PrivacyPrompt
         known={updates.status !== null || !!updates.error}
-        updates={promptUpdates(
-          !!updates.status &&
-            !updates.status.development &&
-            !updates.status.renamedInstance &&
-            !updates.status.packageManager &&
-            !updates.status.clientOnly,
-          config.updates,
-        )}
+        updates={promptUpdates(canUpdate, config.updates)}
         answer={answerPrivacy}
       />
       <Toast />

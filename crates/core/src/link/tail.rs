@@ -57,6 +57,7 @@ const PASSED: &[&str] = &[
     "river-pilot-phones",
     "river-pilot-error",
     "river-pilot-notices",
+    crate::provider_billing::VERSION_EVENT,
     "river-pilot-chatgpt",
     "river-pilot-sign-in",
     crate::linked_sign_in::EVENT,
@@ -78,6 +79,7 @@ const LATEST: &[&str] = &[
     "river-pilot-hosts",
     "river-pilot-needs-human",
     "river-pilot-notices",
+    crate::provider_billing::VERSION_EVENT,
     "river-pilot-repo-urls",
     "river-pilot-config",
     "river-pilot-extension-metadata",
@@ -381,8 +383,10 @@ fn take(
     // and a host's phones status and Needs-you notices are its own, never a peer's.
     if !PASSED.contains(&event.as_str())
         || (event == crate::repo_urls::EVENT && frame.from.is_none())
-        || (matches!(event.as_str(), "river-pilot-phones" | "river-pilot-notices")
-            && frame.from.is_some())
+        || (matches!(
+            event.as_str(),
+            "river-pilot-phones" | "river-pilot-notices" | crate::provider_billing::VERSION_EVENT
+        ) && frame.from.is_some())
     {
         return;
     }

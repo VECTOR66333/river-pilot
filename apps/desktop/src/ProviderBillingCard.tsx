@@ -10,6 +10,7 @@ import {
   formatPlanPrice,
   formatSubscriptionSubtitle,
   openProviderBillingPortal,
+  paymentWarning,
   refreshProviderBilling,
 } from './providerBilling';
 import { formatMicroUsd, isSafeHttpsUrl, topupPresetsUsd } from './providerWallets';
@@ -40,7 +41,10 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
 
   const upgrades = useMemo(() => eligibleUpgradePlans(billing), [billing]);
   const switches = useMemo(() => eligibleSwitchPlans(billing), [billing]);
-  const showPortal = canManageBillingPortal(billing);
+  const warning = paymentWarning(billing);
+  // Updating an existing payment method doesn't require new checkouts.
+  const updatePayment = warning?.update;
+  const showPortal = !updatePayment && canManageBillingPortal(billing);
   const showTopupAction =
     billing.checkoutEnabled && billing.canCheckoutTopup && billing.paygEligible;
   const presets = useMemo(() => topupPresetsUsd(billing.minTopupUsd), [billing.minTopupUsd]);
@@ -85,15 +89,24 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
     setError('');
     setNotice('');
     setNoticeUrl(null);
+    let fallback: string | undefined;
     try {
       const view = await call();
       if (!sameId(account, signIn)) return;
       if (!isSafeHttpsUrl(view.url)) throw new Error('Provider returned an invalid billing URL.');
-      setNoticeUrl(view.url);
-      setNotice(okText);
+      // Preserve the existing checkout if the browser doesn't start. Never
+      // render the payment update URL or an opener error that may contain it.
+      if (key !== 'payment') {
+        fallback = view.url;
+        setNoticeUrl(fallback);
+      }
       await openWebUrl(view.url);
+      if (sameId(account, signIn)) setNotice(okText);
     } catch (err) {
-      if (sameId(account, signIn)) setError(err instanceof Error ? err.message : String(err));
+      if (!sameId(account, signIn)) return;
+      if (fallback) setNotice('Could not open your browser automatically. Use this link instead.');
+      else if (key === 'payment') setError('Could not open billing. Refresh and try again.');
+      else setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (sameId(account, signIn)) setBusy(null);
     }
@@ -113,8 +126,31 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
     setCustomUsd('');
   };
 
+  const portalButton = (
+    <button
+      type="button"
+      className={updatePayment ? 'primary' : undefined}
+      disabled={busy !== null}
+      onClick={() =>
+        void runRedirect(
+          updatePayment ? 'payment' : 'portal',
+          () => openProviderBillingPortal(billing.account, billing.signIn),
+          'Opened billing in your browser. Refresh after you finish.',
+        )
+      }
+    >
+      {busy === 'portal' || busy === 'payment'
+        ? 'Opening…'
+        : updatePayment
+          ? 'Update payment method'
+          : 'Manage billing…'}
+    </button>
+  );
   const matchingSub =
-    billing.subscription && billing.plan && billing.subscription.planId === billing.plan.planId
+    !warning &&
+    billing.subscription &&
+    billing.plan &&
+    billing.subscription.planId === billing.plan.planId
       ? billing.subscription
       : null;
 
@@ -139,6 +175,13 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
           {refreshing ? 'Refreshing…' : 'Refresh'}
         </button>
       </div>
+
+      {warning && (
+        <div className="billing-warning" role="status">
+          <span>{warning.text}</span>
+          {updatePayment && portalButton}
+        </div>
+      )}
 
       {billing.plan && (
         <div className="billing-row">
@@ -281,21 +324,7 @@ export function ProviderBillingCard({ billing }: { billing: ProviderBillingSnaps
               {showTopup ? 'Hide top-up' : 'Add credits…'}
             </button>
           )}
-          {showPortal && (
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() =>
-                void runRedirect(
-                  'portal',
-                  () => openProviderBillingPortal(billing.account, billing.signIn),
-                  'Opened billing portal in your browser.',
-                )
-              }
-            >
-              {busy === 'portal' ? 'Opening…' : 'Manage billing…'}
-            </button>
-          )}
+          {showPortal && portalButton}
         </div>
       )}
 

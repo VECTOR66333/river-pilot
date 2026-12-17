@@ -4,6 +4,7 @@ import javax.inject.Inject
 import javax.xml.parsers.DocumentBuilderFactory
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.result.ResolvedArtifactResult
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.maven.MavenModule
 import org.gradle.maven.MavenPomArtifact
 import org.gradle.process.ExecOperations
@@ -132,10 +133,23 @@ dependencies {
 }
 
 val coverageEnabled = providers.gradleProperty("coverage").isPresent
+val isCi = providers.environmentVariable("CI").isPresent
 
 tasks.withType<Test>().configureEach {
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    // Robolectric + Compose UI tests load Android SDK resources; Gradle's 512m default worker heap
+    // risks GC thrashing under parallel forks.
+    maxHeapSize = "2g"
     timeout.set(Duration.ofMinutes(10))
+    testLogging {
+        if (isCi) {
+            events("started", "failed", "skipped")
+        } else {
+            events("failed", "skipped")
+        }
+        exceptionFormat = TestExceptionFormat.FULL
+        showStackTraces = true
+    }
     extensions.configure<JacocoTaskExtension> {
         isEnabled = coverageEnabled
         isIncludeNoLocationClasses = true

@@ -147,6 +147,14 @@ export function useLoadedModels(config: Config, host?: string): ModelList | unde
   return asks ? loaded : undefined;
 }
 
+/**
+ * The model list last loaded for `config` and `host`, as `useLoadedModels`
+ * reads it, for code outside React; never asks the host for one.
+ */
+export function loadedModels(config: Config, host?: string): ModelList | undefined {
+  return catalogs.get(catalogKey(config, host))?.snapshot().list;
+}
+
 /** Each linked host's catalog's key: its id, apart from any provider list. */
 const hostKey = (host: string) => `host:${host}`;
 

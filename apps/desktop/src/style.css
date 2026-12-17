@@ -6861,6 +6861,14 @@ body,
   display: grid;
   gap: 10px;
 }
+.billing-warning {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warn, #d97706) 12%, transparent);
+}
 .billing-row {
   display: flex;
   align-items: center;

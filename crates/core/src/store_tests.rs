@@ -6418,6 +6418,28 @@ fn queue_restart_preserves_payload_and_pauses_unaccepted_delivery() -> Result<()
 }
 
 #[test]
+fn burst_discard_clears_completed_and_open_reasoning_but_not_running_tools() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    store.event(&json!({"threadId":id,"kind":"status","status":"running"}))?;
+    store.event(&json!({"threadId":id,"kind":"item","item":{"threadId":id,"id":"tool","kind":"tool","state":"running","text":"work"}}))?;
+    let discarded: Vec<_> = (0..256).map(|i| format!("r{i}")).collect();
+    for (i, item) in discarded.iter().enumerate() {
+        let state = if i == 255 { "running" } else { "complete" };
+        store.event(&json!({"threadId":id,"kind":"item","item":{"threadId":id,"id":item,"kind":"reasoning","state":state,"text":""}}))?;
+    }
+    store.event(&json!({"threadId":id,"kind":"retry","retry":null,"discarded":discarded}))?;
+    let snapshot = store.snapshot()?;
+    let items = snapshot["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "tool");
+    assert_eq!(items[0]["state"], "running");
+    assert!(store.thread(&id)?.retry.is_none());
+    Ok(())
+}
+
+#[test]
 fn retry_discards_only_attempt_items_and_persists_until_cleared() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;

@@ -1,5 +1,6 @@
 import java.time.Duration
 import javax.inject.Inject
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.process.ExecOperations
 import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
 import org.gradle.testing.jacoco.tasks.JacocoReport
@@ -189,6 +190,7 @@ dependencies {
 }
 
 val coverageEnabled = providers.gradleProperty("coverage").isPresent
+val isCi = providers.environmentVariable("CI").isPresent
 
 tasks.test {
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
@@ -197,8 +199,13 @@ tasks.test {
         isEnabled = coverageEnabled
     }
     testLogging {
-        events("failed")
-        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        if (isCi) {
+            events("started", "failed", "skipped")
+        } else {
+            events("failed", "skipped")
+        }
+        exceptionFormat = TestExceptionFormat.FULL
+        showStackTraces = true
     }
     // The JSON the Rust side writes for the iOS app, which both phone clients decode, and the
     // replies of `turns`, `items` and `body` it writes for its sync client. Named relative to the

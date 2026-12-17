@@ -14,7 +14,11 @@ import type { Config, ProviderPreset } from './types';
  * Whether River Pilot has no model it can use, so the setup prompt is called for,
  * and a way to show it again after it was put away: a send's error names it.
  */
-export const ProviderSetup = createContext<{ needed: boolean; open(): void }>({
+export const ProviderSetup = createContext<{
+  needed: boolean;
+  open(): void;
+  openBilling?(providerId: string): void;
+}>({
   needed: false,
   open() {},
 });

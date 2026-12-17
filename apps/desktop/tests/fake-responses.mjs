@@ -18,9 +18,13 @@ function isUserPrompt(item) {
   return item.type === 'message' && item.role === 'user' && !LATE_RESULT.test(userText(item));
 }
 
+function promptText(item) {
+  return userText(item).replace(/^Human request [^\n]+\n\n/, '');
+}
+
 function lastUserText(input) {
   const item = input.findLast(isUserPrompt);
-  return item ? userText(item).replace(/^Human request [^\n]+\n\n/, '') : '';
+  return item ? promptText(item) : '';
 }
 
 function durableCopy(input, heading) {
@@ -149,6 +153,38 @@ const result = (note) =>
   `# Result\n\nAgent completed this thread. ${note}\n\n- Inspected the code\n- Verified the result`;
 
 const retryAttempts = new Map();
+const burstRequests = new Map();
+
+async function emptyReasoningBurst(res, scenario, input) {
+  const requests = burstRequests.get(scenario) ?? [];
+  requests.push(input.filter(isUserPrompt).map(promptText));
+  burstRequests.set(scenario, requests);
+  if (requests.length === 1) {
+    sse(res, [{ type: 'response.created', response: { id: `resp_${randomUUID()}` } }]);
+    for (let index = 0; index < 256; index++) {
+      const item = { type: 'reasoning', id: `rs_${randomUUID()}`, summary: [] };
+      sse(res, [{ type: 'response.output_item.added', output_index: index, item }]);
+      // Hold the 256th item open until the follow-up has joined this turn.
+      if (index === 255 && !(await waitForGate(`burst-${scenario}`, res))) return;
+      sse(res, [
+        {
+          type: 'response.output_item.done',
+          output_index: index,
+          item: { ...item, encrypted_content: 'opaque' },
+        },
+      ]);
+    }
+    // No terminal event or EOF: the client must close this stream itself.
+    await waitForGate(`burst-${scenario}-disconnect`, res);
+    return;
+  }
+  const events = textEvents('Recovered after empty reasoning.', 'final_answer');
+  sse(res, events.slice(0, 1));
+  if (scenario === 'stop' && !(await waitForGate('burst-stop-replacement', res))) return;
+  sse(res, [...events.slice(1), completed()]);
+  res.end();
+}
+
 // Requests the app sent to the stand-in for Serper, for tests/web-search.e2e.mjs.
 const serperRequests = [];
 // Tab suggestion requests, for tests/next-message.e2e.mjs, and the one
@@ -288,6 +324,11 @@ const server = createServer((req, res) => {
       res.writeHead(204);
       res.end();
       setTimeout(() => startOutage(seconds), 0);
+      return;
+    }
+    if (req.method === 'GET' && req.url.startsWith('/test/burst/')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(burstRequests.get(req.url.slice('/test/burst/'.length)) ?? []));
       return;
     }
     if (req.method === 'GET' && req.url === '/test/next-message') {
@@ -519,7 +560,10 @@ const server = createServer((req, res) => {
       return;
     }
     if (prompt === 'on-demand compaction history fixture') {
-      sse(res, [...textEvents('Saved compaction fixture context. '.repeat(600)), completed()]);
+      const history = Array.from({ length: 600 }, (_, i) => `Saved compaction entry ${i}.`).join(
+        '\n',
+      );
+      sse(res, [...textEvents(history), completed()]);
       res.end();
       return;
     }
@@ -550,6 +594,37 @@ const server = createServer((req, res) => {
       res.end();
       return;
     }
+    if (prompt === 'terminal-only loop fixture') {
+      const requests = burstRequests.get('terminal') ?? [];
+      requests.push(input.filter(isUserPrompt).map(promptText));
+      burstRequests.set('terminal', requests);
+      if (requests.length > 1) {
+        sse(res, [...textEvents('Unexpected continuation.'), completed()]);
+      } else {
+        const answer = textEvents('A repeated status paragraph. '.repeat(90)).at(-1).item;
+        const tool = callEvents('read_file', { path: 'README.md' }).at(-1).item;
+        sse(res, [
+          {
+            type: 'response.incomplete',
+            response: {
+              id: `resp_${randomUUID()}`,
+              incomplete_details: { reason: 'max_output_tokens' },
+              output: [answer, tool],
+            },
+          },
+        ]);
+      }
+      res.end();
+      return;
+    }
+    if (prompt === 'repeating response fixture') {
+      const events = textEvents('A repeated status paragraph. '.repeat(90), 'final_answer');
+      sse(res, events.slice(0, -1));
+      await waitForGate('repeating-disconnect', res);
+      return;
+    }
+    const burst = prompt.match(/^empty reasoning fixture (recover|stop)\b/);
+    if (burst) return emptyReasoningBurst(res, burst[1], input);
     if (prompt === 'retry interrupted stream fixture') {
       if (outputs.length) {
         sse(res, [...textEvents('Recovered after the interrupted stream.'), completed()]);

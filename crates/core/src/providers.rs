@@ -517,11 +517,12 @@ fn withdraw_status_notice_for_epoch(
 /// strictly AFTER the caller has captured `expected_epoch` so an old secret
 /// can never pair with a newer epoch.
 fn scoped_session(
-    state: &State,
+    core: &Core,
     provider: &Provider,
     scope_key: &str,
     expected_epoch: u64,
 ) -> Option<Arc<dyn SessionAuth>> {
+    let state = &core.state;
     let account_name = provider.account()?;
     let account = state.catalog.accounts.get(account_name)?;
     let label = account.label();
@@ -535,6 +536,8 @@ fn scoped_session(
         account
     };
     Some(Arc::new(EpochSession {
+        advice: crate::provider::preset(&provider.preset)
+            .and_then(|p| crate::provider_billing::VersionAdvice::for_preset(core, p)),
         inner,
         label,
         account_epochs: state.catalog.account_epochs.clone(),
@@ -548,6 +551,7 @@ fn scoped_session(
 /// switch, or API-key replacement stops retries immediately in memory without
 /// reading secrets under any lock.
 struct EpochSession {
+    advice: Option<crate::provider_billing::VersionAdvice>,
     inner: Arc<dyn SessionAuth>,
     label: String,
     account_epochs: Arc<Mutex<HashMap<String, AccountEpochEntry>>>,
@@ -556,6 +560,12 @@ struct EpochSession {
 }
 
 impl SessionAuth for EpochSession {
+    fn observe_response(&self, url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
+        if let Some(advice) = &self.advice {
+            advice.observe(url, headers);
+        }
+    }
+
     fn credentials<'a>(
         &'a self,
         rejected: Option<&'a str>,
@@ -2439,7 +2449,7 @@ impl RoutedClient {
                 });
             }
         }
-        let session = scoped_session(state, &route.provider, &scope_key, epoch);
+        let session = scoped_session(&self.core, &route.provider, &scope_key, epoch);
         let client = wire_client_with_policy(
             &route.provider,
             route.dialect.clone(),

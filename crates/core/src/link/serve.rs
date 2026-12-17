@@ -439,7 +439,8 @@ pub fn wanted(line: &str, audience: Audience) -> bool {
             || serde_json::from_str::<FromHead>(line).is_ok_and(|head| head.from.is_none())
     };
     let host_only = line.starts_with(r#"{"event":"river-pilot-phones""#)
-        || line.starts_with(r#"{"event":"river-pilot-notices""#);
+        || line.starts_with(r#"{"event":"river-pilot-notices""#)
+        || line.starts_with(r#"{"event":"river-pilot-min-client-version""#);
     if audience == Audience::App {
         // Every frame but the repository URLs `repo_urls::publish` sends peers,
         // and never a peer's phones status or Needs-you notices.
@@ -3026,6 +3027,7 @@ const WHOLE_STATE_EVENTS: &[&str] = &[
     "river-pilot-repo-urls",
     "river-pilot-phones",
     "river-pilot-notices",
+    crate::provider_billing::VERSION_EVENT,
 ];
 /// `river-pilot-event` kinds whose payload is the whole of a thread's state of
 /// that kind and does not overlap with fields carried by other coalescible

@@ -208,8 +208,17 @@ gh workflow run river-pilot-android.yml --ref main -f release=true
 It runs the tests, builds and signs the APK (verifying the signature with
 `apksigner` and failing closed if any signing secret is missing), and publishes
 it as the GitHub release `river-pilot-android/<version code>`. It then points
-`river-pilot-android/latest`, the page the install link opens, at that release.
-That page holds no APK of its own; it links to the numbered release's.
+`river-pilot-android/latest` at that release.
+
+When that run ends, the **River Pilot Android latest APK** workflow gives the
+`river-pilot-android/latest` page its own copy of the APK it names
+(`scripts/android-latest-apk.sh`), so the install link,
+`releases/download/river-pilot-android/latest/river-pilot-android.apk`, always
+downloads the current APK. It uploads the new copy beside the old one and
+renames it into place, so the link keeps working meanwhile. It runs `main`'s
+script after every Android run, a `release-*` tag's on an older commit
+included, and can be dispatched by hand; `SHA256SUMS` and the notes stay on
+the numbered release.
 
 The version code is the workflow's run number, so each release installs over the
 one before. It is also the version the app shows in **Settings → Advanced → Build** and
@@ -278,7 +287,7 @@ defining exactly one `JNI_OnLoad` (`scripts/check-native-libs.py`), and that R8,
 which minifies it, kept the names River Pilot's native library and JNA reach at run
 time and removed none of the binding's or JNA's members (`scripts/check-r8-keeps.py`,
 against R8's `mapping.txt` and `usage.txt`), and tests
-`scripts/android-publish.sh`, `scripts/check-notices.sh`,
+`scripts/android-publish.sh`, `scripts/android-latest-apk.sh`, `scripts/check-notices.sh`,
 `scripts/check-native-libs.py` and `scripts/check-r8-keeps.py`. The tests need
 no device or emulator. `android-test.sh checks` runs only the tests and lint,
 which compile the debug variant without packaging it, and `android-test.sh apks`

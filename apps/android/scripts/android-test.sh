@@ -43,7 +43,10 @@ direct() (
 )
 
 checks() {
-    ./gradlew --console=plain :kit:test :app:testDebugUnitTest :app:lintDebug
+    # Run unit tests and Android lint in separate Gradle invocations so Robolectric test workers
+    # and Kotlin UAST lint analysis do not contend for CPU/memory under org.gradle.parallel=true.
+    ./gradlew --console=plain :kit:test :app:testDebugUnitTest
+    ./gradlew --console=plain :app:lintDebug
     python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 }
 

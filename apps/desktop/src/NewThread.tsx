@@ -9,7 +9,8 @@ import {
 import { defaultHost, hostChoices, hostIdOf, hostOffline, useHosts } from './hosts';
 import { onBackdropClick, useEscape } from './hooks';
 import { ImportSessions } from './ImportSessions';
-import { windowChoices, windowLabel } from './Palette';
+import { useLoadedModels } from './model-catalog';
+import { windowChoices, windowLabel, windowProviders } from './Palette';
 import { defaultThreadModel } from './threadTree';
 
 /**
@@ -92,19 +93,25 @@ export function NewThread({
   // starts here whatever the default host is.
   const [host, setHost] = useState(() => initialHost ?? (launched ? '' : defaultHost(hosts)));
   const remote = host !== '';
-  const effectiveModel = defaultThreadModel(
-    { model, effort },
-    remote ? hostIdOf(host, hosts) : undefined,
-  );
+  const hostId = remote ? hostIdOf(host, hosts) : undefined;
+  const effectiveModel = defaultThreadModel({ model, effort }, hostId);
   const launchedHere = remote ? undefined : launched;
   const attachedHost = remote ? host : '';
   const [chosenWindow, setChosenWindow] = useState<number | null>(null);
-  const [windowModel, setWindowModel] = useState(model);
-  const windows = windowChoices(config, model);
+  // The tiers the chosen host offers, read by its providers.
+  const windows = windowChoices(
+    config,
+    model,
+    windowProviders(config, hostId, useLoadedModels(config, hostId)),
+  );
+  // Only a tier past the default is a choice: the default is none.
   const contextWindow =
-    chosenWindow !== null && windows.includes(chosenWindow) ? chosenWindow : null;
-  if (windowModel !== model) {
-    setWindowModel(model);
+    chosenWindow !== null && windows.indexOf(chosenWindow) > 0 ? chosenWindow : null;
+  // The tiers changed, with the model, the host or its list: a choice they
+  // no longer offer is dropped, and does not return with them.
+  const [shownWindows, setShownWindows] = useState(windows.join());
+  if (shownWindows !== windows.join()) {
+    setShownWindows(windows.join());
     setChosenWindow(contextWindow);
   }
   const [id] = useState(() => crypto.randomUUID());

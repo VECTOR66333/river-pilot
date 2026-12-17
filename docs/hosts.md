@@ -45,9 +45,13 @@ Each link is an `ssh -T vm-ada` running that host's `river-pilot-daemon link`
 the window, so it is up whether or not the app is. Links are
 symmetric: both daemons call each other, each keeps a replica of the
 other's threads in its own store, and each catches up when the link
-returns. A thread on a peer is read from the replica, its sends and edits
-are forwarded to the owner, and the owner's events stream back into the
-replica and on to the window. A Chief of Staff on a server can spawn,
+returns. The daemon that dialed the link keeps each thread's row, its
+queue and the items that ask or alert you, and reads the transcript from
+the owner a page at a time; the owner's events stream back to the window.
+Sends and edits are forwarded to the owner. `RIVER_PILOT_LEGACY_REPLICA_FETCH=1`
+in a daemon's environment makes it copy transcripts into its own store
+instead, as a daemon the peer dialed, a shared daemon's link and a peer
+from before log tailing still do. A Chief of Staff on a server can spawn,
 message, watch, and wait on threads on the laptop the same way, through
 the `host` argument of `warp spawn` and plain thread ids, and answer their
 questions with `answer_question`: the owner records the answer as that
@@ -301,8 +305,10 @@ providers are in its own `config.toml`.
 
 When a host goes offline only its threads are affected: a line above the
 thread list says `vm-ada offline since 23:14 · retrying`, its rows dim,
-its transcripts stay readable from the replica, and the chip shows the
-outage for a thread there. Everything else keeps working. When the host
+and the chip shows the outage for a thread there. A transcript the window
+already holds stays readable. A thread opened for the first time shows the
+newest turns this machine caches of each listed thread, under a notice that
+its messages could not be loaded; the rest loads when the host answers. Everything else keeps working. When the host
 answers again the daemon re-syncs it and the line goes away.
 
 ## Stopping a daemon
@@ -316,8 +322,8 @@ when it starts again.
 ## Threads on other hosts
 
 A thread is an append-only log with one writer: the agent loop on the host
-that owns it. Every linked host holds a replica it never writes except from
-the owner's events, so a thread shows on every machine. To continue a thread
+that owns it. Every linked host holds a replica of its row that it never
+writes except from the owner's events, so a thread shows on every machine. To continue a thread
 on another machine, fork it there: **Fork thread…** in the thread menu, or the
 fork icon beside a message, then pick the host. The fork carries the
 transcript, scratchpad and saved instructions, and the source is untouched.

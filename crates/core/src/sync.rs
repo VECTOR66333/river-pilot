@@ -752,7 +752,7 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
                     }
                 }
             } else {
-                let (reqs, _) = request_entries(store)?;
+                let reqs = request_entries(store)?.entries;
                 let warps = warp_entries(store)?;
                 let needs = need_entries(store)?;
                 let tail = entries_bytes(&reqs) + entries_bytes(&warps) + entries_bytes(&needs);
@@ -1323,7 +1323,6 @@ struct PlannedThread {
     id: String,
     entry: Value,
     projected: usize,
-    requests: bool,
     new_queues: Vec<String>,
     new_inboxes: Vec<String>,
     new_named: Vec<(String, Value)>,
@@ -1336,6 +1335,13 @@ struct PlannedTouch {
     new_queues: Vec<String>,
     new_inboxes: Vec<String>,
     new_named: Vec<(String, Value)>,
+}
+
+struct RequestCache {
+    entries: Vec<Value>,
+    bytes: usize,
+    callees: Vec<String>,
+    callers_by_callee: HashMap<String, Vec<String>>,
 }
 
 /// Tracks the exact serialized byte size of an incremental `sync::replica`
@@ -1355,7 +1361,7 @@ struct ReplicaBudget<'a> {
     warps: bool,
     queue_cache: HashMap<String, Vec<Value>>,
     inbox_cache: HashMap<String, Option<Value>>,
-    request_cache: Option<(Vec<Value>, Vec<String>)>,
+    request_cache: Option<RequestCache>,
     warp_cache: Option<Vec<Value>>,
     need_entries: Vec<Value>,
 }
@@ -1414,12 +1420,11 @@ impl<'a> ReplicaBudget<'a> {
         Ok(self.inbox_cache[id].as_ref().map_or(0, entry_bytes))
     }
 
-    fn load_requests(&mut self) -> Result<(usize, Vec<String>)> {
+    fn ensure_request_cache(&mut self) -> Result<&RequestCache> {
         if self.request_cache.is_none() {
             self.request_cache = Some(request_entries(self.store)?);
         }
-        let (entries, thread_ids) = self.request_cache.as_ref().unwrap();
-        Ok((entries_bytes(entries), thread_ids.clone()))
+        Ok(self.request_cache.as_ref().unwrap())
     }
 
     fn load_warps(&mut self) -> Result<usize> {
@@ -1514,7 +1519,6 @@ impl<'a> ReplicaBudget<'a> {
         let mut new_inboxes = Vec::new();
         let mut new_named = Vec::new();
         let mut seen_named = HashSet::new();
-        let mut requests = false;
         if view.is_some() {
             let mut seen_q = HashSet::new();
             let waiting = self.waiting_for(id)?;
@@ -1530,21 +1534,11 @@ impl<'a> ReplicaBudget<'a> {
                 projected += self.inbox_bytes(id)?;
                 new_inboxes.push(id.to_owned());
             }
-            if !self.requests {
-                requests = true;
-                let (req_bytes, req_threads) = self.load_requests()?;
-                projected += req_bytes;
-                for tid in req_threads {
-                    projected +=
-                        self.plan_named(&tid, Some(id), &mut seen_named, &mut new_named)?;
-                }
-            }
         }
         Ok(PlannedThread {
             id: id.to_owned(),
             entry,
             projected,
-            requests,
             new_queues,
             new_inboxes,
             new_named,
@@ -1555,9 +1549,6 @@ impl<'a> ReplicaBudget<'a> {
         self.named_threads.remove(&plan.id);
         self.added.insert(plan.id);
         self.thread_entries.push(plan.entry);
-        if plan.requests {
-            self.requests = true;
-        }
         for qid in plan.new_queues {
             self.queues.insert(qid);
         }
@@ -1579,12 +1570,56 @@ impl<'a> ReplicaBudget<'a> {
         let mut new_named = Vec::new();
         let mut seen_named = HashSet::new();
         match (tbl, thread) {
-            ("requests", _) if !self.requests => {
+            // Full sync (`include_requests`, `thread == None`) sends all
+            // outstanding requests along with every named callee and owned
+            // caller thread so a hub catching up from a reconnect (including a
+            // `shared = true` hub that validates caller ownership) receives
+            // them whole.
+            ("requests", None) if !self.requests => {
                 requests = true;
-                let (req_bytes, req_threads) = self.load_requests()?;
+                let (req_bytes, callees, callers_by_callee) = {
+                    let cache = self.ensure_request_cache()?;
+                    (
+                        cache.bytes,
+                        cache.callees.clone(),
+                        cache.callers_by_callee.clone(),
+                    )
+                };
                 projected += req_bytes;
-                for tid in req_threads {
+                for tid in callees {
                     projected += self.plan_named(&tid, None, &mut seen_named, &mut new_named)?;
+                    if let Some(callers) = callers_by_callee.get(&tid) {
+                        for cid in callers {
+                            projected +=
+                                self.plan_named(cid, None, &mut seen_named, &mut new_named)?;
+                        }
+                    }
+                }
+            }
+            // Incremental `requests` touches already know the changed callee
+            // `tid`; send the request entries plus only `tid` and any owned
+            // caller threads of its open requests instead of re-embedding every
+            // unrelated thread with an open request (which otherwise blows past
+            // `TAIL_PAGE` and collapses incremental sync to 1 thread per RPC).
+            ("requests", Some(tid)) => {
+                let (req_bytes, callers) = {
+                    let cache = self.ensure_request_cache()?;
+                    (
+                        cache.bytes,
+                        cache
+                            .callers_by_callee
+                            .get(tid)
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                };
+                if !self.requests {
+                    requests = true;
+                    projected += req_bytes;
+                }
+                projected += self.plan_named(tid, None, &mut seen_named, &mut new_named)?;
+                for cid in callers {
+                    projected += self.plan_named(&cid, None, &mut seen_named, &mut new_named)?;
                 }
             }
             ("warps", _) if !self.warps => {
@@ -1649,9 +1684,9 @@ impl<'a> ReplicaBudget<'a> {
             }
         }
         if self.requests
-            && let Some((reqs, _)) = self.request_cache.take()
+            && let Some(cache) = self.request_cache.take()
         {
-            entries.extend(reqs);
+            entries.extend(cache.entries);
         }
         if self.warps
             && let Some(warps) = self.warp_cache.take()
@@ -1775,7 +1810,7 @@ fn inbox_entry(store: &crate::store::Store, id: &str, empty: bool) -> Result<Opt
     }
 }
 
-fn request_entries(store: &crate::store::Store) -> Result<(Vec<Value>, Vec<String>)> {
+fn request_entries(store: &crate::store::Store) -> Result<RequestCache> {
     let flags = |id: &Value| -> Result<BTreeSet<String>> {
         Ok(match id.as_str() {
             Some(id) => store
@@ -1786,11 +1821,23 @@ fn request_entries(store: &crate::store::Store) -> Result<(Vec<Value>, Vec<Strin
         })
     };
     let mut entries = Vec::new();
-    let mut threads = Vec::new();
+    let mut callees = Vec::new();
+    let mut seen_callees = HashSet::new();
+    let mut callers_by_callee: HashMap<String, Vec<String>> = HashMap::new();
     for mut request in store.outstanding_requests()? {
         let key = request["id"].as_str().unwrap_or_default().to_owned();
-        if let Some(tid) = request["threadId"].as_str() {
-            threads.push(tid.to_owned());
+        if let Some(tid) = request["threadId"].as_str()
+            && owned_thread(store, tid)?.is_some()
+        {
+            if seen_callees.insert(tid.to_owned()) {
+                callees.push(tid.to_owned());
+            }
+            if let Some(cid) = request["callerId"].as_str() {
+                let callers = callers_by_callee.entry(tid.to_owned()).or_default();
+                if !callers.iter().any(|existing| existing == cid) {
+                    callers.push(cid.to_owned());
+                }
+            }
         }
         let callee = request["threadId"].clone();
         // The pull filter withholds a row by its `flags`: either end's.
@@ -1799,7 +1846,13 @@ fn request_entries(store: &crate::store::Store) -> Result<(Vec<Value>, Vec<Strin
         request["flags"] = json!(both);
         entries.push(json!({"tbl": "request", "key": key, "thread": callee, "row": request}));
     }
-    Ok((entries, threads))
+    let bytes = entries_bytes(&entries);
+    Ok(RequestCache {
+        entries,
+        bytes,
+        callees,
+        callers_by_callee,
+    })
 }
 
 fn warp_entries(store: &crate::store::Store) -> Result<Vec<Value>> {
@@ -1910,7 +1963,7 @@ fn boot_tail_entries(store: &crate::store::Store) -> Result<Vec<(String, Value)>
     let mut dups: HashMap<(u8, String), usize> = HashMap::new();
     let tail_key = &store.boot_tail_key;
 
-    let (mut reqs, _) = request_entries(store)?;
+    let mut reqs = request_entries(store)?.entries;
     reqs.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
     for entry in reqs {
         let key = entry["key"].as_str().unwrap_or_default().to_owned();

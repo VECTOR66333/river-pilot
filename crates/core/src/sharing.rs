@@ -203,6 +203,7 @@ fn newer(held: &Offer, incoming: &Offer) -> bool {
 /// A configured account whose preset offers data sharing: where its service
 /// keeps it, and the provider whose session asks.
 struct Configured<'a> {
+    preset: &'a Preset,
     account: &'a str,
     name: &'a str,
     url: &'a str,
@@ -225,13 +226,23 @@ struct Source<'a> {
 /// epoch is the one it was made for, so nothing asked for one person goes
 /// with another's token.
 pub(crate) struct Bound {
+    advice: Option<crate::provider_billing::VersionAdvice>,
     session: crate::oauth::Session,
     epoch: u64,
 }
 
 impl Bound {
     pub(crate) fn new(session: crate::oauth::Session, epoch: u64) -> Self {
-        Self { session, epoch }
+        Self {
+            session,
+            epoch,
+            advice: None,
+        }
+    }
+
+    pub(crate) fn with_advice(mut self, core: &Core, preset: &Preset) -> Self {
+        self.advice = crate::provider_billing::VersionAdvice::for_preset(core, preset);
+        self
     }
 
     fn current(&self) -> Result<()> {
@@ -245,6 +256,12 @@ impl Bound {
 }
 
 impl SessionAuth for Bound {
+    fn observe_response(&self, url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
+        if let Some(advice) = &self.advice {
+            advice.observe(url, headers);
+        }
+    }
+
     fn credentials<'a>(
         &'a self,
         rejected: Option<&'a str>,
@@ -422,6 +439,7 @@ fn configured<'a>(providers: &'a [Provider], presets: &'a [Preset]) -> Vec<Confi
                     .map_or(provider.display_name(), |lead| lead.display_name()),
                 url: &sharing.url,
                 provider,
+                preset,
             })
         })
         .collect()
@@ -443,7 +461,9 @@ fn sources<'a>(core: &Core, configured: Vec<Configured<'a>>) -> Vec<Source<'a>> 
                 name: configured.name,
                 url: configured.url,
                 provider: configured.provider,
-                session: Arc::new(Bound::new(session, sign_in)),
+                session: Arc::new(
+                    Bound::new(session, sign_in).with_advice(core, configured.preset),
+                ),
                 sign_in,
             })
         })

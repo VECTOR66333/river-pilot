@@ -51,7 +51,14 @@ pub(crate) const ITEMS_MOVED: &str = "
         WHEN OLD.thread_id IS NOT NULL
             AND (OLD.seq IS NOT NEW.seq OR OLD.thread_id IS NOT NEW.thread_id) BEGIN
             INSERT INTO items_moved(thread_id,moves) VALUES(OLD.thread_id,1)
-                ON CONFLICT(thread_id) DO UPDATE SET moves=moves+1; END;";
+                ON CONFLICT(thread_id) DO UPDATE SET moves=moves+1; END;
+
+    -- Older folds counted hidden thoughts. Invalidate only the positions
+    -- once, leaving the projector to refold live threads and readers to
+    -- refold retired threads on demand.
+    UPDATE turns_through SET generation=''
+        WHERE NOT EXISTS(SELECT 1 FROM maintenance WHERE task='turns_visible_events');
+    INSERT OR IGNORE INTO maintenance(task,through,done) VALUES('turns_visible_events',0,1);";
 
 /// What a fold read its thread at: the log's head and the thread's
 /// `items_moved.moves`.

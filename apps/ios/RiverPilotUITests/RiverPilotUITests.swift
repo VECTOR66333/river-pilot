@@ -253,6 +253,107 @@ final class RiverPilotUITests: XCTestCase {
         }
     }
 
+    /// Tapping "Jump to the latest" from a scrolled-up position in a long thread
+    /// lands at the newest message, both from an off-center tap inside the circle
+    /// and after widening the transcript with "Load earlier".
+    @MainActor
+    func testJumpToLatestScrollsToTheLatestMessageInALongThread() throws {
+        try serveHistory()
+        openShip()
+        let transcript = app.scrollViews.firstMatch
+        let composer = app.textFields["composer"].firstMatch
+        let latest = app.descendants(matching: .any)["assistant-h-400"].firstMatch
+        let jump = app.buttons["jump-to-latest"].firstMatch
+        XCTAssertTrue(latest.waitForExistence(timeout: 10), "the latest reply loads")
+        XCTAssertTrue(onScreen(latest), "opening a long thread starts at the latest reply")
+
+        for _ in 0..<5 { transcript.swipeDown() }
+        settle()
+        XCTAssertFalse(onScreen(latest), "swiping up moves the latest reply off screen")
+        XCTAssertTrue(jump.waitForExistence(timeout: 5) && jump.isHittable, "jump-to-latest shows while scrolled up")
+        XCTAssertGreaterThanOrEqual(jump.frame.width, 39, "jump-to-latest hit target fills its circular button")
+        XCTAssertGreaterThanOrEqual(jump.frame.height, 39, "jump-to-latest hit target fills its circular button")
+
+        // Tap off-center inside the 40x40 circle to verify the full circle hit target.
+        jump.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)).tap()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5), "jump-to-latest hides after jumping to the bottom")
+        let reachedLatest = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.onScreen(latest) && latest.frame.maxY < composer.frame.minY }, object: nil)
+        wait(for: [reachedLatest], timeout: 5)
+
+        // Load two older pages (120 replies > the 100-entry window) so tapping jump
+        // exercises pinToNewest shrinking the rendered transcript back to the newest 100.
+        let earlier = app.buttons["load-earlier"].firstMatch
+        for (beforeCursor, oldestLoaded) in [(361, 360), (321, 320)] {
+            for _ in 0..<60 where !onScreen(earlier) { transcript.swipeDown() }
+            settle()
+            XCTAssertTrue(onScreen(earlier), "scrolling up reaches Load earlier before \(beforeCursor)")
+            earlier.tap()
+            _ = try waitForCall("transcript_page") { ($0["args"] as? [String: Any])?["before"] as? Double == Double(beforeCursor) }
+            XCTAssertTrue(app.descendants(matching: .any)["assistant-h-\(oldestLoaded)"].firstMatch.waitForExistence(timeout: 5))
+        }
+        XCTAssertTrue(jump.waitForExistence(timeout: 5) && jump.isHittable)
+        jump.tap()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5), "jump-to-latest hides after jumping from a widened window")
+        let reachedAfterEarlier = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.onScreen(latest) && latest.frame.maxY < composer.frame.minY }, object: nil)
+        wait(for: [reachedAfterEarlier], timeout: 5)
+    }
+
+    /// Tapping "Jump to the latest" while a long thread is actively streaming
+    /// lands at the newest reply and keeps following subsequent streamed replies.
+    @MainActor
+    func testJumpToLatestScrollsToTheLatestMessageWhileStreaming() throws {
+        func emitReply(id: String, seq: Int, state: String, text: String) throws {
+            let payload: [String: Any] = [
+                "kind": "item", "threadId": Self.ship,
+                "item": [
+                    "id": id, "threadId": Self.ship, "kind": "assistant", "display": "reply",
+                    "text": text, "state": state, "seq": seq,
+                ],
+            ]
+            let body = try JSONSerialization.data(withJSONObject: ["event": "river-pilot-event", "payload": payload])
+            try post("event", body: body)
+        }
+
+        try post("replay")
+        openShip()
+        XCTAssertTrue(app.descendants(matching: .any)["assistant-r01696"].firstMatch.waitForExistence(timeout: 10), "the newest page shows")
+        try post("replay/120")
+
+        let transcript = app.scrollViews.firstMatch
+        let composer = app.textFields["composer"].firstMatch
+        let jump = app.buttons["jump-to-latest"].firstMatch
+        for _ in 0..<5 { transcript.swipeDown() }
+        settle()
+
+        let streamedBeforeTap = app.descendants(matching: .any)["assistant-r01705"].firstMatch
+        XCTAssertTrue(streamedBeforeTap.waitForExistence(timeout: 15), "a streamed reply arrives while scrolled up")
+        XCTAssertFalse(onScreen(streamedBeforeTap), "streaming while scrolled up does not yank the view down")
+        XCTAssertTrue(jump.waitForExistence(timeout: 5) && jump.isHittable, "jump-to-latest shows while scrolled up")
+
+        jump.tap()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5), "jump-to-latest hides once tapped")
+
+        // Stream tall replies after tapping jump-to-latest; the view must stay pinned to the latest.
+        let tallDelta = (1...5).map { "Streamed paragraph \($0) extending the transcript while following the bottom." }.joined(separator: "\n\n")
+        try emitReply(id: "stream-jump-1", seq: 20_000_001, state: "running", text: tallDelta)
+        let first = app.descendants(matching: .any)["assistant-stream-jump-1"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        let sawFirst = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.onScreen(first) && first.frame.maxY < composer.frame.minY }, object: nil)
+        wait(for: [sawFirst], timeout: 5)
+
+        try emitReply(id: "stream-jump-1", seq: 20_000_001, state: "complete", text: tallDelta + "\n\n" + tallDelta)
+        try emitReply(id: "stream-jump-2", seq: 20_000_002, state: "complete", text: "Final streamed reply after jumping to latest.")
+        let finalReply = app.descendants(matching: .any)["assistant-stream-jump-2"].firstMatch
+        XCTAssertTrue(finalReply.waitForExistence(timeout: 5))
+        let sawFinal = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.onScreen(finalReply) && finalReply.frame.maxY < composer.frame.minY }, object: nil)
+        wait(for: [sawFinal], timeout: 5)
+        XCTAssertFalse(jump.exists, "jump-to-latest stays hidden while following streamed replies")
+    }
+
     /// A busy thread of a heavy user's shape, scrolled up while replies
     /// stream in, keeps the app answering: a main thread stuck in layout
     /// fails the next query.

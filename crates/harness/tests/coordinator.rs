@@ -45,6 +45,7 @@ struct Scripted {
     /// Ordinal numbers (from 1) of thread requests that fail at the context
     /// limit, whatever came before them.
     context_limit_at: Mutex<Vec<usize>>,
+    burst_at: Mutex<Vec<usize>>,
     stream_delay: Mutex<Duration>,
     stream_gates: Mutex<VecDeque<Arc<Semaphore>>>,
     /// Streamed by the next request before it waits on its gate.
@@ -72,6 +73,7 @@ impl Scripted {
             stream_failures: Mutex::new(0),
             context_limit_failures: Mutex::new(0),
             context_limit_at: Mutex::new(Vec::new()),
+            burst_at: Mutex::new(Vec::new()),
             stream_delay: Mutex::new(Duration::ZERO),
             stream_gates: Mutex::new(VecDeque::new()),
             streamed_before_gate: Mutex::new(Vec::new()),
@@ -214,6 +216,22 @@ impl ResponsesClient for Scripted {
                     rate_limited_for: None,
                 }
                 .into());
+            }
+            if self.burst_at.lock().contains(&ordinal) {
+                sink.send(StreamEvent::Retry {
+                    retry: None,
+                    discard: true,
+                })
+                .await
+                .unwrap();
+                return Err(
+                    river_pilot_harness::responses::RequestError::EmptyReasoningBurst {
+                        count: 256,
+                        elapsed: Duration::from_millis(16830),
+                        unsafe_to_replay: false,
+                    }
+                    .into(),
+                );
             }
             if self.context_limit_at.lock().contains(&ordinal) {
                 return Err(river_pilot_harness::responses::RequestError::ContextLimit(
@@ -7265,6 +7283,243 @@ async fn a_steer_while_a_tool_runs_reaches_the_model_at_once_without_dropping_th
     );
     let last = serde_json::to_string(&requests.last().unwrap().input).unwrap();
     assert!(last.contains("passed"), "{last}");
+}
+
+#[tokio::test]
+async fn burst_retry_includes_one_steer_and_one_late_result_without_replaying_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        vec![call("check", "validate", json!({}))],
+        vec![assistant("done")],
+    ]);
+    client.burst_at.lock().push(2);
+    let release = Arc::new(Semaphore::new(0));
+    client
+        .stream_gates
+        .lock()
+        .extend([Arc::new(Semaphore::new(1)), release.clone()]);
+    let host = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
+    let mut cfg = settings(dir.path());
+    cfg.grace = Duration::ZERO;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client.clone(), host.clone(), tx);
+    say(&handle, "start").await;
+    wait_for_requests(&client, 2).await;
+    host.release.add_permits(1);
+    let mut all = drain_until(&mut events, |e| matches!(e, Event::ToolResult { .. })).await;
+    handle
+        .send(Input::User {
+            id: Some("followup".into()),
+            text: "steer".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    all.extend(
+        drain_until(
+            &mut events,
+            |e| matches!(e, Event::Accepted(id) if id == "followup"),
+        )
+        .await,
+    );
+    release.add_permits(1);
+    all.extend(drain_until(&mut events, idle).await);
+    assert!(matches!(all.last(), Some(Event::Status(Status::Idle))));
+    assert_eq!(outputs(&all).len(), 1);
+    let requests = client.requests.lock();
+    assert_eq!(requests.len(), 3);
+    let input = &requests[2].input;
+    let results: Vec<_> = input
+        .iter()
+        .filter_map(|item| match item {
+            Item::FunctionCallOutput(out) if out.call_id == "check" => Some(out.output.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            river_pilot_harness::context::RUNNING_PLACEHOLDER,
+            &outputs(&all)[0].1
+        ]
+    );
+    let steers = input.iter().filter(|item| {
+        matches!(item, Item::Message(msg) if matches!(
+            &msg.content[..], [Content::InputText { text, .. }] if text == "steer"
+        ))
+    });
+    assert_eq!(steers.count(), 1);
+    // Live requests retain the running placeholder as a cacheable prefix.
+    // The actual output is appended, not substituted as in compaction.
+    assert!(input.starts_with(&requests[1].input));
+    assert_eq!(
+        input
+            .iter()
+            .filter(|item| matches!(item, Item::FunctionCall(call) if call.call_id == "check"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn repeating_output_cancels_a_live_call_or_rejects_a_queued_completion_without_replay() {
+    for live in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let repeated = "Repeated paragraph. ".repeat(100);
+        let client = Scripted::new(vec![]);
+        let tool = call("discard", "update_record", json!({}));
+        if live {
+            client
+                .stream_gates
+                .lock()
+                .push_back(Arc::new(Semaphore::new(0)));
+            let mut events = client.streamed_before_gate.lock();
+            events.push(StreamEvent::ItemDone(tool));
+            events.extend(
+                repeated
+                    .as_bytes()
+                    .chunks(19)
+                    .map(|chunk| StreamEvent::TextDelta {
+                        item_id: "answer".into(),
+                        delta: String::from_utf8(chunk.to_vec()).unwrap(),
+                    }),
+            );
+        } else {
+            client
+                .responses
+                .lock()
+                .push_back(vec![assistant(&repeated), tool]);
+        }
+        let (tx, mut events) = mpsc::channel(256);
+        let host = host();
+        let handle = spawn(
+            settings(dir.path()),
+            History::default(),
+            client.clone(),
+            host.clone(),
+            tx,
+        );
+        say(&handle, "start").await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+        assert!(
+            turn.iter()
+                .any(|event| matches!(event, Event::Retry { discard: true, .. }))
+        );
+        assert!(!turn.iter().any(|event| matches!(
+            event,
+            Event::Reply { .. } | Event::Retry { retry: Some(_), .. }
+        )));
+        assert!(host.calls.lock().is_empty());
+        assert_eq!(client.requests.lock().len(), 1);
+        say(&handle, "continue").await;
+        let next = drain_until(&mut events, idle).await;
+        assert!(matches!(next.last(), Some(Event::Status(Status::Idle))));
+        assert!(client.requests.lock()[1].input.iter().all(|item| !matches!(
+            item,
+            Item::FunctionCall(_)
+        )
+            && item.assistant_text().is_none()));
+    }
+}
+
+#[tokio::test]
+async fn repeating_output_does_not_combine_retries_echoed_snapshots_or_non_answer_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let phrase = "some repeated content. ";
+    let text = phrase.repeat(40);
+    // Interleave two messages. Only counting the second snapshot twice
+    // would take this valid reply past the 1,536-byte sample.
+    let client = Scripted::new(vec![vec![assistant(phrase), assistant(&text)]]);
+    *client.failed_attempt.lock() = Some(assistant(&text));
+    let id = format!("msg_{text}");
+    client.streamed_before_gate.lock().extend([
+        StreamEvent::ReasoningDelta {
+            item_id: "thought".into(),
+            delta: text.repeat(4),
+        },
+        StreamEvent::ArgumentsDelta {
+            item_id: "call".into(),
+            delta: text.repeat(4),
+        },
+        StreamEvent::TextDelta {
+            item_id: format!("msg_{phrase}"),
+            delta: phrase.into(),
+        },
+        StreamEvent::TextDelta {
+            item_id: id,
+            delta: text,
+        },
+    ]);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(settings(dir.path()), History::default(), client, host(), tx);
+    say(&handle, "start").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Idle))));
+    assert!(
+        turn.iter()
+            .any(|event| matches!(event, Event::Reply { .. }))
+    );
+}
+
+#[tokio::test]
+async fn burst_after_an_answer_or_hosted_operation_is_not_replayed() {
+    for event in [
+        StreamEvent::ItemDone(assistant("partial")),
+        StreamEvent::ItemAdded(Item::Other(json!({"type":"web_search_call","id":"w"}))),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![]);
+        client.burst_at.lock().push(1);
+        client.streamed_before_gate.lock().push(event);
+        let (tx, mut events) = mpsc::channel(256);
+        let handle = spawn(
+            settings(dir.path()),
+            History::default(),
+            client.clone(),
+            host(),
+            tx,
+        );
+        say(&handle, "start").await;
+        let turn = drain_until(&mut events, idle).await;
+        assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+        assert_eq!(client.requests.lock().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn burst_retry_budget_is_one_per_turn_and_stop_cancels_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![]);
+    client.burst_at.lock().extend([1, 2, 3]);
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    say(&handle, "start").await;
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Failed))));
+    assert_eq!(client.requests.lock().len(), 2);
+    client
+        .stream_gates
+        .lock()
+        .extend([Arc::new(Semaphore::new(1)), Arc::new(Semaphore::new(0))]);
+    say(&handle, "again").await;
+    wait_for_requests(&client, 4).await;
+    handle.stop();
+    let turn = drain_until(&mut events, idle).await;
+    assert!(matches!(turn.last(), Some(Event::Status(Status::Stopped))));
+    assert_eq!(client.requests.lock().len(), 4);
 }
 
 #[tokio::test]

@@ -2951,10 +2951,16 @@ impl Store {
                     local.title
                 );
             }
+            let flags_changed = local.flags != incoming.flags;
             let mut thread = incoming;
             thread.moved_to = None;
             delete_thread_rows(&self.conn, &thread.id)?;
             let thread = self.insert_manifest(archive, thread)?;
+            if flags_changed {
+                crate::delegation::relog_owned_requests_for_flag_change(
+                    &self.conn, &thread.id, &self.host,
+                )?;
+            }
             let text = if takeback {
                 format!("Moved back from {from_name}")
             } else {
@@ -3108,6 +3114,9 @@ impl Store {
             "INSERT INTO threads VALUES(?1,?2)",
             params![thread.id, serde_json::to_string(&thread)?],
         )?;
+        if !thread.flags.is_empty() {
+            crate::delegation::relog_owned_requests_for_flag_change(&tx, &thread.id, &self.host)?;
+        }
         for value in details["workspaces"]
             .as_array()
             .context("Archive workspaces missing")?

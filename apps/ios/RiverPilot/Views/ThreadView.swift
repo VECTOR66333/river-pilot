@@ -20,7 +20,7 @@ struct ThreadView: View {
     @State private var atBottom = true
     @State private var visibleEntryID: String?
     @State private var keeper = RowKeeper()
-    @State private var userScrolling = false
+    @State private var follower = BottomFollowBox()
     @State private var selectedWork: WorkSelection?
     @State private var showingModelSheet = false
     @FocusState private var composerFocused: Bool
@@ -357,14 +357,13 @@ struct ThreadView: View {
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom {
                     Button {
-                        atBottom = true
-                        keeper.cancel()
-                        withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        jumpToLatest(proxy)
                     } label: {
                         Image(systemName: "arrow.down")
                             .font(.body.weight(.semibold))
                             .foregroundStyle(.primary)
                             .frame(width: 40, height: 40)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .riverPilotGlass(Circle(), interactive: true)
@@ -376,36 +375,39 @@ struct ThreadView: View {
             }
             .animation(.snappy(duration: 0.2), value: atBottom)
             .scrollPosition(id: $visibleEntryID, anchor: .top)
-            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, geometry in
-                keeper.scrolled(geometry, byUser: userScrolling)
+            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { old, geometry in
+                keeper.scrolled(geometry, byUser: follower.state.userScrolling)
+                let effect = follower.state.geometryChanged(from: old, to: geometry)
+                syncAtBottom()
+                if effect == .scrollToBottom { scrollDown(proxy) }
             }
-            .onScrollPhaseChange { _, phase, context in
-                userScrolling = phase == .interacting || phase == .decelerating
+            .onScrollPhaseChange { old, phase, context in
                 if phase == .interacting { keeper.cancel() }
+                let effect = follower.state.phaseChanged(from: old, to: phase, geometry: context.geometry)
+                syncAtBottom()
+                if effect == .scrollToBottom { scrollDown(proxy) }
                 if phase == .idle { keeper.scrolled(context.geometry, byUser: true) }
             }
             .onChange(of: RowKeeper.Earlier(before: transcript.before, hidden: transcript.shown.startIndex)) { previous, now in
-                guard now.prepends(after: previous), !userScrolling, let (id, anchor) = keeper.inserted() else { return }
+                guard now.prepends(after: previous), !follower.state.userScrolling, let (id, anchor) = keeper.inserted() else { return }
                 proxy.scrollTo(id, anchor: anchor)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { keeper.forget(id) }
-            }
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                // What shows above the message box, not what runs under it.
-                geometry.visibleRect.maxY - geometry.contentInsets.bottom >= geometry.contentSize.height - 24
-            } action: { _, bottom in
-                atBottom = bottom
             }
             .onChange(of: visibleEntryID) { _, entryID in
                 if selectedWork == nil, !atBottom, let entryID { store.setTranscriptAnchor(key, entryID: entryID) }
             }
             .onChange(of: atBottom) { _, bottom in
+                if bottom { visibleEntryID = nil }
                 if selectedWork == nil { store.setTranscriptAnchor(key, entryID: bottom ? nil : visibleEntryID) }
             }
             .onChange(of: transcript.scrollAnchor) { _, anchor in
                 if selectedWork == nil, !atBottom, let anchor { visibleEntryID = anchor.entryID }
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: [transcript.revision, queued.count]) { _, _ in scrollDown(proxy) }
+            .onChange(of: [transcript.revision, queued.count]) { _, _ in
+                reconcileFollowingWindow()
+                scrollDown(proxy)
+            }
             .onChange(of: pending.count) { _, _ in scrollDown(proxy, force: true) }
             .onChange(of: transcript.loaded) { _, loaded in
                 if loaded {
@@ -529,9 +531,41 @@ struct ThreadView: View {
         .accessibilityIdentifier("thread-menu")
     }
 
+    private func syncAtBottom() {
+        if atBottom != follower.state.atBottom {
+            atBottom = follower.state.atBottom
+        }
+    }
+
+    private func jumpToLatest(_ proxy: ScrollViewProxy) {
+        follower.state.jumpToBottom()
+        syncAtBottom()
+        visibleEntryID = nil
+        keeper.cancel()
+        withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+    }
+
+    /// Keeps the rendered transcript bounded to `TranscriptState.window` while
+    /// following the bottom across sustained arrivals.
+    private func reconcileFollowingWindow() {
+        guard selectedWork == nil, follower.state.atBottom, !follower.state.userScrolling,
+              store.transcript(key).shown.count > TranscriptState.window
+        else { return }
+        store.setTranscriptAnchor(key, entryID: nil)
+    }
+
     private func scrollDown(_ proxy: ScrollViewProxy, force: Bool = false) {
-        guard atBottom || force else { return }
-        DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
+        guard follower.state.atBottom || force else { return }
+        if force { follower.pendingForce = true }
+        guard !follower.scrollScheduled else { return }
+        follower.scrollScheduled = true
+        DispatchQueue.main.async {
+            let forced = follower.pendingForce
+            follower.scrollScheduled = false
+            follower.pendingForce = false
+            guard forced || (follower.state.atBottom && !follower.state.userScrolling) else { return }
+            proxy.scrollTo("bottom", anchor: .bottom)
+        }
     }
 
     private func acknowledge(thread: RiverPilotThread) {
@@ -574,7 +608,9 @@ struct ThreadView: View {
     private func sendMessage() {
         guard !uploading, let submission = draft.takeSubmission() else { return }
         composerFocused = false
-        atBottom = true
+        follower.state.jumpToBottom()
+        syncAtBottom()
+        visibleEntryID = nil
         keeper.cancel()
         store.send(
             host: key.host,
@@ -975,6 +1011,119 @@ private final class RowKeeper {
         let span = visibleHeight - height
         return UnitPoint(x: 0.5, y: abs(span) < 1 ? 0 : row.below / span)
     }
+}
+
+/// Tracks whether the transcript follows the newest message at the bottom.
+///
+/// Content or bottom-inset growth (streamed replies, composer or keyboard expansion,
+/// docked cards) increases `contentSize.height` or `contentInsets.bottom` before
+/// `scrollDown` runs. Only user scrolling (or an upward offset jump such as tapping
+/// the status bar) unfollows the bottom; growth while following stays pinned and
+/// asks the view to scroll to `"bottom"`.
+struct BottomFollow: Equatable {
+    static let tolerance: CGFloat = 24
+
+    enum Effect: Equatable {
+        case none
+        case scrollToBottom
+    }
+
+    private(set) var atBottom = true
+    private(set) var jumpingToBottom = false
+    private(set) var userScrolling = false
+
+    static func isNearBottom(_ geometry: ScrollGeometry) -> Bool {
+        // What shows above the message box, not what runs under it.
+        geometry.visibleRect.maxY - geometry.contentInsets.bottom >= geometry.contentSize.height - tolerance
+    }
+
+    /// The user tapped "Jump to the latest" or sent a message.
+    mutating func jumpToBottom() {
+        atBottom = true
+        jumpingToBottom = true
+        userScrolling = false
+    }
+
+    mutating func phaseChanged(from old: ScrollPhase, to phase: ScrollPhase, geometry: ScrollGeometry) -> Effect {
+        let wasUser = old == .tracking || old == .interacting || old == .decelerating
+        userScrolling = phase == .interacting || phase == .decelerating
+
+        if phase == .tracking || phase == .interacting {
+            jumpingToBottom = false
+            if !Self.isNearBottom(geometry) {
+                atBottom = false
+            }
+            return .none
+        }
+
+        if phase == .idle {
+            let near = Self.isNearBottom(geometry)
+            if jumpingToBottom {
+                jumpingToBottom = false
+                if near {
+                    atBottom = true
+                    return .none
+                }
+                // Layout changed (for example streaming or pinToNewest) mid-jump: finish the scroll.
+                return .scrollToBottom
+            }
+            if near {
+                atBottom = true
+            } else if wasUser {
+                atBottom = false
+            }
+        }
+
+        return .none
+    }
+
+    mutating func geometryChanged(from old: ScrollGeometry, to new: ScrollGeometry) -> Effect {
+        let near = Self.isNearBottom(new)
+        if near {
+            atBottom = true
+            jumpingToBottom = false
+            return .none
+        }
+
+        if userScrolling {
+            atBottom = false
+            jumpingToBottom = false
+            return .none
+        }
+
+        if jumpingToBottom {
+            return .none
+        }
+
+        // Not near bottom, not user-dragging, not jumping to bottom.
+        // Distinguish an upward scroll (such as a status-bar tap) from content or
+        // bottom-inset changes beneath a stationary viewport (including top-trimming
+        // when pinToNewest drops older rows above).
+        let contentHeightChanged = abs(new.contentSize.height - old.contentSize.height) > 0.5
+        if new.contentOffset.y < old.contentOffset.y - 1 && new.contentSize.height >= old.contentSize.height - 0.5 {
+            atBottom = false
+            return .none
+        }
+
+        let layoutShifted =
+            contentHeightChanged
+            || new.contentInsets.bottom > old.contentInsets.bottom + 0.5
+            || new.containerSize.height < old.containerSize.height - 0.5
+        if atBottom && layoutShifted {
+            return .scrollToBottom
+        }
+
+        return .none
+    }
+}
+
+/// Non-observable holder for `BottomFollow` and scroll coalescing so per-frame
+/// scroll-geometry updates never invalidate `ThreadView.body`.
+@MainActor
+private final class BottomFollowBox {
+    var state = BottomFollow()
+    var scrollScheduled = false
+    var pendingForce = false
 }
 
 private struct WorkSelection: Identifiable {

@@ -24,6 +24,7 @@ use crate::{
     context::{self, Durable, Instructions, RUNNING_PLACEHOLDER},
     item::{Content, FunctionCallOutput, Item, ReasoningSource, Role, data_url},
     ops::{Discovery, Executor},
+    repetition::Repetition,
     responses::{
         Completion, Outage, RequestError, ResponsesClient, Retry, Routing, StreamEvent, Usage,
     },
@@ -661,6 +662,7 @@ struct CompactionRun {
 struct ModelRun {
     task: JoinHandle<Result<Completion>>,
     sink: mpsc::Receiver<StreamEvent>,
+    repetition: Repetition,
     input_id: Option<String>,
     answers_current_request: bool,
     calls_running: bool,
@@ -739,6 +741,8 @@ struct Loop {
     /// The failing model call was already compacted and retried once. A call
     /// that completes clears it, so each later failure gets its own retry.
     retried_after_compaction: bool,
+    /// One replacement per turn, even when a follow-up joins the stream.
+    retried_reasoning_burst: bool,
     retried_empty_completion: bool,
     /// Consecutive completions cut off at the output token limit that kept
     /// no text and no runnable call.
@@ -1066,6 +1070,7 @@ pub fn spawn(
             captures: HashSet::new(),
             history_bounded: false,
             retried_after_compaction: false,
+            retried_reasoning_burst: false,
             retried_empty_completion: false,
             stalled_truncations: 0,
             paused_continuations: 0,
@@ -1343,6 +1348,7 @@ impl Loop {
     async fn begin_turn(&mut self) {
         if matches!(self.phase, Phase::Idle) {
             self.phase = Phase::Turn;
+            self.retried_reasoning_burst = false;
             self.turn.begun.fetch_add(1, Ordering::SeqCst);
             self.turn.busy.store(true, Ordering::SeqCst);
             self.emit(Event::Status(Status::Running)).await;
@@ -1564,14 +1570,24 @@ impl Loop {
                     self.forward(event).await;
                 }
                 result = join_model(model) => {
-                    let Phase::Sampling(mut run) = std::mem::replace(&mut self.phase, Phase::Turn) else {
+                    // Account for text or provider work queued just before the task
+                    // ended before deciding whether replay is safe.
+                    while let Phase::Sampling(run) = &mut self.phase
+                        && let Ok(event) = run.sink.try_recv()
+                    {
+                        self.forward(event).await;
+                    }
+                    let Phase::Sampling(run) = std::mem::replace(&mut self.phase, Phase::Turn) else {
                         unreachable!("model call finished outside Phase::Sampling");
                     };
-                    while let Ok(event) = run.sink.try_recv() {
-                        if let StreamEvent::Answered(routing) = &event {
-                            run.reasoning_included = routing.reasoning_included;
+                    // The producer can finish before we drain its last deltas.
+                    // Never commit its reply or execute its tools after a loop.
+                    if run.repetition.detected {
+                        self.held.clear();
+                        if !self.control.has_changed().unwrap_or(true) {
+                            self.failed("Stopped a repeating response. Send a message to try again.".into()).await?;
                         }
-                        self.forward(event).await;
+                        continue;
                     }
                     match result {
                         Ok(Ok(completion)) => {
@@ -1580,6 +1596,23 @@ impl Loop {
                                 + compaction::estimate_total(&completion.items);
                             self.calibration_reasoning_included = run.reasoning_included;
                             self.completed(completion, run.answers_current_request, run.calls_running, run.input_id).await?
+                        }
+                        Ok(Err(ref error)) if let Some(RequestError::EmptyReasoningBurst { count, elapsed, unsafe_to_replay }) = error.downcast_ref() => {
+                            // The failed attempt has no output to move late results
+                            // behind. They already live in history and originals.
+                            self.held.clear();
+                            let safe = run.preemptible && !unsafe_to_replay && !self.retried_reasoning_burst;
+                            if safe { self.slurp().await?; }
+                            let stopping = self.control.has_changed().unwrap_or(true);
+                            warn!(thread_id = %self.settings.thread_id, phase = "sampling", count,
+                                elapsed_ms = elapsed.as_millis(), retry = safe && !stopping, "empty reasoning burst");
+                            if stopping { continue; }
+                            if safe {
+                                self.retried_reasoning_burst = true;
+                                self.call_model().await?;
+                            } else {
+                                self.failed(format!("{error:#}")).await?;
+                            }
                         }
                         Ok(Err(error))
                             if self.should_compact_and_retry(&error)
@@ -1910,6 +1943,15 @@ impl Loop {
 
     async fn forward(&mut self, event: StreamEvent) {
         if let Phase::Sampling(run) = &mut self.phase {
+            if run.repetition.detected {
+                return;
+            }
+            run.repetition.observe(&event);
+            if run.repetition.detected {
+                run.preemptible = false;
+                run.task.abort();
+                return;
+            }
             let commits = match &event {
                 StreamEvent::Retry {
                     retry: None,
@@ -1918,10 +1960,7 @@ impl Loop {
                 | StreamEvent::Completed { .. } => true,
                 StreamEvent::TextDelta { delta, .. } => !delta.trim().is_empty(),
                 StreamEvent::ItemAdded(item) | StreamEvent::ItemDone(item) => {
-                    matches!(item, Item::Other(_))
-                        || item
-                            .assistant_text()
-                            .is_some_and(|text| !text.trim().is_empty())
+                    matches!(item, Item::Other(_)) || item.has_assistant_text()
                 }
                 _ => false,
             };
@@ -2203,6 +2242,7 @@ impl Loop {
         self.phase = Phase::Sampling(ModelRun {
             task,
             sink,
+            repetition: Repetition::default(),
             input_id: self.input_id.clone(),
             answers_current_request: true,
             calls_running: !self.running.is_empty(),

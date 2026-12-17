@@ -78,6 +78,7 @@ import {
 import { resetProviderLimitsForTest } from '../src/providerLimits';
 import {
   ContinueWithWalletCta,
+  InlineRecovery,
   isQuotaExhaustedErrorText,
   ProviderWalletCard,
   ProviderWalletInline,
@@ -871,6 +872,58 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
     expect(saveAutoOverflow).toHaveBeenCalledWith(true);
   });
 
+  it('resumes after first wallet sign-in even when setup publishes a new config', async () => {
+    let ready = false;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === 'sign_in_status' ? { signedIn: ready, ready } : null,
+    );
+    vi.mocked(backend).mockImplementation(async (method: string) => {
+      if (method === 'provider_presets') return [HOSTED_SOURCE_PRESET, HOSTED_API_PRESET];
+      if (method === 'ensure_wallet_preset') {
+        return { account: 'hosted-api', providerId: 'hosted-api', added: true };
+      }
+      if (method === 'refresh_provider_wallets') {
+        return { accounts: ['hosted-api'], wallets: [PERSONAL_WALLET] };
+      }
+    });
+    const renderRecovery = (added: boolean) => (
+      <InlineRecovery
+        source={{
+          threadId: 'failed-thread',
+          model: 'hosted/example',
+          privacyLocked: false,
+          config: {
+            providers: [
+              { ...HOSTED_SOURCE_PRESET.providers[0] },
+              ...(added ? HOSTED_API_PRESET.providers : []),
+            ],
+            signIns: added ? { 'hosted-api': HOSTED_API_PRESET.oauth! } : {},
+          },
+        }}
+        text={'responses: HTTP 429: {"error":{"code":"quota_exhausted"}}'}
+        openProviders={vi.fn()}
+        fail={vi.fn()}
+      />
+    );
+    const host = await mount(renderRecovery(false));
+    await act(async () => findButton(host, 'Continue with Hosted API')!.click());
+    expect(invoke).toHaveBeenCalledWith('sign_in_begin', { account: 'hosted-api' });
+    await act(async () => roots.at(-1)!.root.render(renderRecovery(true)));
+    ready = true;
+    await act(async () => {
+      for (const cb of listeners.get('river-pilot-sign-in') ?? []) cb({ payload: null });
+    });
+    await settle();
+    expect(
+      vi.mocked(backend).mock.calls.filter(([op]) => op === 'overflow_thread_to_wallet'),
+    ).toEqual([
+      [
+        'overflow_thread_to_wallet',
+        { threadId: 'failed-thread', model: 'example', providerId: 'hosted-api' },
+      ],
+    ]);
+  });
+
   it('shows ContinueWithWalletCta on inline quota_exhausted turn error cards for sharing sources only', async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === 'sign_in_status') {
@@ -915,11 +968,14 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
         items={[quotaItem]}
         threadId="t-1"
         status="failed"
-        walletOverflow={{
-          sourcePreset: 'hosted',
-          model: 'kimi-3.1-pro',
+        recovery={{
+          privacyLocked: false,
+          model: 'hosted/kimi-3.1-pro',
           threadId: 't-1',
-          config: configWithApi,
+          config: {
+            ...configWithApi,
+            providers: [...HOSTED_SOURCE_PRESET.providers, ...configWithApi.providers],
+          },
         }}
         openDocument={vi.fn()}
         fail={vi.fn()}
@@ -935,9 +991,9 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
         items={[quotaItem]}
         threadId="t-3"
         status="failed"
-        walletOverflow={{
-          sourcePreset: 'hosted-api',
-          model: 'kimi-3.1-pro',
+        recovery={{
+          privacyLocked: false,
+          model: 'hosted-api/kimi-3.1-pro',
           threadId: 't-3',
           config: configWithApi,
         }}
@@ -948,7 +1004,7 @@ describe('ProviderWalletCard, StatusLimitsWidget, and overflow CTA', () => {
     );
     expect(findButton(walletSourceHost, 'Continue with Hosted API')).toBeUndefined();
 
-    // Non-overflow thread (no `walletOverflow` prop): does NOT show wallet CTA.
+    // Non-overflow thread (no `recovery` prop): does NOT show wallet CTA.
     const byokHost = await mount(
       <Transcript
         cwd="/tmp"

@@ -692,6 +692,9 @@ pub struct Billing {
     /// Optional product key within `effective_plans` (e.g. `"river_pilot"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub product: String,
+    /// Optional advice from this service's origin, never an update requirement.
+    #[serde(default, skip_serializing)]
+    pub min_client_version_header: String,
 }
 
 /// Hosted team directory endpoint exposed by a sign-in preset's service

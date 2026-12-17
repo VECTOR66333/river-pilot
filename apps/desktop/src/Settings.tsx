@@ -1124,6 +1124,11 @@ export function Settings({
             {shown('endpoints') && (
               <SettingsPage {...page('endpoints')} reveal={reveal}>
                 <ProviderSettings
+                  initialProvider={
+                    typeof initial === 'object' && initial.page === 'endpoints'
+                      ? initial.providerId
+                      : undefined
+                  }
                   providers={
                     (edits.get('providers')?.value as ProviderConfig[] | undefined) ??
                     providerEcho.pending ??

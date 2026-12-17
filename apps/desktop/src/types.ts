@@ -1117,6 +1117,7 @@ export interface BillingSubscriptionView {
   rail: string;
   status: string;
   currentPeriodEndMs?: number | null;
+  graceUntilMs?: number | null;
   cancelAtPeriodEnd: boolean;
   products?: string[];
   planDisplayName?: string | null;

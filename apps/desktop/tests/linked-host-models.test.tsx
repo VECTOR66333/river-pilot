@@ -8,6 +8,7 @@ import { DaemonCapabilities } from '../src/hooks';
 import { setHostsForTest } from '../src/hosts';
 import { LinkError } from '../src/linkError';
 import type { Availability } from '../src/model-availability';
+import { ensureModelCatalog } from '../src/model-catalog';
 import { modelEfforts } from '../src/models';
 import { Palette, unservedOn } from '../src/Palette';
 import { StatusBar } from '../src/StatusBar';
@@ -123,7 +124,9 @@ const fail = vi.fn();
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   Element.prototype.scrollIntoView = vi.fn();
-  const storage = new Map<string, string>([['river-pilot-favorite-models', JSON.stringify([ASTRA])]]);
+  const storage = new Map<string, string>([
+    ['river-pilot-favorite-models', JSON.stringify([ASTRA])],
+  ]);
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
@@ -512,6 +515,30 @@ it('keeps each host’s efforts apart, though their providers share an id', asyn
   expect(modelEfforts('hosted/hosted-model', 'vm-host')).toEqual([]);
 });
 
+it('labels a thread with the window the host that runs it gives its model', async () => {
+  const window = () => chip().querySelector('.model-button-window')?.textContent;
+  // A provider vm-ada has and this computer lacks: read here, the reference
+  // would name no provider and take the generic 200K.
+  const model = 'hosted-messages/claude-opus-5-5';
+  // Before this window can list the host's models: its provider is taken as the host's.
+  await mountChat(linkedThread(model), ['model_availability']);
+  expect(window()).toBe('1M');
+  expect(chip().title).toContain(`${model} · high · 1M`);
+  // Once it has, by the providers that list names.
+  await act(async () => ensureModelCatalog(config, 'vm-host'));
+  await mountChat(linkedThread(model), ['model_availability', 'host_models']);
+  expect(window()).toBe('1M');
+  // A provider the host lacks: it reads the reference whole, as its daemon does.
+  await mountChat(linkedThread('chatgpt/claude-opus-5-5'), ['model_availability', 'host_models']);
+  expect(window()).toBe('200K');
+  // A thread here reads its model by this computer's providers.
+  const here = (model: string) => ({ ...linkedThread(model), host: 'mac-host' });
+  await mountChat(here('chatgpt/claude-opus-5-5'), ['model_availability', 'host_models']);
+  expect(window()).toBe('1M');
+  await mountChat(here(model), ['model_availability', 'host_models']);
+  expect(window()).toBe('200K');
+});
+
 it('unblocks Send once the host signs in on its own, without restarting the window', async () => {
   await mountChat(linkedThread(ASTRA), ['model_availability', 'host_models']);
   expect(chip().classList.contains('unavailable')).toBe(true);
@@ -545,7 +572,9 @@ it('asks the host again when it reports its own sign-ins or settings changed', a
   expect(backend).not.toHaveBeenCalledWith('model_availability', expect.anything());
   expect(chip().classList.contains('unavailable')).toBe(true);
   // Another host's report says nothing of this one's either.
-  await act(async () => handlers.get('river-pilot-host-models')!({ payload: { host: 'elsewhere' } }));
+  await act(async () =>
+    handlers.get('river-pilot-host-models')!({ payload: { host: 'elsewhere' } }),
+  );
   expect(chip().classList.contains('unavailable')).toBe(true);
   await act(async () => handlers.get('river-pilot-host-models')!({ payload: { host: 'vm-host' } }));
   expect(chip().classList.contains('unavailable')).toBe(false);

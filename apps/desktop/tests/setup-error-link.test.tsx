@@ -6,7 +6,7 @@ import { ThreadChat } from '../src/ThreadChat';
 import { backend } from '../src/api';
 import { ProviderSetup } from '../src/SetupPrompt';
 import { createTranscriptCache } from '../src/transcripts';
-import { defaultConfig, type Thread } from '../src/types';
+import { defaultConfig, type Thread, type Config } from '../src/types';
 
 vi.mock('../src/compose', () => ({
   useLaunchCommitted: () => true,
@@ -60,6 +60,8 @@ afterEach(async () => {
 async function mount(
   needed: boolean,
   text = 'No model provider is configured; add one in Settings',
+  config: Config = defaultConfig,
+  openBilling?: (providerId: string) => void,
 ) {
   const thread: Thread = {
     id: crypto.randomUUID(),
@@ -100,7 +102,7 @@ async function mount(
   const open = vi.fn();
   await act(async () =>
     root.render(
-      <ProviderSetup value={{ needed, open }}>
+      <ProviderSetup value={{ needed, open, openBilling }}>
         <ThreadChat
           thread={thread}
           transcripts={transcripts}
@@ -109,7 +111,7 @@ async function mount(
           detailsError=""
           save={vi.fn(async () => thread)}
           fail={vi.fn()}
-          config={defaultConfig}
+          config={config}
           openPalette={vi.fn()}
         />
       </ProviderSetup>,
@@ -117,6 +119,75 @@ async function mount(
   );
   return open;
 }
+
+const oauth = { issuer: 'https://service.example.org/account', clientId: 'pilot' };
+const provider = {
+  id: 'managed-messages',
+  api: 'messages' as const,
+  baseUrl: 'https://service.example.org/v1',
+  credential: 'session:work',
+  preset: 'managed',
+};
+const managed = {
+  ...defaultConfig,
+  providers: [provider],
+  signIns: { work: oauth },
+  defaultModel: 'managed-messages/model',
+};
+function presets(product = 'river_pilot') {
+  vi.mocked(backend).mockImplementation(async (command) =>
+    command === 'provider_presets'
+      ? [
+          {
+            id: 'managed',
+            oauth,
+            providers: [provider],
+            billing: { product, accountUrl: 'https://service.example.org/billing' },
+          },
+        ]
+      : command === 'model_route'
+        ? { provider: provider.id, baseUrl: provider.baseUrl, account: 'work', model: 'model' }
+        : { docs: [], skills: [], invalidSkills: [] },
+  );
+}
+const manageBilling = () =>
+  [...container.querySelectorAll<HTMLButtonElement>('.message.error button')].find(
+    (button) => button.textContent === 'Manage billing',
+  );
+
+it.each([
+  [402, 'payment_required', 'model'],
+  [402, 'payment_required', 'managed-messages/model'],
+  [429, 'quota_exhausted', 'managed-messages/model'],
+])('opens billing inline on a managed %i %s for %s', async (status, code, defaultModel) => {
+  presets();
+  const openBilling = vi.fn();
+  const error = JSON.stringify({ error: { code, type: 'insufficient_quota', retryable: false } });
+  await mount(
+    false,
+    `Limite atteinte.\n\nmessages: HTTP ${status} Refused: ${error}`,
+    { ...managed, defaultModel },
+    openBilling,
+  );
+  expect(openBilling).not.toHaveBeenCalled();
+  await act(async () => manageBilling()!.click());
+  expect(openBilling).toHaveBeenCalledWith(provider.id);
+  expect(container.querySelector<HTMLDetailsElement>('.message.error details')?.open).toBe(false);
+});
+
+it('does not offer managed billing for a key, a different service, or a generic rate limit', async () => {
+  const error = 'messages: HTTP 402: {"error":{"code":"payment_required"}}';
+  presets();
+  for (const change of [{ credential: 'token' }, { baseUrl: 'https://other.example.org/v1' }]) {
+    await mount(false, error, { ...managed, providers: [{ ...provider, ...change }] }, vi.fn());
+    expect(manageBilling()).toBeUndefined();
+  }
+  await mount(false, 'messages: HTTP 429: {"error":{"code":"rate_limited"}}', managed, vi.fn());
+  expect(manageBilling()).toBeUndefined();
+  presets('other');
+  await mount(false, error, managed, vi.fn());
+  expect(manageBilling()).toBeUndefined();
+});
 
 const setupButton = () =>
   [...container.querySelectorAll<HTMLButtonElement>('.message.error button')].find(

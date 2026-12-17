@@ -133,6 +133,7 @@ struct AnswerWindow {
 }
 
 struct Configured<'a> {
+    preset: &'a Preset,
     account: &'a str,
     name: &'a str,
     url: &'a str,
@@ -214,6 +215,7 @@ fn configured<'a>(providers: &'a [Provider], presets: &'a [Preset]) -> Vec<Confi
                     .map_or(provider.display_name(), |lead| lead.display_name()),
                 url: &limits.url,
                 provider,
+                preset,
             })
         })
         .collect()
@@ -233,7 +235,7 @@ fn sources<'a>(core: &Core, configured: Vec<Configured<'a>>) -> Vec<Source<'a>> 
                 name: entry.name,
                 url: entry.url,
                 provider: entry.provider,
-                session: Arc::new(Bound::new(session, sign_in)),
+                session: Arc::new(Bound::new(session, sign_in).with_advice(core, entry.preset)),
                 sign_in,
             })
         })

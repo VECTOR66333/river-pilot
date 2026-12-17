@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tracing::debug;
@@ -461,19 +463,20 @@ pub(crate) async fn commit_paths(
     message: &str,
     paths: &[String],
 ) -> Result<()> {
+    let mut commit = vec!["commit", "-m", message];
     if paths.is_empty() {
         machine.run(operation, "git", cwd, &["add", "-A"]).await?;
-        machine
-            .run(operation, "git", cwd, &["commit", "-m", message])
-            .await?;
-        return Ok(());
+    } else {
+        let mut add = vec!["add", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        machine.run(operation, "git", cwd, &add).await?;
+        commit.extend(["--only", "--"]);
+        commit.extend(paths.iter().map(String::as_str));
     }
-    let mut add = vec!["add", "--"];
-    add.extend(paths.iter().map(String::as_str));
-    machine.run(operation, "git", cwd, &add).await?;
-    let mut commit = vec!["commit", "--only", "-m", message, "--"];
-    commit.extend(paths.iter().map(String::as_str));
-    machine.run(operation, "git", cwd, &commit).await?;
+    // Repository hooks can outlast the normal 30-second command limit.
+    machine
+        .run_within(operation, Duration::from_secs(120), "git", cwd, &commit)
+        .await?;
     Ok(())
 }
 
@@ -481,9 +484,24 @@ pub(crate) async fn commit_paths(
 mod tests {
     use anyhow::Result;
 
-    use crate::{credentials::Operation, machine::Machine, workflow::run};
+    use crate::{
+        credentials::Operation,
+        machine::Machine,
+        workflow::{STARTED, run},
+    };
 
-    use super::commit_paths;
+    use super::{Duration, commit_paths};
+
+    fn assert_commit_limits() {
+        let commands = STARTED.with(|started| started.take());
+        let [add, commit] = commands.as_slice() else {
+            panic!("expected staging and commit, got {commands:?}");
+        };
+        assert!(add.0.starts_with("git add "));
+        assert_eq!(add.1, Duration::from_secs(30));
+        assert!(commit.0.starts_with("git commit "));
+        assert_eq!(commit.1, Duration::from_secs(120));
+    }
 
     #[tokio::test]
     async fn path_scoped_commits_leave_unrelated_staged_files_staged() -> Result<()> {
@@ -511,6 +529,7 @@ mod tests {
         fs_err::write(repo.path().join("created.rs"), "created\n")?;
         fs_err::write(repo.path().join("unrelated.rs"), "staged\n")?;
         run(&Operation::new(), "git", cwd, &["add", "unrelated.rs"]).await?;
+        STARTED.with(|started| started.borrow_mut().clear());
         commit_paths(
             &Machine,
             &crate::credentials::Operation::new(),
@@ -519,6 +538,7 @@ mod tests {
             &["fix.rs".to_owned(), "created.rs".to_owned()],
         )
         .await?;
+        assert_commit_limits();
         let committed = run(
             &Operation::new(),
             "git",
@@ -624,7 +644,9 @@ mod tests {
 
         // Authorized commits must keep repository hooks working normally.
         fs_err::write(repo.join("a.txt"), "two\n")?;
+        STARTED.with(|started| started.borrow_mut().clear());
         commit_paths(&Machine, &Operation::new(), cwd, "update", &[]).await?;
+        assert_commit_limits();
         assert!(
             hook_marker.exists(),
             "authorized commit should still run pre-commit hooks"

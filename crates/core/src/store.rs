@@ -1312,6 +1312,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS peers(host_id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS peer_cursors(host TEXT PRIMARY KEY, generation TEXT NOT NULL, seq INTEGER NOT NULL, flags TEXT);
             CREATE TABLE IF NOT EXISTS replica_complete(thread_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS replica_through(host TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS replica_gone(thread_id TEXT PRIMARY KEY, generation TEXT NOT NULL, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS replica_inbox(thread_id TEXT PRIMARY KEY, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS peer_outbox(id TEXT PRIMARY KEY, to_host TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));
@@ -3859,6 +3860,7 @@ impl Store {
         let mark_tx = |store: &mut Self| -> Result<usize> {
             atomically_conn(&store.conn, "mark_deleted", |conn| {
                 conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
+                crate::delegation::relog_owned_requests_for_flag_change(conn, id, &store.host)?;
                 let marked =
                     crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, id)?;
                 if marked > 0 {

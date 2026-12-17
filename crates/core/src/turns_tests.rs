@@ -198,7 +198,7 @@ fn machinery_between_replies_folds_into_one_work_entry() {
             &work["unfinished"]
         ),
         (
-            &json!(5),
+            &json!(4),
             &json!(at(1)),
             &json!(at(9)),
             &json!("bash"),
@@ -206,6 +206,30 @@ fn machinery_between_replies_folds_into_one_work_entry() {
         ),
     );
     assert_eq!((rows[0].seq, rows[0].through, rows[0].items), (1, 9, 9));
+}
+
+#[test]
+fn hidden_reasoning_keeps_its_range_and_timing_but_only_visible_work_counts() {
+    let mut items = vec![tool("call", "bash")];
+    items.extend((0..5391).map(|i| item(&format!("hidden-{i}"), "reasoning", json!({}))));
+    items.push(item(
+        "open",
+        "reasoning",
+        json!({"text": " \n", "state": "running", "at": "2026-01-01T00:05:55Z"}),
+    ));
+    let rows = fold(&items, 0);
+    assert_eq!(rows.len(), 85);
+    let work: Vec<_> = rows.iter().flat_map(entries).collect();
+    assert_eq!(work.len(), rows.len());
+    assert_eq!(work[0]["events"], 1);
+    assert!(work[1..].iter().all(|entry| entry["events"] == 0));
+    let last = work.last().unwrap();
+    assert_eq!(last["unfinished"], 1);
+    assert_eq!(last["through"], items.len());
+    assert_eq!(last["endAt"], "2026-01-01T00:05:55Z");
+    items.last_mut().unwrap()["text"] = json!("A summary");
+    let tail = fold(&items, rows.last().unwrap().seq as usize - 1);
+    assert_eq!(entries(&tail[0])[0]["events"], 1);
 }
 
 #[test]

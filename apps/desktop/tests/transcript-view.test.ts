@@ -103,6 +103,38 @@ describe('transcript spans', () => {
     expect(rows[3]).toMatchObject({ events: 1, lastTool: 'read_thread', active: false });
   });
 
+  it('counts one tool across a burst of hidden thoughts without losing timing or items', () => {
+    const call = item({ kind: 'tool', tool: { name: 'bash', arguments: {} } });
+    const hidden = Array.from({ length: 5391 }, (_, index) =>
+      item({ kind: 'reasoning', text: index % 2 ? '' : ' \n' }),
+    );
+    const open = item({ kind: 'reasoning', text: '', state: 'running' });
+    const items = [call, ...hidden, open];
+    const rows = collapse(items);
+    expect(rows).toHaveLength(1);
+    expect((rows[0] as CollapsedSpan).events).toBe(1);
+    expect(rows[0]).toMatchObject({
+      active: true,
+      startAt: call.at,
+      endAt: open.at,
+      lastTool: 'bash',
+    });
+    expect(flatten(rows).map((entry) => entry.id)).toEqual(items.map((entry) => entry.id));
+  });
+
+  it('keeps a timed hidden span and counts a summary when text arrives', () => {
+    const hidden = item({ kind: 'reasoning', text: '' });
+    const pending = item({ kind: 'reasoning', text: '  ', state: 'pending' });
+    expect(collapse([hidden, pending])).toMatchObject([
+      { events: 0, active: true, startAt: hidden.at, endAt: pending.at },
+    ]);
+    expect(collapse([hidden], true)).toMatchObject([{ events: 0, active: true }]);
+    expect(collapse([hidden])).toMatchObject([{ events: 0, active: false }]);
+    expect(collapse([hidden, { ...pending, text: 'A summary' }])).toMatchObject([
+      { events: 1, active: true },
+    ]);
+  });
+
   it('keeps calls after the reply that issued them without mutating the grouped entries', () => {
     const reply = item({ kind: 'assistant', reply: true });
     const call = item({

@@ -27,6 +27,7 @@ import {
   type PendingSavedCardCharge,
 } from './providerWallets';
 import { useSharingOffers } from './sharingOffers';
+import type { ModelRoute } from './StatusBar';
 import type {
   Config,
   ProviderConfig,
@@ -49,7 +50,10 @@ export interface RoutePrivacyInfo {
   title: string;
 }
 
-function providerForModel(config: Config, model: string): ProviderConfig | undefined {
+function providerForModel(
+  config: Pick<Config, 'providers'>,
+  model: string,
+): ProviderConfig | undefined {
   const slash = model.indexOf('/');
   if (slash <= 0 || slash === model.length - 1) return undefined;
   const id = model.slice(0, slash);
@@ -938,29 +942,31 @@ export function ProviderWalletCard({
   );
 }
 
-/**
- * Detects a `429 quota_exhausted` / `insufficient_quota` turn error item from a
- * free/trace-shared thread so inline turn error cards can offer `ContinueWithWalletCta`.
- */
-export function isQuotaExhaustedErrorText(text: string): boolean {
+/** The service's structured error, not the localized explanation preceding it. */
+function recoveryActions(text: string) {
   const raw = text.includes('\n\n') ? text.slice(text.lastIndexOf('\n\n') + 2) : text;
   const brace = raw.indexOf('{');
-  if (brace < 0) return false;
+  if (brace < 0) return;
   try {
-    const parsed = JSON.parse(raw.slice(brace)) as {
+    const { error } = JSON.parse(raw.slice(brace)) as {
       error?: { code?: unknown; type?: unknown };
     };
-    const code = typeof parsed?.error?.code === 'string' ? parsed.error.code : '';
-    const kind = typeof parsed?.error?.type === 'string' ? parsed.error.type : '';
-    return (
-      code === 'quota_exhausted' ||
-      code === 'insufficient_quota' ||
-      kind === 'quota_exhausted' ||
-      kind === 'insufficient_quota'
+    if (!error) return;
+    const status = /\bHTTP (\d{3})\b/.exec(raw.slice(0, brace))?.[1];
+    const billing =
+      (status === '402' && error.code === 'payment_required') ||
+      (status === '429' && error.code === 'quota_exhausted');
+    const overflow = [error.code, error.type].some(
+      (code) => code === 'quota_exhausted' || code === 'insufficient_quota',
     );
+    if (billing || overflow) return { billing, overflow };
   } catch {
-    return false;
+    return;
   }
+}
+
+export function isQuotaExhaustedErrorText(text: string): boolean {
+  return !!recoveryActions(text)?.overflow;
 }
 
 /**
@@ -985,7 +991,7 @@ export function ContinueWithWalletCta({
   targetPreset?: string;
   /** Optional display name for the target wallet preset before it is configured locally. */
   targetName?: string;
-  config?: Config;
+  config?: Pick<Config, 'providers' | 'signIns'>;
   openProviders?(): void;
   onSwitched?(): void;
   fail?(error: unknown): void;
@@ -1189,60 +1195,120 @@ export function ContinueWithWalletCta({
   );
 }
 
-/**
- * Resolves overflow eligibility from preset metadata (`preset.sharing` without
- * `preset.wallet` -> a preset declaring `[wallet]`) lazily on failed quota turns
- * so inline error cards never hardcode provider IDs and make zero RPCs on healthy turns.
- */
-export function InlineOverflowCta({
-  sourcePreset,
-  model,
-  threadId,
-  config,
-  openProviders,
-  fail,
-}: {
-  sourcePreset: string;
+export interface RecoverySource {
   model: string;
   threadId: string;
-  config: Config;
-  openProviders?(): void;
-  fail?(error: unknown): void;
+  config: Pick<Config, 'providers' | 'signIns'>;
+  privacyLocked: boolean;
+}
+
+async function recoveryRoute({ model, config }: RecoverySource) {
+  let provider = providerForModel(config, model);
+  let bare = model.slice(model.indexOf('/') + 1);
+  if (!provider) {
+    // A bare model can be listed by several providers. Ask the host that
+    // routes the request instead of guessing from a name or account order.
+    const route = await backend<ModelRoute>('model_route', { model });
+    provider = config.providers.find((p) => p.id === route.provider);
+    if (
+      !provider ||
+      provider.baseUrl !== route.baseUrl ||
+      provider.credential !== `session:${route.account}`
+    )
+      return;
+    bare = route.model;
+  }
+  if (!bare || !provider.preset || !provider.credential.startsWith('session:')) return;
+  const presets = await backend<ProviderPreset[]>('provider_presets', {});
+  if (Array.isArray(presets)) return { provider, model: bare, presets };
+}
+
+/** Only a failed local turn needs a preset lookup. A provider's display name
+ * and an error message alone never qualify it for managed billing. */
+export function InlineRecovery({
+  source,
+  text,
+  openProviders,
+  openBilling,
+  fail,
+}: {
+  source: RecoverySource;
+  text: string;
+  openProviders(): void;
+  openBilling?(providerId: string): void;
+  fail(error: unknown): void;
 }) {
-  const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
+  const actions = useMemo(() => recoveryActions(text), [text]);
+  const [resolved, setResolved] = useState<{
+    source: RecoverySource;
+    route: NonNullable<Awaited<ReturnType<typeof recoveryRoute>>>;
+  }>();
   useEffect(() => {
+    if (!actions) return;
     let active = true;
-    void backend<ProviderPreset[]>('provider_presets', {})
-      .then((presets) => {
-        if (!active || !Array.isArray(presets)) return;
-        const source = presets.find((entry) => entry.id === sourcePreset);
-        if (!source?.sharing || source.wallet) {
-          setTarget(null);
-          return;
-        }
-        const walletTarget = presets.find(
-          (entry) => entry.id !== source.id && !!entry.wallet && !!entry.oauth,
-        );
-        setTarget(walletTarget ? { id: walletTarget.id, name: walletTarget.name } : null);
+    void recoveryRoute(source)
+      .then((route) => {
+        if (active) setResolved(route ? { source, route } : undefined);
       })
       .catch(() => {
-        if (active) setTarget(null);
+        if (active) setResolved(undefined);
       });
     return () => {
       active = false;
     };
-  }, [sourcePreset]);
+  }, [actions, source]);
 
-  if (!target) return null;
+  const { threadId, config, privacyLocked } = source;
+  if (!actions || resolved?.source.threadId !== threadId || resolved.source.model !== source.model)
+    return null;
+  const { provider, model, presets } = resolved.route;
+  // Adding the wallet publishes a fresh config mid-sign-in. Keep the pending
+  // action mounted during revalidation, but never across a changed binding.
+  const current = config.providers.find((p) => p.id === provider.id);
+  if (
+    !current ||
+    current.credential !== provider.credential ||
+    current.preset !== provider.preset ||
+    current.baseUrl !== provider.baseUrl ||
+    current.api !== provider.api
+  )
+    return null;
+  const preset = presets.find((entry) => entry.id === provider.preset);
+  if (!preset) return null;
+  const account = provider.credential.slice('session:'.length);
+  const manage =
+    actions.billing &&
+    openBilling &&
+    preset.billing?.product === 'river_pilot' &&
+    preset.oauth &&
+    config.signIns?.[account]?.issuer === preset.oauth.issuer &&
+    preset.providers.some((p) => p.baseUrl === provider.baseUrl && p.api === provider.api);
+  const target =
+    actions.overflow &&
+    !privacyLocked &&
+    preset.sharing &&
+    !preset.wallet &&
+    presets.find((entry) => entry.id !== preset.id && !!entry.wallet && !!entry.oauth);
+  if (!manage && !target) return null;
   return (
-    <ContinueWithWalletCta
-      model={model}
-      threadId={threadId}
-      targetPreset={target.id}
-      targetName={target.name}
-      config={config}
-      openProviders={openProviders}
-      fail={fail}
-    />
+    <div className="error-overflow-actions">
+      {manage && (
+        <button type="button" className="primary" onClick={() => openBilling(provider.id)}>
+          Manage billing
+        </button>
+      )}
+      {target && (
+        <ContinueWithWalletCta
+          key={provider.id}
+          model={model}
+          threadId={threadId}
+          targetPreset={target.id}
+          targetName={target.name}
+          config={config}
+          openProviders={openProviders}
+          fail={fail}
+        />
+      )}
+    </div>
   );
 }

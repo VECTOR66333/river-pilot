@@ -1171,15 +1171,29 @@ impl Store {
             } else {
                 serde_json::to_string(thread)?
             };
-            let was_flagged = if now_flagged {
-                false
+            let (was_flagged, flags_changed) = if now_flagged {
+                let old: std::collections::BTreeSet<String> = conn
+                    .query_row(
+                        "SELECT json_extract(body, '$.flags') FROM threads WHERE id=?1",
+                        params![thread.id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten()
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default();
+                (!old.is_empty(), old != thread.flags)
             } else {
-                crate::store::row_has_flags(conn, &thread.id)?
+                let had = crate::store::row_has_flags(conn, &thread.id)?;
+                (had, had)
             };
             conn.execute(
                 "UPDATE threads SET body=?2 WHERE id=?1",
                 params![thread.id, body],
             )?;
+            if flags_changed {
+                relog_owned_requests_for_flag_change(conn, &thread.id, &self.host)?;
+            }
             let marked = if blocked_for_sharing {
                 crate::artifact_shares::mark_thread_shares_pending_revoke_conn(conn, &thread.id)?
             } else {
@@ -3335,6 +3349,37 @@ impl Store {
         }
         Ok(thread)
     }
+}
+
+/// Re-logs locally-owned open peer requests referencing `thread_id` (as callee
+/// or caller) when `thread_id`'s flags change so incremental `sync::replica`
+/// delivers updated request visibility without re-sending requests on every
+/// unrelated thread update. Only requests whose callee thread is owned by
+/// `host` are logged, preserving `log`'s `owned = 1` invariant.
+pub(crate) fn relog_owned_requests_for_flag_change(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    host: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO log(tbl, key, thread_id, owned)
+         SELECT 'requests', m.id, m.thread_id, 1 FROM (
+             SELECT r.id, r.thread_id FROM requests r INDEXED BY requests_pending_by_thread
+             WHERE r.thread_id = ?1
+               AND json_extract(r.body, '$.state') != 'completed'
+               AND json_extract(r.body, '$.caller.kind') = 'thread'
+             UNION ALL
+             SELECT r.id, r.thread_id FROM requests r INDEXED BY requests_outstanding_peers
+             WHERE json_extract(r.body, '$.caller.kind') = 'thread'
+               AND json_extract(r.body, '$.state') != 'completed'
+               AND json_extract(r.body, '$.caller.thread') = ?1
+               AND r.thread_id != ?1
+         ) m
+         WHERE NOT EXISTS (SELECT 1 FROM log_applying)
+           AND EXISTS (SELECT 1 FROM threads t WHERE t.id = m.thread_id AND json_extract(t.body, '$.host') = ?2)",
+    )?
+    .execute(params![thread_id, host])?;
+    Ok(())
 }
 
 /// Marks a non-quiescent interrupted thread (`disconnected`, `failed`, or

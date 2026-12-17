@@ -43,6 +43,12 @@ pub enum Class {
     Empty,
 }
 
+fn has_text(item: &Value) -> bool {
+    item["text"]
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
 pub fn class(item: &Value) -> Class {
     match item["kind"].as_str() {
         Some("user") => {
@@ -53,11 +59,7 @@ pub fn class(item: &Value) -> Class {
             if notice { Class::Work } else { Class::Prompt }
         }
         Some("assistant") => {
-            let running = item["state"] == "running";
-            let said = item["text"]
-                .as_str()
-                .is_some_and(|text| !text.trim().is_empty());
-            if !running && !said {
+            if item["state"] != "running" && !has_text(item) {
                 Class::Empty
             } else if item["display"] == "background" {
                 Class::Work
@@ -220,7 +222,10 @@ impl Fold {
                     last_tool: None,
                 });
                 work.through = seq;
-                work.events += 1;
+                // Hidden thoughts still anchor the run and contribute elapsed time.
+                if item["kind"] != "reasoning" || has_text(&item) {
+                    work.events += 1;
+                }
                 if matches!(item["state"].as_str(), Some("running" | "pending")) {
                     work.unfinished += 1;
                 }

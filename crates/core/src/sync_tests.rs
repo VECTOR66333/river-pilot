@@ -2564,3 +2564,437 @@ async fn replica_boot_uses_host_id_index_and_256k_limit_without_breaking_small_l
     core.state.agent.shutdown();
     Ok(())
 }
+
+/// Regression test for incremental `sync::replica` pagination collapse when
+/// many active threads hold open thread-caller requests (> 60 KiB combined):
+/// 1. Normal thread/item changes without `requests` touches must NOT re-send
+///    all outstanding requests or unrelated named threads, so changed threads
+///    batch cleanly inside `TAIL_PAGE` (60 KiB).
+/// 2. An incremental `requests` touch sends the request entries plus only the
+///    touched callee thread rather than dragging in every unrelated thread.
+/// 3. Clearing a thread's `private` flag re-logs its open peer requests so
+///    incremental `sync::replica` delivers them whole.
+#[tokio::test]
+async fn replica_incremental_does_not_bloat_pages_with_unrelated_request_threads() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let caller_id = thread(&core, "Coordinator")?;
+    let pad = "x".repeat(3_500);
+    let mut workers = Vec::new();
+    {
+        let mut store = core.state.store.lock();
+        let caller = crate::delegation::Caller::Thread {
+            thread: caller_id.clone(),
+        };
+        for i in 0..25 {
+            let wid = uuid::Uuid::new_v4().to_string();
+            let ws = crate::model::Workspace {
+                cwd: "/work".into(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            };
+            store.create(&wid, &format!("Worker {i}"), ws)?;
+            let mut t = store.thread(&wid)?;
+            t.instructions = format!("instr-{i}-{pad}");
+            store.save_thread(&t)?;
+            store.enqueue_request(
+                &wid,
+                format!("task {i}"),
+                Vec::new(),
+                Vec::new(),
+                caller.clone(),
+                None,
+            )?;
+            workers.push(wid);
+        }
+    }
+
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?.0;
+    let limit = 60 * 1024;
+
+    // 1. Mutate 6 workers without touching `requests`: all 6 must batch in one
+    //    reply with `requests: false`, `more: false`, and strictly <= 60 KiB.
+    {
+        let store = core.state.store.lock();
+        for (i, wid) in workers.iter().take(6).enumerate() {
+            let mut t = store.thread(wid)?;
+            t.title = format!("Worker {i} updated");
+            store.save_thread(&t)?;
+        }
+    }
+    let reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    let wire_bytes = serde_json::to_vec(&reply)?.len();
+    assert_eq!(
+        reply["requests"], false,
+        "unchanged requests must not be re-sent"
+    );
+    assert_eq!(
+        reply["more"], false,
+        "6 changed threads must fit one 60 KiB page"
+    );
+    assert!(
+        wire_bytes <= limit,
+        "batched incremental reply exceeded 60 KiB: {wire_bytes} B"
+    );
+    let sent_threads: std::collections::HashSet<String> = reply["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter(|e| e["tbl"] == "thread")
+        .filter_map(|e| e["key"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        sent_threads.len(),
+        6,
+        "only the 6 changed threads should be sent"
+    );
+    for wid in workers.iter().take(6) {
+        assert!(sent_threads.contains(wid), "missing changed thread {wid}");
+    }
+
+    // 2. Touch `requests` on one worker: reply sends `requests: true`, stays
+    //    <= 60 KiB, and does NOT embed all 24 unrelated worker thread rows.
+    let head2 = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let mut store = core.state.store.lock();
+        store.enqueue_request(
+            &workers[0],
+            "follow-up task".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::Thread {
+                thread: caller_id.clone(),
+            },
+            None,
+        )?;
+    }
+    let req_reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head2,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    let req_wire = serde_json::to_vec(&req_reply)?.len();
+    assert_eq!(req_reply["requests"], true);
+    assert_eq!(req_reply["more"], false);
+    assert!(
+        req_wire <= limit,
+        "incremental request touch must stay within 60 KiB, got {req_wire} B"
+    );
+    let req_threads: std::collections::HashSet<String> = req_reply["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter(|e| e["tbl"] == "thread")
+        .filter_map(|e| e["key"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        req_threads,
+        std::collections::HashSet::from([workers[0].clone(), caller_id.clone()]),
+        "incremental request touch must name only the touched callee and its caller"
+    );
+
+    // 3. Clearing a thread's `private` flag via `save_thread` re-logs its open
+    //    peer request so incremental `sync::replica` delivers `requests: true`,
+    //    and setting the flag back to `private` also triggers `requests: true`
+    //    with the `private` flag attached (so peers without the flag drop it).
+    let priv_id = thread(&core, "PrivateWorker")?;
+    {
+        let mut store = core.state.store.lock();
+        let mut t = store.thread(&priv_id)?;
+        t.flags.insert("private".into());
+        store.save_thread(&t)?;
+        store.enqueue_request(
+            &priv_id,
+            "private task".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::Thread {
+                thread: caller_id.clone(),
+            },
+            None,
+        )?;
+    }
+    let head3 = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let store = core.state.store.lock();
+        let mut t = store.thread(&priv_id)?;
+        t.flags.clear();
+        store.save_thread(&t)?;
+    }
+    let unflag_reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head3,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    assert_eq!(
+        unflag_reply["requests"], true,
+        "clearing a thread's flag must trigger requests delivery"
+    );
+    assert!(
+        unflag_reply["entries"]
+            .as_array()
+            .context("entries")?
+            .iter()
+            .any(|e| e["tbl"] == "request" && e["row"]["threadId"] == json!(priv_id)),
+        "cleared thread's open request must appear in reply"
+    );
+
+    // Re-flagging `priv_id` as `private` must also emit `requests: true` with
+    // the updated `private` flag so peers lacking that capability remove it.
+    let head4 = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let store = core.state.store.lock();
+        let mut t = store.thread(&priv_id)?;
+        t.flags.insert("private".into());
+        store.save_thread(&t)?;
+    }
+    let reflag_reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head4,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    assert_eq!(
+        reflag_reply["requests"], true,
+        "setting a thread's flag must trigger requests delivery"
+    );
+    assert!(
+        reflag_reply["entries"]
+            .as_array()
+            .context("entries")?
+            .iter()
+            .any(|e| {
+                e["tbl"] == "request"
+                    && e["row"]["threadId"] == json!(priv_id)
+                    && e["row"]["flags"]
+                        .as_array()
+                        .is_some_and(|f| f.contains(&json!("private")))
+            }),
+        "re-flagged thread's open request must carry the private flag"
+    );
+
+    // 4. Owned caller + foreign replica callee: toggling the owned caller's
+    //    flags must NOT forge `owned = 1` log rows for the foreign callee's
+    //    replicated request.
+    let foreign_callee = uuid::Uuid::new_v4().to_string();
+    let foreign_req = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        let mut rep = store.thread(&caller_id)?;
+        rep.id = foreign_callee.clone();
+        rep.host = "other-host".into();
+        rep.flags.clear();
+        store.replica_put_thread(&rep)?;
+        store.replica_put_requests(
+            "other-host",
+            &[json!({
+                "id": foreign_req,
+                "threadId": foreign_callee,
+                "callerId": caller_id,
+                "state": "active",
+            })],
+        )?;
+    }
+    let head5 = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let store = core.state.store.lock();
+        let mut t = store.thread(&caller_id)?;
+        t.flags.insert("private".into());
+        store.save_thread(&t)?;
+    }
+    let forged_owned: i64 = core.state.reader.lock().conn.query_row(
+        "SELECT count(*) FROM log WHERE seq > ?1 AND tbl = 'requests' AND key = ?2 AND owned = 1",
+        rusqlite::params![head5, &foreign_req],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        forged_owned, 0,
+        "flag change on owned caller must not log owned=1 for foreign replica callee"
+    );
+
+    // 5. Cross-host replica caller flag change via `replica_put_thread` must
+    //    re-log locally-owned open requests referencing that caller.
+    let remote_caller = uuid::Uuid::new_v4().to_string();
+    let local_callee = thread(&core, "LocalCallee")?;
+    {
+        let mut store = core.state.store.lock();
+        let mut rep = store.thread(&local_callee)?;
+        rep.id = remote_caller.clone();
+        rep.host = "other-host".into();
+        rep.flags.clear();
+        rep.rev = 1;
+        store.replica_put_thread(&rep)?;
+        store.enqueue_request(
+            &local_callee,
+            "from remote caller".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::Thread {
+                thread: remote_caller.clone(),
+            },
+            None,
+        )?;
+    }
+    let head6 = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let mut store = core.state.store.lock();
+        let mut rep = store.thread(&remote_caller)?;
+        rep.flags.insert("private".into());
+        rep.rev += 1;
+        store.replica_put_thread(&rep)?;
+    }
+    let rep_caller_reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head6,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    assert_eq!(
+        rep_caller_reply["requests"], true,
+        "replica caller flag update via replica_put_thread must trigger requests delivery"
+    );
+    assert!(
+        rep_caller_reply["entries"]
+            .as_array()
+            .context("entries")?
+            .iter()
+            .any(|e| {
+                e["tbl"] == "request"
+                    && e["row"]["threadId"] == json!(local_callee)
+                    && e["row"]["flags"]
+                        .as_array()
+                        .is_some_and(|f| f.contains(&json!("private")))
+            }),
+        "locally-owned request from newly-flagged replica caller must carry private flag"
+    );
+
+    // 6. `mark_deleted` on an owned caller triggers `requests: true` so hubs
+    //    drop open requests from the deleted caller promptly.
+    let del_caller = thread(&core, "DeletedCaller")?;
+    let del_callee = thread(&core, "DeletedCallee")?;
+    {
+        let mut store = core.state.store.lock();
+        store.enqueue_request(
+            &del_callee,
+            "before caller delete".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::Thread {
+                thread: del_caller.clone(),
+            },
+            None,
+        )?;
+    }
+    let head7 = log::head(&core.state.reader.lock().conn)?.0;
+    core.state.store.lock().mark_deleted(&del_caller)?;
+    let deleted_caller_reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head7,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    assert_eq!(
+        deleted_caller_reply["requests"], true,
+        "mark_deleted on an owned caller must trigger requests delivery"
+    );
+
+    // 7. Importing a longer manifest for caller C with changed flags via
+    //    `import_thread` must re-log open local requests referencing C so
+    //    incremental `sync::replica` delivers the updated request visibility.
+    let imp_caller = thread(&core, "ImportedCaller")?;
+    let imp_callee = thread(&core, "ImportedCallee")?;
+    let mut imported_archive = {
+        let mut store = core.state.store.lock();
+        store.enqueue_request(
+            &imp_callee,
+            "before import flag change".into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::Thread {
+                thread: imp_caller.clone(),
+            },
+            None,
+        )?;
+        store.manifest(&imp_caller)?
+    };
+    // Make the manifest strictly longer (one extra item) and add `local_only`.
+    imported_archive["schemaVersion"] = json!(5);
+    imported_archive["details"]["thread"]["flags"] = json!([crate::team_sharing::LOCAL_ONLY_FLAG]);
+    imported_archive["transcript"]
+        .as_array_mut()
+        .context("transcript")?
+        .push(json!({
+            "id": "imp-item-1",
+            "threadId": imp_caller,
+            "kind": "user",
+            "text": "imported turn",
+            "state": "complete",
+            "seq": 1,
+        }));
+    let head8 = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let mut store = core.state.store.lock();
+        let (kind, _) = store.import_thread(&imported_archive, "other-host", "Other")?;
+        assert!(matches!(kind, crate::records::Import::Replaced));
+    }
+    let imported_reply = sync::replica(
+        &core.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "generation": generation,
+            "after": head8,
+            "full": false,
+            "limitBytes": limit,
+        }))?,
+    )?;
+    assert_eq!(
+        imported_reply["requests"], true,
+        "import_thread changing caller flags must trigger requests delivery"
+    );
+    assert!(
+        imported_reply["entries"]
+            .as_array()
+            .context("entries")?
+            .iter()
+            .any(|e| {
+                e["tbl"] == "request"
+                    && e["row"]["threadId"] == json!(imp_callee)
+                    && e["row"]["flags"]
+                        .as_array()
+                        .is_some_and(|f| f.contains(&json!(crate::team_sharing::LOCAL_ONLY_FLAG)))
+            }),
+        "open local request from caller flagged via import_thread must carry local_only flag"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}

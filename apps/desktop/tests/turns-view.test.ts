@@ -34,6 +34,39 @@ describe('fromTurns', () => {
     });
   });
 
+  it('joins hidden rows to the work they time without crossing a reply', () => {
+    const hidden = (seq: number): TurnEntry => ({
+      kind: 'work',
+      id: `hidden-${seq}`,
+      seq,
+      through: seq + 63,
+      events: 0,
+      unfinished: 0,
+      startAt: work.startAt,
+      endAt: work.endAt,
+    });
+    const call = { ...work, events: 1, seq: 65, through: 128, startAt: null, endAt: null };
+    const tail = { ...hidden(129), unfinished: 1, endAt: '2026-11-16T10:06:00Z' };
+    const rows = fromTurns('a', [hidden(1), call, tail, { ...reply, seq: 193 }, hidden(194)], []);
+    expect(rows).toMatchObject([
+      {
+        itemId: 'hidden-1',
+        seqs: { seq: 1, through: 192 },
+        events: 1,
+        active: true,
+        lastTool: 'bash',
+        startAt: work.startAt,
+        endAt: tail.endAt,
+      },
+      { id: reply.id },
+      { events: 0, active: false },
+    ]);
+    const open: Item = { ...streaming, threadId: 'a', kind: 'reasoning', seq: 129 };
+    expect(fromTurns('a', [hidden(1), hidden(65)], [open])).toMatchObject([
+      { events: 0, active: true, seqs: { seq: 1, through: 129 } },
+    ]);
+  });
+
   it("takes the window's copy of an entry and adds held controls newer than the rows", () => {
     const whole: Item = { ...reply, threadId: 'a', text: 'Cut, then whole' };
     const asked: Item = {

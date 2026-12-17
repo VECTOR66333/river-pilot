@@ -269,6 +269,52 @@ async fn a_start_folds_live_threads_and_then_only_what_changed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn reopening_refolds_old_event_counts_once_without_rewriting_history() -> Result<()> {
+    use crate::stop_all_tests::{core, reopen_with};
+
+    let root = tempfile::tempdir()?;
+
+    let old = core(root.path())?;
+    let id = thread(&old, "Hidden")?;
+    call(&old, &id, "tool", "complete")?;
+    for i in 1..70 {
+        write(&old, &id, &format!("hidden-{i}"), "reasoning", json!({}))?;
+    }
+    backfill(&old)?;
+    catch_up(&old, &id)?;
+    // An older build counted every item and left a current position.
+    old.state.store.lock().conn.execute_batch(
+        "UPDATE turns SET body=json_set(body,'$.entries[0].events',items);
+         DELETE FROM maintenance WHERE task='turns_visible_events';",
+    )?;
+    let upgraded = reopen_with(old, || core(root.path())).await?;
+    assert_eq!(lists(&upgraded)?.0, std::slice::from_ref(&id));
+    let counts = || -> Result<Vec<i64>> {
+        rows(&upgraded, &id)?
+            .iter()
+            .map(|row| {
+                serde_json::from_str::<Value>(&row.body)?["entries"][0]["events"]
+                    .as_i64()
+                    .context("missing work count")
+            })
+            .collect()
+    };
+    assert_eq!(counts()?, [64, 6], "opening only invalidates the position");
+    assert_eq!(catch_up(&upgraded, &id)?, 2);
+    assert_eq!(counts()?, [1, 0]);
+    assert_eq!(rows(&upgraded, &id)?, whole(&upgraded, &id)?);
+    let core = reopen_with(upgraded, || core(root.path())).await?;
+    assert!(lists(&core)?.0.is_empty());
+    assert_eq!(catch_up(&core, &id)?, 0);
+    assert_eq!(
+        rows(&core, &id)?.iter().map(|row| row.items).sum::<i64>(),
+        70
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_deleted_threads_rows_are_forgotten() -> Result<()> {
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;

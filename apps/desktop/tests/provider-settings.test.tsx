@@ -240,7 +240,13 @@ async function show(
     capabilities = ['check_provider'],
     threads = [],
     chatgpt = chatgptAccount(),
-  }: { capabilities?: string[]; threads?: Thread[]; chatgpt?: ChatgptAccount } = {},
+    providerId,
+  }: {
+    capabilities?: string[];
+    threads?: Thread[];
+    chatgpt?: ChatgptAccount;
+    providerId?: string;
+  } = {},
 ) {
   vi.mocked(action).mockClear();
   await act(async () =>
@@ -251,7 +257,7 @@ async function show(
           configPath="/fixture/config.toml"
           updates={updates}
           chatgpt={chatgpt}
-          section="endpoints"
+          section={providerId ? { page: 'endpoints', providerId } : 'endpoints'}
           threads={threads}
           close={close}
           fail={fail}
@@ -320,6 +326,24 @@ async function press(target: Element, key: string) {
   await settle();
 }
 
+it('opens the correct sign-in group for a billing link to its second provider', async () => {
+  await show(
+    {
+      providers: own([
+        hosted(),
+        hosted('work', 'work'),
+        { ...hosted('work-messages', 'work'), api: 'messages' },
+      ]),
+      signIns: { hosted: signIn, work: signIn },
+    },
+    { providerId: 'work-messages' },
+  );
+  const expanded = (id: string) =>
+    row(id).querySelector('.provider-summary')?.getAttribute('aria-expanded');
+  expect(expanded('work')).toBe('true');
+  expect(expanded('hosted')).toBe('false');
+});
+
 async function openSheet() {
   await click(button('Add provider'));
   expect(sheet()).not.toBeNull();
@@ -360,7 +384,8 @@ it('lists each provider as one row that says how it stands, and opens on its set
       {
         endpoint: 'openai',
         group: 'openai',
-        error: 'listing models: OPENAI_API_KEY is not set in the environment that launched River Pilot',
+        error:
+          'listing models: OPENAI_API_KEY is not set in the environment that launched River Pilot',
       },
     ],
     unavailable: [],
@@ -848,7 +873,9 @@ it('says a local server is not running in its own words', async () => {
   await show({ providers: own([]) });
   await openSheet();
   await choose('Local');
-  expect(sheet()!.textContent).toContain('River Pilot connects to Local at http://localhost:9999/v1.');
+  expect(sheet()!.textContent).toContain(
+    'River Pilot connects to Local at http://localhost:9999/v1.',
+  );
   await click(button('Connect', sheet()!));
   expect(sheet()!.querySelector('[role="alert"]')!.textContent).toBe(
     'Couldn’t reach localhost:9999. Is Local running?',

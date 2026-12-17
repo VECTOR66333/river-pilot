@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { URL } from 'node:url';
-import { browser, $ } from '@wdio/globals';
+import { browser, $, $$ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 import { readTranscript } from './transcript.mjs';
 
@@ -73,7 +73,127 @@ async function gateWaiting(url) {
   return (await response.json()).waiting;
 }
 
+async function release(url) {
+  const response = await fetch(url, {
+    method: 'POST',
+    signal: globalThis.AbortSignal.timeout(3000),
+  });
+  assert.equal(response.status, 204);
+}
+
+const burstGate = (name) =>
+  new URL(`/test/gates/burst-${name}`, process.env.RIVER_PILOT_TEST_MODEL_URL);
+const summaries = () =>
+  $$('.messages-content .collapsed-updates > summary').map((row) => row.getText());
+
+async function triggerRecovery(scenario) {
+  const prompt = `empty reasoning fixture ${scenario}`;
+  const followup = `${prompt} follow-up`;
+  const id = await start(prompt);
+  const gate = burstGate(scenario);
+  await browser.waitUntil(() => gateWaiting(gate), { timeoutMsg: 'Burst never reached item 256' });
+  // The provider writing frames is not a barrier for the desktop processing them.
+  await browser.waitUntil(
+    async () => {
+      const thoughts = (await items(id)).filter((item) => item.kind === 'reasoning');
+      return thoughts.filter((item) => item.state === 'complete').length === 255;
+    },
+    { timeoutMsg: 'Expected 255 completed thoughts before steering' },
+  );
+  await $('.collapsed-updates[data-active] > summary .shimmer').waitForDisplayed();
+  const active = await summaries();
+  assert.equal(active.length, 1);
+  assert.match(active[0], /Thinking/);
+  assert.doesNotMatch(active[0], /\d+ events?\b/);
+
+  const request = randomUUID();
+  await invoke('act', {
+    action: { action: 'send', id, request, delivery: 'steer', prompt: followup },
+  });
+  await browser.waitUntil(
+    async () => (await items(id)).some((item) => item.kind === 'user' && item.id === request),
+    { timeoutMsg: 'The running turn never accepted the follow-up' },
+  );
+  await release(gate);
+  await browser.waitUntil(async () => !(await gateWaiting(burstGate(`${scenario}-disconnect`))), {
+    timeoutMsg: 'The client did not close the stalled stream',
+  });
+  const checkRequests = async () => {
+    const url = new URL(`/test/burst/${scenario}`, process.env.RIVER_PILOT_TEST_MODEL_URL);
+    const response = await fetch(url, { signal: globalThis.AbortSignal.timeout(3000) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), [[prompt], [prompt, followup]]);
+  };
+  return { id, checkRequests };
+}
+
+async function checkReply(id) {
+  await $('.messages[data-history-loaded="true"] .message.assistant').waitForDisplayed();
+  const transcript = await items(id);
+  assert.ok(!transcript.some((item) => item.kind === 'error' || item.state === 'running'));
+  assert.equal(transcript.filter((item) => item.kind === 'reasoning').length, 1);
+  const replies = transcript.filter((item) => item.kind === 'assistant');
+  assert.equal(replies.length, 1);
+  assert.ok(replies[0].reply);
+  const rendered = await $$('.messages-content .message.assistant').map((row) => row.getText());
+  assert.equal(rendered.length, 1);
+  assert.match(rendered[0], /Recovered after empty reasoning/);
+  // Only the replacement's visible reasoning summary counts.
+  const work = await summaries();
+  assert.equal(work.length, 1);
+  assert.match(work[0], /^1 event\b/);
+}
+
 describe('Stream retries', () => {
+  it('disconnects a repeating answer without committing a reply or retrying', async () => {
+    const id = await start('repeating response fixture');
+    await browser.waitUntil(async () => (await thread(id)).status === 'failed');
+    const gate = new URL(
+      '/test/gates/repeating-disconnect',
+      process.env.RIVER_PILOT_TEST_MODEL_URL,
+    );
+    await browser.waitUntil(async () => !(await gateWaiting(gate)));
+    assert.ok(!(await retryEvents()).some((event) => event.retry));
+    const transcript = await items(id);
+    assert.ok(!transcript.some((item) => item.kind === 'assistant' || item.state === 'running'));
+  });
+
+  it('rejects a terminal-only loop before saving, running a tool or continuing', async () => {
+    const id = await start('terminal-only loop fixture');
+    await browser.waitUntil(async () => (await thread(id)).status === 'failed');
+    const transcript = await items(id);
+    assert.ok(transcript.some((item) => item.kind === 'error' && /repeating/.test(item.text)));
+    assert.ok(!transcript.some((item) => item.kind === 'assistant' || item.kind === 'tool'));
+    const url = new URL('/test/burst/terminal', process.env.RIVER_PILOT_TEST_MODEL_URL);
+    assert.equal((await (await fetch(url)).json()).length, 1);
+  });
+
+  it('recovers once from hidden reasoning with the accepted follow-up and reopens the reply', async () => {
+    const { id, checkRequests } = await triggerRecovery('recover');
+    await browser.waitUntil(async () => (await thread(id)).status === 'idle');
+    await checkReply(id);
+    await browser.refresh();
+    await $(`[data-thread="${id}"] .thread-indicator.idle`).waitForExist();
+    await checkReply(id);
+    await checkRequests();
+  });
+
+  it('closes the replacement stream on Stop without another call or reply', async () => {
+    const { id, checkRequests } = await triggerRecovery('stop');
+    const gate = burstGate('stop-replacement');
+    await browser.waitUntil(() => gateWaiting(gate), { timeoutMsg: 'No replacement call to stop' });
+    await $('button[aria-label="Stop"]').click();
+    await browser.waitUntil(async () => (await thread(id)).status === 'idle');
+    await browser.waitUntil(async () => !(await gateWaiting(gate)), {
+      timeoutMsg: 'Stop left the replacement request open',
+    });
+    assert.equal((await thread(id)).queuePaused, true);
+    assert.ok(
+      !(await items(id)).some((item) => item.kind === 'assistant' || item.kind === 'error'),
+    );
+    await checkRequests();
+  });
+
   it('shows retry progress through reconnect and reload, discards partial output, and runs tools once', async () => {
     const id = await start('retry interrupted stream fixture');
     const gate = new URL('/test/gates/retry-reconnected', process.env.RIVER_PILOT_TEST_MODEL_URL);
@@ -98,11 +218,7 @@ describe('Stream retries', () => {
       await $('.retry-status').waitForDisplayed();
       assert.equal((await thread(id)).retry.attempt, 2);
     } finally {
-      const response = await fetch(gate, {
-        method: 'POST',
-        signal: globalThis.AbortSignal.timeout(3000),
-      });
-      assert.equal(response.status, 204);
+      await release(gate);
     }
     await $('button=Allow once').waitForDisplayed();
     assert.equal((await items(id)).filter((item) => item.kind === 'approval').length, 1);

@@ -22,7 +22,7 @@ import { ErrorDetails } from './ErrorDetails';
 import { isLocal } from './hosts';
 import { imeKey } from './keys';
 import { modelCount, problemLabel, problemText } from './providerCheck';
-import { providerGroups } from './providerGroups';
+import { groupLead, providerGroups } from './providerGroups';
 import { ProviderBillingCard } from './ProviderBillingCard';
 import { refreshProviderBilling, useAccountBilling } from './providerBilling';
 import { ProviderLimitsCard, ProviderLimitsInline } from './UsageLimits';
@@ -390,6 +390,7 @@ export interface ProviderCatalog {
  * on blur, as Settings' other fields do.
  */
 export function ProviderSettings({
+  initialProvider,
   providers,
   saved,
   stage,
@@ -405,6 +406,7 @@ export function ProviderSettings({
   saving,
   fail,
 }: {
+  initialProvider?: string;
   providers: ProviderConfig[];
   saved: ProviderConfig[];
   stage(providers: ProviderConfig[]): void;
@@ -472,6 +474,10 @@ export function ProviderSettings({
       row?.querySelector<HTMLElement>('.provider-summary')?.focus();
     });
   };
+  useEffect(() => {
+    const lead = initialProvider && groupLead(latest.current, initialProvider);
+    if (lead) show(lead.id);
+  }, [initialProvider]);
   const add = (
     <button
       type="button"

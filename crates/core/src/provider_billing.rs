@@ -1,7 +1,10 @@
 //! Account plans, subscriptions, credit balances, and self-serve checkout/portal
 //! actions reported by sign-in presets' services (`crate::provider::Billing`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, StatusCode};
@@ -16,6 +19,44 @@ use crate::{
         BoundAccount, bound_accounts, safe_https_url, session_still_current, validate_amount_cents,
     },
 };
+
+pub(crate) const VERSION_EVENT: &str = "river-pilot-min-client-version";
+
+/// Only a River Pilot billing preset's service can suggest an update. Check
+/// the final response origin, too: a redirect or custom model URL isn't it.
+pub(crate) struct VersionAdvice {
+    service: reqwest::Url,
+    header: reqwest::header::HeaderName,
+    events: Arc<dyn crate::app::Events>,
+}
+
+impl VersionAdvice {
+    pub(crate) fn for_preset(core: &Core, preset: &Preset) -> Option<Self> {
+        let billing = preset.billing.as_ref()?;
+        Some(Self {
+            header: billing.min_client_version_header.parse().ok()?,
+            service: reqwest::Url::parse(&billing.account_url).ok()?,
+            events: core.events.clone(),
+        })
+    }
+
+    pub(crate) fn observe(&self, url: &reqwest::Url, headers: &reqwest::header::HeaderMap) {
+        let mut values = headers.get_all(&self.header).iter();
+        if let Some(value) = values.next().and_then(|v| v.to_str().ok())
+            && values.next().is_none()
+            && (1..=256).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            && url.origin() == self.service.origin()
+        {
+            // The desktop knows its installed version; the daemon's can differ.
+            let _ = self
+                .events
+                .emit(VERSION_EVENT, Value::String(value.to_owned()));
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct ProviderBilling {
@@ -57,6 +98,12 @@ pub struct BillingSubscriptionView {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_period_end_ms: Option<i64>,
+    #[serde(
+        alias = "graceUntilMs",
+        deserialize_with = "grace_deadline",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grace_until_ms: Option<i64>,
     pub cancel_at_period_end: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub products: Vec<String>,
@@ -488,6 +535,11 @@ fn sanitize_plan(raw: BillingPlanView) -> Option<BillingPlanView> {
     })
 }
 
+// A malformed optional deadline must not hide the subscription or its payment warning.
+fn grace_deadline<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i64>, D::Error> {
+    Ok(Value::deserialize(input)?.as_i64().filter(|&ms| ms > 0))
+}
+
 fn sanitize_subscription(raw: BillingSubscriptionView) -> Option<BillingSubscriptionView> {
     Some(BillingSubscriptionView {
         id: sanitize_text(&raw.id)?,
@@ -495,6 +547,7 @@ fn sanitize_subscription(raw: BillingSubscriptionView) -> Option<BillingSubscrip
         rail: sanitize_text(&raw.rail).unwrap_or_default(),
         status: sanitize_text(&raw.status)?,
         current_period_end_ms: raw.current_period_end_ms.filter(|&ms| ms > 0),
+        grace_until_ms: raw.grace_until_ms,
         cancel_at_period_end: raw.cancel_at_period_end,
         products: raw
             .products
@@ -621,7 +674,11 @@ async fn read_one(core: &Core, source: &BoundAccount<'_, Billing>) -> Outcome {
         }
     }
 
-    if plan.is_none() && !checkout_enabled && answer.wallet.balance_micro_usd <= 0 {
+    if plan.is_none()
+        && subscription.is_none()
+        && !checkout_enabled
+        && answer.wallet.balance_micro_usd <= 0
+    {
         return Outcome::Empty;
     }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState},
     future::Future,
     hash::BuildHasher,
     pin::Pin,
@@ -815,6 +815,12 @@ pub struct Outage {
 #[derive(Debug)]
 pub enum RequestError {
     ContextLimit(String),
+    /// Only the coordinator can retry this with up-to-date inputs.
+    EmptyReasoningBurst {
+        count: usize,
+        elapsed: Duration,
+        unsafe_to_replay: bool,
+    },
     Exhausted {
         message: String,
         attempts: u32,
@@ -1140,6 +1146,10 @@ impl std::fmt::Display for RequestError {
             } => write!(
                 f,
                 "{message} (after {attempts} attempts; send the thread a message to retry)"
+            ),
+            Self::EmptyReasoningBurst { .. } => write!(
+                f,
+                "The model kept returning empty reasoning items. Send a message to retry."
             ),
             Self::Terminal(message) | Self::ContextLimit(message) => write!(f, "{message}"),
             Self::Paused { message, .. } if message.is_empty() => {
@@ -1918,7 +1928,7 @@ impl HttpClient {
         let mut body = response.bytes_stream();
         let mut frames = SseFrames::default();
         let mut completion = Completion::default();
-        let mut open_reasoning: HashSet<String> = HashSet::new();
+        let mut burst = ReasoningBurst::default();
         let started_at = tokio::time::Instant::now();
         let mut last_event_at = started_at;
         let mut phase = StreamPhase::FirstEvent;
@@ -1954,12 +1964,11 @@ impl HttpClient {
                     return Err(refused);
                 }
                 let event_type = event["type"].as_str().unwrap_or("");
+                burst.observe_progress(event_type, &event);
                 match event_type {
                     "response.output_item.added" => {
                         let item = self.dialect.output_item(event["item"].clone())?;
-                        if let Item::Reasoning(reasoning) = &item {
-                            open_reasoning.insert(reasoning.id.clone());
-                        }
+                        burst.observe_item(&item, false)?;
                         let _ = sink.send(StreamEvent::ItemAdded(item)).await;
                     }
                     "response.output_text.delta" => {
@@ -1988,9 +1997,7 @@ impl HttpClient {
                     }
                     "response.output_item.done" => {
                         let item = self.dialect.output_item(event["item"].clone())?;
-                        if let Item::Reasoning(reasoning) = &item {
-                            open_reasoning.remove(&reasoning.id);
-                        }
+                        burst.observe_item(&item, true)?;
                         completion.items.push(item.clone());
                         let _ = sink.send(StreamEvent::ItemDone(item)).await;
                     }
@@ -2030,7 +2037,14 @@ impl HttpClient {
                             })
                             .map(|value| self.dialect.output_item(value.clone()))
                             .collect::<Result<Vec<_>, _>>()?;
-                        completion.items.extend(cut);
+                        // A token-limited answer may first appear in the terminal
+                        // snapshot. Run it through the same guards before continuing.
+                        for item in cut {
+                            if item.has_assistant_text() {
+                                let _ = sink.send(StreamEvent::ItemDone(item.clone())).await;
+                            }
+                            completion.items.push(item);
+                        }
                         completion.usage = Usage::of_response(response);
                         completion.response_id = response["id"].as_str().unwrap_or("").to_owned();
                         completion.truncated = true;
@@ -2056,7 +2070,7 @@ impl HttpClient {
                     _ => {}
                 }
                 if is_responses_progress_event(event_type) {
-                    phase = if open_reasoning.is_empty() {
+                    phase = if burst.open.is_empty() {
                         StreamPhase::Idle
                     } else {
                         StreamPhase::Thinking
@@ -2119,6 +2133,129 @@ impl HttpClient {
     }
 }
 
+/// Hidden reasoning is normal. Only a dense run of completed, empty items
+/// without intervening progress signals a stall. Never cap time spent thinking.
+#[derive(Default)]
+struct ReasoningBurst {
+    empty: VecDeque<Instant>,
+    // Reuse the stream timeout's set of open items. The bit records whether
+    // this item's visible summary arrived before its completion.
+    open: HashMap<String, bool>,
+    // A provider can send a summary delta without an item start. Don't
+    // enter the thinking timeout or retain an unbounded set of orphan IDs.
+    unannounced: VecDeque<String>,
+    unsafe_to_replay: bool,
+}
+
+impl ReasoningBurst {
+    fn observe_progress(&mut self, kind: &str, event: &Value) {
+        // After the first visible token, normal answer deltas cannot change
+        // either the replay decision or an already empty counter.
+        if self.unsafe_to_replay && self.empty.is_empty() && kind == "response.output_text.delta" {
+            return;
+        }
+        let hosted = is_hosted_progress(kind);
+        self.unsafe_to_replay |= hosted;
+        let text = match kind {
+            "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.content_part.added"
+            | "response.content_part.done" => &event["part"]["text"],
+            "response.mcp_call_arguments.delta"
+            | "response.code_interpreter_call_code.delta"
+            | "response.refusal.delta"
+            | "response.output_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta" => &event["delta"],
+            "response.output_text.done"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done" => &event["text"],
+            "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
+                &event["arguments"]
+            }
+            "response.code_interpreter_call_code.done" => &event["code"],
+            "response.refusal.done" => &event["refusal"],
+            _ if hosted => {
+                self.empty.clear();
+                return;
+            }
+            _ => return,
+        };
+        if text.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            self.empty.clear();
+            self.unsafe_to_replay |= matches!(
+                kind,
+                "response.output_text.delta"
+                    | "response.output_text.done"
+                    | "response.refusal.delta"
+                    | "response.refusal.done"
+                    | "response.content_part.added"
+                    | "response.content_part.done"
+            );
+            if kind.starts_with("response.reasoning_")
+                && let Some(id) = event["item_id"].as_str()
+            {
+                if let Some(visible) = self.open.get_mut(id) {
+                    *visible = true;
+                } else if !self.unannounced.iter().any(|key| key == id) {
+                    // Retain overlapping summaries without growing on missing ends.
+                    if self.unannounced.len() == 32 {
+                        self.unannounced.pop_front();
+                    }
+                    self.unannounced.push_back(id.to_owned());
+                }
+            }
+        }
+    }
+
+    fn observe_item(&mut self, item: &Item, done: bool) -> Result<(), RequestError> {
+        if let Item::Reasoning(r) = item {
+            let visible = r.text_parts().any(|s| !s.trim().is_empty());
+            let orphan = self
+                .unannounced
+                .iter()
+                .position(|id| id == &r.id)
+                .and_then(|index| self.unannounced.remove(index))
+                .is_some();
+            if done {
+                if !self.open.remove(&r.id).unwrap_or(false) && !visible && !orphan {
+                    return self.finish_empty(Instant::now());
+                }
+            } else {
+                *self.open.entry(r.id.clone()).or_default() |= visible || orphan;
+            }
+            if visible {
+                self.empty.clear();
+            }
+        } else if is_visible_added(item) || item.has_assistant_text() {
+            self.empty.clear();
+        }
+        Ok(())
+    }
+
+    fn finish_empty(&mut self, now: Instant) -> Result<(), RequestError> {
+        const WINDOW: Duration = Duration::from_secs(30);
+        const LIMIT: usize = 256;
+        while self
+            .empty
+            .front()
+            .is_some_and(|start| now.duration_since(*start) > WINDOW)
+        {
+            self.empty.pop_front();
+        }
+        self.empty.push_back(now);
+        if self.empty.len() >= LIMIT {
+            return Err(RequestError::EmptyReasoningBurst {
+                count: self.empty.len(),
+                elapsed: now.duration_since(self.empty[0]),
+                unsafe_to_replay: self.unsafe_to_replay,
+            });
+        }
+        Ok(())
+    }
+}
+
 fn is_responses_progress_event(event_type: &str) -> bool {
     matches!(
         event_type,
@@ -2139,7 +2276,14 @@ fn is_responses_progress_event(event_type: &str) -> bool {
             | "response.reasoning_text.done"
             | "response.function_call_arguments.delta"
             | "response.function_call_arguments.done"
-            | "response.web_search_call.in_progress"
+            | "response.completed"
+    ) || is_hosted_progress(event_type)
+}
+
+fn is_hosted_progress(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "response.web_search_call.in_progress"
             | "response.web_search_call.searching"
             | "response.web_search_call.completed"
             | "response.file_search_call.in_progress"
@@ -2162,7 +2306,6 @@ fn is_responses_progress_event(event_type: &str) -> bool {
             | "response.mcp_list_tools.in_progress"
             | "response.mcp_list_tools.completed"
             | "response.mcp_list_tools.failed"
-            | "response.completed"
     )
 }
 
@@ -2367,6 +2510,66 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn empty_reasoning_uses_an_inclusive_rolling_window() {
+        let start = Instant::now();
+        let mut burst = ReasoningBurst::default();
+        for i in 0..500 {
+            burst.finish_empty(start + Duration::from_secs(i)).unwrap();
+        }
+        assert_eq!(burst.empty.len(), 31);
+        // The first of 256 falls outside, then the next is exactly 30s old.
+        let now = start + Duration::from_secs(600);
+        burst
+            .finish_empty(now - Duration::from_millis(30001))
+            .unwrap();
+        burst.finish_empty(now - Duration::from_secs(30)).unwrap();
+        for _ in 0..254 {
+            burst.finish_empty(now).unwrap();
+        }
+        assert!(
+            matches!(burst.finish_empty(now), Err(RequestError::EmptyReasoningBurst { count: 256, elapsed, .. }) if elapsed == Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn empty_hosted_deltas_do_not_mask_a_stall_or_permit_replay() {
+        let mut burst = ReasoningBurst::default();
+        burst.finish_empty(Instant::now()).unwrap();
+        burst.observe_progress("response.mcp_call_arguments.delta", &json!({"delta":""}));
+        assert_eq!(burst.empty.len(), 1);
+        assert!(burst.unsafe_to_replay);
+    }
+
+    #[test]
+    fn real_progress_breaks_the_streak_but_only_committed_output_blocks_replay() {
+        for (kind, event, unsafe_to_replay) in [
+            (
+                "response.output_text.delta",
+                json!({"delta":"answer"}),
+                true,
+            ),
+            ("response.output_text.done", json!({"text":"answer"}), true),
+            (
+                "response.function_call_arguments.delta",
+                json!({"delta":"{"}),
+                false,
+            ),
+            ("response.web_search_call.searching", json!({}), true),
+            (
+                "response.reasoning_text.delta",
+                json!({"delta":"summary"}),
+                false,
+            ),
+        ] {
+            let mut burst = ReasoningBurst::default();
+            burst.finish_empty(Instant::now()).unwrap();
+            burst.observe_progress(kind, &event);
+            assert!(burst.empty.is_empty());
+            assert_eq!(burst.unsafe_to_replay, unsafe_to_replay);
+        }
+    }
 
     #[test]
     fn only_a_402_naming_the_affordable_reply_counts() {

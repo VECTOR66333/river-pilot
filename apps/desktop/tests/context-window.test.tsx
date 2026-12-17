@@ -4,11 +4,13 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
 import { ContextWindowMenu } from '../src/ContextWindowMenu';
+import { setHostsForTest } from '../src/hosts';
 import { NewThread } from '../src/NewThread';
-import { defaultConfig, type Thread } from '../src/types';
+import { defaultConfig, type Config, type Thread } from '../src/types';
 
 vi.mock('../src/api', () => ({ act: vi.fn(), workflow: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 const project = { root: '/repo', name: 'repo' };
 const created = vi.fn();
 const close = vi.fn();
@@ -39,15 +41,17 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  setHostsForTest({});
   vi.resetAllMocks();
   vi.unstubAllGlobals();
 });
 
-async function renderNewThread(model = 'gpt-5.5') {
+async function renderNewThread(model = 'gpt-5.5', config = defaultConfig, initialHost?: string) {
   await act(async () =>
     root.render(
       <NewThread
-        config={defaultConfig}
+        config={config}
+        initialHost={initialHost}
         model={model}
         effort="high"
         threads={[]}
@@ -116,4 +120,104 @@ it('offers the thread menu tiers, shows canonical over legacy selection, and res
   expect(choose).toHaveBeenLastCalledWith(null);
   await act(async () => options[1].click());
   expect(choose).toHaveBeenLastCalledWith(1_000_000);
+});
+
+/**
+ * This computer has a ChatGPT provider alone; the linked host vm-ada, whose
+ * model list this window has not loaded, runs Gemini.
+ */
+const mac: Config = {
+  ...defaultConfig,
+  providers: [
+    { id: 'chatgpt', api: 'responses', baseUrl: 'https://chatgpt.example', credential: 'none' },
+  ],
+};
+
+function linkHost() {
+  setHostsForTest({
+    self: { id: 'mac-host', name: 'the Mac' },
+    config: { defaultHost: '', hosts: [{ name: 'vm-ada', workspace: '', command: [] }] },
+    hosts: [{ id: 'vm-host', name: 'vm-ada', state: 'connected' }],
+  });
+}
+
+it.each([
+  // On the linked host, as its daemon reads the reference: Gemini's tiers, 1M first.
+  ['vm-host', 'gemini/gemini-4-carbon', '1M', ['Model default (1M)', '200K'], 200_000],
+  // Here, by this computer's own provider.
+  ['mac-host', 'chatgpt/gpt-6.2-astra', '272K', ['Model default (272K)', '1M'], 1_000_000],
+] as const)(
+  'offers the thread menu the tiers of the host that runs it (%s)',
+  async (host, model, label, labels, other) => {
+    linkHost();
+    const choose = vi.fn();
+    const thread = { model, contextWindow: null, window: 0, host } as Thread;
+    await act(async () =>
+      root.render(<ContextWindowMenu config={mac} thread={thread} choose={choose} />),
+    );
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!;
+    expect(trigger.textContent).toContain(label);
+    await act(async () => trigger.click());
+    const options = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(options.map((option) => option.textContent)).toEqual(labels);
+    expect(options[0].getAttribute('aria-checked')).toBe('true');
+    // The default stays no choice, so the host keeps its own default.
+    await act(async () => options[0].click());
+    expect(choose).toHaveBeenLastCalledWith(null);
+    await act(async () => options[1].click());
+    expect(choose).toHaveBeenLastCalledWith(other);
+  },
+);
+
+it('offers a new thread on a linked host that host’s tiers and creates it on its default', async () => {
+  linkHost();
+  await renderNewThread('gemini/gemini-4-carbon', mac, 'vm-ada');
+  const picker = container.querySelector<HTMLSelectElement>('[aria-label="Context window"]')!;
+  expect([...picker.options].map((option) => [option.value, option.textContent])).toEqual([
+    ['', 'Model default (1M)'],
+    ['200000', '200K'],
+  ]);
+  await select('Workspace', '/repo');
+  await act(async () => {
+    container
+      .querySelector('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const call = vi.mocked(workflow).mock.calls.find((call) => call[1] === 'create')!;
+  expect(call[2]).toMatchObject({
+    host: 'vm-ada',
+    model: 'gemini/gemini-4-carbon',
+    contextWindow: null,
+  });
+});
+
+it('drops a new thread’s tier when another host makes it the default, and keeps it dropped', async () => {
+  linkHost();
+  await renderNewThread('gemini/gemini-4-carbon', mac, 'vm-ada');
+  const picker = () => container.querySelector<HTMLSelectElement>('[aria-label="Context window"]')!;
+  const hostChoice = (label: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (choice) => choice.textContent === label,
+    )!;
+  await select('Context window', '200000');
+  expect(picker().value).toBe('200000');
+  // Here, without a Gemini provider, 200K is the model's default: no choice.
+  await act(async () => hostChoice('the Mac').click());
+  expect([...picker().options].map((option) => option.textContent)).toEqual([
+    'Model default (200K)',
+    '1M',
+  ]);
+  expect(picker().value).toBe('');
+  expect(picker().selectedIndex).toBe(0);
+  // Back on vm-ada, the dropped choice does not return.
+  await act(async () => hostChoice('vm-ada').click());
+  expect(picker().value).toBe('');
+  await select('Workspace', '/repo');
+  await act(async () => {
+    container
+      .querySelector('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const call = vi.mocked(workflow).mock.calls.find((call) => call[1] === 'create')!;
+  expect(call[2]).toMatchObject({ host: 'vm-ada', contextWindow: null });
 });

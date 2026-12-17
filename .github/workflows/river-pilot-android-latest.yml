@@ -1,0 +1,63 @@
+name: River Pilot Android latest APK
+
+# Gives the river-pilot-android/latest page its own copy of the APK it names, so
+# releases/download/river-pilot-android/latest/river-pilot-android.apk always
+# downloads the current one (apps/android/scripts/android-latest-apk.sh).
+#
+# It runs after every River Pilot Android run instead of inside it: a workflow_run
+# job runs this file and that script as main has them, whichever commit the
+# Android run built. A release-* tag on an older commit runs that commit's
+# publisher, which moves the page; this run then makes the page's APK follow.
+# So it is not limited to runs of main, and not to runs that succeeded: a run
+# can move the page and fail in a later step.
+#
+# It takes nothing from the run that started it: no artifact, no code, no
+# input. It reads which release the page names and copies that release's APK,
+# checked against the SHA-256 GitHub reports for it.
+#
+# Its own concurrency group: GitHub keeps one running and one waiting job in a
+# group, so sharing the Android release job's group would let this job push a
+# waiting release out of it. The script does not need the two to alternate: it
+# reads which release the page names again before it swaps the APK in, and the
+# Android run that moved the page starts another run of this when it ends.
+
+on:
+  workflow_run:
+    workflows: [River Pilot Android]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Action pins are full-length commit SHAs.
+jobs:
+  latest-apk:
+    name: River Pilot Android latest APK (advisory)
+    # Only after the Android runs that can publish, a push or a dispatch in this
+    # repository: this job writes to a release, so never for a fork's run.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.head_repository.full_name == github.repository
+          && (github.event.workflow_run.event == 'push'
+              || github.event.workflow_run.event == 'workflow_dispatch'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: river-pilot-android-latest
+      cancel-in-progress: false
+    steps:
+      # The default branch's script, whatever ref the Android run or a dispatch
+      # names.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Give the latest page the APK it names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # exec: on a cancel or timeout the runner signals only the step's own
+        # process, and the script must be that process to put the old APK back.
+        run: exec apps/android/scripts/android-latest-apk.sh

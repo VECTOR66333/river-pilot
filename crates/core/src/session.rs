@@ -1372,6 +1372,7 @@ pub const EVENTS: &[&str] = &[
     "river-pilot-daily",
     "river-pilot-error",
     "river-pilot-notices",
+    crate::provider_billing::VERSION_EVENT,
     "river-pilot-chatgpt",
     crate::peers::HOST_MODELS_CHANGED,
     "river-pilot-open-document",
@@ -5386,6 +5387,9 @@ async fn transcript_page_for_session(
     allow_stale: bool,
 ) -> Result<Value> {
     if !matches!(actor, Actor::Peer(_)) {
+        if let Some(page) = crate::peers::owner_page(core, &thread_id, before).await? {
+            return Ok(page);
+        }
         if allow_stale {
             core.state
                 .allow_stale_threads

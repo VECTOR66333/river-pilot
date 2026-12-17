@@ -583,6 +583,8 @@ impl Store {
                     self.replica_clear_complete(&thread.id)?;
                 }
                 let was_flagged = !local.flags.is_empty();
+                let flags_changed =
+                    local.flags != thread.flags || (!local.deleted && thread.deleted);
                 if !thread.deleted {
                     thread.draft = local.draft;
                     thread.scroll_anchor = local.scroll_anchor;
@@ -590,20 +592,26 @@ impl Store {
                 thread.scroll = local.scroll;
                 thread.position = local.position;
                 thread.hub_rev = local.hub_rev;
-                self.replica_write(&thread, was_flagged)?;
+                self.replica_write(&thread, was_flagged, flags_changed)?;
                 thread
             }
             None => {
                 thread.position = self.next_position()?;
                 thread.hub_rev = 0;
-                self.replica_write(&thread, false)?;
+                let flags_changed = !thread.flags.is_empty() || thread.deleted;
+                self.replica_write(&thread, false, flags_changed)?;
                 thread
             }
         };
         Ok((shown_here(&stored, sent)?, true))
     }
 
-    fn replica_write(&mut self, thread: &Thread, was_flagged: bool) -> Result<()> {
+    fn replica_write(
+        &mut self,
+        thread: &Thread,
+        was_flagged: bool,
+        flags_changed: bool,
+    ) -> Result<()> {
         let body = serde_json::to_string(thread)?;
         let now_flagged = !thread.flags.is_empty();
         let blocked_for_sharing = crate::artifact_shares::is_thread_blocked_for_sharing(thread);
@@ -613,6 +621,13 @@ impl Store {
                     "INSERT INTO threads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
                     params![thread.id, body],
                 )?;
+                if flags_changed {
+                    crate::delegation::relog_owned_requests_for_flag_change(
+                        conn,
+                        &thread.id,
+                        &store.host,
+                    )?;
+                }
                 let marked = if blocked_for_sharing {
                     crate::artifact_shares::mark_thread_shares_pending_revoke_conn(
                         conn, &thread.id,
@@ -1343,15 +1358,48 @@ impl Store {
         Ok(())
     }
 
+    /// Records that this daemon reads `host`'s transcripts through
+    /// (`peers::reads_through`), and that none of its copies of them is
+    /// complete, nor becomes so while it does (`replica_mark_complete`): a
+    /// daemon that copies them again reads each from its owner first.
+    pub fn replica_read_through(&self, host: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO replica_through(host) VALUES(?1)",
+            [host],
+        )?;
+        self.conn.execute(
+            "DELETE FROM replica_complete WHERE thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?1)",
+            [host],
+        )?;
+        Ok(())
+    }
+
+    /// Records that this daemon copies `host`'s transcripts.
+    pub fn replica_copied(&self, host: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM replica_through WHERE host=?1", [host])?;
+        Ok(())
+    }
+
+    /// Whether this daemon read `host`'s transcripts through when it last
+    /// caught up with it (`replica_read_through`).
+    pub fn replica_reads_through(&self, host: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM replica_through WHERE host=?1)",
+            [host],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Records that a replica's items were brought current from the owner,
     /// unless it is a fork still copying its history: what was read of it is
     /// partial, and a build without the completion invalidation, after a
     /// rollback, would keep it as complete.
     pub fn replica_mark_complete(&self, thread_id: &str) -> Result<()> {
-        if self
-            .find_thread(thread_id)?
-            .is_some_and(|thread| crate::fork::copying(&thread))
-        {
+        let Some(thread) = self.find_thread(thread_id)? else {
+            return Ok(());
+        };
+        if crate::fork::copying(&thread) || self.replica_reads_through(&thread.host)? {
             return Ok(());
         }
         self.conn.execute(
@@ -1772,10 +1820,63 @@ pub fn apply_runtime(core: &Core, peer: &str, mut payloads: Vec<Value>) -> Vec<R
     if payloads.is_empty() {
         return Vec::new();
     }
+    let through = core
+        .state
+        .peers
+        .get(peer)
+        .filter(|linked| crate::peers::reads_through(core, linked));
+    let Some(linked) = through else {
+        return write_and_emit(core, peer, payloads, Items::Copied)
+            .into_iter()
+            .map(|shown| shown.map(drop))
+            .collect();
+    };
+    let newest: Vec<Option<(String, i64)>> = payloads
+        .iter()
+        .map(|payload| {
+            let seq = newest_seq(
+                payload
+                    .get("item")
+                    .into_iter()
+                    .chain(payload["items"].as_array().into_iter().flatten()),
+            )?;
+            Some((payload["threadId"].as_str()?.to_owned(), seq))
+        })
+        .collect();
+    let shown = if payloads.iter().all(writes_nothing) {
+        pass_items(core, peer, std::mem::take(&mut payloads))
+    } else {
+        write_and_emit(core, peer, payloads, Items::Passed)
+    };
+    for (shown, newest) in shown.iter().zip(newest) {
+        if let (Ok(true), Some((thread_id, seq))) = (shown, newest) {
+            linked.passed(&thread_id, seq);
+        }
+    }
+    shown.into_iter().map(|shown| shown.map(drop)).collect()
+}
+
+/// The highest transcript seq among `items`.
+pub(crate) fn newest_seq<'a>(items: impl IntoIterator<Item = &'a Value>) -> Option<i64> {
+    items
+        .into_iter()
+        .filter_map(|item| item["seq"].as_i64())
+        .max()
+}
+
+/// Writes a run of runtime events from `peer` under one store lock, then
+/// re-emits each that the store did not drop. Returns, per event, whether
+/// it reached this daemon's clients.
+fn write_and_emit(
+    core: &Core,
+    peer: &str,
+    mut payloads: Vec<Value>,
+    items: Items,
+) -> Vec<Result<bool>> {
     let shared = crate::peers::is_shared_host(core, peer);
     let written = {
         let mut store = core.state.store.lock();
-        write_runtime_run_mode(&mut store, peer, &mut payloads, shared)
+        write_runtime_run_mode(&mut store, peer, &mut payloads, shared, items)
     };
     if written
         .iter()
@@ -1787,8 +1888,77 @@ pub fn apply_runtime(core: &Core, peer: &str, mut payloads: Vec<Value>) -> Vec<R
         .into_iter()
         .zip(payloads)
         .map(|(written, payload)| match written? {
-            Written::Dropped => Ok(()),
-            Written::Shown | Written::Deleted => core.emit_from(peer, "river-pilot-event", payload),
+            Written::Dropped => Ok(false),
+            Written::Shown | Written::Deleted => core
+                .emit_from(peer, "river-pilot-event", payload)
+                .map(|()| true),
+        })
+        .collect()
+}
+
+/// What a hub does with the transcript items a peer's runtime event carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Items {
+    /// Writes them into its copy of the thread.
+    Copied,
+    /// Writes only the ones that ask or alert the user (`asks_or_alerts`)
+    /// and leaves the rest to its windows: the peer serves the thread's
+    /// pages (`peers::reads_through`).
+    Passed,
+}
+
+/// Whether `item` asks the user something or alerts them: an approval, a
+/// question or a system item. A hub keeps these of a thread it reads
+/// through, since its badges, notifications and phones read them from this
+/// store; `link::serve::tail_peer_wants` forwards the same three kinds of
+/// every thread.
+pub(crate) fn asks_or_alerts(item: &Value) -> bool {
+    matches!(
+        item["kind"].as_str(),
+        Some("approval" | "question" | "system")
+    )
+}
+
+/// Whether a runtime event from a peer read through writes nothing here:
+/// it carries transcript items that are not kept (`asks_or_alerts`) and no
+/// thread, queue or requests.
+fn writes_nothing(payload: &Value) -> bool {
+    matches!(payload["kind"].as_str(), Some("item" | "notification"))
+        && payload.get("thread").is_none_or(Value::is_null)
+        && payload.get("queued").is_none()
+        && payload.get("outstandingRequests").is_none()
+        && !payload.get("item").is_some_and(asks_or_alerts)
+        && !payload["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(asks_or_alerts))
+}
+
+/// Re-emits a run of events that write nothing here (`writes_nothing`),
+/// from a peer this daemon reads through, without the store's write lock:
+/// text that streams never waits on a write here. An event of a thread
+/// deleted here is dropped, as `write_runtime` drops it. Returns, per
+/// event, whether it reached this daemon's clients.
+fn pass_items(core: &Core, peer: &str, payloads: Vec<Value>) -> Vec<Result<bool>> {
+    let deleted: Vec<Result<bool>> = {
+        let reader = core.state.reader.lock();
+        payloads
+            .iter()
+            .map(|payload| {
+                payload["threadId"]
+                    .as_str()
+                    .map_or(Ok(false), |thread_id| reader.deleted(thread_id))
+            })
+            .collect()
+    };
+    deleted
+        .into_iter()
+        .zip(payloads)
+        .map(|(deleted, payload)| {
+            if deleted? {
+                return Ok(false);
+            }
+            core.emit_from(peer, "river-pilot-event", payload)
+                .map(|()| true)
         })
         .collect()
 }
@@ -1800,7 +1970,7 @@ pub(crate) fn write_runtime_run(
     payloads: &mut [Value],
 ) -> Vec<Result<Written>> {
     let shared = store.remembered_shared(peer).unwrap_or(false);
-    write_runtime_run_mode(store, peer, payloads, shared)
+    write_runtime_run_mode(store, peer, payloads, shared, Items::Copied)
 }
 
 fn write_runtime_run_mode(
@@ -1808,11 +1978,12 @@ fn write_runtime_run_mode(
     peer: &str,
     payloads: &mut [Value],
     shared: bool,
+    items: Items,
 ) -> Vec<Result<Written>> {
     let one_by_one = |store: &mut Store, payloads: &mut [Value]| -> Vec<Result<Written>> {
         payloads
             .iter_mut()
-            .map(|payload| write_runtime(store, peer, payload, shared))
+            .map(|payload| write_runtime(store, peer, payload, shared, items))
             .collect()
     };
     if payloads.len() < 2 || !store.conn.is_autocommit() {
@@ -1828,7 +1999,7 @@ fn write_runtime_run_mode(
     // written again below.
     let mut written = Vec::with_capacity(payloads.len());
     for payload in payloads.iter_mut() {
-        written.push(write_runtime(store, peer, payload, shared));
+        written.push(write_runtime(store, peer, payload, shared, items));
         if store.conn.is_autocommit() {
             break;
         }
@@ -1866,13 +2037,15 @@ fn write_runtime_run_mode(
     }
 }
 
-/// Writes one runtime event into the replica. A thread in it is shown
-/// with this hub's own `position`, which the owner does not know.
+/// Writes one runtime event into the replica, with as many of its
+/// transcript items as `items` says. A thread in it is shown with this
+/// hub's own `position`, which the owner does not know.
 fn write_runtime(
     store: &mut Store,
     peer: &str,
     payload: &mut Value,
     shared: bool,
+    items: Items,
 ) -> Result<Written> {
     let Some(thread_id) = payload["threadId"].as_str().map(str::to_owned) else {
         if shared {
@@ -2055,12 +2228,25 @@ fn write_runtime(
     // Compaction`), which no replica holds: they have no seq, and a user
     // message has no id either. Every other event's `items` are transcript
     // rows, the items a status event settled among them.
+    let copied = items == Items::Copied;
     if payload["kind"] != "compaction"
-        && let Some(items) = payload["items"].as_array()
+        && let Some(sent) = payload["items"].as_array()
     {
-        store.replica_put_items_counted(thread_id, items, false)?;
+        if copied {
+            store.replica_put_items_counted(thread_id, sent, false)?;
+        } else if sent.iter().any(asks_or_alerts) {
+            let kept: Vec<Value> = sent
+                .iter()
+                .filter(|item| asks_or_alerts(item))
+                .cloned()
+                .collect();
+            store.replica_put_items_counted(thread_id, &kept, false)?;
+        }
     }
-    if let Some(item) = payload.get("item").filter(|item| item["seq"].is_i64()) {
+    if let Some(item) = payload
+        .get("item")
+        .filter(|item| item["seq"].is_i64() && (copied || asks_or_alerts(item)))
+    {
         let applied =
             store.replica_put_items_counted(thread_id, std::slice::from_ref(item), false)?;
         if applied == 0 && matches!(payload["kind"].as_str(), Some("item" | "notification")) {
@@ -2079,7 +2265,8 @@ fn write_runtime(
         let ids: Vec<&str> = discarded.iter().filter_map(Value::as_str).collect();
         store.replica_delete_items(thread_id, &ids)?;
     }
-    if payload["kind"] == "reply"
+    if copied
+        && payload["kind"] == "reply"
         && payload["marked"] == true
         && let Some(item_id) = payload["itemId"].as_str()
     {
@@ -3223,7 +3410,7 @@ fn incomplete_owner(
         .state
         .peers
         .get(&host)
-        .filter(|peer| peer.session.connected()))
+        .filter(|peer| peer.session.connected() && !crate::peers::reads_through(core, peer)))
 }
 
 async fn complete_from(

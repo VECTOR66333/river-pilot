@@ -244,6 +244,14 @@ pub struct Peer {
     /// Control-lane ping after `ControlMsg::Focus`, guaranteeing `Clients::shows`
     /// forwards live items for `thread_id`.
     confirmed_selection: Mutex<Option<(u64, String)>>,
+    /// Per thread read through (`reads_through`), the highest transcript seq
+    /// among the items this daemon passed to its windows, in the owner's
+    /// pages and events: a pass that names a higher one shows a gap.
+    passed_seq: Mutex<HashMap<String, i64>>,
+    /// The threads read through whose items changed while the window showed
+    /// their running turn, so no window was told: each is told once its
+    /// turn settles (`settle_read_through`).
+    streamed: Mutex<HashSet<String>>,
     /// The capabilities this daemon sent in its hello to the peer at
     /// connection time, so the flag capability digest matches what the
     /// owner evaluates `CallPolicy.peer_supported_flags` from.
@@ -494,6 +502,8 @@ impl Peer {
             fetch_slice: Mutex::new(None),
             selection_seq: std::sync::atomic::AtomicU64::new(0),
             confirmed_selection: Mutex::new(None),
+            passed_seq: Mutex::new(HashMap::new()),
+            streamed: Mutex::new(HashSet::new()),
             sent_capabilities: Mutex::new(dial_capabilities()),
         }
     }
@@ -506,6 +516,27 @@ impl Peer {
             .entry(thread_id.to_owned())
             .and_modify(|cur| *cur = (*cur).max(fence))
             .or_insert(fence);
+    }
+
+    /// Records that an item of `thread_id` with transcript seq `newest`
+    /// went to this daemon's windows.
+    pub(crate) fn passed(&self, thread_id: &str, newest: i64) {
+        let mut passed = self.passed_seq.lock();
+        match passed.get_mut(thread_id) {
+            Some(seq) => *seq = (*seq).max(newest),
+            None => {
+                passed.insert(thread_id.to_owned(), newest);
+            }
+        }
+    }
+
+    /// The highest transcript seq `passed` recorded for `thread_id`.
+    fn passed_through(&self, thread_id: &str) -> i64 {
+        self.passed_seq
+            .lock()
+            .get(thread_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Starts a new selection epoch and clears any prior `Focus` confirmation.
@@ -668,6 +699,37 @@ pub struct Peers {
     /// Never acquire `hosts_emitting` while holding any `Peers` map, `Link::state`,
     /// or `phone_feed` lock.
     hosts_emitting: Mutex<()>,
+    /// Whether this daemon copies a tailed peer's transcript items into its
+    /// own store rather than reading them through (`reads_through`).
+    pub copies_items: CopiesItems,
+}
+
+/// `RIVER_PILOT_LEGACY_REPLICA_FETCH=1`, read once: this daemon copies the
+/// transcript items of every peer whose log it tails, as daemons did before
+/// `reads_through`. Delete with the copies, once every supported daemon
+/// runs `link::wire::PEER_TAIL`.
+static LEGACY_REPLICA_FETCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os("RIVER_PILOT_LEGACY_REPLICA_FETCH").is_some_and(|value| value == "1")
+});
+
+/// `LEGACY_REPLICA_FETCH`, unless a test sets it.
+pub struct CopiesItems(std::sync::atomic::AtomicBool);
+
+impl Default for CopiesItems {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(*LEGACY_REPLICA_FETCH))
+    }
+}
+
+impl CopiesItems {
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&self, copies: bool) {
+        self.0.store(copies, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// `link::INSTANCE`, unless a test restarts the daemon.
@@ -1585,7 +1647,9 @@ pub fn selection_changed(core: &Core, thread: Option<&str>) {
     if let (Some(id), Some((peer, seq))) = (thread, selected_peer)
         && tails(core, &peer)
     {
-        if let Err(error) = defer_items(core, &peer, &[id.to_owned()]) {
+        if !reads_through(core, &peer)
+            && let Err(error) = defer_items(core, &peer, &[id.to_owned()])
+        {
             debug!(thread = %id, error = %format!("{error:#}"), "deferring a shown thread's items");
         }
         confirm_selection(core, &peer, id.to_owned(), seq);
@@ -1641,6 +1705,15 @@ fn confirm_selection(core: &Core, peer: &Arc<Peer>, thread_id: String, seq: u64)
                 .load(std::sync::atomic::Ordering::Acquire)
                 != seq
         {
+            return;
+        }
+        // A page the window read before the owner heard `ControlMsg::Focus`
+        // may miss the items emitted between the two: it is read again now
+        // that every later item is forwarded.
+        if reads_through(&core, &peer) {
+            if peer.mark_selection_confirmed(&thread_id, seq) {
+                emit_transcript_stale(&core, &peer.host, &[thread_id]);
+            }
             return;
         }
         // Hold `peer.syncing` while deferring `thread_id` and marking the
@@ -3824,6 +3897,7 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
     let flags_digest = flag_capability_digest(peer);
     let (cursor, refresh) = {
         let store = core.state.store.lock();
+        store.replica_copied(host)?;
         (store.peer_cursor(host)?, store.unconfirmed(host)?)
     };
     let since = match cursor {
@@ -4236,6 +4310,67 @@ pub fn tails(core: &Core, peer: &Peer) -> bool {
         && !core.state.peers.is_shared()
 }
 
+/// Whether this daemon reads `peer`'s transcripts through: a page of one of
+/// its threads is asked of `peer` (`owner_page`), and the items its runtime
+/// events carry go to the windows unwritten (`replica::apply_runtime`), so
+/// this store holds no copy of them to keep current. It does when it tails
+/// the peer's log (`tails`), unless it was told to copy
+/// (`Peers::copies_items`).
+pub fn reads_through(core: &Core, peer: &Peer) -> bool {
+    tails(core, peer) && !core.state.peers.copies_items.get()
+}
+
+/// The transcript page of `thread_id` before `before`, asked of the peer
+/// that owns it when this daemon reads that peer through (`reads_through`);
+/// `None` for a thread whose items this store holds. A peer whose link is
+/// down or gone is read through if it was when this daemon last caught up
+/// with it (`Store::replica_reads_through`); the read then fails, as it
+/// does when the peer does not answer, and the window keeps the page it
+/// shows.
+pub async fn owner_page(
+    core: &Core,
+    thread_id: &str,
+    before: Option<i64>,
+) -> Result<Option<Value>> {
+    let Owner::Peer(host) = owner(core, thread_id) else {
+        return Ok(None);
+    };
+    let linked = core
+        .state
+        .peers
+        .get(&host)
+        .filter(|peer| peer.session.connected());
+    let through = match &linked {
+        Some(peer) => reads_through(core, peer),
+        None => core.state.reader.lock().replica_reads_through(&host)?,
+    };
+    if !through {
+        return Ok(None);
+    }
+    let Some(peer) = linked else {
+        bail!("{}{} is offline", link::LINK_ERROR, host_name(core, &host));
+    };
+    let started = std::time::Instant::now();
+    let page = peer
+        .call(Request::TranscriptPage {
+            thread_id: thread_id.to_owned(),
+            before,
+            allow_stale: false,
+        })
+        .await?;
+    debug!(
+        thread_id,
+        before,
+        host = %peer.host,
+        ms = started.elapsed().as_secs_f64() * 1000.0,
+        "transcript page read from its owner"
+    );
+    if let Some(newest) = replica::newest_seq(page["items"].as_array().into_iter().flatten()) {
+        peer.passed(thread_id, newest);
+    }
+    Ok(Some(page))
+}
+
 /// `host` said its log moved (`PEER_HEAD`): once its threads are caught
 /// up, a pass reads what changed. Notices that come while one runs make
 /// one more.
@@ -4356,9 +4491,21 @@ fn schedule_shown_gap_reconcile(core: &Core, peer: &Arc<Peer>, thread_id: String
         tokio::time::sleep(SHOWN_GAP_RECONCILE).await;
         if !listed(&core, &peer)
             || !peer.synced()
-            || !allows_proactive_stale_reconcile(&core, &thread_id)
             || core.state.view.lock().selected.as_deref() != Some(thread_id.as_str())
         {
+            return;
+        }
+        if reads_through(&core, &peer) {
+            let legacy_windows = core
+                .state
+                .legacy_stale_windows
+                .load(std::sync::atomic::Ordering::Acquire);
+            if legacy_windows == 0 && peer.passed_through(&thread_id) < target_seq {
+                emit_transcript_stale(&core, &peer.host, &[thread_id]);
+            }
+            return;
+        }
+        if !allows_proactive_stale_reconcile(&core, &thread_id) {
             return;
         }
         let still_behind = {
@@ -5201,6 +5348,10 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
     let Some(peer) = core.state.peers.get(host) else {
         return Ok((0, Vec::new(), None));
     };
+    if reads_through(core, &peer) {
+        let (stale, shown_gap) = settle_read_through(core, &peer, items)?;
+        return Ok((0, stale, shown_gap));
+    }
     let mut deferred = Vec::new();
     let mut discarded = Vec::new();
     let mut notify = Vec::new();
@@ -5275,6 +5426,77 @@ fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<Defer
     Ok((count, notify, shown_gap))
 }
 
+/// `defer_open` for `peer`, which this daemon reads through
+/// (`reads_through`): the open items this store still holds of a thread
+/// and the owner has settled are dropped here and in the windows, as a
+/// retry that discards them, and nothing waits to be read.
+/// Returns the threads whose page a window holds may now be behind: each
+/// whose items changed or were deleted here, but the shown thread while its
+/// turn runs, whose items `peer` forwards as it emits them; that one is
+/// named once its turn settles. While it runs, its owner's highest
+/// transcript seq is returned instead when this daemon passed its windows
+/// none that high (`Peer::passed`): an event was lost.
+fn settle_read_through(
+    core: &Core,
+    peer: &Peer,
+    items: Vec<OpenItemsRow>,
+) -> Result<(Vec<String>, Option<ShownGap>)> {
+    let selected = core.state.view.lock().selected.clone();
+    let mut stale = Vec::new();
+    let mut shown_gap = None;
+    let mut settled: Vec<Value> = Vec::new();
+    let held_settled = replica::RECONCILE_OPEN_ITEMS_DELETE.replacen(
+        "DELETE FROM",
+        "SELECT json_quote(id) FROM",
+        1,
+    );
+    {
+        let reader = core.state.reader.lock();
+        for (id, open, changed, max_item_seq) in items {
+            let Some(thread) = reader
+                .find_thread(&id)?
+                .filter(|thread| thread.host == peer.host && !thread.deleted)
+            else {
+                continue;
+            };
+            let keep: Vec<&str> = open.iter().filter_map(|item| item["id"].as_str()).collect();
+            let gone: Vec<Value> = crate::store::rows(
+                &reader.conn,
+                &held_settled,
+                rusqlite::params![id, serde_json::to_string(&keep)?],
+            )?;
+            let held = !gone.is_empty();
+            let streams = selected.as_deref() == Some(id.as_str())
+                && peer.selection_confirmed(&id)
+                && thread.active_turn
+                && matches!(
+                    thread.status,
+                    crate::model::Status::Running | crate::model::Status::Delegating
+                );
+            let owed = !streams && peer.streamed.lock().remove(&id);
+            if streams {
+                if changed || held {
+                    peer.streamed.lock().insert(id.clone());
+                }
+                if let Some(owner_max) = max_item_seq
+                    && peer.passed_through(&id) < owner_max
+                {
+                    shown_gap = Some((id.clone(), owner_max));
+                }
+            } else if changed || held || owed {
+                stale.push(id.clone());
+            }
+            if held {
+                settled.push(json!({"kind": "retry", "threadId": id, "discarded": gone}));
+            }
+        }
+    }
+    for result in replica::apply_runtime(core, &peer.host, settled) {
+        result.with_context(|| format!("dropping {}'s settled open items", peer.host))?;
+    }
+    Ok((stale, shown_gap))
+}
+
 /// Defers the item catch-ups of `threads`, copies of `peer`'s threads, to
 /// their next read.
 fn defer_items(core: &Core, peer: &Peer, threads: &[String]) -> Result<()> {
@@ -5307,27 +5529,40 @@ pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) ->
     // Every notice from here on is read by this catch-up or after it.
     peer.tail_dirty
         .store(false, std::sync::atomic::Ordering::Release);
-    let tailed = tail_pass(core, peer, true).await?;
-    // A running item's text is rewritten in place without a log entry: a
-    // copy that ran while the link was down is read again, whole or not.
-    let running: Vec<String> = {
+    // Recorded before the pass reads anything: a pass that fails part way
+    // has moved this store's cursor past changes it did not copy.
+    let through = reads_through(core, peer);
+    {
         let store = core.state.store.lock();
-        let ids: Vec<String> = store
-            .conn
-            .prepare(replica::UNFINISHED_ITEM_THREADS)?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        ids.into_iter()
-            .filter(|id| {
-                store
-                    .replicas
-                    .lock()
-                    .get(id)
-                    .is_some_and(|owner| owner == host)
-            })
-            .collect()
-    };
-    defer_items(core, peer, &running)?;
+        if through {
+            store.replica_read_through(host)?;
+        } else {
+            store.replica_copied(host)?;
+        }
+    }
+    let tailed = tail_pass(core, peer, true).await?;
+    if !through {
+        // A running item's text is rewritten in place without a log entry: a
+        // copy that ran while the link was down is read again, whole or not.
+        let running: Vec<String> = {
+            let store = core.state.store.lock();
+            let ids: Vec<String> = store
+                .conn
+                .prepare(replica::UNFINISHED_ITEM_THREADS)?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids.into_iter()
+                .filter(|id| {
+                    store
+                        .replicas
+                        .lock()
+                        .get(id)
+                        .is_some_and(|owner| owner == host)
+                })
+                .collect()
+        };
+        defer_items(core, peer, &running)?;
+    }
     if superseded() {
         peer.held.lock().clear();
         info!(%host, "a newer resync superseded this catch-up");

@@ -175,16 +175,16 @@ impl Reasoning {
     /// The visible reasoning: the summary, or the plaintext reasoning when a
     /// provider returns no summary.
     pub fn text(&self) -> String {
+        self.text_parts().collect::<Vec<_>>().join("\n")
+    }
+
+    pub(crate) fn text_parts(&self) -> impl Iterator<Item = &str> {
         let parts = if self.summary.is_empty() {
             &self.content
         } else {
             &self.summary
         };
-        parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+        parts.iter().filter_map(|part| part["text"].as_str())
     }
 
     pub fn source(&self) -> ReasoningSource {
@@ -362,24 +362,26 @@ impl Item {
         })
     }
 
-    pub fn assistant_text(&self) -> Option<String> {
+    pub(crate) fn assistant_parts(&self) -> Option<impl Iterator<Item = &str>> {
         let Self::Message(message) = self else {
             return None;
         };
         if message.role != Role::Assistant {
             return None;
         }
-        Some(
-            message
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    Content::OutputText { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(""),
-        )
+        Some(message.content.iter().filter_map(|part| match part {
+            Content::OutputText { text, .. } => Some(text.as_str()),
+            _ => None,
+        }))
+    }
+
+    pub(crate) fn has_assistant_text(&self) -> bool {
+        self.assistant_parts()
+            .is_some_and(|mut parts| parts.any(|s| !s.trim().is_empty()))
+    }
+
+    pub fn assistant_text(&self) -> Option<String> {
+        Some(self.assistant_parts()?.collect())
     }
 
     pub fn kind_name(&self) -> &'static str {

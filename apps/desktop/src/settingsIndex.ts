@@ -67,4 +67,6 @@ export type LegacySettingsPageId = 'connections';
 export interface SettingTarget {
   page: SettingsPageId | LegacySettingsPageId;
   group?: string;
+  /** Open the sign-in group for this provider after a billing refusal. */
+  providerId?: string;
 }

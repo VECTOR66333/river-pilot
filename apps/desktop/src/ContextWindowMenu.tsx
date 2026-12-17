@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { modelWindow, windowChoices, windowLabel } from './Palette';
+import { fileHost, useHosts } from './hosts';
+import { useLoadedModels } from './model-catalog';
+import { modelWindow, windowChoices, windowLabel, windowProviders } from './Palette';
 import { threadContextWindow } from './models';
 import type { Config, Thread } from './types';
 
@@ -14,8 +16,11 @@ export function ContextWindowMenu({
 }) {
   const [open, setOpen] = useState(false);
   const model = thread.model || config.defaultModel;
+  // Read on the host that runs the thread, by its providers.
+  const host = fileHost(thread, useHosts());
+  const providers = windowProviders(config, host, useLoadedModels(config, host));
   const selected = threadContextWindow(thread);
-  const defaultWindow = modelWindow(config, model);
+  const defaultWindow = modelWindow(config, model, providers);
   return (
     <div
       className="context-window-menu"
@@ -48,7 +53,7 @@ export function ContextWindowMenu({
           >
             Model default ({windowLabel(defaultWindow)})
           </button>
-          {windowChoices(config, model)
+          {windowChoices(config, model, providers)
             .slice(1)
             .map((tokens) => (
               <button

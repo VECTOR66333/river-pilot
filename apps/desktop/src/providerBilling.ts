@@ -29,6 +29,36 @@ export function formatPlanPrice(plan: BillingPlanView): string {
   return plan.billingInterval?.trim() ? `${dollars}/${plan.billingInterval.trim()}` : dollars;
 }
 
+/** Payment status belongs to the subscription, even when the effective plan is free. */
+export function paymentWarning(billing: ProviderBillingSnapshot) {
+  const sub = billing.subscription;
+  if (!sub) return null;
+  // A dispute pauses both the subscription and the wallet. Replacing the
+  // card cannot restore access in that case.
+  if (sub.status === 'paused' && billing.credits.overagePaused) {
+    return {
+      text: 'Billing is paused on this account. Contact support to restore access.',
+      update: false,
+    };
+  }
+  const deadline = sub.graceUntilMs;
+  const grace =
+    deadline && deadline > 0 && Number.isSafeInteger(deadline) && deadline <= 8.64e15
+      ? new Date(deadline)
+      : null;
+  if (sub.status !== 'past_due' && sub.status !== 'paused' && !grace) return null;
+  let text =
+    sub.status === 'paused'
+      ? 'Your subscription is paused. Your payment method may need attention.'
+      : 'Your subscription payment needs attention.';
+  if (grace) {
+    const when = grace.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    text += ` Your grace period ${grace.getTime() > Date.now() ? 'ends' : 'ended'} ${when}.`;
+  }
+  if (!billing.canOpenPortal) text += ' Contact support for help with billing.';
+  return { text, update: billing.canOpenPortal };
+}
+
 /** Formats a matching subscription's renewal, cancellation, or grant-end line. */
 export function formatSubscriptionSubtitle(sub: BillingSubscriptionView): string {
   const endMs = int(sub.currentPeriodEndMs);
@@ -63,11 +93,7 @@ export function eligibleUpgradePlans(billing: ProviderBillingSnapshot): BillingP
  * current subscription.
  */
 export function eligibleSwitchPlans(billing: ProviderBillingSnapshot): BillingPlanView[] {
-  if (
-    !billing.checkoutEnabled ||
-    !billing.canChangeSubscription ||
-    billing.credits.overagePaused
-  ) {
+  if (!billing.checkoutEnabled || !billing.canChangeSubscription || billing.credits.overagePaused) {
     return [];
   }
   const sub = billing.subscription;
@@ -89,8 +115,9 @@ export function eligibleSwitchPlans(billing: ProviderBillingSnapshot): BillingPl
 
 /** Whether the billing portal button should be offered for `billing`. */
 export function canManageBillingPortal(billing: ProviderBillingSnapshot): boolean {
-  if (!billing.checkoutEnabled || !billing.canOpenPortal) return false;
+  if (!billing.canOpenPortal) return false;
   const sub = billing.subscription;
+  if (!billing.checkoutEnabled) return false;
   return (
     !sub || sub.rail === 'stripe' || billing.paygEligible || billing.credits.balanceMicroUsd > 0
   );
@@ -152,6 +179,7 @@ function sanitizeSnapshot(raw: unknown): ProviderBillingSnapshot | null {
           rail: str(s.rail) ?? '',
           status: str(s.status)!,
           currentPeriodEndMs: subEnd && subEnd > 0 ? subEnd : null,
+          graceUntilMs: s.graceUntilMs,
           cancelAtPeriodEnd: Boolean(s.cancelAtPeriodEnd),
           products: Array.isArray(s.products)
             ? s.products.map(str).filter((p): p is string => !!p)

@@ -165,6 +165,8 @@ pub const LOCAL: &[&str] = &[
     "replica_complete",
     "replica_deferred",
     "replica_inbox",
+    // The peers whose transcripts this host reads through (`peers::reads_through`).
+    "replica_through",
     "search_settings",
     // Which shared daemon owns each of its warps here, and which of them it
     // dissolved (`warps.rs`): a personal host's copy, never replicated.

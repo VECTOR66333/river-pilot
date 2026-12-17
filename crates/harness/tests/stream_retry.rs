@@ -1002,6 +1002,115 @@ fn provider_client(
     }
 }
 
+fn hidden_pairs(range: std::ops::Range<usize>) -> String {
+    range.map(|idx| {
+        let item = json!({"type":"reasoning","id":format!("r{idx}"),"summary":[],"encrypted_content":"opaque"});
+        frames(vec![
+            json!({"type":"response.output_item.added","item":item}),
+            json!({"type":"response.output_item.done","item":item}),
+        ])
+    }).collect()
+}
+
+#[tokio::test]
+async fn empty_reasoning_burst_ends_one_attempt_without_waiting_for_eof() {
+    let (endpoint, attempts, rx) = start_controlled_endpoint("/responses", false).await;
+    let client = HttpClient::new(endpoint, RetryPolicy::default()).unwrap();
+    let result = run_controlled(&client, rx, async |mut ctrl| {
+        let tx = ctrl.next_attempt().await.1.unwrap();
+        for idx in 0..255 {
+            tx.send(hidden_pairs(idx..idx + 1)).unwrap();
+            assert!(ctrl.wait_raw(2).await);
+            assert!(ctrl.advance(Duration::from_millis(66)).await);
+        }
+        tx.send(format!(
+            ": keepalive\n\n{}{}{}",
+            frames(vec![
+                json!({"type":"response.reasoning_text.delta","item_id":"r255","delta":" "})
+            ]),
+            hidden_pairs(255..256),
+            frames(vec![
+                json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"last"}})
+            ])
+        ))
+        .unwrap();
+        assert!(ctrl.wait_raw(3).await);
+        assert!(matches!(
+            ctrl.wait_retry_within(Duration::from_secs(1)).await,
+            Some(StreamEvent::Retry {
+                retry: None,
+                discard: true
+            })
+        ));
+    })
+    .await;
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<RequestError>(),
+        Some(RequestError::EmptyReasoningBurst {
+            count: 256,
+            unsafe_to_replay: false,
+            ..
+        })
+    ));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn packed_burst_stops_before_completion_and_does_not_leak_into_next_call() {
+    let (client, server) = client(
+        false,
+        vec![
+            hidden_pairs(0..256) + &completed(false),
+            hidden_pairs(0..1) + &completed(false),
+        ],
+    )
+    .await;
+    for stall in [true, false] {
+        let (tx, mut rx) = mpsc::channel(64);
+        let req = request();
+        let (result, ()) = tokio::join!(client.stream(&req, tx), async {
+            while rx.recv().await.is_some() {}
+        });
+        if stall {
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<RequestError>(),
+                Some(RequestError::EmptyReasoningBurst { count: 256, .. })
+            ));
+        } else {
+            assert_eq!(result.unwrap().items.len(), 2);
+        }
+    }
+    assert_eq!(server.requests.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn visible_progress_resets_hidden_bursts_and_keeps_encrypted_items() {
+    let mut body = hidden_pairs(0..255);
+    body.push_str(&frames(vec![
+        json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"visible"}}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"visible","delta":"summary"}),
+        // Two more summaries arrived without item starts. None of these
+        // completions should count toward the 255 genuinely empty ones below.
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"a","delta":"first"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"b","delta":"second"}),
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"visible"}}),
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"a"}}),
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","id":"b"}}),
+    ]));
+    body.push_str(&hidden_pairs(255..510));
+    body.push_str(&completed(false));
+    let (client, server) = client(false, vec![body]).await;
+    let (tx, mut rx) = mpsc::channel(64);
+    let req = request();
+    let (result, ()) = tokio::join!(client.stream(&req, tx), async {
+        while rx.recv().await.is_some() {}
+    });
+    let result = result.unwrap();
+    assert_eq!(result.items.len(), 514);
+    assert!(matches!(&result.items[0], Item::Reasoning(r) if r.encrypted_content.is_some()));
+    assert_eq!(server.requests.lock().len(), 1);
+}
+
 /// Drives `max_attempts` stalling attempts on a controlled endpoint using
 /// virtual time: each attempt either stalls before headers or sends `preamble`
 /// followed by active keepalives every `step` until `expected_timeout` fires.

@@ -176,14 +176,10 @@ import {
   shouldShowAlertBanner,
 } from './threadAlerts';
 import { HostSegment } from './HostSegment';
-import {
-  InlineOverflowCta,
-  isQuotaExhaustedErrorText,
-  RoutePrivacyIndicator,
-} from './ProviderWallet';
+import { InlineRecovery, type RecoverySource, RoutePrivacyIndicator } from './ProviderWallet';
 import { act, backend as call, isLinkError, type ThreadPatch } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
-import { modelWindow, OfferChip, windowChoices, windowLabel } from './Palette';
+import { modelWindow, OfferChip, windowChoices, windowLabel, windowProviders } from './Palette';
 import { modelEffort, modelLabel, threadContextWindow } from './models';
 import { listsNoModels, useLoadedModels, useModelCatalog, useOwnModels } from './model-catalog';
 import {
@@ -563,6 +559,11 @@ export function ThreadChat({
   // Asked of the host that runs the thread: a linked host's providers are
   // its own, not this computer's.
   const modelHost = fileHost(thread, hosts);
+  // Its windows too: the host reads the model by its own providers.
+  const providers = windowProviders(config, modelHost, useLoadedModels(config, modelHost));
+  const windowText = windowLabel(
+    threadContextWindow(thread) ?? modelWindow(config, model, providers),
+  );
   const resumesOutage = useOwnerSupports(thread.host, RESUME_OUTAGE);
   const askAvailability = useOwnerSupports(thread.host, 'model_availability');
   const availability = useModelAvailability(
@@ -1654,24 +1655,23 @@ export function ThreadChat({
     ),
     [silent, thread, items, list, fail],
   );
-  const overflowProvider =
-    !modelHost && !thread.privacyLocked
-      ? config.providers.find(
-          (provider) =>
-            !!provider.preset &&
-            provider.credential.startsWith('session:') &&
-            model.startsWith(`${provider.id}/`),
-        )
-      : undefined;
-  const overflowSourcePreset = overflowProvider?.preset;
-  const overflowModel = overflowProvider ? model.slice(model.indexOf('/') + 1) : undefined;
-  const walletOverflow = useMemo(
-    () =>
-      overflowSourcePreset && overflowModel
-        ? { sourcePreset: overflowSourcePreset, model: overflowModel, threadId: thread.id, config }
-        : undefined,
-    [overflowSourcePreset, overflowModel, thread.id, config],
-  );
+  const recovery = useMemo(() => {
+    if (modelHost || thread.status !== 'failed' || !model) return;
+    return {
+      model,
+      threadId: thread.id,
+      config: { providers: config.providers, signIns: config.signIns },
+      privacyLocked: !!thread.privacyLocked,
+    };
+  }, [
+    modelHost,
+    thread.status,
+    model,
+    thread.id,
+    thread.privacyLocked,
+    config.providers,
+    config.signIns,
+  ]);
 
   return (
     <ChatFontSize value={chatFontSize}>
@@ -1776,7 +1776,7 @@ export function ThreadChat({
                           threadHost={fileHost(thread, hosts)}
                           status={thread.status}
                           retryable={resumesOutage && canRetry(thread)}
-                          walletOverflow={walletOverflow}
+                          recovery={recovery}
                           openDocument={openDocument}
                           openInReader={openReplyInReader}
                           fail={fail}
@@ -1993,7 +1993,8 @@ export function ThreadChat({
                   model: replacement,
                   effort,
                   contextWindow:
-                    window !== null && windowChoices(config, replacement).includes(window)
+                    window !== null &&
+                    windowChoices(config, replacement, providers).includes(window)
                       ? window
                       : null,
                 });
@@ -2038,7 +2039,7 @@ export function ThreadChat({
               title={
                 unavailable
                   ? `${unavailable.reason ?? `No provider ${modelHost ? `on ${hostName(thread, hosts)}` : 'here'} serves ${model}.`} Choose a model with ${label(config, 'model_palette')}.`
-                  : `${[model, thread.effort, windowLabel(threadContextWindow(thread) ?? modelWindow(config, model))].filter(Boolean).join(' · ')} · Choose model with ${label(config, 'model_palette')}`
+                  : `${[model, thread.effort, windowText].filter(Boolean).join(' · ')} · Choose model with ${label(config, 'model_palette')}`
               }
               onClick={() => {
                 openPalette();
@@ -2050,7 +2051,7 @@ export function ThreadChat({
                 host={modelHost}
                 unavailable={!!unavailable}
                 effort={thread.effort}
-                window={windowLabel(threadContextWindow(thread) ?? modelWindow(config, model))}
+                window={windowText}
               />
             </button>
             <HostSegment thread={thread} config={config} />
@@ -2461,7 +2462,7 @@ export const Transcript = memo(function Transcript({
   threadHost,
   status,
   retryable = false,
-  walletOverflow,
+  recovery,
   openDocument,
   openInReader,
   fail,
@@ -2481,8 +2482,8 @@ export const Transcript = memo(function Transcript({
   status: Thread['status'];
   /** The latest turn's error offers Retry (`canRetry`). */
   retryable?: boolean;
-  /** Present when this local thread runs on a session provider so quota errors check preset overflow eligibility. */
-  walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
+  /** The local sign-in provider whose billing or wallet can resolve a failed turn. */
+  recovery?: RecoverySource;
   openDocument(document: string): void;
   openInReader?(item: Item): void;
   fail: ThreadProps['fail'];
@@ -2498,7 +2499,8 @@ export const Transcript = memo(function Transcript({
   const toolFiles = useMemo(() => ({ cwd, open: openDocument }), [cwd, openDocument]);
   const references = useContext(ThreadRepositories);
   const briefs = useContext(DecisionBriefs);
-  const listed = turns && fromTurns(threadId, turns, items);
+  const busy = ['running', 'waiting', 'delegating'].includes(status);
+  const listed = turns && fromTurns(threadId, turns, items, busy);
   useDevServerOpener(threadId, threadHost, items, status);
   const shownItems = listed ? listed.filter((row): row is Item => row.kind !== 'collapsed') : items;
   const questions = questionReplies(shownItems);
@@ -2515,7 +2517,6 @@ export const Transcript = memo(function Transcript({
     else shownAnswers.set(question.id, [...(shownAnswers.get(question.id) ?? []), item.id]);
   }
   const latestError = shownItems.findLast((item) => item.kind === 'error')?.id;
-  const busy = ['running', 'waiting', 'delegating'].includes(status);
   const sends = new Map(pending.map((send) => [send.item.id, send]));
   // Shown under the id of the row the host writes on reading the answer, so that row replaces this one in place.
   const unread: { question: string; at: string; row: Item }[] = [];
@@ -2616,13 +2617,9 @@ export const Transcript = memo(function Transcript({
         openDocument={openDocument}
         dismiss={entry.kind === 'error' && status === 'failed' && entry.id === latestError}
         retry={retryable && entry.kind === 'error' && entry.id === latestError}
-        walletOverflow={
-          entry.kind === 'error' &&
-          status === 'failed' &&
-          entry.id === latestError &&
-          walletOverflow &&
-          isQuotaExhaustedErrorText(entry.text)
-            ? walletOverflow
+        recovery={
+          entry.kind === 'error' && status === 'failed' && entry.id === latestError
+            ? recovery
             : undefined
         }
         fail={fail}
@@ -3070,21 +3067,25 @@ const CollapsedUpdates = memo(
         >
           <summary title={localTimestamp(span.startAt)} onClick={closeWithMotion}>
             <span>
-              {span.events} {span.events === 1 ? 'event' : 'events'}
+              {span.events > 0 && `${span.events} ${span.events === 1 ? 'event' : 'events'}`}
               {span.active ? (
                 <>
-                  {' · '}
+                  {span.events > 0 && ' · '}
                   {silent ? (
                     <span className="owner-silent">not responding</span>
                   ) : (
-                    <span className="shimmer">Working{elapsed ? ` ${elapsed}` : ''}</span>
+                    <span className="shimmer">
+                      {span.events ? 'Working' : 'Thinking'}
+                      {elapsed ? ` ${elapsed}` : ''}
+                    </span>
                   )}
                   {span.lastTool ? ` · ${span.lastTool}` : ''}
                 </>
-              ) : elapsed ? (
-                ` · Worked for ${elapsed}`
               ) : (
-                ''
+                <>
+                  {span.events === 0 && 'Thought'}
+                  {elapsed && `${span.events ? ' · Worked' : ''} for ${elapsed}`}
+                </>
               )}
               {done && ` · ${done}`}
             </span>
@@ -3130,6 +3131,8 @@ const CollapsedUpdates = memo(
     previous.span.endAt === next.span.endAt &&
     previous.span.lastTool === next.span.lastTool &&
     previous.span.itemId === next.span.itemId &&
+    previous.span.seqs?.seq === next.span.seqs?.seq &&
+    previous.span.seqs?.through === next.span.seqs?.through &&
     sameSpanEntries(previous.span.entries, next.span.entries),
 );
 
@@ -3139,7 +3142,7 @@ const NoticeMessage = memo(function NoticeMessage({
   openDocument,
   dismiss,
   retry = false,
-  walletOverflow,
+  recovery,
   fail,
   fork,
 }: {
@@ -3148,7 +3151,7 @@ const NoticeMessage = memo(function NoticeMessage({
   openDocument(document: string): void;
   dismiss: boolean;
   retry?: boolean;
-  walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
+  recovery?: RecoverySource;
   fail: ThreadProps['fail'];
   fork: ThreadProps['fork'];
 }) {
@@ -3193,17 +3196,14 @@ const NoticeMessage = memo(function NoticeMessage({
           </>
         )}
       </details>
-      {walletOverflow && (
-        <div className="error-overflow-actions">
-          <InlineOverflowCta
-            sourcePreset={walletOverflow.sourcePreset}
-            model={walletOverflow.model}
-            threadId={walletOverflow.threadId}
-            config={walletOverflow.config}
-            openProviders={setup.open}
-            fail={fail}
-          />
-        </div>
+      {recovery && (
+        <InlineRecovery
+          source={recovery}
+          text={item.text}
+          openProviders={setup.open}
+          openBilling={setup.openBilling}
+          fail={fail}
+        />
       )}
       {expanded && <MessageMeta item={item} fail={fail} fork={fork} />}
     </article>

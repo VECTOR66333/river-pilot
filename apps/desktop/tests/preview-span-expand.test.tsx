@@ -64,7 +64,7 @@ const turns: TurnEntry[] = [
   { ...reply, seq: 3 },
 ];
 
-function show(items: Item[], preview?: readonly TurnEntry[]) {
+function show(items: Item[], preview?: readonly TurnEntry[], status: 'idle' | 'running' = 'idle') {
   return act(async () =>
     root.render(
       <Transcript
@@ -72,7 +72,7 @@ function show(items: Item[], preview?: readonly TurnEntry[]) {
         turns={preview}
         cwd="/repo"
         threadId="thread"
-        status="idle"
+        status={status}
         openDocument={vi.fn()}
         fail={vi.fn()}
         fork={undefined}
@@ -89,6 +89,42 @@ async function click(details: HTMLDetailsElement) {
     await new Promise((resolve) => setTimeout(resolve));
   });
 }
+
+it('keeps hidden reasoning timed and expandable without a numeric event label', async () => {
+  const hidden = (seq: number): TurnEntry => ({
+    kind: 'work',
+    id: `hidden-${seq}`,
+    seq,
+    through: seq + 63,
+    events: 0,
+    startAt: call.at,
+    endAt: call.doneAt,
+    unfinished: 0,
+  });
+  const preview = [hidden(1), hidden(65)];
+  await show([], preview, 'running');
+  expect(container.querySelectorAll('.collapsed-updates')).toHaveLength(1);
+  expect(span().querySelector('summary')?.textContent).toMatch(/^Thinking/);
+  await show([], preview);
+  expect(span().querySelector('summary')?.textContent).toBe('Thought for 16s');
+  await click(span());
+  const items = Array.from({ length: 128 }, (_, index): Item => ({
+    id: `hidden-${index + 1}`,
+    seq: index + 1,
+    threadId: 'thread',
+    kind: 'reasoning',
+    text: '',
+    state: 'complete',
+    at: call.at,
+    doneAt: call.doneAt,
+  }));
+  await show(items);
+  expect(span().querySelector('summary')?.textContent).toBe('Thought for 16s');
+  expect(span().querySelectorAll('.reasoning-trace')).toHaveLength(1);
+  expect(span().dataset.scrollItems?.split(' ')).toContain('hidden-128');
+  await show([...items, call]);
+  expect(span().querySelector('summary')?.textContent).toMatch(/^1 event · Worked for 16s/);
+});
 
 it('opens a turns-preview span on click and shows its work once the items load', async () => {
   await show([], turns);
