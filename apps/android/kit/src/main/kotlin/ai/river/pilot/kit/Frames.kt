@@ -32,7 +32,16 @@ data class HostInfo(
     val name: String,
     @SerialName("protocol") val protocolVersion: Int,
     val version: String,
-)
+    val online: Boolean? = null,
+    val synced: Boolean? = null,
+    val directPair: Boolean? = null,
+) {
+    /** Older daemons list only reachable hosts. A connected peer can still be syncing. */
+    val isAway: Boolean get() = online == false
+}
+
+/** Only these reads have a copy path in the phone store. Never forward a mutation there. */
+internal fun readsHubCopy(call: String) = call == "snapshot" || call == "transcript_page"
 
 /** River Pilot to phone, after the handshake (`Direct.kt`). */
 sealed interface RelayToClient {

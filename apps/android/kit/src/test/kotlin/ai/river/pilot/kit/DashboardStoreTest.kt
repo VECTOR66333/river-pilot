@@ -321,6 +321,75 @@ class DashboardStoreTest {
     }
 
     @Test
+    fun delayedDashboardCannotUndoAConfirmedMergeQueueOrAutoMerge() = runTest {
+        for ((wire, expected) in
+            listOf("queued" to MergeOutcome.Queued, "armed" to MergeOutcome.Armed)) {
+            val url = "https://github.com/acme/repo/pull/19"
+            val board = DashboardStore()
+            var held: JsonObject? = null
+            var hold = false
+            var observation = pr(url)
+            val harness =
+                Harness(
+                    this,
+                    responder = { frame ->
+                        when (frame.getValue("call").jsonPrimitive.content) {
+                            "snapshot" -> FakeHost.result(frame, dashboardCapableSnapshot())
+                            "dashboard" ->
+                                when {
+                                    frame.getValue("host").jsonPrimitive.content != Fixtures.MAC ->
+                                        FakeHost.result(frame, dashboard())
+                                    hold -> {
+                                        held = frame
+                                        null
+                                    }
+                                    else -> FakeHost.result(frame, dashboard(listOf(observation)))
+                                }
+                            "merge_pr" ->
+                                FakeHost.result(frame, buildJsonObject { put("outcome", wire) })
+                            else -> FakeHost.responder()(frame)
+                        }
+                    },
+                )
+            harness.connect(this)
+            val store = harness.store
+            board.refresh(store)
+            val target = checkNotNull(board.target(board.pullRequests(store).single(), store))
+            hold = true
+            val inFlight = async { board.refresh(store) }
+            runCurrent()
+            val request = checkNotNull(held)
+            hold = false
+            observation = observation.copy(lastCheckedAt = "2026-04-01T11:00:00Z")
+            board.merge(target, MergeMethod.Squash, store)
+            harness.socket.deliver(FakeHost.result(request, dashboard(listOf(observation))))
+            inFlight.await()
+            assertEquals(expected, board.merges.value[url]?.outcome)
+            // Even a new request may return an older cached observation.
+            board.refresh(store)
+            assertEquals(expected, board.merges.value[url]?.outcome)
+            assertTrue(board.pullRequests(store).single().pr.mergeObstacle != null)
+            // The owner's clock is behind the phone. Advance through a confirmed
+            // row and a reordered stale row before the owner removes it from the queue.
+            val cached = observation
+            observation =
+                observation.copy(
+                    lastCheckedAt = "2026-04-01T12:00:00Z",
+                    mergeQueue = if (expected == MergeOutcome.Queued) "queued" else null,
+                    autoMerge = expected == MergeOutcome.Armed,
+                )
+            board.refresh(store)
+            observation = cached.copy(lastCheckedAt = "2026-04-01T11:59:59Z")
+            board.refresh(store)
+            assertEquals(expected, board.merges.value[url]?.outcome)
+            observation = observation.copy(lastCheckedAt = "2026-04-01T12:00:01Z")
+            board.refresh(store)
+            assertEquals(null, board.merges.value[url])
+            assertEquals(null, board.pullRequests(store).single().pr.mergeObstacle)
+        }
+    }
+
+    @Test
     fun followRefreshesOnStartAndEveryThirtySecondsOnVirtualClock() = runTest {
         val snapshot = dashboardCapableSnapshot()
         var macDashboardCalls = 0

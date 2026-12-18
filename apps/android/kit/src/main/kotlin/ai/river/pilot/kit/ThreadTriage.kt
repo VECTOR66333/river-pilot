@@ -124,7 +124,6 @@ object ThreadTriage {
         rows: List<ThreadRow>,
         expanded: Boolean,
         now: Instant,
-        needsOnly: Boolean = false,
         foldIdle: Boolean = true,
     ): Fold {
         val parents = if (rows.all { it.parentResolved }) null else ParentLookup(rows.map { it.key })
@@ -138,11 +137,6 @@ object ThreadTriage {
             if (depth == 0 || families.isEmpty()) families.add(mutableListOf())
             depthByKey[row.key] = depth
             families.last().add(Member(row, depth))
-        }
-        if (needsOnly) {
-            val urgent = families.filter { family -> family.any { it.row.mark.needsAttention } }
-                .sortedBy { family -> if (family.any { it.row.mark == ThreadMark.Waiting }) 0 else 1 }
-            return Fold(urgent.flatten(), 0)
         }
         if (!foldIdle) return Fold(families.flatten(), 0)
         val cutoff = now.minusSeconds(3_600)
@@ -173,15 +167,16 @@ object ThreadTriage {
     }
 
     /** A transcript page can trail the live snapshot in either direction. */
-    fun docked(thread: String, snapshot: List<Item>, entries: List<TranscriptEntry>): Item? {
+    fun docked(thread: String, snapshot: List<Item>, items: List<Item>): List<Item> {
         fun Item.requestInThread(): Boolean = threadId == thread && (kind == ItemKind.Question || kind == ItemKind.Approval)
         val known = snapshot.asSequence().filter { it.requestInThread() }.associateBy { it.id }
-        val shown = entries.asSequence().filterIsInstance<TranscriptEntry.Message>().map { it.item }.filter { it.requestInThread() }.associateBy { it.id }
+        // Resolved requests can already be folded into work in the rendered transcript.
+        val shown = items.asSequence().filter { it.requestInThread() }.associateBy { it.id }
         // A resolved version from either source takes precedence over the older pending copy.
         return (known.keys + shown.keys).mapNotNull { id ->
             val fresh = known[id]
             val loaded = shown[id]
             if (fresh?.isPendingRequest == false || loaded?.isPendingRequest == false) null else fresh ?: loaded
-        }.minWithOrNull(compareBy({ it.at.orEmpty() }, { it.id }))
+        }.sortedWith(compareBy({ it.at.orEmpty() }, { it.seq ?: Long.MAX_VALUE }, { it.id }))
     }
 }

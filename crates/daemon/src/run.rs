@@ -2267,6 +2267,10 @@ async fn serve_link(
             {
                 serve::Feed::Tail {
                     turns: hello.capabilities.iter().any(|c| c == tail::TURNS),
+                    skip_fork_items: hello
+                        .capabilities
+                        .iter()
+                        .any(|c| c == river_pilot_core::link::FORK_COPY_FILTER),
                 }
             } else {
                 serve::Feed::Events { selected }

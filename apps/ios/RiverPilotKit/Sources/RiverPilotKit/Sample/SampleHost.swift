@@ -225,7 +225,7 @@ struct SampleHost {
             let resolved = change(thread) { $0.kind == .approval && $0.state == .pending } to: { $0.state = .resolved }
             return Reply(
                 events: resolved.map(itemEvent) + start(thread),
-                later: owe(thread, allow ? "Published. The team has the link to the step 48,000 report." : "Left unpublished. The report stays in `reports/`."))
+                later: owe(thread, allow ? "Deployed. Large files upload in parts now." : "Left undeployed. The fix stays on its branch."))
         case "complete_need", "dismiss_need":
             let need = action["need"]?.stringValue
             guard needs.contains(where: { $0.id == need && $0.threadId == thread }) else { throw Refusal(message: "This request is gone.") }
@@ -325,7 +325,7 @@ struct SampleHost {
         let choice = answer?.selected.first ?? answer.map(\.text)
         return Reply(
             events: resolved.map(itemEvent) + start(thread),
-            later: owe(thread, "Restarting with your answer\(choice.map { ", “\($0)”" } ?? ""). I’ll watch the first 1,000 steps and tell you if the loss moves."))
+            later: owe(thread, "Going with your answer\(choice.map { ", “\($0)”" } ?? ""). I’ll play it through again and tell you how it feels."))
     }
 
     private mutating func stopAll() -> Reply {

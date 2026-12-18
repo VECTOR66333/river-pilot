@@ -5,6 +5,8 @@ import Foundation
 /// `opener` in place of the network. Nothing sent to it leaves the phone.
 public final class SampleComputer: Sendable {
     public static let hostId = "5a000000-0000-4000-8000-0000000000aa"
+    /// Where the sample says its picture of the game lives; the app draws it from its own assets.
+    public static let gamePicturePath = SampleContent.gamePicture.path
 
     /// How the app would reach it: a name that never resolves, since `opener` opens no connection.
     public let pairing: DirectPairing

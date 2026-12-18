@@ -28,18 +28,18 @@ final class SampleUITests: XCTestCase {
         type(link, into: "pairing-link", in: app)
         tap(app.buttons["pairing-connect"].firstMatch, "the link can be sent")
 
-        open("Publish the eval report", in: app)
+        open("Uploads that time out", in: app)
         tap(app.buttons["Allow"].firstMatch, "the sample approval waits")
-        expect("Published.", in: app)
+        expect("Deployed.", in: app)
         back(in: app)
 
-        open("Restart from the last good checkpoint", in: app)
-        tap(app.buttons["option-Step 48,000"].firstMatch, "the sample question offers a checkpoint")
+        open("Captain: Rapids", in: app)
+        tap(app.buttons["option-Three hits"].firstMatch, "the sample question offers hits")
         tap(app.buttons["answer"].firstMatch, "the choice can be sent")
-        expect("Restarting with your answer", in: app)
+        expect("Going with your answer", in: app)
         back(in: app)
 
-        open("Weekly run notes", in: app)
+        open("Artwork", in: app)
         type("What changed this week?", into: "composer", in: app)
         tap(app.buttons["send"].firstMatch, "the message can be sent")
         expect("This is a sample thread", in: app)
@@ -64,10 +64,10 @@ final class SampleUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-app-store-screenshots"]
         app.launch()
-        open("Weekly run notes", in: app)
+        open("Artwork", in: app)
 
         tap(app.buttons["find-in-thread"].firstMatch, "the thread can be searched")
-        type("SHARD", into: "find-field", in: app)
+        type("SAIL", into: "find-field", in: app)
         let count = app.staticTexts["find-count"].firstMatch
         XCTAssertTrue(count.waitForExistence(timeout: 10), "the matches are counted")
         XCTAssertEqual(count.label, "1 of 1")
@@ -93,7 +93,7 @@ final class SampleUITests: XCTestCase {
         back(in: app)
         tap(app.buttons["sidebar-options"].firstMatch, "the list has a menu")
         tap(app.buttons["Backlog"].firstMatch, "the menu shows the backlog")
-        XCTAssertTrue(row("Weekly run notes for Friday", in: app).waitForExistence(timeout: 10), "under its new title")
+        XCTAssertTrue(row("Artwork for Friday", in: app).waitForExistence(timeout: 10), "under its new title")
     }
 
     /// `scripts/ios-test.sh screenshots <folder>` runs this alone and keeps each `appstore-` picture.
@@ -105,11 +105,11 @@ final class SampleUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-app-store-screenshots"]
         app.launch()
-        XCTAssertTrue(row("Find what caused the loss spike", in: app).waitForExistence(timeout: 15), "the sample threads load")
+        XCTAssertTrue(row("Ship and rocks", in: app).waitForExistence(timeout: 15), "the sample threads load")
         capture("1-threads")
         for (title, name) in [
-            ("Restart from the last good checkpoint", "2-question"), ("Find what caused the loss spike", "3-transcript"),
-            ("Publish the eval report", "4-approval"),
+            ("Captain: Rapids", "2-question"), ("Ship and rocks", "3-transcript"),
+            ("Uploads that time out", "4-approval"),
         ] {
             open(title, in: app)
             capture(name)

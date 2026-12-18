@@ -706,15 +706,15 @@ class RemoteActionsTest {
                 ),
             )
         val inbox = NeedsInbox.of(listOf(host), mapOf(Fixtures.MAC to list))
-        assertEquals(listOf("q1", "ap1"), inbox.rows.map { it.item.id }, "a question or approval is the snapshot's item")
-        assertEquals("decision-q1", inbox.decisions[questions.first().id]?.need?.id, "a decision gives its question's row its context")
-        assertEquals(listOf("action", "pr"), inbox.open.map { it.need.id }, "the rest are cards, oldest first")
+        assertEquals(listOf("ap1", "q1"), inbox.requests.mapNotNull { it.item?.id }, "the approval blocks a tool and comes before the question")
+        assertEquals("decision-q1", inbox.requests.single { it.item == questions.first().item }.need?.id, "a decision gives its question's row its context")
+        assertEquals(listOf("action", "pr"), inbox.requests.filter { it.item == null }.map { it.need?.id }, "the rest are cards, oldest first")
         assertEquals(listOf("gone"), inbox.dismissed.map { it.need.id })
 
         // A dismissed decision leaves the list with its question, until it is restored.
         val dismissed = NeedsList(listOf(need("decision-q1", question = "q1", dismissed = true)))
         val after = NeedsInbox.of(listOf(host), mapOf(Fixtures.MAC to dismissed))
-        assertEquals(listOf("ap1"), after.rows.map { it.item.id })
+        assertEquals(listOf("ap1"), after.requests.map { it.item?.id })
         assertEquals(listOf("decision-q1"), after.dismissed.map { it.need.id })
         assertEquals(Action.RestoreNeed(Fixtures.REVIEW, "decision-q1", "v-decision-q1"), after.dismissed.single().need.dismissal(false))
         assertTrue(NeedsInbox.of(emptyList(), emptyMap()).isEmpty)
@@ -728,7 +728,7 @@ class RemoteActionsTest {
         val host = HostState(Fixtures.MAC, "Mac", online = true, lastSeen = 0, snapshot = snapshot.copy(items = listOf(other, question)))
         val decision = need("decision", thread = question.threadId, question = question.id, dismissed = true)
         val inbox = NeedsInbox.of(listOf(host), mapOf(Fixtures.MAC to NeedsList(listOf(decision))))
-        assertEquals(other, inbox.rows.single().item)
+        assertEquals(other, inbox.requests.single().item)
         assertEquals(decision, inbox.dismissed.single().need)
     }
 

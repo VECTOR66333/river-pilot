@@ -12,10 +12,10 @@ internal object RiverPilotPalette {
         if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) dark else light
 
     val page: Color
-        @Composable get() = ConversationColors.page
+        @Composable get() = tone(Color(0xFFF3F2EE), Color(0xFF0E0E0D))
 
     val card: Color
-        @Composable get() = ConversationColors.card
+        @Composable get() = tone(Color(0xFFFDFCFA), Color(0xFF181817))
 
     val inset: Color
         @Composable get() = tone(Color(0xFFF0EFEB), Color(0xFF232322))

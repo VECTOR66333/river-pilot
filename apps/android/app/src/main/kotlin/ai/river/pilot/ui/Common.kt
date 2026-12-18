@@ -2,6 +2,7 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
+import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.Inline
 import ai.river.pilot.kit.MarkdownBlock
@@ -60,9 +61,13 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -78,6 +83,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -90,6 +96,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
@@ -326,15 +333,45 @@ fun MarkdownView(
     text: String,
     modifier: Modifier = Modifier,
     bodyStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    attachments: List<Attachment> = emptyList(),
 ) {
     val links = LocalMarkdownLinks.current
     val parser = remember(links.repository) { StreamingMarkdownParser(links.repository) }
     val blocks = remember(parser, text) { parser.parse(text) }
     ProvideTextStyle(bodyStyle) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (block in blocks) MarkdownBlockView(block)
+            WithFindMarks(blocks) {
+                if (attachments.isEmpty()) {
+                    for (block in blocks) MarkdownBlockView(block)
+                } else {
+                    // Desktop inserts Markdown links for pasted files. Replace only file-only paragraphs;
+                    // keep references embedded in prose in their original reading order.
+                    val files = remember(attachments) { attachments.associateBy { it.path.replace('\\', '/') } }
+                    for (block in blocks) {
+                        val labels = remember(block, files) { attachmentLabels(block, files) }
+                        if (labels == null) MarkdownBlockView(block) else AttachmentTags(labels)
+                    }
+                    val missing = remember(files, blocks) {
+                        val referenced = blocks.filterIsInstance<MarkdownBlock.Paragraph>()
+                            .flatMap { it.inline.filterIsInstance<Inline.Linked>() }.map { it.destination }.toSet()
+                        files.filterKeys { it !in referenced }.values.map { it.name }
+                    }
+                    if (missing.isNotEmpty()) AttachmentTags(missing)
+                }
+            }
         }
     }
+}
+
+private fun attachmentLabels(block: MarkdownBlock, files: Map<String, Attachment>): List<String>? {
+    if (block !is MarkdownBlock.Paragraph) return null
+    return block.inline.mapNotNull { part ->
+        when {
+            part is Inline.Plain && part.text.isBlank() -> null
+            part is Inline.Linked && part.destination in files -> MarkdownParser.plain(part.children)
+            else -> return null
+        }
+    }.ifEmpty { null }
 }
 
 @Composable
@@ -415,11 +452,9 @@ private fun MarkdownBlockView(block: MarkdownBlock) {
                     }
                 }
                 Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    Text(
-                        block.text,
+                    MarkableText(
+                        block, AnnotatedString(block.text), MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
                     )
                 }
             }
@@ -470,14 +505,75 @@ private fun InlineText(
     picturesDrawn: Boolean = false,
 ) {
     val link = TextLinkStyles(SpanStyle(color = MaterialTheme.colorScheme.primary, textDecoration = TextDecoration.Underline))
-    val code = SpanStyle(fontFamily = FontFamily.Monospace, background = MaterialTheme.colorScheme.surfaceContainerHighest)
+    val code = SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.9.em)
     val openThread = LocalMarkdownLinks.current.openThread
     val text =
         remember(inline, link, code, openThread, picturesDrawn) {
             buildAnnotatedString { append(inline, InlineStyles(link, code, openThread, picturesDrawn)) }
         }
     if (picturesDrawn && text.isBlank()) return
-    Text(text, style = style)
+    val pills = remember(text) { text.getStringAnnotations(PILL, 0, text.length) }
+    if (pills.isEmpty()) {
+        MarkableText(inline, text, style)
+        return
+    }
+    // Paint behind the existing selectable text. No placeholders, extra clipboard characters,
+    // or second text measurement, even when a long path wraps across several lines.
+    val codeFill = ConversationColors.code
+    val threadFill = ConversationColors.control
+    val border = ConversationColors.controlBorder
+    var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    MarkableText(
+        inline, text,
+        style = style,
+        onTextLayout = { layout = it },
+        modifier = Modifier.drawWithCache {
+            val boxes = layout?.pillBounds(pills, 1.5.dp.toPx(), 1.dp.toPx()).orEmpty()
+            val stroke = Stroke(0.75.dp.toPx())
+            val codeRadius = CornerRadius(4.dp.toPx())
+            val threadRadius = CornerRadius(6.dp.toPx())
+            onDrawBehind {
+                for ((rect, thread) in boxes) {
+                    val radius = if (thread) threadRadius else codeRadius
+                    drawRoundRect(if (thread) threadFill else codeFill, rect.topLeft, rect.size, radius)
+                    drawRoundRect(border, rect.topLeft, rect.size, radius, alpha = if (thread) 1f else 0.65f, style = stroke)
+                }
+            }
+        },
+    )
+}
+
+private const val PILL = "pill"
+private val threadStyle = TextLinkStyles(
+    SpanStyle(fontSize = 0.88.em, fontWeight = FontWeight.Medium, textDecoration = TextDecoration.None),
+)
+
+private fun TextLayoutResult.pillBounds(
+    spans: List<AnnotatedString.Range<String>>,
+    padding: Float,
+    inset: Float,
+): List<Pair<Rect, Boolean>> = buildList {
+    for (span in spans) {
+        if (span.end <= span.start) continue
+        for (line in getLineForOffset(span.start)..getLineForOffset(span.end - 1)) {
+            val start = maxOf(span.start, getLineStart(line))
+            val end = minOf(span.end, getLineEnd(line, visibleEnd = true))
+            if (end <= start) continue
+            // A selection path ending at a soft wrap includes the next line's leading edge.
+            // Bound the last glyph separately so its pill doesn't cover unrelated prose.
+            val last = getBoundingBox(end - 1)
+            val rest = if (end - start > 1) getPathForRange(start, end - 1).getBounds() else last
+            val thread = span.item == "thread"
+            val pad = if (thread) padding * 2 else padding
+            val rect = Rect(
+                minOf(last.left, rest.left) - pad,
+                getLineTop(line) + inset,
+                maxOf(last.right, rest.right) + pad,
+                getLineBottom(line) - inset,
+            )
+            add(rect to thread)
+        }
+    }
 }
 
 private val previewLineMarkers = Regex("""^(?:(?:[-*+>]|#{1,6}|\d+\.)\s+)+""")
@@ -515,7 +611,11 @@ private fun AnnotatedString.Builder.append(
     for (part in inline) {
         when (part) {
             is Inline.Plain -> append(part.text)
-            is Inline.CodeSpan -> withStyle(styles.code) { append(part.text) }
+            is Inline.CodeSpan -> {
+                val start = length
+                withStyle(styles.code) { append(part.text) }
+                if (styles.link != null) addStringAnnotation(PILL, "code", start, length)
+            }
             is Inline.Emphasized -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(part.children, styles) }
             is Inline.Strong -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(part.children, styles) }
             is Inline.Struck -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(part.children, styles) }
@@ -527,11 +627,19 @@ private fun AnnotatedString.Builder.append(
                         part.destination.startsWith("https://") || part.destination.startsWith("http://") ->
                             LinkAnnotation.Url(part.destination, styles.link)
                         thread != null && styles.openThread != null ->
-                            LinkAnnotation.Clickable(part.destination, styles.link) { styles.openThread.invoke(thread) }
+                            LinkAnnotation.Clickable(part.destination, threadStyle) { styles.openThread.invoke(thread) }
                         // A file path or another scheme in a transcript stays text.
                         else -> null
                     }
-                if (annotation != null) withLink(annotation) { append(part.children, styles) } else append(part.children, styles)
+                when (annotation) {
+                    is LinkAnnotation.Clickable -> {
+                        val start = length
+                        withLink(annotation) { append(part.children, styles) }
+                        addStringAnnotation(PILL, "thread", start, length)
+                    }
+                    null -> append(part.children, styles)
+                    else -> withLink(annotation) { append(part.children, styles) }
+                }
             }
             is Inline.Picture ->
                 when {

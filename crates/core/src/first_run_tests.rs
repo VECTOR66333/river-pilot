@@ -703,6 +703,7 @@ async fn the_first_run_preset_meets_its_service_contract() {
         "staff_check_failed",
         "blocked",
         "sharing_required",
+        "trace_sharing_required",
         "terms_required",
     ] {
         let before = stand.service.lock().inference.len();

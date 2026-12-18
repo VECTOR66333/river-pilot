@@ -528,6 +528,8 @@ impl Core {
                 linked.own_changed(account);
             }));
         crate::artifact_shares::register_active_core(&core);
+        let _ = crate::team_sharing::rpcs::sync_share_fence(&core)
+            .inspect_err(|e| tracing::warn!("sync team-sharing fence: {e:#}"));
         core
     }
 

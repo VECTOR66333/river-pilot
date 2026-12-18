@@ -119,13 +119,16 @@ final class NeedsCenter {
         settle(need, store: store)
     }
 
-    /// Merges the need's pull request on its computer (`merge_pr`).
-    func merge(_ need: InboxNeed, method: MergeMethod, store: ThreadStore) async throws {
-        guard let url = need.row?.pullRequestURL else { return }
-        _ = try await store.call(
+    /// Merges the need's pull request on its computer (`merge_pr`), and says
+    /// whether it merged now (not queued or armed to merge later).
+    @discardableResult
+    func merge(_ need: InboxNeed, method: MergeMethod, store: ThreadStore) async throws -> Bool {
+        guard let url = need.row?.pullRequestURL else { return false }
+        let answer = try await store.call(
             host: need.hostId, "merge_pr",
             args: ["url": .string(url), "threadId": .string(need.threadId), "method": .string(method.rawValue)])
         settle(need, store: store)
+        return (try? MergeReply(answer))?.outcome == .merged
     }
 }
 

@@ -107,6 +107,9 @@ pub const LOCAL: &[&str] = &[
     "events_archive_threads",
     // Per-host privacy tombstones for hard-deleted flagged threads; never replicated.
     "flagged_deletions",
+    // Highest `log.seq` of bulk-copied items per forked thread (`i64::MAX` while
+    // copying), so current window tails skip copied history without altering `log`.
+    "fork_copy_log",
     // Receipts of `kill_request`s this host ran, so a repeat runs no kill.
     "kill_receipts",
     "maintenance",
@@ -282,9 +285,12 @@ pub enum Scope {
     /// `Owned` without the directory, and without the turns unless `turns`:
     /// a window reads threads from their own rows, so a directory write
     /// alone moves no window's cursor, and only a window that paints from
-    /// turn rows (`link::tail::TURNS`) is sent them.
+    /// turn rows (`link::tail::TURNS`) is sent them. With `skip_fork_items`,
+    /// bulk-copied fork items recorded in `fork_copy_log` are omitted so
+    /// current windows do not replay copied history from seq 1.
     Window {
         turns: bool,
+        skip_fork_items: bool,
     },
 }
 
@@ -339,6 +345,7 @@ pub fn schema(conn: &Connection, host: &str) -> Result<()> {
             CREATE INDEX IF NOT EXISTS log_items_latest_seq ON log_items_latest(seq);
             CREATE TABLE IF NOT EXISTS log_self(singleton INTEGER PRIMARY KEY CHECK(singleton=1), host TEXT NOT NULL, generation TEXT NOT NULL, schema TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS log_applying(origin TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS fork_copy_log(thread_id TEXT PRIMARY KEY, through INTEGER NOT NULL);
             DELETE FROM log_applying;",
         )?;
         for (name, sql) in [
@@ -366,6 +373,7 @@ pub fn schema(conn: &Connection, host: &str) -> Result<()> {
                 WHEN OLD.generation IS NOT NEW.generation BEGIN
                     DELETE FROM log_threads_latest;
                     DELETE FROM log_items_latest;
+                    DELETE FROM fork_copy_log;
                     INSERT INTO maintenance(task, through, done) VALUES('log_latest_backfill', 0, 1)
                     ON CONFLICT(task) DO UPDATE SET through=0, done=1;
                 END",
@@ -972,22 +980,77 @@ pub fn head(conn: &Connection) -> Result<Seq> {
 /// The newest change per row after `after`, at most `limits.rows` log rows
 /// and about `limits.bytes` of row bodies (always at least one entry).
 pub fn tail_batch(conn: &Connection, after: Seq, scope: Scope, limits: Limits) -> Result<Batch> {
+    let _snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let snapshot_head = head(conn)?;
     let sql = match scope {
-        Scope::All => "SELECT seq, tbl, key, thread_id FROM log WHERE seq>?1 ORDER BY seq LIMIT ?2",
+        Scope::All => {
+            "SELECT seq, tbl, key, thread_id FROM log WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
+        }
         Scope::Owned => {
-            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND seq>?1 ORDER BY seq LIMIT ?2"
+            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
         }
-        Scope::Window { turns: false } => {
-            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND tbl NOT IN ('directory','turns') AND seq>?1 ORDER BY seq LIMIT ?2"
+        Scope::Window {
+            turns: false,
+            skip_fork_items: false,
+        } => {
+            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND tbl NOT IN ('directory','turns') AND seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
         }
-        Scope::Window { turns: true } => {
-            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND tbl!='directory' AND seq>?1 ORDER BY seq LIMIT ?2"
+        Scope::Window {
+            turns: true,
+            skip_fork_items: false,
+        } => {
+            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND tbl!='directory' AND seq>?1 AND seq<=?2 ORDER BY seq LIMIT ?3"
+        }
+        Scope::Window {
+            turns: false,
+            skip_fork_items: true,
+        } => {
+            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND tbl NOT IN ('directory','turns') AND seq>?1 AND seq<=?2 AND NOT (tbl='items' AND EXISTS(SELECT 1 FROM fork_copy_log WHERE thread_id=log.thread_id AND log.seq<=through)) ORDER BY seq LIMIT ?3"
+        }
+        Scope::Window {
+            turns: true,
+            skip_fork_items: true,
+        } => {
+            "SELECT seq, tbl, key, thread_id FROM log INDEXED BY log_owned WHERE owned AND tbl!='directory' AND seq>?1 AND seq<=?2 AND NOT (tbl='items' AND EXISTS(SELECT 1 FROM fork_copy_log WHERE thread_id=log.thread_id AND log.seq<=through)) ORDER BY seq LIMIT ?3"
         }
     };
     let raw: Vec<Logged> = conn
         .prepare_cached(sql)?
-        .query_map(params![after.0, limits.rows as i64], logged)?
+        .query_map(
+            params![after.0, snapshot_head.0, limits.rows as i64],
+            logged,
+        )?
         .collect::<rusqlite::Result<_>>()?;
+    if raw.is_empty()
+        && matches!(
+            scope,
+            Scope::Window {
+                skip_fork_items: true,
+                ..
+            }
+        )
+        && snapshot_head > after
+    {
+        // Advance only through skipped copied fork items so directory/turns
+        // rows alone still never move a window's cursor.
+        let skipped: Option<i64> = conn
+            .prepare_cached(
+                "SELECT max(seq) FROM log INDEXED BY log_owned
+                 WHERE owned AND tbl='items' AND seq>?1 AND seq<=?2
+                   AND EXISTS(SELECT 1 FROM fork_copy_log WHERE thread_id=log.thread_id AND log.seq<=through)",
+            )?
+            .query_row(params![after.0, snapshot_head.0], |row| row.get(0))?;
+        if let Some(through) = skipped {
+            return Ok(Batch {
+                entries: Vec::new(),
+                through: Seq(through),
+                generation: generation(conn)?,
+            });
+        }
+    }
     newest(conn, raw, after, limits)
 }
 

@@ -2623,6 +2623,14 @@ async fn property_no_external_work_runs_after_revocation_under_any_op_order() ->
 /// is the sole call site of `count_admission`.
 #[tokio::test(flavor = "multi_thread")]
 async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point",
+        "RIVER_PILOT_TEST_EXHAUSTIVE_ADMISSION_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
     // 1. Peer wake (`Agent::wake_peer` -> `start_admitted` -> `admit_turn`) on
     //    a Delegating thread with an active external request after DB-only revoke:
     //    must refuse with `admissions == 0` and settle `'canceled'`.
@@ -3157,22 +3165,37 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
             )?;
             msg
         };
-        // Active external turn: explicitly allowlisted read-only tools
-        // (`read_thread`, `read_brief`, `read_file`, `view_image`) are
-        // permitted while share is valid; writes, shell, subprocess search,
-        // compaction, skills, PR tools, and every other unlisted tool are denied!
+        // Active external turn in a confined external session (`session_external = true`):
+        // explicitly allowlisted tools (`read_thread`, `read_brief`, `read_file`,
+        // `view_image`, `edit_file`, `write_file`) are permitted while share is
+        // valid (mutating tools require kernel no-exec support under W2); shell,
+        // subprocess search, compaction, skills, PR tools, and every other
+        // unlisted tool are denied, and an unconfined session
+        // (`session_external = false`) cannot run mutating tools!
+        let kernel_no_exec_ok =
+            river_pilot_harness::environment::kernel_no_exec_supported().is_ok();
         for allowed in super::EXTERNAL_TEAM_ALLOWED_TOOLS {
-            assert!(
-                crate::agent::external_team_tool_gate(&core, &tid, allowed).is_none(),
-                "allowlisted tool {allowed} should be permitted on active valid external share"
+            let mutating = super::is_external_team_mutating_tool(allowed);
+            let gate = crate::agent::external_team_tool_gate_for_session_async(
+                &core, &tid, allowed, true, None,
+            )
+            .await;
+            assert_eq!(
+                gate.is_none(),
+                !mutating || kernel_no_exec_ok,
+                "allowlisted tool {allowed} gate mismatch: {gate:?}"
             );
+            if mutating {
+                assert!(
+                    crate::agent::external_team_tool_gate(&core, &tid, allowed).is_some(),
+                    "mutating tool {allowed} must be denied without a confined external session"
+                );
+            }
         }
         for denied in [
             "compact",
             "bash",
             "search",
-            "edit_file",
-            "write_file",
             "skill_use",
             "team_share",
             "pr_status",
@@ -3447,13 +3470,16 @@ async fn exhaustive_all_turn_and_tool_admission_entry_points_enforce_choke_point
                 &tid_steer,
                 "read_thread",
                 true,
+                None,
             )
             .is_some_and(|r| r.contains("revoked")),
             "session-bound external host must refuse read_thread after owner steer + revoke"
         );
         assert!(
-            crate::agent::external_team_tool_gate_for_session(&core, &tid_steer, "bash", true)
-                .is_some_and(|r| r.contains("not allowed")),
+            crate::agent::external_team_tool_gate_for_session(
+                &core, &tid_steer, "bash", true, None,
+            )
+            .is_some_and(|r| r.contains("not allowed")),
             "session-bound external host must refuse non-allowlisted tools after owner steer + revoke"
         );
         core.state.agent.shutdown();
@@ -6188,7 +6214,7 @@ async fn w2_windows_checkout_risky_git_config_reason_fails_closed_on_shared_repo
     Ok(())
 }
 
-async fn run_isolated_shared_ws_test(exact_name: &str, flag: &str) -> Result<bool> {
+pub(super) async fn run_isolated_shared_ws_test(exact_name: &str, flag: &str) -> Result<bool> {
     if std::env::var_os(flag).is_some() {
         return Ok(true);
     }

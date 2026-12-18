@@ -390,7 +390,7 @@ class DirectOpener(
         try {
             val welcome = DirectHandshake.run(connection, key, pin, claim())
             welcomed(welcome)
-            return DirectConnection(connection, refused)
+            return DirectConnection(connection, welcome.host.id, refused)
         } catch (error: Exception) {
             connection.close()
             if (error is DirectRefusal) refused(error)
@@ -421,6 +421,7 @@ internal suspend fun openPinned(
  */
 private class DirectConnection(
     private val connection: WebSocketConnection,
+    override val welcomedBy: String?,
     private val refused: (DirectRefusal) -> Unit,
     /** Where a fresh connection that won a race goes, for the next open to hand out. */
     private val replaced: (Admission) -> Unit = { it.connection.close() },
@@ -1072,6 +1073,8 @@ class DirectLink(
         }
         return DirectConnection(
             connection,
+            // One-shot refresh and unpair links only need the paired computer.
+            target.pairing?.hostId?.takeIf { moves },
             { refusal -> removed(target, refusal) },
             { winner -> handOff(target, winner) },
             move,

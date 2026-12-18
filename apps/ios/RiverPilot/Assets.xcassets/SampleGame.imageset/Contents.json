@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "sample-game.jpg",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

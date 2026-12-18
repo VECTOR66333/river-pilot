@@ -918,12 +918,13 @@ pub enum RequestError {
 /// the service requires of it (the provider's data-sharing consent, which
 /// the user may turn on), or not yet agreed to terms at the refusal's
 /// `url`. None is retried or refreshed.
-pub const REFUSALS: [&str; 6] = [
+pub const REFUSALS: [&str; 7] = [
     "not_allowed",
     "staff_check_failed",
     "blocked",
     CLIENT_REQUIRED,
     SHARING_REQUIRED,
+    TRACE_SHARING_REQUIRED,
     TERMS_REQUIRED,
 ];
 
@@ -934,6 +935,8 @@ pub const CLIENT_REQUIRED: &str = "client_required";
 /// The refusal of an account that does not share the data its provider
 /// requires: final until the user turns on that provider's data sharing.
 pub const SHARING_REQUIRED: &str = "sharing_required";
+/// Earlier services use this code for the same refusal, without a link.
+pub const TRACE_SHARING_REQUIRED: &str = "trace_sharing_required";
 
 /// The refusal of an account that has not agreed to its provider's terms:
 /// final until the user accepts them on the page the refusal's `url` names.

@@ -150,6 +150,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("share_forget_removed_provider", Replay::Unsafe),
     ("share_byo", Replay::Unsafe),
     (crate::tools::SHARE_ARTIFACT, Replay::Unsafe),
+    (crate::tools::TEAM_SHARE, Replay::Unsafe),
 ];
 
 /// Built-in workflow operation `operation`'s `Replay`; `None` for any name
@@ -277,6 +278,7 @@ const AGENT_OPERATIONS: &[&str] = &[
     "create_worktree",
     crate::web_search::TOOL,
     crate::tools::SHARE_ARTIFACT,
+    crate::tools::TEAM_SHARE,
 ];
 
 fn simulator_consent_lock(
@@ -793,7 +795,17 @@ async fn execute_inner(
         ),
         "restore" => {
             let path = required(&input, "path")?;
-            let threads = state.store.lock().restore_archives(Path::new(path))?;
+            let g = crate::team_sharing::rpcs::lock_share_mutations();
+            let auth = warp_auth(
+                core,
+                agent,
+                shared_client,
+                true,
+                peer_policy.map(|(a, _)| a),
+            );
+            let mut st = state.store.lock();
+            let threads = st.restore_archives_authorized(Path::new(path), (&auth, &g))?;
+            drop(st);
             crate::warps::emit_threads(core, &threads)?;
             json!(threads[0])
         }
@@ -805,6 +817,12 @@ async fn execute_inner(
             // pass `""` so `draft` and `instructions` are unconditionally stripped.
             let caller = if agent { id.to_owned() } else { String::new() };
             if agent {
+                if let Some(r) =
+                    crate::team_sharing::try_read_ext_thread(core, &caller, &target, &request)
+                        .await?
+                {
+                    return Ok(r);
+                }
                 crate::modules::allow_thread_read(&state.reader.lock(), &caller, &target)?;
             }
             // When a local agent reads a thread owned by a personal linked
@@ -1491,7 +1509,14 @@ async fn execute_inner(
                 };
                 config.validate_context_window(model, request.context_window)?;
             }
-            let result = state.store.lock().delegate_plan(id, request)?;
+            let auth = crate::team_sharing::tool::gate_delegate_plan(core, id, &request).await?;
+            let result = {
+                let guard = crate::team_sharing::rpcs::lock_share_mutations();
+                state
+                    .store
+                    .lock()
+                    .delegate_plan_authorized(id, request, (&auth, &guard))?
+            };
             let target = required(&result["thread"], "id")?;
             let threads = {
                 let mut store = state.store.lock();
@@ -3242,303 +3267,11 @@ async fn execute_inner(
             }
         }
         "create" => {
-            Uuid::parse_str(id).context("invalid new thread ID")?;
-            let pressed = state.agent.epochs(id);
-            struct FirstMessageSpec {
-                prompt: String,
-                request: String,
-                attachments: Vec<crate::model::Attachment>,
-                advance: bool,
-            }
-            let first_message = match input.get("firstMessage").filter(|first| !first.is_null()) {
-                Some(first) => {
-                    let attachments: Vec<crate::model::Attachment> = match first.get("attachments")
-                    {
-                        Some(val) if !val.is_null() => serde_json::from_value(val.clone())
-                            .context("Invalid firstMessage attachments")?,
-                        _ => Vec::new(),
-                    };
-                    let prompt = first
-                        .get("prompt")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if prompt.trim().is_empty() && attachments.is_empty() {
-                        bail!("A new thread needs a first message");
-                    }
-                    Some(FirstMessageSpec {
-                        prompt,
-                        request: required(first, "request")?.to_owned(),
-                        attachments,
-                        advance: first["advance"].as_bool().unwrap_or(false),
-                    })
-                }
-                None => None,
-            };
-            let explicit_flags: Vec<String> = match input.get("flags") {
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .map(|item| {
-                        item.as_str()
-                            .map(str::to_owned)
-                            .context("Thread flags must be strings")
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                Some(Value::Null) | None => Vec::new(),
-                Some(_) => bail!("Thread flags must be an array of strings"),
-            };
-            for flag in &explicit_flags {
-                crate::modules::validate_thread_flag(core, None, flag, true)?;
-            }
-            let mut initial_flags: std::collections::BTreeSet<String> =
-                explicit_flags.into_iter().collect();
-            if let Some(Value::Array(items)) = input.get("inheritedFlags") {
-                let mut inherited = std::collections::BTreeSet::new();
-                for item in items {
-                    let flag = item
-                        .as_str()
-                        .context("Inherited thread flags must be strings")?;
-                    inherited.insert(flag.to_owned());
-                }
-                crate::modules::require_recognized_flags_for_host(&core.state.host, &inherited)?;
-                initial_flags.extend(inherited);
-            }
-            if let Some(creator) = input["creator"].as_str()
-                && let Some(parent) = state.store.lock().find_thread(creator)?
-            {
-                initial_flags.extend(crate::modules::inherited_thread_flags(
-                    &core.state.host,
-                    &parent,
-                ));
-            }
-            let existing_thread = state.store.lock().thread(id).ok();
-            if let Some(thread) = existing_thread {
-                if !initial_flags.is_subset(&thread.flags) {
-                    bail!("Existing thread {id} is missing requested flags");
-                }
-                let advance = first_message.as_ref().filter(|first| first.advance);
-                if advance.is_some() {
-                    anyhow::ensure!(
-                        thread.warp.as_deref() == input["warp"].as_str(),
-                        "Thread {id} was started in another warp; start a new thread instead of reusing its ID"
-                    );
-                }
-                // Before anything is returned, queued or advanced: a retry
-                // with no first message is finished the same way, so no
-                // later message finds the thread half made either.
-                finish_cut_short_creation(core, &thread, &input, agent).await?;
-                let thread = state.store.lock().thread(id)?;
-                if let Some(first) = advance {
-                    let waiting = {
-                        let mut store = state.store.lock();
-                        if !crate::remote_control::first_message_sent_with(
-                            &store,
-                            id,
-                            &first.request,
-                            &first.prompt,
-                            &first.attachments,
-                        )? {
-                            // The thread holds no trace of this message, as
-                            // one whose creation was cut short before the
-                            // message was queued: the retry queues it now,
-                            // in the hold that found it missing, so it is
-                            // never acknowledged unrecorded nor queued twice.
-                            store.enqueue_sent(
-                                id,
-                                first.prompt.clone(),
-                                Vec::new(),
-                                first.attachments.clone(),
-                                None,
-                                Some(first.request.clone()),
-                            )?;
-                        }
-                        store
-                            .queued_message(id, &first.request)
-                            .is_ok_and(|msg| msg.state == crate::queue::QueueState::Queued)
-                    };
-                    crate::queue::emit(core, id)?;
-                    if waiting {
-                        crate::queue::advance(
-                            core,
-                            id,
-                            None,
-                            crate::queue::Delivery::Queue,
-                            pressed,
-                        );
-                    }
-                    let reply = {
-                        let store = state.store.lock();
-                        let current = store.thread(id)?;
-                        json!(store.view(&current)?)
-                    };
-                    return Ok(reply);
-                }
-                return Ok(json!(thread));
-            }
-            let title = required(&input, "title")?;
-            let warp = input["warp"].as_str();
-            let named = input["fromThread"]
-                .as_str()
-                .or_else(|| input["projectOf"].as_str())
-                .map(str::to_owned);
-            let parent = match (named, warp) {
-                (None, Some(warp))
-                    if input["warpProject"] == true
-                        && input["cwd"].as_str().is_none_or(str::is_empty) =>
-                {
-                    warp_project(core, warp)?
-                }
-                (named, _) => named,
-            };
-            let parent = parent.as_deref();
-            let workspace = match parent {
-                Some(parent) => {
-                    let workspace = quick_workspace(&state.store.lock(), parent, warp)?;
-                    if warp.is_none() {
-                        Machine.directory(&workspace.cwd).await.with_context(|| {
-                            format!("starting a thread in the project of thread {parent}")
-                        })?;
-                    }
-                    workspace
-                }
-                None => {
-                    let cwd = match input["cwd"].as_str().filter(|c| !c.is_empty()) {
-                        Some(cwd) => cwd.to_owned(),
-                        None => state.config.lock().default_workspace.clone(),
-                    };
-                    if cwd.is_empty() {
-                        bail!(
-                            "Choose a default working folder in Settings before starting a thread"
-                        );
-                    }
-                    let path = Machine.directory(&cwd).await?;
-                    if Path::new(&path).parent().is_none() {
-                        bail!("Choose a working folder, not the filesystem root");
-                    }
-                    let saved = saved_workspace(&state.store.lock(), &path)?;
-                    saved.unwrap_or(Workspace {
-                        cwd: path,
-                        repository: None,
-                        branch: None,
-                        head: None,
-                        dirty: false,
-                        observed_at: String::new(),
-                        remote: None,
-                    })
-                }
-            };
-            let cwd = workspace.cwd.clone();
-            let worktree = if input["newWorktree"].as_bool().unwrap_or(false) {
-                let project = crate::project::root(&Machine, &cwd).await?;
-                let (branch, destination) =
-                    resolve_worktree(state, &project.root, title, &input).await?;
-                Some((project.root, branch, destination))
-            } else {
-                None
-            };
-            let mut settings = model_settings(state, id, &input).await?;
-            let actor = input["creator"]
-                .as_str()
-                .map(|creator| JournalActor::Thread(creator.to_owned()))
-                .unwrap_or_else(|| {
-                    if !agent && input["humanCreated"] == true {
-                        JournalActor::Human
-                    } else {
-                        JournalActor::Unknown
-                    }
-                });
-            // A thread the user starts runs on their model; one an agent or
-            // River Pilot starts does not (`Thread::user_model_at`).
-            let human = actor == JournalActor::Human;
-            let (mut thread, moved) = state.store.lock().with_journal_actor(actor, |store| {
-                if let Some(creator) = input["creator"].as_str()
-                    && let Some(parent) = store.find_thread(creator)?
-                {
-                    initial_flags
-                        .extend(crate::modules::inherited_thread_flags(&store.host, &parent));
-                }
-                store.create_in_with_flags(id, title, workspace, warp, initial_flags)?;
-                if human {
-                    settings["userModelAt"] = json!(store.now()?);
-                }
-                let mut thread = store.patch(settings)?;
-                if input["untitled"].as_bool().unwrap_or(false) {
-                    thread = store.patch(json!({"id": id, "untitled": true}))?;
-                }
-                // A phone's first message, queued in this same hold as the
-                // thread's creation (`remote_control::create_for_phone` and
-                // `create_thread_with_options`).
-                if let Some(ref first) = first_message {
-                    store.enqueue_sent(
-                        id,
-                        first.prompt.clone(),
-                        Vec::new(),
-                        first.attachments.clone(),
-                        None,
-                        Some(first.request.clone()),
-                    )?;
-                }
-                let moved = if warp.is_some() {
-                    store
-                        .threads()?
-                        .into_iter()
-                        .filter(|other| {
-                            other.placement == Placement::Active
-                                && other.position >= thread.position
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                Ok((thread, moved))
-            })?;
-            if !moved.is_empty() {
-                crate::warps::emit_threads(core, &moved)?;
-            }
-            state.store.lock().watch_created(id);
-            crate::delegation::flush_watches(core, input["creator"].as_str());
-            match worktree {
-                Some((project, branch, destination)) => {
-                    thread = begin_worktree(core, id, &project, &branch, &destination)?;
-                }
-                None => {
-                    let core = core.clone();
-                    let id = id.to_owned();
-                    spawn_owned(&core.clone(), &id.clone(), async move {
-                        if let Err(error) = refresh_created_workspace(&core, &id, &cwd).await {
-                            error!(%id, error = %format!("{error:#}"), "refreshing new thread workspace");
-                            crate::errors::report(
-                                &core,
-                                Some(&id),
-                                &format!("Refreshing workspace {cwd} for thread {id}: {error:#}"),
-                            );
-                        }
-                    });
-                }
-            }
-            if let Some(ref first) = first_message
-                && first.advance
-            {
-                #[cfg(test)]
-                crate::action::action_pause::at(id, "phone_created").await;
-                let waiting = {
-                    let store = state.store.lock();
-                    store
-                        .queued_message(id, &first.request)
-                        .is_ok_and(|msg| msg.state == crate::queue::QueueState::Queued)
-                };
-                crate::queue::emit(core, id)?;
-                if waiting {
-                    crate::queue::advance(core, id, None, crate::queue::Delivery::Queue, pressed);
-                }
-                thread = state.store.lock().thread(id)?;
-            }
-            let mut reply = {
-                let store = state.store.lock();
-                json!(store.view(&thread)?)
-            };
-            reply[crate::peers::NEW_THREAD] = json!(true);
-            reply
+            let no_creator = input["creator"].as_str().is_none();
+            let human = !agent && no_creator && input["humanCreated"] == true;
+            let p = peer_policy.map(|(a, _)| a);
+            let auth = warp_auth(core, agent || !no_creator, shared_client, human, p);
+            create_thread(core, id, input, agent, human, &auth, |_| Ok(())).await?
         }
         "attach_pr" => {
             let (_, cwd) = gh_place(core, id).await?;
@@ -3794,6 +3527,12 @@ async fn execute_inner(
             )
             .await?
         }
+        crate::tools::TEAM_SHARE => {
+            if shared_client || peer_policy.is_some() {
+                bail!("team_share is not available to peers or shared-daemon clients");
+            }
+            crate::team_sharing::tool::execute_tool(core, id, input).await?
+        }
         _ => bail!("Unknown River Pilot operation: {operation}"),
     };
     if ![
@@ -3831,6 +3570,7 @@ async fn execute_inner(
         "share_forget_removed_provider",
         "share_byo",
         crate::tools::SHARE_ARTIFACT,
+        crate::tools::TEAM_SHARE,
     ]
     .contains(&operation)
     {
@@ -3839,8 +3579,248 @@ async fn execute_inner(
     Ok(result)
 }
 
+fn warp_auth(
+    core: &Core,
+    blocked: bool,
+    shared: bool,
+    human: bool,
+    peer: Option<&crate::action::Actor>,
+) -> crate::team_sharing::WarpWriteAuth {
+    use crate::team_sharing::WarpWriteAuth as A;
+    let act = peer.or(human.then_some(&crate::action::Actor::User));
+    match (!blocked && !shared).then_some(act).flatten() {
+        Some(a) => A::for_actor(core, &core.state.reader.lock(), a),
+        None => A::unshared_only(),
+    }
+}
+
+fn advance_if_queued(c: &Core, id: &str, req: &str, ep: crate::agent::Epochs) -> Result<()> {
+    let q = crate::queue::QueueState::Queued;
+    let wait = c
+        .state
+        .store
+        .lock()
+        .queued_message(id, req)
+        .is_ok_and(|m| m.state == q);
+    crate::queue::emit(c, id)?;
+    if wait {
+        crate::queue::advance(c, id, None, crate::queue::Delivery::Queue, ep);
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_thread(
+    core: &Core,
+    id: &str,
+    input: Value,
+    agent: bool,
+    human: bool,
+    auth: &crate::team_sharing::WarpWriteAuth,
+    post: impl FnOnce(&mut crate::store::Store) -> Result<()>,
+) -> Result<Value> {
+    let state = &core.state;
+    Uuid::parse_str(id).context("invalid new thread ID")?;
+    let pressed = state.agent.epochs(id);
+    let first_message = if let Some(f) = input.get("firstMessage").filter(|f| !f.is_null()) {
+        let att: Vec<crate::model::Attachment> = match f.get("attachments") {
+            Some(v) if !v.is_null() => {
+                serde_json::from_value(v.clone()).context("Invalid firstMessage attachments")?
+            }
+            _ => Vec::new(),
+        };
+        let p = f["prompt"].as_str().unwrap_or_default().to_owned();
+        let (req, adv) = (required(f, "request")?.to_owned(), f["advance"] == true);
+        anyhow::ensure!(
+            !p.trim().is_empty() || !att.is_empty(),
+            "A new thread needs a first message"
+        );
+        Some((p, req, att, adv))
+    } else {
+        None
+    };
+    let parse_flags = |v: &[Value], msg: &'static str| -> Result<std::collections::BTreeSet<_>> {
+        v.iter()
+            .map(|i| i.as_str().map(str::to_owned).context(msg))
+            .collect()
+    };
+    let mut initial_flags = match input.get("flags") {
+        Some(Value::Array(items)) => parse_flags(items, "Thread flags must be strings")?,
+        Some(Value::Null) | None => Default::default(),
+        Some(_) => bail!("Thread flags must be an array of strings"),
+    };
+    for flag in &initial_flags {
+        crate::modules::validate_thread_flag(core, None, flag, true)?;
+    }
+    if let Some(Value::Array(items)) = input.get("inheritedFlags") {
+        let inh = parse_flags(items, "Inherited thread flags must be strings")?;
+        crate::modules::require_recognized_flags_for_host(&state.host, &inh)?;
+        initial_flags.extend(inh);
+    }
+    let creator = input["creator"].as_str();
+    if let Some(c) = creator
+        && let Some(p) = state.store.lock().find_thread(c)?
+    {
+        initial_flags.extend(crate::modules::inherited_thread_flags(&state.host, &p));
+    }
+    let existing = state.store.lock().thread(id).ok();
+    if let Some(thread) = existing {
+        let ok = initial_flags.is_subset(&thread.flags);
+        anyhow::ensure!(ok, "Existing thread {id} is missing requested flags");
+        let adv = first_message.as_ref().filter(|f| f.3);
+        if adv.is_some() {
+            let same = thread.warp.as_deref() == input["warp"].as_str();
+            let m = format!(
+                "Thread {id} was started in another warp; start a new thread instead of reusing its ID"
+            );
+            anyhow::ensure!(same, "{m}");
+        }
+        finish_cut_short_creation(core, &thread, &input, agent).await?;
+        let thread = state.store.lock().thread(id)?;
+        if let Some((prompt, req, att, _)) = adv {
+            let mut st = state.store.lock();
+            if !crate::remote_control::first_message_sent_with(&st, id, req, prompt, att)? {
+                st.enqueue_sent(
+                    id,
+                    prompt.clone(),
+                    Vec::new(),
+                    att.clone(),
+                    None,
+                    Some(req.clone()),
+                )?;
+            }
+            drop(st);
+            advance_if_queued(core, id, req, pressed)?;
+            let st = state.store.lock();
+            return Ok(json!(st.view(&st.thread(id)?)?));
+        }
+        return Ok(json!(thread));
+    }
+    let (title, warp) = (required(&input, "title")?, input["warp"].as_str());
+    let named = input["fromThread"]
+        .as_str()
+        .or(input["projectOf"].as_str())
+        .map(str::to_owned);
+    let no_cwd = input["cwd"].as_str().is_none_or(str::is_empty);
+    let parent = match (named, warp) {
+        (None, Some(w)) if input["warpProject"] == true && no_cwd => warp_project(core, w)?,
+        (named, _) => named,
+    };
+    let workspace = match parent.as_deref() {
+        Some(parent) => {
+            let ws = quick_workspace(&state.store.lock(), parent, warp)?;
+            let m = format!("starting a thread in the project of thread {parent}");
+            if warp.is_none() {
+                Machine.directory(&ws.cwd).await.context(m)?;
+            }
+            ws
+        }
+        None => {
+            let def = || state.config.lock().default_workspace.clone();
+            let cwd = input["cwd"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map_or_else(def, str::to_owned);
+            let m1 = "Choose a default working folder in Settings before starting a thread";
+            anyhow::ensure!(!cwd.is_empty(), "{m1}");
+            let path = Machine.directory(&cwd).await?;
+            let m2 = "Choose a working folder, not the filesystem root";
+            anyhow::ensure!(Path::new(&path).parent().is_some(), "{m2}");
+            saved_workspace(&state.store.lock(), &path)?.unwrap_or(Workspace {
+                cwd: path,
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            })
+        }
+    };
+    let cwd = workspace.cwd.clone();
+    let worktree = if input["newWorktree"] == true {
+        let project = crate::project::root(&Machine, &cwd).await?;
+        let (branch, dest) = resolve_worktree(state, &project.root, title, &input).await?;
+        Some((project.root, branch, dest))
+    } else {
+        None
+    };
+    let mut settings = model_settings(state, id, &input).await?;
+    let actor = match creator {
+        Some(c) => JournalActor::Thread(c.to_owned()),
+        None if human => JournalActor::Human,
+        None => JournalActor::Unknown,
+    };
+    let (mut thread, moved) = {
+        let guard = warp.map(|_| crate::team_sharing::rpcs::lock_share_mutations());
+        state.store.lock().with_journal_actor(actor, |store| {
+            store.atomically("create_thread_tx", |store| {
+                if let Some(c) = creator
+                    && let Some(p) = store.find_thread(c)?
+                {
+                    initial_flags.extend(crate::modules::inherited_thread_flags(&store.host, &p));
+                }
+                let w_arg = warp.zip(guard.as_ref()).map(|(w, g)| (w, (auth, g)));
+                store.create_with_flags_and_warp(id, title, workspace, w_arg, initial_flags)?;
+                if human {
+                    settings["userModelAt"] = json!(store.now()?);
+                }
+                if input["untitled"] == true {
+                    settings["untitled"] = json!(true);
+                }
+                store.patch(settings)?;
+                if let Some((p, req, att, _)) = &first_message {
+                    let (p, a, r) = (p.clone(), att.clone(), Some(req.clone()));
+                    store.enqueue_sent(id, p, Vec::new(), a, None, r)?;
+                }
+                post(store)?;
+                let thread = store.thread(id)?;
+                let pos = thread.position;
+                let keep = |o: &crate::model::Thread| {
+                    o.id == id || (o.placement == Placement::Active && o.position >= pos)
+                };
+                let moved: Vec<_> = warp
+                    .map(|_| {
+                        store
+                            .threads()
+                            .map(|ts| ts.into_iter().filter(keep).collect())
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok((thread, moved))
+            })
+        })?
+    };
+    if !moved.is_empty() {
+        crate::warps::emit_threads(core, &moved)?;
+    }
+    state.store.lock().watch_created(id);
+    crate::delegation::flush_watches(core, creator);
+    match worktree {
+        Some((p, b, d)) => thread = begin_worktree(core, id, &p, &b, &d)?,
+        None => {
+            let (core, id) = (core.clone(), id.to_owned());
+            spawn_owned(&core.clone(), &id.clone(), async move {
+                if let Err(err) = refresh_created_workspace(&core, &id, &cwd).await {
+                    error!(%id, error = %format!("{err:#}"), "refreshing new thread workspace");
+                    let m = format!("Refreshing workspace {cwd} for thread {id}: {err:#}");
+                    crate::errors::report(&core, Some(&id), &m);
+                }
+            });
+        }
+    }
+    if let Some((_, req, _, true)) = &first_message {
+        #[cfg(test)]
+        crate::action::action_pause::at(id, "phone_created").await;
+        advance_if_queued(core, id, req, pressed)?;
+        thread = state.store.lock().thread(id)?;
+    }
+    let mut reply = json!(state.store.lock().view(&thread)?);
+    reply[crate::peers::NEW_THREAD] = json!(true);
+    Ok(reply)
+}
+
 /// Tells windows and peers that `operation` may have changed thread `id`.
-fn announce_change(core: &Core, id: &str, operation: &str) -> Result<()> {
+pub(crate) fn announce_change(core: &Core, id: &str, operation: &str) -> Result<()> {
     core.emit("river-pilot-changed", id)?;
     crate::needs_human::emit(core)?;
     if matches!(

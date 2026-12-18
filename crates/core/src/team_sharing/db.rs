@@ -11,11 +11,13 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, ToSql, Transaction, TransactionBehavior, params,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::warn;
 use uuid::Uuid;
 
 pub const DB_FILE: &str = "team-sharing.sqlite";
+pub const SCHEMA_VERSION: i64 = 2;
 pub const DB_SIDECARS: [&str; 3] = [
     DB_FILE,
     "team-sharing.sqlite-wal",
@@ -43,13 +45,17 @@ CREATE INDEX IF NOT EXISTS team_reply_outbox_retry ON team_reply_outbox(next_ret
 CREATE TABLE IF NOT EXISTS share_activity(share_id TEXT PRIMARY KEY,last_read_at_ms INTEGER,last_request_at_ms INTEGER,last_request_peer TEXT);
 ";
 
+const STALE_SHARE: &str = "Team share changed or was revoked while awaiting approval";
+pub(crate) type ExpVer<'a> = Option<Option<(&'a str, i64)>>;
+type OptShare = Result<Option<TeamShare>>;
+
 const SHARE_JSON_SQL: &str = "SELECT json_object('id',id,'targetKind',target_kind,'targetId',target_id,'hostIds',json(host_ids_json),'audienceKind',audience_kind,'permission',permission,'writesPaused',json(CASE WHEN writes_paused!=0 THEN 'true' ELSE 'false' END),'version',version,'createdAtMs',created_at_ms,'updatedAtMs',updated_at_ms,'acl',json((SELECT json_group_array(json_object('kind',recipient_kind,'id',recipient_id)) FROM team_share_acl WHERE share_id=team_shares.id))) FROM team_shares";
 
 macro_rules! sql_enum {
-    ($name:ident { $($variant:ident => $str:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    ($name:ident { $($(#[$meta:meta])* $variant:ident => $str:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[serde(rename_all = "snake_case")]
-        pub enum $name { $($variant),+ }
+        pub enum $name { $($(#[$meta])* $variant),+ }
         impl $name {
             pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $str),+ } }
             pub fn parse(raw: &str) -> Result<Self> {
@@ -60,11 +66,11 @@ macro_rules! sql_enum {
 }
 
 sql_enum!(ShareTargetKind { Thread => "thread", Warp => "warp" });
-sql_enum!(AudienceKind { Org => "org", Emails => "emails", Peers => "peers" });
+sql_enum!(AudienceKind { #[serde(alias = "company")] Org => "org", Emails => "emails", Peers => "peers" });
 sql_enum!(SharePermission { Read => "read", Write => "write" });
 sql_enum!(RecipientKind { Email => "email", Peer => "peer" });
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub struct AclRecipient {
     pub kind: RecipientKind,
@@ -87,16 +93,25 @@ pub struct TeamShare {
     pub acl: Vec<AclRecipient>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpsertShareInput {
     pub id: Option<String>,
     pub target_kind: ShareTargetKind,
     pub target_id: String,
+    #[serde(default)]
     pub host_ids: Vec<String>,
     pub audience_kind: AudienceKind,
+    #[serde(default = "default_share_read")]
     pub permission: SharePermission,
+    #[serde(default)]
     pub writes_paused: bool,
+    #[serde(default)]
     pub acl: Vec<AclRecipient>,
+}
+
+fn default_share_read() -> SharePermission {
+    SharePermission::Read
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -168,11 +183,16 @@ fn open_conn(path: &Path, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("opening {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(ver <= SCHEMA_VERSION, "Unsupported team-sharing DB v{ver}");
     if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;",
         )?;
         conn.execute_batch(SCHEMA)?;
+        if ver < SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+        }
     }
     Ok(conn)
 }
@@ -254,7 +274,7 @@ fn normalize_acl(audience: AudienceKind, raw: Vec<AclRecipient>) -> Result<Vec<A
     Ok(out.into_iter().collect())
 }
 
-fn normalize_host_ids(raw: Vec<String>) -> Result<Vec<String>> {
+pub(crate) fn normalize_host_ids(raw: Vec<String>) -> Result<Vec<String>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for id in raw {
@@ -285,6 +305,11 @@ pub(crate) fn remove_sidecars(root: &Path) -> Result<()> {
 /// Removes stale `<root>/team-sharing.sqlite` if its recorded `host_id` differs.
 /// Opens read-only so startup never mutates an off-by-default sidecar.
 pub fn reconcile_host_identity(root: &Path, host_id: &str) -> Result<bool> {
+    let _g = super::rpcs::lock_share_mutations();
+    reconcile_host_identity_unlocked(root, host_id)
+}
+
+fn reconcile_host_identity_unlocked(root: &Path, host_id: &str) -> Result<bool> {
     let path = db_path(root);
     if !path.exists() {
         return Ok(false);
@@ -303,6 +328,7 @@ pub fn reconcile_host_identity(root: &Path, host_id: &str) -> Result<bool> {
     };
     if mismatch {
         remove_sidecars(root)?;
+        super::sync_active_shares_fence_at(root)?;
         return Ok(true);
     }
     Ok(false)
@@ -311,7 +337,7 @@ pub fn reconcile_host_identity(root: &Path, host_id: &str) -> Result<bool> {
 impl TeamSharingDb {
     pub fn open(root: &Path, host_id: &str) -> Result<Self> {
         ensure!(!host_id.trim().is_empty(), "host_id must not be empty");
-        if let Err(err) = reconcile_host_identity(root, host_id) {
+        if let Err(err) = reconcile_host_identity_unlocked(root, host_id) {
             warn!(error = %format!("{err:#}"), "read-only host identity check failed; falling back to read-write check");
         }
         let path = db_path(root);
@@ -322,6 +348,7 @@ impl TeamSharingDb {
         if read_meta(&conn, META_HOST_ID)?.is_some_and(|recorded| recorded != host_id) {
             drop(conn);
             remove_sidecars(root)?;
+            super::sync_active_shares_fence_at(root)?;
             conn = open_conn(&path, flags)?;
         }
         for name in DB_SIDECARS {
@@ -370,6 +397,21 @@ impl TeamSharingDb {
         Ok(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    pub(crate) fn durable<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        #[cfg(target_os = "macos")]
+        let _ = self.conn.pragma_update(None, "fullfsync", true);
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let q = "PRAGMA wal_checkpoint(TRUNCATE);";
+        let r = f(self).and_then(|v| {
+            self.conn.execute_batch(q)?;
+            Ok(v)
+        });
+        let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        #[cfg(target_os = "macos")]
+        let _ = self.conn.pragma_update(None, "fullfsync", false);
+        r
     }
 
     fn query_one<T: DeserializeOwned>(&self, sql: &str, args: &[&dyn ToSql]) -> Result<Option<T>> {
@@ -443,88 +485,97 @@ impl TeamSharingDb {
     }
 
     pub fn upsert_share(&mut self, input: UpsertShareInput) -> Result<TeamShare> {
-        let target_id = input.target_id.trim().to_owned();
+        self.upsert_if(input, None)
+    }
+    pub(crate) fn upsert_if(&mut self, i: UpsertShareInput, exp: ExpVer<'_>) -> Result<TeamShare> {
+        let target_id = i.target_id.trim().to_owned();
         ensure!(!target_id.is_empty(), "target_id must not be empty");
-        let host_ids = normalize_host_ids(input.host_ids)?;
-        let acl = normalize_acl(input.audience_kind, input.acl)?;
-        let (host_ids_json, now) = (serde_json::to_string(&host_ids)?, now_ms());
-        let tx = self.write_tx()?;
-        let existing: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT id,created_at_ms FROM team_shares WHERE target_kind=?1 AND target_id=?2",
-                params![input.target_kind.as_str(), &target_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let host_ids_json = serde_json::to_string(&normalize_host_ids(i.host_ids)?)?;
+        let acl = normalize_acl(i.audience_kind, i.acl)?;
+        let (now, tx) = (now_ms(), self.write_tx()?);
+        let q = "SELECT id,version,created_at_ms FROM team_shares WHERE target_kind=?1 AND target_id=?2";
+        let cur: Option<(String, i64, i64)> = tx
+            .query_row(q, params![i.target_kind.as_str(), &target_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?;
-        let (id, created_at_ms) = existing
-            .unwrap_or_else(|| (input.id.unwrap_or_else(|| Uuid::new_v4().to_string()), now));
+        if let Some(exp) = exp {
+            let got = cur.as_ref().map(|(id, v, _)| (id.as_str(), *v));
+            ensure!(got == exp, "{STALE_SHARE}");
+        }
+        let def = || (i.id.unwrap_or_else(|| Uuid::new_v4().to_string()), now);
+        let (id, created_at_ms) = cur.map(|(id, _, ts)| (id, ts)).unwrap_or_else(def);
         let version = bump_version(&tx)?;
         tx.execute(
             "INSERT INTO team_shares(id,target_kind,target_id,host_ids_json,audience_kind,permission,writes_paused,version,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(target_kind,target_id) DO UPDATE SET host_ids_json=excluded.host_ids_json,audience_kind=excluded.audience_kind,permission=excluded.permission,writes_paused=excluded.writes_paused,version=excluded.version,updated_at_ms=excluded.updated_at_ms",
-            params![&id, input.target_kind.as_str(), &target_id, &host_ids_json, input.audience_kind.as_str(), input.permission.as_str(), i64::from(input.writes_paused), version, created_at_ms, now],
+            params![&id, i.target_kind.as_str(), &target_id, &host_ids_json, i.audience_kind.as_str(), i.permission.as_str(), i64::from(i.writes_paused), version, created_at_ms, now],
         )?;
         tx.execute("DELETE FROM team_share_acl WHERE share_id=?1", [&id])?;
+        let acl_q =
+            "INSERT INTO team_share_acl(share_id,recipient_kind,recipient_id) VALUES(?1,?2,?3)";
         for r in &acl {
-            tx.execute(
-                "INSERT INTO team_share_acl(share_id,recipient_kind,recipient_id) VALUES(?1,?2,?3)",
-                params![&id, r.kind.as_str(), &r.id],
-            )?;
+            tx.execute(acl_q, params![&id, r.kind.as_str(), &r.id])?;
         }
-        tx.execute(
-            "DELETE FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2",
-            params![input.target_kind.as_str(), &target_id],
-        )?;
+        let del_r = "DELETE FROM team_share_revocations WHERE target_kind=?1 AND target_id=?2";
+        tx.execute(del_r, params![i.target_kind.as_str(), &target_id])?;
         tx.commit()?;
         self.get_share(&id)?.context("upserted team share missing")
     }
 
     pub fn set_writes_paused(&mut self, share_id: &str, paused: bool) -> Result<Option<TeamShare>> {
+        self.pause_if(share_id, paused, None)
+    }
+    pub(crate) fn pause_if(&mut self, id: &str, p: bool, exp: Option<i64>) -> OptShare {
         let tx = self.write_tx()?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM team_shares WHERE id=?1)",
-            [share_id],
-            |r| r.get(0),
-        )?;
-        if !exists {
+        let cur: Option<i64> = tx
+            .query_row("SELECT version FROM team_shares WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        ensure!(exp.is_none_or(|e| cur == Some(e)), "{STALE_SHARE}");
+        if cur.is_none() {
             return Ok(None);
         }
-        let version = bump_version(&tx)?;
-        tx.execute(
-            "UPDATE team_shares SET writes_paused=?2,version=?3,updated_at_ms=?4 WHERE id=?1",
-            params![share_id, i64::from(paused), version, now_ms()],
-        )?;
+        let ver = bump_version(&tx)?;
+        let q = "UPDATE team_shares SET writes_paused=?2,version=?3,updated_at_ms=?4 WHERE id=?1";
+        tx.execute(q, params![id, i64::from(p), ver, now_ms()])?;
         tx.commit()?;
-        self.get_share(share_id)
+        self.get_share(id)
+    }
+
+    fn revoke_row(tx: &Transaction<'_>, sid: &str, kind: &str, tid: &str) -> Result<(i64, i64)> {
+        let (ver, at) = (bump_version(tx)?, now_ms());
+        tx.execute("DELETE FROM team_shares WHERE id=?1", [sid])?;
+        tx.execute("DELETE FROM share_activity WHERE share_id=?1", [sid])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) VALUES(?1,?2,?3,?4)",
+            params![kind, tid, ver, at],
+        )?;
+        Ok((ver, at))
     }
 
     /// Unconditionally revokes `share_id`, cascading ACL deletion and bumping `share_set_version`.
     pub fn revoke_share(&mut self, share_id: &str) -> Result<Option<ShareRevocation>> {
-        let tx = self.write_tx()?;
-        let Some((kind_raw, target_id)) = tx
-            .query_row(
-                "SELECT target_kind,target_id FROM team_shares WHERE id=?1",
-                [share_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let target_kind = ShareTargetKind::parse(&kind_raw)?;
-        let (revoked_version, revoked_at_ms) = (bump_version(&tx)?, now_ms());
-        tx.execute("DELETE FROM team_shares WHERE id=?1", [share_id])?;
-        tx.execute("DELETE FROM share_activity WHERE share_id=?1", [share_id])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) VALUES(?1,?2,?3,?4)",
-            params![kind_raw, &target_id, revoked_version, revoked_at_ms],
-        )?;
-        tx.commit()?;
-        Ok(Some(ShareRevocation {
-            target_kind,
-            target_id,
-            revoked_version,
-            revoked_at_ms,
-        }))
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let q = "SELECT target_kind,target_id FROM team_shares WHERE id=?1";
+            let row: Option<(String, String)> = tx
+                .query_row(q, [share_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((kind_raw, target_id)) = row else {
+                return Ok(None);
+            };
+            let target_kind = ShareTargetKind::parse(&kind_raw)?;
+            let (revoked_version, revoked_at_ms) =
+                Self::revoke_row(&tx, share_id, &kind_raw, &target_id)?;
+            tx.commit()?;
+            Ok(Some(ShareRevocation {
+                target_kind,
+                target_id,
+                revoked_version,
+                revoked_at_ms,
+            }))
+        })
     }
 
     pub fn revoke_by_target(
@@ -616,6 +667,11 @@ impl TeamSharingDb {
         )
     }
 
+    pub fn active_remote_routes(&self, k: &str, id: &str, now: i64) -> Result<Vec<RemoteRoute>> {
+        const SQL: &str = "SELECT json_object('namespace',namespace,'rootShareId',root_share_id,'version',version,'objectKind',object_kind,'objectId',object_id,'ownerId',owner_id,'hostId',host_id,'expiresAtMs',expires_at_ms) FROM remote_routes WHERE object_kind=?1 AND object_id=?2 AND expires_at_ms>?3 ORDER BY version DESC, root_share_id ASC";
+        query_json(&self.conn, SQL, &[&k, &id, &now])
+    }
+
     pub fn prune_expired_routes(&mut self, now: i64) -> Result<usize> {
         Ok(self
             .conn
@@ -695,50 +751,39 @@ impl TeamSharingDb {
     /// local history deletion while advancing the monotonic `share_set_version`
     /// so peers synchronizing with this host observe the newer empty share set.
     pub fn clear_history_preserving_identity(&mut self) -> Result<()> {
-        let tx = self.write_tx()?;
-        let (next_ver, host_id) = (bump_version(&tx)?, read_meta(&tx, META_HOST_ID)?);
-        tx.execute_batch("DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
-        write_meta(&tx, META_SHARE_SET_VERSION, &next_ver.to_string())?;
-        if let Some(host) = host_id {
-            write_meta(&tx, META_HOST_ID, &host)?;
-        }
-        tx.commit()?;
-        if let Err(err) = self.conn.execute_batch("VACUUM;") {
-            warn!(error = %format!("{err:#}"), "could not VACUUM team-sharing.sqlite after history clear");
-        }
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let (next_ver, host_id) = (bump_version(&tx)?, read_meta(&tx, META_HOST_ID)?);
+            tx.execute_batch("DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;")?;
+            write_meta(&tx, META_SHARE_SET_VERSION, &next_ver.to_string())?;
+            if let Some(host) = host_id {
+                write_meta(&tx, META_HOST_ID, &host)?;
+            }
+            tx.commit()?;
+            if let Err(err) = db.conn.execute_batch("VACUUM;") {
+                warn!(error = %format!("{err:#}"), "could not VACUUM team-sharing.sqlite after history clear");
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn purge_thread(&mut self, thread_id: &str) -> Result<()> {
-        let tx = self.write_tx()?;
-        if let Some(share_id) = tx
-            .query_row(
-                "SELECT id FROM team_shares WHERE target_kind='thread' AND target_id=?1",
-                [thread_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            let (revoked_version, revoked_at_ms) = (bump_version(&tx)?, now_ms());
-            tx.execute("DELETE FROM team_shares WHERE id=?1", [&share_id])?;
-            tx.execute("DELETE FROM share_activity WHERE share_id=?1", [&share_id])?;
-            tx.execute(
-                "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) VALUES('thread',?1,?2,?3)",
-                params![thread_id, revoked_version, revoked_at_ms],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM remote_request_routes WHERE caller_thread_id=?1",
-            [thread_id],
-        )?;
-        tx.execute(
-            "DELETE FROM remote_routes WHERE object_kind='thread' AND object_id=?1",
-            [thread_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let q = "SELECT id FROM team_shares WHERE target_kind='thread' AND target_id=?1";
+            if let Some(sid) = tx
+                .query_row(q, [thread_id], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                Self::revoke_row(&tx, &sid, "thread", thread_id)?;
+            }
+            let r1 = "DELETE FROM remote_request_routes WHERE caller_thread_id=?1";
+            let r2 = "DELETE FROM remote_routes WHERE object_kind='thread' AND object_id=?1";
+            tx.execute(r1, [thread_id])?;
+            tx.execute(r2, [thread_id])?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub(crate) fn blocking_move_entries(&self) -> Result<Vec<String>> {
@@ -759,37 +804,29 @@ impl TeamSharingDb {
     }
 
     pub(crate) fn clear_move_entries(&mut self) -> Result<Vec<String>> {
-        let tx = self.write_tx()?;
-        let mut cleared = Vec::new();
-        let share_count: i64 =
-            tx.query_row("SELECT count(*) FROM team_shares", [], |r| r.get(0))?;
-        if share_count > 0 {
-            let (revoked_version, revoked_at_ms) = (bump_version(&tx)?, now_ms());
-            tx.execute(
-                "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms)
-                 SELECT target_kind,target_id,?1,?2 FROM team_shares",
-                params![revoked_version, revoked_at_ms],
-            )?;
-            tx.execute("DELETE FROM team_shares", [])?;
-            cleared.push(format!("{share_count} active team share(s)"));
-        }
-        for (sql, label) in [
-            (
-                "DELETE FROM team_reply_outbox",
-                "unsent team-sharing reply(ies)",
-            ),
-            (
-                "DELETE FROM remote_request_routes",
-                "pending team request route(s)",
-            ),
-        ] {
-            let n = tx.execute(sql, [])?;
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let mut cleared = Vec::new();
+            let n: i64 = tx.query_row("SELECT count(*) FROM team_shares", [], |r| r.get(0))?;
             if n > 0 {
-                cleared.push(format!("{n} {label}"));
+                let (v, at) = (bump_version(&tx)?, now_ms());
+                let sql = "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) SELECT target_kind,target_id,?1,?2 FROM team_shares";
+                tx.execute(sql, params![v, at])?;
+                tx.execute("DELETE FROM team_shares", [])?;
+                cleared.push(format!("{n} active team share(s)"));
             }
-        }
-        tx.execute("DELETE FROM share_activity", [])?;
-        tx.commit()?;
-        Ok(cleared)
+            for (sql, label) in [
+                ("DELETE FROM team_reply_outbox", "unsent team-sharing reply(ies)"),
+                ("DELETE FROM remote_request_routes", "pending team request route(s)"),
+            ] {
+                let n = tx.execute(sql, [])?;
+                if n > 0 {
+                    cleared.push(format!("{n} {label}"));
+                }
+            }
+            tx.execute("DELETE FROM share_activity", [])?;
+            tx.commit()?;
+            Ok(cleared)
+        })
     }
 }

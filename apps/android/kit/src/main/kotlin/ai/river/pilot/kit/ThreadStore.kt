@@ -56,12 +56,14 @@ data class HostState(
     val syncGeneration: Int = 0,
     /** A snapshot is on its way: what the phone shows for this host may be behind. */
     val syncing: Boolean = false,
+    /** The snapshot came from a hub while this computer was away. It may be behind. */
+    val hubCopy: Boolean = false,
 ) {
     /** Older hosts can rename warps but place moves by stored member, not displayed root. */
     val canMoveWarps: Boolean get() = snapshot?.capabilities?.warpEdits == true && snapshot.capabilities.rootWarpMoves == true
 
     /** This host's latest snapshot has been confirmed on the current connection. */
-    val hasCurrentSnapshot: Boolean get() = online && !syncing && error == null && syncGeneration > 0 && snapshot != null
+    val hasCurrentSnapshot: Boolean get() = online && !hubCopy && !syncing && error == null && syncGeneration > 0 && snapshot != null
 
     /**
      * Whether the host sent thread `id`'s row. A thread known only by its retired title has a row
@@ -128,6 +130,8 @@ class TranscriptState private constructor(
     val earlierWorkOnly: Boolean,
     /** Oldest sequenced entry seq pinned by explicit reveal/loadEarlier/seek; null means dynamically follow the newest [WINDOW] entries. */
     val floor: Long?,
+    /** At least one loaded page came from a hub's replica rather than the owner. */
+    val hubCopy: Boolean,
 ) {
     constructor(
         items: List<Item> = emptyList(),
@@ -139,6 +143,7 @@ class TranscriptState private constructor(
         scrollAnchor: TranscriptAnchor? = null,
         earlierWorkOnly: Boolean = false,
         floor: Long? = null,
+        hubCopy: Boolean = false,
     ) : this(
         items = items,
         entriesLazy =
@@ -152,6 +157,7 @@ class TranscriptState private constructor(
         scrollAnchor = scrollAnchor,
         earlierWorkOnly = earlierWorkOnly,
         floor = floor,
+        hubCopy = hubCopy,
     )
 
     val entries: List<TranscriptEntry> get() = entriesLazy.value
@@ -212,6 +218,7 @@ class TranscriptState private constructor(
         scrollAnchor: TranscriptAnchor? = this.scrollAnchor,
         earlierWorkOnly: Boolean = this.earlierWorkOnly,
         floor: Long? = this.floor,
+        hubCopy: Boolean = this.hubCopy,
     ): TranscriptState {
         val nextLazy =
             when {
@@ -230,6 +237,7 @@ class TranscriptState private constructor(
             scrollAnchor = scrollAnchor,
             earlierWorkOnly = earlierWorkOnly,
             floor = floor,
+            hubCopy = hubCopy,
         )
     }
 
@@ -245,6 +253,7 @@ class TranscriptState private constructor(
             scrollAnchor = scrollAnchor,
             earlierWorkOnly = earlierWorkOnly,
             floor = floor,
+            hubCopy = hubCopy,
         )
 
     fun withItems(next: List<Item>): TranscriptState {
@@ -380,6 +389,7 @@ class TranscriptState private constructor(
             generation != other.generation ||
             scrollAnchor != other.scrollAnchor ||
             earlierWorkOnly != other.earlierWorkOnly ||
+            hubCopy != other.hubCopy ||
             floor != other.floor
         ) {
             return false
@@ -396,12 +406,13 @@ class TranscriptState private constructor(
         result = 31 * result + generation
         result = 31 * result + (scrollAnchor?.hashCode() ?: 0)
         result = 31 * result + earlierWorkOnly.hashCode()
+        result = 31 * result + hubCopy.hashCode()
         result = 31 * result + (floor?.hashCode() ?: 0)
         return result
     }
 
     override fun toString(): String =
-        "TranscriptState(items=${items.size}, loaded=$loaded, loading=$loading, before=$before, error=$error, generation=$generation, scrollAnchor=$scrollAnchor, earlierWorkOnly=$earlierWorkOnly, floor=$floor)"
+        "TranscriptState(items=${items.size}, loaded=$loaded, loading=$loading, before=$before, error=$error, generation=$generation, scrollAnchor=$scrollAnchor, earlierWorkOnly=$earlierWorkOnly, floor=$floor, hubCopy=$hubCopy)"
 
     companion object {
         /** Entries shown when pinned to the newest, and added per reveal. */
@@ -545,6 +556,9 @@ class ThreadStore(
     private val connectionFlow = MutableStateFlow<ConnectionState>(ConnectionState.Connecting)
     // A queued Hosts update belongs to its preceding Open, even after the connection is replaced.
     private var observedConnection = RelayUpdate.State(ConnectionState.Connecting)
+    private var observedRoutes: Map<String, RelayUpdate.State> = emptyMap()
+
+    private fun observedRoute(id: String) = observedRoutes[id] ?: observedConnection
     private val hostsFlow = MutableStateFlow<List<HostState>>(emptyList())
     private val cacheRestoredFlow = MutableStateFlow(storageDirectory == null)
     private val transcriptsFlow = MutableStateFlow<Map<ThreadKey, TranscriptState>>(emptyMap())
@@ -593,6 +607,12 @@ class ThreadStore(
     val lastFailure: StateFlow<ConnectionFailure?> = lastFailureFlow
 
     private val syncs = HashMap<String, Sync>()
+    // Separate from Sync: even a successfully loaded copy must never authorize sends.
+    private class HubCopy {
+        var job: Job? = null
+        var ready = false
+    }
+    private val hubCopies = HashMap<String, HubCopy>()
     private val loads = HashMap<ThreadKey, TranscriptLoad>()
     private val activeTranscripts = HashSet<ThreadKey>()
     private val cachedOrder = ArrayList<ThreadKey>()
@@ -626,6 +646,7 @@ class ThreadStore(
     private val unsettled = HashSet<String>()
     private var pump: Job? = null
     private val storage = storageDirectory?.let { PhoneStorage(it, relay.url) }
+    val threadStarts = ThreadStarts(storage, scope, io, ::readySync, ::startThread)
     private val changedSidebars = mutableMapOf<String, HostState>()
     private val changedConversations = mutableMapOf<ThreadKey, TranscriptState?>()
     private var cacheWriter: Job? = null
@@ -637,7 +658,7 @@ class ThreadStore(
     private var cacheGeneration = 0L
     private val outbox: SendOutbox? = storage?.let {
         SendOutbox(it, pendingFlow, { key, sends -> setPending(key, sends) }, ::host,
-            { id -> connectionFlow.value == ConnectionState.Open && host(id)?.online == true && syncs[id]?.ready == true },
+            { id -> readySync(id) != null },
             relay, scope, io, now, { error.value = it })
     }
 
@@ -733,7 +754,7 @@ class ThreadStore(
         changedSidebars.clear()
         changedConversations.clear()
         hostsFlow.value = hostsFlow.value.map { host ->
-            if (host.syncGeneration == 0 && host.snapshot != null) host.copy(snapshot = null, warps = emptyList(), repoUrls = emptyMap())
+            if (host.syncGeneration == 0 && host.snapshot != null) host.copy(snapshot = null, warps = emptyList(), repoUrls = emptyMap(), hubCopy = false)
             else host
         }
         for ((key, transcript) in transcriptsFlow.value) if (transcript.generation < 0 && !transcript.loading) dropCached(key)
@@ -742,13 +763,19 @@ class ThreadStore(
 
     /**
      * Removes forgotten or obsolete hosts from in-memory state and disk cache immediately.
-     * Unsent outbox entries are left untouched.
+     * Message outbox entries are left untouched. Queued starts require explicit retry after unpairing.
      */
     fun forgetHosts(ids: Set<String>) {
         if (ids.isEmpty()) return
+        threadStarts.forget(ids)
+        removeHostCache(ids)
+    }
+
+    private fun removeHostCache(ids: Set<String>) {
         placementUndo.forget(ids)
         for (id in ids) {
             syncs.remove(id)
+            hubCopies.remove(id)?.job?.cancel()
             unsettled.remove(id)
             needsLoading.remove(id)
             needsStale.remove(id)
@@ -780,15 +807,15 @@ class ThreadStore(
     }
 
     /**
-     * Drops cached offline hosts that have never synced in this session and are neither in
-     * `keepHostIds` nor currently online (e.g. leftovers from an earlier single-pairing cache).
+     * Once all pairings have reported, discard unowned disk previews and copies no hub lists.
      */
     fun pruneUnownedCachedHosts(keepHostIds: Set<String>) {
         val stale =
             hostsFlow.value
-                .filter { !it.online && it.syncGeneration == 0 && it.id !in keepHostIds }
+                .filter { !it.online && (it.syncGeneration == 0 || it.hubCopy) && it.id !in keepHostIds }
                 .mapTo(HashSet()) { it.id }
-        if (stale.isNotEmpty()) forgetHosts(stale)
+        stale.addAll(hubCopies.keys - keepHostIds)
+        if (stale.isNotEmpty()) removeHostCache(stale)
     }
 
     private class TranscriptLoad {
@@ -814,6 +841,7 @@ class ThreadStore(
                 relay.start()
                 storage?.let { disk ->
                     outbox?.restore()
+                    threadStarts.restore()
                     try {
                         val generation = cacheGeneration
                         val cache = cacheAccess.withLock { withContext(io) { disk.readCache() } }
@@ -1019,11 +1047,14 @@ class ThreadStore(
         when (update) {
             is RelayUpdate.State -> {
                 observedConnection = update
+                if (update.state != ConnectionState.Open) observedRoutes = emptyMap()
                 if (connectionFlow.value == ConnectionState.Open && update.state != ConnectionState.Open) {
                     val at = now()
                     hostsFlow.value =
                         hostsFlow.value.map { if (it.online) it.copy(online = false, lastSeen = at, syncing = false) else it }
                     syncs.clear()
+                    hubCopies.values.forEach { it.job?.cancel() }
+                    hubCopies.clear()
                     confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected()
                     needsCurrentFlow.value = emptySet()
                     unsettled.clear()
@@ -1033,7 +1064,9 @@ class ThreadStore(
                 connectionFlow.value = update.state
             }
             is RelayUpdate.Hosts -> {
-                val online = update.hosts.associateByFirst { it.id }
+                observedRoutes = update.routes
+                val online = update.hosts.filterNot { it.isAway }.associateByFirst { it.id }
+                val away = update.hosts.filter { it.isAway && it.id !in online }.associateByFirst { it.id }
                 val known = hostsFlow.value.mapTo(HashSet()) { it.id }
                 val at = now()
                 val lost = ArrayList<String>()
@@ -1044,18 +1077,23 @@ class ThreadStore(
                             info != null -> host.copy(name = info.name, online = true)
                             host.online -> {
                                 lost.add(host.id)
-                                host.copy(online = false, lastSeen = at, syncing = false)
+                                host.copy(name = away[host.id]?.name ?: host.name, online = false, lastSeen = at, syncing = false)
                             }
-                            else -> host
+                            else -> away[host.id]?.let { host.copy(name = it.name) } ?: host
                         }
-                    } + update.hosts.filter { it.id !in known }.map { HostState(it.id, it.name, online = true, lastSeen = at) }
+                    } + online.values.filter { it.id !in known }.map { HostState(it.id, it.name, online = true, lastSeen = at) }
+                for (id in hubCopies.keys - away.keys) {
+                    hubCopies.remove(id)?.job?.cancel()
+                    lost.add(id)
+                }
                 for (id in lost) {
                     syncs.remove(id)
                     confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected(id)
                     needsCurrentFlow.value -= id
                     for (key in loads.keys.toList()) if (key.host == id) cancelTranscriptLoad(key)
                 }
-                for (info in update.hosts) if (syncs[info.id] == null) sync(info.id)
+                for (id in online.keys) if (syncs[id] == null) sync(id)
+                for (info in away.values) if (info.id !in hubCopies) readHubCopy(info)
             }
             is RelayUpdate.Event -> receive(update)
         }
@@ -1206,7 +1244,7 @@ class ThreadStore(
             if (state == null) staged.remove(key) else staged[key] = state
             batchTranscriptsDirty = true
             if (storage != null && key in activeTranscripts && state?.loaded == true &&
-                (previous?.loaded != true || previous.items !== state.items)
+                (previous?.loaded != true || previous.items !== state.items || previous.hubCopy != state.hubCopy)
             ) {
                 batchConversations[key] = state
                 if (!streamingCache) batchConversationsStreaming = false
@@ -1216,7 +1254,7 @@ class ThreadStore(
         val previous = transcriptsFlow.value[key]
         transcriptsFlow.value = if (state == null) transcriptsFlow.value - key else transcriptsFlow.value + (key to state)
         if (storage != null && key in activeTranscripts && state?.loaded == true &&
-            (previous?.loaded != true || previous.items !== state.items)
+            (previous?.loaded != true || previous.items !== state.items || previous.hubCopy != state.hubCopy)
         ) {
             changedConversations[key] = state
             scheduleCache(streaming = streamingCache)
@@ -1233,11 +1271,60 @@ class ThreadStore(
         return if (persist && outbox != null && (sends.any { it.commandId != null } || previous.any { it.commandId != null })) outbox.changed(key) else null
     }
 
+    /** Request one copy per listing. A refusal keeps the last known data and is not a sync failure. */
+    private fun readHubCopy(info: HostInfo) {
+        val id = info.id
+        val entry = HubCopy()
+        hubCopies[id] = entry
+        val connection = observedRoute(id)
+        entry.job = scope.launch {
+            val decoded = try {
+                val result = relay.callOn(id, "snapshot", buildJsonObject { put("retired", false) }, on = connection)
+                withContext(work) { result.decode<Snapshot>() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@launch
+            }
+            if (hubCopies[id] !== entry || host(id)?.online == true) return@launch
+            if (host(id) == null) hostsFlow.value += HostState(id, info.name, online = false, lastSeen = now())
+            installHubCopy(id, decoded, entry)
+        }
+    }
+
+    private fun installHubCopy(id: String, decoded: Snapshot, entry: HubCopy) {
+        // Preserve what the owner last said it accepts, so a durable send can wait for it.
+        val known = host(id)?.snapshot?.capabilities
+        var snapshot = if (known == null) decoded else decoded.copy(capabilities = known)
+        for (thread in deletedThreads) snapshot = SnapshotReducer.applyMetadata(snapshot, tombstone(thread))
+        entry.ready = true
+        installSnapshot(id, snapshot, live = null)
+        for (key in activeTranscripts.toList()) if (key.host == id) ensureTranscript(key)
+    }
+
+    private fun installSnapshot(id: String, snapshot: Snapshot, live: Sync?) {
+        update(id) { host ->
+            host.copy(
+                snapshot = snapshot,
+                questionBatches = snapshot.capabilities?.questionBatches == true,
+                questionDismiss = snapshot.capabilities?.questionDismiss == true,
+                turns = live != null && snapshot.capabilities?.let { it.turns == true && it.items == true } == true,
+                warps = live?.warps ?: snapshot.warps.orEmpty(),
+                repoUrls = live?.repoUrls ?: snapshot.repoUrls.orEmpty(),
+                error = null,
+                syncGeneration = host.syncGeneration + 1,
+                syncing = false,
+                online = live != null,
+                hubCopy = live == null,
+            )
+        }
+    }
+
     private fun sync(id: String) {
         confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected(id)
         needsCurrentFlow.value -= id
         unsettled.remove(id)
-        val entry = Sync(observedConnection)
+        val entry = Sync(observedRoute(id))
         syncs[id] = entry
         update(id) { it.copy(error = null, syncing = true) }
         scope.launch {
@@ -1250,24 +1337,24 @@ class ThreadStore(
                     snapshot to ConfirmedQueues.HostQueues(snapshot)
                 }
                 if (syncs[id] !== entry) return@launch
+                if (id in observedRoutes && entry.connection !== relay.openFor(id)) return@launch
+                // A proxy can return its offline snapshot before advertising the peer as away.
+                // Unlike legacy omissions, offline_phone_capabilities explicitly denies all three.
+                val caps = decoded.capabilities
+                if (caps?.commands == false && caps.newThreads == false && caps.questionBatches == false) {
+                    syncs.remove(id)
+                    for (key in loads.keys.toList()) if (key.host == id) cancelTranscriptLoad(key)
+                    val copy = HubCopy()
+                    hubCopies[id] = copy
+                    installHubCopy(id, decoded, copy)
+                    return@launch
+                }
                 var snapshot = entry.buffered.fold(decoded, SnapshotReducer::applyMetadata)
                 for (thread in deletedThreads) snapshot = SnapshotReducer.applyMetadata(snapshot, tombstone(thread))
                 entry.ready = true
                 confirmedQueuesFlow.value = confirmedQueuesFlow.value.snapshot(id, queues, snapshot, entry.buffered)
                 entry.buffered.clear()
-                update(id) { host ->
-                    host.copy(
-                        snapshot = snapshot,
-                        questionBatches = snapshot.capabilities?.questionBatches == true,
-                        questionDismiss = snapshot.capabilities?.questionDismiss == true,
-                        turns = snapshot.capabilities?.let { it.turns == true && it.items == true } == true,
-                        warps = entry.warps ?: snapshot.warps ?: emptyList(),
-                        repoUrls = entry.repoUrls ?: snapshot.repoUrls.orEmpty(),
-                        error = null,
-                        syncGeneration = host.syncGeneration + 1,
-                        syncing = false,
-                    )
-                }
+                installSnapshot(id, snapshot, live = entry)
                 try {
                     onHostSynced?.invoke(id)
                 } catch (cancelled: CancellationException) {
@@ -1276,6 +1363,7 @@ class ThreadStore(
                     // Never mark a loaded snapshot as failed because a post-sync listener threw.
                 }
                 reconcilePending(id, decoded, snapshot)
+                threadStarts.drain(id)
                 for (key in loads.keys.toList()) if (key.host == id) cancelTranscriptLoad(key)
                 for (key in activeTranscripts.toList()) if (key.host == id) ensureTranscript(key)
                 prefetch(id)
@@ -1302,7 +1390,7 @@ class ThreadStore(
                 hostsFlow.first { hosts -> hosts.none { it.id == id && it.syncing } }
             } ?: throw StoreError.HostNotReady()
         }
-        val sync = syncs[id]?.takeIf { it.ready && it.connection === relay.openUpdate }
+        val sync = readySync(id)
             ?: throw StoreError.HostNotReady()
         val owner = host(id)
         if (owner?.hasCurrentSnapshot != true || owner.snapshot?.capabilities?.placementUndo != true ||
@@ -1312,12 +1400,32 @@ class ThreadStore(
         return relay.callOn(id, "command", move.command(undo), on = sync.connection)
     }
 
+    /** A confirmation belongs to the snapshot the user saw, never a replacement connection. */
+    internal fun currentOwner(key: ThreadKey, generation: Int): HostState? = host(key.host)?.takeIf {
+        it.syncGeneration == generation && it.hasCurrentSnapshot &&
+            (hostConnections.value[key.host] ?: connection.value) == ConnectionState.Open &&
+            key.thread.isNotBlank() && key.thread == key.thread.trim() &&
+            key.thread in it.snapshot?.owned.orEmpty() && !isDeleted(key.thread)
+    }
+
+    internal suspend fun callOwner(key: ThreadKey, generation: Int, name: String, args: JsonObject): JsonElement {
+        val sync = readySync(key.host)
+            ?: throw StoreError.HostNotReady()
+        if (currentOwner(key, generation) == null) throw StoreError.HostNotReady()
+        return relay.callOn(key.host, name, args, on = sync.connection)
+    }
+
     /** Sends `name` to `host` as it is, for a call the store keeps no state for. */
     suspend fun call(
         host: String,
         name: String,
         args: JsonElement = JsonObject(emptyMap()),
-    ): JsonElement = relay.call(host, name, args)
+    ): JsonElement {
+        if (!readsHubCopy(name) && (host in hubCopies || host(host)?.hubCopy == true)) {
+            throw RelayError.NotConnected(name, host)
+        }
+        return relay.callOn(host, name, args, on = syncs[host]?.connection)
+    }
 
     suspend fun dashboard(
         host: String,
@@ -1358,16 +1466,30 @@ class ThreadStore(
         return withContext(work) { DocumentsDecoder.decodeBriefDetail(result) } ?: throw StoreError.DocumentNotFound("brief")
     }
 
-    suspend fun startThread(host: String, id: String, request: String, prompt: String, warp: String? = null): ThreadKey {
-        if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
-        check(host(host)?.snapshot?.capabilities?.newThreads == true) { "Update River Pilot on this computer to start a thread." }
-        relay.call(host, "create_thread", buildJsonObject {
-            put("id", id)
-            put("request", request)
-            put("prompt", prompt)
-            if (warp != null) put("warp", warp)
-        })
-        return ThreadKey(host, id)
+    private fun readySync(id: String): Sync? = syncs[id]?.takeIf {
+        it.ready && host(id)?.online == true && connectionFlow.value == ConnectionState.Open && it.connection === relay.openFor(id)
+    }
+
+    suspend fun listFolder(host: String, path: String?): RemoteFolder {
+        val sync = readySync(host) ?: throw StoreError.HostNotReady()
+        val result = relay.callOn(host, "list_dir", buildJsonObject { if (path != null) put("path", path) }, on = sync.connection)
+        return withContext(work) { result.decode<RemoteFolder>() }
+    }
+
+    suspend fun startThread(host: String, id: String, request: String, prompt: String, warp: String? = null): ThreadKey =
+        startThread(NewThreadRequest(NewThreadOptions(host, warp), id, request, prompt))
+
+    private suspend fun startThread(start: NewThreadRequest): ThreadKey {
+        val host = start.host
+        val sync = readySync(host) ?: throw StoreError.HostNotReady()
+        val capabilities = host(host)?.snapshot?.capabilities
+        check(capabilities?.newThreads == true) { "Update River Pilot on this computer to start a thread." }
+        check(start.attachments.size <= NewThreadRequest.ATTACHMENT_LIMIT)
+        check(start.attachments.isEmpty() || capabilities.attachments == true)
+        val options = start.options
+        check(options.model == null && options.effort == null && options.contextWindow == null || capabilities.modelSettings == true)
+        relay.callOn(host, start.call, start.args(), on = sync.connection)
+        return ThreadKey(host, start.id)
     }
 
     /** Runs `action` on the host; a failure is also kept in `error`. */
@@ -1387,7 +1509,7 @@ class ThreadStore(
                     "Update River Pilot on this computer to move or retire threads."
                 }
             }
-            relay.call(host, "act", buildJsonObject { put("action", action.json) })
+            call(host, "act", buildJsonObject { put("action", action.json) })
             if (action is Action.SetPlacement) placementUndo.supersede(ThreadKey(host, action.threadId))
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1422,7 +1544,7 @@ class ThreadStore(
     ) {
         if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
         if (host(host)?.questionBatches == true) {
-            relay.call(
+            call(
                 host,
                 "answer_question",
                 buildJsonObject {
@@ -1435,7 +1557,7 @@ class ThreadStore(
         }
         val answer = answers[id]
         if (answers.size != 1 || answer == null) throw StoreError.BatchesUnsupported()
-        relay.call(
+        call(
             host,
             "answer_question",
             buildJsonObject {
@@ -1454,7 +1576,7 @@ class ThreadStore(
     ) {
         if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
         if (host(host)?.questionDismiss != true) throw StoreError.DismissUnsupported()
-        relay.call(
+        call(
             host,
             "dismiss_question",
             buildJsonObject {
@@ -1470,9 +1592,8 @@ class ThreadStore(
      * take it into the running turn, or hold it until the turn ends. `attachments` are files
      * `saveAttachment` put on the host.
      *
-     * A message that joins the turn is the user's word now, and is sent once (`joinsNow`). Every
-     * other message waits for the turn, and one the host has not confirmed is kept and sent again
-     * when the host returns, for up to a day.
+     * A live steer is sent once (`joinsNow`). With command support, other messages are kept
+     * until acknowledged, for up to a day. Only QueueAfterTurn explicitly waits for a turn.
      * The receipt reports local acceptance. On a storage failure the caller returns true if its editor still holds the submission.
      */
     fun send(
@@ -1503,14 +1624,16 @@ class ThreadStore(
             onReceipt(SendReceipt.OnlineOnly)
             return sendOnline(key, steer)
         }
-        if (outbox != null && (existing?.commandId != null || (existing == null && outbox.accepts(key)))) {
-            val queued = existing ?: outbox.command(item)
+        // Do not bypass an earlier command with an online-only send after a host downgrade.
+        if (outbox != null && (existing?.commandId != null ||
+                (existing == null && (outbox.accepts(key) || current.any { it.commandId != null })))) {
+            val queued = existing ?: outbox.command(item, delivery)
             if (existing == null) setPending(key, current + queued, persist = false)
             return outbox.changed(key, queued.commandId) { saved ->
                 val receipt = when {
                     saved -> SendReceipt.SavedOnDevice
-                    host(key.host)?.snapshot?.queued.orEmpty().any { it.threadId == key.thread && it.id == request } ||
-                        transcript(key).items.any { it.kind == ItemKind.User && it.id == request } -> SendReceipt.ConfirmedByHost
+                    host(key.host)?.takeUnless { it.hubCopy }?.snapshot?.queued.orEmpty().any { it.threadId == key.thread && it.id == request } ||
+                        transcript(key).takeUnless { it.hubCopy }?.items.orEmpty().any { it.kind == ItemKind.User && it.id == request } -> SendReceipt.ConfirmedByHost
                     else -> SendReceipt.StorageUnavailable
                 }
                 if (onReceipt(receipt) && receipt == SendReceipt.StorageUnavailable && existing == null) {
@@ -1520,7 +1643,7 @@ class ThreadStore(
             }
         }
         val job = if (existing == null) {
-            val send = PendingSend(item)
+            val send = PendingSend(item, delivery = delivery.deferred)
             setPending(key, current + send)
             sendOnline(key, send)
         } else scope.launch {}
@@ -1529,12 +1652,9 @@ class ThreadStore(
     }
 
     /**
-     * Whether a message sent now with `delivery` joins the thread's turn. One that does releases
-     * a queue a Stop paused, as the user's own word does, so it must be the user's word now: it
-     * goes to a host the phone sees, in one call, and is never sent again unless the user taps
-     * Retry. A send the phone keeps to deliver later is not that. It may first reach the host
-     * hours on, after a Stop the phone never saw, so it waits for the turn, as every phone send
-     * did before steering, and so does a message sent behind one, to arrive in order.
+     * A live steer goes to a host the phone sees, in one call, and is never sent again unless
+     * the user taps Retry. Other sends use the FIFO, with legacy wire delivery unless the user
+     * explicitly asked to wait for the running turn.
      *
      * Even the one call can cross a Stop on its way. A host with `Capabilities.steers` makes such
      * a steer wait behind that Stop's pause; one without would lift the pause, and is sent none.
@@ -1550,6 +1670,8 @@ class ThreadStore(
 
     fun queuesSends(key: ThreadKey): Boolean = outbox?.accepts(key) == true
 
+    fun canQueueAfterTurn(key: ThreadKey): Boolean = host(key.host)?.snapshot?.capabilities?.queueAfterTurn == true
+
     fun retryPending(key: ThreadKey, id: String): Job? {
         val current = pendingFlow.value[key].orEmpty()
         val send = current.firstOrNull { it.id == id && it.error != null } ?: return null
@@ -1559,14 +1681,17 @@ class ThreadStore(
             setPending(key, current.map { if (it.id == id) again else it })
             return sendOnline(key, again)
         }
+        if (send.delivery == Delivery.QueueAfterTurn && !canQueueAfterTurn(key)) return null
         if (outbox != null && outbox.accepts(key)) {
-            return setPending(key, current.map { if (it.id == id) outbox.command(send.item) else it })
+            return setPending(key, current.map { if (it.id == id) outbox.retry(send) else it })
         }
         if (host(key.host)?.online != true || syncs[key.host]?.ready != true) return null
-        if (send.commandId != null && outbox != null) return outbox.retryOnLegacyHost(key, send)
-        // Every steer this host may be sent left above (`joinsNow`): one first sent to a host
-        // that has since lost the capability waits for the turn here.
-        val again = PendingSend(send.item)
+        if (send.commandId != null && outbox != null) {
+            val sync = readySync(key.host) ?: return null
+            return outbox.retryOnLegacyHost(key, send, sync.connection)
+        }
+        if (current.any { it.commandId != null }) return null
+        val again = PendingSend(send.item, delivery = send.delivery.deferred)
         setPending(key, current.map { if (it.id == id) again else it })
         return sendOnline(key, again)
     }
@@ -1574,7 +1699,12 @@ class ThreadStore(
     private fun sendOnline(key: ThreadKey, send: PendingSend): Job {
         return scope.launch {
             try {
-                relay.call(key.host, "act", buildJsonObject { put("action", send.action(key.thread).json) })
+                val args = buildJsonObject { put("action", send.action(key.thread).json) }
+                if (send.delivery == Delivery.QueueAfterTurn) {
+                    val sync = syncs[key.host]
+                    if (sync?.ready != true || !canQueueAfterTurn(key)) throw StoreError.HostNotReady()
+                    relay.callOn(key.host, "act", args, on = sync.connection)
+                } else call(key.host, "act", args)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1759,7 +1889,7 @@ class ThreadStore(
     private suspend fun uploadWhenReady(host: String, args: JsonObject): JsonElement {
         suspend fun send(): JsonElement {
             val sync = withTimeoutOrNull(READY_WAIT) {
-                hostsFlow.mapNotNull { syncs[host]?.takeIf { it.ready && it.connection === relay.openUpdate } }.first()
+                hostsFlow.mapNotNull { readySync(host) }.first()
             } ?: throw StoreError.HostNotReady()
             check(host(host)?.snapshot?.capabilities?.attachments == true) { "Update River Pilot on this computer to attach files." }
             return relay.callOn(host, "save_attachment", args, on = sync.connection)
@@ -1898,7 +2028,7 @@ class ThreadStore(
     ): StoppedAll = withTimeoutOrNull(perHostTimeoutMs) { sendStopAll(host) } ?: throw StoreError.TimedOut()
 
     private suspend fun sendStopAll(host: String): StoppedAll {
-        val result = relay.call(host, "act", buildJsonObject { put("action", Action.StopAll.json) })
+        val result = call(host, "act", buildJsonObject { put("action", Action.StopAll.json) })
         return withContext(work) { result.decode<StoppedAll>() }
     }
 
@@ -1918,7 +2048,7 @@ class ThreadStore(
     ): ResumedAll = withTimeoutOrNull(perHostTimeoutMs) { sendResumeAll(host) } ?: throw StoreError.TimedOut()
 
     private suspend fun sendResumeAll(host: String): ResumedAll {
-        val result = relay.call(host, "act", buildJsonObject { put("action", Action.ResumeAll.json) })
+        val result = call(host, "act", buildJsonObject { put("action", Action.ResumeAll.json) })
         return withContext(work) { result.decode<ResumedAll>() }
     }
 
@@ -2011,8 +2141,8 @@ class ThreadStore(
     private fun prunePending(key: ThreadKey) {
         val current = pendingFlow.value[key]
         if (current.isNullOrEmpty()) return
-        val items = transcriptsFlow.value[key]?.items.orEmpty()
-        val queued = host(key.host)?.snapshot?.queued?.filter { it.threadId == key.thread }.orEmpty()
+        val items = transcriptsFlow.value[key]?.takeUnless { it.hubCopy }?.items.orEmpty()
+        val queued = host(key.host)?.takeUnless { it.hubCopy }?.snapshot?.queued?.filter { it.threadId == key.thread }.orEmpty()
         val remaining = PendingSend.undelivered(current, items, queued)
         if (remaining.size != current.size) setPending(key, remaining)
     }
@@ -2163,12 +2293,12 @@ class ThreadStore(
         combine(pendingFlow, savedCommands, hostsFlow, transcriptsFlow) { pending, committed, hosts, transcripts ->
             val sends = if (key == null) pending.values.asSequence() else sequenceOf(pending[key].orEmpty())
             val history = if (key == null) transcripts.values.asSequence() else sequenceOf(transcripts[key]).filterNotNull()
-            val snapshots = hosts.asSequence().filter { key == null || it.id == key.host }.mapNotNull { it.snapshot }
+            val snapshots = hosts.asSequence().filter { !it.hubCopy && (key == null || it.id == key.host) }.mapNotNull { it.snapshot }
             fun matches(item: Item) = item.id == request && item.kind == ItemKind.User && (key == null || item.threadId == key.thread)
             sends.any { list -> list.any { it.id == request && it.commandId in committed } } ||
                 snapshots.any { snapshot ->
                     snapshot.queued.any { it.id == request && (key == null || it.threadId == key.thread) } || snapshot.items.any(::matches)
-                } || history.any { it.items.any(::matches) }
+                } || history.any { !it.hubCopy && it.items.any(::matches) }
         }.flowOn(work).first { it }
     }
 
@@ -2198,6 +2328,9 @@ class ThreadStore(
             )
         }.distinctUntilChanged()
 
+    private fun readsTranscripts(host: HostState) =
+        if (host.online) syncs[host.id]?.ready == true else hubCopies[host.id]?.ready == true
+
     /** Retains the visible transcript and refreshes stale data without clearing it. */
     fun ensureTranscript(key: ThreadKey) {
         if (key.thread in deletedThreads) return
@@ -2211,8 +2344,10 @@ class ThreadStore(
         cachedBytes.remove(key)
         cachedItemBytes.remove(key)
         val host = host(key.host) ?: return
-        if (loads[key] != null || !host.online || syncs[key.host]?.ready != true || host.thread(key.thread) == null) return
+        if (loads[key] != null || !readsTranscripts(host) || host.thread(key.thread) == null) return
         var current = transcriptsFlow.value[key] ?: TranscriptState.Empty
+        // A replica can be behind a page already read from the owner. Keep the owner's page.
+        if (!host.online && current.loaded && !current.hubCopy) return
         if (current.loaded && current.generation == host.syncGeneration && current.error == null) {
             readCutTexts(key)
             return
@@ -2226,12 +2361,12 @@ class ThreadStore(
         val current = transcriptsFlow.value[key] ?: TranscriptState()
         val before = current.before ?: return false
         val host = host(key.host) ?: return false
-        if (loads[key] != null || !current.loaded || !host.online || syncs[key.host]?.ready != true) return false
-        if (current.generation != host.syncGeneration) {
+        if (loads[key] != null || !current.loaded || !readsTranscripts(host)) return false
+        if (current.generation != host.syncGeneration && (host.online || current.hubCopy)) {
             ensureTranscript(key)
             return false
         }
-        load(key, current, before, current.generation)
+        load(key, current, before, host.syncGeneration)
         return true
     }
 
@@ -2329,6 +2464,7 @@ class ThreadStore(
     ) {
         try {
             var cursor = before
+            var hubCopy = host(key.host)?.hubCopy == true || (before != null && transcript(key).hubCopy)
             var pageCount = 0
             var workOnly = false
             // A pending question or approval is in the conversation from the snapshot, and an earlier page holds it again.
@@ -2343,6 +2479,7 @@ class ThreadStore(
                     bufferedTranscriptEvents[key].orEmpty()
                 }
                 if (loads[key] !== load || host(key.host)?.syncGeneration != generation) return
+                if (page.stale != null) hubCopy = true
                 cursor = stage(page, key, load, asked)
                 cacheReleasedTranscript(key)
                 if (loads[key] !== load) return
@@ -2399,11 +2536,14 @@ class ThreadStore(
                     loading = false,
                     generation = generation,
                     earlierWorkOnly = workOnly,
+                    hubCopy = hubCopy,
                 ),
             )
             cachedItemBytes.remove(key)
-            prunePending(key)
-            if (key in activeTranscripts) readCutTexts(key)
+            if (!hubCopy) {
+                prunePending(key)
+                if (key in activeTranscripts) readCutTexts(key)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

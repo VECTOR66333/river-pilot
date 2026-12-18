@@ -123,6 +123,8 @@ pub enum Action {
         position: usize,
         #[serde(default)]
         warp: Option<String>,
+        #[serde(default, skip_serializing_if = "Not::not")]
+        raise_only: bool,
     },
     MoveWarp {
         warp: String,
@@ -536,8 +538,13 @@ pub fn on_behalf_permits(authority: crate::delegation::Authority, action: &Actio
         action,
         Action::Approve {
             for_thread: false,
+            allow,
+            request,
             ..
-        } | Action::SetModel { .. }
+        } if !allow || !crate::team_sharing::is_human_only_approval_id(request)
+    ) || matches!(
+        action,
+        Action::SetModel { .. }
             | Action::SetTitle { .. }
             | Action::SetInstructions { .. }
             | Action::MakeIndependent { .. }
@@ -767,7 +774,6 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
     }
 }
 
-/// Refuses `action` when `actor` may not take it.
 /// A phone's `send` always steers: the phone apps have no queue, and a build
 /// that asks for `queue`, or names no delivery, steers as well. Applied after
 /// a command's receipt is matched, which holds the request as the phone sent
@@ -783,6 +789,36 @@ pub(crate) fn steer_from_phone(actor: &Actor, action: &mut Action) {
     }
 }
 
+pub(crate) fn move_or_assign(
+    c: &Core,
+    a: &Actor,
+    id: &str,
+    w: Option<&str>,
+    pos: Option<usize>,
+) -> Result<Vec<Thread>> {
+    let g = crate::team_sharing::rpcs::lock_share_mutations();
+    let mut st = c.state.store.lock();
+    let auth = crate::team_sharing::WarpWriteAuth::for_actor(c, &st, a);
+    let op = pos.map_or("assign_warp", |_| "move_thread");
+    st.with_journal_actor(a.journal_actor(), |st| {
+        st.atomically(op, |st| {
+            let in_w = |m: &String| {
+                st.find_thread(m)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|t| t.warp.as_deref() == w)
+            };
+            let same = pos.is_some() && st.family(id)?.iter().all(in_w);
+            let out = match pos {
+                Some(p) if same => st.reorder_positions(id, p)?,
+                _ => st.set_thread_warp(id, w, pos, (&auth, &g))?,
+            };
+            st.count_move(id, out)
+        })
+    })
+}
+
+/// Refuses `action` when `actor` may not take it.
 pub fn authorize(actor: &Actor, action: &Action) -> Result<()> {
     if permitted(actor, action) {
         return Ok(());
@@ -1089,7 +1125,7 @@ pub(crate) async fn dispatch_with_receipt(
             json!(thread)
         }
         Action::ForkThread { id, item } => {
-            let mut fork = crate::fork::execute(core, id, item).await?;
+            let mut fork = crate::fork::execute_for(core, Some(&actor), id, item).await?;
             state.store.lock().watch_created(&fork.id);
             crate::delegation::flush_watches(core, actor.thread());
             if let Actor::Peer(host) = &actor
@@ -1331,6 +1367,8 @@ pub(crate) async fn dispatch_with_receipt(
                         error = %format!("{error:#}"),
                         "revoking team shares for blocked thread"
                     );
+                } else {
+                    let _ = crate::team_sharing::rpcs::sync_share_fence(core);
                 }
             }
             if !revoked.is_empty() {
@@ -1355,11 +1393,25 @@ pub(crate) async fn dispatch_with_receipt(
             }
             patch_thread(core, &actor, &id, patch)?
         }
-        Action::MoveThread { id, position, warp } => {
+        Action::MoveThread {
+            id,
+            position,
+            warp,
+            raise_only: true,
+        } => {
+            let a = actor.journal_actor();
+            crate::warps::raise_pos(core, a, (&id, position, warp.as_deref()))?
+        }
+        Action::MoveThread {
+            id, position, warp, ..
+        } => {
             let mut owner_rev = None;
             if let crate::peers::Owner::Peer(host) = crate::peers::owner(core, &id)
                 && state.store.lock().thread(&id)?.warp != warp
             {
+                let ok = crate::team_sharing::allow_human_in(core, None, &actor);
+                let msg = "Only the human user can move a peer-owned thread across warps";
+                anyhow::ensure!(ok, "{msg}");
                 if let Some(target) = warp.as_deref()
                     && crate::peers::is_shared_host(core, &host)
                     && !state
@@ -1384,16 +1436,7 @@ pub(crate) async fn dispatch_with_receipt(
                     .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
                     .and_then(|row| row["rev"].as_u64());
             }
-            let threads =
-                state
-                    .store
-                    .lock()
-                    .with_journal_actor(actor.journal_actor(), |store| {
-                        store.atomically("move_thread", |store| {
-                            let threads = store.reorder(&id, position, warp.as_deref())?;
-                            store.count_move(&id, threads)
-                        })
-                    })?;
+            let threads = move_or_assign(core, &actor, &id, warp.as_deref(), Some(position))?;
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &threads)?;
             crate::delegation::flush_watches(core, actor.thread());
@@ -1441,6 +1484,7 @@ pub(crate) async fn dispatch_with_receipt(
                 .await;
             }
             let (warp, moved) = {
+                let guard = crate::team_sharing::rpcs::lock_share_mutations();
                 let mut store = state.store.lock();
                 // Every member is looked up before anything is written, and
                 // the warp is made with its members in one transaction: an
@@ -1459,6 +1503,7 @@ pub(crate) async fn dispatch_with_receipt(
                         crate::delegation::keeps_pin(member, member.placement, None)?;
                     }
                 }
+                let auth = crate::team_sharing::WarpWriteAuth::new_unshared_warp();
                 store.atomically("create_warp", |store| {
                     let mut warp = store.create_warp(&name)?;
                     if color.is_some() {
@@ -1467,7 +1512,7 @@ pub(crate) async fn dispatch_with_receipt(
                     let mut moved: Vec<Thread> = Vec::new();
                     for id in &threads {
                         let changed = store.with_journal_actor(actor.journal_actor(), |store| {
-                            store.assign_warp(id, Some(&warp.id))
+                            store.set_thread_warp(id, Some(&warp.id), None, (&auth, &guard))
                         })?;
                         moved.retain(|thread| !changed.iter().any(|row| row.id == thread.id));
                         moved.extend(changed);
@@ -1507,16 +1552,7 @@ pub(crate) async fn dispatch_with_receipt(
             {
                 bail!("Cannot assign a personal thread to a warp owned by a shared host");
             }
-            let threads =
-                state
-                    .store
-                    .lock()
-                    .with_journal_actor(actor.journal_actor(), |store| {
-                        store.atomically("assign_warp", |store| {
-                            let threads = store.assign_warp(&id, warp.as_deref())?;
-                            store.count_move(&id, threads)
-                        })
-                    })?;
+            let threads = move_or_assign(core, &actor, &id, warp.as_deref(), None)?;
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &threads)?;
             crate::delegation::flush_watches(core, actor.thread());
@@ -1946,6 +1982,10 @@ pub(crate) async fn dispatch_with_receipt(
             for_thread,
             ..
         } => {
+            let ok = crate::team_sharing::allow_human_in(core, None, &actor);
+            if allow && crate::team_sharing::is_human_only_approval_id(&request) && !ok {
+                bail!("Only the human user can approve team sharing widening");
+            }
             if for_thread && allow {
                 if !matches!(actor, Actor::User | Actor::Peer(_)) {
                     bail!("Only the user can allow a request for the rest of a thread");
@@ -2742,7 +2782,8 @@ pub(crate) async fn send(
                 "river-pilot-event",
                 crate::warps::thread_event(&store, &named)?,
             );
-            crate::title::spawn(core.clone(), id.to_owned(), prompt.clone());
+            // The local title is immediate. Only ask the model once it has
+            // accepted the message (agent::mark_read).
         }
         // A delegating thread's session is idle, waiting on its children:
         // this turn runs it. Marked here, in the lock hold that admitted the

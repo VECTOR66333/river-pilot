@@ -5071,6 +5071,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             id: local_tid.clone(),
             position: 0,
             warp: Some(shared_warp.id.clone()),
+            raise_only: false,
         },
     )
     .await
@@ -5097,6 +5098,7 @@ async fn shared_warp_create_update_and_delete_route_directly_and_reject_mixed_ho
             id: shared_thread.id.clone(),
             position: 0,
             warp: Some(personal_warp.id.clone()),
+            raise_only: false,
         },
     )
     .await
@@ -7665,6 +7667,7 @@ async fn moving_a_shared_daemons_thread_into_a_personal_warp_asks_it_nothing() -
             id: theirs.id.clone(),
             position: 0,
             warp: Some(personal.id.clone()),
+            raise_only: false,
         },
     )
     .await

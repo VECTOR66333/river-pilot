@@ -117,13 +117,14 @@ const NOW_SAFE: [&str; 7] = [
 
 /// Backend methods added since every method declared its replay, which no
 /// earlier daemon answered; each only reads, so each is safe.
-const ADDED_SAFE: [&str; 6] = [
+const ADDED_SAFE: [&str; 7] = [
     "list_dir",
     "waiting",
     "host_iroh_status",
     "host_iroh_probe",
     "provider_offer",
     "extension_metadata",
+    "team.shares.list",
 ];
 
 /// Workflow operations added since every method declared its replay, which no

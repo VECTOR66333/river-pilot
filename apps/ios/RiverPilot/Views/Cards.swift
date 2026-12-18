@@ -660,6 +660,7 @@ struct ApprovalCard: View {
         Task {
             do {
                 try await store.performAction(host: hostId, .approve(threadId: item.threadId, request: item.request?.id ?? item.id, allow: allow))
+                if allow { RatingPrompt.succeeded(host: hostId) }
             } catch {
                 if store.editComposer(key).failApprovalSubmission(for: item.id, token: token, error: error) {
                     store.resync(host: hostId)
@@ -790,8 +791,9 @@ struct PullRequestNeedCard: View {
         refusal = nil
         Task {
             do {
-                try await NeedsCenter.of(store).merge(need, method: method, store: store)
+                let merged = try await NeedsCenter.of(store).merge(need, method: method, store: store)
                 requested = true
+                if merged { RatingPrompt.succeeded(host: need.hostId) }
             } catch {
                 let reason = error.localizedDescription
                 refusal = reason.isEmpty ? "The merge was not accepted. Check the pull request, then try again." : "Not merged. \(reason)"

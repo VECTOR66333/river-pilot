@@ -263,10 +263,11 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("needs-inbox").performClick()
 
         // The decision is its question's row, with what the thread said about it.
-        compose.onNodeWithTag("inbox-q1").assertIsDisplayed()
+        compose.onNodeWithTag("inbox-q1").assertIsDisplayed().performClick()
         compose.onNodeWithText("P1 · Choose a pin").assertIsDisplayed()
         compose.onNodeWithText("Both chains verify today.").assertIsDisplayed()
         compose.onNodeWithText("Recommended: Roots").assertIsDisplayed()
+        compose.onNodeWithTag("needs-all").performClick()
         compose.onNodeWithTag("need-decision").assertDoesNotExist()
 
         // The list composes only what is on screen: bring each card into view before using it.
@@ -276,13 +277,15 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
             model.store.needs.value[host.id]?.needs?.firstOrNull { it.id == id }
 
         reveal("need-pr")
-        compose.onNodeWithTag("need-pr").assertIsDisplayed()
+        compose.onNodeWithTag("need-pr").assertIsDisplayed().performClick()
         compose.onNodeWithText("PR · merge").assertIsDisplayed()
         compose.onNodeWithTag("open-need-pr").assertIsEnabled()
         compose.onNodeWithTag("complete-need-pr").assertDoesNotExist()
 
         // Done resolves an action; the host takes it off the list.
-        reveal("complete-need-action")
+        compose.onNodeWithTag("needs-all").performClick()
+        reveal("need-action")
+        compose.onNodeWithTag("need-action").performClick()
         compose.onNodeWithTag("complete-need-action").performClick()
         assertEquals(
             listOf(host.waitingThread, "action", "v1"),
@@ -291,12 +294,14 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         settled { listed("action") == null }
 
         // Dismissed, the card moves under Dismissed, and Restore puts it back.
-        reveal("dismiss-need-pr")
+        // The PR is the next surviving request, already focused after the action completed.
+        waitFor("dismiss-need-pr")
         compose.onNodeWithTag("dismiss-need-pr").performClick()
         acted("dismiss_need")
         settled { listed("pr")?.dismissed == true }
         compose.waitForIdle()
         compose.onNodeWithTag("dismiss-need-pr").assertDoesNotExist()
+        compose.onNodeWithTag("needs-all").performClick()
         reveal("needs-dismissed")
         compose.onNodeWithTag("needs-dismissed").assertTextContains("Dismissed (1)").performClick()
         reveal("restore-need-pr")
@@ -304,8 +309,10 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         acted("restore_need")
         settled { listed("pr")?.dismissed == false }
         compose.waitForIdle()
-        reveal("dismiss-need-pr")
+        reveal("need-pr")
         compose.onNodeWithTag("needs-dismissed").assertDoesNotExist()
+        compose.onNodeWithTag("need-pr").performClick()
+        compose.onNodeWithTag("dismiss-need-pr").assertIsEnabled()
     }
 
     @Test
@@ -367,7 +374,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         val resources = RuntimeEnvironment.getApplication().resources
         assertEquals(View.LAYOUT_DIRECTION_RTL, resources.configuration.layoutDirection)
         openInbox()
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("approve"))
+        compose.onNodeWithTag("inbox-ap1").performClick()
         val allow = compose.onNodeWithTag("approve")
         val deny = compose.onNodeWithTag("deny")
         allow.assertTextEquals(resources.getString(R.string.approval_allow))
@@ -389,7 +396,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         allow.assertIsNotEnabled().assertTextEquals(resources.getString(R.string.request_sending))
         deny.assertIsNotEnabled()
         compose.onNodeWithTag("back").performClick()
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("approve"))
+        compose.onNodeWithTag("needs-focus").assertIsDisplayed()
         deny.assertIsNotEnabled()
         host.resolveRequest("ap1")
         host.finishApproval()
@@ -406,7 +413,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         // The card judges only the item it is given: here the computer's copy arrives cut short.
         host.cutRequest("ap1", full.take(12), textBytes = 2048)
         openInbox()
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("approve"))
+        compose.onNodeWithTag("inbox-ap1").performClick()
         val allow = compose.onNodeWithTag("approve")
         val deny = compose.onNodeWithTag("deny")
         fun waitsWith(message: String) {
@@ -517,7 +524,7 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         val resources = RuntimeEnvironment.getApplication().resources
         assertEquals(1, model.store.hosts.value.size)
         openInbox()
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("approve"))
+        compose.onNodeWithTag("inbox-ap1").performClick()
         val name = model.store.host(host.id)!!.name
         compose
             .onNodeWithTag("approval-computer-ap1")

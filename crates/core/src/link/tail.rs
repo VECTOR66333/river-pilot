@@ -164,6 +164,7 @@ pub async fn feed(
     mut events: broadcast::Receiver<Arc<str>>,
     frames: mpsc::Sender<Arc<str>>,
     turns: bool,
+    skip_fork_items: bool,
     delta_rev: bool,
     delta_tool: bool,
     shared_client: bool,
@@ -174,20 +175,30 @@ pub async fn feed(
     let mut peers = Encoder::new(delta_rev, delta_tool);
     let host = core.state.host.clone();
     let mut at: Option<Cursor> = cursor.borrow_and_update().clone();
+    let mut pre_batch: Option<Arc<str>> = None;
     let mut batch: Option<Arc<str>> = None;
     let mut stale = at.is_some();
     let mut wake = Box::pin(log::COMMITTED.notified());
     loop {
         if stale
+            && pre_batch.is_none()
             && batch.is_none()
             && let Some(from) = at.clone()
         {
             wake = Box::pin(log::COMMITTED.notified());
             wake.as_mut().enable();
             stale = false;
-            match read(&core, from.clone(), turns).await? {
-                Read::Batch(next) if next.through == from.after => {}
-                Read::Batch(next) => {
+            match read(&core, from.clone(), turns, skip_fork_items).await? {
+                Read::Batch(next, _) if next.through == from.after => {}
+                Read::Batch(next, completed) if next.entries.is_empty() && completed.is_empty() => {
+                    at = Some(Cursor {
+                        after: next.through,
+                        generation: from.generation,
+                    });
+                    stale = true;
+                    continue;
+                }
+                Read::Batch(next, completed) => {
                     // A frame sent before these rows committed waits in
                     // `events` by now. Take it first, so a row that shows
                     // its item finished drops the live copy the frame
@@ -207,7 +218,7 @@ pub async fn feed(
                                         &mut live,
                                         &mut totals,
                                         &mut peers,
-                                    )?
+                                    )?;
                                 }
                             }
                             Err(broadcast::error::TryRecvError::Lagged(missed)) => {
@@ -219,12 +230,29 @@ pub async fn feed(
                             ) => break,
                         }
                     }
+                    // Deliver `TRANSCRIPT_STALE` strictly before `batch` so the
+                    // client never advances its persisted resume cursor past a
+                    // completed fork without having received the invalidation.
+                    if !completed.is_empty() {
+                        pre_batch = Some(
+                            encode(&Line::Msg(DataMsg::Event {
+                                name: crate::peers::TRANSCRIPT_STALE.into(),
+                                payload: serde_json::value::to_raw_value(
+                                    &json!({"host": host, "threads": completed}),
+                                )
+                                .expect("a JSON object encodes"),
+                            }))
+                            .into(),
+                        );
+                    }
                     live.behind(&next);
                     at = Some(Cursor {
                         after: next.through,
                         generation: from.generation,
                     });
-                    batch = Some(encode(&Line::Msg(DataMsg::Batch(next))).into());
+                    if !next.entries.is_empty() {
+                        batch = Some(encode(&Line::Msg(DataMsg::Batch(next))).into());
+                    }
                     stale = true;
                 }
                 Read::Rebase => {
@@ -238,13 +266,18 @@ pub async fn feed(
                 }
             }
         }
-        let ready = out.ready() || batch.is_some() || live.dirty();
+        let ready = out.ready() || pre_batch.is_some() || batch.is_some() || live.dirty();
         let due = out.due();
         tokio::select! {
             biased;
             permit = frames.reserve(), if ready => {
                 let Ok(permit) = permit else { return Ok(()) };
-                if let Some(line) = batch.take().or_else(|| live.next_line()).or_else(|| out.pop()) {
+                if let Some(line) = pre_batch
+                    .take()
+                    .or_else(|| batch.take())
+                    .or_else(|| live.next_line())
+                    .or_else(|| out.pop())
+                {
                     permit.send(line);
                 }
             }
@@ -266,6 +299,7 @@ pub async fn feed(
                     return Ok(());
                 }
                 at = cursor.borrow_and_update().clone();
+                pre_batch = None;
                 batch = None;
                 stale = at.is_some();
                 live = Live::default();
@@ -301,30 +335,67 @@ fn lagged(missed: u64) -> anyhow::Error {
 }
 
 enum Read {
-    Batch(log::Batch),
+    Batch(log::Batch, Vec<String>),
     Rebase,
 }
 
-async fn read(core: &Core, from: Cursor, turns: bool) -> Result<Read> {
+async fn read(core: &Core, from: Cursor, turns: bool, skip_fork_items: bool) -> Result<Read> {
     let reading = core.clone();
     core.runtime()
         .spawn_blocking(move || {
             let reader = reading.state.reader.lock();
-            let batch = app_batch(&reader.conn, from.after, turns)?;
             // Asked after the read: entries that went between the two would cut the batch short unseen.
+            let batch = app_batch_for(&reader.conn, from.after, turns, skip_fork_items)?;
             let head = log::head(&reader.conn)?;
             if !log::holds(&reader.conn, &from.generation, from.after.0, head.0)? {
                 return Ok(Read::Rebase);
             }
-            Ok(Read::Batch(batch))
+            // Replayable fork-completion invalidation for `FORK_COPY_FILTER`
+            // clients: derived from the cursor range so both live clients and
+            // clients reconnecting after missing the broadcast rebuild cleanly.
+            let completed = if skip_fork_items && batch.through > from.after {
+                reader
+                    .conn
+                    .prepare_cached(
+                        "SELECT thread_id FROM fork_copy_log
+                         WHERE through>?1 AND through<=?2 AND through<?3
+                         ORDER BY through, thread_id",
+                    )?
+                    .query_map(
+                        rusqlite::params![from.after.0, batch.through.0, i64::MAX],
+                        |row| row.get(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<String>>>()?
+            } else {
+                Vec::new()
+            };
+            Ok(Read::Batch(batch, completed))
         })
         .await
         .context("joining a tail read")?
 }
 
 /// The next batch of an app's tail, with `turns` rows when it holds them.
+#[cfg(test)]
 pub(crate) fn app_batch(conn: &Connection, after: Seq, turns: bool) -> Result<log::Batch> {
-    let mut batch = log::tail_batch(conn, after, Scope::Window { turns }, BATCH)?;
+    app_batch_for(conn, after, turns, true)
+}
+
+fn app_batch_for(
+    conn: &Connection,
+    after: Seq,
+    turns: bool,
+    skip_fork_items: bool,
+) -> Result<log::Batch> {
+    let mut batch = log::tail_batch(
+        conn,
+        after,
+        Scope::Window {
+            turns,
+            skip_fork_items,
+        },
+        BATCH,
+    )?;
     crate::client_view::rows(&mut batch)?;
     Ok(batch)
 }
@@ -999,7 +1070,10 @@ mod tests {
                 &serve_clients,
                 &Inbound::app(),
                 events,
-                Feed::<fn(&str) -> bool>::Tail { turns: true },
+                Feed::<fn(&str) -> bool>::Tail {
+                    turns: true,
+                    skip_fork_items: true,
+                },
                 || {},
             )
             .await

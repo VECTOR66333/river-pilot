@@ -12829,7 +12829,10 @@ async fn shared_client_data_stream_suppresses_share_events_in_events_and_tail_mo
         let clients_clone = clients.clone();
         let server = tokio::spawn(async move {
             let feed = if use_tail {
-                Feed::Tail { turns: false }
+                Feed::Tail {
+                    turns: false,
+                    skip_fork_items: true,
+                }
             } else {
                 Feed::Events {
                     selected: |_: &str| false,

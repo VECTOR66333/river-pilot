@@ -22,8 +22,8 @@ nonisolated final class ToldRelay: RelayTransport {
 /// The Needs-you inbox against the sample computer, through the app's own store.
 @MainActor
 struct NeedsInboxTests {
-    /// The sample's need to do by hand, as the kit's `SampleContent.budgetNeed` names it.
-    private let budgetNeed = "need-eval-budget"
+    /// The sample's need to do by hand, as the kit's `SampleContent.playersNeed` names it.
+    private let budgetNeed = "need-players"
 
     private func eventually(_ condition: () -> Bool) async -> Bool {
         for _ in 0..<500 {

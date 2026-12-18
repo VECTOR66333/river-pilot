@@ -5,18 +5,23 @@ grouped by warp, with the transcript, Send, Stop, questions and approvals.
 
 It began as a port of the iOS app (`../ios`). It connects straight to your
 River Pilot with the same pairing, handshake and calls, and decodes the same frames.
-Five of its features need a computer whose River Pilot serves them, and each shows
-only on a computer that advertises it: Plans & Briefs (`documents`), the Needs you cards (`needs`), the model
-picker (`modelSettings`), attaching files (`attachments`) and Send joining the
-running turn (`steers`). What it trusts and stores is in
+The app checks what each computer supports. For example, a computer can offer
+Plans & Briefs (`documents`) without offering **Build** (`buildPlan`), or let
+Send join a running turn (`steers`) without supporting an explicit queue
+(`queueAfterTurn`). What it trusts and stores is in
 [SECURITY.md](SECURITY.md); other differences are listed
 [below](#differences-from-ios).
 
-Threads opens on the selected computer's sidebar, with its Chief of Staff pinned
-when a host identifies one. All follows the desktop's warp and family order.
-Needs you shows the families with pending requests, alerts or failures in the
-selected sidebar and placement. The sidebar menu opens **Needs you**, the inbox
-of what waits on you across all computers. Swipe a thread toward the start, or
+Threads follows the selected computer’s warp and family order. Tap the computer
+name to switch sidebars. The Chief of Staff shortcut in the header shows an unread
+dot and opens the same conversation as its list row. Tap a warp to collapse it
+or **+** to start a thread in it. The sidebar menu switches between **Active**,
+**Backlog** and **Retired**. Requests never filter the thread list.
+
+The count above the tabs opens **Needs you** across all computers. Hide it with
+**Show request count above tabs** in the sidebar menu. The menu still opens the
+inbox. The Threads badge also counts waiting threads when they outnumber open
+requests. Swipe a thread toward the start, or
 long-press it, then choose Read, Unread or Stop. Stop appears on running turns.
 
 Long-press a thread to move it to Backlog or retire it. If its computer supports
@@ -26,19 +31,48 @@ closes, use **Review thread moves** in the sidebar menu. Each move stays availab
 for five minutes in this app session. Outside text fields, Ctrl+Z or ⌘Z undoes
 the latest move. Older computers that support moves ask for confirmation instead.
 
+Open **Retired** in the sidebar menu to browse retired threads or search by title.
+Threads with only a title appear under **Earlier**. Tap **Restore** to move one
+back to Active when its computer is online and supports placement changes.
+
 Docs shows your selected computer's Plans and Briefs as a grid of page cards,
 reading each document's start as its card comes on screen, with an illustrated
-empty state once the computer has answered. Pull requests groups open PRs by
-what happens next. Search opens on recent
+empty state once the computer has answered. On supported computers, **Build**
+asks you to confirm the plan revision and the thread that will run it.
+
+Pull requests groups open PRs by what happens next. Open one to review checks,
+search a failed check’s log or continue on GitHub. When the computer supports
+merging, choose a method and confirm. A queued merge or one waiting for checks
+is distinct from a completed merge. Search opens on recent
 results and matches thread titles, PRs and results as you type. Returning from
 a thread or document restores the list or search that opened it.
 
 New message sends to an existing thread or starts one on a computer that advertises
-`newThreads`, optionally in a warp. Inside a thread the oldest pending request
-appears above the composer. When that request has a single question, the composer answers it. Stop is available during a running turn on a connected computer.
+`newThreads`. Choose the computer, warp, folder, worktree and model, or keep the
+defaults. Attach files while connected. If the computer is away, a queued start
+waits on this phone for that computer. Reopening an unchanged draft and retrying
+after a lost reply uses the original request and thread IDs. Changing the draft
+or destination starts a new request.
+
+Inside a thread, pending questions and approvals appear above the composer,
+oldest first. Use the arrows to switch requests. An expanded single question
+uses the composer for your answer. Tap its header to write a message without
+losing your answer. Approvals leave the message box available. Stop is available
+during a running turn on a connected computer.
 
 ## What a thread offers
 
+- **Find and revisit messages.** Choose **Find in thread** to search the loaded
+  conversation. Choose **Load earlier history** in the thread menu to search
+  farther back. Drag the handle at the edge to jump between your turns.
+  Select text and choose **Quote in chat** to append the message to your draft
+  without sending it. A pending answer stays separate.
+- **Inspect work.** Tap a work row to see recent steps in place. Expand a tool
+  to preview its arguments or request its output. The list button opens the
+  full work details.
+- **Open related work.** Tap the plan progress or pull request above the
+  conversation for details. **Plans & Briefs** in the thread menu opens the
+  document grid for that computer without switching tabs.
 - **Dictate a draft.** Tap the microphone, speak, then tap the checkmark. Or
   hold the microphone as you speak and release to finish. Slide toward the text or tap
   **Cancel dictation** to discard it. Check the text before tapping **Send**.
@@ -47,9 +81,10 @@ appears above the composer. When that request has a single question, the compose
   on the phone. River Pilot asks for microphone access only when you dictate.
 - **Send joins the running turn.** A message sent while the thread works
   reaches the agent at its next model call, as Enter does on the desktop, and
-  on an idle thread it starts a turn. The computer steers every message a phone
-  sends, whatever delivery the phone asks for, including one the phone kept to
-  deliver later. A message sent in one call that the computer does not confirm
+  on an idle thread it starts a turn. To start the next turn instead, hold
+  **Send** while a turn is running and choose the queue option. If the computer
+  loses `queueAfterTurn` support, Android keeps that choice rather than sending
+  the message into the running turn. A live steer that the computer does not confirm
   shows as not sent with Retry, and the phone never sends it again on its own.
 - **A message that waits can be changed.** Under each queued message, **Edit**
   opens its text, **Send now** sends it without waiting, and **Delete** drops
@@ -99,13 +134,12 @@ appears above the composer. When that request has a single question, the compose
 
 ## Across threads
 
-The sidebar menu has three more entries.
+The sidebar menu also offers these actions:
 
-- **Needs you** lists what waits on you on every computer, oldest first.
-  Pending questions and approvals come first, each answered in place. A
-  decision shows with its question: what it waits for, its context and the
-  choice its thread recommends. Pull requests and actions follow as cards, on a
-  computer that advertises `needs`. **Done** resolves an action. **Dismiss**
+- **Needs you** lists open requests by priority, oldest first within each
+  priority. Filter by questions, approvals, pull requests or actions. Open a
+  request to see its context, review the thread or respond. A decision and its
+  question appear together and count once. **Done** resolves an action. **Dismiss**
   moves an item under **Dismissed**, where **Restore** puts it back. The
   computer keeps both, so the desktop's board shows the same list. A memory
   proposal is settled on the desktop.
@@ -116,7 +150,11 @@ The sidebar menu has three more entries.
 
 ## Interface sizing
 
-Use the [iOS type roles and layout metrics](../ios/River Pilot/Views/Theme.swift) as
+At 840 dp or wider, **Threads** keeps the list beside the conversation. Choosing
+another row replaces the conversation without discarding the draft. Narrower
+windows show one screen at a time.
+
+Use the [iOS type roles and layout metrics](../ios/RiverPilot/Views/Theme.swift) as
 the reference for new screens. The [Android theme](app/src/main/kotlin/ai/river/pilot/ui/Common.kt)
 maps those roles to Material 3 Expressive with scalable text in `sp`.
 The thread composer grows from one to six lines. Its Send and Stop actions
@@ -329,8 +367,15 @@ certificate are refused.
 
 ## Differences from iOS
 
-- **No notifications.** Neither app sends or receives push notifications:
-  what waits on you shows under Needs you in Threads while the app is open.
+- **Local notifications.** Turn on **Thread notifications** in Settings to hear
+  about new requests and finished replies while the app is in the background.
+  The first check establishes a baseline without alerting you. Android decides
+  when to check directly paired computers, so alerts can arrive late or not at
+  all. Notifications show no message text. Tap one to open the thread after the
+  app verifies it with its computer. No push service is involved.
+- **Hub copies.** A paired computer can show a copy of an away computer’s
+  threads. The copy may be out of date. You can read it, but it cannot accept
+  actions or confirm delivery.
 - **Conversation.** Foreground assistant prose appears in transcript order.
   Tool calls, reasoning and background items fold into the working row.
 - **A turn reads as the desktop draws it.** The reply that ends a turn's work
@@ -451,5 +496,7 @@ certificate are refused.
   A saved message that carries files is kept in `outbox-2.json`, beside
   `outbox.json`. A build from before attachments reads only `outbox.json`, so
   after a downgrade it never sends such a message as a plain one under the
-  same command; it waits there for the next upgrade.
+  same command; it waits there for the next upgrade. Explicit after-turn sends
+  and messages behind them in that thread use `outbox-3.json` so older builds
+  cannot send them out of order.
 - **Android 8.0 (API 26) or newer.**

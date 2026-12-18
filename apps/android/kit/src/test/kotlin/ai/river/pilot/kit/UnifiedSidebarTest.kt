@@ -942,13 +942,9 @@ class UnifiedSidebarTest {
         assertEquals(0, releaseDepths[ThreadKey(vmId, "dup")])
         assertEquals(0, releaseDepths[ThreadKey(remoteId, "dup-orphan")])
 
-        // Needs You fold preserves the quiet cross-host parent alongside its waiting remote child.
-        val needsFold =
-            ThreadTriage.fold(releaseRows, expanded = false, now = Instant.now(), needsOnly = true)
-        assertEquals(
-            listOf(ThreadKey(macId, "p-mac") to 0, ThreadKey(vmId, "c-vm") to 1),
-            needsFold.members.map { it.row.key to it.depth },
-        )
+        // The quiet cross-host parent stays alongside its waiting remote child.
+        val folded = ThreadTriage.fold(releaseRows, expanded = false, now = Instant.now())
+        assertEquals(releaseFold.members, folded.members)
 
         // Loose section orders remote parent [p-vm] ahead of hub child [c-mac] at depth 1.
         val looseRows = sections[1].rows
@@ -1272,18 +1268,7 @@ class UnifiedSidebarTest {
             assertEquals(0, depths[ThreadKey(macId, "a-other")])
             assertEquals(0, depths[ThreadKey(remoteId, "c-child")])
 
-            // Needs You does NOT drag Host A's quiet dup-parent in alongside ambiguous c-child.
-            val needs =
-                ThreadTriage.fold(
-                    warpARows,
-                    expanded = false,
-                    now = Instant.now(),
-                    needsOnly = true,
-                )
-            assertEquals(
-                listOf(ThreadKey(remoteId, "c-child") to 0),
-                needs.members.map { it.row.key to it.depth },
-            )
+            assertEquals(fold.members, ThreadTriage.fold(warpARows, false, Instant.now()).members)
         }
 
         // Sub-case B: duplicate parent ID across different placements (Active on Mac, Backlog on
@@ -1336,16 +1321,9 @@ class UnifiedSidebarTest {
             0,
             activeFold.members.first { it.row.key == ThreadKey(remoteId, "c-child") }.depth,
         )
-        val activeNeeds =
-            ThreadTriage.fold(
-                activeWarpARows,
-                expanded = false,
-                now = Instant.now(),
-                needsOnly = true,
-            )
         assertEquals(
-            listOf(ThreadKey(remoteId, "c-child") to 0),
-            activeNeeds.members.map { it.row.key to it.depth },
+            activeFold.members,
+            ThreadTriage.fold(activeWarpARows, false, Instant.now()).members,
         )
     }
 

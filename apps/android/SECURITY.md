@@ -206,6 +206,18 @@ The verdicts are the iPhone app's:
   They are in the app's private no-backup storage (`noBackupFilesDir`,
   `river-pilot-mobile`). Settings → Advanced shows their size, and **Clear cache**
   deletes the saved conversations and keeps the unsent messages.
+- **Queued thread starts** include the prompt, destination, options, attachment
+  references and request IDs in private no-backup storage. They and explicit
+  after-turn messages use files older builds do not replay. A hub’s copy of an
+  away computer’s threads is for reading only, never a delivery receipt. Replica
+  previews omit the required live payload so older readers skip them on rollback.
+- **Optional thread notifications** keep thread IDs, attention and completion
+  marks, the last observed reply ID and sequence, and random one-use navigation
+  tickets in private preferences. The notification contains no host, title or
+  message. Tapping it cannot approve an action. The app checks the pairing and
+  a live thread list before opening the thread. Turning notifications off clears
+  the tickets and cancels the scheduled read-only checks. Forgetting a computer
+  clears its notifications.
 - **No pairing code** and no River Pilot secret. The app is excluded from backups
   (`android:allowBackup="false"`, `data_extraction_rules`), so neither the
   pairing nor anything else reaches another phone.

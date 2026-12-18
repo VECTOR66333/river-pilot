@@ -80,6 +80,26 @@ it.each([false, true])(
   },
 );
 
+it('keeps PR and simulator controls together before the optional host column', () => {
+  const pr = row.querySelector('.thread-prs')!;
+  const sim = document.createElement('div');
+  sim.className = 'thread-sims';
+  pr.after(sim);
+  const host = row.querySelector('.thread-host')!;
+  const order = (element: Element) => Number(getComputedStyle(element).order);
+  expect(order(pr)).toBeLessThanOrEqual(order(sim));
+  expect(order(sim)).toBeLessThan(order(host));
+  expect(getComputedStyle(host).display).toBe('flex');
+
+  host.replaceChildren();
+  sim.remove();
+  expect(getComputedStyle(host).display).toBe('none');
+  const prMargin = getComputedStyle(pr).marginRight;
+  pr.replaceWith(sim);
+  expect(getComputedStyle(host).display).toBe('none');
+  expect(getComputedStyle(sim).marginRight).toBe(prMargin);
+});
+
 it('shows a selected row its actions only on hover', () => {
   const actions = row.querySelector('.thread-actions')!;
   row.classList.add('selected');

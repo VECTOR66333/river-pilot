@@ -14,6 +14,8 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.style.TextDecoration
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -156,6 +158,29 @@ class MarkdownViewStreamingTest {
         assertEquals(1, compositionsByKind["completed-paragraph"])
         assertEquals(1, compositionsByKind["code"])
         assertEquals(26, compositionsByKind["tail-paragraph"])
+    }
+
+    @Test
+    fun wrappedThreadPillKeepsItsLinkAndSelectableTextNextToCode() {
+        val title = "@Design review with a long name that wraps onto another line"
+        var opened: String? = null
+        compose.setContent {
+            RiverPilotTheme {
+                CompositionLocalProvider(
+                    LocalMarkdownLinks provides MarkdownLinks(openThread = { opened = it })
+                ) {
+                    MarkdownView("See **[$title](thread:design)** and `docs/notes`.")
+                }
+            }
+        }
+        val text = compose.onNodeWithText("See $title and docs/notes.").fetchSemanticsNode()
+        val annotated = text.config[SemanticsProperties.Text].single()
+        val range = annotated.getLinkAnnotations(0, annotated.length).single()
+        assertEquals(title, annotated.text.substring(range.start, range.end))
+        val link = range.item as LinkAnnotation.Clickable
+        assertEquals(TextDecoration.None, link.styles?.style?.textDecoration)
+        compose.runOnIdle { link.linkInteractionListener!!.onClick(link) }
+        assertEquals("design", opened)
     }
 
     @Test

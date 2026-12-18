@@ -4,7 +4,9 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.SendReceipt
-import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.NewThreadOptions
+import ai.river.pilot.kit.NewThreadRequest
+import ai.river.pilot.kit.RelayError
 import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadTriage
@@ -49,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,64 +70,77 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/**
- * A new thread's start, named by the draft it sends. The draft's request ID is saved with the
- * draft, kept when the sheet closes without Cancel, and new after any edit; the thread's ID and
- * the request's are made from it. So sending the same draft again after a start whose answer was
- * lost, in the sheet or after closing and opening it, repeats that start, which the computer
- * recognises; and a sent or discarded draft takes its IDs with it.
- */
-private class NewThreadAttempt(val host: String, val warp: String?, draftId: String) {
-    val id: String = name(draftId, "thread")
-    val request: String = name(draftId, "request")
-
-    private fun name(draftId: String, part: String): String =
-        UUID.nameUUIDFromBytes(listOf(draftId, host, warp.orEmpty(), part).joinToString("\n").toByteArray()).toString()
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
+fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismiss: () -> Unit) {
     val store = model.store
     val hosts by store.hosts.collectAsStateWithLifecycle()
     val connection by store.connection.collectAsStateWithLifecycle()
     val preferredId = model.unifiedOrderingHost(hosts)
     val sortedHosts = remember(hosts, model.pairings) {
         val order = model.pairings.withIndex().associate { it.value.hostId to it.index }
-        hosts.sortedWith(compareBy({ order[it.id] ?: Int.MAX_VALUE }, { it.id }))
+        model.knownComputerEntries(hosts).sortedWith(compareBy({ order[it.id] ?: Int.MAX_VALUE }, { it.id }))
     }
-    val host =
+    val suggested =
         sortedHosts.firstOrNull { !ThreadGrouping.isAllHosts(model.orderingHost) && it.id == model.orderingHost }
             ?: sortedHosts.firstOrNull { it.id == preferredId && it.online && it.snapshot?.capabilities?.newThreads == true }
             ?: sortedHosts.firstOrNull { it.online && it.snapshot?.capabilities?.newThreads == true }
             ?: sortedHosts.firstOrNull { it.id == preferredId && it.online }
             ?: sortedHosts.firstOrNull { it.online }
             ?: sortedHosts.firstOrNull()
-    val hostId = host?.id
-    val canStart = host != null && host.online && !host.syncing && host.snapshot?.capabilities?.newThreads == true && connection == ConnectionState.Open
     val choices = remember(hosts, model.orderingHost, preferredId) {
         ThreadTriage.fleet(hosts, orderingHost = model.orderingHost, preferredOrderingHost = preferredId)
     }
-    val warps = remember(hosts, hostId) {
-        if (hostId == null) emptyList() else ThreadGrouping.byWarp(hosts, hostId, Placement.Active).filter { it.warpId != null }
-    }
     var recipientHost by rememberSaveable { mutableStateOf<String?>(null) }
     var recipientId by rememberSaveable { mutableStateOf<String?>(null) }
-    var warpId by rememberSaveable(hostId) { mutableStateOf<String?>(null) }
     var warpMenu by remember { mutableStateOf(false) }
     var starting by remember { mutableStateOf(false) }
     var failed by rememberSaveable { mutableStateOf(false) }
     val recipient = choices.firstOrNull { it.hostId == recipientHost && it.thread.id == recipientId }
     val draftState = rememberMessageDraft(model, thread = null, recipient = recipient?.key)
     val draft = draftState.text
-    val warp = warps.firstOrNull { it.warpId == warpId }
-    val ready = if (recipientId == null) canStart && (warpId == null || warp != null)
-        else recipient != null && (recipient.hostOnline && connection == ConnectionState.Open || store.queuesSends(recipient.key))
+    // Only a pristine draft follows the sidebar. Never substitute a different computer when a
+    // saved one is missing, or drop a dissolved warp from an unconfirmed request.
+    val options = draftState.creation ?: initial ?: suggested?.let { NewThreadOptions(it.id) }
+    val hostId = options?.host
+    val host = sortedHosts.firstOrNull { it.id == hostId }
+    val warpId = options?.warp
+    val warps = host?.warps.orEmpty()
+    val warp = warps.firstOrNull { it.id == warpId }
+    val queues = hostId != null && store.threadStarts.queues(hostId)
+    val online = host?.hasCurrentSnapshot == true && connection == ConnectionState.Open
+    val canStart = host?.snapshot?.capabilities?.newThreads == true && (online || queues)
+    val attached = draftState.attachments
+    val attacher = if (draftState.ready && hostId != null) {
+        rememberAttacher(store, hostId, NewThreadRequest.ATTACHMENT_LIMIT - attached.size) { file ->
+            if (draftState.creation?.host == hostId) draftState.attachments = draftState.attachments + file
+        }
+    } else null
+    val locked = starting || !draftState.ready || attacher?.busy == true
+    val ready = if (recipientId == null) canStart && (warpId == null || warp != null || draftState.attempted)
+        else recipient != null && attached.isEmpty() && (recipient.hostOnline && connection == ConnectionState.Open || store.queuesSends(recipient.key))
+    val sendable = ready && !locked && draftState.canSubmit && (draft.isNotBlank() || attached.isNotEmpty())
+    val pending by store.threadStarts.queued.collectAsStateWithLifecycle()
+    val restored = draftState.restoredRequestId
+    LaunchedEffect(restored, pending) {
+        // A process can die after the outbox commits but before the editor is cleared.
+        if (restored != null && draftState.attempted && options != null && pending.isNotEmpty()) {
+            val id = options.request(restored, draft, attached).id
+            if (pending.any { it.start.id == id }) draftState.confirmed(restored)
+        }
+    }
+    val busy by store.threadStarts.busy.collectAsStateWithLifecycle()
+    val storageProblem by store.threadStarts.storageProblem.collectAsStateWithLifecycle()
+    var optionsRefused by remember { mutableStateOf(false) }
+    fun choose(next: NewThreadOptions) {
+        draftState.creation = next
+        failed = false
+        optionsRefused = false
+    }
     val scope = rememberCoroutineScope()
     val editor = remember { FocusRequester() }
 
@@ -142,7 +158,7 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
 
     fun submit() {
         val text = draft.trim()
-        if (starting || !ready || !draftState.canSubmit || text.isEmpty()) return
+        if (starting || !sendable) return
         if (recipient != null) {
             starting = true
             failed = false
@@ -158,23 +174,20 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
             }
             return
         }
-        if (hostId == null || recipientId != null) return
-        val request = NewThreadAttempt(hostId, warpId, draftState.requestId)
+        if (options == null || recipientId != null) return
         starting = true
         failed = false
+        optionsRefused = false
         scope.launch {
-            val finish = draftState.submit()
-            var created = false
             try {
-                val key = store.startThread(request.host, request.id, request.request, text, request.warp)
-                created = true
-                open(key)
+                val key = draftState.startThread(options, store.threadStarts::submit)
+                if (key == null) onDismiss() else open(key)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                optionsRefused = failure is RelayError.HostError && options.request(draftState.requestId, draft, attached).hasOptions
                 failed = true
             } finally {
-                finish(created)
                 starting = false
             }
         }
@@ -239,44 +252,61 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                                         stringResource(if (canStart) R.string.conversation_new_thread else R.string.conversation_choose_thread),
                                         style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     )
-                                    cleanHostDisplayName(host?.name)?.let {
-                                        Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    ComputerChoice(sortedHosts, options, draftState.attempted, enabled = !locked && attached.isEmpty()) { id ->
+                                        choose(NewThreadOptions(id))
                                     }
                                 }
                             }
                         }
                     }
-                    if (recipientId == null && canStart && (warps.isNotEmpty() || warpId != null)) item {
+                    if (recipientId == null && canStart && options != null && (warps.isNotEmpty() || warpId != null)) item {
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget),
                             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(stringResource(R.string.conversation_destination), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Box {
-                                TextButton(enabled = !starting, onClick = { warpMenu = true }) {
+                                TextButton(enabled = !locked, onClick = { warpMenu = true }) {
                                     warp?.color?.let { color ->
                                         Spacer(Modifier.padding(end = 6.dp).size(8.dp).background(StatusColors.warp(color), CircleShape))
                                     }
                                     Text(
-                                        warp?.title ?: stringResource(if (warpId == null) R.string.conversation_no_warp else R.string.conversation_warp_unavailable),
+                                        warp?.name ?: stringResource(if (warpId == null) R.string.conversation_no_warp else R.string.conversation_warp_unavailable),
                                         Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     )
                                     Icon(Icons.Filled.ArrowDropDown, contentDescription = stringResource(R.string.conversation_choose_warp), modifier = Modifier.size(18.dp))
                                 }
                                 DropdownMenu(expanded = warpMenu, onDismissRequest = { warpMenu = false }) {
-                                    DropdownMenuItem(text = { Text(stringResource(R.string.conversation_no_warp)) }, onClick = { warpId = null; warpMenu = false; failed = false })
-                                    for (section in warps) {
+                                    DropdownMenuItem(text = { Text(stringResource(R.string.conversation_no_warp)) }, onClick = { choose(options.copy(warp = null)); warpMenu = false })
+                                    for (choice in warps) {
                                         DropdownMenuItem(
-                                            leadingIcon = section.color?.let { color ->
-                                                { Spacer(Modifier.size(8.dp).background(StatusColors.warp(color), CircleShape)) }
-                                            },
-                                            text = { Text(section.title) },
-                                            onClick = { warpId = section.warpId; warpMenu = false; failed = false },
+                                            leadingIcon = { Spacer(Modifier.size(8.dp).background(StatusColors.warp(choice.color), CircleShape)) },
+                                            text = { Text(choice.name) },
+                                            onClick = { choose(options.copy(warp = choice.id)); warpMenu = false },
                                         )
                                     }
                                 }
                             }
                         }
+                    }
+                    if (recipientId == null && options != null && host != null && canStart) item {
+                        CreationChoices(model, host, options, enabled = !locked, online = online, onChoose = ::choose)
+                        if (online && host.snapshot?.capabilities?.attachments == true && attacher != null) {
+                            TextButton(
+                                onClick = { choose(options); attacher.attach() },
+                                enabled = !locked && attached.size < NewThreadRequest.ATTACHMENT_LIMIT,
+                                modifier = Modifier.testTag("new-thread-attach"),
+                            ) { Text(stringResource(R.string.conversation_attach_files)) }
+                        }
+                    }
+                    if (storageProblem) item {
+                        Text("Couldn’t update saved thread starts. An unsaved discard may return on restart.")
+                        TextButton(onClick = { store.threadStarts.retryStorage() }) { Text(stringResource(R.string.inbox_retry)) }
+                    }
+                    if (pending.isNotEmpty()) item { Text("Waiting to start", style = MaterialTheme.typography.titleSmall) }
+                    items(pending, key = { "start-${it.start.id}" }) { entry ->
+                        val name = cleanHostDisplayName(sortedHosts.firstOrNull { it.id == entry.start.host }?.name)
+                        QueuedStart(entry, name ?: entry.start.host, entry.start.id in busy, store.threadStarts)
                     }
                     item {
                         Text(
@@ -294,7 +324,7 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                                 failed = false
                                 editor.requestFocus()
                             },
-                            enabled = !starting, shape = MaterialTheme.shapes.small,
+                            enabled = !locked && attached.isEmpty() && !draftState.attempted, shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.surfaceContainer,
                         ) {
                             Row(
@@ -319,8 +349,24 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                     }
                 }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    if (recipientId == null) {
+                        AttachmentsRow(attached, onRemove = { if (!locked) draftState.attachments = attached - it })
+                        val status = when {
+                            attacher?.busy == true -> stringResource(R.string.conversation_attaching)
+                            attacher?.error != null -> attacher.error
+                            options != null && !canStart && draftState.creation != null -> "This computer is unavailable."
+                            queues && canStart -> "Offline. This thread will start when this computer reconnects."
+                            draftState.attempted && !failed && !starting -> stringResource(R.string.conversation_start_unconfirmed)
+                            else -> null
+                        }
+                        if (status != null) Text(status, style = MaterialTheme.typography.bodySmall)
+                    }
                     RiverPilotTextField(
-                        value = draft, onValueChange = { draftState.text = it; failed = false }, enabled = !starting && draftState.ready,
+                        value = draft, onValueChange = {
+                            if (recipientId == null && draftState.creation == null && options != null && canStart) choose(options)
+                            draftState.text = it
+                            failed = false
+                        }, enabled = !starting && draftState.ready,
                         placeholder = stringResource(
                             when {
                                 recipientId != null -> R.string.common_message
@@ -333,11 +379,12 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                         trailingIcon = {
                             val label = stringResource(when {
                                 starting -> R.string.conversation_starting
-                                failed -> R.string.inbox_retry
+                                failed || draftState.attempted -> R.string.inbox_retry
+                                queues && recipientId == null -> R.string.conversation_waiting_to_send
                                 else -> R.string.common_send
                             })
                             FilledIconButton(
-                                onClick = ::submit, enabled = ready && draftState.canSubmit && draft.isNotBlank() && !starting,
+                                onClick = ::submit, enabled = sendable,
                                 modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-message-send").semantics { contentDescription = label },
                             ) {
                                 if (starting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -347,7 +394,8 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                     )
                     MessageDraftProblem(draftState)
                     if (failed) Text(
-                        stringResource(if (recipientId == null) R.string.conversation_start_unconfirmed else R.string.send_storage_failed),
+                        if (optionsRefused && recipientId == null) "The computer refused these options. Check them or update River Pilot there."
+                        else stringResource(if (recipientId == null) R.string.conversation_start_unconfirmed else R.string.send_storage_failed),
                         Modifier.padding(start = 12.dp, top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
                     )
                 }

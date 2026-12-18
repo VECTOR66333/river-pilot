@@ -5,7 +5,7 @@ import ai.river.pilot.BuildConfig
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.Action
-import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.NeedFilter
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.NeedCard
 import ai.river.pilot.kit.NeedsInbox
@@ -32,6 +32,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.key
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -50,6 +53,7 @@ import android.text.format.Formatter
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
+import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,12 +88,9 @@ internal fun Caption(
 
 internal val pagePadding = PaddingValues(horizontal = RiverPilotMetrics.pageMargin, vertical = 8.dp)
 
-/**
- * What waits on the user on every host, oldest first: pending questions and approvals, then the
- * rest of each host's Needs you list (pull requests, actions and decisions), then what was dismissed.
- */
+/** Keep review on the same request across live updates, not the same list index. */
 @Composable
-fun QuestionsScreen(model: AppModel) {
+fun QuestionsScreen(model: AppModel, selected: String?, select: (String?) -> Unit) {
     val store = model.store
     val hosts by store.hosts.collectAsStateWithLifecycle()
     val needs by store.needs.collectAsStateWithLifecycle()
@@ -107,8 +108,41 @@ fun QuestionsScreen(model: AppModel) {
         }
     }
     val unavailable = remember(missing) { missing.mapTo(HashSet()) { it.id } }
-    Refreshable(onRefresh = { store.resync() }) {
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    var filter by rememberSaveable { mutableStateOf(NeedFilter.All) }
+    var peek by remember { mutableStateOf<ThreadKey?>(null) }
+    val chipScroll = rememberScrollState()
+    val rows = remember(inbox, filter) { inbox.filtered(filter) }
+    val ids = remember(rows) { rows.map { it.id } }
+    var previous by remember { mutableStateOf(ids) }
+    val focus = selected?.let { NeedsInbox.advance(it, previous, ids) }
+    SideEffect {
+        previous = ids
+        if (focus != selected) select(focus)
+    }
+    val list = key(filter) { rememberLazyListState() }
+    val index = ids.indexOf(focus)
+    val focused = rows.getOrNull(index)
+    val cutApproval = focused?.takeIf { it.filter == NeedFilter.Approvals && it.item?.textBytes != null }?.threadKey
+    // A transcript has one owner in the store. Share it between Peek and a cut approval.
+    for (thread in setOfNotNull(peek, cutApproval)) key(thread) {
+        RetainInboxTranscript(store, thread)
+    }
+    peek?.let { thread ->
+        InboxPeek(model, thread, onClose = { peek = null })
+    }
+    if (focused != null) {
+        key(focused.id) {
+            RequestReview(
+                model, focused, index, ids.size, focused.threadKey.host !in unavailable,
+                onList = { select(null) },
+                onStep = { offset -> ids.getOrNull(index + offset)?.let(select) },
+                onPeek = { peek = focused.threadKey },
+            )
+        }
+        return
+    }
+    InboxList(model, inbox, filter, chipScroll, onFilter = { filter = it }) {
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (hosts.isEmpty()) item {
                 val message = if (connection is ConnectionState.Offline) R.string.inbox_relay_offline else R.string.inbox_no_hosts
                 Unavailable(stringResource(message), Modifier.fillParentMaxSize().testTag("inbox-unavailable"))
@@ -131,32 +165,18 @@ fun QuestionsScreen(model: AppModel) {
                     }
                 }
             }
-            if (inbox.isEmpty && cut.isEmpty() && hosts.isNotEmpty() && missing.isEmpty()) item {
-                Unavailable(stringResource(R.string.inbox_empty), Modifier.fillParentMaxSize().testTag("inbox-empty"), stringResource(R.string.inbox_empty_detail))
+            if (rows.isEmpty() && cut.isEmpty() && hosts.isNotEmpty() && missing.isEmpty()) item {
+                if (filter != NeedFilter.All) Caption(stringResource(R.string.review_none))
+                else if (inbox.isEmpty) Unavailable(stringResource(R.string.inbox_empty), Modifier.fillParentMaxSize().testTag("inbox-empty"), stringResource(R.string.inbox_empty_detail))
             }
-            items(inbox.rows, key = { it.id }) { row ->
-                val decision = inbox.decisions[row.id]
-                Column(Modifier.testTag("inbox-${row.item.id}"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Column(Modifier.fillMaxWidth().clickable { model.open(row.threadKey) }) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(row.threadTitle, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                            // When it was asked, as a message says its age: the list is oldest first.
-                            messageAge(row.item.at)?.let { Caption(it, Modifier.testTag("inbox-age-${row.item.id}")) }
-                        }
-                        if (hosts.size > 1) Caption(row.hostName)
-                    }
-                    // A decision says what it is about before it asks.
-                    if (decision != null) ThreadLinks(model, row.threadKey) { NeedDetails(decision.need) }
-                    if (row.item.kind == ItemKind.Question) {
-                        ThreadLinks(model, row.threadKey) { QuestionCard(row.item, row.hostId, store, model.drafts) }
-                    } else ApprovalCard(row.item, row.hostId, store)
-                    if (decision != null && row.hostId !in unavailable) {
-                        HostActionButton(stringResource(R.string.needs_dismiss), stringResource(R.string.needs_dismissing), "dismiss-need-${decision.need.id}") { store.act(row.hostId, decision.need.dismissal(true)) }
-                    }
-                }
+            items(rows, key = { it.id }) { row ->
+                InboxRow(
+                    model, row, row.threadKey.host !in unavailable,
+                    onReview = { select(row.id) },
+                    onPeek = { peek = row.threadKey },
+                )
             }
-            items(inbox.open, key = { it.id }) { card -> NeedCardView(model, card, card.hostId !in unavailable, showHost = hosts.size > 1) }
-            if (inbox.dismissed.isNotEmpty()) {
+            if (filter == NeedFilter.All && inbox.dismissed.isNotEmpty()) {
                 item(key = "dismissed") {
                     TextButton(onClick = { showDismissed = !showDismissed }, modifier = Modifier.testTag("needs-dismissed")) {
                         Text(if (showDismissed) stringResource(R.string.needs_hide_dismissed) else pluralStringResource(R.plurals.needs_dismissed, inbox.dismissed.size, inbox.dismissed.size))
@@ -188,10 +208,10 @@ private fun dueLabel(due: String): String? {
 
 /** What a Needs you item says beyond its title: what it waits for, its situation or steps, and the choice its thread would make. */
 @Composable
-private fun NeedDetails(need: Need) {
+internal fun NeedDetails(need: Need) {
     val waits = listOfNotNull(need.priority?.uppercase(), need.blockedOn).joinToString(" · ")
     if (waits.isNotEmpty()) Caption(waits)
-    (need.context ?: need.body)?.takeIf { it.isNotBlank() }?.let { SelectionContainer { MarkdownView(it) } }
+    (need.context?.takeIf { it.isNotBlank() } ?: need.body)?.takeIf { it.isNotBlank() }?.let { SelectionContainer { MarkdownView(it) } }
     need.recommendation?.takeIf { it.isNotBlank() }?.let { Caption(stringResource(R.string.needs_recommended, it)) }
 }
 
@@ -200,7 +220,7 @@ private fun NeedDetails(need: Need) {
  * declared it, and what the user can do about it here. A dismissed one offers only Restore.
  */
 @Composable
-private fun NeedCardView(
+internal fun NeedCardView(
     model: AppModel,
     card: NeedCard,
     reachable: Boolean,
@@ -210,7 +230,7 @@ private fun NeedCardView(
     val uris = LocalUriHandler.current
     var linkFailed by remember(card.id) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().testTag("need-${need.id}"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Column(Modifier.fillMaxWidth().clickable(onClickLabel = stringResource(R.string.needs_open_thread)) { model.open(card.threadKey) }) {
+        if (need.dismissed) Column(Modifier.fillMaxWidth().clickable(onClickLabel = stringResource(R.string.needs_open_thread)) { model.open(card.threadKey) }) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(need.threadTitle.ifEmpty { stringResource(R.string.conversation_title) }, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                 messageAge(need.since)?.let { Caption(it) }
@@ -236,11 +256,15 @@ private fun NeedCardView(
         if (need.legacy) Caption(stringResource(R.string.needs_legacy))
         if (linkFailed) Caption(stringResource(R.string.needs_browser_failed), color = MaterialTheme.colorScheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            need.link?.let { link ->
+            need.link?.takeIf { !need.isPullRequest || ai.river.pilot.kit.githubPullRequest(it, need.pr?.number) }?.let { link ->
                 TextButton(
                     modifier = Modifier.testTag("open-need-${need.id}"),
                     onClick = {
-                        linkFailed =
+                        val row = if (need.isPullRequest) model.dashboard.pullRequests(model.store).firstOrNull {
+                            it.pr.url == link && it.threadKey == card.threadKey && ai.river.pilot.kit.githubPullRequest(link, it.pr.number)
+                        } else null
+                        if (row != null) model.selectedPR = row
+                        else linkFailed =
                             try {
                                 uris.openUri(link)
                                 false

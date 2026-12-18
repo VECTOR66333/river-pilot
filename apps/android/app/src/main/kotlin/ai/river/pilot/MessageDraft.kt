@@ -1,6 +1,8 @@
 package ai.river.pilot
 
 import ai.river.pilot.kit.Attachment
+import ai.river.pilot.kit.NewThreadOptions
+import ai.river.pilot.kit.NewThreadRequest
 import ai.river.pilot.kit.ThreadKey
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,6 +42,8 @@ internal data class DraftContent(
     val text: String? = null,
     val attachments: List<Attachment> = emptyList(),
     val queuedOpen: Boolean = false,
+    val creation: NewThreadOptions? = null,
+    val attempted: Boolean = false,
 ) {
     val hasChanges: Boolean
         get() = !text.isNullOrEmpty() || attachments.isNotEmpty()
@@ -318,7 +322,12 @@ internal class MessageDrafts(
     // Capacity and replacement belong to one transaction even when two editors save at once.
     @Synchronized
     private fun write(file: File, request: String, content: DraftContent, queued: DraftRecord?) {
-        if (content.text == null && content.attachments.isEmpty() && !content.queuedOpen) {
+        if (
+            content.text == null &&
+                content.attachments.isEmpty() &&
+                !content.queuedOpen &&
+                content.creation == null
+        ) {
             Files.deleteIfExists(file.toPath())
             return
         }
@@ -400,6 +409,7 @@ internal class MessageDraft(
 
     private var reading = false
     private var writing = false
+    private var writer: Job? = null
     private var scheduledSave: Job? = null
     private var revision = 0L
     private var saved = 0L
@@ -454,13 +464,59 @@ internal class MessageDraft(
         set(next) = replace(text, next)
 
     fun replace(text: String, attachments: List<Attachment>) {
+        if (attempted && text.trim() == this.text.trim() && attachments == this.attachments) {
+            if (this.text != text) {
+                content = content.copy(text = text)
+                revision++
+                save()
+            }
+            return
+        }
         update(
             DraftContent(
                 text.takeIf { it.isNotEmpty() || keepEmptyText },
                 attachments,
                 queuedOpen = keepEmptyText,
+                creation = creation,
             )
         )
+    }
+
+    var creation: NewThreadOptions?
+        get() = content.creation
+        set(options) {
+            if (options == creation) return
+            check(attachments.isEmpty() || creation?.host == options?.host)
+            update(content.copy(creation = options, attempted = false))
+        }
+
+    val attempted
+        get() = content.attempted
+
+    /**
+     * Pin the destination and await this exact draft's durable write before any host call. A lost
+     * reply leaves the attempt intact, independent of sidebar failover and warp edits.
+     */
+    suspend fun startThread(
+        selected: NewThreadOptions,
+        send: suspend (NewThreadRequest) -> ThreadKey?,
+    ): ThreadKey? {
+        check(canSubmit && (creation == null || creation == selected))
+        val request = selected.request(requestId, text, attachments)
+        if (!attempted) {
+            content = content.copy(creation = selected, attempted = true)
+            revision++
+        }
+        val submitted = revision
+        val finish = submit()
+        var accepted = false
+        try {
+            writer?.join()
+            check(saved == submitted && revision == submitted)
+            return send(request).also { accepted = true }
+        } finally {
+            finish(accepted)
+        }
     }
 
     fun bindOwner(known: DraftRecord) {
@@ -621,27 +677,28 @@ internal class MessageDraft(
         if (!ready || writing || saved == revision) return
         writing = true
         problem = null
-        scope.launch {
-            try {
-                while (saved != revision) {
-                    val version = revision
-                    val snapshot = content
-                    val request = requestId
-                    val bound = owner
-                    withContext(io) { write(request, snapshot, bound) }
-                    saved = version
+        writer =
+            scope.launch {
+                try {
+                    while (saved != revision) {
+                        val version = revision
+                        val snapshot = content
+                        val request = requestId
+                        val bound = owner
+                        withContext(io) { write(request, snapshot, bound) }
+                        saved = version
+                    }
+                } catch (full: DraftStorageFull) {
+                    problem = DraftProblem.Full
+                    writeFailed()
+                } catch (failure: IOException) {
+                    problem = DraftProblem.Write
+                    writeFailed()
+                } finally {
+                    writing = false
+                    releaseIfIdle()
                 }
-            } catch (full: DraftStorageFull) {
-                problem = DraftProblem.Full
-                writeFailed()
-            } catch (failure: IOException) {
-                problem = DraftProblem.Write
-                writeFailed()
-            } finally {
-                writing = false
-                releaseIfIdle()
             }
-        }
     }
 
     private fun releaseIfIdle() {

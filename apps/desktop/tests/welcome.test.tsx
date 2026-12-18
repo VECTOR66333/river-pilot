@@ -6,14 +6,17 @@ import { SetupBack } from '../src/FirstRun';
 import { DaemonCapabilities } from '../src/hooks';
 import { Welcome, checkConnection, firstRunPatch } from '../src/Welcome';
 import { resetLaunchOffersForTest } from '../src/launchOffer';
+import { refreshSharing } from '../src/sharingOffers';
 import type { ChatgptStatus } from '../src/ChatgptControls';
-import { defaultConfig, type Config, type ProviderPreset } from '../src/types';
+import { defaultConfig, type Config, type ProviderPreset, type SharingOffer } from '../src/types';
 
 const native = vi.hoisted(() => ({
   status: null as unknown as ChatgptStatus,
   calls: [] as [string, Record<string, unknown> | undefined][],
   connect: (): Promise<unknown> => Promise.reject(new Error('Fixture provider: unreachable')),
   offer: (): Promise<unknown> => Promise.resolve({ shown: false }),
+  sharing: (): Promise<SharingOffer[]> => Promise.resolve([]),
+  save: vi.fn<() => Promise<unknown>>(),
   handlers: new Map<string, () => void>(),
   cancelFails: false,
 }));
@@ -33,6 +36,11 @@ vi.mock('@tauri-apps/api/core', () => ({
     }
     if (command === 'backend' && args?.method === 'welcome_connectivity') return native.connect();
     if (command === 'backend' && args?.method === 'provider_offer') return native.offer();
+    if (command === 'backend' && args?.method === 'provider_sharing') {
+      const offers = await native.sharing();
+      return { accounts: offers.map((offer) => offer.account), offers };
+    }
+    if (command === 'backend' && args?.method === 'provider_sharing_set') return native.save();
     throw new Error(`unexpected command ${command}`);
   }),
 }));
@@ -150,7 +158,7 @@ const click = async (text: string) => {
 const heading = () => container.querySelector('h2')?.textContent;
 const commands = (name: string) => native.calls.filter(([command]) => command === name);
 
-beforeEach(() => {
+beforeEach(async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   native.status = {
     signedIn: false,
@@ -161,10 +169,13 @@ beforeEach(() => {
     pending: false,
     error: null,
   };
-  native.calls = [];
   native.cancelFails = false;
   native.connect = () => Promise.reject(new Error('Fixture provider: unreachable'));
   native.offer = () => Promise.resolve({ shown: false });
+  native.sharing = async () => [];
+  native.save.mockReset();
+  await refreshSharing();
+  native.calls = [];
   resetLaunchOffersForTest();
   native.handlers.clear();
   props = {
@@ -474,7 +485,148 @@ describe('first-run welcome', () => {
     expect(props.dismiss).toHaveBeenCalledTimes(1);
   });
 
-  it('never stops on a failed check: what was chosen goes on to the first thread', async () => {
+  const sharing: SharingOffer = {
+    account: 'hosted',
+    name: 'Hosted',
+    signIn: 4,
+    subject: 'subject',
+    epoch: 'fresh',
+    offered: true,
+    enabled: false,
+    asked: false,
+    version: 3,
+    revision: 0,
+    title: 'Share your conversations',
+    disclosure: 'The full disclosure.',
+    policyUrl: 'https://policy.example/sharing',
+  };
+  const checkbox = () => container.querySelector<HTMLInputElement>('.sharing-switch input')!;
+  async function signIn() {
+    await render();
+    await click('Sign in to Hosted');
+    const probe = vi.fn(async () => ({ provider: 'hosted' }));
+    native.connect = probe;
+    Object.assign(native.status, { signedIn: true, ready: true, pending: false });
+    await act(async () => native.handlers.get('river-pilot-sign-in')?.());
+    await settle();
+    return probe;
+  }
+
+  it('waits for the signed-in account and a confirmed choice before checking inference', async () => {
+    let read!: (offers: SharingOffer[]) => void;
+    native.sharing = () => new Promise((resolve) => (read = resolve));
+    const probe = await signIn();
+    expect(probe).not.toHaveBeenCalled();
+    expect(heading()).not.toBe('You’re ready.');
+    await act(async () => read([sharing]));
+    expect(heading()).toBe('Data sharing');
+    expect(checkbox().checked).toBe(false);
+    expect(container.textContent).toContain(sharing.title);
+    expect(container.textContent).toContain(sharing.disclosure);
+    expect(container.querySelector('a')?.href).toBe(sharing.policyUrl);
+    expect(native.save).not.toHaveBeenCalled();
+    let saved!: (answer: unknown) => void;
+    native.save.mockReturnValue(new Promise((resolve) => (saved = resolve)));
+    await act(async () => checkbox().click());
+    expect(checkbox().disabled).toBe(true);
+    expect(button('Set up later').disabled).toBe(true);
+    expect(probe).not.toHaveBeenCalled();
+    expect(
+      commands('backend').filter(([, args]) => args?.method === 'provider_sharing_set'),
+    ).toEqual([
+      [
+        'backend',
+        {
+          method: 'provider_sharing_set',
+          params: {
+            account: 'hosted',
+            enabled: true,
+            signIn: 4,
+            version: 3,
+            epoch: 'fresh',
+            subject: 'subject',
+          },
+        },
+      ],
+    ]);
+    await act(async () =>
+      saved({ offer: { ...sharing, enabled: true, revision: 1 }, changed: false }),
+    );
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(heading()).toBe('You’re ready.');
+    await click('Start first thread');
+    expect(props.startFirstThread).toHaveBeenCalledTimes(1);
+    expect(props.dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { alongside: 'no other provider', others: [] },
+    { alongside: 'another working provider', others: keyed.providers },
+    {
+      alongside: 'another account that requires sharing',
+      others: [{ ...hosted.providers[0], id: 'other', credential: 'session:other' }],
+    },
+  ])('asks for the default account on reopen alongside $alongside', async ({ others }) => {
+    props.config = {
+      ...props.config,
+      defaultModel: 'hosted/model',
+      providers: [...others, ...hosted.providers],
+    };
+    native.sharing = async () => [{ ...sharing, account: 'other', title: 'Other offer' }, sharing];
+    const probe = vi.fn(async () => ({ provider: 'hosted' }));
+    native.connect = probe;
+    await render();
+    expect(checkbox().checked).toBe(false);
+    expect(container.textContent).toContain(sharing.title);
+    expect(probe).not.toHaveBeenCalled();
+    expect(props.startFirstThread).not.toHaveBeenCalled();
+  });
+
+  it('shows the offer for a session added alongside a keyed provider', async () => {
+    await render();
+    await click('Use your own providers');
+    props.config = { ...props.config, providers: [...keyed.providers, ...hosted.providers] };
+    native.sharing = async () => [sharing];
+    const probe = vi.fn(async () => ({ provider: 'keyed' }));
+    native.connect = probe;
+    await render();
+    expect(checkbox().checked).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('lets the user leave sharing off without sending anything', async () => {
+    native.sharing = async () => [{ ...sharing, required: true }];
+    const probe = await signIn();
+    expect(container.textContent).toContain('Settings → Privacy');
+    await click('Set up later');
+    expect(native.save).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(props.startFirstThread).not.toHaveBeenCalled();
+    expect(props.dismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the choice open after a failed save and checks only after a retry', async () => {
+    native.sharing = async () => [sharing];
+    native.save
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ offer: { ...sharing, enabled: true }, changed: false });
+    const probe = await signIn();
+    await act(async () => checkbox().click());
+    expect(checkbox().checked).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+    await act(async () => checkbox().click());
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ enabled: true }, { required: false }])('does not ask again for %o', async (state) => {
+    native.sharing = async () => [{ ...sharing, ...state }];
+    const probe = await signIn();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(heading()).toBe('You’re ready.');
+    expect(native.save).not.toHaveBeenCalled();
+  });
+
+  it('allows a first thread after a failed check without claiming the connection works', async () => {
     native.connect = () =>
       Promise.reject(new Error('No provider is ready. hosted: not_live (after 4 attempts)'));
     await render();
@@ -482,7 +634,7 @@ describe('first-run welcome', () => {
     Object.assign(native.status, { signedIn: true, ready: true, pending: false });
     await act(async () => native.handlers.get('river-pilot-sign-in')?.());
     await settle();
-    expect(heading()).toBe('You’re ready.');
+    expect(heading()).toBe('Start a thread');
     // Why the check failed is not shown: a thread says itself what is wrong.
     expect(container.querySelector('details, pre, .setup-said')).toBeNull();
     expect(container.textContent).not.toContain('not_live');
@@ -499,7 +651,7 @@ describe('first-run welcome', () => {
       providers: [...props.config.providers, { ...another, id: 'keyed-3' }],
     };
     await render();
-    expect(heading()).toBe('You’re ready.');
+    expect(heading()).toBe('Start a thread');
   });
 
   it('sets a first-run sign-in up, opens the browser once, and finishes when it answers', async () => {

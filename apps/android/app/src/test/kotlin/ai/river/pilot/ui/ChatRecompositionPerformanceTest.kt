@@ -587,11 +587,11 @@ class ChatRecompositionPerformanceTest {
             )
         val initialItems = listOf(background)
         val initialEntries = TranscriptEntry.blocks(initialItems)
-        cache.updateDocked("th", emptyList(), initialItems, initialEntries)
+        cache.updateDocked("th", emptyList(), initialItems)
         cache.updateDerived(
             transcriptItems = initialItems,
             entries = initialEntries,
-            dockedId = null,
+            dockedIds = emptySet(),
             queuedIds = emptySet(),
             turnUnfinished = false,
         )
@@ -600,11 +600,11 @@ class ChatRecompositionPerformanceTest {
 
         val updatedItems = listOf(background.copy(doneAt = "2026-12-17T10:00:09Z"))
         val updatedEntries = TranscriptEntry.blocks(updatedItems)
-        cache.updateDocked("th", emptyList(), updatedItems, updatedEntries)
+        cache.updateDocked("th", emptyList(), updatedItems)
         cache.updateDerived(
             transcriptItems = updatedItems,
             entries = updatedEntries,
-            dockedId = null,
+            dockedIds = emptySet(),
             queuedIds = emptySet(),
             turnUnfinished = false,
         )

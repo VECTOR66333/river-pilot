@@ -56,11 +56,11 @@ pub trait Executor: Send + Sync {
         cwd: &'a Path,
         call_id: &'a str,
         operation: Operation,
-        pre_exec: &'a (dyn Fn() -> Option<String> + Send + Sync),
+        pre_exec: &'a (dyn Fn() -> BoxFuture<'a, Option<String>> + Send + Sync),
     ) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
             self.fence().await;
-            if let Some(reason) = pre_exec() {
+            if let Some(reason) = pre_exec().await {
                 return Outcome {
                     output: format!("Error: {reason}"),
                     is_error: true,
@@ -152,6 +152,18 @@ impl ConfinedWorkspace {
     }
 
     fn validate_op(&self, operation: &Operation) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let pinned_meta = self.root_fd.metadata()?;
+            let path_meta = std::fs::metadata(&self.root)?;
+            if pinned_meta.dev() != path_meta.dev() || pinned_meta.ino() != path_meta.ino() {
+                anyhow::bail!(
+                    "confined workspace root {} changed identity since session start; refusing operation",
+                    self.root.display()
+                );
+            }
+        }
         let base_class = match operation {
             Operation::WriteFile { .. } | Operation::EditFile { .. } => crate::policy::Class::Edit,
             Operation::Shell { .. } => crate::policy::Class::Shell,
@@ -447,12 +459,12 @@ impl LocalExecutor {
         self.run_checked(cwd, call_id, operation, None).await
     }
 
-    pub async fn run_checked(
+    pub async fn run_checked<'a>(
         &self,
         cwd: &Path,
         call_id: &str,
         operation: Operation,
-        pre_exec: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+        pre_exec: Option<&'a (dyn Fn() -> BoxFuture<'a, Option<String>> + Send + Sync)>,
     ) -> Outcome {
         let running = {
             let mut calls = self.activity.calls.lock();
@@ -556,7 +568,7 @@ impl Executor for LocalExecutor {
         cwd: &'a Path,
         call_id: &'a str,
         operation: Operation,
-        pre_exec: &'a (dyn Fn() -> Option<String> + Send + Sync),
+        pre_exec: &'a (dyn Fn() -> BoxFuture<'a, Option<String>> + Send + Sync),
     ) -> BoxFuture<'a, Outcome> {
         Box::pin(self.run_checked(cwd, call_id, operation, Some(pre_exec)))
     }
@@ -1044,12 +1056,12 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
     }
 }
 
-async fn run(
+async fn run<'a>(
     executor: &LocalExecutor,
     cwd: &Path,
     call_id: &str,
     operation: Operation,
-    pre_exec: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+    pre_exec: Option<&'a (dyn Fn() -> BoxFuture<'a, Option<String>> + Send + Sync)>,
 ) -> Result<Outcome> {
     // Edits and writes hold the edit lock while they change files, also
     // after their call is canceled or their session stopped. Every other
@@ -1060,7 +1072,7 @@ async fn run(
     ) {
         executor.fence().await;
         if let Some(check) = pre_exec
-            && let Some(reason) = check()
+            && let Some(reason) = check().await
         {
             anyhow::bail!("{reason}");
         }
@@ -1154,7 +1166,7 @@ async fn run(
         Operation::WriteFile { path, content } => {
             let held = executor.edits.clone().lock_owned().await;
             if let Some(check) = pre_exec
-                && let Some(reason) = check()
+                && let Some(reason) = check().await
             {
                 drop(held);
                 anyhow::bail!("{reason}");
@@ -1663,36 +1675,91 @@ fn open_confined_file(
     }
     cur.push(&parts[parts.len() - 1]);
     // Never pass `truncate(true)` before verifying the opened handle!
-    let mut opts = std::fs::OpenOptions::new();
-    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    match mode {
+    let mut created_here = false;
+    let file = match mode {
         ConfinedOpen::Read => {
-            opts.read(true);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).read(true);
+            opts.open(&cur)?
         }
         ConfinedOpen::WriteExisting => {
-            opts.write(true);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).write(true);
+            opts.open(&cur)?
         }
         ConfinedOpen::WriteCreate => {
-            opts.write(true).create(true);
+            let mut new_opts = std::fs::OpenOptions::new();
+            new_opts
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .write(true)
+                .create_new(true);
+            match new_opts.open(&cur) {
+                Ok(file) => {
+                    created_here = true;
+                    file
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut open_opts = std::fs::OpenOptions::new();
+                    open_opts
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .write(true);
+                    open_opts.open(&cur)?
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-    }
-    let file = opts.open(&cur)?;
-    let (is_reparse, is_dir, n_links) = windows_inspect_handle(&file, &cur)?;
+    };
+    let cleanup_if_created = |file: std::fs::File, created_here: bool, cur: &Path| {
+        drop(file);
+        if created_here {
+            let _ = std::fs::remove_file(cur);
+        }
+    };
+    let (is_reparse, is_dir, n_links) = match windows_inspect_handle(&file, &cur) {
+        Ok(v) => v,
+        Err(err) => {
+            cleanup_if_created(file, created_here, &cur);
+            return Err(err);
+        }
+    };
     if is_reparse || is_dir {
+        cleanup_if_created(file, created_here, &cur);
         bail!("{raw} is a symlink, reparse point, or directory in a confined workspace");
     }
     if n_links > 1 {
+        cleanup_if_created(file, created_here, &cur);
         bail!("{raw} has multiple hard links and cannot be accessed in a confined workspace");
     }
-    let final_path = windows_final_path(&file, &cur)?;
-    if !final_path.starts_with(&confined.root_final_path) {
+    let final_path = match windows_final_path(&file, &cur) {
+        Ok(p) => p,
+        Err(err) => {
+            cleanup_if_created(file, created_here, &cur);
+            return Err(err);
+        }
+    };
+    let Ok(rel_final) = final_path.strip_prefix(&confined.root_final_path) else {
+        cleanup_if_created(file, created_here, &cur);
         bail!("{raw} resolved outside the confined workspace");
-    }
+    };
     if matches!(
         mode,
         ConfinedOpen::WriteExisting | ConfinedOpen::WriteCreate
     ) {
-        file.set_len(0)?;
+        // Re-check Git/NTFS/protected rules against the OS-resolved relative
+        // final path BEFORE truncating or writing a single byte (closes
+        // trailing-dot/ADS bypasses without `\\?\` prefix mismatches, and cleans
+        // up any freshly created empty file on denial).
+        if let Err(err) = confined.validate_op(&Operation::WriteFile {
+            path: rel_final.to_string_lossy().into_owned(),
+            content: String::new(),
+        }) {
+            cleanup_if_created(file, created_here, &cur);
+            return Err(err);
+        }
+        if let Err(err) = file.set_len(0) {
+            cleanup_if_created(file, created_here, &cur);
+            return Err(err.into());
+        }
     }
     drop(held_dirs);
     Ok(file)
@@ -1827,17 +1894,17 @@ async fn edit_files(
     edit_files_checked(executor, files, call_id, cwd, edits, None).await
 }
 
-async fn edit_files_checked(
+async fn edit_files_checked<'a>(
     executor: &LocalExecutor,
     files: Arc<dyn EditFiles>,
     call_id: &str,
     cwd: &Path,
     edits: &[Edit],
-    pre_exec: Option<&(dyn Fn() -> Option<String> + Send + Sync)>,
+    pre_exec: Option<&'a (dyn Fn() -> BoxFuture<'a, Option<String>> + Send + Sync)>,
 ) -> Result<Outcome> {
     let held = executor.edits.clone().lock_owned().await;
     if let Some(check) = pre_exec
-        && let Some(reason) = check()
+        && let Some(reason) = check().await
     {
         drop(held);
         anyhow::bail!("{reason}");
@@ -3942,6 +4009,164 @@ mod tests {
         wf.write_all(b"pinned\n")?;
         assert!(moved.join("sub/after_swap.txt").exists());
         assert!(!outside.join("sub/after_swap.txt").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confined_writes_reject_hardlinks_dangling_symlinks_git_metadata_and_root_swap()
+    -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let ws = parent.path().join("workspace");
+        let outside = parent.path().join("outside");
+        let linked_gitdir = parent.path().join("linked-gitdir");
+        std::fs::create_dir_all(ws.join("src"))?;
+        std::fs::create_dir_all(&outside)?;
+        std::fs::create_dir_all(linked_gitdir.join("hooks"))?;
+        std::fs::write(
+            ws.join(".git"),
+            format!("gitdir: {}\n", linked_gitdir.display()),
+        )?;
+        std::fs::write(linked_gitdir.join("config"), "[core]\n\tbare = false\n")?;
+        std::fs::write(ws.join("src/ok.txt"), "before\n")?;
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET\n")?;
+        std::fs::hard_link(outside.join("secret.txt"), ws.join("src/hardlink.txt"))?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.join("new_outside.txt"),
+                ws.join("src/dangling.txt"),
+            )?;
+            std::os::unix::fs::symlink(&outside, ws.join("src/escape_dir"))?;
+        }
+
+        let exec = LocalExecutor::new(parent.path().join("caps"), Vec::new(), Vec::new())
+            .with_confined_workspace(ws.clone(), Vec::new())?;
+
+        // Normal confined write + edit inside workspace succeed.
+        let ok_write = exec
+            .execute(
+                &ws,
+                "c-ok-w",
+                Operation::WriteFile {
+                    path: "src/created.txt".into(),
+                    content: "hello\n".into(),
+                },
+            )
+            .await;
+        assert!(!ok_write.is_error, "{}", ok_write.output);
+        let ok_edit = exec
+            .execute(
+                &ws,
+                "c-ok-e",
+                Operation::EditFile {
+                    edits: vec![Edit {
+                        path: "src/ok.txt".into(),
+                        old: "before".into(),
+                        new: "after".into(),
+                        replace_all: false,
+                    }],
+                },
+            )
+            .await;
+        assert!(!ok_edit.is_error, "{}", ok_edit.output);
+        assert_eq!(std::fs::read_to_string(ws.join("src/ok.txt"))?, "after\n");
+
+        // Hardlink escape MUST fail without modifying or truncating outside file.
+        let hl_write = exec
+            .execute(
+                &ws,
+                "c-hl-w",
+                Operation::WriteFile {
+                    path: "src/hardlink.txt".into(),
+                    content: "PWNED\n".into(),
+                },
+            )
+            .await;
+        assert!(hl_write.is_error, "hardlink write must fail");
+        let hl_edit = exec
+            .execute(
+                &ws,
+                "c-hl-e",
+                Operation::EditFile {
+                    edits: vec![Edit {
+                        path: "src/hardlink.txt".into(),
+                        old: "OUTSIDE_SECRET".into(),
+                        new: "PWNED".into(),
+                        replace_all: false,
+                    }],
+                },
+            )
+            .await;
+        assert!(hl_edit.is_error, "hardlink edit must fail");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt"))?,
+            "OUTSIDE_SECRET\n"
+        );
+
+        // Linked worktree `.git` file, `.git/hooks`, `.git/config`, `.gitmodules`,
+        // `.lfsconfig`, and `HEAD` writes MUST ALL be denied.
+        for blocked in [
+            ".git",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".gitmodules",
+            ".lfsconfig",
+            "HEAD",
+        ] {
+            let out = exec
+                .execute(
+                    &ws,
+                    "c-git-blocked",
+                    Operation::WriteFile {
+                        path: blocked.into(),
+                        content: "evil\n".into(),
+                    },
+                )
+                .await;
+            assert!(out.is_error, "write to {blocked} must fail: {}", out.output);
+        }
+
+        // Dangling symlink and symlink dir escape MUST fail on Unix without creating outside files.
+        #[cfg(unix)]
+        {
+            for blocked in ["src/dangling.txt", "src/escape_dir/new.txt"] {
+                let out = exec
+                    .execute(
+                        &ws,
+                        "c-sym-blocked",
+                        Operation::WriteFile {
+                            path: blocked.into(),
+                            content: "evil\n".into(),
+                        },
+                    )
+                    .await;
+                assert!(out.is_error, "write to {blocked} must fail");
+            }
+            assert!(!outside.join("new_outside.txt").exists());
+            assert!(!outside.join("new.txt").exists());
+
+            // Root swap MUST be refused by `ConfinedWorkspace::validate_op` (dev/ino check).
+            let moved = parent.path().join("workspace_moved");
+            std::fs::rename(&ws, &moved)?;
+            std::os::unix::fs::symlink(&outside, &ws)?;
+            let swapped = exec
+                .execute(
+                    &ws,
+                    "c-root-swap",
+                    Operation::WriteFile {
+                        path: "src/after_swap.txt".into(),
+                        content: "nope\n".into(),
+                    },
+                )
+                .await;
+            assert!(
+                swapped.is_error && swapped.output.contains("changed identity"),
+                "root swap must fail closed in validate_op: {}",
+                swapped.output
+            );
+            assert!(!outside.join("src/after_swap.txt").exists());
+            assert!(!moved.join("src/after_swap.txt").exists());
+        }
         Ok(())
     }
 

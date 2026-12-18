@@ -77,7 +77,7 @@ class ThreadSidebarLayoutTest {
             ) {
                 RiverPilotTheme {
                     Box(Modifier.width(360.dp)) {
-                        ProjectHeader(section.value, canArrange = true, arrange = {})
+                        ProjectHeader(section.value, canArrange = true, onToggle = {}, arrange = {})
                     }
                 }
             }

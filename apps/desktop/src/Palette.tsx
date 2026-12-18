@@ -36,6 +36,41 @@ import {
 } from './sharingOffers';
 import type { Config, ModelList, ModelOption, SharingOffer } from './types';
 
+/** Like the host, prefer an explicit provider, then the first one serving
+ * the ID. A legacy host may omit a provider that lists no models, so it
+ * alone can tell whether the prefix names one. */
+function exactReference(
+  rows: ModelRow[],
+  typed: string,
+  providers: string[] | null,
+  list: ModelList | undefined,
+): { id: string; keepTyped?: boolean } | undefined {
+  if (rows.some(({ model }) => model.id === typed)) return { id: typed };
+  if (!providers || !list) return undefined;
+  const matches = list.models.filter((model) => model.model === typed);
+  if (!matches.length) return undefined;
+  const prefix = providers.find((id) => typed.startsWith(`${id}/`));
+  if (!prefix && matches.length === 1 && !list.errors.length) return matches[0];
+  for (const provider of prefix ? [prefix] : providers) {
+    // A failed listing can leave different cached matches here and on the host.
+    if (list.errors.some((error) => error.endpoint === provider)) return undefined;
+    const match = matches.find((model) => model.provider === provider);
+    if (!match) continue;
+    if (!prefix) return match;
+    // Default to the exact row, but keep “use as typed” if the host could
+    // read the part after the provider as a nickname for a different model.
+    const fragment = typed.slice(prefix.length + 1).toLowerCase();
+    const keepTyped = list.models.some(
+      (model) =>
+        model.provider === prefix &&
+        model.id !== match.id &&
+        (model.model ?? model.id.slice(prefix.length + 1)).toLowerCase().includes(fragment),
+    );
+    return { id: match.id, keepTyped };
+  }
+  return undefined;
+}
+
 /**
  * The providers a host has, by id, in its order: as its model list says
  * them, or, from a host from before it did, every provider the list names.
@@ -322,7 +357,7 @@ export function Palette({
 }) {
   const [favorites, setFavorites] = useState(favoriteModels);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState(select ?? current);
+  const [choice, setChoice] = useState({ id: select ?? current, asTyped: false });
   const [effort, setEffort] = useState(currentEffort || config.defaultEffort);
   const [chosenWindow, setChosenWindow] = useState(currentWindow || null);
   const [windowModel, setWindowModel] = useState(current);
@@ -449,9 +484,17 @@ export function Palette({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalogModels, query, recent, favorites, order, offers, config, host]);
   const typed = query.trim();
-  // Apply typed names before starring them: the host may resolve a nickname
-  // to a different model ID, which is the identity favorite cycling needs.
-  const custom = typed && !ranked.some((row) => row.model.id === typed) ? typed : '';
+  // A pasted ID can match the name a provider serves, not just its full
+  // reference. Keep the catalog settings even if the user clicked it before
+  // discovery finished. Leave nicknames to the host.
+  const providers = windowProviders(config, host, list);
+  const exact = typed ? exactReference(ranked, typed, providers, effectiveList) : undefined;
+  const custom = exact && !exact.keepTyped ? '' : typed;
+  // Keep a choice made against a loaded catalog, even a cached one.
+  // Favorites can appear before the host has listed any alternatives.
+  const setSelected = (id: string) => setChoice({ id, asTyped: !!list && id === custom });
+  const useExact = !choice.id || (choice.id === typed && (!custom || !choice.asTyped));
+  const selection = exact && useExact ? exact.id : choice.id;
   const rows: Row[] = custom
     ? [...ranked, { model: { id: custom }, group: '', section: '' }]
     : [...ranked];
@@ -474,9 +517,9 @@ export function Palette({
   // Keep custom current and pending models available even after unfavoriting. With no
   // model listed and the thread's own one that no provider serves, that one alone goes: a
   // favorite or a pending choice a provider may run unlisted stays.
-  for (const id of [current, selected]) {
+  for (const id of [current, selection]) {
     if (noModels && id === current) continue;
-    if (id && (!query || id === selected) && !rows.some((row) => row.model.id === id))
+    if (id && (!query || id === selection) && !rows.some((row) => row.model.id === id))
       rows.splice(favorites.length, 0, {
         model: { id },
         group: query ? '' : 'recent',
@@ -488,7 +531,7 @@ export function Palette({
     host ? unservedOn(config, list, hostName ?? host, id) : undefined;
   const cursor = Math.max(
     0,
-    rows.findIndex((row) => row.model.id === selected),
+    rows.findIndex((row) => row.model.id === selection),
   );
   const highlighted = rows[cursor]?.model.id;
   const blocked = highlighted ? unserved(highlighted) : undefined;
@@ -517,7 +560,6 @@ export function Palette({
   };
   const efforts = modelEfforts(highlighted ?? current, host);
   const selectedEffort = modelEffort(highlighted ?? current, effort, host);
-  const providers = windowProviders(config, host, list);
   const option = rows[cursor]?.model;
   const windows = windowChoices(config, highlighted ?? current, providers, list);
   /** The window the model runs with when none is chosen. */

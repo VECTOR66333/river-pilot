@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 import RiverPilotKit
 
 /// Trying the app with no computer, which only the demo link opens: a second `AppModel`, paired with a
@@ -41,6 +42,9 @@ final class SampleMode {
         guard model == nil else { return }
         clear()
         let computer = SampleComputer(name: capturing ? "Studio Mac" : "Sample computer")
+        if let game = UIImage(named: "SampleGame") {
+            AttachmentPreviewCache.storeImage(game, host: SampleComputer.hostId, cwd: nil, path: SampleComputer.gamePicturePath)
+        }
         let opener = computer.opener
         let defaults = UserDefaults(suiteName: Self.suite) ?? .standard
         // It opens as light or dark, and in the theme, the app is; a change made in it stays in it.

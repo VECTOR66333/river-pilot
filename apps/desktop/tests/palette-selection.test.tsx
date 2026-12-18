@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
+import { DaemonCapabilities } from '../src/hooks';
 import { Palette } from '../src/Palette';
 import { defaultConfig } from '../src/types';
 
@@ -200,6 +201,92 @@ it('preserves the fallback selection and settings when favorites reorder after c
   expect(button('1M').getAttribute('aria-checked')).toBe('true');
   await act(async () => button('Apply').click());
   expect(choose).toHaveBeenCalledExactlyOnceWith('gpt-5.5', 'low', 1_000_000, expect.anything());
+});
+
+it('offers the listed model only once when searching by its full served ID', async () => {
+  await search('vendor/model:free');
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(1);
+  expect(defaultWindow().textContent).toBe('Default · 33K');
+  expect(button('xhigh')).toBeUndefined();
+  await act(async () => button('Apply').click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(
+    'openrouter/vendor/model:free',
+    'high',
+    null,
+    expect.anything(),
+  );
+});
+
+it.each([undefined, 'legacy-host'])(
+  'keeps a typed provider reference if another provider may serve it unlisted (host: %s)',
+  async (host) => {
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities.Provider value={['host_models']}>
+          <Palette
+            host={host}
+            config={
+              host
+                ? defaultConfig
+                : { ...defaultConfig, providers: [{ ...defaultConfig.providers[0], id: 'vendor' }] }
+            }
+            current="gpt-5.5"
+            currentEffort="high"
+            currentWindow={null}
+            recent={[]}
+            choose={choose}
+            close={close}
+          />
+        </DaemonCapabilities.Provider>,
+      );
+    });
+    await search('vendor/model:free');
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(2);
+    await act(async () => option('use as typed').click());
+    await act(async () => button('Apply').click());
+    expect(choose).toHaveBeenCalledExactlyOnceWith(
+      'vendor/model:free',
+      'high',
+      null,
+      expect.anything(),
+    );
+  },
+);
+
+it('uses provider order for a pasted ID even when the other match is more recent', async () => {
+  const model = 'vendor/model:free';
+  vi.mocked(backend).mockResolvedValue({
+    providers: ['first', 'other'],
+    models: ['other', 'first'].map((provider) => ({
+      id: `${provider}/${model}`,
+      model,
+      provider,
+      api: 'chat',
+      defaultContextWindow: provider === 'first' ? 32_768 : 64_000,
+    })),
+    errors: [],
+  });
+  await act(async () => {
+    root.render(
+      <DaemonCapabilities.Provider value={['host_models']}>
+        <Palette
+          host="two-providers"
+          config={defaultConfig}
+          current="gpt-5.5"
+          currentEffort="high"
+          currentWindow={null}
+          recent={['other/vendor/model:free']}
+          choose={choose}
+          close={close}
+        />
+      </DaemonCapabilities.Provider>,
+    );
+  });
+  await search(model);
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(2);
+  expect(defaultWindow().textContent).toBe('Default · 33K');
+  await act(async () => button('Apply').click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(`first/${model}`, 'high', null, expect.anything());
 });
 
 it('requires typed nicknames to be applied before their resolved model can be starred', async () => {

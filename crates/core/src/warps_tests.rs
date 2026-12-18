@@ -74,7 +74,10 @@ impl crate::peers::Session for Link {
     }
 
     fn state(&self) -> Value {
-        json!({"state": "connected"})
+        json!({
+            "state": "connected",
+            "daemon": {"capabilities": crate::peers::dial_capabilities()},
+        })
     }
 }
 

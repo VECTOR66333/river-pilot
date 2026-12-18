@@ -197,15 +197,15 @@ struct SampleNeedsTests {
         let store = try await store()
         defer { store.stop() }
         _ = try await store.call(
-            host: host, "merge_pr", args: ["url": .string(SampleContent.mergeURL), "threadId": .string(SampleContent.spike), "method": "squash"])
-        #expect(try await needs(store).map(\.id) == [SampleContent.budgetNeed])
+            host: host, "merge_pr", args: ["url": .string(SampleContent.mergeURL), "threadId": .string(SampleContent.rocks), "method": "squash"])
+        #expect(try await needs(store).map(\.id) == [SampleContent.playersNeed])
         _ = try await store.call(
             host: host, "act",
-            args: ["action": ["action": "complete_need", "id": .string(SampleContent.loader), "need": .string(SampleContent.budgetNeed), "version": "1"]])
+            args: ["action": ["action": "complete_need", "id": .string(SampleContent.playtest), "need": .string(SampleContent.playersNeed), "version": "1"]])
         #expect(try await needs(store).isEmpty)
         await #expect(throws: (any Error).self) {
             _ = try await store.call(
-                host: host, "act", args: ["action": ["action": "dismiss_need", "id": .string(SampleContent.loader), "need": .string(SampleContent.budgetNeed)]])
+                host: host, "act", args: ["action": ["action": "dismiss_need", "id": .string(SampleContent.playtest), "need": .string(SampleContent.playersNeed)]])
         }
     }
 }

@@ -1011,6 +1011,8 @@ export interface SharingOffer {
   email?: string;
   /** Whether the provider offers it now, in the words below; while it does not, sharing that is on may only be turned off. */
   offered: boolean;
+  /** Absent on older hosts, where an offer implies sharing is required. */
+  required?: boolean;
   enabled: boolean;
   /** The version of the words shown, sent back with an answer. */
   version: number | string;

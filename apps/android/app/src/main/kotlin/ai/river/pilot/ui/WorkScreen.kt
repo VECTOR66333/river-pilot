@@ -17,7 +17,6 @@ import ai.river.pilot.kit.owner
 import ai.river.pilot.kit.threadTitle
 import ai.river.pilot.kit.title
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,7 +37,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -59,7 +57,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -70,7 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -101,6 +97,8 @@ internal fun WorkLine(
     id: String,
     activity: TurnReading.WorkActivity,
     running: Boolean,
+    expanded: Boolean,
+    toggle: () -> Unit,
     open: () -> Unit,
 ) {
     // Scope the 1s elapsed timer here so running work does not recompose the surrounding
@@ -116,51 +114,60 @@ internal fun WorkLine(
                 }
             }
         }
-    val shape = RoundedCornerShape(16.dp)
+    val events =
+        pluralStringResource(R.plurals.work_event_count, activity.eventCount, activity.eventCount)
+    val duration = if (running) activity.elapsed(now) else activity.duration
+    val status =
+        when {
+            duration == null ->
+                stringResource(if (running) R.string.work_title else R.string.work_done)
+            running -> stringResource(R.string.work_active_time, duration)
+            else -> stringResource(R.string.work_finished_time, duration)
+        }
     val muted = RiverPilotPalette.muted
-    Row(
-        Modifier.fillMaxWidth()
-            .then(
-                if (running) Modifier.clip(shape).border(1.dp, RiverPilotPalette.border, shape)
-                else Modifier
-            )
-            .clickable(role = Role.Button, onClick = open)
-            .heightIn(min = RiverPilotMetrics.touchTarget)
-            .testTag(id)
-            .padding(
-                horizontal = if (running) 13.dp else 0.dp,
-                vertical = if (running) 11.dp else 6.dp,
-            ),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (running) {
-            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-        } else Icon(Icons.Filled.Check, null, Modifier.size(14.dp), tint = muted)
-        Column(
-            Modifier.weight(1f, fill = false),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+    val state = stringResource(if (expanded) R.string.work_expanded else R.string.work_collapsed)
+    val action =
+        stringResource(if (expanded) R.string.chat_collapse_work else R.string.chat_show_work)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f)
+                .clickable(role = Role.Button, onClickLabel = action, onClick = toggle)
+                .heightIn(min = RiverPilotMetrics.touchTarget)
+                .testTag(id)
+                .semantics {
+                    val details = activity.label(running, now)
+                    stateDescription =
+                        if (running) "$state · ${activity.current} · $details"
+                        else "$state · $details"
+                },
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (running)
-                Text(
-                    activity.current,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowDown
+                else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                null,
+                Modifier.size(14.dp),
+                tint = RiverPilotPalette.subtle,
+            )
+            if (running) {
+                CircularProgressIndicator(Modifier.size(12.dp), color = muted, strokeWidth = 1.5.dp)
+            }
             Text(
-                activity.label(running, now),
+                "$events · $status",
                 Modifier.testTag("work-summary-$id"),
                 style = MaterialTheme.typography.bodySmall,
                 color = muted,
             )
         }
-        Icon(
-            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-            stringResource(R.string.conversation_open_work),
-            Modifier.size(14.dp),
-            tint = muted,
-        )
+        IconButton(onClick = open, modifier = Modifier.testTag("work-sheet-$id")) {
+            Icon(
+                Icons.AutoMirrored.Filled.List,
+                stringResource(R.string.conversation_open_work),
+                Modifier.size(18.dp),
+                tint = muted,
+            )
+        }
     }
 }
 
@@ -173,7 +180,7 @@ private sealed interface RunDetails {
     data object Failed : RunDetails
 }
 
-private sealed interface WorkRow {
+internal sealed interface WorkRow {
     val id: String
 
     data class Step(val item: Item) : WorkRow {
@@ -196,6 +203,51 @@ private sealed interface WorkRow {
  * The tool calls and reasoning one "Working" row stands for. A run the host summed up is read here,
  * as headers: each call with its arguments, and its output only when the reader asks.
  */
+@Composable
+internal fun workRows(
+    store: ThreadStore,
+    key: ThreadKey,
+    members: List<Item>,
+    attempt: Int,
+): List<WorkRow> {
+    val held = members.filter { it.work == null }.mapTo(HashSet()) { it.id }
+    val rows = mutableListOf<WorkRow>()
+    for (run in members) {
+        val through = run.work?.through
+        if (through == null) {
+            rows += WorkRow.Step(run)
+            continue
+        }
+        // A growing range replaces the previous read, including its cached headers.
+        key(key, run.id, run.seq, through) {
+            val details by
+                produceState<RunDetails>(RunDetails.Loading, attempt) {
+                    if (value is RunDetails.Loaded) return@produceState
+                    value = RunDetails.Loading
+                    value =
+                        try {
+                            RunDetails.Loaded(store.workItems(key, run))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            store.error.value = failure.message
+                            RunDetails.Failed
+                        }
+                }
+            when (val read = details) {
+                is RunDetails.Loaded ->
+                    for (item in read.items) {
+                        // Prefer the live item to a compact header for that same step.
+                        if (item.id !in held) rows += WorkRow.Step(item)
+                    }
+                RunDetails.Failed -> rows += WorkRow.Failed(run)
+                RunDetails.Loading -> rows += WorkRow.Loading(run)
+            }
+        }
+    }
+    return rows.distinctBy { it.id }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkSheet(
@@ -226,50 +278,8 @@ internal fun WorkSheet(
                 .filter { it.threadId == key.thread && it.isToolInFlight }
                 .mapTo(HashSet()) { it.id }
         }
-    val details = remember(key) { mutableStateMapOf<String, RunDetails>() }
     var attempt by remember(key) { mutableIntStateOf(0) }
-    for (run in members) {
-        val through = run.work?.through ?: continue
-        // A run that grew is another range, and is read again.
-        val tag = "${run.id}/$through"
-        key(tag) {
-            LaunchedEffect(tag, attempt) {
-                if (details[tag] is RunDetails.Loaded) return@LaunchedEffect
-                details[tag] = RunDetails.Loading
-                details[tag] =
-                    try {
-                        RunDetails.Loaded(store.workItems(key, run))
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        store.error.value = failure.message
-                        RunDetails.Failed
-                    }
-            }
-        }
-    }
-    // An item the transcript holds whole, as a live event delivered it, is shown once and from
-    // there.
-    val held = members.filter { it.work == null }.mapTo(HashSet()) { it.id }
-    val rows =
-        buildList {
-                for (member in members) {
-                    val through = member.work?.through
-                    if (through == null) {
-                        add(WorkRow.Step(member))
-                        continue
-                    }
-                    when (val read = details["${member.id}/$through"]) {
-                        is RunDetails.Loaded ->
-                            read.items.filter { it.id !in held }.forEach { add(WorkRow.Step(it)) }
-                        RunDetails.Failed -> add(WorkRow.Failed(member))
-                        RunDetails.Loading,
-                        null -> add(WorkRow.Loading(member))
-                    }
-                }
-            }
-            .distinctBy { it.id }
-
+    val rows = workRows(store, key, members, attempt)
     val running =
         (current ?: work).running && store.host(key.host)?.thread(key.thread)?.isRunning == true
     val duration = remember(members) { TurnReading.WorkActivity(members).duration }
@@ -458,7 +468,7 @@ internal fun WorkSheet(
 }
 
 @Composable
-private fun ToolDetail(store: ThreadStore, key: ThreadKey, step: Item) {
+internal fun ToolDetail(store: ThreadStore, key: ThreadKey, step: Item, inline: Boolean = false) {
     val item = step.id
     val tool = checkNotNull(step.tool)
     var expanded by rememberSaveable(key.host, key.thread, item) { mutableStateOf(false) }
@@ -467,7 +477,7 @@ private fun ToolDetail(store: ThreadStore, key: ThreadKey, step: Item) {
     Row(
         Modifier.fillMaxWidth()
             .heightIn(min = RiverPilotMetrics.touchTarget)
-            .testTag("tool-disclosure-$item")
+            .testTag(if (inline) "inline-tool-$item" else "tool-disclosure-$item")
             .clickable(role = Role.Button) { expanded = !expanded }
             .semantics { stateDescription = state },
         verticalAlignment = Alignment.CenterVertically,
@@ -514,8 +524,11 @@ private fun ToolDetail(store: ThreadStore, key: ThreadKey, step: Item) {
     var read by remember(item, bytes) { mutableStateOf<String?>(null) }
     val output = tool.output ?: read
     if (expanded) {
-        for ((name, value) in remember(tool.arguments) { tool.fields() }) {
-            key(name) { ToolField(name, value) }
+        if (inline) InlineArguments(tool)
+        else {
+            for ((name, value) in remember(tool.arguments) { tool.fields() }) {
+                key(name) { ToolField(name, value) }
+            }
         }
         output?.let { ToolField(stringResource(R.string.work_output), it) }
     }

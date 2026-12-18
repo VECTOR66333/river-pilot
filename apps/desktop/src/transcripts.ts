@@ -1,7 +1,16 @@
 import type { AttachState } from './HostChip';
 import type { Changes } from './rows';
 import { isControlItem } from './state';
-import type { Item, RuntimeEvent } from './types';
+import type { Item, RuntimeEvent, Thread } from './types';
+
+/** Whether `thread` is a fork whose history is still being copied. */
+export function isCopyingFork(thread: Pick<Thread, 'forkedFrom' | 'setup'> | undefined): boolean {
+  return (
+    !!thread?.forkedFrom &&
+    thread.setup?.state === 'preparing' &&
+    thread.setup.detail === 'Copying history'
+  );
+}
 
 export const STARTUP_PREFETCH_LIMIT = 3;
 export const STARTUP_PREFETCH_MAX_RTT_MS = 20;
@@ -262,6 +271,8 @@ export function createTranscriptCache(
     updates: Update[];
     /** Read the latest page again once `request` settles. */
     again?: 'latest' | 'rebuild';
+    /** Clear `readThrough` before starting the queued rebuild (e.g. fork completion). */
+    resetReadThrough?: boolean;
     /** A reread failed: its retry reads the latest page, not older history. */
     stale?: 'latest' | 'rebuild';
     /** A reread was deferred while unsubscribed; rebuild from the latest page on next visit. */
@@ -285,6 +296,19 @@ export function createTranscriptCache(
   };
   const entries = new Map<string, Entry>();
   const deleted = new Map<string, Set<string>>();
+  /** Forks currently copying their history: bulk-copied rows wait for completion. */
+  const copying = new Set<string>();
+  const rebuildFork = (threadId: string) => {
+    const entry = entries.get(threadId);
+    if (!entry) return;
+    entry.readThrough = undefined;
+    if (entry.request) {
+      entry.again = 'rebuild';
+      entry.resetReadThrough = true;
+    } else if (entry.state.loaded) {
+      void load(threadId, [], false, undefined, 'rebuild');
+    }
+  };
   const markDeleted = (threadId: string, id: string) => {
     let ids = deleted.get(threadId);
     if (!ids) {
@@ -461,6 +485,10 @@ export function createTranscriptCache(
             ? 'rebuild'
             : target.again;
         target.again = undefined;
+        if (target.resetReadThrough) {
+          target.readThrough = undefined;
+          target.resetReadThrough = false;
+        }
         void load(threadId, [], false, undefined, nextMode);
       });
     notify(threadId);
@@ -597,7 +625,9 @@ export function createTranscriptCache(
      * Already-warm threads cost nothing.
      */
     prefetch(threadIds: string[], concurrency = 3): Promise<void> {
-      const wanted = threadIds.filter((threadId) => !entries.get(threadId)?.state.loaded);
+      const wanted = threadIds.filter(
+        (threadId) => !entries.get(threadId)?.state.loaded && !copying.has(threadId),
+      );
       let next = 0;
       const worker = async () => {
         while (next < wanted.length) {
@@ -666,6 +696,7 @@ export function createTranscriptCache(
      */
     reset() {
       deleted.clear();
+      copying.clear();
       for (const [threadId, entry] of [...entries]) {
         entries.delete(threadId);
         // A thread its host has not confirmed holds nothing to read yet; it
@@ -736,12 +767,41 @@ export function createTranscriptCache(
         observers.delete(observer);
       };
     },
+    /**
+     * Reconciles `copying` against an authoritative peer thread snapshot (on
+     * startup or reconnect) so a missed completion event cannot leave a ready
+     * peer fork suppressing live messages, and an already-copying fork is known
+     * before prefetch or streamed items arrive.
+     */
+    reconcileCopying(threads: readonly Pick<Thread, 'id' | 'forkedFrom' | 'setup' | 'host'>[]) {
+      const seen = new Set<string>();
+      for (const thread of threads) {
+        seen.add(thread.id);
+        if (isCopyingFork(thread)) copying.add(thread.id);
+        else if (copying.delete(thread.id)) rebuildFork(thread.id);
+      }
+      for (const threadId of [...copying]) {
+        if (!seen.has(threadId) && isPeerThread(threadId)) copying.delete(threadId);
+      }
+    },
     /** Item rows from the change log: each replaces its item, a tombstone removes it. */
     applyRows(changes: Changes) {
       for (const threadId of changes.deletedThreads) {
         deleted.delete(threadId);
+        copying.delete(threadId);
         if (!entries.delete(threadId)) continue;
         notify(threadId);
+      }
+      const completedForks = new Set<string>();
+      for (const thread of changes.threads) {
+        if (isCopyingFork(thread)) copying.add(thread.id);
+        else if (copying.delete(thread.id)) completedForks.add(thread.id);
+      }
+      if (changes.everything) {
+        const localIds = new Set(changes.threads.map((thread) => thread.id));
+        for (const threadId of [...copying]) {
+          if (!localIds.has(threadId) && !isPeerThread(threadId)) copying.delete(threadId);
+        }
       }
       const byThread = new Map<string, { items: Item[]; gone: Set<string> }>();
       const group = (threadId: string) => {
@@ -749,7 +809,10 @@ export function createTranscriptCache(
         byThread.set(threadId, found);
         return found;
       };
-      for (const item of changes.items) group(item.threadId).items.push(item);
+      for (const item of changes.items) {
+        if (copying.has(item.threadId) || completedForks.has(item.threadId)) continue;
+        group(item.threadId).items.push(item);
+      }
       for (const { threadId, id } of changes.deletedItems) {
         group(threadId).gone.add(id);
         markDeleted(threadId, id);
@@ -767,6 +830,7 @@ export function createTranscriptCache(
           return fresh.length ? putItems(kept, fresh) : kept;
         });
       }
+      for (const threadId of completedForks) rebuildFork(threadId);
     },
     /**
      * A running item's newest copy from the live lane. A frame can trail its
@@ -780,7 +844,15 @@ export function createTranscriptCache(
     apply(event: RuntimeEvent) {
       if (event.kind === 'threadDeleted' || event.thread?.deleted) {
         deleted.delete(event.threadId);
+        copying.delete(event.threadId);
         if (entries.delete(event.threadId)) notify(event.threadId);
+        return;
+      }
+      if (event.kind === 'thread' && event.thread) {
+        if (isCopyingFork(event.thread)) copying.add(event.threadId);
+        else copying.delete(event.threadId);
+      }
+      if ((event.kind === 'item' || event.kind === 'notification') && copying.has(event.threadId)) {
         return;
       }
       update(event.threadId, (items) => applyTranscriptEvent(items, event));
@@ -804,9 +876,7 @@ export function createTranscriptCache(
         event.thread?.forkedFrom &&
         !event.thread.setup
       ) {
-        const entry = entries.get(event.threadId);
-        if (entry?.request) entry.again = entry.again ?? 'latest';
-        else if (entry?.state.loaded) void load(event.threadId, [], false, undefined, 'latest');
+        rebuildFork(event.threadId);
       }
     },
   };

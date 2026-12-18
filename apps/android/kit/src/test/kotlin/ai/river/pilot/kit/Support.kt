@@ -125,6 +125,7 @@ fun thread(
  * calls the way a River Pilot host would.
  */
 class ScriptedSocket : WebSocketConnection {
+    override var welcomedBy: String? = null
     private val frames = Channel<String>(Channel.UNLIMITED)
     val sent = ArrayList<JsonObject>()
     var pings = 0

@@ -11,21 +11,31 @@ import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
 import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.MergeMethod
+import ai.river.pilot.kit.MergeOutcome
 import ai.river.pilot.kit.PairingClaim
+import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.PlanDetail
 import ai.river.pilot.kit.RelayClient
 import ai.river.pilot.kit.RelayRequest
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.RiverPilotJson
+import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +43,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -90,16 +101,18 @@ class DocsScreenTest {
 
     private fun modelWithResponder(
         documentsSupported: Boolean?,
-        onCall: suspend (name: String, args: kotlinx.serialization.json.JsonObject) -> JsonElement,
+        capabilities: Capabilities = Capabilities(documents = documentsSupported),
+        threads: List<RiverPilotThread> = emptyList(),
+        onCall: suspend (name: String, args: JsonObject) -> JsonElement?,
     ): AppModel {
         PairingPreferences(app).saveAll(listOf(pairing))
         val snapshot =
             Snapshot(
-                threads = emptyList(),
+                threads = threads,
                 items = emptyList(),
                 queued = emptyList(),
                 alerts = emptyMap(),
-                capabilities = Capabilities(documents = documentsSupported),
+                capabilities = capabilities,
             )
         val socket =
             object : WebSocketConnection {
@@ -136,14 +149,18 @@ class DocsScreenTest {
                                 RiverPilotJson.parseToJsonElement(
                                     RiverPilotJson.encodeToString(snapshot)
                                 )
-                            else -> onCall(call, args)
+                            else -> {
+                                check(frame.getValue("host").jsonPrimitive.content == hostId)
+                                onCall(call, args)
+                            }
                         }
                     incoming.trySend(
                         buildJsonObject {
-                                put("type", "result")
+                                put("type", if (result != null) "result" else "error")
                                 put("host", hostId)
                                 put("id", id)
-                                put("result", result)
+                                if (result != null) put("result", result)
+                                else put("error", "Revision changed")
                             }
                             .toString()
                     )
@@ -167,6 +184,234 @@ class DocsScreenTest {
                 dispatcher = Dispatchers.Default,
             )
         return track(AppModel(app, relayClient = relay)).also { it.chooseOrderingHost(hostId) }
+    }
+
+    private val owner =
+        RiverPilotThread(
+            "owner",
+            "Shipping",
+            "",
+            "",
+            Placement.Active,
+            status = ThreadStatus.Idle,
+            unread = false,
+        )
+
+    @Test
+    fun buildOnlySendsConfirmedRevisionAndReloadsAfterRefusal() {
+        val calls = CopyOnWriteArrayList<JsonObject>()
+        val release = CompletableDeferred<Unit>()
+        val plan = PlanDetail("p", "Review", state = "active", threadId = owner.id, revision = 7)
+        val model =
+            modelWithResponder(
+                true,
+                Capabilities(documents = true, buildPlan = true),
+                listOf(owner),
+            ) { call, args ->
+                when (call) {
+                    "plan" ->
+                        RiverPilotJson.parseToJsonElement(
+                            RiverPilotJson.encodeToString(
+                                plan.copy(revision = if (calls.isEmpty()) 7 else 8)
+                            )
+                        )
+                    "build_plan" -> {
+                        calls.add(args)
+                        if (calls.size == 1) {
+                            release.await()
+                            null
+                        } else
+                            buildJsonObject {
+                                put("id", "p")
+                                put("threadId", owner.id)
+                                put("builtRevision", 8)
+                            }
+                    }
+                    else -> buildJsonObject {}
+                }
+            }
+        model.openPlan(hostId, "p")
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled { compose.onAllNodes(hasTestTag("plan-build")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("plan-build").performClick()
+        compose.onNodeWithTag("plan-build-cancel").performClick()
+        assertEquals(0, calls.size)
+        val generation = model.store.host(hostId)!!.syncGeneration
+        val target = model.docs.buildTarget(model.store, hostId, generation, plan)!!
+        assertNull(model.docs.buildTarget(model.store, hostId, generation - 1, plan))
+        assertNull(
+            model.docs.buildTarget(model.store, hostId, generation, plan.copy(threadId = "other"))
+        )
+        assertNull(
+            model.docs.buildTarget(model.store, hostId, generation, plan.copy(host = "foreign"))
+        )
+        assertNull(
+            model.docs.buildTarget(model.store, hostId, generation, plan.copy(revision = null))
+        )
+        compose.onNodeWithTag("plan-build").performClick()
+        compose.onNodeWithTag("plan-build-confirm").performClick()
+        settled { calls.size == 1 }
+        compose.onNodeWithTag("plan-build").assertIsNotEnabled()
+        compose.runOnUiThread { model.buildPlan(plan, target) }
+        assertEquals(
+            buildJsonObject {
+                put("id", "p")
+                put("threadId", "owner")
+                put("revision", 7)
+            },
+            calls.single(),
+        )
+        release.complete(Unit)
+        settled {
+            compose
+                .onAllNodes(androidx.compose.ui.test.hasText("Revision 8", substring = true))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        assertEquals(1, calls.size)
+        compose.onNodeWithTag("plan-build").performClick()
+        compose.onNodeWithTag("plan-build-confirm").performClick()
+        settled { calls.size == 2 }
+        assertEquals(8L, calls.last().getValue("revision").jsonPrimitive.long)
+        settled {
+            model.docs.state(hostId).builds["p"]?.status ==
+                ai.river.pilot.kit.BuildAttempt.Status.Accepted
+        }
+    }
+
+    @Test
+    fun readingDocumentsAndDashboardDoesNotGrantBuildMergeOrLogAccess() {
+        val requests = CopyOnWriteArrayList<String>()
+        val plan = PlanDetail("p", "Review", state = "active", threadId = owner.id, revision = 7)
+        val model =
+            modelWithResponder(
+                true,
+                Capabilities(documents = true, dashboard = true),
+                listOf(owner),
+            ) { call, args ->
+                when (call) {
+                    "plan" -> RiverPilotJson.parseToJsonElement(RiverPilotJson.encodeToString(plan))
+                    "dashboard" ->
+                        RiverPilotJson.parseToJsonElement(
+                            """{
+                    "prs":[{"id":"row","url":"https://github.com/example/demo/pull/19","number":19,
+                    "state":"open","title":"Show checks","threadId":"owner","threadTitle":"Shipping",
+                    "autoMerge":false,"checkDetails":[{"name":"test","state":"failed"}]}],
+                    "history":[],"totalPRs":1,"moreHistory":false,"truncated":false
+                }"""
+                        )
+                    else -> {
+                        if (call in setOf("build_plan", "merge_pr", "pr_check_log"))
+                            requests.add("$call $args")
+                        buildJsonObject {}
+                    }
+                }
+            }
+        model.openPlan(hostId, "p")
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled {
+            hostId in model.dashboard.currentGenerations.value &&
+                compose.onAllNodes(hasTestTag("plan-build")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("plan-build").assertIsNotEnabled()
+        val row = model.dashboard.pullRequests(model.store).single()
+        assertNull(model.dashboard.target(row, model.store))
+        compose.runOnUiThread { model.selectedPR = row }
+        compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+        compose.onNodeWithTag("pr-check-0").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Open on GitHub").performScrollTo().assertIsDisplayed()
+        assertEquals(emptyList<String>(), requests)
+    }
+
+    @Test
+    fun pullRequestShowsFailedStepsThenConfirmsOneRebaseAndPreservesQueueResult() {
+        val url = "https://github.com/example/demo/pull/19"
+        val merges = CopyOnWriteArrayList<JsonObject>()
+        val logs = CopyOnWriteArrayList<JsonObject>()
+        val release = CompletableDeferred<Unit>()
+        val board =
+            RiverPilotJson.parseToJsonElement(
+                """{
+            "prs":[{"id":"row","url":"$url","number":19,"state":"open","title":"Show checks",
+            "threadId":"owner","threadTitle":"Shipping","autoMerge":false,"checkDetails":[
+                {"name":"test","state":"failed","required":false}, {"name":"lint","state":"passed","required":true}, {"name":42,"required":"bad"}]}],
+            "history":[],"totalPRs":1,"moreHistory":false,"truncated":false
+        }"""
+            )
+        val model =
+            modelWithResponder(
+                null,
+                Capabilities(dashboard = true, mergePr = true),
+                listOf(owner),
+            ) { call, args ->
+                when (call) {
+                    "dashboard" -> board
+                    "pr_check_log" -> {
+                        logs.add(args)
+                        buildJsonObject {
+                            put("check", "test")
+                            put("log", "\u001b[31mFailure\u001b[0m\r\nstep 2")
+                        }
+                    }
+                    "merge_pr" -> {
+                        merges.add(args)
+                        release.await()
+                        buildJsonObject { put("outcome", "queued") }
+                    }
+                    else -> buildJsonObject {}
+                }
+            }
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled { hostId in model.dashboard.currentGenerations.value }
+        val row = model.dashboard.pullRequests(model.store).single()
+        val target = model.dashboard.target(row, model.store)!!
+        assertNull(
+            model.dashboard.target(row.copy(pr = row.pr.copy(url = "$url/files")), model.store)
+        )
+        assertNull(
+            model.dashboard.target(row.copy(pr = row.pr.copy(threadHost = "foreign")), model.store)
+        )
+        compose.runOnUiThread {
+            model.mergePR(target.copy(ownerGeneration = 0), MergeMethod.Squash)
+        }
+        compose.onNodeWithTag("tab-PullRequests").performClick()
+        compose.onNodeWithTag("pr-row").performClick()
+        compose.onNodeWithTag("pr-check-0").performScrollTo().performClick()
+        settled {
+            compose.onAllNodes(hasTestTag("pr-check-log")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Failure").assertIsDisplayed()
+        assertEquals(
+            buildJsonObject {
+                put("threadId", "owner")
+                put("url", url)
+                put("check", "test")
+            },
+            logs.single(),
+        )
+        compose.onNodeWithTag("pr-detail-done").performClick()
+        compose.onNodeWithTag("pr-merge").performClick()
+        compose.onNodeWithTag("pr-method-rebase").performClick()
+        assertEquals(0, merges.size)
+        compose.onNodeWithTag("pr-merge-confirm").performClick()
+        settled { merges.size == 1 }
+        compose.runOnUiThread { model.mergePR(target, MergeMethod.Merge) }
+        compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+        release.complete(Unit)
+        settled { model.dashboard.merges.value[url]?.outcome == MergeOutcome.Queued }
+        compose.onNodeWithTag("pr-merge-result").assertIsDisplayed()
+        assertEquals(
+            buildJsonObject {
+                put("threadId", "owner")
+                put("url", url)
+                put("method", "rebase")
+            },
+            merges.single(),
+        )
+        assertEquals("queued", model.dashboard.pullRequests(model.store).single().pr.mergeQueue)
     }
 
     @Test

@@ -410,6 +410,50 @@ class DictationTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun pagingFromAnApprovalToAQuestionCancelsMessageDictation() {
+        running()
+        compose.runOnUiThread { model.back() }
+        val key = open(host.waitingThread)
+        waitFor("dictate")
+        field.performTextInput("Roots")
+        host.publishApproval(key.thread)
+        settled { model.store.transcript(key).items.any { it.id == "another" } }
+        compose.onNodeWithContentDescription("Next request").performClick()
+        field.performTextInput("Regular draft")
+        mic.performClick()
+        val listening = speech
+        compose.runOnIdle { listening.triggerOnPartialResults(result("pending")) }
+        compose.onNodeWithContentDescription("Previous request").performClick()
+        waitFor("docked-question")
+        assertTrue(listening.isDestroyed)
+        compose.runOnIdle { listening.triggerOnResults(result("late result")) }
+        field.assertTextContains("Roots")
+        compose.onNodeWithContentDescription("Next request").performClick()
+        field.assertTextContains("Regular draft")
+        assertTrue(host.answers.isEmpty() && host.approvals.isEmpty() && host.sends.isEmpty())
+    }
+
+    @Test
+    fun minimizingAnAnswerCancelsSpeechBeforeItCanLandInTheMessage() {
+        running()
+        compose.runOnUiThread { model.back() }
+        open(host.waitingThread)
+        waitFor("dictate")
+        field.performTextInput("Roots")
+        mic.performClick()
+        val listening = speech
+        compose.runOnIdle { listening.triggerOnPartialResults(result("pending")) }
+        val toggle = compose.onNodeWithTag("request-toggle-q1")
+        toggle.performClick()
+        field.performTextInput("Regular draft")
+        compose.runOnIdle { listening.triggerOnResults(result("late result")) }
+        field.assertTextContains("Regular draft")
+        toggle.performClick()
+        field.assertTextContains("Roots")
+        assertTrue(host.answers.isEmpty() && host.sends.isEmpty())
+    }
+
+    @Test
     fun aCompletedAnswerSurvivesPauseUntilTheUserConfirmsIt() {
         val owner =
             object : LifecycleOwner {

@@ -302,12 +302,14 @@ data class PendingSend(
     val error: String? = null,
     val commandId: String? = null,
     val queuedAt: Long = 0,
-    /** A send saved by a build from before steering waits for the turn, as it did then. */
+    /** Keep the original wire delivery for commands saved before steering. */
     val delivery: Delivery = Delivery.Queue,
+    /** A confirmed refusal is replayed by command ID, even after restarting the phone. */
+    val commandRefused: Boolean = false,
 ) {
     val id: String get() = item.id
 
-    /** A send as every build has written it: it waits for the turn and carries no files. The store keeps no other delivery. */
+    /** A send even the earliest builds can replay without changing the command. */
     val isLegacyShape: Boolean get() = delivery == Delivery.Queue && item.attachments.isNullOrEmpty()
 
     /** The `send` this stands for; a command repeats it unchanged until the host answers. */
@@ -452,15 +454,16 @@ data class InboxQuestion(
 
 object QuestionInbox {
     fun rows(hosts: List<HostState>): List<InboxQuestion> =
-        hosts
-            .flatMap { host ->
-                val snapshot = host.snapshot ?: return@flatMap emptyList()
-                val titles = snapshot.threads.associateByFirst { it.id }
-                snapshot.items.mapNotNull { item ->
-                    val thread = titles[item.threadId]
-                    if (item.isPendingRequest && thread != null) InboxQuestion(host.id, host.name, thread.title, item) else null
-                }
-            }.sortedWith(compareBy({ it.item.at ?: "" }, { it.id }))
+        hosts.flatMap(::pending).sortedWith(compareBy({ it.item.at ?: "" }, { it.id }))
+
+    internal fun pending(host: HostState): List<InboxQuestion> {
+        val snapshot = host.snapshot ?: return emptyList()
+        return snapshot.items.mapNotNull { item ->
+            if (!item.isPendingRequest) return@mapNotNull null
+            val thread = snapshot.threadById(item.threadId) ?: return@mapNotNull null
+            InboxQuestion(host.id, host.name, thread.title, item)
+        }.distinctBy { it.item.threadId to it.item.id }
+    }
 }
 
 /** One Needs you item of one host, as the inbox shows it. */
@@ -469,55 +472,8 @@ data class NeedCard(
     val hostName: String,
     val need: Need,
 ) {
-    val id: String get() = "$hostId/${need.id}"
+    val id: String get() = "$hostId/${need.threadId}/need:${need.id}"
     val threadKey: ThreadKey get() = ThreadKey(hostId, need.threadId)
-}
-
-/**
- * What the inbox shows of the hosts' Needs you lists beside the questions and approvals the
- * snapshots carry. A question or approval is the snapshot's item and has no card here. A decision
- * whose question is pending is that question's row, which `decisions` gives its context; any
- * other item is a card. A dismissed item is a card in `dismissed`, and its question leaves `rows`.
- */
-data class NeedsInbox(
-    val rows: List<InboxQuestion>,
-    /** The decision each question row answers, by the row's ID. */
-    val decisions: Map<String, NeedCard>,
-    val open: List<NeedCard>,
-    val dismissed: List<NeedCard>,
-) {
-    val isEmpty: Boolean get() = rows.isEmpty() && open.isEmpty() && dismissed.isEmpty()
-
-    companion object {
-        fun of(
-            hosts: List<HostState>,
-            needs: Map<String, NeedsList>,
-        ): NeedsInbox {
-            val rows = QuestionInbox.rows(hosts)
-            val byQuestion = rows.associateByFirst { it.threadKey to it.item.id }
-            val decisions = HashMap<String, NeedCard>()
-            val hidden = HashSet<String>()
-            val open = ArrayList<NeedCard>()
-            val dismissed = ArrayList<NeedCard>()
-            for (host in hosts) {
-                for (need in needs[host.id]?.needs.orEmpty()) {
-                    if (need.isRequest) continue
-                    val card = NeedCard(host.id, host.name, need)
-                    val row = need.questionId?.let { byQuestion[card.threadKey to it] }
-                    when {
-                        need.dismissed -> {
-                            dismissed.add(card)
-                            row?.let { hidden.add(it.id) }
-                        }
-                        row != null -> decisions[row.id] = card
-                        else -> open.add(card)
-                    }
-                }
-            }
-            val oldestFirst = compareBy<NeedCard>({ it.need.since }, { it.id })
-            return NeedsInbox(rows.filterNot { it.id in hidden }, decisions, open.sortedWith(oldestFirst), dismissed.sortedWith(oldestFirst))
-        }
-    }
 }
 
 /** What the phone says before and after Stop All and Resume, as the desktop's confirmation and status line do. */
@@ -739,7 +695,7 @@ sealed interface ThreadSyncStatus {
      * null for a desktop the connection has not listed since the app started, as for a thread
      * another desktop's sidebar names.
      */
-    data class HostAway(val name: String?, val lastSeenMillis: Long?) : ThreadSyncStatus
+    data class HostAway(val name: String?, val lastSeenMillis: Long?, val hubCopy: Boolean = false) : ThreadSyncStatus
 
     /** Connected, and the thread list or this thread's messages are being fetched. */
     data object Checking : ThreadSyncStatus
@@ -763,6 +719,8 @@ sealed interface ThreadSyncStatus {
             transcript: TranscriptState,
         ): ThreadSyncStatus =
             when {
+                host != null && !host.online && (host.hubCopy || transcript.hubCopy) ->
+                    HostAway(host.name, host.lastSeen, hubCopy = true)
                 connection is ConnectionState.Offline -> Reconnecting(connection.reason)
                 connection != ConnectionState.Open -> Reconnecting(null)
                 host == null -> HostAway(null, null)
@@ -775,6 +733,7 @@ sealed interface ThreadSyncStatus {
                 transcript.error != null -> Failed(transcript.error)
                 // The store starts the load in the task that publishes the snapshot, so this lasts no time.
                 !transcript.loaded || transcript.generation != host.syncGeneration -> Checking
+                transcript.hubCopy -> HostAway(host.name, host.lastSeen, hubCopy = true)
                 else -> UpToDate
             }
     }

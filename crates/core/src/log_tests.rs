@@ -673,6 +673,14 @@ mod tail {
 
     impl App {
         async fn connect(core: &Core, broadcast: &Broadcast) -> Result<Self> {
+            Self::connect_with(core, broadcast, true).await
+        }
+
+        async fn connect_with(
+            core: &Core,
+            broadcast: &Broadcast,
+            skip_fork_items: bool,
+        ) -> Result<Self> {
             let (client_end, daemon_end) = tokio::io::duplex(1 << 20);
             let (daemon_read, daemon_write) = tokio::io::split(daemon_end);
             let hello = Hello {
@@ -702,7 +710,10 @@ mod tail {
                         &Arc::new(Clients::default()),
                         &serve::Inbound::app(),
                         events,
-                        Feed::<fn(&str) -> bool>::Tail { turns: false },
+                        Feed::<fn(&str) -> bool>::Tail {
+                            turns: false,
+                            skip_fork_items,
+                        },
                         || {},
                     )
                     .await
@@ -1570,6 +1581,451 @@ mod tail {
         live.event(&item("complete"));
         assert!(!live.dirty());
         assert!(live.next_line().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fork_completion_notifies_current_tail_clients_with_stale_and_keeps_legacy_stream()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (core, broadcast) = core(root.path())?;
+        let source = {
+            let mut store = core.state.store.lock();
+            store.create(
+                THREAD,
+                "Source",
+                crate::model::Workspace {
+                    cwd: root.path().to_str().unwrap().into(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            for n in 0..10 {
+                let id = format!("msg-{n}");
+                store.event(&json!({
+                    "kind": "modelItem",
+                    "threadId": THREAD,
+                    "item": {"type": "message", "id": id, "role": "user", "content": [{"type": "input_text", "text": id}]}
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": THREAD,
+                    "item": {"id": id, "threadId": THREAD, "kind": "user", "text": id, "state": "complete"}
+                }))?;
+            }
+            THREAD.to_owned()
+        };
+        let boot = tail::rows(&core).await?;
+        let after = Seq(boot["through"].as_i64().context("bootstrap through")?);
+        let generation = boot["generation"]
+            .as_str()
+            .context("generation")?
+            .to_owned();
+
+        let mut current = App::connect_with(&core, &broadcast, true).await?;
+        let mut legacy = App::connect_with(&core, &broadcast, false).await?;
+        current.tail(after, &generation).await?;
+        legacy.tail(after, &generation).await?;
+
+        let fork = crate::fork::execute(&core, source, None).await?;
+        let _ = crate::action::await_setup(&core, &fork.id).await?;
+
+        // Current client receives `river-pilot-transcript-stale`, never copied item rows or Rebase.
+        loop {
+            match current.next().await? {
+                DataMsg::Batch(batch) => {
+                    assert!(
+                        !batch.entries.iter().any(|entry| {
+                            entry.tbl == "items" && entry.thread.as_deref() == Some(&fork.id)
+                        }),
+                        "current tail client must not receive copied fork items"
+                    );
+                }
+                DataMsg::Event { name, payload } if name == crate::peers::TRANSCRIPT_STALE => {
+                    let value: Value = serde_json::from_str(payload.get())?;
+                    assert_eq!(value["threads"], json!([fork.id]));
+                    break;
+                }
+                DataMsg::Rebase => panic!("current tail client must not rebase on fork completion"),
+                _ => {}
+            }
+        }
+
+        // Legacy tail client (without `FORK_COPY_FILTER`) stays on the
+        // unfiltered `log` item stream so it recovers identically across live,
+        // reconnect, and daemon-rollback paths.
+        let mut legacy_items = 0usize;
+        while legacy_items < 10 {
+            match legacy.next().await? {
+                DataMsg::Batch(batch) => {
+                    legacy_items += batch
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            entry.tbl == "items" && entry.thread.as_deref() == Some(&fork.id)
+                        })
+                        .count();
+                }
+                DataMsg::Event { name, .. } if name == crate::peers::TRANSCRIPT_STALE => {
+                    panic!("legacy tail client ignores transcript-stale");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(legacy_items, 10);
+
+        current.close();
+        legacy.close();
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    /// Regression: an older desktop without `FORK_COPY_FILTER` (even one that
+    /// already advertised `TRANSCRIPT_STALE_REBUILD`) must never have its
+    /// cursor advanced past unfiltered copied fork items while copying: an
+    /// unrelated thread update committed mid-copy advances its cursor only
+    /// alongside the copied items already written, so disconnecting before
+    /// completion and reconnecting through a rollback reader (`skip_fork_items:
+    /// false`, which ignores `fork_copy_log`) delivers every remaining copied
+    /// item with zero gap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_tail_client_recovers_all_fork_items_when_reconnecting_after_missed_completion()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (core, broadcast) = core(root.path())?;
+        let source = {
+            let mut store = core.state.store.lock();
+            store.create(
+                THREAD,
+                "Source",
+                crate::model::Workspace {
+                    cwd: root.path().to_str().unwrap().into(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            for n in 0..10 {
+                let id = format!("msg-{n}");
+                store.event(&json!({
+                    "kind": "modelItem",
+                    "threadId": THREAD,
+                    "item": {"type": "message", "id": id, "role": "user", "content": [{"type": "input_text", "text": id}]}
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": THREAD,
+                    "item": {"id": id, "threadId": THREAD, "kind": "user", "text": id, "state": "complete"}
+                }))?;
+            }
+            THREAD.to_owned()
+        };
+
+        // Place the fork (copying) so the older client observes it mid-copy.
+        let prepared = {
+            let mut store = core.state.store.lock();
+            let mut prepared = store.prepare_fork(&source, None)?;
+            let (a, g) = crate::team_sharing::tool::test_gate();
+            store.place_fork(&mut prepared, (&a, &g))?;
+            prepared
+        };
+        let fork_id = prepared.thread.id.clone();
+        let boot = tail::rows(&core).await?;
+        let start_cursor = Seq(boot["through"].as_i64().context("bootstrap through")?);
+        let generation = boot["generation"]
+            .as_str()
+            .context("generation")?
+            .to_owned();
+
+        // Older client without `FORK_COPY_FILTER` connects during copying.
+        // While copying is in progress, items are copied and an unrelated
+        // thread update commits, advancing the client's saved cursor before it
+        // disconnects ahead of fork completion.
+        let mut legacy = App::connect_with(&core, &broadcast, false).await?;
+        legacy.tail(start_cursor, &generation).await?;
+        {
+            let mut store = core.state.store.lock();
+            store.fill_fork(&prepared)?;
+            store.patch(json!({"id": THREAD, "title": "Unrelated mid-copy update"}))?;
+        }
+        let mut seen = Vec::new();
+        let saved_cursor = loop {
+            let batch = legacy.batch().await?;
+            let mut saw_unrelated = false;
+            for entry in batch.entries {
+                if entry.tbl == "items" && entry.thread.as_deref() == Some(&fork_id) {
+                    seen.push(entry.key);
+                } else if entry.tbl == "threads"
+                    && entry.key == THREAD
+                    && entry
+                        .row
+                        .as_ref()
+                        .is_some_and(|raw| raw.get().contains("Unrelated mid-copy update"))
+                {
+                    saw_unrelated = true;
+                }
+            }
+            if saw_unrelated {
+                break batch.through;
+            }
+        };
+        // Because `skip_fork_items` is false for clients without `FORK_COPY_FILTER`,
+        // advancing the cursor past the mid-copy commit delivered every copied item.
+        assert_eq!(seen.len(), 10);
+        legacy.close();
+
+        // Fork completes AND receives a live message while disconnected.
+        {
+            let mut store = core.state.store.lock();
+            let ready = store.set_setup(&fork_id, None)?;
+            drop(store);
+            crate::fork::announce(&core, &ready)?;
+        }
+        {
+            let mut store = core.state.store.lock();
+            store.event(&json!({
+                "kind": "item",
+                "threadId": fork_id,
+                "item": {"id": "live-after", "threadId": fork_id, "kind": "user", "text": "live", "state": "complete"}
+            }))?;
+        }
+
+        // Reconnect at `saved_cursor` through the unfiltered rollback reader:
+        // zero copied items were skipped, and the post-fork live item arrives.
+        let mut resumed = App::connect_with(&core, &broadcast, false).await?;
+        resumed.tail(saved_cursor, &generation).await?;
+        while seen.len() < 11 {
+            if let DataMsg::Batch(batch) = resumed.next().await? {
+                for entry in batch.entries {
+                    if entry.tbl == "items" && entry.thread.as_deref() == Some(&fork_id) {
+                        seen.push(entry.key);
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 11);
+
+        resumed.close();
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    /// Regression: after `tail::feed` skips an all-filtered batch of copied
+    /// fork items, it must immediately resume the loop and re-arm the commit
+    /// wakeup so a subsequent database-only commit with no broadcast reaches
+    /// the client without stalling.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skipped_fork_item_batch_wakes_on_subsequent_db_only_commit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (core, broadcast) = core(root.path())?;
+        let source = {
+            let mut store = core.state.store.lock();
+            store.create(
+                THREAD,
+                "Source",
+                crate::model::Workspace {
+                    cwd: root.path().to_str().unwrap().into(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            for n in 0..5 {
+                let id = format!("msg-{n}");
+                store.event(&json!({
+                    "kind": "modelItem",
+                    "threadId": THREAD,
+                    "item": {"type": "message", "id": id, "role": "user", "content": [{"type": "input_text", "text": id}]}
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": THREAD,
+                    "item": {"id": id, "threadId": THREAD, "kind": "user", "text": id, "state": "complete"}
+                }))?;
+            }
+            THREAD.to_owned()
+        };
+
+        let prepared = {
+            let mut store = core.state.store.lock();
+            let mut prepared = store.prepare_fork(&source, None)?;
+            let (a, g) = crate::team_sharing::tool::test_gate();
+            store.place_fork(&mut prepared, (&a, &g))?;
+            prepared
+        };
+        let fork_id = prepared.thread.id.clone();
+
+        let boot = tail::rows(&core).await?;
+        let after = Seq(boot["through"].as_i64().context("bootstrap through")?);
+        let generation = boot["generation"]
+            .as_str()
+            .context("generation")?
+            .to_owned();
+
+        let mut app = App::connect_with(&core, &broadcast, true).await?;
+        app.tail(after, &generation).await?;
+
+        // Copy only the fork's items (still `setup = Copying history`): every
+        // entry in this batch is filtered out, leaving `next.entries` empty.
+        core.state.store.lock().fill_fork(&prepared)?;
+        // Let the tail task process the empty skipped batch and settle into `select!`.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Perform a pure database-only update with NO broadcast event.
+        core.state
+            .store
+            .lock()
+            .patch(json!({"id": THREAD, "title": "Renamed without broadcast"}))?;
+
+        let batch = app.batch().await?;
+        assert!(
+            batch.entries.iter().any(|entry| {
+                entry.tbl == "threads"
+                    && entry.key == THREAD
+                    && entry
+                        .row
+                        .as_ref()
+                        .is_some_and(|raw| raw.get().contains("Renamed without broadcast"))
+            }),
+            "db-only commit after skipped fork-item batch must wake the tail immediately: {batch:?}"
+        );
+        assert!(
+            !batch
+                .entries
+                .iter()
+                .any(|entry| entry.tbl == "items" && entry.thread.as_deref() == Some(&fork_id)),
+            "copied fork items must stay filtered"
+        );
+
+        app.close();
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    /// Regression: a client advertising `FORK_COPY_FILTER` that disconnects
+    /// before completion (missing any broadcast) and reconnects with its saved
+    /// cursor must receive `river-pilot-transcript-stale` strictly BEFORE the
+    /// batch advancing its cursor, and reconnecting after disconnecting between
+    /// those two frames still delivers `river-pilot-transcript-stale` first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_capable_tail_client_receives_transcript_stale_when_reconnecting_after_missed_completion()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (core, broadcast) = core(root.path())?;
+        let source = {
+            let mut store = core.state.store.lock();
+            store.create(
+                THREAD,
+                "Source",
+                crate::model::Workspace {
+                    cwd: root.path().to_str().unwrap().into(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            for n in 0..10 {
+                let id = format!("msg-{n}");
+                store.event(&json!({
+                    "kind": "modelItem",
+                    "threadId": THREAD,
+                    "item": {"type": "message", "id": id, "role": "user", "content": [{"type": "input_text", "text": id}]}
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": THREAD,
+                    "item": {"id": id, "threadId": THREAD, "kind": "user", "text": id, "state": "complete"}
+                }))?;
+            }
+            THREAD.to_owned()
+        };
+
+        let prepared = {
+            let mut store = core.state.store.lock();
+            let mut prepared = store.prepare_fork(&source, None)?;
+            let (a, g) = crate::team_sharing::tool::test_gate();
+            store.place_fork(&mut prepared, (&a, &g))?;
+            prepared
+        };
+        let fork_id = prepared.thread.id.clone();
+
+        // Client saves its mid-copy cursor, then disconnects before completion.
+        let boot = tail::rows(&core).await?;
+        let saved_cursor = Seq(boot["through"].as_i64().context("bootstrap through")?);
+        let generation = boot["generation"]
+            .as_str()
+            .context("generation")?
+            .to_owned();
+
+        // Fork completes and receives a live message while no client is connected.
+        {
+            let mut store = core.state.store.lock();
+            store.fill_fork(&prepared)?;
+            let _ = store.set_setup(&fork_id, None)?;
+            store.event(&json!({
+                "kind": "item",
+                "threadId": fork_id,
+                "item": {"id": "live-after", "threadId": fork_id, "kind": "user", "text": "live", "state": "complete"}
+            }))?;
+        }
+
+        // Reconnect with `transcript_stale = true` at the saved mid-copy cursor:
+        // `river-pilot-transcript-stale` must arrive strictly BEFORE the batch
+        // that advances the client's persisted resume cursor past completion.
+        let mut first = App::connect_with(&core, &broadcast, true).await?;
+        first.tail(saved_cursor, &generation).await?;
+        match first.next().await? {
+            DataMsg::Event { name, payload } if name == crate::peers::TRANSCRIPT_STALE => {
+                let value: Value = serde_json::from_str(payload.get())?;
+                assert_eq!(value["threads"], json!([fork_id]));
+            }
+            other => panic!(
+                "transcript-stale must arrive before any batch advancing the cursor, got {other:?}"
+            ),
+        }
+        // Disconnect between `transcript-stale` and the batch: because the
+        // batch did not advance the saved cursor yet, a second reconnect from
+        // `saved_cursor` still delivers `transcript-stale` first, then the batch.
+        first.close();
+
+        let mut reconnected = App::connect_with(&core, &broadcast, true).await?;
+        reconnected.tail(saved_cursor, &generation).await?;
+        match reconnected.next().await? {
+            DataMsg::Event { name, payload } if name == crate::peers::TRANSCRIPT_STALE => {
+                let value: Value = serde_json::from_str(payload.get())?;
+                assert_eq!(value["threads"], json!([fork_id]));
+            }
+            other => panic!("expected transcript-stale first on retry, got {other:?}"),
+        }
+        let batch = reconnected.batch().await?;
+        let mut saw_live = false;
+        for entry in &batch.entries {
+            if entry.tbl == "items" && entry.thread.as_deref() == Some(&fork_id) {
+                assert!(
+                    entry.key.contains("live-after"),
+                    "copied fork items must stay filtered on reconnect: {}",
+                    entry.key
+                );
+                saw_live = true;
+            }
+        }
+        assert!(saw_live, "live post-fork item still delivered in batch");
+
+        reconnected.close();
+        core.state.agent.shutdown();
+        Ok(())
     }
 }
 

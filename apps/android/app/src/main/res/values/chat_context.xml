@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_open_plan">Open plan</string>
+    <plurals name="chat_plan_progress">
+        <item quantity="one">Plan: %1$s, %2$d of %3$d step done</item>
+        <item quantity="other">Plan: %1$s, %2$d of %3$d steps done</item>
+    </plurals>
+    <string name="chat_show_work">Show work here</string>
+    <string name="chat_collapse_work">Collapse work</string>
+    <string name="chat_more_steps">Show all steps</string>
+    <string name="chat_work_preview">Preview · Open work details for more</string>
+</resources>

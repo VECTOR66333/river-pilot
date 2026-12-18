@@ -4,7 +4,7 @@
 )]
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -23,7 +23,15 @@ use crate::{
     delegation::{Caller, RequestState},
     journal::JournalActor,
     model::{Item, Placement, SetupState, Status, Thread, TurnFailure, Workspace},
+    team_sharing::{WarpGate, WarpWriteTarget as WTarget, authorize_warp_write},
 };
+
+type MovePrep = (
+    Thread,
+    Vec<Thread>,
+    HashMap<String, String>,
+    HashSet<String>,
+);
 
 pub const SCRATCHPAD_MAX_BYTES: usize = 16 * 1024;
 /// Sidecar recording the OS boot identity and whether the store shut down
@@ -66,6 +74,8 @@ pub struct Store {
     /// The connection to the database, holding the store's lock when this
     /// process holds one (`connect`).
     pub(crate) conn: StoreConnection,
+    /// Unresolved profile directory from `Store::open` (never canonicalized via SQLite).
+    pub(crate) root: PathBuf,
     /// Where each thread's knowledge is mirrored as plain files
     /// (`<archive>/<thread>/`): the manifest, the transcript, the model's
     /// working history, and the readable Markdown, rewritten when the thread
@@ -118,6 +128,38 @@ pub struct Store {
     /// Process-unique ID for this `Store` instance, used to scope deferred
     /// `FLAGGED_THREADS` cache clears to the exact store that deferred them.
     pub(crate) store_id: u64,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+use crate::records::Import;
+#[cfg(any(test, feature = "test-support"))]
+impl Store {
+    fn tg<T>(&mut self, f: impl FnOnce(&mut Self, WarpGate<'_>) -> T) -> T {
+        let (a, g) = crate::team_sharing::tool::test_gate();
+        f(self, (&a, &g))
+    }
+    pub fn assign_warp(&mut self, id: &str, w: Option<&str>) -> Result<Vec<Thread>> {
+        self.tg(|s, g| s.set_thread_warp(id, w, None, g))
+    }
+    pub fn reorder(&mut self, id: &str, pos: usize, w: Option<&str>) -> Result<Vec<Thread>> {
+        self.tg(|s, g| s.set_thread_warp(id, w, Some(pos), g))
+    }
+    pub fn create_in(
+        &mut self,
+        id: &str,
+        t: &str,
+        w: Workspace,
+        x: Option<&str>,
+    ) -> Result<Thread> {
+        let f = BTreeSet::new();
+        self.tg(|s, g| s.create_with_flags_and_warp(id, t, w, x.map(|x| (x, g)), f))
+    }
+    pub fn delegate_plan(&mut self, id: &str, i: crate::plans::DelegatePlan) -> Result<Value> {
+        self.tg(|s, g| s.delegate_plan_authorized(id, i, g))
+    }
+    pub fn import_thread(&mut self, a: &Value, h: &str, n: &str) -> Result<(Import, Thread)> {
+        self.tg(|s, g| s.import_thread_authorized(a, h, n, g))
+    }
 }
 
 impl Drop for Store {
@@ -1450,6 +1492,7 @@ impl Store {
         let mut store = Self {
             threads,
             conn,
+            root: root.to_path_buf(),
             archive: root.join("archive"),
             archived: std::collections::HashMap::new(),
             archived_at: std::collections::HashMap::new(),
@@ -1878,7 +1921,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=7 => return Ok(()),
+            2..=8 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -2047,6 +2090,7 @@ impl Store {
         Ok(Self {
             threads: ThreadCache::watch(&mut conn)?,
             conn,
+            root: self.root.clone(),
             archive: self.archive.clone(),
             archived: HashMap::new(),
             archived_at: HashMap::new(),
@@ -3567,38 +3611,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn data_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn create(&mut self, id: &str, title: &str, workspace: Workspace) -> Result<Thread> {
-        self.create_in(id, title, workspace, None)
+        self.create_marked(id, title, workspace, None, Default::default(), None)
     }
 
-    /// Creates a thread, in `warp` after its last active thread when given,
-    /// else after every thread. The thread, its warp and its position commit
-    /// together, so no reader sees it outside its warp.
-    pub fn create_in(
+    pub(crate) fn create_with_flags_and_warp(
         &mut self,
         id: &str,
         title: &str,
-        workspace: Workspace,
-        warp: Option<&str>,
+        ws: Workspace,
+        warp: Option<(&str, WarpGate<'_>)>,
+        flags: BTreeSet<String>,
     ) -> Result<Thread> {
-        self.create_in_with_flags(
-            id,
-            title,
-            workspace,
-            warp,
-            std::collections::BTreeSet::new(),
-        )
-    }
-
-    pub fn create_in_with_flags(
-        &mut self,
-        id: &str,
-        title: &str,
-        workspace: Workspace,
-        warp: Option<&str>,
-        flags: std::collections::BTreeSet<String>,
-    ) -> Result<Thread> {
-        self.create_marked(id, title, workspace, warp, flags, None)
+        self.create_marked(id, title, ws, warp, flags, None)
     }
 
     /// Creates the thread an import of the session at `path` fills, with its
@@ -3646,58 +3675,47 @@ impl Store {
         )
     }
 
-    /// `create_in`, with one more journal entry written in its transaction.
     fn create_marked(
         &mut self,
         id: &str,
         title: &str,
         mut workspace: Workspace,
-        warp: Option<&str>,
+        warp: Option<(&str, WarpGate<'_>)>,
         flags: std::collections::BTreeSet<String>,
         marker: Option<(&str, &str, Value)>,
     ) -> Result<Thread> {
         crate::worktree_cleanup::admit(&workspace.cwd)?;
-        let mut thread = self.new_thread(id, title, &workspace)?;
-        thread.flags = flags;
-        if let Some(warp) = warp {
-            self.warp(warp)?;
-            thread.warp = Some(warp.to_owned());
-        }
-        if workspace.observed_at.is_empty() {
-            workspace.observed_at = self.now()?;
-        }
-        let tx = self.conn.write_transaction()?;
-        if let Some(warp) = warp {
-            thread.position = tx.query_row(
-                "SELECT coalesce((SELECT max(json_extract(body,'$.position')) FROM threads WHERE json_extract(body,'$.placement')='active' AND json_extract(body,'$.warp')=?1)+1,?2)",
-                params![warp, thread.position],
-                |row| row.get(0),
-            )?;
-            tx.execute(
-                "UPDATE threads SET body=json_set(body,'$.position',json_extract(body,'$.position')+1) WHERE json_extract(body,'$.placement')='active' AND json_extract(body,'$.position')>=?1",
-                [thread.position],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO threads VALUES(?1,?2)",
-            params![id, serde_json::to_string(&thread)?],
-        )?;
-        sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
-        tx.execute(
-            "INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)",
-            params![id, serde_json::to_string(&workspace)?],
-        )?;
-        tx.execute(
-            "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'created',?2,?3)",
-            params![id, title, serde_json::to_string(&workspace)?],
-        )?;
-        if let Some((kind, text, data)) = marker {
-            tx.execute(
-                "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,?2,?3,?4)",
-                params![id, kind, text, data.to_string()],
-            )?;
-        }
-        tx.commit()?;
+        let thread = self.atomically("create_thread", |store| {
+            let mut thread = store.new_thread(id, title, &workspace)?;
+            thread.flags = flags;
+            if workspace.observed_at.is_empty() {
+                workspace.observed_at = store.now()?;
+            }
+            if let Some((w, g)) = warp {
+                let wid = store.warp(w)?.id;
+                authorize_warp_write(store, g, WTarget::Create(&thread.flags), Some(&wid))?;
+                thread.warp = Some(wid.clone());
+                thread.position = store.conn.query_row(
+                    "SELECT coalesce((SELECT max(json_extract(body,'$.position')) FROM threads WHERE json_extract(body,'$.placement')='active' AND json_extract(body,'$.warp')=?1)+1,?2)",
+                    params![&wid, thread.position],
+                    |row| row.get(0),
+                )?;
+                store.conn.execute(
+                    "UPDATE threads SET body=json_set(body,'$.position',json_extract(body,'$.position')+1) WHERE json_extract(body,'$.placement')='active' AND json_extract(body,'$.position')>=?1",
+                    [thread.position],
+                )?;
+            }
+            let c = &store.conn;
+            c.execute("INSERT INTO threads VALUES(?1,?2)", params![id, serde_json::to_string(&thread)?])?;
+            sync_flag_schema_version_for_change(c, false, !thread.flags.is_empty())?;
+            let ws_json = serde_json::to_string(&workspace)?;
+            c.execute("INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)", params![id, &ws_json])?;
+            c.execute("INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'created',?2,?3)", params![id, title, &ws_json])?;
+            if let Some((kind, text, data)) = marker {
+                c.execute("INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,?2,?3,?4)", params![id, kind, text, data.to_string()])?;
+            }
+            Ok(thread)
+        })?;
         record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(thread)
     }
@@ -4567,87 +4585,108 @@ impl Store {
             .map_or(0, |last| last.saturating_add(1)))
     }
 
-    /// Moves a thread to `position` among the other threads of its placement
-    /// and into `warp` (or out of any warp). The order is this hub's own. A
-    /// replica's warp is its owner's to check, and its warp row may arrive
-    /// after the move. Returns the moved thread and every row the move
-    /// changed.
-    pub fn reorder(
-        &mut self,
-        id: &str,
-        position: usize,
-        warp: Option<&str>,
-    ) -> Result<Vec<Thread>> {
-        let thread = self.thread(id)?;
-        if thread.deleted {
-            bail!("Thread {id} was deleted; it cannot be moved");
-        }
-        // A shared daemon's warp holds only that host's threads, and its
-        // threads join no other warp.
-        if let Some(warp) = warp {
-            if self.owns(&thread) {
-                if self.warp(warp)?.shared_host.is_some() {
-                    bail!("Cannot assign a personal thread to a warp owned by a shared host");
-                }
-            } else if let Ok(target) = self.warp(warp) {
-                match target.shared_host.as_deref() {
-                    Some(owner) if owner != thread.host => {
-                        bail!("Cannot assign a thread to a warp owned by a different shared host")
-                    }
-                    None if self.remembered_shared(&thread.host)? => {
-                        bail!("Cannot assign a thread on a shared host to a personal warp")
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if thread.parent.is_some() {
-            bail!("Make this delegated thread independent before moving it");
-        }
-        let mut all = self.threads()?;
-        let before: HashMap<String, String> = all
+    fn moveable(&self, id: &str) -> Result<MovePrep> {
+        let t = self.thread(id)?;
+        anyhow::ensure!(!t.deleted, "Thread {id} was deleted; it cannot be moved");
+        let msg = "Make this delegated thread independent before moving it";
+        anyhow::ensure!(t.parent.is_none(), "{msg}");
+        let all = self.threads()?;
+        let before = all
             .iter()
-            .map(|thread| Ok((thread.id.clone(), serde_json::to_string(thread)?)))
+            .map(|r| Ok((r.id.clone(), serde_json::to_string(r)?)))
             .collect::<Result<_>>()?;
-        let family = self.family(id)?;
-        for member in &mut all {
-            if family.contains(&member.id) {
-                member.warp = warp.map(str::to_owned);
-            }
-        }
-        // Deleted threads hold no place: `position` counts among the threads
-        // the sidebar shows, and their rows are left as they are.
-        let mut list: Vec<_> = all
-            .iter()
-            .filter(|t| t.placement == thread.placement && !t.deleted && !family.contains(&t.id))
-            .cloned()
-            .collect();
-        let moved = all
-            .iter()
-            .filter(|t| t.placement != thread.placement && family.contains(&t.id))
-            .cloned()
-            .collect();
+        Ok((t, all, before, self.family(id)?))
+    }
+
+    fn splice_order(
+        &mut self,
+        (t, all, before, fam): MovePrep,
+        pos: Option<usize>,
+        w: Option<&str>,
+        moved: Vec<Thread>,
+        vac: Option<&str>,
+    ) -> Result<Vec<Thread>> {
+        let pl = t.placement;
+        let keep = |r: &&Thread| r.placement == pl && !r.deleted && !fam.contains(&r.id);
+        let mut list: Vec<_> = all.iter().filter(keep).cloned().collect();
+        let p = pos.unwrap_or_else(|| {
+            w.and_then(|w| list.iter().rposition(|r| r.warp.as_deref() == Some(w)))
+                .map_or_else(
+                    || list.iter().filter(|r| r.position < t.position).count(),
+                    |l| l + 1,
+                )
+        });
         let members = all
             .into_iter()
-            .filter(|t| t.placement == thread.placement && family.contains(&t.id));
-        list.splice(position.min(list.len())..position.min(list.len()), members);
-        let vacated_warp = thread
-            .warp
-            .as_deref()
-            .filter(|source| Some(*source) != warp);
-        self.write_order(list, moved, vacated_warp)?;
-        if warp.is_some() && thread.warp.as_deref() != warp {
-            self.watch_outbox
-                .push((id.to_owned(), crate::delegation::Settled::Joined));
-        }
-        let mut changed = Vec::new();
-        for thread in self.threads()? {
-            let body = serde_json::to_string(&thread)?;
-            if thread.id == id || before.get(&thread.id) != Some(&body) {
-                changed.push(thread);
+            .filter(|r| r.placement == pl && fam.contains(&r.id));
+        let idx = p.min(list.len());
+        list.splice(idx..idx, members);
+        self.write_order(list, moved, vac)?;
+        let mut out = Vec::new();
+        for r in self.threads()? {
+            if r.id == t.id || before.get(&r.id) != Some(&serde_json::to_string(&r)?) {
+                out.push(r);
             }
         }
-        Ok(changed)
+        Ok(out)
+    }
+
+    /// Position-only sidebar reorder: physically cannot write `.warp`.
+    pub fn reorder_positions(&mut self, id: &str, pos: usize) -> Result<Vec<Thread>> {
+        let prep = self.moveable(id)?;
+        self.splice_order(prep, Some(pos), None, Vec::new(), None)
+    }
+
+    /// Store-level warp-membership choke point, always authorized under `ShareMutationGuard`.
+    pub(crate) fn set_thread_warp(
+        &mut self,
+        id: &str,
+        warp: Option<&str>,
+        pos: Option<usize>,
+        gate: WarpGate<'_>,
+    ) -> Result<Vec<Thread>> {
+        self.atomically("set_thread_warp", |st| {
+            let (t, mut all, before, fam) = st.moveable(id)?;
+            let wid = match warp {
+                Some(w) if st.owns(&t) => {
+                    let tgt = st.warp(w)?;
+                    let m = "Cannot assign a personal thread to a warp owned by a shared host";
+                    anyhow::ensure!(tgt.shared_host.is_none(), "{m}");
+                    Some(tgt.id)
+                }
+                Some(w) => Some(match st.resolve_warp(w) {
+                    Ok(tgt) => {
+                        let o = tgt.shared_host.as_deref();
+                        let m1 =
+                            "Cannot assign a thread to a warp owned by a different shared host";
+                        let m2 = "Cannot assign a thread on a shared host to a personal warp";
+                        anyhow::ensure!(!o.is_some_and(|o| o != t.host), "{m1}");
+                        anyhow::ensure!(!(o.is_none() && st.remembered_shared(&t.host)?), "{m2}");
+                        tgt.id
+                    }
+                    Err(_) => w.to_owned(),
+                }),
+                None => None,
+            };
+            let wid = wid.as_deref();
+            authorize_warp_write(st, gate, WTarget::Move(id), wid)?;
+            #[cfg(test)]
+            crate::team_sharing::rpcs::test_hook("after_authorize_warp_write", id);
+            for m in all.iter_mut().filter(|m| fam.contains(&m.id)) {
+                m.warp = wid.map(str::to_owned);
+            }
+            let pl = t.placement;
+            let f = |r: &&Thread| r.placement != pl && fam.contains(&r.id);
+            let moved: Vec<_> = all.iter().filter(f).cloned().collect();
+            let joined = wid.is_some_and(|w| t.warp.as_deref() != Some(w));
+            let vac = t.warp.clone().filter(|s| Some(s.as_str()) != wid);
+            let out = st.splice_order((t, all, before, fam), pos, wid, moved, vac.as_deref())?;
+            if joined {
+                st.watch_outbox
+                    .push((id.to_owned(), crate::delegation::Settled::Joined));
+            }
+            Ok(out)
+        })
     }
 
     pub fn bind(&mut self, id: &str, workspace: Workspace) -> Result<Thread> {
@@ -5505,12 +5544,22 @@ impl Store {
     pub fn set_setup(&mut self, id: &str, setup: Option<crate::model::Setup>) -> Result<Thread> {
         self.writable(id)?;
         let mut thread = self.thread(id)?;
+        let finished_fork_copy = crate::fork::copying(&thread) && setup.is_none();
         thread.setup = setup;
         thread.worktree_removed = None;
-        self.conn.execute(
-            "UPDATE threads SET body=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&thread)?],
-        )?;
+        let body = serde_json::to_string(&thread)?;
+        atomically_conn(&self.conn, "set_setup", |conn| {
+            conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
+            if finished_fork_copy {
+                // Close the fork's copied-item filter window right after its
+                // `setup: null` thread update so every later live item streams.
+                conn.execute(
+                    "UPDATE fork_copy_log SET through=(SELECT coalesce(max(seq),0) FROM log) WHERE thread_id=?1",
+                    [id],
+                )?;
+            }
+            Ok(())
+        })?;
         Ok(thread)
     }
 

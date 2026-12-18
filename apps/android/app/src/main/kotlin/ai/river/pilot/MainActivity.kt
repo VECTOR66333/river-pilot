@@ -36,6 +36,8 @@ class MainActivity : ComponentActivity() {
         } else {
             savedInstanceState.getBundle("navigation")?.let(model::restoreNavigation)
         }
+        // A new tap can also restore a task. Consumed tickets never navigate twice.
+        model.alerts.open(intent)
         setContent {
             val dark = when (model.appearance) {
                 Appearance.System -> isSystemInDarkTheme()
@@ -67,7 +69,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        model.alerts.open(intent)
         pairingLink(intent)?.let(model::offer)
+    }
+
+    // A slow computer must not redirect the user after they start doing something else.
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        model.alerts.cancelOpening()
+    }
+
+    override fun onStop() {
+        model.alerts.cancelOpening()
+        super.onStop()
     }
 
     /** A `river-pilot://pair?…` link another app (a QR scanner, a browser) opened River Pilot with. */

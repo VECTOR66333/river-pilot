@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -201,5 +202,188 @@ describe('Markdown images', () => {
     expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  it('wraps multiple standalone images in one paragraph into a side-by-side gallery', () => {
+    const cases = [
+      '![iOS](ios.png) ![Android](android.png)',
+      '![iOS](ios.png)\n![Android](android.png)',
+      '![iOS](ios.png)  \n![Android](android.png)',
+      '![iOS](ios.png)\n![Android](android.png)\n![Web](web.png)',
+      '[![iOS](ios.png)](https://example.com/ios) [![Android](android.png)](https://example.com/android)',
+    ];
+    for (const breaks of [false, true]) {
+      for (const markdown of cases) {
+        const container = document.createElement('div');
+        container.innerHTML = renderToStaticMarkup(<Markdown text={markdown} breaks={breaks} />);
+        const galleries = container.querySelectorAll('.markdown-image-gallery');
+        expect(galleries, `${markdown} (breaks=${breaks})`).toHaveLength(1);
+        const expectedCount = markdown.includes('web.png') ? 3 : 2;
+        expect(galleries[0].querySelectorAll(':scope > .image-preview')).toHaveLength(
+          expectedCount,
+        );
+        // Separating whitespace and <br> elements are stripped so only image previews are flex items.
+        expect(galleries[0].querySelector('br')).toBeNull();
+        expect(galleries[0].children).toHaveLength(expectedCount);
+      }
+    }
+  });
+
+  it('groups consecutive image-only paragraphs in Markdown, DocumentMarkdown trees, and streaming', () => {
+    const cases = [
+      {
+        name: 'two paragraphs separated by blank line',
+        markdown: '![iOS](ios.png)\n\n![Android](android.png)',
+        count: 2,
+      },
+      {
+        name: 'three paragraphs including a multi-image paragraph',
+        markdown: '![iOS](ios.png)\n\n![Android](android.png) ![Web](web.png)\n\n![macOS](mac.png)',
+        count: 4,
+      },
+      {
+        name: 'reference-style images across consecutive paragraphs',
+        markdown: '![iOS][ios]\n\n![Android][android]\n\n[ios]: ios.png\n[android]: android.png',
+        count: 2,
+      },
+      {
+        name: 'consecutive image paragraphs inside a blockquote',
+        markdown: '> ![iOS](ios.png)\n>\n> ![Android](android.png)',
+        count: 2,
+      },
+      {
+        name: 'consecutive image paragraphs inside a list item',
+        markdown: '- Screenshots:\n\n  ![iOS](ios.png)\n\n  ![Android](android.png)',
+        count: 2,
+      },
+      {
+        name: 'multiple images inside a tight list item',
+        markdown: '- ![iOS](ios.png) ![Android](android.png)',
+        count: 2,
+      },
+      {
+        name: 'multiple images inside a task list item',
+        markdown: '- [x] ![iOS](ios.png) ![Android](android.png)',
+        count: 2,
+      },
+    ];
+    for (const entry of cases) {
+      const staticEl = document.createElement('div');
+      staticEl.innerHTML = renderToStaticMarkup(<Markdown text={entry.markdown} />);
+      const treeEl = document.createElement('div');
+      treeEl.innerHTML = renderToStaticMarkup(
+        <Markdown text={entry.markdown} tree={parseMarkdownTree(entry.markdown)} />,
+      );
+      const streamEl = document.createElement('div');
+      streamEl.innerHTML = renderToStaticMarkup(<Markdown text={entry.markdown} streaming />);
+
+      for (const [label, el] of [
+        ['Markdown', staticEl],
+        ['DocumentMarkdown tree', treeEl],
+        ['StreamingMarkdown', streamEl],
+      ] as const) {
+        const galleries = el.querySelectorAll('.markdown-image-gallery');
+        expect(galleries, `${entry.name} (${label})`).toHaveLength(1);
+        expect(galleries[0].querySelectorAll(':scope > .image-preview')).toHaveLength(entry.count);
+      }
+    }
+  });
+
+  it('leaves single standalone images and prose-mixed paragraphs unchanged', () => {
+    const cases = [
+      '![Solo](solo.png)',
+      '[![Linked solo](solo.png)](https://example.com)',
+      'See ![iOS](ios.png) and ![Android](android.png) together.',
+      '![iOS](ios.png)\nCaption underneath.',
+      'Lead text\n![iOS](ios.png)\n![Android](android.png)',
+      '![Unresolved][missing1]\n\n![Unresolved][missing2]',
+    ];
+    for (const markdown of cases) {
+      const container = document.createElement('div');
+      container.innerHTML = renderToStaticMarkup(<Markdown text={markdown} />);
+      expect(container.querySelector('.markdown-image-gallery'), markdown).toBeNull();
+      expect(container.querySelector('p'), markdown).not.toBeNull();
+    }
+  });
+
+  it('keeps images separated when non-image blocks sit between them', () => {
+    const separators = [
+      '### Next platform',
+      'Some explanatory prose.',
+      '- A bullet item',
+      '```ts\nconst x = 1;\n```',
+      '---',
+    ];
+    for (const separator of separators) {
+      const markdown = `![iOS](ios.png)\n\n${separator}\n\n![Android](android.png)`;
+      const container = document.createElement('div');
+      container.innerHTML = renderToStaticMarkup(<Markdown text={markdown} />);
+      expect(container.querySelector('.markdown-image-gallery'), separator).toBeNull();
+      expect(container.querySelectorAll('.image-preview')).toHaveLength(2);
+    }
+  });
+
+  it('applies flex-wrap layout rules and preserves lightbox navigation across gallery images', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+      this.removeAttribute('open');
+    };
+    const style = document.createElement('style');
+    style.textContent = readFileSync(`${import.meta.dirname}/../src/style.css`, 'utf8');
+    document.head.append(style);
+
+    const readImage = vi.fn<FileAccess['readImage']>(async (path) => ({
+      path,
+      url: `data:image/png;base64,${btoa(path)}`,
+    }));
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () =>
+        root.render(
+          <Files.Provider value={{ local: true, readImage }}>
+            <div data-image-gallery="">
+              <Markdown text={'![iOS](/tmp/ios.png)\n\n![Android](/tmp/android.png)'} host={null} />
+            </div>
+          </Files.Provider>,
+        ),
+      );
+      const gallery = container.querySelector<HTMLElement>('.markdown-image-gallery')!;
+      expect(gallery).not.toBeNull();
+      const galleryStyle = getComputedStyle(gallery);
+      expect(galleryStyle.display).toBe('flex');
+      expect(galleryStyle.flexWrap).toBe('wrap');
+      expect(galleryStyle.alignItems).toBe('flex-start');
+
+      const previews = [...gallery.querySelectorAll<HTMLElement>(':scope > .image-preview')];
+      expect(previews).toHaveLength(2);
+      expect(getComputedStyle(previews[0]).maxWidth).toBe('100%');
+      expect(getComputedStyle(previews[0]).minWidth).toBe('0px');
+
+      // Clicking the first image opens the lightbox and ArrowRight steps to its side-by-side sibling.
+      await act(async () => previews[0].querySelector<HTMLElement>('.image-thumbnail')!.click());
+      const dialog = document.querySelector<HTMLDialogElement>('dialog.image-lightbox[open]')!;
+      expect(dialog).not.toBeNull();
+      expect(dialog.getAttribute('aria-label')).toBe('iOS');
+      await act(async () => {
+        dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      });
+      expect(dialog.getAttribute('aria-label')).toBe('Android');
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      style.remove();
+    }
   });
 });

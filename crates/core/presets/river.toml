@@ -36,6 +36,9 @@ preserveToolChoiceOnCompactionOwners = ["river"]
 # in-conversation developer updates as `user` messages to keep prefixes cached.
 inlineDeveloperAsUserOwners = ["river"]
 gateway = true
+# Where to get River Pilot's phone apps, linked from the window's phone button:
+# the downloads on River Pilot's page, for the iPhone, Android and computers.
+iosAppUrl = "https://www.river.ai/pilot#download"
 
 # What setup promotes beside signing in: free Kimi 3.1 Pro, within the offer's
 # usage limits. Setup shows it only while `url` reports the offer is active

@@ -8,6 +8,7 @@ import { remarkLocalTimes } from './localTimes';
 import { remarkPlanIds } from './planIds';
 import { remarkWebLinks } from './remarkWebLinks';
 import { remarkWindowsPaths } from './remarkWindowsPaths';
+import { remarkImageGallery } from './imageGallery';
 import { WINDOWS_DRIVE_PATH } from './fileReference';
 import { getUrlScheme } from './extensions';
 import remarkRehype from 'remark-rehype';
@@ -20,6 +21,7 @@ export const markdownPlugins: PluggableList = [
   remarkTaskInProgress,
   remarkNextTask,
   ...mathPlugins,
+  remarkImageGallery,
 ];
 
 export const parseMarkdownTree = createMarkdownParser([

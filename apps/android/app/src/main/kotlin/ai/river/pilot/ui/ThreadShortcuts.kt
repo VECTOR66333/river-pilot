@@ -1,0 +1,100 @@
+package ai.river.pilot.ui
+
+import ai.river.pilot.R
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+
+@Composable
+internal fun ChiefButton(unread: Boolean, onClick: () -> Unit) {
+    val label = stringResource(R.string.sidebar_chief)
+    val state = stringResource(R.string.sidebar_unread)
+    IconButton(
+        onClick,
+        Modifier.size(RiverPilotMetrics.touchTarget).testTag("chief-card").semantics {
+            contentDescription = label
+            if (unread) stateDescription = state
+        },
+    ) {
+        Box(
+            Modifier.size(34.dp).background(RiverPilotPalette.card, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_chief),
+                null,
+                Modifier.size(19.dp),
+                tint = RiverPilotPalette.ink,
+            )
+            if (unread)
+                Spacer(
+                    Modifier.align(Alignment.TopEnd)
+                        .size(9.dp)
+                        .background(RiverPilotPalette.unread, CircleShape)
+                )
+        }
+    }
+}
+
+@Composable
+internal fun RequestPill(count: Int, onClick: () -> Unit) {
+    val label = stringResource(R.string.inbox_title)
+    Surface(
+        onClick,
+        modifier =
+            Modifier.testTag("needs-inbox-open").semantics {
+                contentDescription = label
+                stateDescription = count.toString()
+            },
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        shadowElevation = 1.dp,
+    ) {
+        Row(
+            Modifier.heightIn(min = 36.dp).padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Spacer(Modifier.size(8.dp).background(RiverPilotPalette.needsYou, CircleShape))
+            Text(
+                pluralStringResource(R.plurals.sidebar_requests, count, count),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                Icons.Filled.KeyboardArrowUp,
+                null,
+                Modifier.size(16.dp),
+                tint = RiverPilotPalette.muted,
+            )
+        }
+    }
+}

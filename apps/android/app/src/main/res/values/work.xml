@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <plurals name="work_event_count">
+        <item quantity="one">%1$d event</item>
+        <item quantity="other">%1$d events</item>
+    </plurals>
+    <string name="work_active_time">Working %1$s</string>
+    <string name="work_finished_time">Worked for %1$s</string>
     <string name="work_title">Working</string>
     <string name="work_done">Worked</string>
     <string name="work_done_in">Worked %1$s</string>

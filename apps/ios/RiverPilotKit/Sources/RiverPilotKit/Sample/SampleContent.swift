@@ -1,35 +1,40 @@
 import Foundation
 
-/// What the sample computer holds: invented agents working on an invented
-/// training run. It names no real person, company, model or repository.
+/// What the sample computer holds: invented agents making an invented game,
+/// Rapids, in which you pilot a ship through rapids, and clearing a crash
+/// backlog. It is the website film's example too. It names no real person,
+/// company, model or repository.
 enum SampleContent {
-    static let spike = "5a000000-0000-4000-8000-000000000001"
-    static let restart = "5a000000-0000-4000-8000-000000000002"
-    static let warmup = "5a000000-0000-4000-8000-000000000003"
-    static let report = "5a000000-0000-4000-8000-000000000004"
-    static let loader = "5a000000-0000-4000-8000-000000000005"
-    static let notes = "5a000000-0000-4000-8000-000000000006"
+    static let rocks = "5a000000-0000-4000-8000-000000000001"
+    static let captain = "5a000000-0000-4000-8000-000000000002"
+    static let music = "5a000000-0000-4000-8000-000000000003"
+    static let uploads = "5a000000-0000-4000-8000-000000000004"
+    static let playtest = "5a000000-0000-4000-8000-000000000005"
+    static let artwork = "5a000000-0000-4000-8000-000000000006"
     static let chief = "5a000000-0000-4000-8000-000000000007"
 
-    static let restartQuestion = "restart-question"
-    static let reportApproval = "report-approval"
-    static let warmupTool = "warmup-3"
-    static let mergeNeed = "need-merge-128"
-    static let budgetNeed = "need-eval-budget"
+    static let hitsQuestion = "hits-question"
+    static let uploadsApproval = "uploads-approval"
+    static let musicTool = "music-3"
+    static let mergeNeed = "need-merge-12"
+    static let playersNeed = "need-players"
     /// example.com is reserved for examples: a tap reaches a page that says so.
-    static let mergeURL = "https://example.com/training/pull/128"
+    static let mergeURL = "https://example.com/rapids/pull/12"
 
-    static let retiredSweep = "5a000000-0000-4000-8000-0000000000c1"
-    static let retiredTokenizer = "5a000000-0000-4000-8000-0000000000c2"
-    static let retiredBaseline = "5a000000-0000-4000-8000-0000000000c3"
+    /// A picture of the game the sample's first message carries; the app shows it from its own assets.
+    static let gamePicture = Attachment(path: "~/code/rapids/screenshots/rock-6.png", name: "rock-6.png", mediaType: "image/png")
 
-    private static let run = "5a000000-0000-4000-8000-0000000000b1"
-    private static let evals = "5a000000-0000-4000-8000-0000000000b2"
+    static let retiredName = "5a000000-0000-4000-8000-0000000000c1"
+    static let retiredShipName = "5a000000-0000-4000-8000-0000000000c2"
+    static let retiredSideView = "5a000000-0000-4000-8000-0000000000c3"
+
+    private static let rapids = "5a000000-0000-4000-8000-0000000000b1"
+    private static let crashes = "5a000000-0000-4000-8000-0000000000b2"
 
     private static let staff = "5a000000-0000-4000-8000-0000000000b0"
 
     static let warps = [
-        Warp(id: staff, name: "Staff", color: 0), Warp(id: run, name: "Training run", color: 4), Warp(id: evals, name: "Evals", color: 2),
+        Warp(id: staff, name: "Staff", color: 0), Warp(id: rapids, name: "Rapids", color: 1), Warp(id: crashes, name: "Crash backlog", color: 4),
     ]
 
     static let models = ModelList(
@@ -41,19 +46,19 @@ enum SampleContent {
     static func threads(now: Date) -> [RiverPilotThread] {
         func thread(_ id: String, _ title: String, _ status: ThreadStatus, unread: Bool = false, warp: String?, minutesAgo: Int) -> RiverPilotThread {
             RiverPilotThread(
-                id: id, title: title, cwd: "~/code/training", model: models.defaultModel, effort: models.defaultEffort,
+                id: id, title: title, cwd: "~/code/rapids", model: models.defaultModel, effort: models.defaultEffort,
                 lastUsedAt: timestamp(now, minutesAgo: minutesAgo), status: status, unread: unread, warp: warp)
         }
         var chiefOfStaff = thread(chief, "Chief of Staff", .idle, warp: staff, minutesAgo: 9)
         chiefOfStaff.delegate = true
         var threads = [
             chiefOfStaff,
-            thread(restart, "Restart from the last good checkpoint", .waiting, unread: true, warp: run, minutesAgo: 4),
-            thread(spike, "Find what caused the loss spike", .idle, unread: true, warp: run, minutesAgo: 12),
-            thread(warmup, "Compare warmup schedules", .running, warp: run, minutesAgo: 1),
-            thread(report, "Publish the eval report", .waiting, unread: true, warp: evals, minutesAgo: 7),
-            thread(loader, "Speed up the data loader", .idle, warp: evals, minutesAgo: 38),
-            thread(notes, "Weekly run notes", .idle, warp: nil, minutesAgo: 175),
+            thread(captain, "Captain: Rapids", .waiting, unread: true, warp: rapids, minutesAgo: 4),
+            thread(rocks, "Ship and rocks", .idle, unread: true, warp: rapids, minutesAgo: 12),
+            thread(music, "Music", .running, warp: rapids, minutesAgo: 1),
+            thread(playtest, "Playtest", .idle, warp: rapids, minutesAgo: 38),
+            thread(uploads, "Uploads that time out", .waiting, unread: true, warp: crashes, minutesAgo: 7),
+            thread(artwork, "Artwork", .idle, warp: rapids, minutesAgo: 175),
         ]
         for index in threads.indices { threads[index].position = index }
         return threads
@@ -65,13 +70,13 @@ enum SampleContent {
         let day = 24 * 60
         func thread(_ id: String, _ title: String, warp: String?, daysAgo: Int) -> RiverPilotThread {
             RiverPilotThread(
-                id: id, title: title, cwd: "~/code/training", model: models.defaultModel, effort: models.defaultEffort,
+                id: id, title: title, cwd: "~/code/rapids", model: models.defaultModel, effort: models.defaultEffort,
                 placement: .retired, position: nil, lastUsedAt: timestamp(now, minutesAgo: daysAgo * day), warp: warp)
         }
         return [
-            thread(retiredSweep, "Sweep the learning rate", warp: run, daysAgo: 3),
-            thread(retiredTokenizer, "Retrain the tokenizer", warp: nil, daysAgo: 40),
-            thread(retiredBaseline, "Reproduce the baseline", warp: evals, daysAgo: 75),
+            thread(retiredShipName, "Name the ship", warp: rapids, daysAgo: 3),
+            thread(retiredName, "Pick a name for the game", warp: nil, daysAgo: 40),
+            thread(retiredSideView, "Try a side view", warp: rapids, daysAgo: 75),
         ]
     }
 
@@ -80,104 +85,101 @@ enum SampleContent {
         var seq = 0
         func item(
             _ thread: String, _ id: String, _ kind: ItemKind, _ text: String = "", minutesAgo: Int, state: ItemState = .complete,
-            request: ItemRequest? = nil, tool: ToolCall? = nil
+            request: ItemRequest? = nil, tool: ToolCall? = nil, attachments: [Attachment]? = nil
         ) -> Item {
             seq += 1
             let at = timestamp(now, minutesAgo: minutesAgo)
             return Item(
                 id: id, seq: seq, threadId: thread, kind: kind, text: text, state: state, request: request, tool: tool, at: at,
-                doneAt: state == .complete ? at : nil, notification: kind == .assistant ? true : nil, display: "reply")
+                doneAt: state == .complete ? at : nil, notification: kind == .assistant ? true : nil, display: "reply",
+                attachments: attachments)
         }
         func shell(_ command: String, output: String? = nil) -> ToolCall {
             ToolCall(name: "bash", arguments: ["command": .string(command)], output: output)
         }
-        let question = "Which checkpoint should the run restart from?"
+        let question = "How many rocks can the ship hit before it sinks?"
         return [
-            spike: [
-                item(spike, "spike-1", .user, "Loss jumped around step 48,200 last night. Find out why.", minutesAgo: 31),
-                item(spike, "spike-2", .reasoning, "Check the loss curve first, then the data each worker read at that step.", minutesAgo: 30),
-                item(spike, "spike-3", .tool, minutesAgo: 28, tool: shell("python tools/loss.py --from 48000 --to 48400", output: "step 48190  2.31\nstep 48200  4.87\nstep 48210  4.52")),
-                item(spike, "spike-4", .tool, minutesAgo: 19, tool: shell("python tools/shards.py --step 48200", output: "shard 0412 read 9 times")),
+            rocks: [
+                item(rocks, "rocks-1", .user, "Sometimes the ship sails straight through a rock. Find out why.", minutesAgo: 31,
+                    attachments: [gamePicture]),
+                item(rocks, "rocks-2", .reasoning, "Replay the crashes first, then check how a hit is found.", minutesAgo: 30),
+                item(rocks, "rocks-3", .tool, minutesAgo: 28, tool: shell("npm test -- rocks", output: "slow ship   hits rock\nfast ship   passes through rock 6")),
+                item(rocks, "rocks-4", .tool, minutesAgo: 19, tool: shell("npm run replay -- --speed max", output: "18 px a frame, rock 12 px wide")),
                 item(
-                    spike, "spike-5", .assistant,
+                    rocks, "rocks-5", .assistant,
                     """
-                    One data shard caused it. Shard `0412` was read **nine times** in a row, so the model saw the same pages over and over.
+                    Fast ships skipped the rock. At top speed the ship moves **18 pixels** a frame, more than a rock is wide, so it passed through.
 
-                    - Loss goes from 2.31 to 4.87 at step 48,200
-                    - Every other shard was read once
-                    - The resume code skips the shard counter after a restart
+                    - Only the fastest stretches miss
+                    - At slow speeds every rock hits
+                    - The fix checks the whole path of each frame
 
-                    ```python
-                    # resume.py
-                    loader.seek(state.step)
-                    loader.shard = state.shard  # was missing
+                    ```js
+                    // ship.js
+                    const rock = rocks.find(r => r.crosses(from, to))
                     ```
 
-                    The fix is ready as a pull request, with a test that restarts mid-shard.
+                    The fix is ready as a pull request, with a test that sails at top speed.
                     """, minutesAgo: 12),
             ],
-            restart: [
-                item(restart, "restart-1", .user, "Did we lose anything?", minutesAgo: 12),
-                item(restart, "restart-2", .assistant, "Only the steps after the spike. Every checkpoint before it is safe.", minutesAgo: 11),
-                item(restart, "restart-3", .user, "Once the loader fix is in, restart the run.", minutesAgo: 9),
+            captain: [
+                item(captain, "captain-1", .user, "Make a game where you pilot a ship.", minutesAgo: 9),
                 item(
-                    restart, "restart-4", .assistant,
+                    captain, "captain-2", .assistant,
                     """
-                    The fix is in. Two checkpoints are from before the spike:
+                    You can play it now: the ship steers through the rapids. One choice is yours:
 
-                    | Checkpoint | Loss | To redo |
+                    | Hits | Feel | Suits |
                     | --- | --- | --- |
-                    | Step 48,000 | 2.31 | 40 min |
-                    | Step 46,000 | 2.34 | 7 hours |
+                    | Three | A challenge | Older players |
+                    | Unlimited | Relaxed | Young kids |
 
-                    I would take 48,000. The choice is yours.
+                    I would give three.
                     """, minutesAgo: 5),
                 item(
-                    restart, restartQuestion, .question, question, minutesAgo: 4, state: .pending,
+                    captain, hitsQuestion, .question, question, minutesAgo: 4, state: .pending,
                     request: ItemRequest(
-                        id: restartQuestion, question: true,
+                        id: hitsQuestion, question: true,
                         questions: [
-                            Question(id: restartQuestion, question: question, options: ["Step 48,000", "Step 46,000, to be safe"], multiple: false)
+                            Question(id: hitsQuestion, question: question, options: ["Three hits", "Unlimited hits"], multiple: false)
                         ])),
             ],
-            warmup: [
-                item(warmup, "warmup-1", .user, "Try three warmup lengths on the small model and tell me which is steadiest.", minutesAgo: 22),
-                item(warmup, "warmup-2", .assistant, "500 and 1,000 steps are done. 2,000 is running now.", minutesAgo: 6),
-                item(warmup, warmupTool, .tool, minutesAgo: 1, state: .running, tool: shell("python sweep.py --warmup 2000")),
+            music: [
+                item(music, "music-1", .user, "Add music, and a splash when the ship hits a rock.", minutesAgo: 22),
+                item(music, "music-2", .assistant, "The theme and the splash are done. The oars are next.", minutesAgo: 6),
+                item(music, musicTool, .tool, minutesAgo: 1, state: .running, tool: shell("npm run sounds -- oars")),
             ],
-            report: [
-                item(report, "report-1", .user, "How does it look?", minutesAgo: 29),
-                item(report, "report-2", .assistant, "Better. Coding moved the most, and nothing got worse.", minutesAgo: 28),
-                item(report, "report-3", .user, "Write up the evals for step 48,000 and share the report with the team.", minutesAgo: 26),
+            uploads: [
+                item(uploads, "store-1", .user, "Uploads over 50 MB time out. Fix it, and deploy when it’s ready.", minutesAgo: 26),
                 item(
-                    report, "report-4", .assistant,
+                    uploads, "store-2", .assistant,
                     """
-                    The report is written:
+                    Large files now upload in parts:
 
-                    | Evals | Score | Change |
+                    | File | Before | After |
                     | --- | --- | --- |
-                    | Coding | 71.4 | +3.1 |
-                    | Reasoning | 64.0 | 0.0 |
-                    | Writing | 78.2 | +0.8 |
+                    | 50 MB | Timed out | 9 s |
+                    | 500 MB | Timed out | 1 min |
+                    | 2 GB | Timed out | 4 min |
 
-                    Publishing it needs your OK.
+                    Deploying it needs your OK.
                     """, minutesAgo: 8),
                 item(
-                    report, reportApproval, .approval, "python tools/publish.py reports/step-48000.html", minutesAgo: 7, state: .pending,
-                    request: ItemRequest(id: reportApproval, question: false)),
+                    uploads, uploadsApproval, .approval, "npm run deploy -- uploads", minutesAgo: 7, state: .pending,
+                    request: ItemRequest(id: uploadsApproval, question: false)),
             ],
-            loader: [
-                item(loader, "loader-1", .user, "Workers wait on data about 8% of the time. Can we get that down?", minutesAgo: 74),
-                item(loader, "loader-2", .tool, minutesAgo: 52, tool: shell("python bench/loader.py", output: "wait 1.2% (was 8.1%)")),
-                item(loader, "loader-3", .assistant, "Workers now read two batches ahead. Waiting fell from 8.1% to **1.2%** of each step.", minutesAgo: 38),
+            playtest: [
+                item(playtest, "playtest-1", .user, "Play it through ten times and tell me where it gets hard.", minutesAgo: 74),
+                item(playtest, "playtest-2", .tool, minutesAgo: 52, tool: shell("npm run playtest -- --runs 10", output: "reached the sea 7 of 10\nmost crashes at bend 3")),
+                item(playtest, "playtest-3", .assistant, "The ship reached the sea **7 times in 10**. Most crashes are at the third bend, where the rocks are closest.", minutesAgo: 38),
             ],
             chief: [
-                item(chief, "chief-1", .user, "What needs me this morning?", minutesAgo: 11),
-                item(chief, "chief-2", .assistant, "Two things wait on you:\n\n- **Restart from the last good checkpoint** asks which checkpoint to use\n- **Publish the eval report** needs your approval to post\n\nThe warmup comparison is still running. Everything else is idle.", minutesAgo: 9),
+                item(chief, "chief-1", .user, "Where does everything stand?", minutesAgo: 11),
+                item(chief, "chief-2", .assistant, "**Where things stand.**\n\n- **Rapids:** seven threads on it; the ship already steers\n- **Crash backlog:** the upload fix is ready; the other three are being traced\n\nTwo things wait on you: **Captain: Rapids** asks how many rocks the ship can hit, and **Uploads that time out** needs your OK to deploy.", minutesAgo: 9),
             ],
-            notes: [
-                item(notes, "notes-1", .user, "Draft this week's run notes.", minutesAgo: 181),
-                item(notes, "notes-2", .assistant, "**This week**\n\n- The run passed step 48,000\n- Coding evals are up 3.1 points\n- One loss spike, traced to a repeated shard", minutesAgo: 175),
+            artwork: [
+                item(artwork, "artwork-1", .user, "Draw the ship and the rapids.", minutesAgo: 181),
+                item(artwork, "artwork-2", .assistant, "**Artwork**\n\n- A small wooden ship with a white sail\n- Blue water, white where it meets the rocks\n- Green banks and pine trees", minutesAgo: 175),
             ],
         ]
     }
@@ -187,17 +189,17 @@ enum SampleContent {
     static func needs(now: Date) -> [NeedRow] {
         [
             NeedRow(
-                id: mergeNeed, kind: "pr_approval", title: "Merge the shard counter fix", url: mergeURL, threadId: spike,
-                threadTitle: "Find what caused the loss spike", since: timestamp(now, minutesAgo: 11), version: "1",
-                declaredKind: "pr_approval", context: "Checks passed and the review is in. The run restarts from this fix.", priority: "p1",
+                id: mergeNeed, kind: "pr_approval", title: "Merge the rock fix", url: mergeURL, threadId: rocks,
+                threadTitle: "Ship and rocks", since: timestamp(now, minutesAgo: 11), version: "1",
+                declaredKind: "pr_approval", context: "Checks passed and the review is in. Fast ships hit rocks with this fix.", priority: "p1",
                 pr: NeedPullRequest(
-                    url: mergeURL, number: 128, title: "Restore the shard counter on resume", state: "OPEN", isDraft: false,
+                    url: mergeURL, number: 12, title: "Hit rocks at top speed", state: "OPEN", isDraft: false,
                     checks: "passed", reviewDecision: "APPROVED", readyToMerge: true)),
             NeedRow(
-                id: budgetNeed, kind: "decision", title: "Raise the eval budget for this week", threadId: loader,
-                threadTitle: "Speed up the data loader", since: timestamp(now, minutesAgo: 36), version: "1", declaredKind: "action",
-                action: "Raise the eval budget", priority: "p3",
-                body: "The longer sweep needs about 40 more GPU hours.\n\n1. Open the team's budget page\n2. Raise this week's eval budget\n3. Mark this done"),
+                id: playersNeed, kind: "decision", title: "Ask five people to play it", threadId: playtest,
+                threadTitle: "Playtest", since: timestamp(now, minutesAgo: 36), version: "1", declaredKind: "action",
+                action: "Ask five people to play it", priority: "p3",
+                body: "The playtest reaches the sea 7 times in 10. Real players find what it misses.\n\n1. Ask five people to play it\n2. Note where each one crashes\n3. Mark this done"),
         ]
     }
 
@@ -205,7 +207,7 @@ enum SampleContent {
         let titles = Dictionary(uniqueKeysWithValues: threads(now: now).map { ($0.id, $0.title) })
         func pull(_ number: Int, _ thread: String, _ title: String, checks: String, review: String) -> DashboardPR {
             // example.com is reserved for examples: a tap reaches a page that says so.
-            let url = "https://example.com/training/pull/\(number)"
+            let url = "https://example.com/rapids/pull/\(number)"
             return DashboardPR(
                 id: url, url: url, number: number, threadId: thread, threadHost: SampleComputer.hostId, threadTitle: titles[thread] ?? "",
                 title: title, state: "OPEN", checks: checks, reviewDecision: review, autoMerge: false,
@@ -217,72 +219,72 @@ enum SampleContent {
                 at: timestamp(now, minutesAgo: minutesAgo), kind: kind, text: text)
         }
         let prs = [
-            pull(128, spike, "Restore the shard counter on resume", checks: "passed", review: "APPROVED"),
-            pull(131, loader, "Read two batches ahead in the loader", checks: "passed", review: "APPROVED"),
-            pull(133, warmup, "Let a sweep set the warmup length", checks: "pending", review: "REVIEW_REQUIRED"),
+            pull(12, rocks, "Hit rocks at top speed", checks: "passed", review: "APPROVED"),
+            pull(14, uploads, "Upload large files in parts", checks: "passed", review: "APPROVED"),
+            pull(15, music, "Add music and a splash", checks: "pending", review: "REVIEW_REQUIRED"),
         ]
         return MobileDashboard(
             prs: prs,
             history: [
-                entry("history-1", restart, "question", "Asked which checkpoint to restart from.", minutesAgo: 4),
-                entry("history-2", report, "approval", "Asked to publish the eval report.", minutesAgo: 7),
-                entry("history-3", spike, "reply", "Traced the loss spike to a repeated shard.", minutesAgo: 12),
-                entry("history-4", loader, "reply", "Cut data waiting to 1.2% of each step.", minutesAgo: 38),
+                entry("history-1", captain, "question", "Asked how many rocks the ship can hit.", minutesAgo: 4),
+                entry("history-2", uploads, "approval", "Asked to deploy the upload fix.", minutesAgo: 7),
+                entry("history-3", rocks, "reply", "Found why fast ships passed through rocks.", minutesAgo: 12),
+                entry("history-4", playtest, "reply", "Reached the sea 7 times in 10.", minutesAgo: 38),
             ], totalPRs: prs.count, moreHistory: false, truncated: false)
     }
 
     static func plans(now: Date) -> [JSONValue] {
         [
             [
-                "id": "plan-restart", "kind": "plan", "title": "Get the run going again", "state": "active", "revision": 3,
-                "threadId": .string(restart), "threadTitle": "Restart from the last good checkpoint", "tasks": ["done": 2, "total": 4],
-                "at": .string(timestamp(now, minutesAgo: 5)), "text": "Fix the cause first, then restart and watch the first thousand steps.",
+                "id": "plan-game", "kind": "plan", "title": "Make Rapids", "state": "active", "revision": 3,
+                "threadId": .string(captain), "threadTitle": "Captain: Rapids", "tasks": ["done": 2, "total": 4],
+                "at": .string(timestamp(now, minutesAgo: 5)), "text": "A ship, rapids with rocks in them and the sea to reach, then test it.",
                 "todos": [
-                    ["id": "1", "content": "Find what caused the spike", "status": "completed"],
-                    ["id": "2", "content": "Fix the shard counter", "status": "completed"],
-                    ["id": "3", "content": "Restart from a good checkpoint", "status": "in_progress"],
-                    ["id": "4", "content": "Watch the first 1,000 steps", "status": "pending"],
+                    ["id": "1", "content": "Draw the ship and rapids", "status": "completed"],
+                    ["id": "2", "content": "Make the ship steer", "status": "completed"],
+                    ["id": "3", "content": "Choose how many hits", "status": "in_progress"],
+                    ["id": "4", "content": "Sail it to the sea", "status": "pending"],
                 ],
             ],
             [
-                "id": "plan-warmup", "kind": "plan", "title": "Pick a warmup length", "state": "active", "revision": 1,
-                "threadId": .string(warmup), "threadTitle": "Compare warmup schedules", "tasks": ["done": 2, "total": 3],
-                "at": .string(timestamp(now, minutesAgo: 21)), "text": "Three short runs on the small model, scored on steadiness.",
+                "id": "plan-music", "kind": "plan", "title": "Give it sound", "state": "active", "revision": 1,
+                "threadId": .string(music), "threadTitle": "Music", "tasks": ["done": 2, "total": 3],
+                "at": .string(timestamp(now, minutesAgo: 21)), "text": "A short theme, a splash for each rock and the sound of oars.",
                 "todos": [
-                    ["id": "1", "content": "Warm up over 500 steps", "status": "completed"],
-                    ["id": "2", "content": "Warm up over 1,000 steps", "status": "completed"],
-                    ["id": "3", "content": "Warm up over 2,000 steps", "status": "in_progress"],
+                    ["id": "1", "content": "Write the theme", "status": "completed"],
+                    ["id": "2", "content": "Make the splash", "status": "completed"],
+                    ["id": "3", "content": "Make the oars", "status": "in_progress"],
                 ],
             ],
             [
-                "id": "plan-report", "kind": "plan", "title": "Share the new evals", "state": "active", "revision": 2,
-                "threadId": .string(report), "threadTitle": "Publish the eval report", "tasks": ["done": 3, "total": 4],
-                "at": .string(timestamp(now, minutesAgo: 8)), "text": "Run every suite, compare with step 40,000, then publish.",
+                "id": "plan-store", "kind": "plan", "title": "Stop uploads timing out", "state": "active", "revision": 2,
+                "threadId": .string(uploads), "threadTitle": "Uploads that time out", "tasks": ["done": 3, "total": 4],
+                "at": .string(timestamp(now, minutesAgo: 8)), "text": "Find where uploads stop, send large files in parts, then deploy.",
                 "todos": [
-                    ["id": "1", "content": "Run the eval suites", "status": "completed"],
-                    ["id": "2", "content": "Compare with step 40,000", "status": "completed"],
-                    ["id": "3", "content": "Write the report", "status": "completed"],
-                    ["id": "4", "content": "Publish it", "status": "in_progress"],
+                    ["id": "1", "content": "Find where they stop", "status": "completed"],
+                    ["id": "2", "content": "Upload in parts", "status": "completed"],
+                    ["id": "3", "content": "Test a 2 GB file", "status": "completed"],
+                    ["id": "4", "content": "Deploy it", "status": "in_progress"],
                 ],
             ],
             [
-                "id": "plan-loader", "kind": "plan", "title": "Cut the wait for data", "state": "active", "revision": 1,
-                "threadId": .string(loader), "threadTitle": "Speed up the data loader", "tasks": ["done": 3, "total": 4],
-                "at": .string(timestamp(now, minutesAgo: 38)), "text": "Measure the wait, read ahead, then measure again.",
+                "id": "plan-playtest", "kind": "plan", "title": "Make the rapids fair", "state": "active", "revision": 1,
+                "threadId": .string(playtest), "threadTitle": "Playtest", "tasks": ["done": 3, "total": 4],
+                "at": .string(timestamp(now, minutesAgo: 38)), "text": "Play it, find where it is too hard, then play again.",
                 "todos": [
-                    ["id": "1", "content": "Measure the wait", "status": "completed"],
-                    ["id": "2", "content": "Read two batches ahead", "status": "completed"],
-                    ["id": "3", "content": "Measure again", "status": "completed"],
+                    ["id": "1", "content": "Play it ten times", "status": "completed"],
+                    ["id": "2", "content": "Find the hardest bend", "status": "completed"],
+                    ["id": "3", "content": "Move a rock aside", "status": "completed"],
                     ["id": "4", "content": "Merge the fix", "status": "in_progress"],
                 ],
             ],
         ]
     }
 
-    static let restartBrief = "brief-restart"
+    static let hitsBrief = "brief-hits"
 
     /// A rich brief: a page the agent laid out, with the decision its thread waits on.
-    static let restartBriefHTML = """
+    static let hitsBriefHTML = """
         <!DOCTYPE html>
         <html>
         <head>
@@ -302,34 +304,34 @@ enum SampleContent {
         </style>
         </head>
         <body>
-          <h1>Where to restart the run</h1>
-          <p class="lede">The loader fix is in. Two checkpoints are from before the spike.</p>
+          <h1>How many rocks the ship can hit</h1>
+          <p class="lede">The ship steers through the rapids. One choice is left.</p>
           <div class="pair">
             <div class="option">
-              <h2>Step 48,000</h2>
-              <div class="figure">40 min</div>
-              <div class="label">to redo · loss 2.31</div>
-              <div class="bar"><span style="width: 10%"></span></div>
+              <h2>Three hits</h2>
+              <div class="figure">7 in 10</div>
+              <div class="label">reach the sea</div>
+              <div class="bar"><span style="width: 70%"></span></div>
             </div>
             <div class="option">
-              <h2>Step 46,000</h2>
-              <div class="figure">7 hours</div>
-              <div class="label">to redo · loss 2.34</div>
+              <h2>Unlimited</h2>
+              <div class="figure">10 in 10</div>
+              <div class="label">reach the sea</div>
               <div class="bar"><span style="width: 100%"></span></div>
             </div>
           </div>
           <table>
-            <tr><th>Checkpoint</th><th>Shard 0412 read</th><th>Risk</th></tr>
-            <tr><td>Step 48,000</td><td>Once</td><td>Low</td></tr>
-            <tr><td>Step 46,000</td><td>Not yet</td><td>None</td></tr>
+            <tr><th>Hits</th><th>Feel</th><th>Suits</th></tr>
+            <tr><td>Three</td><td>A challenge</td><td>Older players</td></tr>
+            <tr><td>Unlimited</td><td>Relaxed</td><td>Young kids</td></tr>
           </table>
-          <p>Step 48,000 was saved 200 steps before the repeated shard, so it is clean. Step 46,000 is safer still, and costs most of a day.</p>
+          <p>With three hits every bend matters, and a good run feels earned. Unlimited hits means every player reaches the sea.</p>
           <section data-rp-questions>
-            <p><strong>Which checkpoint should the run restart from?</strong></p>
-            <ul><li>Step 48,000</li><li>Step 46,000, to be safe</li></ul>
+            <p><strong>How many rocks can the ship hit before it sinks?</strong></p>
+            <ul><li>Three hits</li><li>Unlimited hits</li></ul>
             <script type="application/json">
-            {"id": "restart-question", "questions": [{"id": "restart-question", "question": "Which checkpoint should the run restart from?",
-              "options": ["Step 48,000", "Step 46,000, to be safe"], "recommendation": "Step 48,000"}]}
+            {"id": "hits-question", "questions": [{"id": "hits-question", "question": "How many rocks can the ship hit before it sinks?",
+              "options": ["Three hits", "Unlimited hits"], "recommendation": "Three hits"}]}
             </script>
           </section>
         </body>
@@ -339,24 +341,24 @@ enum SampleContent {
     static func briefs(now: Date) -> [JSONValue] {
         [
             [
-                "id": .string(restartBrief), "kind": "brief", "title": "Where to restart the run",
-                "summary": "Two checkpoints are safe. One costs 40 minutes, the other 7 hours.",
-                "revision": 1, "threadId": .string(restart), "threadTitle": "Restart from the last good checkpoint",
+                "id": .string(hitsBrief), "kind": "brief", "title": "How many rocks the ship can hit",
+                "summary": "Three makes it a challenge. Unlimited is easier for kids.",
+                "revision": 1, "threadId": .string(captain), "threadTitle": "Captain: Rapids",
                 "at": .string(timestamp(now, minutesAgo: 4)),
-                "text": "The loader fix is in. Two checkpoints are from before the spike.\n\n| Checkpoint | Loss | To redo |\n| --- | --- | --- |\n| Step 48,000 | 2.31 | 40 min |\n| Step 46,000 | 2.34 | 7 hours |\n\nStep 48,000 was saved 200 steps before the repeated shard, so it is clean. Step 46,000 is safer still, and costs most of a day.\n\n**Which checkpoint should the run restart from?**\n\n- Step 48,000\n- Step 46,000, to be safe",
-                "html": .string(restartBriefHTML),
+                "text": "The ship steers through the rapids. One choice is left.\n\n| Hits | Feel | Suits |\n| --- | --- | --- |\n| Three | A challenge | Older players |\n| Unlimited | Relaxed | Young kids |\n\nWith three hits every bend matters, and a good run feels earned. Unlimited hits means every player reaches the sea.\n\n**How many rocks can the ship hit before it sinks?**\n\n- Three hits\n- Unlimited hits",
+                "html": .string(hitsBriefHTML),
             ],
             [
-                "id": "brief-spike", "kind": "brief", "title": "Why the loss spiked", "summary": "One data shard was read nine times.",
-                "revision": 1, "threadId": .string(spike), "threadTitle": "Find what caused the loss spike",
+                "id": "brief-rocks", "kind": "brief", "title": "Why the ship missed rocks", "summary": "Fast ships skipped the rock.",
+                "revision": 1, "threadId": .string(rocks), "threadTitle": "Ship and rocks",
                 "at": .string(timestamp(now, minutesAgo: 12)),
-                "text": "The loss jumped at step 48,200 because **one data shard was read nine times**.\n\n- The run restarted an hour earlier\n- The resume code lost its place in the shard list\n- Nothing is wrong with the model or the data itself",
+                "text": "The ship sailed through rocks because **fast frames skipped them**.\n\n- At top speed it moves 18 pixels a frame\n- A rock is 12 pixels wide\n- Nothing is wrong with the rocks themselves",
             ],
             [
-                "id": "brief-evals", "kind": "brief", "title": "Evals at step 48,000", "summary": "Coding is up 3.1 points; reasoning is flat.",
-                "revision": 2, "threadId": .string(report), "threadTitle": "Publish the eval report",
-                "at": .string(timestamp(now, minutesAgo: 8)),
-                "text": "Compared with step 40,000:\n\n- **Coding** is up 3.1 points\n- **Reasoning** is flat\n- **Writing** is up 0.8 points",
+                "id": "brief-playtest", "kind": "brief", "title": "Playtest results", "summary": "7 runs in 10 reach the sea.",
+                "revision": 2, "threadId": .string(playtest), "threadTitle": "Playtest",
+                "at": .string(timestamp(now, minutesAgo: 38)),
+                "text": "Ten runs through the rapids:\n\n- **7** reached the sea\n- **3** crashed, most at the third bend\n- A rock there is being moved aside",
             ],
         ]
     }

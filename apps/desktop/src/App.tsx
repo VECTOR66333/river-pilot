@@ -3400,7 +3400,9 @@ export function App() {
           host ? { action: 'fork_to_host', id, item, host } : { action: 'fork_thread', id, item },
         );
         setState((s) =>
-          applyMetadataEvent(s, { kind: 'thread', threadId: created.id, thread: created }),
+          s.threads.some((t) => t.id === created.id && !t.setup)
+            ? s
+            : applyMetadataEvent(s, { kind: 'thread', threadId: created.id, thread: created }),
         );
         if (selectedRef.current === selectedAtStart) select(created.id);
       } catch (error) {
@@ -3936,6 +3938,7 @@ export function App() {
           }
         }
         peerThreadsStore.set(peers.threads);
+        transcripts.reconcileCopying(peers.threads);
         transcripts.reconcileControls(
           peers.threads.map((thread) => thread.id),
           peers.items,
@@ -4016,6 +4019,7 @@ export function App() {
         const snapshotPeers = fresh ? peersOf(snapshot, selfHostId(), peers) : peers;
         peers = replay.reduce(applyMetadataEvent, snapshotPeers);
         peerThreadsStore.set(peers.threads);
+        transcripts.reconcileCopying(peers.threads);
         transcripts.reconcileControls(
           peers.threads.map((thread) => thread.id),
           peers.items,

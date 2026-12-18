@@ -1,13 +1,11 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
-import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RelayClient
 import ai.river.pilot.kit.RiverPilotJson
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Snapshot
-import ai.river.pilot.kit.ThreadRow
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.WebSocketConnection
@@ -17,10 +15,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -66,122 +62,22 @@ class SidebarComponentsAndLicensesTest {
         clearPictureCache()
     }
 
-    private fun threadRow(
-        id: String = "t1",
-        title: String = "Thread",
-        status: ThreadStatus = ThreadStatus.Idle,
-        attention: Attention = Attention.Idle,
-        activity: String? = null,
-    ) =
-        ThreadRow(
-            hostId = "mac",
-            hostName = "Ada's Mac",
-            hostOnline = true,
-            thread =
-                RiverPilotThread(
-                    id = id,
-                    title = title,
-                    cwd = "/repo",
-                    model = "",
-                    placement = Placement.Active,
-                    position = 0,
-                    status = status,
-                    unread = attention == Attention.Unread,
-                ),
-            attention = attention,
-            warpName = null,
-            activity = activity,
-        )
-
     @Test
-    fun chiefCardRendersFallbackTextWaitingBadgeSemanticsAndHandlesClick() {
-        var clicks = 0
-        val row = threadRow(id = "chief", title = "", attention = Attention.Waiting)
+    fun chiefShortcutAnnouncesUnreadUntilOpened() {
+        val unread = mutableStateOf(true)
         compose.setContent {
-            RiverPilotTheme { ChiefCard(chief = row, waitingCount = 2, onClick = { clicks += 1 }) }
+            RiverPilotTheme { ChiefButton(unread.value) { unread.value = false } }
         }
-
-        compose.onNodeWithText("Chief of Staff").assertIsDisplayed()
-        compose.onNodeWithText("Runs your threads and tells you what needs you").assertIsDisplayed()
-        val card = compose.onNodeWithTag("chief-card")
+        val button = compose.onNodeWithTag("chief-card")
+        button.assertContentDescriptionEquals("Chief of Staff")
         assertEquals(
-            "2 threads need you",
-            card.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
+            "Unread",
+            button.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
         )
-        card.performClick()
-        assertEquals(1, clicks)
-    }
-
-    @Test
-    fun threadOverviewMapsStatesAndFormatsSingularAndPluralCounts() {
-        assertEquals(
-            OverviewState.NeedsYou,
-            threadRow(status = ThreadStatus.Waiting, attention = Attention.Waiting).overviewState,
+        button.performClick()
+        assertFalse(
+            button.fetchSemanticsNode().config.contains(SemanticsProperties.StateDescription)
         )
-        assertEquals(
-            OverviewState.Stopped,
-            threadRow(status = ThreadStatus.Failed, attention = Attention.Idle).overviewState,
-        )
-        assertEquals(
-            OverviewState.Stopped,
-            threadRow(status = ThreadStatus.Disconnected, attention = Attention.Idle).overviewState,
-        )
-        assertEquals(
-            OverviewState.Working,
-            threadRow(status = ThreadStatus.Running, attention = Attention.Running).overviewState,
-        )
-        assertEquals(
-            OverviewState.Finished,
-            threadRow(status = ThreadStatus.Idle, attention = Attention.Unread).overviewState,
-        )
-        assertEquals(OverviewState.Quiet, threadRow().overviewState)
-
-        assertEquals("1 needs you", OverviewState.NeedsYou.phrase(1))
-        assertEquals("3 need you", OverviewState.NeedsYou.phrase(3))
-
-        compose.setContent {
-            RiverPilotTheme {
-                ThreadOverview(
-                    placement = Placement.Backlog,
-                    counts =
-                        mapOf(
-                            OverviewState.NeedsYou to 1,
-                            OverviewState.Working to 2,
-                            OverviewState.Quiet to 5,
-                        ),
-                )
-            }
-        }
-        compose.onNodeWithText("BACKLOG", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithText("8 threads", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithText("1 needs you", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithText("2 working", useUnmergedTree = true).assertIsDisplayed()
-        compose.onNodeWithText("5 quiet", useUnmergedTree = true).assertIsDisplayed()
-    }
-
-    @Test
-    fun threadFocusSwitchTogglesSelectionAndReportsCountSemantics() {
-        val needsOnly = mutableStateOf(false)
-        compose.setContent {
-            RiverPilotTheme {
-                ThreadFocusSwitch(
-                    needsOnly = needsOnly.value,
-                    needsCount = 4,
-                    onChange = { needsOnly.value = it },
-                )
-            }
-        }
-
-        val all = compose.onNodeWithTag("focus-all")
-        val needs = compose.onNodeWithTag("focus-needs-you")
-        all.assertIsSelected()
-        needs.assertIsNotSelected()
-        needs.assertContentDescriptionEquals("Needs you, 4")
-
-        needs.performClick()
-        assertTrue(needsOnly.value)
-        needs.assertIsSelected()
-        all.assertIsNotSelected()
     }
 
     @Test
@@ -335,7 +231,7 @@ class SidebarComponentsAndLicensesTest {
     }
 
     @Test
-    fun foldIdleThreadsSettingControlsThreadListFoldingAndKeepsNeedsYouWorking() {
+    fun idleFoldingRemainsIndependentOfObsoleteSidebarPreference() {
         val old = "2026-01-01T00:00:00Z"
         val threads =
             listOf(
@@ -400,6 +296,10 @@ class SidebarComponentsAndLicensesTest {
                 { socket },
                 Dispatchers.Default.limitedParallelism(1),
             )
+        app.getSharedPreferences("river-pilot", 0)
+            .edit()
+            .putBoolean("sidebarNeedsYou", true)
+            .apply()
         val model = AppModel(app, relay)
         try {
             assertTrue(model.foldIdleThreads)
@@ -416,10 +316,8 @@ class SidebarComponentsAndLicensesTest {
                         ThreadListScreen(
                             model = model,
                             placement = Placement.Active,
-                            fleet = emptyList(),
-                            waitingCount = 1,
                             bottomClearance = 0.dp,
-                            onHeaderScrolled = {},
+                            onShowActive = {},
                         )
                     }
                 }
@@ -461,11 +359,9 @@ class SidebarComponentsAndLicensesTest {
             compose.onNodeWithText("Quiet thread 0").assertIsDisplayed()
             foldControl.assertDoesNotExist()
 
-            // Needs you still filters out quiet threads when idle folding is off.
-            compose.runOnUiThread { model.filterSidebar(true) }
-            compose.waitForIdle()
             compose.onNodeWithText("Needs input").assertIsDisplayed()
-            assertTrue(compose.onAllNodesWithText("Quiet thread 0").fetchSemanticsNodes().isEmpty())
+            compose.onNodeWithTag("focus-all").assertDoesNotExist()
+            compose.onNodeWithTag("focus-needs-you").assertDoesNotExist()
         } finally {
             runBlocking {
                 model.close()

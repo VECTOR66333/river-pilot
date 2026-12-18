@@ -12,6 +12,7 @@ use crate::{
     queue::{QueueState, QueuedMessage},
     records::required,
     store::{Store, rows},
+    team_sharing::{WarpGate, WarpWriteTarget::Delegate, authorize_warp_write},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -133,13 +134,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn delegate_plan(&mut self, owner: &str, input: DelegatePlan) -> Result<Value> {
-        self.with_journal_actor(JournalActor::Thread(owner.to_owned()), |store| {
-            store.delegate_plan_attributed(owner, input)
+    pub(crate) fn delegate_plan_authorized(
+        &mut self,
+        id: &str,
+        i: DelegatePlan,
+        g: WarpGate<'_>,
+    ) -> Result<Value> {
+        self.with_journal_actor(JournalActor::Thread(id.to_owned()), |s| {
+            s.delegate_plan_attributed(id, i, g)
         })
     }
 
-    fn delegate_plan_attributed(&mut self, owner: &str, input: DelegatePlan) -> Result<Value> {
+    fn delegate_plan_attributed(
+        &mut self,
+        owner: &str,
+        input: DelegatePlan,
+        gate: WarpGate<'_>,
+    ) -> Result<Value> {
         self.writable(owner)?;
         let source = self.thread(owner)?;
         if source.placement == Placement::Retired || source.setup.is_some() {
@@ -277,6 +288,8 @@ impl Store {
                 .map(|warp| warp.name)
         };
         let transfer = json!({"plan":input.plan,"from":owner,"to":id,"revision":plan["revision"],"itemId":request.id,"warp":thread.warp,"warpName":warp_name});
+        let tgt = Delegate(owner, new_warp.is_some());
+        authorize_warp_write(self, gate, tgt, thread.warp.as_deref())?;
         let run_tx = |store: &mut Self| -> Result<usize> {
             let tx = store.conn.transaction()?;
             if let Some(warp) = &new_warp {

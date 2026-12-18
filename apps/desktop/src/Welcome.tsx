@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { useSignIn, type ChatgptStatus } from './ChatgptControls';
+import { useSignIn } from './ChatgptControls';
+import { SharingSwitch } from './ProviderSharing';
+import { refreshSharing, useSharingOffers } from './sharingOffers';
 import { SetupFrame } from './FirstRun';
 import { ImportRecent, Or } from './ImportRecent';
 import { useLaunchOffers } from './launchOffer';
@@ -16,8 +18,8 @@ export interface WelcomeState {
 }
 
 export async function checkConnection(
-  request = () =>
-    invoke<{ provider: string }>('backend', { method: 'welcome_connectivity', params: {} }),
+  request: () => Promise<unknown> = () =>
+    invoke('backend', { method: 'welcome_connectivity', params: {} }),
   deadline = 15000,
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -280,7 +282,7 @@ function SignInWelcome({
       dismiss={dismiss}
       startFirstThread={startFirstThread}
       providers={providers}
-      signedIn={status}
+      account={preset.signIn}
       // While the browser has the sign-in, going back cancels it first.
       back={pending ? () => void cancel() : back}
       leave={leave}
@@ -327,7 +329,7 @@ function Online({
   choose,
   back,
   leave,
-  signedIn,
+  account,
   providers,
   later = false,
   startFirstThread,
@@ -340,7 +342,7 @@ function Online({
   back(): void;
   /** Back to the wizard's step before this one, from the first thread's step. */
   leave(): void;
-  signedIn?: ChatgptStatus | null;
+  account?: string;
   providers(): void;
   /** The choice can be put off: setup ends with no provider, to add one later. */
   later?: boolean;
@@ -356,10 +358,54 @@ function Online({
     config.models,
     config.providers,
     config.signIns,
-    !!signedIn?.signedIn && signedIn.ready,
+    account,
+    online,
     attempt,
   ]);
+  // A sign-in can finish while the previous account's offers are still on
+  // screen. Wait for a fresh read before checking the new connection.
+  const offers = useSharingOffers();
+  const [read, setRead] = useState('');
+  const signingIn = !!account && !online;
+  const needsRead = !!account || config.providers.some((p) => p.credential.startsWith('session:'));
   useEffect(() => {
+    if (!needsRead || signingIn) return;
+    let active = true;
+    void checkConnection(refreshSharing).then(
+      () => {
+        if (active) setRead(key);
+      },
+      (reason: unknown) => {
+        if (!active) return;
+        void report(reason);
+        setError('We couldn’t check your data sharing settings.');
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [key, needsRead, signingIn]);
+  const reading = needsRead && read !== key;
+  // On reopening setup there may be several providers. Ask about the
+  // default model's account first, even if another provider already works.
+  const pending = offers?.filter(
+    (offer) =>
+      offer.offered &&
+      !offer.enabled &&
+      offer.required !== false &&
+      (account
+        ? offer.account === account
+        : config.providers.some((p) => p.credential === `session:${offer.account}`)),
+  );
+  const preferred = config.providers.find((p) => config.defaultModel.startsWith(`${p.id}/`));
+  const sharing =
+    !reading &&
+    !signingIn &&
+    (pending?.find((offer) => preferred?.credential === `session:${offer.account}`) ??
+      pending?.[0]);
+  const blocked = signingIn || reading || !!sharing;
+  useEffect(() => {
+    if (blocked) return;
     let active = true;
     void checkConnection().then(
       () => {
@@ -375,9 +421,9 @@ function Online({
     return () => {
       active = false;
     };
-  }, [key]);
-  const current = connection?.key === key ? connection : undefined;
-  const checking = !current;
+  }, [key, blocked]);
+  const current = !blocked && connection?.key === key ? connection : undefined;
+  const checking = !current && !signingIn && !error;
   // A check that fails never holds setup: the provider chosen goes on to the first thread,
   // where a thread says itself what is wrong, and with none chosen the choice stands.
   const ready = current?.state === 'ready' || (online && current?.state === 'failed');
@@ -397,6 +443,21 @@ function Online({
       setStarting(false);
     }
   };
+  if (sharing && !error)
+    return (
+      <SetupFrame step="Connect" label="Welcome setup" className="welcome-setup" back={back}>
+        <h2>Data sharing</h2>
+        <p className="first-run-what">
+          Your plan with {sharing.name} requires data sharing. You can change this in Settings →
+          Privacy.
+        </p>
+        <SharingSwitch
+          key={`${sharing.account}:${sharing.signIn}`}
+          offer={sharing}
+          later={continueAnyway}
+        />
+      </SetupFrame>
+    );
   const step: Step = error
     ? {
         title: 'One more try.',
@@ -406,8 +467,11 @@ function Online({
       }
     : ready
       ? {
-          title: 'You’re ready.',
-          subtitle: 'Open a thread and tell an agent what you want done in your folder.',
+          title: current?.state === 'ready' ? 'You’re ready.' : 'Start a thread',
+          subtitle:
+            current?.state === 'ready'
+              ? 'Open a thread and tell an agent what you want done in your folder.'
+              : 'We couldn’t check your connection. You can still open a thread and try it there.',
           detail: '',
           buttons: null,
         }

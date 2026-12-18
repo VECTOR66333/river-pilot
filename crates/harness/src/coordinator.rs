@@ -911,7 +911,7 @@ async fn run_tool(
         Operation::Host { name, arguments } => {
             // A host tool, such as commit, can read or change the workspace.
             executor.fence().await;
-            if let Some(reason) = host.tool_unavailable(&name) {
+            if let Some(reason) = host.tool_unavailable_async(&name).await {
                 return failed(reason);
             }
             match host.call(&name, arguments, input_id).await {
@@ -941,7 +941,7 @@ async fn run_tool(
         operation => {
             executor
                 .execute_checked(cwd, call_id, operation, &|| {
-                    host.tool_unavailable(tool_name)
+                    host.tool_unavailable_async(tool_name)
                 })
                 .await
         }
@@ -2839,7 +2839,7 @@ impl Loop {
                                         ..Outcome::default()
                                     };
                                 };
-                                if let Some(reason) = host.tool_unavailable(&name) {
+                                if let Some(reason) = host.tool_unavailable_async(&name).await {
                                     return Outcome {
                                         output: format!("Error: {reason}"),
                                         is_error: true,
@@ -2864,7 +2864,7 @@ impl Loop {
                                         ..Outcome::default()
                                     }
                                 } else if approval
-                                    && let Some(reason) = host.tool_unavailable(&name)
+                                    && let Some(reason) = host.tool_unavailable_async(&name).await
                                 {
                                     Outcome {
                                         output: format!("Error: {reason}"),

@@ -2030,6 +2030,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::KILL_THREAD_AND_TOOLS,
     link::REPORT_ERROR,
     link::SIDEBAR_ORDER,
+    link::SIDEBAR_RAISE_ONLY,
     link::ROOT_WARP_MOVES,
     link::DISMISS_QUESTION,
     link::MEMORY,
@@ -2094,6 +2095,8 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PHONE_PAIR_OFFER,
     link::PHONE_PAIR_REISSUE,
     link::PEER_ARTIFACT_SHARES,
+    link::TEAM_SHARING_HUMAN_APPROVAL,
+    link::TEAM_SHARING_MANAGEMENT,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).
     link::ONE_WAY_SHARED_HOST,

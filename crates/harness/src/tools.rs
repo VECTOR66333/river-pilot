@@ -225,6 +225,14 @@ pub trait Host: Send + Sync {
         None
     }
 
+    /// Async version of [`Self::tool_unavailable`] used from Tokio tasks so
+    /// admission probes, fsyncs, and background-inspection drains never block
+    /// runtime worker threads (including single-worker runtimes).
+    fn tool_unavailable_async<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<String>> {
+        let reason = self.tool_unavailable(name);
+        Box::pin(async move { reason })
+    }
+
     /// Whether built-in tool `name` (`bash`, `search`, `read_file`, etc.) is
     /// offered to this session (`tools::available`). Defaults to `true`.
     fn allow_builtin(&self, _name: &str) -> bool {

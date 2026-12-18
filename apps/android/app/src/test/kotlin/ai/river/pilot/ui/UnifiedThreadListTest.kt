@@ -314,8 +314,8 @@ class UnifiedThreadListTest {
                 items = emptyList(),
                 queued = emptyList(),
                 alerts = emptyMap(),
-                warps = listOf(warp),
-                capabilities = Capabilities(sidebarOrder = true),
+                warps = emptyList(),
+                capabilities = Capabilities(sidebarOrder = true, newThreads = true),
                 sidebarThreads =
                     listOf(
                         SidebarThread(
@@ -384,10 +384,13 @@ class UnifiedThreadListTest {
         compose.waitForIdle()
 
         // Filter to Studio Mac only, then back to All computers.
-        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("sidebar-host").performClick()
         compose.onNodeWithTag("sidebar-host-$macId").performClick()
         compose.waitForIdle()
         assertEquals(macId, model.orderingHost)
+        // Only the VM owns this warp. The Mac can display it but cannot start a thread in it.
+        compose.onNodeWithTag("collapse-w-ship").assertIsDisplayed()
+        compose.onNodeWithTag("new-in-w-ship").assertDoesNotExist()
         assertEquals(
             "Studio Mac",
             compose
@@ -397,7 +400,7 @@ class UnifiedThreadListTest {
                 .single(),
         )
 
-        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("sidebar-host").performClick()
         compose.onNodeWithTag("sidebar-host-all").performClick()
         compose.waitForIdle()
         assertEquals("all", model.orderingHost)
@@ -1137,7 +1140,7 @@ class UnifiedThreadListTest {
         assertEquals(listOf(vmId), stopCalls.toList())
 
         // 2. Single-host StopAllDialog when filtered to proxied Build VM also omits "linked".
-        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("sidebar-host").performClick()
         compose.onNodeWithTag("sidebar-host-$vmId").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("sidebar-options").performClick()

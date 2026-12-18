@@ -1,11 +1,13 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
 import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -127,7 +129,10 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         val age = compose.onNodeWithTag("age-layout-reply")
         age.assertDoesNotExist()
         val answered = compose.onNodeWithTag("answered-layout-request")
-        answered.assertTextEquals("↳ Answered").assertHasClickAction()
+        answered.assertTextEquals("Answered").assertHasClickAction()
+        val clock = compose.onNodeWithTag("answer-time-layout-reply")
+        clock.assertIsDisplayed()
+        compose.onNodeWithTag("answer-quote-layout-reply").assertHasClickAction()
         compose.onNodeWithTag("send").assertIsNotEnabled()
         val preview = File(File("build/reports/conversation").apply { mkdirs() }, "thread.png")
         preview.outputStream().use {
@@ -141,6 +146,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         options.performClick()
         compose.onNodeWithText("Show timestamps").performClick()
         age.assertIsDisplayed()
+        clock.assertDoesNotExist()
         answered.assertTextContains("Answered ·", substring = true)
         val composer = compose.onNodeWithTag("composer")
         composer.performTextInput("Follow up")
@@ -254,9 +260,8 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     @Test
     fun triageAnswersOnTheOwningMacFromTheComposer() {
         connect()
-        val filter = compose.onNodeWithTag("focus-needs-you")
-        assertEquals(Role.RadioButton, filter.fetchSemanticsNode().config[SemanticsProperties.Role])
-        filter.performClick().assertIsSelected()
+        compose.onNodeWithTag("thread-${host.runningThread}").assertIsDisplayed()
+        compose.onNodeWithTag("focus-needs-you").assertDoesNotExist()
         compose.onNodeWithTag("thread-${host.waitingThread}").performScrollTo().performClick()
         val option = compose.onNodeWithTag("option-Roots")
         assertEquals(Role.RadioButton, option.fetchSemanticsNode().config[SemanticsProperties.Role])
@@ -353,7 +358,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
     fun answerRemainsReachableInDarkModeAtLargeFontScale() {
         connect()
         compose.runOnIdle { fontScale.floatValue = 1.8f }
-        compose.onNodeWithTag("focus-needs-you").performScrollTo().performClick()
+        accessibleTarget(compose.onNodeWithTag("needs-inbox-open"))
         compose.onNodeWithTag("thread-${host.waitingThread}").performScrollTo().performClick()
         compose
             .onNodeWithTag("composer")
@@ -388,6 +393,143 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("composer").assertIsDisplayed()
         compose.onNodeWithTag("back").performClick()
         compose.onNodeWithTag("tab-Search").assertIsSelected()
+    }
+
+    @Test
+    fun hiddenRequestPillStillAllowsReviewAndNeverFiltersThreads() {
+        connect()
+        val pill = compose.onNodeWithTag("needs-inbox-open")
+        accessibleTarget(pill)
+        pill.assertTextContains("2 need you")
+        compose.onNodeWithTag("tab-Search").performClick()
+        pill.assertDoesNotExist()
+        compose.onNodeWithTag("tab-Threads").performClick()
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("show-request-pill").performClick()
+        pill.assertDoesNotExist()
+        recreateModel(MobileFixtureHost(true, null))
+        waitFor("thread-${host.runningThread}")
+        pill.assertDoesNotExist()
+        compose.onNodeWithTag("thread-${host.waitingThread}").assertIsDisplayed()
+        openInbox()
+        waitFor("inbox-q1")
+        compose.onNodeWithTag("inbox-ap1").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("show-request-pill").performClick()
+        recreateModel(MobileFixtureHost(true, null))
+        waitFor("needs-inbox-open")
+        pill.assertTextContains("2 need you")
+    }
+
+    @Test
+    fun pillTracksLiveRequestsWithoutChangingTheThreadList() {
+        connect()
+        val pill = compose.onNodeWithTag("needs-inbox-open")
+        val tab = compose.onNodeWithTag("tab-Threads")
+        val initial = model.store.host(host.id)!!.snapshot!!.threads
+        host.publishNeeds(
+            listOf(
+                Need(
+                    id = "pr",
+                    kind = "pr_pending",
+                    title = "Review",
+                    threadId = host.waitingThread,
+                )
+            )
+        )
+        settled { model.store.needs.value[host.id]?.needs?.size == 1 }
+        assertEquals(initial, model.store.host(host.id)!!.snapshot!!.threads)
+        pill.assertTextContains("3 need you")
+        assertEquals(
+            "3 waiting",
+            tab.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
+        )
+        pill.performClick()
+        compose.onNodeWithTag("needs-filter-all").assertTextContains("All 3")
+        compose.onNodeWithContentDescription("Back").performClick()
+        host.publishNeeds(emptyList())
+        settled { model.store.needs.value[host.id]?.needs?.isEmpty() == true }
+        pill.assertTextContains("2 need you")
+        host.resolveRequest("ap1")
+        host.resolveRequest("q1")
+        waitFor("needs-inbox-open", present = false)
+        // The thread still waits even though it no longer exposes a request.
+        assertTrue(tab.fetchSemanticsNode().config.contains(SemanticsProperties.StateDescription))
+        openInbox()
+        waitFor("inbox-empty")
+    }
+
+    @Test
+    fun archivedTitleAllowsOpeningButNoActionsThatAssumeAFullRow() {
+        connect()
+        host.retiredTitle = "archived" to "Previous release"
+        compose.runOnUiThread { model.store.resync(host.id) }
+        settled { model.store.host(host.id)?.thread("archived") != null }
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithText("Retired").performScrollTo().performClick()
+        val row = compose.onNodeWithTag("thread-archived")
+        accessibleTarget(row)
+        val semantics = row.fetchSemanticsNode().config
+        assertTrue(!semantics.contains(SemanticsActions.CustomActions))
+        assertTrue(!semantics.contains(SemanticsActions.OnLongClick))
+        compose.onNodeWithTag("show-active").performClick()
+        row.assertDoesNotExist()
+        compose.onNodeWithTag("thread-${host.runningThread}").assertIsDisplayed()
+        assertTrue(host.actions.isEmpty())
+    }
+
+    @Test
+    fun startingInAWarpQueuesForTheSameDestinationWhenTheComputerDisconnects() {
+        connect()
+        val warp = requireNotNull(model.store.host(host.id)?.thread(host.runningThread)?.warp)
+        compose.onNodeWithTag("new-in-$warp").performClick()
+        settled { model.messageDraft(null).ready }
+        val field = compose.onNodeWithTag("new-message-text")
+        field.performTextInput("Keep the destination")
+        host.publishOffline()
+        settled { model.store.host(host.id)?.online != true }
+        field.assertTextContains("Keep the destination")
+        compose.onNodeWithTag("new-message-send").performClick()
+        settled { model.store.threadStarts.queued.value.size == 1 }
+        val queued = model.store.threadStarts.queued.value.single().start
+        assertEquals(host.id, queued.options.host)
+        assertEquals(warp, queued.options.warp)
+        assertEquals("Keep the destination", queued.prompt)
+        assertTrue(host.creations.isEmpty())
+    }
+
+    @Test
+    fun warpHeaderRestoresCollapseAndStartsOnItsOwnComputerInTheSelectedWarp() {
+        connect()
+        val warp =
+            requireNotNull(
+                model.store
+                    .host(host.id)
+                    ?.snapshot
+                    ?.threads
+                    ?.first { it.id == host.runningThread }
+                    ?.warp
+            )
+        val header = compose.onNodeWithTag("collapse-$warp")
+        accessibleTarget(header)
+        header.performClick()
+        compose.onNodeWithTag("thread-${host.runningThread}").assertDoesNotExist()
+        recreateModel(MobileFixtureHost(true, null))
+        waitFor("collapse-$warp")
+        compose.onNodeWithTag("thread-${host.runningThread}").assertDoesNotExist()
+        header.performClick()
+        compose.onNodeWithTag("thread-${host.runningThread}").assertIsDisplayed()
+        val start = compose.onNodeWithTag("new-in-$warp")
+        accessibleTarget(start)
+        start.performClick()
+        settled { model.messageDraft(null).ready }
+        compose.onNodeWithTag("new-message-text").performTextInput("Trace the latest build")
+        compose.onNodeWithTag("new-message-send").performClick()
+        settled { host.creations.isNotEmpty() }
+        val frame = host.creations.single()
+        assertEquals(host.id, frame.getValue("host").jsonPrimitive.content)
+        assertEquals(warp, frame.getValue("args").jsonObject.getValue("warp").jsonPrimitive.content)
     }
 
     @Test

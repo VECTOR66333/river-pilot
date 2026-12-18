@@ -419,13 +419,15 @@ pub(crate) fn allow_share_event(shared: bool, line: &str) -> bool {
             && !line.starts_with(r#"{"event":"river-pilot-team-shares-changed""#))
 }
 
-/// Withholds `TEAM_SHARING` from `Hello.capabilities` for `shared-daemon.toml`
+/// Withholds team-sharing capabilities from `Hello.capabilities` for shared
 /// daemons and `shared_client` sessions.
 pub(crate) fn filter_hello_capabilities(mut hello: Hello, shared_client: bool) -> Hello {
     if shared_client || hello.shared {
-        hello
-            .capabilities
-            .retain(|cap| cap != super::wire::TEAM_SHARING);
+        hello.capabilities.retain(|c| {
+            c != super::TEAM_SHARING
+                && c != super::TEAM_SHARING_HUMAN_APPROVAL
+                && c != super::TEAM_SHARING_MANAGEMENT
+        });
     }
     hello
 }
@@ -1655,8 +1657,10 @@ pub enum Feed<S> {
     /// Broadcast frames. A thread `selected` names, or the one the client's
     /// window shows, streams at `SELECTED_FRAME`.
     Events { selected: S },
-    /// The change log; with `turns`, its `turns` rows too (`tail::TURNS`).
-    Tail { turns: bool },
+    /// The change log; with `turns`, its `turns` rows too (`tail::TURNS`),
+    /// and with `skip_fork_items` (`FORK_COPY_FILTER`), bulk-copied fork items
+    /// are omitted and replaced by `river-pilot-transcript-stale` on completion.
+    Tail { turns: bool, skip_fork_items: bool },
 }
 
 /// Serves one data connection: broadcast frames through the forwarder,
@@ -1866,12 +1870,16 @@ where
                 Ok(())
             })
         }
-        Feed::Tail { turns } => tokio::spawn(super::tail::feed(
+        Feed::Tail {
+            turns,
+            skip_fork_items,
+        } => tokio::spawn(super::tail::feed(
             core.clone(),
             cursor_changes,
             events,
             frames,
             turns,
+            skip_fork_items,
             inbound.delta_rev,
             inbound.delta_tool,
             inbound.shared_client,

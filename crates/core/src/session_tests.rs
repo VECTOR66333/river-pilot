@@ -1295,7 +1295,7 @@ impl crate::peers::Session for WarpRecorder {
     }
 
     fn state(&self) -> Value {
-        json!({"state": "connected"})
+        json!({"state": "connected", "daemon": {"capabilities": crate::peers::dial_capabilities()}})
     }
 }
 
@@ -1670,7 +1670,7 @@ impl crate::peers::Session for Bridge {
     }
 
     fn state(&self) -> Value {
-        json!({"state": "connected"})
+        json!({"state": "connected", "daemon": {"capabilities": crate::peers::dial_capabilities()}})
     }
 }
 
@@ -1760,6 +1760,7 @@ async fn the_mac_sidebar_order_holds_for_its_own_and_the_vms_threads() -> Result
                 id: vm_b.into(),
                 position: 0,
                 warp: None,
+                raise_only: false,
             },
         },
     )
@@ -1839,6 +1840,7 @@ fn a_peer_that_predates_hub_local_order_is_never_asked_to_reorder() {
             id: "t".into(),
             position: 0,
             warp: None,
+            raise_only: false,
         },
         crate::action::Action::MoveWarp {
             warp: "w".into(),
@@ -2399,6 +2401,7 @@ async fn a_move_answers_with_revisions_its_rows_confirm() -> Result<()> {
             id: id.into(),
             position: 0,
             warp: warp.map(str::to_owned),
+            raise_only: false,
         },
     };
 
@@ -8882,6 +8885,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 id: move_pub_tid.clone(),
                 position: 0,
                 warp: Some(move_pub_warp_id.0.clone()),
+                raise_only: false,
             },
         },
         None,
@@ -10932,7 +10936,8 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
             | "web_search"
             | "simulator"
             | "style_warp"
-            | "style_thread" => {
+            | "style_thread"
+            | crate::tools::TEAM_SHARE => {
                 let err = call_peer(&fx.private_owner, op, json!({}))
                     .await
                     .expect_err("peer workflow targeting private thread must be refused");

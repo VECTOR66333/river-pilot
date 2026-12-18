@@ -9,6 +9,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -34,11 +35,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalDensity
@@ -57,14 +63,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.util.lerp
 
-// The same page, bubble and card swatches as the iOS conversation, including explicit dark appearance.
 internal object ConversationColors {
     private val dark: Boolean @Composable get() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val page: Color @Composable get() = if (dark) Color(0xFF0E0E0D) else Color(0xFFF3F2EE)
-    val bubble: Color @Composable get() = if (dark) Color(0xFF242423) else Color(0xFFEBEAE5)
-    val card: Color @Composable get() = if (dark) Color(0xFF181817) else Color(0xFFFDFCFA)
-    val control: Color @Composable get() = if (dark) Color(0xFF262624) else Color(0xFFEFECE6)
-    val controlBorder: Color @Composable get() = if (dark) Color(0xFF343431) else Color(0xFFE2E0D8)
+    val page: Color @Composable get() = if (dark) Color(0xFF141414) else Color(0xFFFAFAF9)
+    val bubble: Color @Composable get() = if (dark) Color(0xFF2A2A2A) else Color(0xFFEDEDEB)
+    val card: Color @Composable get() = if (dark) Color(0xFF222222) else Color.White
+    val control: Color @Composable get() = if (dark) Color(0xFF303030) else Color(0xFFF5F5F3)
+    val controlBorder: Color @Composable get() = if (dark) Color(0xFF444444) else Color(0xFFDCDED9)
+    val answer: Color @Composable get() = if (dark) Color(0xFF1B2433) else Color(0xFFF5F9FF)
+    val answerBorder: Color @Composable get() = RiverPilotPalette.unread.copy(alpha = if (dark) 0.35f else 0.30f)
+    val code: Color @Composable get() = if (dark) Color(0xFF2B2B2B) else Color(0xFFF0F0EE)
+    val send: Color @Composable get() = if (dark) Color(0xFFE3E3E3) else Color(0xFF303030)
 }
 
 /**
@@ -101,13 +110,16 @@ internal val LocalChatRecompositionObserver =
     staticCompositionLocalOf<ChatRecompositionObserver?> { null }
 
 @Composable
-internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list: LazyListState, showJump: Boolean, jump: () -> Unit, entries: LazyListScope.() -> Unit) {
+internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list: LazyListState, showJump: Boolean, jump: () -> Unit, scrubber: @Composable BoxScope.() -> Unit, entries: LazyListScope.() -> Unit) {
     LocalChatRecompositionObserver.current?.let { observer ->
         SideEffect { observer.onTranscriptViewportComposed() }
     }
     Box(modifier) {
         LazyColumn(listModifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), content = entries)
+        val page = ConversationColors.page
+        Spacer(Modifier.fillMaxWidth().height(10.dp).background(Brush.verticalGradient(listOf(page, page.copy(alpha = 0f)))))
+        scrubber()
         if (showJump) JumpToLatest(Modifier.align(Alignment.BottomEnd).padding(12.dp), jump)
     }
 }
@@ -140,6 +152,8 @@ internal fun ConversationComposer(
     /** Keeps the composer expanded while an associated modal (such as the model sheet) is open. */
     keepExpanded: Boolean = false,
     dictation: Dictation? = null,
+    onQueueAfterTurn: (() -> Unit)? = null,
+    composerFocus: FocusRequester = remember { FocusRequester() },
 ) {
     LocalChatRecompositionObserver.current?.let { observer ->
         SideEffect { observer.onComposerComposed() }
@@ -152,7 +166,11 @@ internal fun ConversationComposer(
     val colors = MaterialTheme.colorScheme
     val control = ConversationColors.control
     val controlBorder = ConversationColors.controlBorder
-    val placeholder = if (writtenAnswer) "Or answer in your own words…" else "Message…"
+    val placeholder = when {
+        writtenAnswer -> "Or answer in your own words…"
+        onQueueAfterTurn != null -> stringResource(R.string.conversation_hold_to_queue)
+        else -> "Message…"
+    }
     val showModelPill = !writtenAnswer && modelLabel != null && onChooseModel != null
     var focused by remember { mutableStateOf(false) }
     val density = LocalDensity.current
@@ -182,11 +200,11 @@ internal fun ConversationComposer(
         val p = if (canFitTwoRows) progress.coerceIn(0f, 1f) else 0f
         val maxHeightPx = with(density) { (maxHeight / 2).roundToPx() }
         Surface(
-            shape = RoundedCornerShape(lerp(28.dp, 24.dp, p)),
+            shape = RoundedCornerShape(lerp(20.dp, 16.dp, p)),
             color = ConversationColors.card,
             contentColor = colors.onSurface,
-            border = BorderStroke(0.5.dp, colors.outlineVariant),
-            shadowElevation = 2.dp,
+            border = BorderStroke(1.dp, controlBorder),
+            shadowElevation = 1.dp,
         ) {
             Layout(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
@@ -208,12 +226,12 @@ internal fun ConversationComposer(
                                 bottom = lerp(8.dp, 6.dp, p),
                             ),
                             onFocusChange = { focused = it },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().focusRequester(composerFocus),
                         )
                     }
                     if (session == null && onAttach != null) {
                         Box(Modifier.layoutId(ComposerSlot.Attach)) {
-                            ComposerAttachButton(onAttach, canAttach, control, controlBorder)
+                            ComposerAttachButton(onAttach, canAttach)
                         }
                     }
                     if (session != null && canFitTwoRows) {
@@ -251,7 +269,7 @@ internal fun ConversationComposer(
                                 // Reserve the slot during preflight and never put Stop under a second tap.
                                 Spacer(Modifier.size(RiverPilotMetrics.touchTarget))
                             }
-                            ComposerSendButton(writtenAnswer, canSend && session == null, onSend)
+                            ComposerSendButton(writtenAnswer, canSend && session == null, onSend, onQueueAfterTurn)
                         }
                     }
                 },
@@ -332,9 +350,17 @@ private fun ComposerTextField(
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
+    // Keep the IME selection while typing. A quote or other external edit leaves the caret
+    // after the inserted text, not at the old selection before it.
+    var editing by remember { mutableStateOf(TextFieldValue()) }
+    val value = if (editing.text == text) editing else TextFieldValue(text, TextRange(text.length))
+    SideEffect { editing = value }
     BasicTextField(
-        value = text,
-        onValueChange = onChange,
+        value = value,
+        onValueChange = {
+            editing = it
+            if (it.text != text) onChange(it.text)
+        },
         enabled = editable,
         maxLines = 6,
         modifier =
@@ -360,12 +386,9 @@ private fun ComposerTextField(
 private fun ComposerAttachButton(
     onAttach: () -> Unit,
     canAttach: Boolean,
-    control: Color,
-    controlBorder: Color,
 ) {
     val colors = MaterialTheme.colorScheme
     val attachTint = if (canAttach) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)
-    val attachFill = if (canAttach) control else control.copy(alpha = 0.55f)
     Box(
         modifier =
             Modifier
@@ -375,21 +398,12 @@ private fun ComposerAttachButton(
                 .testTag("attach"),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            modifier = Modifier.size(40.dp),
-            shape = CircleShape,
-            color = attachFill,
-            border = BorderStroke(0.5.dp, controlBorder),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    Icons.Filled.Add,
-                    stringResource(R.string.conversation_attach_files),
-                    Modifier.size(20.dp),
-                    tint = attachTint,
-                )
-            }
-        }
+        Icon(
+            Icons.Filled.Add,
+            stringResource(R.string.conversation_attach_files),
+            Modifier.size(24.dp),
+            tint = attachTint,
+        )
     }
 }
 
@@ -428,7 +442,7 @@ private fun ComposerModelPill(
         ) {
             Row(
                 Modifier
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 34.dp)
                     .padding(start = 12.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -482,14 +496,14 @@ private fun ComposerStopButton(
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.size(40.dp),
+            modifier = Modifier.size(34.dp),
             shape = CircleShape,
             color = stopFill,
-            border = BorderStroke(0.5.dp, controlBorder),
+            border = BorderStroke(1.dp, controlBorder),
         ) {
             Box(contentAlignment = Alignment.Center) {
                 if (stop.canSubmit) {
-                    Box(Modifier.size(13.dp).background(stopTint, RoundedCornerShape(2.5.dp)))
+                    Box(Modifier.size(11.dp).background(stopTint, RoundedCornerShape(2.dp)))
                 } else {
                     CircularProgressIndicator(Modifier.size(18.dp), color = stopTint, strokeWidth = 2.dp)
                 }
@@ -503,30 +517,49 @@ private fun ComposerSendButton(
     writtenAnswer: Boolean,
     canSend: Boolean,
     onSend: () -> Unit,
+    onQueueAfterTurn: (() -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     Box {
+        val offersQueue = canSend && onQueueAfterTurn != null
+        var menu by remember(offersQueue) { mutableStateOf(false) }
         val sendLabel = if (writtenAnswer) "Send written answer" else "Send"
         val sendModifier =
             Modifier.size(RiverPilotMetrics.touchTarget)
                 .clip(CircleShape)
-                .clickable(
+                .combinedClickable(
                     enabled = canSend,
                     role = Role.Button,
+                    onLongClickLabel = if (offersQueue) stringResource(R.string.conversation_send_options) else null,
+                    onLongClick = if (offersQueue) ({ menu = true }) else null,
                     onClickLabel = sendLabel,
                     onClick = onSend,
                 )
                 .testTag("send")
         Box(sendModifier, contentAlignment = Alignment.Center) {
             Box(
-                Modifier.size(40.dp).background(if (canSend) colors.primary else colors.onSurface.copy(alpha = 0.07f), CircleShape),
+                Modifier.size(36.dp).background(ConversationColors.send.copy(alpha = if (canSend) 1f else 0.48f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     painterResource(R.drawable.ic_thread_arrow_up),
                     sendLabel,
                     Modifier.size(18.dp),
-                    tint = if (canSend) colors.onPrimary else colors.onSurfaceVariant,
+                    tint = colors.onPrimary,
+                )
+            }
+        }
+        if (onQueueAfterTurn != null && canSend) {
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.conversation_send_after_turn)) },
+                    onClick = { menu = false; onQueueAfterTurn() },
+                    modifier = Modifier.testTag("send-after-turn"),
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.conversation_steer_now)) },
+                    onClick = { menu = false; onSend() },
+                    modifier = Modifier.testTag("send-steer-now"),
                 )
             }
         }

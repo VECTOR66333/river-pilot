@@ -3913,10 +3913,12 @@ pub fn take_in(
             "A message is being delivered to thread {id} here; retry the import"
         )));
     };
-    let (outcome, thread) = state
-        .store
-        .lock()
-        .import_thread(manifest, from_host, from_name)?;
+    let (outcome, thread) = {
+        let g = crate::team_sharing::rpcs::lock_share_mutations();
+        let a = crate::team_sharing::WarpWriteAuth::unshared_only();
+        let mut st = state.store.lock();
+        st.import_thread_authorized(manifest, from_host, from_name, (&a, &g))?
+    };
     if outcome == crate::records::Import::Replaced {
         state.agent.drop_session(&thread.id);
     }

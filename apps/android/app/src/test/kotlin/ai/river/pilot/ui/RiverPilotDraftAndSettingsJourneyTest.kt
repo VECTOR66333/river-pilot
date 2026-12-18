@@ -9,6 +9,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -361,7 +362,8 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithText("Saved conversations").assertIsDisplayed()
         compose.onNodeWithContentDescription("Back").performClick()
         compose.onNodeWithText("Done").performClick()
-        compose.onNodeWithTag("settings").assertTextContains("Mac mini").performClick()
+        compose.onNodeWithTag("sidebar-host").assertIsDisplayed().assertTextContains("Mac mini")
+        compose.onNodeWithTag("settings").assertContentDescriptionEquals("Mac mini").performClick()
         second.assertIsSelected()
         compose.onNodeWithText("Dark").assertHasClickAction()
         host.publishMacs(includeSecond = false)

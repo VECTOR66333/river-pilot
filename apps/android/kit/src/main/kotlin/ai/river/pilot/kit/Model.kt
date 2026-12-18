@@ -132,7 +132,7 @@ data class RiverPilotThread(
      * message until the question is answered.
      *
      * The store sends a steer once, to a host that takes one safely (`Capabilities.steers`), and
-     * never keeps one to send later; any other message waits for the turn (`ThreadStore.send`).
+     * uses the legacy delivery for deferred sends. Holding Send can explicitly wait for the turn.
      */
     val sendDelivery: Delivery get() = if (status == ThreadStatus.Waiting) Delivery.Queue else Delivery.Steer
 
@@ -274,16 +274,27 @@ data class Attachment(
 /** How a message reaches a thread that is working (`Delivery` in `core/src/queue.rs`). */
 @Serializable
 enum class Delivery {
-    /** Waits for the running turn to end, then starts the next one. */
+    /** Legacy phone send. Current hosts treat this as a steer, not an explicit queue request. */
     @SerialName("queue")
     Queue,
+
+    /** Only this delivery asks a capable host to wait for the running turn to end. */
+    @SerialName("queue_after_turn")
+    QueueAfterTurn,
 
     /** Joins the running turn at its next model call; on an idle thread it starts a turn. */
     @SerialName("steer")
     Steer,
     ;
 
-    val wire: String get() = if (this == Queue) "queue" else "steer"
+    val wire: String get() = when (this) {
+        Queue -> "queue"
+        QueueAfterTurn -> "queue_after_turn"
+        Steer -> "steer"
+    }
+
+    /** Never replay a live steer as such. Keep the explicit queue choice intact. */
+    internal val deferred: Delivery get() = if (this == Steer) Queue else this
 }
 
 @Serializable
@@ -473,6 +484,10 @@ data class Capabilities(
     val directPair: Boolean? = null,
     /** The proxied computer re-issues `direct_pair` offers idempotently for an already-paired phone key. */
     val directPairRecoverable: Boolean? = null,
+    val awayHosts: Boolean? = null,
+    val queueAfterTurn: Boolean? = null,
+    val mergePr: Boolean? = null,
+    val buildPlan: Boolean? = null,
 )
 
 /** One model of the `models` result, with the choices the desktop's picker offers for it. */
@@ -771,6 +786,8 @@ data class TranscriptPage(
     val items: List<Item>,
     val related: List<Item>? = null,
     val before: Long? = null,
+    /** A hub served its replica, possibly before the new host list reached the phone. */
+    val stale: JsonObject? = null,
 )
 
 /**
@@ -1006,6 +1023,7 @@ data class DashboardPR(
     val mergeQueue: String? = null,
     val autoMerge: Boolean,
     val lastCheckedAt: String? = null,
+    val checkDetails: List<@Serializable(with = CheckDetailsSerializer::class) PullRequestCheck>? = null,
 ) {
     val statusLabel: String
         get() =

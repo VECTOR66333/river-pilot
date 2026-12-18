@@ -19,6 +19,18 @@ import java.util.UUID
 internal class PhoneStorage(root: File, relay: String) {
     private val directory = File(root, fileId(relay))
     private val outbox = File(directory, "outbox.json")
+    private val starts = File(directory, "thread-starts.json")
+
+    // Separate from both message queues: older clients cannot replay or rewrite these as sends.
+    fun readThreadStarts(): List<QueuedThread> = try {
+        Files.newInputStream(starts.toPath()).buffered().use { RiverPilotJson.decodeFromStream<List<QueuedThread>>(it) }
+    } catch (missing: NoSuchFileException) {
+        emptyList()
+    }
+
+    fun writeThreadStarts(rows: List<QueuedThread>) = replace(starts, durable = true) {
+        RiverPilotJson.encodeToStream(rows, it)
+    }
 
     /**
      * The sends a build from before attachments must not replay: it would send each as a plain
@@ -28,6 +40,11 @@ internal class PhoneStorage(root: File, relay: String) {
      * upgrade.
      */
     private val newerOutbox = File(directory, "outbox-2.json")
+
+    // Previous builds quarantine a whole outbox on an unknown delivery. Keep explicit queues
+    // and their FIFO tails out of both older files until those commands leave the outbox.
+    private val afterTurnOutbox = File(directory, "outbox-3.json")
+    private var protectedRequests = emptySet<Request>()
 
     @Serializable
     data class Envelope(val host: String, val send: PendingSend)
@@ -41,16 +58,27 @@ internal class PhoneStorage(root: File, relay: String) {
     @Serializable
     private data class Placed(val index: Int, val host: String, val send: PendingSend, val order: List<Request>? = null)
 
+    // Older readers require non-null snapshot/items. Keep replica payloads out of both
+    // fields so rollback skips them, but still clears and evicts the same cache files.
     @Serializable
-    data class Sidebar(val id: String, val name: String, val lastSeen: Long, val snapshot: Snapshot) {
-        fun offline() = HostState(
-            id, name, online = false, lastSeen = lastSeen, snapshot = snapshot,
-            warps = snapshot.warps.orEmpty(), repoUrls = snapshot.repoUrls.orEmpty(),
-        )
+    private data class Sidebar(
+        val id: String, val name: String, val lastSeen: Long,
+        val snapshot: Snapshot? = null, val replica: Snapshot? = null,
+    ) {
+        fun offline(): HostState? {
+            val data = replica ?: snapshot ?: return null
+            return HostState(
+                id, name, online = false, lastSeen = lastSeen, snapshot = data,
+                warps = data.warps.orEmpty(), repoUrls = data.repoUrls.orEmpty(), hubCopy = replica != null,
+            )
+        }
     }
 
     @Serializable
-    data class Conversation(val host: String, val thread: String, val before: Long?, val items: List<Item>)
+    private data class Conversation(
+        val host: String, val thread: String, val before: Long?,
+        val items: List<Item>? = null, val replica: List<Item>? = null,
+    )
 
     @Serializable
     private data class HostHeader(val host: String)
@@ -59,15 +87,30 @@ internal class PhoneStorage(root: File, relay: String) {
 
     /** Last verified command IDs in each file, including the first write of a partially completed save. */
     private var plainCommands = emptySet<String>()
+    private var newerCommands = emptySet<String>()
+    private var afterTurnCommands = emptySet<String>()
     var savedCommands = emptySet<String>()
         private set
 
-    /** A malformed file is kept intact; the independent, readable half of the queue is still restored. */
+    /** A malformed file is kept intact; the independent, readable files are still restored. */
     fun readOutbox(onQuarantined: (String) -> Unit = {}): List<Envelope> {
         val plain = readQueue<List<Envelope>>(outbox, onQuarantined).orEmpty()
         val newer = readQueue<List<Placed>>(newerOutbox, onQuarantined).orEmpty()
+        val afterTurn = readQueue<List<Placed>>(afterTurnOutbox, onQuarantined).orEmpty()
         plainCommands = plain.mapNotNullTo(HashSet()) { it.send.commandId }
-        savedCommands = newer.mapNotNullTo(plainCommands.toMutableSet()) { it.send.commandId }
+        newerCommands = newer.mapNotNullTo(HashSet()) { it.send.commandId }
+        rememberProtected(afterTurn)
+        savedCommands = plainCommands + newerCommands + afterTurnCommands
+        return merge(merge(plain, newer), afterTurn)
+    }
+
+    private fun rememberProtected(entries: List<Placed>) {
+        protectedRequests = entries.mapTo(HashSet()) { Request(it.host, it.send.item.threadId, it.send.id) }
+        afterTurnCommands = entries.mapNotNullTo(HashSet()) { it.send.commandId }
+    }
+
+    private fun merge(plain: List<Envelope>, newer: List<Placed>): List<Envelope> {
+        if (newer.isEmpty()) return plain
         val order = newer.firstOrNull()?.order
         if (order != null) {
             val remaining = (plain + newer.map { Envelope(it.host, it.send) }).associateByTo(LinkedHashMap()) { it.request() }
@@ -96,59 +139,78 @@ internal class PhoneStorage(root: File, relay: String) {
     }
 
     fun writeOutbox(entries: List<Envelope>) {
-        val newer = ArrayList<Placed>()
-        entries.forEachIndexed { index, entry ->
-            if (!entry.send.isLegacyShape) {
-                val order = if (newer.isEmpty()) entries.map { it.request() } else null
-                newer.add(Placed(index, entry.host, entry.send, order))
-            }
+        // Never move a protected tail back to an older file after its head is acknowledged:
+        // a crash between two replacements would lose it or let a rollback replay it out of order.
+        val protectedThreads = HashSet<ThreadKey>()
+        // Newer files first: restore coalesces by request ID after a partial write.
+        val (afterTurn, older) = writeSidecar(afterTurnOutbox, entries) { entry ->
+            val key = ThreadKey(entry.host, entry.send.item.threadId)
+            if (entry.send.delivery == Delivery.QueueAfterTurn || entry.request() in protectedRequests) protectedThreads.add(key)
+            key in protectedThreads
         }
-        // The newer file first: a crash between the two can leave a request in both files.
-        // Restore coalesces by request ID. Older builds still only read the plain messages.
-        if (newer.isEmpty()) Files.deleteIfExists(newerOutbox.toPath())
-        else replace(newerOutbox, durable = true) { RiverPilotJson.encodeToStream(newer, it) }
-        val newerCommands = newer.mapNotNullTo(HashSet()) { it.send.commandId }
+        rememberProtected(afterTurn)
         try {
-            val plain = entries.filter { it.send.isLegacyShape }
+            val (newer, plain) = writeSidecar(newerOutbox, older) { !it.send.isLegacyShape }
+            newerCommands = newer.mapNotNullTo(HashSet()) { it.send.commandId }
             replace(outbox, durable = true) { RiverPilotJson.encodeToStream(plain, it) }
             plainCommands = plain.mapNotNullTo(HashSet()) { it.send.commandId }
         } finally {
-            savedCommands = plainCommands + newerCommands
+            savedCommands = plainCommands + newerCommands + afterTurnCommands
         }
     }
 
-    fun readCache(): Cache {
-        val hosts = records<Sidebar>("sidebar", SIDEBAR_BYTES).map(Sidebar::offline)
-        val transcripts = records<Conversation>("threads", THREAD_BYTES).associate { row ->
-            ThreadKey(row.host, row.thread) to TranscriptState(loaded = true, before = row.before).withItems(row.items)
+    /** Partition by format, keeping the original order so a rollback can rewrite the older files. */
+    private fun writeSidecar(
+        file: File,
+        entries: List<Envelope>,
+        belongs: (Envelope) -> Boolean,
+    ): Pair<List<Placed>, List<Envelope>> {
+        val placed = ArrayList<Placed>()
+        val older = ArrayList<Envelope>()
+        entries.forEachIndexed { index, entry ->
+            if (belongs(entry)) {
+                val order = if (placed.isEmpty()) entries.map { it.request() } else null
+                placed.add(Placed(index, entry.host, entry.send, order))
+            } else older.add(entry)
         }
+        if (placed.isEmpty()) Files.deleteIfExists(file.toPath())
+        else replace(file, durable = true) { RiverPilotJson.encodeToStream(placed, it) }
+        return placed to older
+    }
+
+    fun readCache(): Cache {
+        val hosts = records<Sidebar>("sidebar", SIDEBAR_BYTES).mapNotNull(Sidebar::offline)
+        val transcripts = records<Conversation>("threads", THREAD_BYTES).mapNotNull { row ->
+            val items = row.replica ?: row.items ?: return@mapNotNull null
+            ThreadKey(row.host, row.thread) to TranscriptState(loaded = true, before = row.before, hubCopy = row.replica != null).withItems(items)
+        }.toMap()
         return Cache(hosts, transcripts)
     }
 
     fun saveSidebar(host: HostState) {
         val snapshot = host.snapshot?.copy(warps = host.warps, repoUrls = host.repoUrls) ?: return
-        val row = Sidebar(host.id, host.name, host.lastSeen, snapshot)
         val file = File(File(directory, "sidebar"), fileId(host.id))
-        if (writeSidebar(file, row, host)) {
+        if (writeSidebar(file, snapshot, host)) {
             trim(file.parentFile!!)
         }
         // If even the smallest tier (host metadata + capabilities + warps with zero rows) still
         // exceeds SIDEBAR_BYTES, keep any previous cached sidebar intact rather than deleting it.
     }
 
-    private fun writeSidebar(file: File, row: Sidebar, host: HostState): Boolean {
-        if (writeBoundedRecord(file, row, SIDEBAR_BYTES)) return true
+    private fun writeSidebar(file: File, snapshot: Snapshot, host: HostState): Boolean {
+        fun record(data: Snapshot) = if (host.hubCopy) Sidebar(host.id, host.name, host.lastSeen, replica = data)
+            else Sidebar(host.id, host.name, host.lastSeen, snapshot = data)
+        if (writeBoundedRecord(file, record(snapshot), SIDEBAR_BYTES)) return true
 
         // Fallback tiers only run for >8 MiB snapshots: check fit with a zero-disk counting sink
         // first so failing tiers never spill 8 MiB temp files to disk.
         fun fit(snapshot: Snapshot): Boolean {
-            val candidate = row.copy(snapshot = snapshot)
+            val candidate = record(snapshot)
             return fitsWithinLimit(candidate, SIDEBAR_BYTES) &&
                 writeBoundedRecord(file, candidate, SIDEBAR_BYTES)
         }
 
         // Keep the full sidebar when stripping non-pending items and repo URLs is enough.
-        val snapshot = row.snapshot
         val pendingItems = snapshot.items.filter { it.isPendingRequest }
         if (fit(snapshot.copy(items = pendingItems, repoUrls = null))) return true
 
@@ -227,7 +289,7 @@ internal class PhoneStorage(root: File, relay: String) {
         var bestMid = -1
         while (low <= high) {
             val mid = (low + high) ushr 1
-            val attempt = row.copy(snapshot = minimal.copy(sidebarThreads = cappedRows.take(mid)))
+            val attempt = record(minimal.copy(sidebarThreads = cappedRows.take(mid)))
             if (fitsWithinLimit(attempt, SIDEBAR_BYTES)) {
                 bestMid = mid
                 low = mid + 1
@@ -238,7 +300,7 @@ internal class PhoneStorage(root: File, relay: String) {
         if (bestMid >= 0) {
             return writeBoundedRecord(
                 file,
-                row.copy(snapshot = minimal.copy(sidebarThreads = cappedRows.take(bestMid))),
+                record(minimal.copy(sidebarThreads = cappedRows.take(bestMid))),
                 SIDEBAR_BYTES,
             )
         }
@@ -274,7 +336,9 @@ internal class PhoneStorage(root: File, relay: String) {
                 return
             }
             val before = if (items.size < state.items.size) items.firstOrNull()?.seq ?: state.before else state.before
-            if (writeBoundedRecord(file, Conversation(key.host, key.thread, before, items), THREAD_BYTES)) {
+            val row = if (state.hubCopy) Conversation(key.host, key.thread, before, replica = items)
+                else Conversation(key.host, key.thread, before, items = items)
+            if (writeBoundedRecord(file, row, THREAD_BYTES)) {
                 trim(folder)
                 return
             }

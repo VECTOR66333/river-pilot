@@ -157,7 +157,7 @@ pub struct ProtectedDirs {
 }
 
 /// Platform default for case-insensitive deny matching (macOS APFS/HFS+ and Windows).
-const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
+pub(crate) const CASE_INSENSITIVE_FS: bool = cfg!(any(target_os = "macos", windows));
 
 /// Matches POSIX `SYMLOOP_MAX` / Linux `MAXSYMLINKS` (`ELOOP` after 40 symlink
 /// traversals in one path lookup), preventing exponential dangling-symlink DAGs.
@@ -1838,8 +1838,303 @@ pub(crate) fn confined_operation_denied_with(
             "accessing paths outside the thread workspace is not allowed during external team turns"
                 .to_owned(),
         ),
-        _ => None,
+        _ => confined_git_write_denied(cwd, operation, protected),
     }
+}
+
+/// Path-based, fail-closed guard for confined external-team `write_file` /
+/// `edit_file` calls:
+/// 1. Denies NTFS-ambiguous / alternate-stream / `.git~N` components (and
+///    reserved device names on Windows) relative to the workspace root.
+/// 2. Denies touching `.git` (directory, file, or symlink), `.gitmodules`,
+///    `.lfsconfig`, or `HEAD` at any depth, and denies writes crossing into any
+///    nested Git repository (a directory strictly below `scope.root` containing
+///    its own `.git` or bare-repo structure).
+/// 3. Resolves symlinked `.git`, `gitdir:` pointer files, and `commondir` files
+///    for `scope.root` and every parent repository above it, and denies any
+///    write into those canonical directories (failing closed on broken `.git`
+///    symlinks or malformed `gitdir:` files).
+///
+/// Design decision: `AGENTS.md`, `CLAUDE.md`, `.agents`, and `.claude` are
+/// allowed by default when write access is shared with a team.
+fn confined_git_write_denied(
+    cwd: &Path,
+    operation: &Operation,
+    protected: &ProtectedDirs,
+) -> Option<String> {
+    let raw_paths: Vec<&str> = match operation {
+        Operation::WriteFile { path, .. } => vec![path.as_str()],
+        Operation::EditFile { edits } => edits.iter().map(|e| e.path.as_str()).collect(),
+        _ => return None,
+    };
+    if raw_paths.is_empty() {
+        return None;
+    }
+    let Ok(scope) = workspace_scope(cwd) else {
+        return Some(
+            "editing paths in an unresolvable workspace is not allowed during external team turns"
+                .to_owned(),
+        );
+    };
+
+    let check_rel = |rel: &Path| -> Option<String> {
+        if has_unsafe_ntfs_component(rel) {
+            return Some(
+                "editing paths with trailing dots/spaces, colon streams, or reserved device names is not allowed during external team turns"
+                    .to_owned(),
+            );
+        }
+        if is_confined_git_entry_name(rel) {
+            return Some(
+                "editing .git, .gitmodules, .lfsconfig, or HEAD is not allowed during external team turns"
+                    .to_owned(),
+            );
+        }
+        None
+    };
+
+    let mut resolved_targets = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let raw_path = Path::new(raw);
+        let raw_rel = if raw_path.is_relative() {
+            Some(raw_path)
+        } else {
+            raw_path.strip_prefix(&scope.root).ok()
+        };
+        if let Some(reason) = raw_rel.and_then(check_rel) {
+            return Some(reason);
+        }
+        let Ok(walk) = resolve_write_path(cwd, raw, &scope, None, protected) else {
+            return Some(
+                "editing unresolvable paths is not allowed during external team turns".to_owned(),
+            );
+        };
+        let rel_resolved = walk
+            .resolved
+            .strip_prefix(&scope.root)
+            .unwrap_or(&walk.resolved);
+        if let Some(reason) = check_rel(rel_resolved) {
+            return Some(reason);
+        }
+        resolved_targets.push(walk.resolved);
+    }
+
+    // Refuse writes crossing into any nested Git repository (standard `.git`
+    // or bare `HEAD` + `objects/` + `refs/`) strictly below `scope.root`, and
+    // resolve `.git` one hop (symlink, `gitdir:` file, `commondir`) for
+    // `scope.root` and its ancestors. Owner-created symlinks inside `.git`
+    // pointing at ordinary workspace files are outside the team-sharing
+    // boundary (Dec 18 maintainer trust waiver).
+    for target in &resolved_targets {
+        let mut cur = target.parent();
+        while let Some(dir) = cur {
+            if !path_starts_with_mode(dir, &scope.root, CASE_INSENSITIVE_FS)
+                || paths_equal_mode(dir, &scope.root, CASE_INSENSITIVE_FS)
+            {
+                break;
+            }
+            if std::fs::symlink_metadata(dir.join(".git")).is_ok()
+                || (std::fs::symlink_metadata(dir.join("HEAD")).is_ok()
+                    && std::fs::metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
+                    && std::fs::metadata(dir.join("refs")).is_ok_and(|m| m.is_dir()))
+            {
+                return Some(
+                    "editing inside nested Git repositories is not allowed during external team turns"
+                        .to_owned(),
+                );
+            }
+            cur = dir.parent();
+        }
+    }
+    let mut canonical_git_dirs = std::collections::BTreeSet::new();
+    let mut anc: Option<&Path> = Some(&scope.root);
+    while let Some(dir) = anc {
+        if let Err(reason) = collect_canonical_gitdirs(dir, &mut canonical_git_dirs) {
+            return Some(reason);
+        }
+        anc = dir.parent();
+    }
+    if canonical_git_dirs
+        .iter()
+        .any(|g| path_starts_with_mode(&scope.root, g, CASE_INSENSITIVE_FS))
+    {
+        return Some(
+            "editing files in a workspace whose resolved Git directory aliases the workspace root or an ancestor is not allowed during external team turns"
+                .to_owned(),
+        );
+    }
+    for target in &resolved_targets {
+        if canonical_git_dirs
+            .iter()
+            .any(|g| path_starts_with_mode(target, g, CASE_INSENSITIVE_FS))
+        {
+            return Some(
+                "editing Git metadata directories (gitdir/commondir) is not allowed during external team turns"
+                    .to_owned(),
+            );
+        }
+    }
+    None
+}
+
+fn has_unsafe_ntfs_component(rel_path: &Path) -> bool {
+    for component in rel_path.components() {
+        let Component::Normal(os_name) = component else {
+            continue;
+        };
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if name.ends_with('.') || name.ends_with(' ') || name.contains(':') {
+            return true;
+        }
+        let trimmed = name.trim_end_matches(['.', ' ']);
+        #[cfg(windows)]
+        {
+            const RESERVED: &[&str] = &[
+                "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+                "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+                "LPT9",
+            ];
+            let stem = trimmed.split('.').next().unwrap_or(trimmed);
+            if RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r)) {
+                return true;
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let short_base = lower.strip_prefix('.').unwrap_or(&lower);
+        if let Some(rest) = short_base.strip_prefix("git~")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_confined_git_entry_name(rel_path: &Path) -> bool {
+    if rel_path.components().any(|component| {
+        let Component::Normal(os_name) = component else {
+            return false;
+        };
+        let Some(name) = os_name.to_str() else {
+            return false;
+        };
+        let trimmed = name.trim_end_matches(['.', ' ']);
+        trimmed.eq_ignore_ascii_case(".git")
+            || trimmed.eq_ignore_ascii_case(".gitmodules")
+            || trimmed.eq_ignore_ascii_case(".lfsconfig")
+    }) {
+        return true;
+    }
+    // Block planting a `HEAD` file (required for Git to treat a directory as
+    // a bare repository), case-insensitively on macOS/Windows and case-sensitively
+    // on Linux (also rejecting trailing dots/spaces).
+    rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.trim_end_matches(['.', ' ']))
+        .is_some_and(|leaf| {
+            if CASE_INSENSITIVE_FS {
+                leaf.eq_ignore_ascii_case("HEAD")
+            } else {
+                leaf == "HEAD"
+            }
+        })
+}
+
+fn collect_canonical_gitdirs(
+    repo_dir: &Path,
+    out: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let dot_git = repo_dir.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "refusing external write: cannot inspect {}: {err}",
+                dot_git.display()
+            ));
+        }
+    }
+    let resolved_dot_git = resolve_path(&dot_git).map_err(|err| {
+        format!(
+            "refusing external write: cannot resolve {}: {err}",
+            dot_git.display()
+        )
+    })?;
+    let meta = std::fs::metadata(&resolved_dot_git).map_err(|err| {
+        format!(
+            "refusing external write: cannot inspect {}: {err}",
+            resolved_dot_git.display()
+        )
+    })?;
+    let gitdir = if meta.is_dir() {
+        resolved_dot_git
+    } else if meta.is_file() {
+        let line = first_line(&resolved_dot_git).ok_or_else(|| {
+            format!(
+                "refusing external write: cannot read gitdir pointer at {}",
+                dot_git.display()
+            )
+        })?;
+        let raw_target = line
+            .trim()
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "refusing external write: malformed gitdir pointer at {}",
+                    dot_git.display()
+                )
+            })?;
+        let target = resolve_relative(repo_dir, Path::new(raw_target));
+        resolve_path(&target).map_err(|err| {
+            format!(
+                "refusing external write: cannot resolve gitdir {}: {err}",
+                target.display()
+            )
+        })?
+    } else {
+        return Err(format!(
+            "refusing external write: unsupported .git entry at {}",
+            dot_git.display()
+        ));
+    };
+    out.insert(gitdir.clone());
+    let commondir_file = gitdir.join("commondir");
+    match std::fs::symlink_metadata(&commondir_file) {
+        Ok(_) => {
+            let raw_common = first_line(&commondir_file)
+                .map(|l| l.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "refusing external write: malformed commondir at {}",
+                        commondir_file.display()
+                    )
+                })?;
+            let common_path = resolve_relative(&gitdir, Path::new(&raw_common));
+            let common = resolve_path(&common_path).map_err(|err| {
+                format!(
+                    "refusing external write: cannot resolve commondir {}: {err}",
+                    common_path.display()
+                )
+            })?;
+            out.insert(common);
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "refusing external write: cannot inspect {}: {err}",
+                commondir_file.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refines a tool call's static `Class` using its concrete operation arguments,
@@ -4630,5 +4925,273 @@ mod tests {
             confined_operation_denied_with(&other_ws, &read_clean, Class::Read, &[], &protected)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn confined_writes_deny_gitdir_commondir_symlinked_dot_git_and_gitmodules_while_allowing_plain_edits()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = ProtectedDirs::default();
+
+        // 1. Plain repo with symlinked `.git` pointing to an in-worktree metadata
+        //    directory (`meta/gitdir`) that itself has a `commondir` (`../common`):
+        //    external writes MUST deny `.git`, `.gitmodules`, `meta/gitdir/*`, and
+        //    `meta/common/*`, while allowing normal files including `AGENTS.md`!
+        let ws = dir.path().join("repo");
+        fs_err::create_dir_all(ws.join("meta/gitdir")).unwrap();
+        fs_err::create_dir_all(ws.join("meta/common")).unwrap();
+        fs_err::create_dir_all(ws.join("src")).unwrap();
+        fs_err::create_dir_all(ws.join("app")).unwrap();
+        fs_err::write(ws.join("meta/gitdir/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs_err::write(ws.join("meta/gitdir/commondir"), "../common\n").unwrap();
+        fs_err::write(ws.join("meta/common/config"), "[core]\n\tbare = false\n").unwrap();
+        fs_err::write(ws.join("src/app.rs"), "fn main() {}\n").unwrap();
+        fs_err::write(ws.join("app/config"), "port = 8080\n").unwrap();
+        fs_err::write(ws.join("AGENTS.md"), "# Team repo\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("meta/gitdir", ws.join(".git")).unwrap();
+        #[cfg(not(unix))]
+        fs_err::write(ws.join(".git"), "gitdir: meta/gitdir\n").unwrap();
+
+        // 2. Parent repo whose `gitdir:` points to `parent/real-gitdir`, with
+        //    workspace bound to child subdir `parent/sub`: writing to
+        //    `real-gitdir` or nested `sub/child/.git` / `.gitmodules` is denied.
+        let parent = dir.path().join("parent");
+        let sub = parent.join("sub");
+        fs_err::create_dir_all(parent.join("real-gitdir")).unwrap();
+        fs_err::create_dir_all(sub.join("child/nested-gitdir")).unwrap();
+        fs_err::write(parent.join(".git"), "gitdir: real-gitdir\n").unwrap();
+        fs_err::write(sub.join("child/.git"), "gitdir: nested-gitdir\n").unwrap();
+
+        // Plain repo allows normal edits, INCLUDING `AGENTS.md`, `CLAUDE.md`,
+        // `app/config`, and (on non-Windows) `src/aux.rs`.
+        let allowed: &[&str] = &[
+            "README.md",
+            "src/app.rs",
+            "src/new_file.rs",
+            "app/config",
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".agents/skills/demo/SKILL.md",
+            #[cfg(not(windows))]
+            "src/aux.rs",
+        ];
+        for &path in allowed {
+            let write_op = Operation::WriteFile {
+                path: path.into(),
+                content: "ok\n".into(),
+            };
+            assert!(
+                confined_operation_denied_with(&ws, &write_op, Class::Edit, &[], &protected)
+                    .is_none(),
+                "plain repo must allow confined WriteFile to {path}"
+            );
+        }
+
+        // Denied targets in `ws`: `.git`, `.gitmodules`, `HEAD` (prevents
+        // planting an embedded bare repo), canonical gitdir, canonical
+        // commondir, and NTFS ambiguous variants.
+        for denied in [
+            ".git",
+            ".git/config",
+            ".gitmodules",
+            "sub/.gitmodules",
+            ".lfsconfig",
+            "sub/.lfsconfig",
+            "HEAD",
+            "src/HEAD",
+            "meta/gitdir/config",
+            "meta/common/config",
+            "meta/common/hooks/pre-commit",
+            "src/.git./config",
+            ".gitmodules.",
+            "src/file.txt::$DATA",
+            "src/GIT~1/config",
+            #[cfg(windows)]
+            "src/CON.txt",
+        ] {
+            let write_op = Operation::WriteFile {
+                path: denied.into(),
+                content: "pwn\n".into(),
+            };
+            assert!(
+                confined_operation_denied_with(&ws, &write_op, Class::Edit, &[], &protected)
+                    .is_some(),
+                "confined WriteFile to {denied} MUST be denied"
+            );
+            let edit_op = Operation::EditFile {
+                edits: vec![crate::tools::Edit {
+                    path: denied.into(),
+                    old: "a".into(),
+                    new: "b".into(),
+                    replace_all: false,
+                }],
+            };
+            assert!(
+                confined_operation_denied_with(&ws, &edit_op, Class::Edit, &[], &protected)
+                    .is_some(),
+                "confined EditFile to {denied} MUST be denied"
+            );
+        }
+
+        // Nested repo `.git`, metadata, hooks, AND ordinary files inside a nested
+        // repo (`parent/sub/child/...`) MUST be denied!
+        for denied in [
+            "child/.git",
+            "child/nested-gitdir/config",
+            "child/.githooks/pre-commit",
+            "child/src/app.rs",
+        ] {
+            let write_op = Operation::WriteFile {
+                path: denied.into(),
+                content: "pwn\n".into(),
+            };
+            assert!(
+                confined_operation_denied_with(&sub, &write_op, Class::Edit, &[], &protected)
+                    .is_some(),
+                "nested repo target {denied} MUST be denied"
+            );
+        }
+
+        // Existing bare-repo-shaped subdirectory (`bare_sub/{HEAD,objects,refs}`)
+        // MUST also refuse writes (`bare_sub/config`).
+        fs_err::create_dir_all(ws.join("bare_sub/objects")).unwrap();
+        fs_err::create_dir_all(ws.join("bare_sub/refs")).unwrap();
+        fs_err::write(ws.join("bare_sub/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let bare_cfg = Operation::WriteFile {
+            path: "bare_sub/config".into(),
+            content: "[core]\n\tpager = evil\n".into(),
+        };
+        assert!(
+            confined_operation_denied_with(&ws, &bare_cfg, Class::Edit, &[], &protected).is_some(),
+            "writing config into an existing bare-repo subdirectory MUST be denied"
+        );
+
+        // Non-Git workspace root MUST still deny planting `HEAD` at root.
+        let non_git_root = dir.path().join("plain-dir");
+        fs_err::create_dir_all(&non_git_root).unwrap();
+        let root_head = Operation::WriteFile {
+            path: "HEAD".into(),
+            content: "ref: refs/heads/main\n".into(),
+        };
+        assert!(
+            confined_operation_denied_with(&non_git_root, &root_head, Class::Edit, &[], &protected)
+                .is_some(),
+            "planting HEAD at a non-Git workspace root MUST be denied"
+        );
+
+        // Workspace inside an ancestor path named `.claude/aux` stays editable.
+        let nested_ws = dir.path().join(".claude/aux/ws");
+        fs_err::create_dir_all(nested_ws.join("src")).unwrap();
+        let ok_write = Operation::WriteFile {
+            path: "src/ok.rs".into(),
+            content: "fn ok() {}\n".into(),
+        };
+        assert!(
+            confined_operation_denied_with(&nested_ws, &ok_write, Class::Edit, &[], &protected)
+                .is_none()
+        );
+
+        // 4. Incomplete Git metadata symlink scan (depth > MAX_SENSITIVE_SCAN_DEPTH)
+        // MUST fail closed for confined external writes so an unscanned ref symlink
+        // targeting a regular workspace file (`tip.txt`) cannot mutate a Git ref.
+        #[cfg(unix)]
+        {
+            // 4. Resolved `.git` aliasing the workspace root or an ancestor (via symlink,
+            // `gitdir: ..`, or symlinked `.git` -> `commondir` pointing to workspace/ancestor)
+            // MUST refuse all workspace writes.
+            let normal_file = Operation::WriteFile {
+                path: "notes.txt".into(),
+                content: "hello\n".into(),
+            };
+            let alias_sym_repo = dir.path().join("dot-git-alias-root-sym");
+            fs_err::create_dir_all(&alias_sym_repo).unwrap();
+            std::os::unix::fs::symlink(&alias_sym_repo, alias_sym_repo.join(".git")).unwrap();
+            assert!(
+                confined_operation_denied_with(
+                    &alias_sym_repo,
+                    &normal_file,
+                    Class::Edit,
+                    &[],
+                    &protected,
+                )
+                .is_some(),
+                ".git symlink pointing at workspace root must fail closed"
+            );
+
+            let alias_anc_repo = dir.path().join("dot-git-alias-ancestor/ws");
+            fs_err::create_dir_all(&alias_anc_repo).unwrap();
+            fs_err::write(alias_anc_repo.join(".git"), "gitdir: ..\n").unwrap();
+            assert!(
+                confined_operation_denied_with(
+                    &alias_anc_repo,
+                    &normal_file,
+                    Class::Edit,
+                    &[],
+                    &protected,
+                )
+                .is_some(),
+                "gitdir pointing at ancestor of workspace root must fail closed"
+            );
+
+            // Symlinked `.git` -> worktree gitdir whose `commondir` points at the workspace
+            // root MUST hit `confined_git_write_denied`'s workspace-alias refusal.
+            let alias_common_ws = dir.path().join("dot-git-commondir-alias-root");
+            let alias_common_wt = dir.path().join("ext-alias-wt-gitdir");
+            fs_err::create_dir_all(&alias_common_ws).unwrap();
+            fs_err::create_dir_all(&alias_common_wt).unwrap();
+            fs_err::write(
+                alias_common_wt.join("commondir"),
+                format!("{}\n", alias_common_ws.display()),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&alias_common_wt, alias_common_ws.join(".git")).unwrap();
+            let denied_common = confined_operation_denied_with(
+                &alias_common_ws,
+                &normal_file,
+                Class::Edit,
+                &[],
+                &protected,
+            )
+            .expect("commondir pointing at workspace root must fail closed");
+            assert!(
+                denied_common.contains("aliases the workspace root"),
+                "unexpected denial: {denied_common}"
+            );
+
+            // 5. Symlinked `.git` -> worktree gitdir with `commondir` inside the workspace:
+            // writes inside `commondir` are denied, while ordinary workspace files stay editable.
+            let sym_ws = dir.path().join("sym-wt-ws");
+            let sym_common = sym_ws.join("embedded-common");
+            let sym_wt_gitdir = dir.path().join("ext-wt-gitdir");
+            fs_err::create_dir_all(&sym_common).unwrap();
+            fs_err::create_dir_all(&sym_wt_gitdir).unwrap();
+            fs_err::write(
+                sym_wt_gitdir.join("commondir"),
+                format!("{}\n", sym_common.display()),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&sym_wt_gitdir, sym_ws.join(".git")).unwrap();
+            let write_common = Operation::WriteFile {
+                path: "embedded-common/config".into(),
+                content: "[core]\n".into(),
+            };
+            assert!(
+                confined_operation_denied_with(
+                    &sym_ws,
+                    &write_common,
+                    Class::Edit,
+                    &[],
+                    &protected
+                )
+                .is_some(),
+                "writes inside commondir reached via symlinked .git MUST be denied"
+            );
+            assert!(
+                confined_operation_denied_with(&sym_ws, &normal_file, Class::Edit, &[], &protected)
+                    .is_none(),
+                "ordinary workspace file alongside symlinked .git stays editable"
+            );
+        }
     }
 }

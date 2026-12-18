@@ -2626,6 +2626,14 @@ async fn read_one(core: &Core, caller: Option<&str>, raw: &str, bound: Duration)
         (allowed, prefix_index)
     };
     let restricted = allowed.is_some();
+    let ext_ok = local_briefs.is_empty() && !blocked_exact && !exact_non_brief && !restricted;
+    if ext_ok
+        && exact_peer.is_none()
+        && prefix_local_index.is_none()
+        && let Some(r) = crate::team_sharing::try_read_ext_brief(core, caller, id).await?
+    {
+        return Ok(r);
+    }
     if local_briefs.len() > 1 {
         bail!("Brief prefix {id} is ambiguous");
     }
@@ -2687,6 +2695,12 @@ async fn read_one(core: &Core, caller: Option<&str>, raw: &str, bound: Duration)
             .collect();
         return match matches.len() {
             0 => {
+                if !restricted
+                    && let Some(r) =
+                        crate::team_sharing::try_read_ext_brief(core, caller, id).await?
+                {
+                    return Ok(r);
+                }
                 if let Some(error) = peer_reads::unreachable_error(&scoped.index["unreachable"]) {
                     bail!("{error}");
                 }

@@ -22,8 +22,9 @@ data class FamilyPersistence(
 /**
  * Placement actions offered for [thread] when its owner advertises placement editing or undo.
  *
- * Mirrors desktop `threadMenu.tsx` for the placements Android lists (Active and Backlog):
- * - Subthreads (`parent != null`) and retired threads are omitted (Android has no Retired list).
+ * Mirrors desktop `threadMenu.tsx` for Active and Backlog:
+ * - Subthreads (`parent != null`) and retired threads are omitted. Retired has its own Restore
+ *   button.
  * - Pinned threads (`delegate == true`) may return to Active, never move to Backlog or Retired
  *   (Android omits Retire rather than showing a disabled item without desktop's hover tooltip).
  * - Active top-level threads offer Backlog and Retire (Retire disabled while running/delegating).

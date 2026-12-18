@@ -75,6 +75,8 @@ pub struct Offer {
     /// Whether the service offers it now, in the words below. While it does
     /// not, the window offers only to turn off sharing that is on.
     pub offered: bool,
+    /// Older services offered sharing only when they required it.
+    pub required: bool,
     pub enabled: bool,
     /// The version of the words shown, a number or a string, sent back with
     /// an answer so the service knows which words the user answered.
@@ -116,6 +118,7 @@ pub struct Promotion {
 struct Answer {
     #[serde(default)]
     offered: bool,
+    required: Option<bool>,
     #[serde(default)]
     enabled: bool,
     #[serde(default)]
@@ -287,6 +290,21 @@ pub fn offered_by(provider: &Provider) -> Option<&str> {
         .sharing
         .as_ref()?;
     provider.account()
+}
+
+/// Welcome reads sharing before testing inference. A check started before
+/// sign-in must not race ahead of that read or reuse another account's choice.
+pub(crate) fn can_probe(core: &Core, provider: &Provider) -> bool {
+    let Some(account) = offered_by(provider) else {
+        return true;
+    };
+    let epoch = epoch_of(core, account);
+    core.state
+        .sharing
+        .0
+        .lock()
+        .get(account)
+        .is_some_and(|offer| offer.sign_in == epoch && (!offer.required || offer.enabled))
 }
 
 /// The data sharing of every configured account whose preset offers it.
@@ -534,6 +552,7 @@ fn offer(source: &Source<'_>, text: &str) -> Option<Offer> {
         subject: answer.account,
         email: answer.email,
         offered: answer.offered && !title.is_empty(),
+        required: answer.required.unwrap_or(answer.offered),
         enabled: answer.enabled,
         version: answer.version,
         revision: answer.revision,

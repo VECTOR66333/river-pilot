@@ -1249,7 +1249,7 @@ fn clear(root: &Path, state: &State) -> Result<()> {
 /// `status()` while migration recovery is pending so inspection is strictly
 /// read-only).
 fn read_state_readonly(paths: &Paths) -> State {
-    fs_err::read_to_string(paths.state())
+    crate::state::read_to_string(&paths.state())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()

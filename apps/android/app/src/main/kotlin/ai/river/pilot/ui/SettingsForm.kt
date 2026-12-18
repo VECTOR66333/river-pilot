@@ -139,6 +139,7 @@ internal fun SettingsForm(
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        ThreadNotificationSettings(model)
     }
 }
 

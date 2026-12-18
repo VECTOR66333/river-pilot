@@ -54,54 +54,54 @@ struct SampleComputerTests {
     @Test func aThreadIsRenamedAndMoved() async throws {
         let store = try await store()
         defer { store.stop() }
-        let notes = key(SampleContent.notes)
+        let notes = key(SampleContent.artwork)
         #expect(store.host(host)?.snapshot?.capabilities?.titleEdits == true)
-        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.notes, title: "  Notes for Friday  ")))
-        #expect(await eventually { store.host(host)?.thread(SampleContent.notes)?.title == "Notes for Friday" })
-        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.notes, title: " ")) == false, "a thread keeps a title")
+        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.artwork, title: "  Notes for Friday  ")))
+        #expect(await eventually { store.host(host)?.thread(SampleContent.artwork)?.title == "Notes for Friday" })
+        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.artwork, title: " ")) == false, "a thread keeps a title")
 
         let move = try #require(store.placementEdits[notes]?.first { $0.to == .backlog })
         try await store.applyPlacement(move)
-        #expect(await eventually { store.host(host)?.thread(SampleContent.notes)?.placement == .backlog })
+        #expect(await eventually { store.host(host)?.thread(SampleContent.artwork)?.placement == .backlog })
         #expect(store.placementEdits[notes]?.map(\.to).contains(.active) == true, "it can be moved back")
     }
 
     @Test func aSendIsShownAndAnswered() async throws {
         let store = try await store()
         defer { store.stop() }
-        let notes = key(SampleContent.notes)
+        let notes = key(SampleContent.artwork)
         store.ensureTranscript(notes)
         try #require(await eventually { store.transcript(notes).loaded })
-        await store.send(host: host, threadId: SampleContent.notes, prompt: "Add the eval scores.", request: "sample-send").value
+        await store.send(host: host, threadId: SampleContent.artwork, prompt: "Add the eval scores.", request: "sample-send").value
         #expect(await eventually {
             let items = store.transcript(notes).items
             return items.contains { $0.id == "sample-send" && $0.kind == .user } && items.last?.kind == .assistant && items.count == 4
         })
-        #expect(await eventually { status(SampleContent.notes, in: store) == .idle })
+        #expect(await eventually { status(SampleContent.artwork, in: store) == .idle })
     }
 
     @Test func answeringAndApprovingLeaveNothingWaiting() async throws {
         let store = try await store()
         defer { store.stop() }
         try await store.answer(
-            host: host, threadId: SampleContent.restart, id: SampleContent.restartQuestion,
-            answers: [SampleContent.restartQuestion: Answer(selected: ["Step 48,000"])])
-        #expect(await store.act(host: host, .approve(threadId: SampleContent.report, request: SampleContent.reportApproval, allow: true)))
+            host: host, threadId: SampleContent.captain, id: SampleContent.hitsQuestion,
+            answers: [SampleContent.hitsQuestion: Answer(selected: ["Three hits"])])
+        #expect(await store.act(host: host, .approve(threadId: SampleContent.uploads, request: SampleContent.uploadsApproval, allow: true)))
         #expect(await eventually { QuestionInbox.rows(hosts: store.hosts).isEmpty })
         #expect(await eventually {
-            status(SampleContent.restart, in: store) == .idle && status(SampleContent.report, in: store) == .idle
+            status(SampleContent.captain, in: store) == .idle && status(SampleContent.uploads, in: store) == .idle
         })
     }
 
     @Test func stopEndsTheToolAndDropsALateAnswer() async throws {
         var sample = SampleHost(now: Date())
-        let action: JSONValue = ["action": "send", "id": .string(SampleContent.warmup), "request": "r", "prompt": "Faster"]
+        let action: JSONValue = ["action": "send", "id": .string(SampleContent.music), "request": "r", "prompt": "Faster"]
         let later = try #require(try sample.answer("act", ["action": action]).later)
-        _ = try sample.answer("act", ["action": ["action": "stop", "id": .string(SampleContent.warmup)]])
+        _ = try sample.answer("act", ["action": ["action": "stop", "id": .string(SampleContent.music)]])
         #expect(sample.finish(later).isEmpty)
         let snapshot = try sample.answer("snapshot", [:]).result.decode(Snapshot.self)
-        #expect(snapshot.threads.first { $0.id == SampleContent.warmup }?.status == .idle)
-        #expect(!snapshot.items.contains { $0.threadId == SampleContent.warmup })
+        #expect(snapshot.threads.first { $0.id == SampleContent.music }?.status == .idle)
+        #expect(!snapshot.items.contains { $0.threadId == SampleContent.music })
     }
 
     @Test func aNewThreadStartsAndAnswers() async throws {
@@ -132,9 +132,9 @@ struct SampleComputerTests {
             }
         }
         let first = try await connect()
-        _ = try await call("act", ["action": Action.stop(threadId: SampleContent.warmup).json], on: first)
+        _ = try await call("act", ["action": Action.stop(threadId: SampleContent.music).json], on: first)
         first.close()
         let snapshot = try await call("snapshot", [:], on: try await connect()).decode(Snapshot.self)
-        #expect(snapshot.threads.first { $0.id == SampleContent.warmup }?.status == .idle)
+        #expect(snapshot.threads.first { $0.id == SampleContent.music }?.status == .idle)
     }
 }

@@ -6,6 +6,7 @@ import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
+import ai.river.pilot.kit.NewThreadOptions
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlacementConfirmation
 import ai.river.pilot.kit.PlacementUndo
@@ -58,7 +59,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -289,14 +293,20 @@ internal fun ThreadListSyncBanner(state: SyncBannerState, onRetry: ((String?) ->
 }
 
 @Composable
+internal fun PlacementHeading(label: Int, onShowActive: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(label), Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+        TextButton(onClick = onShowActive, modifier = Modifier.testTag("show-active")) { Text(stringResource(R.string.sidebar_show_active)) }
+    }
+}
+
+@Composable
 fun ThreadListScreen(
     model: AppModel,
     placement: Placement,
-    fleet: List<ThreadRow>,
-    waitingCount: Int,
     bottomClearance: Dp,
     notices: SnackbarHostState? = null,
-    onHeaderScrolled: (Boolean) -> Unit,
+    onShowActive: () -> Unit,
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
@@ -306,6 +316,10 @@ fun ThreadListScreen(
     val knownHosts = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
     val host = if (unified) null else knownHosts.firstOrNull { it.id == selected }
     val shownHosts = if (unified) knownHosts else listOfNotNull(host)
+    if (placement == Placement.Retired) {
+        RetiredThreads(model, shownHosts, bottomClearance, onShowActive)
+        return
+    }
     val preferredHostId = remember(hosts, model.pairings) { model.unifiedOrderingHost(hosts) }
     val fallbackHostId =
         selected.takeIf { !unified && model.pairingFor(it) != null }
@@ -315,16 +329,17 @@ fun ThreadListScreen(
         else host?.let { ThreadTriage.sections(hosts, it.id, placement, pairedHostNames = pairedNames) }.orEmpty()
     }
     val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
-    val chief = remember(fleet, selected, preferredHostId) { ThreadTriage.chief(fleet, if (unified) preferredHostId else host?.id) }
-    val needsOnly = placement == Placement.Active && model.sidebarNeedsYou
+    val collapsed = model.collapsedWarps
+    var startHost by rememberSaveable { mutableStateOf<String?>(null) }
+    var startWarp by rememberSaveable { mutableStateOf<String?>(null) }
     var arrangingHostId by rememberSaveable(selected, placement) { mutableStateOf<String?>(null) }
     var confirmingMove by remember(selected, placement) { mutableStateOf<Pair<String, PlacementConfirmation>?>(null) }
     val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
     var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
     val foldIdle = placement == Placement.Active && model.foldIdleThreads
-    val folds = remember(sections, needsOnly, foldIdle, expandedVersion) {
+    val folds = remember(sections, foldIdle, expandedVersion) {
         val now = Instant.now()
-        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, needsOnly, foldIdle) }
+        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, foldIdle = foldIdle) }
     }
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
@@ -333,9 +348,7 @@ fun ThreadListScreen(
     val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
     val busy = remember(moves) { moves.filter { it.pending || it.undoing }.mapTo(HashSet()) { it.key } }
     val scope = rememberCoroutineScope()
-    val counts = remember(sections) { sections.flatMap { it.rows }.groupingBy { it.overviewState }.eachCount() }
     val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
-    val needsCount = counts.getOrDefault(OverviewState.NeedsYou, 0) + counts.getOrDefault(OverviewState.Stopped, 0)
     val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId) {
         resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId)
     }
@@ -343,18 +356,13 @@ fun ThreadListScreen(
         resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
     }
     Refreshable(onRefresh = { model.store.resync(if (unified) null else host?.id) }) {
-        LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), state = rememberRootListState(onHeaderScrolled), contentPadding = PaddingValues(bottom = bottomClearance)) {
-            item(key = "overview") {
-                ThreadOverview(placement, counts)
-                Column(Modifier.padding(horizontal = listInset)) {
-                    if (syncBanner != null) {
-                        ThreadListSyncBanner(syncBanner) { retryId -> model.store.resync(retryId) }
-                    }
-                    if (placement == Placement.Active && chief != null) {
-                        ChiefCard(chief, waitingCount, onClick = { model.open(chief.key) })
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    if (placement == Placement.Active) ThreadFocusSwitch(needsOnly, needsCount, model::filterSidebar)
+        LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), contentPadding = PaddingValues(bottom = bottomClearance)) {
+            if (placement == Placement.Backlog) item(key = "placement") {
+                Box(Modifier.padding(horizontal = listInset)) { PlacementHeading(R.string.sidebar_backlog, onShowActive) }
+            }
+            if (syncBanner != null) item(key = "sync") {
+                Box(Modifier.padding(horizontal = listInset)) {
+                    ThreadListSyncBanner(syncBanner) { retryId -> model.store.resync(retryId) }
                 }
             }
             if (sections.isEmpty()) {
@@ -376,29 +384,30 @@ fun ThreadListScreen(
                             Unavailable("No threads", Modifier.testTag("threads-empty"), "Threads in this placement appear here.")
                     }
                 }
-            } else if (needsOnly && needsCount == 0) {
-                item { Unavailable("All caught up") }
             } else {
-                var firstSection = true
                 for (section in sections) {
                     val fold = folds.getValue(section.id)
                     if (fold.members.isEmpty()) continue
                     val project = section.warpId != null
-                    val gap = if (firstSection) 10.dp else 14.dp
-                    firstSection = false
-                    item(key = "space/${section.id}") { Spacer(Modifier.height(gap)) }
+                    val closed = project && section.id in collapsed
+                    item(key = "space/${section.id}") { Spacer(Modifier.height(12.dp)) }
                     if (project) item(key = section.id) {
-                        val titleInset = listInset + if (section.color == null) 0.dp else 17.dp
-                        val canCollapse = expanded[section.id] == true && fold.quiet > 0
-                        SectionSurface(section.color, first = true, last = false, dividerStart = titleInset) {
+                        val editor = owners[section.hostId]
+                        val available = editor != null && editor.hasCurrentSnapshot && isHostConnected(editor, connection, hostConnections, pairingStatuses)
+                        val capabilities = editor?.snapshot?.capabilities
+                        // A linked computer can supply a warp name missing from the sidebar owner.
+                        val canStart = placement == Placement.Active && available && capabilities?.newThreads == true &&
+                            editor.warps.any { it.id == section.warpId }
+                        SectionSurface(section.color, first = true, last = closed, dividerStart = rowTextInset) {
                             ProjectHeader(
-                                section,
-                                canArrange = owners[section.hostId]?.snapshot?.capabilities?.warpEdits == true,
-                                onCollapse = if (canCollapse) ({ expanded[section.id] = false; expandedVersion++ }) else null,
+                                section, collapsed = closed, onToggle = { model.toggleWarp(section.id) },
+                                canArrange = available && capabilities?.warpEdits == true,
+                                onStart = if (canStart) ({ startHost = section.hostId; startWarp = section.warpId }) else null,
                                 arrange = { arrangingHostId = section.hostId },
                             )
                         }
                     }
+                    if (closed) continue
                     itemsIndexed(fold.members, key = { _, member -> "${section.id}/${member.row.id}" }) { index, member ->
                         val row = member.row
                         val owner = owners[row.hostId]
@@ -418,12 +427,14 @@ fun ThreadListScreen(
                         ) {
                             ThreadRowView(
                                 row = row,
+                                isSelected = model.route == row.key,
+                                hubCopy = owner?.hubCopy == true,
                                 depth = member.depth,
                                 showHost = showHost,
                                 online = online,
                                 canEditPlacement = canEditPlacement,
                                 pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
-                                onOpen = { model.open(row.key) },
+                                onOpen = { model.selectThread(row.key) },
                                 onAction = { action -> scope.launch { model.store.act(row.hostId, action) } },
                                 onSetPlacement = { target ->
                                     if (target != Placement.Active && reversible) {
@@ -460,6 +471,9 @@ fun ThreadListScreen(
                 }
             }
         }
+    }
+    startHost?.let { id ->
+        NewMessageSheet(model, NewThreadOptions(id, startWarp)) { startHost = null; startWarp = null }
     }
     arrangingHostId?.let { targetHostId ->
         if (owners[targetHostId]?.snapshot?.capabilities?.warpEdits == true) {
@@ -507,11 +521,27 @@ private fun SectionSurface(
     color: Int?, first: Boolean, last: Boolean, dividerStart: Dp = listInset, content: @Composable () -> Unit,
 ) {
     val card = RiverPilotPalette.card
-    val fill = color?.let { lerp(card, StatusColors.warp(it), .10f) } ?: card
-    val top = if (first) 26.dp else 0.dp
-    val foot = if (last) 26.dp else 0.dp
+    val tint = color?.let { StatusColors.warp(it) }
+    val fill = tint?.let { lerp(card, it, .08f) } ?: card
+    val edge = tint?.copy(alpha = .32f) ?: RiverPilotPalette.border
+    val radius = 18.dp
+    val top = if (first) radius else 0.dp
+    val foot = if (last) radius else 0.dp
     Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = listInset),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = listInset).drawWithCache {
+            // Extend shared ends past the clip, so adjacent lazy items don't double-stroke a seam.
+            val r = radius.toPx()
+            val stroke = Stroke(1.dp.toPx())
+            val y = if (first) 0f else -r
+            val height = size.height - y + if (last) 0f else r
+            onDrawWithContent {
+                drawContent()
+                clipRect {
+                    drawRoundRect(edge, Offset(stroke.width / 2, y + stroke.width / 2),
+                        Size(size.width - stroke.width, height - stroke.width), CornerRadius(r), style = stroke)
+                }
+            }
+        },
         color = fill, contentColor = RiverPilotPalette.primaryText,
         shape = RoundedCornerShape(topStart = top, topEnd = top, bottomStart = foot, bottomEnd = foot),
     ) {
@@ -529,60 +559,56 @@ private fun SectionSurface(
 internal fun ProjectHeader(
     section: WarpSection,
     canArrange: Boolean,
-    onCollapse: (() -> Unit)? = null,
+    collapsed: Boolean = false,
+    onToggle: () -> Unit,
+    onStart: (() -> Unit)? = null,
     arrange: () -> Unit,
 ) {
     val counts = remember(section.rows) {
-        section.rows.groupingBy { it.overviewState }.eachCount().filterKeys { it != OverviewState.Quiet }
+        section.rows.groupingBy { it.mark }.eachCount().filterKeys { it != ThreadMark.Quiet }
     }
-    val largeType = LocalDensity.current.fontScale > 1.3f
-    val edit = if (canArrange) Modifier.clickable(
-        role = Role.Button, onClickLabel = "Arrange warps", onClick = arrange,
-    ) else Modifier
+    val largeType = LocalDensity.current.fontScale > 1.3f || counts.size > 2
+    val ink = RiverPilotPalette.ink
+    val titleColor = section.color?.let { lerp(ink, StatusColors.warp(it), .55f) } ?: ink
     Column(
-        Modifier.fillMaxWidth().then(edit).heightIn(min = 54.dp)
-            .padding(horizontal = listInset).padding(top = 8.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().testTag("collapse-${section.warpId}")
+            .semantics { stateDescription = if (collapsed) "Collapsed" else "Expanded" }
+            .clickable(role = Role.Button, onClickLabel = if (collapsed) "Expand warp" else "Collapse warp", onClick = onToggle)
+            .heightIn(min = RiverPilotMetrics.touchTarget)
+            .padding(start = listInset, end = if (canArrange || onStart != null) 0.dp else listInset),
         verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            section.color?.let { Spacer(Modifier.size(9.dp).background(StatusColors.warp(it), CircleShape)) }
+            Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp).graphicsLayer { rotationZ = if (collapsed) -90f else 0f }, tint = titleColor)
             Text(
                 section.title, Modifier.weight(1f).semantics { heading() },
-                style = MaterialTheme.typography.titleMedium, color = RiverPilotPalette.primaryText,
+                style = MaterialTheme.typography.titleMedium, color = titleColor,
                 maxLines = if (largeType) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
             )
             if (!largeType && counts.isNotEmpty()) ProjectCounts(counts)
-            if (onCollapse != null) {
-                IconButton(onClick = onCollapse, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("collapse-${section.id}")) {
-                    Icon(Icons.Filled.KeyboardArrowUp, "Hide quiet threads", Modifier.size(18.dp), tint = RiverPilotPalette.muted)
-                }
+            if (canArrange) IconButton(onClick = arrange, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("arrange-${section.warpId}")) {
+                Icon(Icons.Default.MoreVert, "Arrange warps", Modifier.size(18.dp), tint = RiverPilotPalette.muted)
             }
-            if (canArrange) Icon(Icons.Default.MoreVert, "Arrange warps", Modifier.size(18.dp), tint = RiverPilotPalette.muted)
+            if (onStart != null) IconButton(onClick = onStart, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-in-${section.warpId}")) {
+                Icon(Icons.Default.Add, "New thread in ${section.title}", Modifier.size(20.dp), tint = RiverPilotPalette.muted)
+            }
         }
         if (largeType && counts.isNotEmpty()) {
-            val titleInset = if (section.color == null) 0.dp else 17.dp
-            ProjectCounts(counts, Modifier.padding(start = titleInset, top = 4.dp))
+            ProjectCounts(counts, Modifier.padding(start = 26.dp, bottom = 8.dp))
         }
     }
 }
 
 @Composable
-private fun ProjectCounts(counts: Map<OverviewState, Int>, modifier: Modifier = Modifier) {
+private fun ProjectCounts(counts: Map<ThreadMark, Int>, modifier: Modifier = Modifier) {
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        for (state in OverviewState.entries) {
-            val count = counts[state] ?: continue
-            val mark = when (state) {
-                OverviewState.NeedsYou -> ThreadMark.Waiting
-                OverviewState.Stopped -> ThreadMark.Failed
-                OverviewState.Working -> ThreadMark.Running
-                OverviewState.Finished -> ThreadMark.Unread
-                OverviewState.Quiet -> continue
-            }
+        for (mark in ThreadMark.entries) {
+            val count = counts[mark] ?: continue
             Row(
                 Modifier.semantics(mergeDescendants = true) { contentDescription = "$count ${mark.label}" },
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                StateMark(mark, dimension = 13.sp, color = state.color)
+                StateMark(mark, dimension = 13.sp)
                 Text(count.toString(), style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     fontWeight = FontWeight.Medium, color = RiverPilotPalette.muted)
             }
@@ -735,6 +761,8 @@ internal fun ThreadRowView(
     canEditPlacement: Boolean = false,
     pendingApproval: Boolean = false,
     onSetPlacement: ((Placement) -> Unit)? = null,
+    isSelected: Boolean = false,
+    hubCopy: Boolean = false,
 ) {
     val thread = row.thread
     var menu by remember(row.key, online) { mutableStateOf(false) }
@@ -764,7 +792,11 @@ internal fun ThreadRowView(
     val windowWidth = LocalWindowInfo.current.containerSize.width
     val inlineTime = with(LocalDensity.current) { windowWidth.toDp() - indent >= 300.dp && fontScale <= 1.3f }
     val time = messageAge(thread.lastUsedAt, sidebar = true)
-    val detail = listOfNotNull(row.activity, row.hostName.takeIf { showHost && it.isNotEmpty() }, time.takeUnless { inlineTime }).joinToString(" · ")
+    val detail = listOfNotNull(
+        if (hubCopy) "Offline · Hub copy" else row.activity,
+        row.hostName.takeIf { showHost && it.isNotEmpty() },
+        time.takeUnless { inlineTime },
+    ).joinToString(" · ")
     Box(Modifier.fillMaxWidth().clipToBounds().anchoredDraggable(swipe, Orientation.Horizontal, enabled = online)) {
         if (online) {
             // Slide the actions in with the thread. Even a full swipe only reveals them.
@@ -783,6 +815,7 @@ internal fun ThreadRowView(
         }
         Box(
             Modifier.fillMaxWidth().offset { IntOffset(swipe.requireOffset().roundToInt(), 0) }
+                .then(if (isSelected) Modifier.background(RiverPilotPalette.ink.copy(alpha = 0.08f)).semantics { selected = true } else Modifier)
                 .combinedClickable(role = Role.Button, onClick = { if (swipe.settledValue) closeActions() else onOpen() },
                     onLongClickLabel = "Thread actions", onLongClick = if (online) ({ menu = true }) else null)
                 .testTag("thread-${thread.id}").semantics {

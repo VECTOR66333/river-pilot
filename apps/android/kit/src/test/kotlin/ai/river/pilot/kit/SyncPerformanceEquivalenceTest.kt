@@ -1041,8 +1041,6 @@ class SyncPerformanceEquivalenceTest {
             private val blockOnFirstEvent: Boolean = false,
         ) : WebSocketConnection {
             val incoming = Channel<String>(Channel.UNLIMITED)
-            private var seen = 0
-
             override val keepsItselfAlive: Boolean = true
 
             override suspend fun send(text: String) {
@@ -1056,7 +1054,14 @@ class SyncPerformanceEquivalenceTest {
             override suspend fun receive(): String {
                 val frame =
                     incoming.receiveCatching().getOrNull() ?: throw java.io.IOException("closed")
-                if (blockOnFirstEvent && ++seen == 2) {
+                // Subscription replies can precede the initial hosts frame. Stall only the
+                // first event, never the host advertisement needed to start the test.
+                if (
+                    blockOnFirstEvent &&
+                        !hostAReceivedFirst.isCompleted &&
+                        RiverPilotJson.parseToJsonElement(frame).jsonObject["type"] ==
+                            JsonPrimitive("event")
+                ) {
                     hostAReceivedFirst.complete(Unit)
                     blockHostA.await()
                 }

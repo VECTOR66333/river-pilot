@@ -524,7 +524,8 @@ fn a_fork_reads_and_stages_its_source_without_the_write_lock() -> Result<()> {
     store.conn.busy_timeout(std::time::Duration::ZERO)?;
     let mut prepared = store.prepare_fork(&source, None)?;
     other.execute_batch("COMMIT")?;
-    store.place_fork(&mut prepared)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
     other.execute_batch("BEGIN IMMEDIATE")?;
     store.stage_history(&prepared)?;
     other.execute_batch("COMMIT")?;
@@ -924,7 +925,8 @@ fn a_fork_budgets_rows_by_bytes_and_copies_one_over_1_mib_alone() -> Result<()> 
         store.event(&json!({"kind":"item","threadId":source,"item":{"id":id,"threadId":source,"kind":"user","text":text,"state":"complete"}}))?;
     }
     let mut prepared = store.prepare_fork(&source, None)?;
-    store.place_fork(&mut prepared)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
     store.stage_history(&prepared)?;
     let mut oversized = 0;
     for table in ["fork_events", "fork_items"] {
@@ -997,7 +999,8 @@ fn a_fork_keeps_the_workspace_its_source_had_when_staged() -> Result<()> {
             remote: None,
         },
     )?;
-    store.place_fork(&mut prepared)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
     store.fill_fork(&prepared)?;
     let fork = store.set_setup(&prepared.thread.id, None)?;
     let saved: String = store.conn.query_row(
@@ -1065,7 +1068,8 @@ fn forking_a_long_thread_never_holds_the_write_lock_for_long() -> Result<()> {
     };
     let started = Instant::now();
     let mut prepared = store.prepare_fork(&source, None)?;
-    store.place_fork(&mut prepared)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
     let placed = started.elapsed();
     let longest = store.fill_fork(&prepared)?;
     let fork = store.set_setup(&prepared.thread.id, None)?;
@@ -1233,7 +1237,8 @@ fn a_source_whose_history_is_replaced_before_staging_is_not_forked() -> Result<(
     let source = create(&mut store, root.path().to_str().unwrap())?;
     message(&mut store, &source, "first")?;
     let mut prepared = store.prepare_fork(&source, None)?;
-    store.place_fork(&mut prepared)?;
+    let (a, g) = crate::team_sharing::tool::test_gate();
+    store.place_fork(&mut prepared, (&a, &g))?;
     store.conn.execute_batch(&format!(
         "CREATE TEMP TABLE replaced AS SELECT at, body FROM events WHERE thread_id='{source}' ORDER BY seq;
          DELETE FROM events WHERE thread_id='{source}';
@@ -1318,7 +1323,8 @@ async fn a_peer_without_fork_completion_gets_no_copying_fork_in_a_snapshot() -> 
     let fork = {
         let mut store = core.state.store.lock();
         let mut prepared = store.prepare_fork(&source, None)?;
-        store.place_fork(&mut prepared)?;
+        let (a, g) = crate::team_sharing::tool::test_gate();
+        store.place_fork(&mut prepared, (&a, &g))?;
         prepared.thread.id.clone()
     };
     let listed = |snapshot: &Value| {
@@ -1403,5 +1409,276 @@ fn a_fork_of_a_stopped_thread_carries_no_stop_marks() -> Result<()> {
         source.queue_paused && source.stopped_by_all && source.interrupted_by_all,
         "the source stays as Stop All left it"
     );
+    Ok(())
+}
+
+/// Copying a long thread's history into a fork must not emit every copied item
+/// into `log` (which would stream the entire transcript from seq 1 to attached
+/// windows), while still recording one latest item seq on completion for peer
+/// sync, triggering a single projector turn fold, and logging subsequent live
+/// items normally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_does_not_stream_copied_items_through_the_change_log() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = create(&mut store, root.path().to_str().unwrap())?;
+    for index in 0..120 {
+        message(&mut store, &source, &format!("before-{index}"))?;
+    }
+    store.event(&json!({
+        "kind": "compaction",
+        "threadId": source,
+        "items": [river_pilot_harness::Item::user_text("summary")]
+    }))?;
+    for index in 0..130 {
+        message(&mut store, &source, &format!("after-{index}"))?;
+    }
+    let state = State::new(
+        Install {
+            root: root.path().to_owned(),
+            resource_dir: root.path().to_owned(),
+            system_config_dir: root.path().to_owned(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?;
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(Recorder::default()),
+        Arc::new(NoopPlatform),
+    );
+    let before = crate::log::head(&core.state.store.lock().conn)?;
+    let fork = crate::fork::execute(&core, source.clone(), None).await?;
+    let ready = crate::action::await_setup(&core, &fork.id).await?;
+    assert!(ready.setup.is_none());
+
+    {
+        let store = core.state.store.lock();
+        let copied = items(&store, &fork.id)?;
+        assert_eq!(copied.len(), 250);
+
+        let page = store.transcript_page(&fork.id, None)?;
+        let page_items = page["items"].as_array().unwrap();
+        assert_eq!(page_items.len(), 100);
+        assert!(
+            page["before"].as_i64().is_some(),
+            "older history stays behind the page cursor"
+        );
+        assert_eq!(page_items[0]["id"], "after-30");
+        assert_eq!(page_items[99]["id"], "after-129");
+
+        // Current window tails (`skip_fork_items: true`) must omit all copied
+        // fork items while still delivering the fork's thread row.
+        let mut cursor = before;
+        let mut saw_ready_thread = false;
+        for _ in 0..10 {
+            let tail = crate::log::tail_batch(
+                &store.conn,
+                cursor,
+                crate::log::Scope::Window {
+                    turns: false,
+                    skip_fork_items: true,
+                },
+                crate::log::Limits {
+                    rows: 1_000,
+                    bytes: 4 << 20,
+                },
+            )?;
+            assert!(
+                !tail
+                    .entries
+                    .iter()
+                    .any(|entry| entry.tbl == "items" && entry.thread.as_deref() == Some(&fork.id)),
+                "current window tail must not replay copied fork items"
+            );
+            if tail
+                .entries
+                .iter()
+                .any(|entry| entry.tbl == "threads" && entry.key == fork.id)
+            {
+                saw_ready_thread = true;
+            }
+            if tail.through == cursor {
+                break;
+            }
+            cursor = tail.through;
+        }
+        assert!(
+            saw_ready_thread,
+            "window tail still delivers the fork thread row"
+        );
+
+        // Legacy/rollback tails (`skip_fork_items: false`) and peer sync still
+        // see the intact `log` entries and `log_items_latest`.
+        let legacy = crate::log::tail_batch(
+            &store.conn,
+            before,
+            crate::log::Scope::Window {
+                turns: false,
+                skip_fork_items: false,
+            },
+            crate::log::Limits {
+                rows: 1_000,
+                bytes: 4 << 20,
+            },
+        )?;
+        assert_eq!(
+            legacy
+                .entries
+                .iter()
+                .filter(|entry| entry.tbl == "items" && entry.thread.as_deref() == Some(&fork.id))
+                .count(),
+            250,
+            "legacy/rollback window tails retain the intact log entries"
+        );
+
+        let latest_item_seq: Option<i64> = store
+            .conn
+            .query_row(
+                "SELECT seq FROM log_items_latest WHERE thread_id=?1",
+                [&fork.id],
+                |row| row.get(0),
+            )
+            .ok();
+        assert!(
+            latest_item_seq.is_some_and(|seq| seq > before.0),
+            "log_items_latest must record fork completion for peer sync"
+        );
+    }
+
+    let (_, _, written) = crate::projector::tail(&core, before)?;
+    assert!(
+        written.contains(&fork.id),
+        "projector must schedule a turn fold once the fork finishes copying"
+    );
+
+    // Subsequent live messages on the completed fork stream through current window tails normally.
+    let after_copy = crate::log::head(&core.state.store.lock().conn)?;
+    message(&mut core.state.store.lock(), &fork.id, "live-after-fork")?;
+    let live_tail = crate::log::tail_batch(
+        &core.state.store.lock().conn,
+        after_copy,
+        crate::log::Scope::Window {
+            turns: false,
+            skip_fork_items: true,
+        },
+        crate::log::Limits {
+            rows: 1_000,
+            bytes: 4 << 20,
+        },
+    )?;
+    assert_eq!(
+        live_tail
+            .entries
+            .iter()
+            .filter(|entry| entry.tbl == "items" && entry.thread.as_deref() == Some(&fork.id))
+            .count(),
+        1,
+        "live items written after fork completion must reach current window tails"
+    );
+    Ok(())
+}
+
+/// A `turns` read that happens while a fork is still copying persists an empty
+/// or partial `turns_through` position. Completing the fork must invalidate
+/// that position so `sync::turns`, `projector::tail`, and startup recovery
+/// (`turn_rows::behind`) all refold the full copied history.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_fold_made_while_copying_is_invalidated_when_the_fork_completes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = create(&mut store, root.path().to_str().unwrap())?;
+    for text in ["first", "second", "third"] {
+        message(&mut store, &source, text)?;
+    }
+    let state = State::new(
+        Install {
+            root: root.path().to_owned(),
+            resource_dir: root.path().to_owned(),
+            system_config_dir: root.path().to_owned(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?;
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(Recorder::default()),
+        Arc::new(NoopPlatform),
+    );
+    let mut prepared = {
+        let mut store = core.state.store.lock();
+        let mut prepared = store.prepare_fork(&source, None)?;
+        let (a, g) = crate::team_sharing::tool::test_gate();
+        store.place_fork(&mut prepared, (&a, &g))?;
+        prepared
+    };
+    let fork_id = prepared.thread.id.clone();
+
+    // Put the copying fork into `directory` and simulate an older desktop/iOS
+    // client reading `turns` before any items have been copied.
+    let _ = crate::projector::backfill(&core)?;
+    let mid_copy = crate::sync::turns(
+        &core,
+        crate::sync::TurnsArgs {
+            thread_id: Some(fork_id.clone()),
+            thread_ids: Vec::new(),
+            before: None,
+            limit_bytes: None,
+            limit_rows: None,
+        },
+    )?;
+    assert_eq!(mid_copy["entries"].as_array().unwrap().len(), 0);
+    assert!(
+        crate::turn_rows::position(&core.state.store.lock().conn, &fork_id)?.is_some(),
+        "mid-copy turns read persisted a turns_through position"
+    );
+
+    let before_complete = crate::log::head(&core.state.store.lock().conn)?;
+    {
+        let mut store = core.state.store.lock();
+        store.fill_fork(&prepared)?;
+        prepared.thread = store.set_setup(&fork_id, None)?;
+    }
+
+    {
+        let store = core.state.store.lock();
+        let head = crate::log::head(&store.conn)?;
+        assert!(
+            crate::turn_rows::stale(&store.conn, &fork_id, head)?.is_some(),
+            "fork completion must mark the mid-copy turn fold stale"
+        );
+        assert!(
+            crate::turn_rows::behind(&store.conn, &store.host)?.contains(&fork_id),
+            "startup recovery must consider the completed fork behind until refolded"
+        );
+    }
+
+    let (_, _, written) = crate::projector::tail(&core, before_complete)?;
+    assert!(
+        written.contains(&fork_id),
+        "projector::tail must schedule a refold when the fork completes"
+    );
+
+    let after = crate::sync::turns(
+        &core,
+        crate::sync::TurnsArgs {
+            thread_id: Some(fork_id.clone()),
+            thread_ids: Vec::new(),
+            before: None,
+            limit_bytes: None,
+            limit_rows: None,
+        },
+    )?;
+    let serialized = after.to_string();
+    for text in ["first", "second", "third"] {
+        assert!(
+            serialized.contains(text),
+            "completed fork turns must include {text}: {serialized}"
+        );
+    }
     Ok(())
 }

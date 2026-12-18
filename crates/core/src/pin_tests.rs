@@ -237,6 +237,7 @@ async fn every_path_refuses_to_move_a_pinned_thread() -> Result<()> {
                 id: chief.clone(),
                 position: 0,
                 warp: Some(other.clone()),
+                raise_only: false,
             },
         )
         .await,

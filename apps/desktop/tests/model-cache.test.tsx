@@ -61,7 +61,7 @@ function CatalogConsumer() {
   return <output>{catalog.list?.models.length ?? 0}</output>;
 }
 
-async function open() {
+async function open(choose = vi.fn()) {
   await act(async () => {
     root.render(
       <Palette
@@ -70,7 +70,7 @@ async function open() {
         currentEffort="high"
         currentWindow={0}
         recent={[]}
-        choose={vi.fn()}
+        choose={choose}
         close={vi.fn()}
       />,
     );
@@ -125,6 +125,169 @@ it('shows cold loading and shares the pending request across reopenings and cons
   await act(async () => root.render(<CatalogConsumer />));
   expect(container.querySelector('output')?.textContent).toBe('2');
   expect(backend).toHaveBeenCalledTimes(1);
+});
+
+async function selectBeforeListing(
+  errors: ModelList['errors'],
+  model: string,
+  other?: string,
+  clickTyped = true,
+) {
+  config = {
+    ...config,
+    providers: ['first', 'work', 'last'].map((id) => ({ ...config.providers[0], id })),
+  };
+  const pending = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValue(pending.promise);
+  const choose = vi.fn();
+  await open(choose);
+  const input = container.querySelector('input')!;
+  const id = `work/${model}`;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, model);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  if (clickTyped)
+    await act(async () =>
+      container.querySelector<HTMLElement>('[role="option"]:last-child')!.click(),
+    );
+  await act(async () =>
+    pending.resolve({
+      models: (other ? [model, other] : [model]).map((name) => ({
+        id: `work/${name}`,
+        model: name,
+        provider: 'work',
+        api: 'chat',
+        defaultContextWindow: 32_768,
+        efforts: [],
+      })),
+      errors,
+    }),
+  );
+  return { choose, input, id, model };
+}
+
+it.each([false, true])(
+  'selects the exact served ID ahead of a favorite (cold click: %s)',
+  async (clickTyped) => {
+    vi.stubGlobal('localStorage', { getItem: () => JSON.stringify(['work/work/model-10']) });
+    const { choose, input, id } = await selectBeforeListing(
+      [],
+      'work/model-1',
+      'work/model-10',
+      clickTyped,
+    );
+    expect(container.querySelector('[aria-label="Context window"]')?.textContent).toBe(
+      'Default · 33K',
+    );
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(choose).toHaveBeenCalledWith(id, 'high', null, expect.anything());
+  },
+);
+
+it.each(['work/model-10', 'another/MODEL-10'])(
+  'upgrades a cold click to the exact ID even when %s also matches the nickname',
+  async (other) => {
+    const { choose, input, id } = await selectBeforeListing([], 'work/model-1', other);
+    expect(container.querySelector('[aria-label="Context window"]')?.textContent).toBe(
+      'Default · 33K',
+    );
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(choose).toHaveBeenCalledWith(id, 'high', null, expect.anything());
+  },
+);
+
+it.each(['click', 'keyboard'])(
+  'lets the host resolve the nickname when explicitly chosen after listing by %s',
+  async (method) => {
+    const { choose, input, model } = await selectBeforeListing(
+      [],
+      'work/model-1',
+      'another/MODEL-10',
+      false,
+    );
+    const typed = container.querySelector<HTMLElement>('[role="option"]:last-child')!;
+    expect(typed.getAttribute('aria-selected')).toBe('false');
+    if (method === 'click') await act(async () => typed.click());
+    else {
+      for (let i = 0; i < 2; i++)
+        await act(async () => {
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        });
+    }
+    expect(typed.getAttribute('aria-selected')).toBe('true');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(choose).toHaveBeenCalledWith(model, 'high', null, expect.anything());
+  },
+);
+
+it('keeps a nickname chosen against cached alternatives when a provider recovers', async () => {
+  vi.useFakeTimers();
+  const { choose, input, model } = await selectBeforeListing(
+    [],
+    'work/model-1',
+    'work/model-10',
+    false,
+  );
+  const refresh = async (next: ModelList) => {
+    vi.mocked(backend).mockResolvedValueOnce(next);
+    vi.advanceTimersByTime(5 * 60_000);
+    await act(async () => ensureModelCatalog(config));
+  };
+  const healthy = loadedModels(config)!;
+  await refresh({ models: [], errors: [{ endpoint: 'work', error: 'timeout' }] });
+  expect(loadedModels(config)?.errors).toHaveLength(1);
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(3);
+  await act(async () =>
+    container.querySelector<HTMLElement>('[role="option"]:last-child')!.click(),
+  );
+  await refresh(healthy);
+  expect(loadedModels(config)?.errors).toHaveLength(0);
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  expect(choose).toHaveBeenCalledWith(model, 'high', null, expect.anything());
+});
+
+it.each([
+  ['first', 'vendor/model:free'],
+  ['work', 'work/model:free'],
+])('leaves %s’s cached matches to the host when resolving %s', async (endpoint, typed) => {
+  const { choose, input, model } = await selectBeforeListing(
+    [{ endpoint, error: 'timeout' }],
+    typed,
+  );
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(2);
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  expect(choose).toHaveBeenCalledWith(model, 'high', null, expect.anything());
+});
+
+it.each([
+  ['vendor/model:free', ''],
+  ['vendor/model:free', 'last'],
+  ['work/model:free', 'first'],
+])('uses the exact row for %s despite unrelated listing errors (%s)', async (typed, endpoint) => {
+  const { choose, input, id } = await selectBeforeListing(
+    endpoint ? [{ endpoint, error: 'timeout' }] : [],
+    typed,
+  );
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(1);
+  expect(container.querySelector('[aria-label="Context window"]')?.textContent).toBe(
+    'Default · 33K',
+  );
+  expect(container.querySelector('[aria-label="Reasoning effort"]')).toBeNull();
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  expect(choose).toHaveBeenCalledWith(id, 'high', null, expect.anything());
 });
 
 it('keeps cached choices interactive during a stale refresh and publishes the new list', async () => {

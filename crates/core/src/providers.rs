@@ -18,7 +18,7 @@ use river_pilot_harness::{
     dialect::Dialect,
     responses::{
         CLIENT_REQUIRED, Completion, EventSink, ModelEntry, Request, RequestError,
-        SHARING_REQUIRED, StreamEvent, TERMS_REQUIRED,
+        SHARING_REQUIRED, StreamEvent, TERMS_REQUIRED, TRACE_SHARING_REQUIRED,
     },
     tools::BoxFuture,
 };
@@ -1936,7 +1936,7 @@ fn shortest_nickname<'a>(id: &'a str, listed: &[String], preferred: Option<&str>
 }
 
 pub async fn check_connection(core: &Core) -> Result<Value> {
-    check_providers(core, &RoutedClient::new(core.clone()).quiet()).await
+    check_providers(core, &RoutedClient::new(core.clone()).for_probe()).await
 }
 
 /// Whether any provider answers inference: the default model new threads
@@ -1945,6 +1945,16 @@ pub async fn check_connection(core: &Core) -> Result<Value> {
 async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Value> {
     let config = core.state.config.lock().clone();
     let catalog = &core.state.catalog;
+    // Let each listing race the default, but send only the first check for
+    // each resolved provider/model pair. Neither has to wait for the other.
+    let seen = Mutex::new(std::collections::HashSet::new());
+    let once = &async |provider: &Provider, model: String| {
+        if !seen.lock().insert(model.clone()) {
+            return Ok(None);
+        }
+        probe(client, &model).await?;
+        Ok(Some((provider.id.clone(), model)))
+    };
     let mut checks = FuturesUnordered::new();
     let config = &config;
     checks.push(Box::pin(async move {
@@ -1957,14 +1967,14 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
                 bail!("The default model {default:?} is a deployment handle, not a model");
             }
             let route = catalog.route(config, &default).await?;
-            probe(client, &route.reference()).await?;
-            Ok((route.provider.id.clone(), route.reference()))
+            once(&route.provider, route.reference()).await
         })
         .await
         .context("Connection check timed out after 12 seconds")
         .and_then(|result| result);
         ("default".to_owned(), result)
-    }) as BoxFuture<'_, (String, Result<(String, String)>)>);
+    })
+        as BoxFuture<'_, (String, Result<Option<(String, String)>>)>);
     for provider in &config.providers {
         checks.push(Box::pin(async move {
             // Kept under the no-artificial-limits rule (confirmed by the
@@ -1972,9 +1982,7 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
             // run again.
             let result = timeout(Duration::from_secs(12), async {
                 // Another model than the default this provider's name
-                // gives, which the default's own check probes; waiting on
-                // nothing but this provider's listing, even when that
-                // probes one model twice.
+                // gives, waiting on nothing but this provider's listing.
                 let models = catalog.models(provider, false).await?;
                 let skipped = crate::provider::split(&config.providers, &config.default_model)
                     .filter(|(named, _)| named.id == provider.id)
@@ -1985,8 +1993,7 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
                     .find(|entry| Some(entry.id.as_str()) != skipped)
                     .map(|entry| format!("{}/{}", provider.id, entry.id))
                     .context("No usable model was listed")?;
-                probe(client, &model).await?;
-                Ok((provider.id.clone(), model))
+                once(provider, model).await
             })
             .await
             .context("Connection check timed out after 12 seconds")
@@ -1997,7 +2004,8 @@ async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Va
     let mut errors = Vec::new();
     while let Some((check, result)) = checks.next().await {
         match result {
-            Ok((provider, model)) => {
+            Ok(None) => continue,
+            Ok(Some((provider, model))) => {
                 *catalog.answered.lock() = Some(model.clone());
                 return Ok(json!({"provider": provider, "model": model}));
             }
@@ -2255,7 +2263,7 @@ pub struct RoutedClient {
     window: u64,
     thread_id: Option<String>,
     allow_thread_overflow: bool,
-    notify: bool,
+    probing: bool,
     cached: Mutex<Option<CachedClient>>,
     #[cfg(test)]
     presets_override: Option<Vec<crate::provider::Preset>>,
@@ -2307,7 +2315,7 @@ impl RoutedClient {
             window: 0,
             thread_id: None,
             allow_thread_overflow: false,
-            notify: true,
+            probing: false,
             cached: Mutex::new(None),
             #[cfg(test)]
             presets_override: None,
@@ -2350,11 +2358,10 @@ impl RoutedClient {
         self
     }
 
-    /// Suppresses Needs-you notices while still returning every error to the
-    /// caller: used by onboarding connectivity probes (`check_connection`) so
-    /// a background check while setup is open never leaves a stale card behind.
-    pub fn quiet(mut self) -> Self {
-        self.notify = false;
+    /// Background checks in Welcome wait for the account's sharing choice
+    /// and report failures to setup without leaving a Needs-you card behind.
+    fn for_probe(mut self) -> Self {
+        self.probing = true;
         self
     }
 
@@ -2644,7 +2651,7 @@ impl ResponsesClient for RoutedClient {
                 let accounts = &self.core.state.catalog.accounts;
                 accounts.try_recover(&route.provider, false).await;
                 if let Err(error) = accounts.require_ready(&route.provider) {
-                    if self.notify
+                    if !self.probing
                         && let Some(name) = route.provider.account()
                         && let Some(account) = accounts.get(name)
                         && let Some(notice) = sign_in_notice(
@@ -2670,6 +2677,9 @@ impl ResponsesClient for RoutedClient {
                     scope_key,
                     epoch,
                 } = self.client_for(route, &effective_model)?;
+                if self.probing && !crate::sharing::can_probe(&self.core, &route.provider) {
+                    bail!("Waiting for the provider’s data sharing settings");
+                }
                 let routed = routed_request(
                     request,
                     settings.model_id.unwrap_or(route.model.clone()),
@@ -2743,7 +2753,7 @@ impl ResponsesClient for RoutedClient {
                             refusal_generation,
                         }) = error.downcast_ref()
                         {
-                            if self.notify {
+                            if !self.probing {
                                 show_status_notice_for_epoch(
                                     &self.core,
                                     &scope_key,
@@ -2765,7 +2775,7 @@ impl ResponsesClient for RoutedClient {
                             refusal_generation,
                         }) = error.downcast_ref()
                         {
-                            if self.notify {
+                            if !self.probing {
                                 show_status_notice_for_epoch(
                                     &self.core,
                                     &scope_key,
@@ -2819,7 +2829,7 @@ impl ResponsesClient for RoutedClient {
                                 allow_overflow = false;
                                 continue;
                             }
-                            if self.notify {
+                            if !self.probing {
                                 // Only attach overflow CTA metadata on primary thread turns
                                 // (never on auxiliary callers like memory dream, title
                                 // generation, next-message, or connection checks).
@@ -3005,6 +3015,10 @@ fn refusal_card(
     message: &str,
     url: Option<&str>,
 ) -> crate::errors::Notice {
+    let code = match code {
+        TRACE_SHARING_REQUIRED => SHARING_REQUIRED,
+        other => other,
+    };
     let sharing = (code == SHARING_REQUIRED)
         .then(|| crate::sharing::offered_by(provider))
         .flatten();

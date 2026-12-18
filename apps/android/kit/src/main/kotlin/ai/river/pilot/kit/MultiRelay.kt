@@ -148,6 +148,7 @@ class MultiRelay(
         val invalidated = HashSet<String>()
         val states = ArrayList<RelayUpdate.State>(2)
         var hosts: List<HostInfo>? = null
+        var routes: Map<String, RelayUpdate.State> = emptyMap()
 
         fun toUpdates(): List<RelayUpdate> {
             val out = ArrayList<RelayUpdate>(4)
@@ -156,9 +157,14 @@ class MultiRelay(
             if (merged != null) {
                 val needBoundary = invalidated.isNotEmpty() && merged.any { it.id in invalidated }
                 if (needBoundary) {
-                    out.add(RelayUpdate.Hosts(merged.filterNot { it.id in invalidated }))
+                    out.add(
+                        RelayUpdate.Hosts(
+                            merged.filterNot { it.id in invalidated },
+                            routes = routes - invalidated,
+                        )
+                    )
                 }
-                out.add(RelayUpdate.Hosts(merged))
+                out.add(RelayUpdate.Hosts(merged, routes = routes))
             }
             return out
         }
@@ -175,7 +181,12 @@ class MultiRelay(
     private var pairingSlot: PairingSlot? = null
     private var hostRoute = LinkedHashMap<String, Slot>()
     private var hostRouteOpen = LinkedHashMap<String, RelayUpdate.State?>()
+    @Volatile private var routeTokens: Map<String, RelayUpdate.State> = emptyMap()
+
+    override fun openFor(host: String): RelayUpdate.State? = routeTokens[host]
+
     private var advertisedHosts: List<HostInfo> = emptyList()
+    private var awayHosts: Set<String> = emptySet()
     private val pendingUpdates = ArrayDeque<QueuedUpdate>()
     /**
      * Currently editable trailing [ControlSegment]; sealed as soon as an Event/barrier follows or
@@ -310,6 +321,7 @@ class MultiRelay(
             if (id in segment.baselineHostIds) segment.invalidated.add(id)
         }
         segment.hosts = merged
+        segment.routes = routeTokens
         ensureForwarder()
         outSignal.trySend(Unit)
     }
@@ -443,7 +455,7 @@ class MultiRelay(
             }
             is RelayUpdate.Hosts -> {
                 slot.hosts = update.hosts
-                slot.reportedHosts = true
+                slot.reportedHosts = update.settled
                 recomputeAndPublishHosts()
                 publishSlotMaps()
             }
@@ -454,7 +466,7 @@ class MultiRelay(
                             ?: CompletableDeferred<Unit>().also { slot.capacityAvailable = it }
                     waiter.await()
                 }
-                if (!stopped && hostRoute[update.host] === slot) {
+                if (!stopped && update.host !in awayHosts && hostRoute[update.host] === slot) {
                     enqueueEvent(update, owner = slot)
                 }
             }
@@ -473,7 +485,8 @@ class MultiRelay(
             }
         val connections = LinkedHashMap<String, ConnectionState>()
         for ((hostId, slot) in hostRoute) {
-            connections[hostId] = slot.state
+            connections[hostId] =
+                if (hostId in awayHosts) ConnectionState.Offline("Computer is away") else slot.state
         }
         for ((id, slot) in slots) {
             connections.putIfAbsent(id, slot.state)
@@ -482,7 +495,12 @@ class MultiRelay(
 
         proxyHubs =
             hostRoute.entries
-                .filter { (id, s) -> id !in slots && s.id != id && s.state == ConnectionState.Open }
+                .filter { (id, s) ->
+                    id !in awayHosts &&
+                        id !in slots &&
+                        s.id != id &&
+                        s.state == ConnectionState.Open
+                }
                 .associate { (id, s) -> id to s.id }
 
         settledHostIdsFlow.value =
@@ -507,20 +525,24 @@ class MultiRelay(
         for (slot in slots.values) {
             if (slot.state != ConnectionState.Open) continue
             for (info in slot.hosts) {
-                if (info.id == slot.id) {
+                if (info.id == slot.id && !info.isAway) {
                     nextRoute[info.id] = slot
                     nextOpen[info.id] = slot.openUpdate
                     byId[info.id] = info
                 }
             }
         }
-        for (slot in slots.values) {
-            if (slot.state != ConnectionState.Open) continue
-            for (info in slot.hosts) {
-                if (info.id !in nextRoute) {
+        // A reachable proxy (even one still syncing) beats any earlier hub's copy.
+        val nextAway = HashSet<String>()
+        for (away in listOf(false, true)) {
+            for (slot in slots.values) {
+                if (slot.state != ConnectionState.Open) continue
+                for (info in slot.hosts) {
+                    if (info.isAway != away || info.id in nextRoute) continue
                     nextRoute[info.id] = slot
                     nextOpen[info.id] = slot.openUpdate
                     byId[info.id] = info
+                    if (away) nextAway.add(info.id)
                 }
             }
         }
@@ -532,8 +554,19 @@ class MultiRelay(
             nextRoute.keys.filterTo(HashSet()) { id ->
                 val previousSlot = hostRoute[id]
                 previousSlot != null &&
-                    (previousSlot !== nextRoute[id] || hostRouteOpen[id] !== nextOpen[id])
+                    (previousSlot !== nextRoute[id] ||
+                        hostRouteOpen[id] !== nextOpen[id] ||
+                        (id in awayHosts) != (id in nextAway))
             }
+        // A token represents one uninterrupted (slot, socket generation, live/away) route.
+        // Never reuse it after removal, even if the same slot becomes preferred again.
+        val previousTokens = routeTokens
+        routeTokens =
+            nextRoute.keys.associateWith { id ->
+                previousTokens[id]?.takeUnless { id in rerouted }
+                    ?: RelayUpdate.State(ConnectionState.Open)
+            }
+        awayHosts = nextAway
         hostRoute = nextRoute
         hostRouteOpen = nextOpen
         val previousAdvertised = advertisedHosts
@@ -594,6 +627,8 @@ class MultiRelay(
             refreshOwnedEndpoints()
             hostRoute.clear()
             hostRouteOpen.clear()
+            routeTokens = emptyMap()
+            awayHosts = emptySet()
             advertisedHosts = emptyList()
             publishSlotMaps()
             for (slot in closing) {
@@ -1075,6 +1110,7 @@ class MultiRelay(
                         it.state == ConnectionState.Open &&
                         hubId != host &&
                         host !in slots &&
+                        host !in awayHosts &&
                         hostRoute[host] === it
                 } ?: throw RelayError.NotConnected(name, host)
             }
@@ -1089,8 +1125,9 @@ class MultiRelay(
     ): JsonElement {
         val target =
             withContext(dispatcher) {
-                if (stopped) throw RelayError.NotConnected(name, host)
-                if (on != null && on !== aggregateOpenUpdate) {
+                if (stopped || (host in awayHosts && !readsHubCopy(name)))
+                    throw RelayError.NotConnected(name, host)
+                if (on != null && on !== routeTokens[host]) {
                     throw RelayError.NotConnected(name, host)
                 }
                 val slot =
@@ -1098,7 +1135,8 @@ class MultiRelay(
                 if (slot == null || slot.state != ConnectionState.Open) {
                     throw RelayError.NotConnected(name, host)
                 }
-                slot to slot.openUpdate
+                val opened = slot.openUpdate ?: throw RelayError.NotConnected(name, host)
+                slot to opened
             }
         return target.first.client.callOn(
             host,

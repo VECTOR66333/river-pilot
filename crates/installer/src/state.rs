@@ -250,7 +250,7 @@ impl Paths {
 /// one's. Read only: another app's state there, or one that does not read,
 /// is never touched.
 pub fn shared_state_is_ours(shared: &Paths) -> bool {
-    let Ok(text) = fs_err::read_to_string(shared.state()) else {
+    let Ok(text) = read_to_string(&shared.state()) else {
         return false;
     };
     let Ok(state) = serde_json::from_str::<State>(&text) else {
@@ -289,7 +289,7 @@ pub fn shared_state_is_replaced(shared: &Paths) -> bool {
 /// `shared_state_is_replaced`, with `default` the app a state naming none
 /// stands for.
 pub(crate) fn replaced_with_default(shared: &Paths, default: &Path) -> bool {
-    let state = match fs_err::read_to_string(shared.state()) {
+    let state = match read_to_string(&shared.state()) {
         Ok(text) => match serde_json::from_str::<State>(&text) {
             Ok(state) => state,
             Err(_) => return false,
@@ -1094,7 +1094,7 @@ impl Drop for Locked {
 /// aside so the installer starts over instead of failing forever.
 pub fn read(paths: &Paths) -> Result<State> {
     let path = paths.state();
-    let text = match fs_err::read_to_string(&path) {
+    let text = match read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
         Err(error) => return Err(error.into()),
@@ -1108,7 +1108,7 @@ pub fn read(paths: &Paths) -> Result<State> {
                 aside = %aside.display(),
                 "River Pilot installer state is unreadable; starting over"
             );
-            match fs_err::rename(&path, &aside) {
+            match rename_atomic(&path, &aside) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -1119,7 +1119,7 @@ pub fn read(paths: &Paths) -> Result<State> {
 }
 
 pub fn read_health(paths: &Paths) -> Result<Option<Health>> {
-    match fs_err::read_to_string(paths.health()) {
+    match read_to_string(&paths.health()) {
         Ok(text) => Ok(serde_json::from_str(&text).ok()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -1263,6 +1263,115 @@ fn next_temp_seq() -> u64 {
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Bounded retry schedule (milliseconds) for transient Windows NTFS sharing and
+/// `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED`) races around atomic file
+/// replacement (`FileRenameInfoEx` vs concurrent `CreateFileW` / `rename`).
+/// Initial `0` entries yield immediately so microsecond rename windows clear
+/// without waiting on a Windows timer tick; remaining delays cap worst-case
+/// wait on permanent errors under ~400ms.
+#[cfg(windows)]
+const WINDOWS_RETRY_DELAYS_MS: [u64; 14] = [0, 0, 0, 1, 2, 5, 10, 20, 40, 50, 50, 50, 50, 50];
+
+#[cfg(windows)]
+fn is_transient_windows_sharing_error(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+    )
+}
+
+#[cfg(windows)]
+fn retry_windows_sharing_with<T>(
+    delays_ms: &[u64],
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut retries = delays_ms.iter().copied();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_windows_sharing_error(&error) => {
+                let Some(delay_ms) = retries.next() else {
+                    return Err(error);
+                };
+                if delay_ms == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn retry_windows_sharing<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_windows_sharing_with(&WINDOWS_RETRY_DELAYS_MS, op)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
+    fs_err::read_to_string(path)
+}
+
+/// Opens an atomically-replaced state file with `FILE_SHARE_DELETE` and a
+/// bounded retry on `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION` around
+/// the open only, riding out Windows NTFS `STATUS_DELETE_PENDING` windows
+/// while a concurrent `write_atomic` replaces `path`.
+#[cfg(windows)]
+pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut file = retry_windows_sharing(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+    })
+    .map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("failed to open file `{}`: {error}", path.display()),
+        )
+    })?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("failed to read from file `{}`: {error}", path.display()),
+        )
+    })?;
+    Ok(text)
+}
+
+#[cfg(not(windows))]
+fn rename_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs_err::rename(from, to)
+}
+
+/// Publishes `from` over `to` via `std::fs::rename` (`FileRenameInfoEx` with
+/// `FILE_RENAME_FLAG_POSIX_SEMANTICS`), retrying boundedly only on transient
+/// Windows `ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`.
+#[cfg(windows)]
+fn rename_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_windows_sharing(|| std::fs::rename(from, to)).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "failed to rename file from `{}` to `{}`: {error}",
+                from.display(),
+                to.display()
+            ),
+        )
+    })
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -1284,7 +1393,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     let mut temporary = temporary.into_temp_path();
-    fs_err::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
+    rename_atomic(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
     temporary.disable_cleanup(true);
     Ok(())
 }
@@ -1624,10 +1733,10 @@ mod tests {
             let barrier = std::sync::Arc::clone(&barrier);
             threads.push(std::thread::spawn(move || -> anyhow::Result<()> {
                 barrier.wait();
-                for iter in 0..25usize {
+                for iter in 0..100usize {
                     let payload = format!("{{\"worker\":{worker},\"iter\":{iter}}}\n");
                     super::write_atomic(&target, payload.as_bytes())?;
-                    let observed = fs_err::read_to_string(&target)?;
+                    let observed = super::read_to_string(&target)?;
                     let parsed: serde_json::Value = serde_json::from_str(&observed)?;
                     assert!(parsed["worker"].is_u64(), "corrupt json: {observed:?}");
                 }
@@ -1753,5 +1862,115 @@ mod tests {
         assert_eq!(std::fs::read(&target)?, b"new state");
         assert_eq!(std::fs::read(&leftover)?, b"crash leftover");
         Ok(())
+    }
+
+    #[test]
+    fn concurrent_state_readers_never_fail_during_locked_saves() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().to_path_buf());
+        fs_err::create_dir_all(&paths.root)?;
+        super::write_json(
+            &paths.state(),
+            &super::State {
+                error: Some("seed".to_owned()),
+                ..super::State::default()
+            },
+        )?;
+
+        let locked = Locked::require(&paths, Duration::from_secs(5))?;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(7));
+        let mut readers = Vec::new();
+        for _ in 0..6usize {
+            let paths = paths.clone();
+            let done = std::sync::Arc::clone(&done);
+            let barrier = std::sync::Arc::clone(&barrier);
+            readers.push(std::thread::spawn(move || -> anyhow::Result<()> {
+                barrier.wait();
+                loop {
+                    let state = super::read(&paths)?;
+                    let marker = state.error.as_deref().unwrap_or_default();
+                    assert!(
+                        marker == "seed" || marker.starts_with("iter-"),
+                        "unexpected state during concurrent save: {state:?}"
+                    );
+                    if done.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        barrier.wait();
+        let save_result = (|| -> anyhow::Result<()> {
+            for iter in 0..60usize {
+                let state = super::State {
+                    error: Some(format!("iter-{iter}")),
+                    ..super::State::default()
+                };
+                locked.save(&state)?;
+            }
+            Ok(())
+        })();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        drop(locked);
+
+        for reader in readers {
+            reader.join().unwrap()?;
+        }
+        save_result?;
+        assert_eq!(super::read(&paths)?.error.as_deref(), Some("iter-59"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_retry_recovers_only_transient_errors_and_stays_bounded() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        };
+
+        // Recovers from transient ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
+        let mut attempts = 0usize;
+        let value = super::retry_windows_sharing_with(&[0, 0, 0], || {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(
+                    ERROR_ACCESS_DENIED as i32,
+                )),
+                2 => Err(std::io::Error::from_raw_os_error(
+                    ERROR_SHARING_VIOLATION as i32,
+                )),
+                _ => Ok(42usize),
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+
+        // Non-sharing errors (e.g. NotFound) fail immediately without retrying.
+        let mut not_found_attempts = 0usize;
+        let err = super::retry_windows_sharing_with(&[0, 0, 0], || -> std::io::Result<()> {
+            not_found_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_FILE_NOT_FOUND as i32,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(not_found_attempts, 1);
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // Persistent ERROR_ACCESS_DENIED gives up after the bounded retry budget.
+        let mut bounded_attempts = 0usize;
+        let err = super::retry_windows_sharing_with(&[0, 0, 0], || -> std::io::Result<()> {
+            bounded_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_ACCESS_DENIED as i32,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(bounded_attempts, 4);
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
     }
 }

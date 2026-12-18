@@ -2,6 +2,7 @@ import { Fragment, type ReactNode } from 'react';
 import type { Root } from 'hast';
 import type { PluggableList } from 'unified';
 import { createMarkdownParser } from './markdownTree';
+import { isImageOnlyHastParagraph } from './imageGallery';
 
 // Roughly 64 blocks plus the HAST newlines between them. Smaller groups mean
 // more React siblings to reconcile; larger groups reparse more of the tail.
@@ -49,7 +50,8 @@ export function streamingMarkdown(
     let boundary = 0;
     for (let i = MIN_NODES - 1; i < children.length; i++) {
       const node = children[i];
-      if (node.type !== 'element' || node.tagName !== 'p') continue;
+      if (node.type !== 'element' || node.tagName !== 'p' || isImageOnlyHastParagraph(node))
+        continue;
       const end = node.position?.end.offset;
       if (end === undefined) continue;
       blankLine.lastIndex = resume + end;

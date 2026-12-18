@@ -87,7 +87,7 @@ class ThreadRowActionTest {
         val staff = WarpSection("staff", "mac", "staff", Placement.Active, "Staff", 1, listOf(row))
         val section = mutableStateOf(staff)
         val editable = mutableStateOf(false)
-        compose.setContent { RiverPilotTheme { ProjectHeader(section.value, editable.value) {} } }
+        compose.setContent { RiverPilotTheme { ProjectHeader(section.value, editable.value, onToggle = {}) {} } }
         val count = compose.onNodeWithContentDescription("1 Working", useUnmergedTree = true)
         val end = compose.onRoot().getBoundsInRoot().right.value
         assertEquals(16f, end - count.getBoundsInRoot().right.value, 1f)
@@ -97,7 +97,8 @@ class ThreadRowActionTest {
             section.value = staff.copy(title = "Website Development", rows = listOf(waiting, row))
             editable.value = true
         }
-        val menu = compose.onNodeWithContentDescription("Arrange warps", useUnmergedTree = true).getBoundsInRoot()
+        val menu = compose.onNodeWithTag("arrange-staff").getBoundsInRoot()
+        assertTrue((menu.right - menu.left).value >= 48f)
         assertEquals(8f, menu.left.value - count.getBoundsInRoot().right.value, 1f)
     }
 

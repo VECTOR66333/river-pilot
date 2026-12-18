@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="find_in_thread">Find in thread</string>
+    <string name="find_previous">Previous match</string>
+    <string name="find_next">Next match</string>
+    <string name="find_count">%1$d of %2$d</string>
+    <string name="turn_scrubber">Your turns</string>
+    <string name="turn_position">Turn %1$d of %2$d</string>
+    <string name="turn_attachment">Attachment</string>
+    <string name="copy_message">Copy message</string>
+    <string name="quote_in_chat">Quote in chat</string>
+    <string name="quote_assistant">Assistant</string>
+    <string name="quote_peer">Another thread</string>
+    <string name="quote_user">Your message</string>
+    <string name="quote_header">_From %1$s:_</string>
+    <string name="thread_find_selected">Current match</string>
+    <string name="thread_load_history">Load earlier history</string>
+    <string name="thread_loading_history">Loading earlier history…</string>
+    <string name="thread_documents">Plans &amp; Briefs</string>
+</resources>

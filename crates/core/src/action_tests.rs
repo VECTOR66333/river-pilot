@@ -155,6 +155,7 @@ fn agents_only_touch_their_own_thread() {
             id: "a".into(),
             position: 0,
             warp: None,
+            raise_only: false,
         },
         Action::AssignWarp {
             id: "a".into(),
@@ -2313,6 +2314,7 @@ async fn deleted_threads_hold_no_place_in_a_move() -> anyhow::Result<()> {
             id: three.clone(),
             position: before.iter().filter(|id| **id != three).count(),
             warp: None,
+            raise_only: false,
         },
     )
     .await?;

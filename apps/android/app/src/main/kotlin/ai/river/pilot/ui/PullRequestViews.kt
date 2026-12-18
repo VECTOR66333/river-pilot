@@ -23,7 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalUriHandler
+import ai.river.pilot.kit.githubPullRequest
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -85,9 +85,7 @@ internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = fals
     val pr = row.pr
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
-    val uris = LocalUriHandler.current
     val parsedUrl = remember(pr.url) { runCatching { URI(pr.url) }.getOrNull() }
-    val gitHub = parsedUrl?.let { it.scheme == "https" && it.host == "github.com" } == true
     val copyableUrl = parsedUrl?.let { (it.scheme == "https" || it.scheme == "http") && !it.host.isNullOrBlank() } == true
     var menu by remember(row.id) { mutableStateOf(false) }
     val top = if (first && card) 20.dp else 0.dp
@@ -97,7 +95,7 @@ internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = fals
     Box {
         Column(Modifier.fillMaxWidth().clip(shape).background(fill).combinedClickable(
             role = Role.Button, onLongClickLabel = "More actions", onLongClick = { menu = true },
-            onClick = { if (!gitHub || runCatching { uris.openUri(pr.url) }.isFailure) model.open(row.threadKey) },
+            onClick = { if (githubPullRequest(pr.url, pr.number)) model.selectedPR = row else model.open(row.threadKey) },
         ).testTag("pr-${pr.id}")) {
             if (!first) HorizontalDivider(Modifier.padding(start = if (card) 40.dp else 26.dp), color = colors.outlineVariant)
             Row(Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget).padding(horizontal = if (card) 14.dp else 2.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

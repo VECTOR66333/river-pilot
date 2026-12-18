@@ -196,6 +196,11 @@ pub const DELTA_TOOL: &str = "delta_tool";
 /// `'rebuild'` refresh when handling `river-pilot-transcript-stale`.
 pub const TRANSCRIPT_STALE_REBUILD: &str = "transcript_stale_rebuild";
 
+/// Client capability indicating the attached window tracks copying-fork state
+/// independently (pausing transcript reads while copying and rebuilding from
+/// `setup` clearing on completion), so its tail may omit bulk-copied fork items.
+pub const FORK_COPY_FILTER: &str = "fork_copy_filter";
+
 /// A daemon capability: it answers `snapshot_since`, the thread rows a hub
 /// lacks after a cursor, so a link-up need not send every thread.
 pub const SNAPSHOT_SINCE: &str = "snapshot_since";
@@ -242,6 +247,11 @@ pub const REPORT_ERROR: &str = "report_error";
 /// A daemon capability: `move_thread` and `move_warp` reorder its own
 /// sidebar, a replica included, instead of going to a thread's owner.
 pub const SIDEBAR_ORDER: &str = "sidebar_order";
+
+/// A daemon capability: `Action::MoveThread { raise_only: true }` executes a
+/// position-only sidebar reorder without changing `.warp` (advertised on both
+/// personal and shared daemons; absent on pre-team-sharing peers).
+pub const SIDEBAR_RAISE_ONLY: &str = "sidebar_raise_only";
 
 /// A personal peer accepts `anchor: "root"` on a phone's `move_warp`.
 pub const ROOT_WARP_MOVES: &str = "root_warp_moves";
@@ -586,9 +596,18 @@ pub const PEER_ARTIFACT_SHARES: &str = "peer_artifact_shares";
 /// it are unaffected.
 pub const TEAM_SHARING: &str = "team_sharing";
 
+/// A daemon capability: enforces human-only approval for team-sharing widening
+/// and cross-host `OnBehalf` warp-move refusal. Withheld from
+/// `shared-daemon.toml` links and clients.
+pub const TEAM_SHARING_HUMAN_APPROVAL: &str = "team_sharing_human_approval";
+
+/// A daemon capability: serves the `Actor::User` team-sharing management RPCs.
+/// Withheld from `shared-daemon.toml` links and clients.
+pub const TEAM_SHARING_MANAGEMENT: &str = "team_sharing_management";
+
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 9] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 11] = [
     HOST_RUN,
     ROOT_WARP_MOVES,
     THREAD_HANDOFF,
@@ -598,6 +617,8 @@ pub const PEER_ONLY_CAPABILITIES: [&str; 9] = [
     PHONE_PAIR_REISSUE,
     PEER_ARTIFACT_SHARES,
     TEAM_SHARING,
+    TEAM_SHARING_HUMAN_APPROVAL,
+    TEAM_SHARING_MANAGEMENT,
 ];
 
 /// A client capability: this window was launched in isolated shared-client

@@ -2070,6 +2070,162 @@ describe('transcript cache', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     rejoin();
   });
+  it('rebuilds only the latest page when a copying fork finishes in tail mode without replaying from seq 1', async () => {
+    const latest = Array.from({ length: 100 }, (_, i) => item(201 + i, { threadId: 'fork' }));
+    const fetchPage = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([], null, 'fork'))
+      .mockResolvedValueOnce(page(latest, 201, 'fork'));
+    const cache = createTranscriptCache(fetchPage);
+    const copyingFork = {
+      id: 'fork',
+      forkedFrom: { threadId: 'source', eventSeq: 300 },
+      setup: { state: 'preparing', detail: 'Copying history' },
+    } as Thread;
+    const readyFork = {
+      id: 'fork',
+      forkedFrom: { threadId: 'source', eventSeq: 300 },
+    } as Thread;
+
+    cache.applyRows({ ...changes([]), threads: [copyingFork] });
+    // Startup/background prefetch skips a fork still copying its history.
+    await cache.prefetch(['fork']);
+    expect(fetchPage).toHaveBeenCalledTimes(0);
+
+    // Even if an entry was already opened mid-copy (floor === null), streamed
+    // bulk-copied rows from an older daemon are ignored rather than replayed from seq 1.
+    await cache.ensure('fork');
+    expect(cache.get('fork').items).toEqual([]);
+    cache.applyRows(
+      changes(Array.from({ length: 100 }, (_, i) => item(1 + i, { threadId: 'fork' }))),
+    );
+    cache.applyRows(
+      changes(Array.from({ length: 100 }, (_, i) => item(101 + i, { threadId: 'fork' }))),
+    );
+    expect(cache.get('fork').items).toEqual([]);
+
+    // Once `setup` clears, the cache rebuilds from only the latest page (even if
+    // the same batch carried trailing copied items).
+    cache.applyRows({
+      ...changes(Array.from({ length: 100 }, (_, i) => item(201 + i, { threadId: 'fork' }))),
+      threads: [readyFork],
+    });
+    await vi.waitFor(() => expect(cache.get('fork').items).toHaveLength(100));
+    expect(cache.get('fork').before).toBe(201);
+    expect(cache.get('fork').items[0]?.seq).toBe(201);
+    expect(cache.get('fork').items.at(-1)?.seq).toBe(300);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+
+    // Live items after fork completion append normally.
+    cache.applyRows(changes([item(301, { threadId: 'fork', text: 'New reply' })]));
+    expect(cache.get('fork').items).toHaveLength(101);
+    expect(cache.get('fork').items.at(-1)?.seq).toBe(301);
+  });
+
+  it('drops mid-copy older items when a fork completes via runtime event', async () => {
+    const partial = Array.from({ length: 80 }, (_, i) => item(1 + i, { threadId: 'fork' }));
+    const latest = Array.from({ length: 100 }, (_, i) => item(51 + i, { threadId: 'fork' }));
+    const fetchPage = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page(partial, null, 'fork'))
+      .mockResolvedValueOnce(page(latest, 51, 'fork'));
+    const cache = createTranscriptCache(fetchPage);
+    await cache.ensure('fork');
+    expect(cache.get('fork').items).toHaveLength(80);
+    expect(cache.get('fork').before).toBeNull();
+
+    cache.apply({
+      kind: 'thread',
+      threadId: 'fork',
+      thread: { id: 'fork', forkedFrom: { threadId: 'source', eventSeq: 150 } } as Thread,
+      items: [],
+    });
+    await vi.waitFor(() => expect(cache.get('fork').before).toBe(51));
+    expect(cache.get('fork').items).toHaveLength(100);
+    expect(cache.get('fork').items[0]?.seq).toBe(51);
+    expect(cache.get('fork').items.at(-1)?.seq).toBe(150);
+  });
+
+  it('clears readThrough before the queued fork rebuild when completion arrives with the first page still pending', async () => {
+    const partial = Array.from({ length: 80 }, (_, i) => item(1 + i, { threadId: 'fork' }));
+    const latest = Array.from({ length: 100 }, (_, i) => item(51 + i, { threadId: 'fork' }));
+    const firstPage = deferred<TranscriptPage>();
+    const fetchPage = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockReturnValueOnce(firstPage.promise)
+      .mockResolvedValueOnce(page(latest, 51, 'fork'));
+    const cache = createTranscriptCache(fetchPage);
+    const pending = cache.ensure('fork');
+
+    // Fork completion arrives while the first mid-copy page is still in flight.
+    cache.apply({
+      kind: 'thread',
+      threadId: 'fork',
+      thread: { id: 'fork', forkedFrom: { threadId: 'source', eventSeq: 150 } } as Thread,
+      items: [],
+    });
+
+    // The delayed mid-copy page resolves with items 1..80 (setting readThrough = 80),
+    // and the queued rebuild must still drop 1..50 and keep only 51..150.
+    firstPage.resolve(page(partial, null, 'fork'));
+    await pending;
+    await vi.waitFor(() => expect(cache.get('fork').before).toBe(51));
+    expect(cache.get('fork').items).toHaveLength(100);
+    expect(cache.get('fork').items[0]?.seq).toBe(51);
+    expect(cache.get('fork').items.at(-1)?.seq).toBe(150);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('reconciles copying state from a peer snapshot after a missed completion event so live messages are accepted', async () => {
+    const latest = [item(10, { threadId: 'peer-fork' }), item(11, { threadId: 'peer-fork' })];
+    const fetchPage = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([], null, 'peer-fork'))
+      .mockResolvedValueOnce(page(latest, null, 'peer-fork'));
+    const cache = createTranscriptCache(fetchPage, undefined, (id) => id === 'peer-fork');
+    const copyingPeer = {
+      id: 'peer-fork',
+      host: 'remote',
+      forkedFrom: { threadId: 'source', eventSeq: 11 },
+      setup: { state: 'preparing', detail: 'Copying history' },
+    } as Thread;
+    const readyPeer = {
+      id: 'peer-fork',
+      host: 'remote',
+      forkedFrom: { threadId: 'source', eventSeq: 11 },
+    } as Thread;
+
+    // Seed from initial snapshot while copying: prefetch and mid-copy events are skipped.
+    cache.reconcileCopying([copyingPeer]);
+    await cache.prefetch(['peer-fork']);
+    expect(fetchPage).toHaveBeenCalledTimes(0);
+
+    await cache.ensure('peer-fork');
+    cache.apply({
+      kind: 'item',
+      threadId: 'peer-fork',
+      item: item(1, { threadId: 'peer-fork', text: 'Copied chunk' }),
+    });
+    expect(cache.get('peer-fork').items).toEqual([]);
+
+    // Window disconnects and misses fork completion; reconnect delivers an authoritative peer snapshot.
+    cache.reconcileCopying([readyPeer]);
+    await vi.waitFor(() => expect(cache.get('peer-fork').items).toHaveLength(2));
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+
+    // Subsequent live item and notification events must not be suppressed.
+    cache.apply({
+      kind: 'item',
+      threadId: 'peer-fork',
+      item: item(12, { threadId: 'peer-fork', text: 'Live after reconnect' }),
+    });
+    cache.apply({
+      kind: 'notification',
+      threadId: 'peer-fork',
+      item: item(13, { threadId: 'peer-fork', text: 'Live notice', notification: true }),
+    });
+    expect(cache.get('peer-fork').items.map((entry) => entry.seq)).toEqual([10, 11, 12, 13]);
+  });
 });
 
 describe('transcript item merge', () => {

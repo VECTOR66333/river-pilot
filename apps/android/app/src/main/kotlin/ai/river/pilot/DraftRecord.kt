@@ -1,8 +1,10 @@
 package ai.river.pilot
 
 import ai.river.pilot.kit.Attachment
+import ai.river.pilot.kit.NewThreadMetadata
 import ai.river.pilot.kit.RiverPilotJson
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.decode
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -13,6 +15,7 @@ import java.security.DigestInputStream
 import java.security.MessageDigest
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
 
 internal data class DraftRecord(
     val filename: String,
@@ -81,11 +84,15 @@ internal fun readDraft(file: File): LoadedDraft =
     DataInputStream(Files.newInputStream(file.toPath()).buffered()).use { input ->
         val header = input.header(file)
         val reader = input.bufferedReader(Charsets.UTF_8)
+        var creation: NewThreadMetadata? = null
         val attachments =
             if (header.hasAttachments) {
                 val json = reader.readLine() ?: throw IOException("Missing draft attachments")
                 try {
-                    RiverPilotJson.decodeFromString<List<Attachment>>(json)
+                    val line = RiverPilotJson.parseToJsonElement(json)
+                    if (file.name == "new-message" && line is JsonObject) {
+                        line.decode<NewThreadMetadata>().also { creation = it }.attachments
+                    } else line.decode<List<Attachment>>()
                 } catch (failure: SerializationException) {
                     throw IOException("Unreadable draft attachments", failure)
                 }
@@ -96,6 +103,8 @@ internal fun readDraft(file: File): LoadedDraft =
                 if (header.hasText) reader.readText() else null,
                 attachments,
                 header.record?.isQueued == true,
+                creation?.options,
+                creation?.attempted == true,
             ),
             header.record != null && header.record.thread == null,
         )
@@ -169,11 +178,20 @@ internal fun writeDraft(
         data.writeBoolean(content.text != null)
         data.writeBoolean(content.attachments.isNotEmpty())
     } else {
-        if (content.attachments.isNotEmpty()) data.writeUTF("")
+        if (content.attachments.isNotEmpty() || content.creation != null) data.writeUTF("")
         data.writeUTF(request)
     }
     val writer = data.writer(Charsets.UTF_8)
-    if (content.attachments.isNotEmpty()) {
+    if (content.creation != null) {
+        // A pre-options reader expects an array here. Fail closed there, rather than letting
+        // an older build retry a pinned start on a different computer or without its options.
+        writer.write(
+            RiverPilotJson.encodeToString(
+                NewThreadMetadata(content.creation, content.attempted, content.attachments)
+            )
+        )
+        writer.write("\n")
+    } else if (content.attachments.isNotEmpty()) {
         writer.write(RiverPilotJson.encodeToString(content.attachments))
         writer.write("\n")
     }

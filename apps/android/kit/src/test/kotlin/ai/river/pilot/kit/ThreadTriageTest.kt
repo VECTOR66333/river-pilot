@@ -66,17 +66,17 @@ class ThreadTriageTest {
         assertEquals(0, disabledExpanded.quiet)
         assertEquals(group.rows, disabledExpanded.members.map { it.row })
 
-        // Needs-only filtering stays intact when idle folding is off.
+        // A waiting thread must not hide quiet siblings or change the computer's order.
         val waiting = thread("waiting", position = 9, status = ThreadStatus.Waiting)
         val mixed = host("mac", fixture.copy(threads = quiet + listOf(recent, root, child, waiting), items = emptyList(), sidebarThreads = null, alerts = emptyMap()))
         val mixedGroup = ThreadTriage.sections(listOf(mixed), "mac", Placement.Active).single()
-        val needs = ThreadTriage.fold(mixedGroup.rows, expanded = false, now = now, needsOnly = true, foldIdle = false)
-        assertEquals(0, needs.quiet)
-        assertEquals(listOf("waiting"), needs.members.map { it.row.thread.id })
+        val all = ThreadTriage.fold(mixedGroup.rows, expanded = false, now = now, foldIdle = false)
+        assertEquals(0, all.quiet)
+        assertEquals(mixedGroup.rows, all.members.map { it.row })
     }
 
     @Test
-    fun focusedSidebarFollowsItsPlacementAndKeepsTheOwnersNestedFamily() {
+    fun sidebarKeepsQuietRowsAndTheOwnersNestedFamilyInPlacementOrder() {
         val now = Instant.parse("2026-11-01T20:15:00Z")
         val ownerThreads = listOf(
             thread("error", status = ThreadStatus.Failed),
@@ -95,18 +95,18 @@ class ThreadTriageTest {
         val owner = host("owner", snapshot.copy(threads = ownerThreads, sidebarThreads = null, items = listOf(approval)))
         fun focused(placement: Placement): List<ThreadTriage.Member> {
             val project = ThreadTriage.sections(listOf(ordering, owner), "ordering", placement).single()
-            return ThreadTriage.fold(project.rows, expanded = false, now = now, needsOnly = true).members
+            return ThreadTriage.fold(project.rows, expanded = false, now = now).members
         }
         val active = focused(Placement.Active)
-        assertEquals(listOf("root", "child", "leaf", "error"), active.map { it.row.thread.id })
-        assertEquals(listOf(0, 1, 2, 0), active.map { it.depth })
+        assertEquals(listOf("error", "root", "child", "leaf", "quiet"), active.map { it.row.thread.id })
+        assertEquals(listOf(0, 0, 1, 2, 0), active.map { it.depth })
         assertEquals(listOf("later"), focused(Placement.Backlog).map { it.row.thread.id })
-        val leaf = active[2].row
+        val leaf = active[3].row
         assertEquals(ThreadKey("owner", "leaf"), leaf.key)
         assertEquals("project", leaf.thread.warp)
         assertEquals(now.toString(), leaf.thread.lastUsedAt)
         assertEquals("Needs your approval", leaf.activity)
-        assertNull(active.first().row.activity)
+        assertNull(active[1].row.activity)
     }
 
     @Test
@@ -143,9 +143,17 @@ class ThreadTriageTest {
         val request = fixture.items.first { it.kind == ItemKind.Question }
         val newer = request.copy(id = "next", at = "2026-11-02T07:00:00Z")
         val older = request.copy(at = "2026-11-01T07:00:00Z")
-        val shown = listOf(TranscriptEntry.Message(newer), TranscriptEntry.Message(older))
-        assertEquals(older, ThreadTriage.docked(older.threadId, listOf(newer), shown))
-        assertEquals(newer, ThreadTriage.docked(older.threadId, listOf(older.copy(state = ItemState.Resolved)), shown))
-        assertNull(ThreadTriage.docked(older.threadId, listOf(older), listOf(TranscriptEntry.Message(older.copy(state = ItemState.Resolved)))))
+        val shown = listOf(newer, older)
+        assertEquals(listOf(older, newer), ThreadTriage.docked(older.threadId, listOf(newer), shown))
+        assertEquals(listOf(newer), ThreadTriage.docked(older.threadId, listOf(older.copy(state = ItemState.Resolved)), shown))
+        assertEquals(emptyList(), ThreadTriage.docked(older.threadId, listOf(older), listOf(older.copy(state = ItemState.Resolved))))
+        val approval = older.copy(kind = ItemKind.Approval)
+        val items = listOf(approval.copy(state = ItemState.Resolved), newer)
+        assertEquals(listOf(approval.id), TranscriptEntry.blocks(items).filterIsInstance<TranscriptEntry.Work>().single().itemIds)
+        assertEquals(listOf(newer), ThreadTriage.docked(older.threadId, listOf(approval), items))
+        val first = older.copy(id = "z", seq = 1)
+        val second = older.copy(id = "a", seq = 2)
+        val third = second.copy(id = "b")
+        assertEquals(listOf(first, second, third), ThreadTriage.docked(older.threadId, listOf(third, second, first), emptyList()))
     }
 }

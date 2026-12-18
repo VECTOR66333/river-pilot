@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
@@ -45,6 +46,28 @@ class AttachmentCardsTest {
         val out = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
         return out.toByteArray()
+    }
+
+    @Test
+    fun attachmentTagsKeepDesktopLabelsAndDoNotReplaceProse() {
+        val files =
+            listOf(
+                Attachment("/att/p.png", "original.png", "image/png"),
+                Attachment("/att/memo.md", "memo.md", "text/markdown"),
+                Attachment("/att/memo", "notes", "text/plain"),
+            )
+        compose.setContent {
+            RiverPilotTheme {
+                MarkdownView(
+                    "See [the memo](</att/memo.md>).\n\n[Image 1](</att/p.png>)",
+                    attachments = files,
+                )
+            }
+        }
+        compose.onNodeWithText("See the memo.").assertIsDisplayed()
+        compose.onAllNodesWithContentDescription("Image 1").assertCountEquals(1)
+        compose.onAllNodesWithContentDescription("notes").assertCountEquals(1)
+        compose.onNodeWithText("original.png").assertDoesNotExist()
     }
 
     @Test
@@ -251,7 +274,12 @@ class AttachmentCardsTest {
             }
             compose.waitUntil(5_000) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
-                runCatching { compose.onNodeWithText("Lightweight Preview").assertIsDisplayed() }
+                // The image decoder can finish after the Markdown preview is already visible.
+                runCatching {
+                        compose.onNodeWithText("Lightweight Preview").assertIsDisplayed()
+                        compose.onNodeWithTag("picture").assertIsDisplayed()
+                        compose.onNodeWithTag("sent-video").assertIsDisplayed()
+                    }
                     .isSuccess
             }
             assertEquals(0, fullImageCalls.get())

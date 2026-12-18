@@ -651,31 +651,6 @@ impl Store {
             .collect())
     }
 
-    /// Puts a thread's family after `warp`'s other threads in its placement,
-    /// or takes it out of its warp where it stands. A second run leaves it
-    /// where the first put it.
-    pub fn assign_warp(&mut self, id: &str, warp: Option<&str>) -> Result<Vec<Thread>> {
-        let thread = self.thread(id)?;
-        let family = self.family(id)?;
-        // Deleted threads hold no place: where a thread lands is counted
-        // among the threads the sidebar shows.
-        let others: Vec<Thread> = self
-            .threads()?
-            .into_iter()
-            .filter(|t| t.placement == thread.placement && !t.deleted && !family.contains(&t.id))
-            .collect();
-        let position = warp
-            .and_then(|warp| others.iter().rposition(|t| t.warp.as_deref() == Some(warp)))
-            .map(|last| last + 1)
-            .unwrap_or_else(|| {
-                others
-                    .iter()
-                    .filter(|t| t.position < thread.position)
-                    .count()
-            });
-        self.reorder(id, position, warp)
-    }
-
     /// Counts a move of thread `id` a user made in `threads`, the rows the
     /// move wrote: `hub_rev` here, and `rev` too where this daemon owns it.
     pub fn count_move(&mut self, id: &str, mut threads: Vec<Thread>) -> Result<Vec<Thread>> {
@@ -754,27 +729,22 @@ impl Store {
     /// thread in the thread's placement. Returns every thread either step
     /// changed, including family members in other placements.
     /// Both steps commit together or not at all (`Store::atomically`).
-    pub fn assign_warp_first(&mut self, id: &str, warp: &str) -> Result<Vec<Thread>> {
-        self.atomically("assign_warp_first", |store| {
-            let assigned = store.assign_warp(id, Some(warp))?;
-            let placement = store.thread(id)?.placement;
-            // The first thread the sidebar shows there: a deleted one holds
-            // no place.
-            let first = store.threads()?.into_iter().find(|thread| {
-                thread.placement == placement
-                    && !thread.deleted
-                    && thread.warp.as_deref() != Some(warp)
-            });
-            let Some(first) = first else {
-                return Ok(assigned);
-            };
-            let raised = store.reorder_warp(warp, placement, Some(&first.id))?;
-            let mut changed: Vec<Thread> = assigned
-                .into_iter()
-                .filter(|thread| !raised.iter().any(|raised| raised.id == thread.id))
-                .collect();
-            changed.extend(raised);
-            Ok(changed)
+    pub(crate) fn set_thread_warp_first(
+        &mut self,
+        id: &str,
+        warp: &str,
+        gate: crate::team_sharing::WarpGate<'_>,
+    ) -> Result<Vec<Thread>> {
+        self.atomically("assign_warp_first", |s| {
+            let mut out = s.set_thread_warp(id, Some(warp), None, gate)?;
+            let pl = s.thread(id)?.placement;
+            let f = |t: &Thread| t.placement == pl && !t.deleted && t.warp.as_deref() != Some(warp);
+            if let Some(first) = s.threads()?.into_iter().find(f) {
+                let raised = s.reorder_warp(warp, pl, Some(&first.id))?;
+                out.retain(|t| !raised.iter().any(|r| r.id == t.id));
+                out.extend(raised);
+            }
+            Ok(out)
         })
     }
 
@@ -1263,67 +1233,133 @@ fn foreign_target(
     })
 }
 
-/// Puts `id` in `warp` on the thread's owner, which never sees `host`, then
-/// raises the warp in the sidebar of `host` alone. The raise goes as
-/// `MoveThread`, which a host that predates `SIDEBAR_ORDER` refuses.
+fn peer_warp_if(
+    p: &crate::peers::Peer,
+    who: &str,
+    mut input: Value,
+    flags: &std::collections::BTreeSet<String>,
+) -> Option<crate::session::Request> {
+    if !(p.runs(crate::link::TEAM_SHARING_HUMAN_APPROVAL) && p.runs(crate::link::SIDEBAR_ORDER)) {
+        return None;
+    }
+    if !flags.is_empty() {
+        input["requiredFlags"] = json!(flags);
+    }
+    Some(crate::session::Request::Warp {
+        caller: who.to_owned(),
+        input,
+    })
+}
+
+fn require_approval_peer(p: &crate::peers::Peer) -> Result<()> {
+    let (n, le) = (&p.name, crate::link::LINK_ERROR);
+    let ts = p
+        .capability(crate::link::TEAM_SHARING)
+        .with_context(|| format!("{le}{n} is offline; wait for it to reconnect"))?;
+    let ok = !ts || p.runs(crate::link::TEAM_SHARING_HUMAN_APPROVAL);
+    let msg = "cannot enforce team-sharing approval";
+    anyhow::ensure!(ok, "Update River Pilot on {n}: {msg}");
+    Ok(())
+}
+
+fn check_remote_agent_move(st: &Store, id: &str, warp: Option<&str>, local_ok: bool) -> Result<()> {
+    let t = st.thread(id)?;
+    let res = warp.map(|w| st.resolve_warp(w).map_or_else(|_| w.to_owned(), |r| r.id));
+    let chg = res.as_deref() != t.warp.as_deref();
+    let peer = crate::team_sharing::tool::family_has_peer_owned(st, id)?;
+    let bad = (peer && res.is_some()) || (chg && (peer || !local_ok));
+    let msg = "Only the human user can move a peer-owned thread across warps";
+    anyhow::ensure!(!bad, "{msg}");
+    Ok(())
+}
+
+pub(crate) fn raise_pos(
+    c: &Core,
+    a: JournalActor,
+    r: (&str, usize, Option<&str>),
+) -> Result<Value> {
+    let (id, pos, w) = r;
+    let out = c.state.store.lock().with_journal_actor(a, |s| {
+        s.atomically("raise_position", |s| {
+            let mut out = s.reorder_positions(id, pos)?;
+            let t = s.thread(id)?;
+            if let Some(w) = w.filter(|w| t.warp.as_deref() != Some(*w))
+                && let Ok(r) = s.reorder_warp(w, t.placement, Some(id))
+            {
+                out.retain(|x| !r.iter().any(|y| y.id == x.id));
+                out.extend(r);
+            }
+            Ok(out)
+        })
+    })?;
+    emit_threads(c, &out)?;
+    Ok(json!(out))
+}
+
+/// Puts `id` in `warp` on the thread's owner, then raises it in `host`'s sidebar
+/// without altering any thread's warp membership (requiring `TEAM_SHARING_HUMAN_APPROVAL`
+/// or `SIDEBAR_RAISE_ONLY` on remote peers and failing closed on older peers).
 async fn assign_and_raise(
     core: &Core,
     caller: &str,
     id: &str,
     warp: Option<&str>,
     host: &str,
+    raise_only: bool,
 ) -> Result<Value> {
     let (own, warp) = {
-        let store = core.state.store.lock();
-        let warp = warp.map(|warp| store.resolve_warp(warp)).transpose()?;
-        (store.host.clone(), warp.map(|warp| warp.id))
+        let st = core.state.store.lock();
+        let w = warp.map(|w| match st.resolve_warp(w) {
+            Ok(r) => Ok(r.id),
+            Err(_) if raise_only => Ok(w.to_owned()),
+            Err(e) => Err(e),
+        });
+        (st.host.clone(), w.transpose()?)
     };
-    let target = if host == own {
-        None
-    } else {
-        Some(linked_host(core, host)?).filter(|peer| peer.host != own)
-    };
-    let raise_required = if let Some(ref peer) = target {
-        let required = {
-            let store = core.state.store.lock();
-            union_local_flags(&store, &[caller, id])?
-        };
-        crate::handoff::require_peer_supports_flags(peer, &required)?;
-        required
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    let assigned = Box::pin(execute(
-        core,
-        caller,
-        json!({"op": "assign", "thread": id, "warp": warp}),
-    ))
-    .await?;
-    match target {
-        Some(peer) => {
-            peer.call_requiring_flags(
-                crate::session::Request::Act {
-                    action: crate::action::Action::MoveThread {
-                        id: id.to_owned(),
-                        position: 0,
-                        warp,
-                    },
+    let remote = (host != own)
+        .then(|| linked_host(core, host))
+        .transpose()?
+        .is_some_and(|p| p.host != own);
+    let build = || -> Result<_> {
+        let peer = linked_host(core, host)?;
+        require_approval_peer(&peer)?;
+        let flags = union_local_flags(&core.state.store.lock(), &[caller, id])?;
+        crate::handoff::require_peer_supports_flags(&peer, &flags)?;
+        let inp = json!({"op": "assign", "thread": id, "warp": warp, "top": true, "host": peer.host, "raiseOnly": true});
+        let req = match peer_warp_if(&peer, caller, inp, &flags) {
+            Some(req) => req,
+            None if peer.runs(crate::link::SIDEBAR_RAISE_ONLY) => crate::session::Request::Act {
+                action: crate::action::Action::MoveThread {
+                    id: id.to_owned(),
+                    position: 0,
+                    warp: warp.clone(),
+                    raise_only: true,
                 },
-                raise_required,
-            )
+            },
+            None => anyhow::bail!(
+                "Update River Pilot on {}: cannot enforce position-only sidebar raise",
+                peer.name
+            ),
+        };
+        Ok((peer, req, flags))
+    };
+    if remote {
+        build()?;
+    }
+    let assigned = if raise_only {
+        json!({})
+    } else {
+        let req = json!({"op": "assign", "thread": id, "warp": warp});
+        Box::pin(execute(core, caller, req)).await?
+    };
+    if remote {
+        let (peer, req, flags) = build()?;
+        peer.call_requiring_flags(req, flags)
             .await
             .with_context(|| format!("raising the warp in {}'s sidebar", peer.name))?;
-        }
-        None => {
-            let threads = core
-                .state
-                .store
-                .lock()
-                .with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
-                    store.reorder(id, 0, warp.as_deref())
-                })?;
-            emit_threads(core, &threads)?;
-        }
+    } else {
+        let a = JournalActor::Thread(caller.to_owned());
+        raise_pos(core, a, (id, 0, warp.as_deref()))?;
     }
     Ok(assigned)
 }
@@ -1344,8 +1380,9 @@ fn linked_host(core: &Core, host: &str) -> Result<std::sync::Arc<crate::peers::P
 
 /// Actions that change a host's sidebar order. Only a thread acting for the
 /// user may run them. They run on the host `host` names, which need not own
-/// the thread, and go there as the action itself, so a host that predates
-/// `SIDEBAR_ORDER` refuses them rather than routing them on.
+/// the thread: `move_warp` goes as the action itself (`SIDEBAR_ORDER`), while
+/// `move_thread` forwards via `Request::Warp` (`TEAM_SHARING_HUMAN_APPROVAL`) or
+/// position-only `Action::MoveThread { raise_only: true }` (`SIDEBAR_RAISE_ONLY`).
 const DISPLAY_ACTIONS: [&str; 2] = ["move_thread", "move_warp"];
 
 /// The workspace setup controls, which are workflow operations rather than
@@ -1396,62 +1433,99 @@ async fn act(
             authority.label()
         );
     }
-    let result =
-        if SETUP_ACTIONS.contains(&name.as_str()) || FOR_USER_WORKFLOW.contains(&name.as_str()) {
-            if let Some(fields) = action.as_object_mut() {
-                fields.remove("action");
+    let result = if SETUP_ACTIONS.contains(&name.as_str())
+        || FOR_USER_WORKFLOW.contains(&name.as_str())
+    {
+        if let Some(fields) = action.as_object_mut() {
+            fields.remove("action");
+        }
+        Box::pin(crate::workflow::execute(core, target, &name, action, false)).await?
+    } else {
+        let raw_action = action.clone();
+        let thread = core.state.store.lock().thread(target)?;
+        match name.as_str() {
+            "move_thread" if action.get("warp").is_none() => {
+                action["warp"] = json!(thread.warp);
             }
-            Box::pin(crate::workflow::execute(core, target, &name, action, false)).await?
-        } else {
-            let thread = core.state.store.lock().thread(target)?;
-            match name.as_str() {
-                "move_thread" if action.get("warp").is_none() => {
-                    action["warp"] = json!(thread.warp);
-                }
-                "move_warp" if action["warp"].as_str() != thread.warp.as_deref() => {
-                    bail!(
-                        "move_warp moves {target}'s own warp; pass warp: {:?}",
-                        thread.warp
+            "move_warp" if action["warp"].as_str() != thread.warp.as_deref() => {
+                bail!(
+                    "move_warp moves {target}'s own warp; pass warp: {:?}",
+                    thread.warp
+                );
+            }
+            _ => {}
+        }
+        if name != "move_warp" {
+            action["id"] = json!(target);
+        }
+        let parsed: crate::action::Action = serde_json::from_value(action)
+            .with_context(|| format!("Invalid {name} action for act"))?;
+        if name != "move_warp" && parsed.thread_id() != Some(target) {
+            bail!("{name} is not an action on one thread");
+        }
+        let own = core.state.host.clone();
+        let elsewhere = match host.filter(|_| DISPLAY_ACTIONS.contains(&name.as_str())) {
+            Some(host) if host != own && !host.is_empty() => {
+                Some(linked_host(core, host)?).filter(|peer| peer.host != own)
+            }
+            _ => None,
+        };
+        if let Some(peer) = elsewhere {
+            let required = union_local_flags(&core.state.store.lock(), &[caller, target])?;
+            crate::handoff::require_peer_supports_flags(&peer, &required)?;
+            use crate::{action::Action::MoveThread, session::Request::Act};
+            let mut req = Act { action: parsed };
+            if let Act {
+                action:
+                    MoveThread {
+                        id,
+                        warp,
+                        raise_only,
+                        ..
+                    },
+            } = &mut req
+            {
+                require_approval_peer(&peer)?;
+                let inp = json!({"op": "act", "thread": target, "action": raw_action});
+                if let Some(fwd) = peer_warp_if(&peer, caller, inp, &required) {
+                    if raw_action.get("warp").is_some() {
+                        check_remote_agent_move(
+                            &core.state.reader.lock(),
+                            id,
+                            warp.as_deref(),
+                            false,
+                        )?;
+                    }
+                    req = fwd;
+                } else if peer.runs(crate::link::SIDEBAR_RAISE_ONLY) {
+                    anyhow::ensure!(
+                        raw_action.get("warp").is_none(),
+                        "Only the human user can change warp membership on shared host {}",
+                        peer.name
+                    );
+                    *raise_only = true;
+                } else {
+                    anyhow::bail!(
+                        "Update River Pilot on {}: cannot enforce position-only sidebar reorder",
+                        peer.name
                     );
                 }
-                _ => {}
             }
-            if name != "move_warp" {
-                action["id"] = json!(target);
-            }
-            let parsed: crate::action::Action = serde_json::from_value(action)
-                .with_context(|| format!("Invalid {name} action for act"))?;
-            if name != "move_warp" && parsed.thread_id() != Some(target) {
-                bail!("{name} is not an action on one thread");
-            }
-            let own = core.state.host.clone();
-            let elsewhere = match host.filter(|_| DISPLAY_ACTIONS.contains(&name.as_str())) {
-                Some(host) if host != own && !host.is_empty() => {
-                    Some(linked_host(core, host)?).filter(|peer| peer.host != own)
-                }
-                _ => None,
-            };
-            if let Some(peer) = elsewhere {
-                let required = {
-                    let store = core.state.store.lock();
-                    union_local_flags(&store, &[caller, target])?
-                };
-                crate::handoff::require_peer_supports_flags(&peer, &required)?;
-                peer.call_requiring_flags(crate::session::Request::Act { action: parsed }, required)
-                    .await
-                    .with_context(|| format!("{name} in {}'s sidebar", peer.name))?
-            } else {
-                Box::pin(crate::action::dispatch(
-                    core,
-                    crate::action::Actor::OnBehalf {
-                        agent: caller.to_owned(),
-                        authority,
-                    },
-                    parsed,
-                ))
-                .await?
-            }
-        };
+            peer.call_requiring_flags(req, required)
+                .await
+                .with_context(|| format!("{name} in {}'s sidebar", peer.name))?
+        } else {
+            Box::pin(crate::action::dispatch(
+                core,
+                crate::action::Actor::OnBehalf {
+                    agent: caller.to_owned(),
+                    authority,
+                },
+                parsed,
+            ))
+            .await?
+        }
+    };
     core.state.store.lock().journal(
         target,
         "on_behalf",
@@ -1654,11 +1728,16 @@ pub async fn execute_for_peer(
                     tracked_ids.push(member.id);
                 }
             }
-            WarpOp::Assign { thread, .. } => {
+            WarpOp::Assign {
+                thread, top, host, ..
+            } => {
                 let id = thread.as_deref().unwrap_or(caller);
                 let target = reader.thread(id)?;
+                let raise = *top
+                    && host.as_deref() == Some(own_host.as_str())
+                    && input["raiseOnly"].as_bool() == Some(true);
                 anyhow::ensure!(
-                    reader.owns(&target),
+                    raise || reader.owns(&target),
                     "Thread {id} is not owned by this host"
                 );
                 policy.require_thread_flags(actor, &target.flags)?;
@@ -1738,7 +1817,7 @@ pub async fn execute_for_peer(
             | WarpOp::Finish { .. }
             | WarpOp::Acknowledge { .. }
     );
-    let mut reply = Box::pin(execute(core, caller, input)).await?;
+    let mut reply = Box::pin(execute_inner(core, caller, input, true)).await?;
     let non_owned = crate::session::sanitize_peer_thread_reply(
         core,
         actor,
@@ -1774,6 +1853,10 @@ pub async fn execute_for_peer(
 }
 
 pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
+    execute_inner(core, caller, input, false).await
+}
+
+async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool) -> Result<Value> {
     let op: WarpOp = serde_json::from_value(input.clone()).context("Invalid warp request")?;
     if matches!(
         op,
@@ -1800,9 +1883,17 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
         && !host.is_empty()
     {
         let id = thread.as_deref().unwrap_or(caller);
-        return assign_and_raise(core, caller, id, warp.as_deref(), host).await;
+        let raise_only =
+            from_peer && input["raiseOnly"].as_bool() == Some(true) && *host == core.state.host;
+        return assign_and_raise(core, caller, id, warp.as_deref(), host, raise_only).await;
     }
     if let Some((host, mut input)) = foreign_target(core, caller, &op, input.clone())? {
+        if matches!(
+            op,
+            WarpOp::Assign { warp: Some(_), .. } | WarpOp::Spawn { .. }
+        ) {
+            require_approval_peer(&*linked_host(core, &host)?)?;
+        }
         let field = match op {
             WarpOp::Spawn { .. } => Some("prompt"),
             WarpOp::Send { .. } => Some("text"),
@@ -1920,17 +2011,23 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
             thread, warp, top, ..
         } => {
             let id = thread.unwrap_or_else(|| caller.to_owned());
+            let warp = warp
+                .map(|w| state.store.lock().resolve_warp(&w).map(|w| w.id))
+                .transpose()?;
+            let auth = match warp.as_deref() {
+                Some(w) => {
+                    crate::team_sharing::tool::gate_warp_assign(core, caller, &id, w).await?
+                }
+                None => crate::team_sharing::tool::WarpWriteAuth::unshared_only(),
+            };
             let threads = {
+                let g = crate::team_sharing::rpcs::lock_share_mutations();
                 let mut store = state.store.lock();
-                let warp = match warp {
-                    Some(warp) => Some(store.resolve_warp(&warp)?.id),
-                    None => None,
-                };
-                store.with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
-                    match warp.as_deref() {
-                        Some(warp) if top => store.assign_warp_first(&id, warp),
-                        warp => store.assign_warp(&id, warp),
-                    }
+                store.with_journal_actor(JournalActor::Thread(caller.to_owned()), |s| match warp
+                    .as_deref()
+                {
+                    Some(w) if top => s.set_thread_warp_first(&id, w, (&auth, &g)),
+                    w => s.set_thread_warp(&id, w, None, (&auth, &g)),
                 })?
             };
             emit_warps(core)?;
@@ -2039,6 +2136,10 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                     );
                 }
             }
+            let fwd = forwarded_inherited_flags.as_ref();
+            let spawn_auth =
+                crate::team_sharing::tool::gate_warp_spawn(core, &warp, &title, &parent, fwd)
+                    .await?;
             let id = Uuid::new_v4().to_string();
             // The child's counts before it exists, so a Stop on it at any
             // point after it appears applies to its first request.
@@ -2064,62 +2165,42 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                 "effort": effort,
                 "contextWindow": context_window,
                 "creator": caller,
+                "warp": warp,
             });
             if let Some(inherited) = forwarded_inherited_flags {
                 create_input["inheritedFlags"] = inherited;
             }
-            Box::pin(crate::workflow::execute(
+            Box::pin(crate::workflow::create_thread(
                 core,
                 &id,
-                "create",
                 create_input,
+                true,
                 false,
+                &spawn_auth,
+                |st| {
+                    if relationship == SpawnRelationship::Child {
+                        st.delegate(&id, caller)?;
+                    }
+                    if persistent.is_some() || role == Some(SpawnRole::Reviewer) {
+                        let mut t = st.thread(&id)?;
+                        t.persistent = persistent
+                            .map(|p| crate::model::Persistence::new(p.tick_minutes.max(1) * 60));
+                        if role == Some(SpawnRole::Reviewer) {
+                            t.role = Some(Role::Reviewer {
+                                author: caller.to_owned(),
+                            });
+                        }
+                        st.save_thread(&t)?;
+                    }
+                    Ok(())
+                },
             ))
             .await?;
-            let threads = {
-                let mut store = state.store.lock();
-                let mut changed_ids = std::collections::HashSet::new();
-                changed_ids.insert(id.clone());
-                let assigned =
-                    store.with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
-                        store.atomically("spawn_into_warp", |store| {
-                            let assigned = store.assign_warp(&id, Some(&warp))?;
-                            if relationship == SpawnRelationship::Child {
-                                store.delegate(&id, caller)?;
-                            }
-                            Ok(assigned)
-                        })
-                    })?;
-                for thread in assigned {
-                    changed_ids.insert(thread.id);
-                }
-                if relationship == SpawnRelationship::Child {
-                    changed_ids.insert(caller.to_owned());
-                }
-                if let Some(persistent) = persistent {
-                    let mut thread = store.thread(&id)?;
-                    thread.persistent = Some(crate::model::Persistence::new(
-                        persistent.tick_minutes.max(1) * 60,
-                    ));
-                    store.save_thread(&thread)?;
-                }
-                if role == Some(SpawnRole::Reviewer) {
-                    let mut thread = store.thread(&id)?;
-                    thread.role = Some(Role::Reviewer {
-                        author: caller.to_owned(),
-                    });
-                    store.save_thread(&thread)?;
-                }
-                let mut changed = Vec::with_capacity(changed_ids.len());
-                for tid in changed_ids {
-                    if let Some(thread) = store.find_thread(&tid)? {
-                        changed.push(thread);
-                    }
-                }
-                changed
-            };
-            emit_threads(core, &threads)?;
-            crate::delegation::flush_watches(core, Some(caller));
+            crate::workflow::announce_change(core, &id, "create")?;
+            if relationship == SpawnRelationship::Child {
+                let caller_thread = state.store.lock().thread(caller)?;
+                emit_thread(core, &caller_thread)?;
+            }
             #[cfg(test)]
             crate::action::action_pause::at(caller, "spawned").await;
             let mut prompt = match role {
@@ -2209,6 +2290,11 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                 bail!("A thread cannot message itself");
             }
             crate::hosted_search::strip_markers(&mut text);
+            if let Some(r) =
+                crate::team_sharing::try_send_ext_warp(core, caller, &thread, kind, &text).await?
+            {
+                return Ok(r);
+            }
             {
                 let store = state.store.lock();
                 let target = store.thread(&thread)?;

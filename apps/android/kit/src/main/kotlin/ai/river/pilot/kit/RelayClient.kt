@@ -22,9 +22,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import java.net.URI
 import kotlin.math.max
@@ -33,6 +35,9 @@ import kotlin.random.Random
 
 /** One open WebSocket. OkHttp in the app; a scripted stub in tests. */
 interface WebSocketConnection {
+    /** The computer whose welcome admitted this socket, not a host inferred from a list. */
+    val welcomedBy: String? get() = null
+
     suspend fun send(text: String)
 
     /** The next text frame. Throws when the socket closes. */
@@ -186,7 +191,11 @@ internal sealed interface DecodedPayload {
 sealed interface RelayUpdate {
     data class State(val state: ConnectionState) : RelayUpdate
 
-    data class Hosts(val hosts: List<HostInfo>) : RelayUpdate
+    data class Hosts(
+        val hosts: List<HostInfo>,
+        internal val settled: Boolean = true,
+        internal val routes: Map<String, State> = emptyMap(),
+    ) : RelayUpdate
 
     class Event private constructor(
         val host: String,
@@ -274,6 +283,9 @@ interface RelayTransport {
     /** The Open marker for the socket(s) currently accepting calls; consumers compare by identity. */
     val openUpdate: RelayUpdate.State?
 
+    /** A route can change even while a second socket keeps the aggregate open. */
+    fun openFor(host: String): RelayUpdate.State? = openUpdate
+
     suspend fun start()
 
     suspend fun close()
@@ -327,6 +339,8 @@ class RelayClient(
     private var failures = 0
     private var openedAt: Long? = null
     private var nextId = 1L
+    private var awayRequest: Long? = null
+    private var listed: List<HostInfo>? = null
     private val pending = mutableMapOf<Long, Pending>()
     private var retry: Job? = null
     private var session: Job? = null
@@ -583,6 +597,11 @@ class RelayClient(
         pending[id] = Pending(host, name, result)
         scope.launch {
             if (pending[id]?.result !== result) return@launch
+            // Recheck at dispatch: a newer list can arrive while a call waits on this dispatcher.
+            if (!readsHubCopy(name) && listed?.any { it.id == host && it.isAway } == true) {
+                expire(id, RelayError.NotConnected(name, host))
+                return@launch
+            }
             try {
                 open.send(text)
             } catch (error: CancellationException) {
@@ -697,6 +716,10 @@ class RelayClient(
             return
         }
         socket = connection
+        listed = null
+        // Subscribe once per welcome, also on replacements. The answer itself carries no
+        // data; an older computer refuses the call and continues serving its live list.
+        awayRequest = connection.welcomedBy?.let { send(connection, it, "away_hosts", JsonObject(emptyMap())).first }
         openedAt = now()
         val open = set(ConnectionState.Open)
         val pinger =
@@ -788,6 +811,9 @@ class RelayClient(
             }
     }
 
+    // The replacement subscribes for itself. An unanswered subscription must not hold up a move.
+    private fun hasPendingCalls() = pending.keys.any { it != awayRequest }
+
     /** `connection` has a replacement ready: swap now if no call is in flight, else once the last settles. */
     private fun swapWhenIdle(
         connection: WebSocketConnection,
@@ -796,7 +822,7 @@ class RelayClient(
         if (socket !== connection) return
         // One that had already ended when it was ready counts as Iroh failing, whether or not a
         // call is in flight; only one that ends while it waits for them is dropped and made again.
-        if (pending.isNotEmpty() && !connection.replacementAlive(waited = false)) {
+        if (hasPendingCalls() && !connection.replacementAlive(waited = false)) {
             done.complete(false)
             return
         }
@@ -812,7 +838,7 @@ class RelayClient(
      */
     private fun swapIfIdle(waited: Boolean = true) {
         val moving = swapping ?: return
-        if (pending.isNotEmpty()) return
+        if (hasPendingCalls()) return
         val done = swapDone
         swapping = null
         swapDone = null
@@ -902,7 +928,10 @@ class RelayClient(
                 return
             }
         when (frame) {
-            is RelayToClient.Hosts -> publishData(RelayUpdate.Hosts(frame.hosts))
+            is RelayToClient.Hosts -> {
+                listed = frame.hosts
+                publishData(RelayUpdate.Hosts(frame.hosts, settled = awayRequest == null))
+            }
             is RelayToClient.Event -> {
                 val update = frame.toUpdate()
                 if (update.decoded == null) {
@@ -919,14 +948,35 @@ class RelayClient(
             is RelayToClient.Result -> {
                 val entry = pending.remove(frame.id) ?: return
                 entry.result.complete(frame.result)
+                // A legacy hub may ignore the subscription instead of refusing it. Only its
+                // own snapshot can establish that there is no second list to wait for.
+                val subscription = awayRequest
+                if (subscription != null && entry.call == "snapshot" && entry.host == socket?.welcomedBy) {
+                    val snapshot = frame.result as? JsonObject
+                    val capabilities = snapshot?.get("capabilities") as? JsonObject
+                    if (snapshot?.get("threads") is JsonArray && capabilities?.get("awayHosts") != JsonPrimitive(true)) {
+                        pending.remove(subscription)?.result?.cancel()
+                        settleHosts(subscription)
+                    }
+                }
+                settleHosts(frame.id)
                 swapIfIdle()
             }
             is RelayToClient.Error -> {
                 val entry = pending.remove(frame.id) ?: return
                 entry.result.completeExceptionally(RelayError.HostError(entry.call, entry.host, frame.error))
+                settleHosts(frame.id)
                 swapIfIdle()
             }
         }
+    }
+
+    // The first, live-only list must not prune cached away hosts. The hub queues its full
+    // list before the answer, so only now can MultiRelay safely consider the list settled.
+    private suspend fun settleHosts(id: Long) {
+        if (awayRequest != id) return
+        awayRequest = null
+        listed?.let { publishData(RelayUpdate.Hosts(it)) }
     }
 
     private fun describe(error: Exception): String =

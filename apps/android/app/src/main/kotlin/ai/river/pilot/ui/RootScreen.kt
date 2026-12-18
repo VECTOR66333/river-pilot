@@ -9,6 +9,7 @@ import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardSearch
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.NeedsInbox
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.StopAllReport
@@ -23,6 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -45,7 +47,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -62,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -85,7 +91,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -125,6 +133,7 @@ private fun PairedShell(model: AppModel) {
 
     var composing by rememberSaveable { mutableStateOf(false) }
     var questions by rememberSaveable { mutableStateOf(false) }
+    var selectedRequest by rememberSaveable { mutableStateOf<String?>(null) }
     // Keep search index warm across thread/settings pushes so Back has zero flash.
     var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
 
@@ -143,70 +152,75 @@ private fun PairedShell(model: AppModel) {
         AddComputerScreen(model, onBack = model::closeAddComputer)
         return
     }
-    if (currentRoute != null) {
-        BackHandler(onBack = model::back)
-        val page =
-            when (currentRoute) {
-                is AppRoute.Thread -> "thread/${currentRoute.key.host}/${currentRoute.key.thread}"
-                is AppRoute.Plan -> "plan/${currentRoute.host}/${currentRoute.id}"
-                is AppRoute.Brief -> "brief/${currentRoute.host}/${currentRoute.id}"
-            }
-        DisposableEffect(currentRoute) {
-            onDispose { if (!model.retains(currentRoute)) screens.removeState(page) }
+    model.selectedPR?.let { PullRequestDetail(model, it) { model.selectedPR = null } }
+    if (questions && currentRoute == null) {
+        fun back() {
+            if (selectedRequest != null) selectedRequest = null else questions = false
         }
-        screens.SaveableStateProvider(page) {
-            when (currentRoute) {
-                is AppRoute.Thread ->
-                    ThreadScreen(
-                        model,
-                        currentRoute.key,
-                        onBack = model::back,
-                        onSettings = { model.showSettings = true },
-                    )
-                is AppRoute.Plan ->
-                    PlanDetailScreen(
-                        model = model,
-                        hostId = currentRoute.host,
-                        planId = currentRoute.id,
-                        onBack = model::back,
-                    )
-                is AppRoute.Brief ->
-                    BriefDetailScreen(
-                        model = model,
-                        hostId = currentRoute.host,
-                        briefId = currentRoute.id,
-                        onBack = model::back,
-                    )
-            }
-        }
-        return
-    }
-    if (questions) {
-        BackHandler { questions = false }
+        BackHandler(onBack = ::back)
         Scaffold(topBar = {
             TopAppBar(
                 expandedHeight = RiverPilotMetrics.topBarHeight,
                 title = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) },
-                navigationIcon = { IconButton(onClick = { questions = false }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back)) } },
+                navigationIcon = { IconButton(onClick = ::back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back)) } },
             )
         }) { padding ->
             Box(Modifier.padding(padding).consumeWindowInsets(padding).imePadding()) {
-                screens.SaveableStateProvider("questions") { QuestionsScreen(model) }
+                screens.SaveableStateProvider("questions") {
+                    QuestionsScreen(model, selectedRequest) { selectedRequest = it }
+                }
             }
         }
         return
     }
-    RootTabsShell(
-        model = model,
-        placement = placement,
-        onPlacement = { placement = it },
-        screens = screens,
-        composing = composing,
-        onComposing = { composing = it },
-        onQuestions = { questions = true },
-        cachedSearchIndex = cachedSearchIndex,
-        onCachedSearchIndex = { cachedSearchIndex = it },
-    )
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val split = maxWidth >= 840.dp && model.selectedTab == AppTab.Threads && !questions
+        val listWidth = (maxWidth * 0.4f).coerceIn(340.dp, 420.dp)
+        Row(Modifier.fillMaxSize()) {
+            if (split || currentRoute == null) {
+                Box(if (split) Modifier.width(listWidth) else Modifier.fillMaxSize()) {
+                    RootTabsShell(
+                        model = model,
+                        placement = placement,
+                        onPlacement = { placement = it },
+                        screens = screens,
+                        composing = composing,
+                        onComposing = { composing = it },
+                        onQuestions = { model.select(model.selectedTab); questions = true },
+                        cachedSearchIndex = cachedSearchIndex,
+                        onCachedSearchIndex = { cachedSearchIndex = it },
+                    )
+                }
+            }
+            if (split) VerticalDivider(color = RiverPilotPalette.border)
+            if (currentRoute != null || split) {
+                Box(Modifier.weight(1f).fillMaxSize().testTag("detail-pane"), contentAlignment = Alignment.Center) {
+                    if (currentRoute == null) Text("Select a thread", color = RiverPilotPalette.muted)
+                    else RouteDetail(model, currentRoute, screens)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteDetail(model: AppModel, currentRoute: AppRoute, screens: androidx.compose.runtime.saveable.SaveableStateHolder) {
+    BackHandler(onBack = model::back)
+    val page = when (currentRoute) {
+        is AppRoute.Thread -> "thread/${currentRoute.key.host}/${currentRoute.key.thread}"
+        is AppRoute.Plan -> "plan/${currentRoute.host}/${currentRoute.id}"
+        is AppRoute.Brief -> "brief/${currentRoute.host}/${currentRoute.id}"
+    }
+    DisposableEffect(currentRoute) {
+        onDispose { if (!model.retains(currentRoute)) screens.removeState(page) }
+    }
+    screens.SaveableStateProvider(page) {
+        when (currentRoute) {
+            is AppRoute.Thread -> ThreadScreen(model, currentRoute.key, onBack = model::back, onSettings = { model.showSettings = true })
+            is AppRoute.Plan -> PlanDetailScreen(model = model, hostId = currentRoute.host, planId = currentRoute.id, onBack = model::back)
+            is AppRoute.Brief -> BriefDetailScreen(model = model, hostId = currentRoute.host, briefId = currentRoute.id, onBack = model::back)
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -231,6 +245,12 @@ private fun RootTabsShell(
         ThreadTriage.fleet(hosts, includeBacklog = true, orderingHost = model.orderingHost, preferredOrderingHost = preferred)
     }
     val waitingCount = remember(fleet) { fleet.count { it.mark == ThreadMark.Waiting } }
+    val needs = model.store.needs.collectAsStateWithLifecycle()
+    // A refresh that only changes request details need not invalidate the shell.
+    val requests by remember(hosts, needs) { derivedStateOf { NeedsInbox.openCount(hosts, needs.value) } }
+    val chief = remember(fleet, preferred, model.orderingHost) {
+        ThreadTriage.chief(fleet, if (ThreadGrouping.isAllHosts(model.orderingHost)) preferred else model.orderingHost)
+    }
     val density = LocalDensity.current
     val ime = WindowInsets.ime
     val keyboard by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
@@ -243,6 +263,8 @@ private fun RootTabsShell(
     val moves by history.moves.collectAsStateWithLifecycle()
     val batch = remember(moves) { moves.filter { it.visible } }
     val showBar = threads && batch.isNotEmpty()
+    val showPill = threads && !showBar && model.showRequestPill && requests > 0
+    val dockClearance = if (showPill) floatingDockClearance + RiverPilotMetrics.touchTarget else floatingDockClearance
     if (threads) PlacementErrors(history)
     var expanded by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(showBar) { if (!showBar) expanded = false }
@@ -256,7 +278,7 @@ private fun RootTabsShell(
     }
     Scaffold(containerColor = pageColor, contentColor = MaterialTheme.colorScheme.onSurface,
         // Above the floating dock, which the page draws over its own content.
-        snackbarHost = { if (!showBar) SnackbarHost(notices, Modifier.padding(bottom = if (keyboard) 0.dp else floatingDockClearance)) },
+        snackbarHost = { if (!showBar) SnackbarHost(notices, Modifier.padding(bottom = if (keyboard) 0.dp else dockClearance)) },
         topBar = {
             Box(
                 Modifier.fillMaxWidth().background(pageColor).windowInsetsPadding(TopAppBarDefaults.windowInsets)
@@ -264,10 +286,10 @@ private fun RootTabsShell(
                     .padding(horizontal = RiverPilotMetrics.pageMargin - rootControlPadding),
                 contentAlignment = Alignment.Center,
             ) {
-                if (headerScrolled) {
+                if (!threads && headerScrolled) {
                     Text(
                         when (tab) {
-                            AppTab.Threads -> if (placement == Placement.Backlog) "Backlog" else stringResource(R.string.tab_threads)
+                            AppTab.Threads -> stringResource(R.string.tab_threads)
                             AppTab.Docs -> stringResource(R.string.tab_docs)
                             AppTab.PullRequests -> stringResource(R.string.tab_pull_requests)
                             AppTab.Search -> stringResource(R.string.tab_search)
@@ -279,11 +301,14 @@ private fun RootTabsShell(
                 }
                 val rootHostId = resolveRootHostId(model.orderingHost, hosts, model.pairings)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) {
-                        ConnectionStatus(
-                            model, rootHostId, onSettings = { model.showSettings = true },
-                            showHost = true, compact = headerScrolled,
-                        )
+                    if (threads) {
+                        ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = true)
+                        Box(Modifier.weight(1f)) { ComputerPicker(model, hosts, rootHostId) }
+                        if (placement == Placement.Active && chief != null) {
+                            ChiefButton(chief.thread.unread) { model.selectThread(chief.key) }
+                        }
+                    } else Box(Modifier.weight(1f)) {
+                        ConnectionStatus(model, rootHostId, onSettings = { model.showSettings = true }, showHost = true, compact = headerScrolled)
                     }
                     if (threads) Box {
                         SidebarOptions(model, placement, onPlacement, onQuestions) {
@@ -296,14 +321,14 @@ private fun RootTabsShell(
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-            val bottomClearance = if (keyboard) 8.dp else floatingDockClearance
+            val bottomClearance = if (keyboard) 8.dp else dockClearance
             observer?.let { SideEffect { it.onRootTabsContentComposed() } }
             Column(Modifier.fillMaxSize()) {
                 UpdateBanner(model.updates)
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     screens.SaveableStateProvider(page) {
                         when (tab) {
-                            AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, if (showBar) 8.dp else bottomClearance, notices) { headerScrolled = it }
+                            AppTab.Threads -> ThreadListScreen(model, placement, if (showBar) 8.dp else bottomClearance, notices) { onPlacement(Placement.Active) }
                             AppTab.Docs -> DocsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, onCachedSearchIndex) { headerScrolled = it }
@@ -315,13 +340,66 @@ private fun RootTabsShell(
                     PlacementUndoBar(history, batch, expanded, { expanded = !expanded }, Modifier.padding(bottom = bottomClearance))
                 }
             }
-            if (!keyboard) FloatingDock(tab, waitingCount, model::select, { onComposing(true) }, Modifier.align(Alignment.BottomCenter))
+            if (!keyboard) Column(Modifier.align(Alignment.BottomCenter), horizontalAlignment = Alignment.CenterHorizontally) {
+                if (showPill) RequestPill(requests, onQuestions)
+                // A host can signal waiting threads without exposing their individual requests.
+                FloatingDock(tab, maxOf(waitingCount, requests), model::select, { onComposing(true) })
+            }
         }
     }
     if (composing) NewMessageSheet(model) { onComposing(false) }
 }
 
-/** Choose the sidebar, its placement, or the cross-computer inbox; or stop every thread of the computer shown, and bring them back. */
+@Composable
+private fun ComputerPicker(model: AppModel, hosts: List<HostState>, connectedHost: String?) {
+    val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
+    val saved = model.orderingHost
+    val unified = ThreadGrouping.isAllHosts(saved)
+    // Keep the name beside the connection dot in sync with it. An unavailable sidebar stays
+    // selected in the menu; never silently retarget its list or actions to the connected computer.
+    val current = entries.firstOrNull { it.id == connectedHost }
+    val missing = !unified && saved != connectedHost
+    val all = stringResource(R.string.sidebar_all_computers)
+    val fallback = stringResource(R.string.sidebar_mac)
+    val label = when {
+        current != null -> cleanHostDisplayName(current.name) ?: cleanHostDisplayName(model.pairingFor(current.id)?.hostName) ?: fallback
+        missing -> stringResource(R.string.sidebar_saved)
+        else -> all
+    }
+    if (entries.size <= 1 && !missing) {
+        Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        return
+    }
+    var open by remember { mutableStateOf(false) }
+    TextButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-host"), contentPadding = PaddingValues(horizontal = 4.dp)) {
+        Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall, color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Icon(Icons.Filled.KeyboardArrowDown, null, Modifier.size(18.dp), tint = RiverPilotPalette.muted)
+    }
+    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        val connection by model.store.connection.collectAsStateWithLifecycle()
+        val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
+        val pairedStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
+        Choice(all, selected = unified, modifier = Modifier.testTag("sidebar-host-all")) {
+            model.chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
+            open = false
+        }
+        if (missing) Choice(stringResource(R.string.sidebar_saved), selected = true) { open = false }
+        for (host in entries) {
+            val conn = effectiveHostConnection(host.id, connection, hostConnections, pairedStatuses)
+            val dot = when {
+                host.online && conn == ConnectionState.Open -> StatusColors.online
+                conn == ConnectionState.Connecting -> RiverPilotPalette.subtle
+                else -> MaterialTheme.colorScheme.outline
+            }
+            Choice(cleanHostDisplayName(host.name) ?: fallback, selected = host.id == saved, modifier = Modifier.testTag("sidebar-host-${host.id}"), statusColor = dot) {
+                model.chooseOrderingHost(host.id)
+                open = false
+            }
+        }
+    }
+}
+
+/** Placement, cross-computer inbox and controls for running threads. */
 @Composable
 private fun SidebarOptions(
     model: AppModel,
@@ -362,7 +440,7 @@ private fun SidebarOptions(
     }
     IconButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-options")) {
         Icon(
-            painterResource(R.drawable.ic_sidebar_filter), contentDescription = stringResource(R.string.sidebar_options),
+            Icons.Filled.MoreVert, contentDescription = stringResource(R.string.sidebar_options),
             modifier = Modifier.size(rootControlSize).background(RiverPilotPalette.card, CircleShape)
                 .border(0.5.dp, RiverPilotPalette.border, CircleShape).padding(9.dp),
             tint = RiverPilotPalette.ink,
@@ -370,6 +448,11 @@ private fun SidebarOptions(
     }
     DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
         DropdownMenuItem(text = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) }, onClick = { open = false; onQuestions() }, modifier = Modifier.testTag("needs-inbox"))
+        DropdownMenuItem(text = { Text(stringResource(R.string.sidebar_show_requests)) },
+            leadingIcon = { Checkbox(checked = model.showRequestPill, onCheckedChange = null) },
+            modifier = Modifier.testTag("show-request-pill").semantics { toggleableState = androidx.compose.ui.state.ToggleableState(model.showRequestPill) },
+            onClick = { model.chooseRequestPill(!model.showRequestPill); open = false },
+        )
         val history = model.store.placementUndo
         val moves by history.moves.collectAsStateWithLifecycle()
         moves.firstOrNull { !it.undoing }?.let { latest ->
@@ -396,29 +479,7 @@ private fun SidebarOptions(
             },
         )
         HorizontalDivider()
-        val missing = !unified && computerEntries.none { it.id == saved }
-        if (computerEntries.size > 1 || missing) {
-            Choice(stringResource(R.string.sidebar_all_computers), selected = unified, modifier = Modifier.testTag("sidebar-host-all")) {
-                model.chooseOrderingHost(ThreadGrouping.ALL_HOSTS)
-                open = false
-            }
-            if (missing) Choice(stringResource(R.string.sidebar_saved), selected = true) { open = false }
-            for (host in computerEntries) {
-                val conn = effectiveHostConnection(host.id, connection, hostConnections, pairedStatuses)
-                val statusDot =
-                    when {
-                        host.online && conn == ConnectionState.Open -> StatusColors.online
-                        conn == ConnectionState.Connecting -> RiverPilotPalette.subtle
-                        else -> MaterialTheme.colorScheme.outline
-                    }
-                Choice(cleanHostDisplayName(host.name) ?: stringResource(R.string.sidebar_mac), selected = !unified && host.id == saved, modifier = Modifier.testTag("sidebar-host-${host.id}"), statusColor = statusDot) {
-                    model.chooseOrderingHost(host.id)
-                    open = false
-                }
-            }
-            HorizontalDivider()
-        }
-        for ((option, label) in listOf(Placement.Active to R.string.sidebar_active, Placement.Backlog to R.string.sidebar_backlog)) {
+        for ((option, label) in listOf(Placement.Active to R.string.sidebar_active, Placement.Backlog to R.string.sidebar_backlog, Placement.Retired to R.string.sidebar_retired)) {
             Choice(stringResource(label), selected = placement == option) {
                 onPlacement(option)
                 open = false
@@ -526,7 +587,7 @@ private fun Choice(
             statusColor?.let { color ->
                 { Spacer(Modifier.size(8.dp).background(color, CircleShape)) }
             },
-        modifier = modifier,
+        modifier = modifier.semantics { this.selected = selected },
         onClick = onClick,
     )
 }

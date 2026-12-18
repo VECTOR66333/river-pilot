@@ -183,10 +183,10 @@ struct UsageAnalyticsTests {
         store.start()
         try #require(await eventually { store.host(host)?.syncGeneration == 1 })
 
-        await store.send(host: host, threadId: SampleContent.notes, prompt: "A secret plan.", request: "usage-send").value
-        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.notes, title: "A secret title")))
+        await store.send(host: host, threadId: SampleContent.artwork, prompt: "A secret plan.", request: "usage-send").value
+        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.artwork, title: "A secret title")))
         // The app marks a thread read by itself: that is no act of the user's.
-        #expect(await store.act(host: host, .setUnread(threadId: SampleContent.notes, unread: false)))
+        #expect(await store.act(host: host, .setUnread(threadId: SampleContent.artwork, unread: false)))
         #expect(seen == [.messageSent(attachments: 0, afterTurn: false), .threadMenuAction(.rename)])
 
         // Sent as Mixpanel would get them, they hold none of it.
@@ -195,7 +195,7 @@ struct UsageAnalyticsTests {
         seen.forEach(usage.track)
         await usage.flush()
         let body = String(decoding: try #require(recorder.requests.first?.httpBody), as: UTF8.self)
-        for secret in ["secret", SampleContent.notes, host, "Sample computer", "usage-send"] {
+        for secret in ["secret", SampleContent.artwork, host, "Sample computer", "usage-send"] {
             #expect(!body.contains(secret))
         }
     }

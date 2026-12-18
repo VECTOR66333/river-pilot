@@ -4,10 +4,12 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.BriefDetail
 import ai.river.pilot.kit.BriefSummary
+import ai.river.pilot.kit.BuildAttempt
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DocCard
 import ai.river.pilot.kit.DocPreview
 import ai.river.pilot.kit.DocSegment
+import ai.river.pilot.kit.PlanBuild
 import ai.river.pilot.kit.PlanDetail
 import ai.river.pilot.kit.PlanSummary
 import ai.river.pilot.kit.ThreadGrouping
@@ -32,6 +34,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -52,6 +55,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -66,6 +71,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -113,8 +119,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * Read-only Plans & Briefs: a root page that lists each document as a page card, lazily reading its
- * preview as the card enters view and showing an illustrated empty state only once the computer has
+ * Plans & Briefs: a root page that lists each document as a page card, lazily reading its preview
+ * as the card enters view and showing an illustrated empty state only once the computer has
  * answered.
  */
 @Composable
@@ -125,6 +131,7 @@ fun DocsScreen(
     preloadedPlans: List<PlanSummary>? = null,
     preloadedBriefs: List<BriefSummary>? = null,
     preloadedPreviews: Map<String, DocPreview> = emptyMap(),
+    segmentState: MutableState<DocSegment> = rememberSaveable { mutableStateOf(DocSegment.Plans) },
     onHeaderScrolled: (Boolean) -> Unit = {},
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
@@ -132,7 +139,7 @@ fun DocsScreen(
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val docsByHost by model.docs.hosts.collectAsStateWithLifecycle()
-    var segment by rememberSaveable { mutableStateOf(DocSegment.Plans) }
+    var segment by segmentState
     val scope = rememberCoroutineScope()
 
     val resolvedHostId =
@@ -340,7 +347,7 @@ private fun rememberRootGridState(onHeaderScrolled: (Boolean) -> Unit): LazyGrid
     return state
 }
 
-/** Plans / Briefs segmented switch matching Threads' [ThreadFocusSwitch]. */
+/** Plans / Briefs segmented switch. */
 @Composable
 private fun DocsSegmentSwitch(segment: DocSegment, onChange: (DocSegment) -> Unit) {
     Box(Modifier.fillMaxWidth()) {
@@ -815,9 +822,27 @@ fun PlanDetailScreen(
     var error by remember(hostId, planId) { mutableStateOf<String?>(null) }
     var retryToken by remember(hostId, planId) { mutableIntStateOf(0) }
 
+    val docs by model.docs.hosts.collectAsStateWithLifecycle()
+    val attempt = docs[hostId]?.builds?.get(planId)
+    val starting = attempt?.status == BuildAttempt.Status.Starting
+    var verified by
+        remember(
+            hostId,
+            planId,
+            preloaded,
+            hostReady,
+            unsupported,
+            host?.syncGeneration,
+            attempt,
+            retryToken,
+        ) {
+            mutableStateOf(false)
+        }
+    var refreshing by remember(hostId, planId) { mutableStateOf(false) }
     LaunchedEffect(
         hostId,
         planId,
+        attempt,
         preloaded,
         hostReady,
         unsupported,
@@ -842,21 +867,49 @@ fun PlanDetailScreen(
             }
             return@LaunchedEffect
         }
+        if (starting) return@LaunchedEffect
         if (detail == null) loading = true
         error = null
+        refreshing = true
         try {
-            detail = model.store.plan(hostId, planId)
+            val result = model.store.plan(hostId, planId)
+            check(result.id == planId && (result.host == null || result.host == hostId))
+            detail = result
+            verified = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             if (detail == null) {
-                error = "Could not load plan: ${failure.message ?: failure.javaClass.simpleName}"
+                error = "Could not load plan."
             }
+        } finally {
+            refreshing = false
         }
         loading = false
     }
 
     Scaffold(
+        bottomBar = {
+            val plan = detail
+            if (plan != null && preloaded == null && !unsupported) {
+                val target =
+                    if (verified && hostReady)
+                        model.docs.buildTarget(model.store, hostId, host.syncGeneration, plan)
+                    else null
+                PlanBuildBar(
+                    model,
+                    plan,
+                    target,
+                    attempt,
+                    host?.name,
+                    hostReady,
+                    host?.snapshot?.capabilities?.buildPlan == true,
+                    refreshing,
+                    plan.isBuilding(host),
+                    onReload = { retryToken++ },
+                )
+            }
+        },
         containerColor = RiverPilotPalette.page,
         contentColor = RiverPilotPalette.ink,
         topBar = {
@@ -927,7 +980,25 @@ fun PlanDetailScreen(
                                         fontWeight = FontWeight.Bold,
                                     )
                                 }
-                            plan.state
+                            plan.revision?.let {
+                                Caption(
+                                    listOfNotNull("Revision $it", host?.name).joinToString(" · ")
+                                )
+                            }
+                            plan.threadId
+                                ?.takeIf { it in host?.snapshot?.owned.orEmpty() }
+                                ?.let { thread ->
+                                    TextButton(
+                                        onClick = { model.open(ThreadKey(hostId, thread)) }
+                                    ) {
+                                        Text(
+                                            plan.threadTitle
+                                                ?: host?.thread(thread)?.title
+                                                ?: "Open thread"
+                                        )
+                                    }
+                                }
+                            (if (plan.isBuilding(host)) "building" else plan.state)
                                 ?.takeIf { it.isNotBlank() }
                                 ?.let { state ->
                                     val completed = state == "completed"
@@ -1007,6 +1078,95 @@ fun PlanDetailScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PlanBuildBar(
+    model: AppModel,
+    plan: PlanDetail,
+    target: PlanBuild?,
+    attempt: BuildAttempt?,
+    computer: String?,
+    ready: Boolean,
+    capable: Boolean,
+    refreshing: Boolean,
+    building: Boolean,
+    onReload: () -> Unit,
+) {
+    val starting = attempt?.status == BuildAttempt.Status.Starting
+    val accepted =
+        attempt?.status == BuildAttempt.Status.Accepted && attempt.target.revision == plan.revision
+    val active = plan.state == "active" && !building
+    if (!active && !starting && !accepted) return
+    var confirming by remember(target, plan, attempt) { mutableStateOf(false) }
+    Column(
+        Modifier.fillMaxWidth().navigationBarsPadding().padding(pagePadding),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (active || starting) {
+            Button(
+                onClick = { confirming = true },
+                enabled = target != null && !starting,
+                modifier = Modifier.fillMaxWidth().testTag("plan-build"),
+            ) {
+                Text(if (starting) "Starting…" else "Build plan")
+            }
+        }
+        val notice =
+            when {
+                starting -> null
+                accepted -> "Build requested for revision ${plan.revision}."
+                !ready -> "Reconnect to the computer to build this plan."
+                !capable -> "Update River Pilot on the computer to build plans."
+                refreshing -> "Checking the latest revision…"
+                attempt?.status == BuildAttempt.Status.Unconfirmed &&
+                    attempt.target.revision != plan.revision ->
+                    "The plan changed. Review this revision before building."
+                attempt?.status == BuildAttempt.Status.Unconfirmed ->
+                    "Build not confirmed. Check the thread before trying again."
+                target == null -> "Cannot verify the current plan and owner."
+                else -> null
+            }
+        notice?.let { Caption(it, Modifier.testTag("plan-build-caption")) }
+        if (target == null && !starting && ready && capable && !refreshing && !building) {
+            TextButton(onClick = onReload) { Text("Reload plan") }
+        }
+    }
+    if (confirming && target != null) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Build plan") },
+            text = {
+                val owner =
+                    model.store.host(target.owner.host)?.thread(target.owner.thread)?.title
+                        ?: target.owner.thread
+                Text(
+                    "Start building “${plan.title ?: plan.id}” (revision ${target.revision}) in “$owner” on $computer?"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (confirming) {
+                            confirming = false
+                            model.buildPlan(plan, target)
+                        }
+                    },
+                    modifier = Modifier.testTag("plan-build-confirm"),
+                ) {
+                    Text("Start build")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirming = false },
+                    modifier = Modifier.testTag("plan-build-cancel"),
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 

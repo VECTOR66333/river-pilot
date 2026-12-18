@@ -60,7 +60,7 @@ function Disclosure({ offer }: { offer: SharingOffer }) {
  * in its place, to choose again. Sharing the provider no longer offers can
  * only be turned off.
  */
-export function SharingSwitch({ offer }: { offer: SharingOffer }) {
+export function SharingSwitch({ offer, later }: { offer: SharingOffer; later?(): void }) {
   const [saving, setSaving] = useState<boolean | null>(null);
   const [changed, setChanged] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -91,6 +91,11 @@ export function SharingSwitch({ offer }: { offer: SharingOffer }) {
       <Disclosure offer={offer} />
       {changed && <p role="status">{CHANGED}</p>}
       {failed && <p role="alert">{NOT_SAVED}</p>}
+      {later && (
+        <button className="link" disabled={saving !== null} onClick={later}>
+          Set up later
+        </button>
+      )}
     </div>
   );
 }

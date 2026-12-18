@@ -172,7 +172,14 @@ class DirectPairKitTest {
             val reply =
                 relay.callVia("host-hub", "host-peer", "direct_pair", JsonObject(emptyMap()))
             assertEquals("host-peer", reply.jsonObject["host"]?.jsonPrimitive?.content)
-            val sent = synchronized(hubConn.calls) { hubConn.calls.single() }
+            val sent =
+                synchronized(hubConn.calls) {
+                    assertEquals(
+                        listOf("away_hosts", "direct_pair"),
+                        hubConn.calls.map { it.second },
+                    )
+                    hubConn.calls.last()
+                }
             assertEquals("host-peer", sent.first)
             assertEquals("direct_pair", sent.second)
             assertEquals(JsonObject(emptyMap()), sent.third)

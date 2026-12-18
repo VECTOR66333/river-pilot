@@ -14,12 +14,15 @@ use crate::{
     app::Core,
     model::{ForkSource, Placement, Setup, SetupState, Status, Thread},
     store::{Store, ThreadCache, rows},
+    team_sharing::{WarpGate, WarpWriteAuth, WarpWriteTarget, authorize_warp_write, rpcs},
 };
 
 impl Store {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fork(&mut self, source: &str, at_item: Option<&str>) -> Result<Thread> {
         let mut fork = self.prepare_fork(source, at_item)?;
-        self.place_fork(&mut fork)?;
+        let (a, g) = crate::team_sharing::tool::test_gate();
+        self.place_fork(&mut fork, (&a, &g))?;
         let id = fork.thread.id.clone();
         if let Err(error) = self.fill_fork(&fork) {
             crate::records::delete_thread_rows(&self.conn, &id)?;
@@ -287,7 +290,13 @@ impl Store {
 
     /// Places the fork in the sidebar in one short transaction, marked as
     /// copying its history until `fill_fork` and its caller finish.
-    pub(crate) fn place_fork(&mut self, fork: &mut PreparedFork) -> Result<Duration> {
+    pub(crate) fn place_fork(
+        &mut self,
+        fork: &mut PreparedFork,
+        g: WarpGate<'_>,
+    ) -> Result<Duration> {
+        let t = WarpWriteTarget::Create(&fork.thread.flags);
+        authorize_warp_write(self, g, t, fork.thread.warp.as_deref())?;
         let thread = &mut fork.thread;
         let started = Instant::now();
         let tx = self
@@ -327,6 +336,12 @@ impl Store {
         tx.execute(
             "INSERT INTO threads VALUES(?1,?2)",
             params![thread.id, serde_json::to_string(&thread)?],
+        )?;
+        // Mark this fork's copied item log entries so current window tails
+        // skip them without altering `log` for peers, turns, or rollbacks.
+        tx.execute(
+            "INSERT OR REPLACE INTO fork_copy_log(thread_id,through) VALUES(?1,?2)",
+            params![thread.id, i64::MAX],
         )?;
         if let Some(workspace) = &fork.workspace {
             tx.execute(
@@ -375,6 +390,8 @@ impl Store {
     /// transactions of at most `CHUNK_BYTES` or `CHUNK_ROWS`. Returns the
     /// longest of them.
     pub(crate) fn fill_fork(&mut self, fork: &PreparedFork) -> Result<Duration> {
+        #[cfg(test)]
+        invoke_before_fill_fork_hook(&self.root);
         self.stage_history(fork)?;
         self.copy_staged_history(&fork.thread.id)
     }
@@ -539,14 +556,28 @@ pub(crate) fn remove_partial(conn: &Connection, host: &str) -> Result<usize> {
 /// copies in the background; until then the fork is marked as copying it, so
 /// a turn or a delivery to it waits.
 pub async fn execute(core: &Core, source: String, at_item: Option<String>) -> Result<Thread> {
+    execute_for(core, None, source, at_item).await
+}
+
+pub(crate) async fn execute_for(
+    core: &Core,
+    actor: Option<&crate::action::Actor>,
+    source: String,
+    at_item: Option<String>,
+) -> Result<Thread> {
+    let auth = match actor {
+        Some(a) => WarpWriteAuth::for_actor(core, &core.state.reader.lock(), a),
+        None => WarpWriteAuth::unshared_only(),
+    };
     let connection = ForkConnection::of(core)?;
     let placing = connection.clone();
     let fork = tokio::task::spawn_blocking(move || -> Result<_> {
+        let guard = rpcs::lock_share_mutations();
         let mut store = placing.open()?;
         let mut fork = store.prepare_fork(&source, at_item.as_deref())?;
         let id = fork.thread.id.clone();
         hide(&id);
-        if let Err(error) = store.place_fork(&mut fork) {
+        if let Err(error) = store.place_fork(&mut fork, (&auth, &guard)) {
             reveal(&id);
             return Err(error);
         }
@@ -619,7 +650,10 @@ pub(crate) async fn manifest_for_host(
         let id = fork.thread.id.clone();
         hide(&id);
         let built = (|| {
-            store.place_fork(&mut fork)?;
+            {
+                let guard = rpcs::lock_share_mutations();
+                store.place_fork(&mut fork, (&WarpWriteAuth::unshared_only(), &guard))?;
+            }
             store.fill_fork(&fork)?;
             store.manifest(&id)
         })();
@@ -774,6 +808,43 @@ pub(crate) static WRITER_HOLDS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<PathBuf, WriterHold>>,
 > = std::sync::LazyLock::new(Default::default);
 
+#[cfg(test)]
+type FillForkHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+static BEFORE_FILL_FORK_HOOKS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<PathBuf, FillForkHook>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) struct BeforeFillForkHookGuard(PathBuf);
+
+#[cfg(test)]
+impl Drop for BeforeFillForkHookGuard {
+    fn drop(&mut self) {
+        BEFORE_FILL_FORK_HOOKS.lock().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_fill_fork_hook(
+    root: &std::path::Path,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> BeforeFillForkHookGuard {
+    BEFORE_FILL_FORK_HOOKS
+        .lock()
+        .insert(root.to_path_buf(), std::sync::Arc::new(hook));
+    BeforeFillForkHookGuard(root.to_path_buf())
+}
+
+#[cfg(test)]
+fn invoke_before_fill_fork_hook(root: &std::path::Path) {
+    let hook = BEFORE_FILL_FORK_HOOKS.lock().get(root).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// What opens a second connection to the thread database for a fork, so its
 /// work never holds the daemon's own connection. It carries the store's
 /// lock, so the work it does holds the lock until it ends, even after
@@ -781,6 +852,7 @@ pub(crate) static WRITER_HOLDS: std::sync::LazyLock<
 #[derive(Clone)]
 struct ForkConnection {
     path: PathBuf,
+    root: PathBuf,
     archive: PathBuf,
     host: String,
     replicas: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, String>>>,
@@ -803,6 +875,7 @@ impl ForkConnection {
                     .path()
                     .context("Thread database has no file path")?,
             ),
+            root: store.root.clone(),
             archive: store.archive.clone(),
             host: store.host.clone(),
             replicas: store.replicas.clone(),
@@ -854,6 +927,7 @@ impl ForkConnection {
         Ok(Store {
             threads: ThreadCache::watch(&mut conn)?,
             conn,
+            root: self.root,
             archive: self.archive,
             archived: Default::default(),
             archived_at: Default::default(),

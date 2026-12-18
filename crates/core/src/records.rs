@@ -2814,9 +2814,13 @@ impl Store {
     /// Restores every thread under an archive root (each subdirectory holding a
     /// `manifest.json`), skipping threads already present. A path to a single
     /// thread's directory or manifest restores just that one.
-    pub fn restore_archives(&mut self, path: &Path) -> Result<Vec<crate::model::Thread>> {
+    pub(crate) fn restore_archives_authorized(
+        &mut self,
+        path: &Path,
+        gate: crate::team_sharing::WarpGate<'_>,
+    ) -> Result<Vec<crate::model::Thread>> {
         if !path.is_dir() || path.join("manifest.json").exists() {
-            return Ok(vec![self.restore_archive(path)?]);
+            return Ok(vec![self.restore_archive_authorized(path, gate)?]);
         }
         let mut restored = Vec::new();
         let mut entries: Vec<_> = fs_err::read_dir(path)?
@@ -2834,7 +2838,7 @@ impl Store {
                 continue;
             }
             restored.push(
-                self.restore_archive(&entry)
+                self.restore_archive_authorized(&entry, gate)
                     .with_context(|| format!("restoring {}", entry.display()))?,
             );
         }
@@ -2846,7 +2850,11 @@ impl Store {
 
     /// Rebuilds a thread from an archive directory's `manifest.json`, or from
     /// a path to any file in that directory.
-    pub fn restore_archive(&mut self, path: &Path) -> Result<crate::model::Thread> {
+    pub(crate) fn restore_archive_authorized(
+        &mut self,
+        path: &Path,
+        gate: crate::team_sharing::WarpGate<'_>,
+    ) -> Result<crate::model::Thread> {
         let directory = if path.is_dir() {
             path.to_path_buf()
         } else {
@@ -2863,7 +2871,7 @@ impl Store {
         if self.thread(&thread.id).is_ok() {
             bail!("This thread already exists; restore into a separate data directory");
         }
-        self.insert_manifest(&archive, thread)
+        self.insert_manifest(&archive, thread, gate)
     }
 
     /// Takes a thread in from another host's manifest, atomically: on any
@@ -2875,16 +2883,17 @@ impl Store {
     /// or longer local transcript is left alone, even while it runs, so a
     /// repeated import of a move that already landed answers `Unchanged`. A
     /// diverging one gets a fork at the common prefix.
-    pub fn import_thread(
+    pub(crate) fn import_thread_authorized(
         &mut self,
         archive: &Value,
         from_host: &str,
         from_name: &str,
+        gate: crate::team_sharing::WarpGate<'_>,
     ) -> Result<(Import, crate::model::Thread)> {
         let incoming = archived_thread(archive, &self.host)?;
         crate::modules::require_recognized_flags_for_host(&self.host, &incoming.flags)?;
         self.atomically("import_thread", |store| {
-            store.import_thread_unatomic(archive, from_host, from_name)
+            store.import_thread_unatomic(archive, from_host, from_name, gate)
         })
     }
 
@@ -2923,11 +2932,12 @@ impl Store {
         archive: &Value,
         from_host: &str,
         from_name: &str,
+        gate: crate::team_sharing::WarpGate<'_>,
     ) -> Result<(Import, crate::model::Thread)> {
         let mut incoming = archived_thread(archive, &self.host)?;
         let Ok(local) = self.thread(&incoming.id) else {
             incoming.moved_to = None;
-            let thread = self.insert_manifest(archive, incoming)?;
+            let thread = self.insert_manifest(archive, incoming, gate)?;
             self.journal(
                 &thread.id,
                 "imported",
@@ -2967,7 +2977,7 @@ impl Store {
             let mut thread = incoming;
             thread.moved_to = None;
             delete_thread_rows(&self.conn, &thread.id)?;
-            let thread = self.insert_manifest(archive, thread)?;
+            let thread = self.insert_manifest(archive, thread, gate)?;
             if flags_changed {
                 crate::delegation::relog_owned_requests_for_flag_change(
                     &self.conn, &thread.id, &self.host,
@@ -3009,7 +3019,7 @@ impl Store {
             .unwrap_or(-1)
             + 1;
         let forked = forked_manifest(archive, &fork.id)?;
-        let thread = self.insert_manifest(&forked, fork)?;
+        let thread = self.insert_manifest(&forked, fork, gate)?;
         // The incoming history is the exposed one, whatever the local copy
         // it diverged from saw.
         if archive["details"]["journal"]
@@ -3039,7 +3049,10 @@ impl Store {
         &mut self,
         archive: &Value,
         thread: crate::model::Thread,
+        gate: crate::team_sharing::WarpGate<'_>,
     ) -> Result<crate::model::Thread> {
+        let tgt = crate::team_sharing::WarpWriteTarget::Create(&thread.flags);
+        crate::team_sharing::authorize_warp_write(self, gate, tgt, thread.warp.as_deref())?;
         self.with_journal_actor(JournalActor::Unknown, |store| {
             store.insert_manifest_unattributed(archive, thread)
         })
@@ -4870,6 +4883,14 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
             )?;
             if has_image_captures {
                 conn.execute("DELETE FROM image_captures WHERE thread_id=?1", [id])?;
+            }
+            let has_fork_copy_log: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='fork_copy_log')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_fork_copy_log {
+                conn.execute("DELETE FROM fork_copy_log WHERE thread_id=?1", [id])?;
             }
             let flags = crate::store::row_flags_for_delete(conn, id)?;
             let was_flagged = !flags.is_empty();

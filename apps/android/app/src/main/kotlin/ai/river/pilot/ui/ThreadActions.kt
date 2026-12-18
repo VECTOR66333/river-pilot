@@ -27,6 +27,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -188,6 +189,7 @@ internal class Attacher(
 internal fun rememberAttacher(
     store: ThreadStore,
     host: String,
+    room: Int = Int.MAX_VALUE,
     onAttached: (Attachment) -> Unit,
 ): Attacher {
     val resolver = LocalContext.current.contentResolver
@@ -195,8 +197,18 @@ internal fun rememberAttacher(
     var uploading by remember(host) { mutableIntStateOf(0) }
     var error by remember(host) { mutableStateOf<String?>(null) }
     val attached by rememberUpdatedState(onAttached)
+    var pickerHost by rememberSaveable { mutableStateOf<String?>(null) }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            // An activity recreation while the picker is open must not upload to a new default.
+            if (pickerHost != host) {
+                error = "The selected computer changed. Choose the files again."
+                return@rememberLauncherForActivityResult
+            }
+            if (uris.size > room) {
+                error = "Choose at most $room more files."
+                return@rememberLauncherForActivityResult
+            }
             if (uris.isNotEmpty()) error = null
             uploading += uris.size
             // In turn, in the order picked: one file in memory and on the wire at a time
@@ -223,5 +235,8 @@ internal fun rememberAttacher(
                 }
             }
         }
-    return Attacher(uploading > 0, error) { picker.launch("*/*") }
+    return Attacher(uploading > 0, error) {
+        pickerHost = host
+        picker.launch("*/*")
+    }
 }

@@ -2442,6 +2442,8 @@ async fn a_failing_or_signed_out_provider_leaves_the_others_working() {
 #[tokio::test]
 async fn first_run_finishes_on_any_provider_while_the_hosted_one_is_not_live() {
     let all = Coexisting::new(true).await;
+    all.hosted.service.lock().sharing = Some(json!({"version": 1, "offered": false}));
+    crate::sharing::offers_in(&all.core, std::slice::from_ref(&all.hosted.preset)).await;
     all.hosted.service.lock().inference_answer = Some((
         503,
         Vec::new(),
@@ -2765,21 +2767,31 @@ async fn the_default_is_the_first_provider_s_recommended_model_or_one_it_lists()
 
 #[tokio::test]
 async fn the_connection_check_probes_the_default_new_threads_take() {
-    let server = ModelServer::serving(&[("hosted-a", "x")]).await;
+    let refusal = Arc::new(Mutex::new(None));
+    let server = ModelServer::serving_or(&[("hosted-a", "x")], refusal.clone()).await;
     let config = config_with(vec![server.provider("hosted", Api::Responses)]);
     let (_root, core) = core_with(config, None);
     let ready = check_connection(&core).await.unwrap();
     assert_eq!(ready["provider"], "hosted");
     assert_eq!(ready["model"], "hosted/hosted-a");
-    // Only the model it picked: the provider's own check may probe it too,
-    // when it could not yet know the default's pick.
+    // The provider listing and the default resolve to the same model.
     let probed: Vec<String> = server
         .posts()
         .iter()
         .map(|(_, body)| body["model"].as_str().unwrap().to_owned())
         .collect();
-    assert!(!probed.is_empty());
-    assert!(probed.iter().all(|model| model == "hosted-a"), "{probed:?}");
+    assert_eq!(probed, ["hosted-a"]);
+    // A failure lets every check finish. The provider still sees just one
+    // more probe, including when the default is cached from the last check.
+    *refusal.lock() = Some(answer(
+        "403 Forbidden",
+        "",
+        &json!({"error": {
+            "code": "not_allowed", "retryable": false
+        }}),
+    ));
+    check_connection(&core).await.unwrap_err();
+    assert_eq!(server.posts().len(), 2);
 }
 
 #[tokio::test]
@@ -3548,6 +3560,59 @@ fn a_refusal_card_says_the_service_s_words_and_offers_its_fix() {
     for absent in ["url", "urlLabel", "sharing", "signIn"] {
         assert!(shown.get(absent).is_none(), "{absent}: {shown}");
     }
+}
+
+#[tokio::test]
+async fn a_refused_first_message_keeps_its_local_title_and_offers_sharing() -> Result<()> {
+    use crate::action::{Action, Actor, dispatch};
+    use crate::stop_all_tests::{create, until};
+
+    let all = Coexisting::new(false).await;
+    let core = &all.core;
+    all.hosted.service.lock().inference_answer = Some((
+        403,
+        Vec::new(),
+        json!({"error": {"code": "trace_sharing_required", "retryable": false}}),
+    ));
+    let id = create(&mut core.state.store.lock(), "New thread")?;
+    core.state
+        .store
+        .lock()
+        .patch(json!({"id": id, "untitled": true, "model": all.hosted_model()}))?;
+    let prompt = "Explain this project";
+    dispatch(
+        core,
+        Actor::User,
+        Action::Send {
+            id: id.clone(),
+            request: Some(uuid::Uuid::new_v4().to_string()),
+            prompt: prompt.into(),
+            skills: Vec::new(),
+            attachments: Vec::new(),
+            delivery: Default::default(),
+            page: None,
+        },
+    )
+    .await?;
+    until("first turn refused", || {
+        Ok(!core.state.store.lock().thread(&id)?.status.busy())
+    })
+    .await?;
+    assert_eq!(all.hosted.service.lock().inference.len(), 1);
+    assert_eq!(
+        core.state.store.lock().thread(&id)?.title,
+        crate::model::title_from(prompt)
+    );
+    let notices = core.state.notices.lock();
+    assert!(
+        notices.iter().any(
+            |card| card.sharing.as_ref() == Some(&all.hosted.preset.sign_in)
+                && card.url.is_none()
+                && card.account.is_none()
+        ),
+        "{notices:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]

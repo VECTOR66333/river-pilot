@@ -11,8 +11,11 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 
 enum class DocSegment {
     Plans,
@@ -60,7 +63,28 @@ data class PlanDetail(
     val threadTitle: String? = null,
     val todos: List<PlanTask>? = null,
     val kind: String? = null,
-)
+    val revision: Long? = null,
+    val builtRevision: Long? = null,
+    val host: String? = null,
+) {
+    fun isBuilding(owner: HostState?): Boolean =
+        state == "building" ||
+            (state == "active" &&
+                builtRevision != null &&
+                builtRevision == revision &&
+                threadId?.let { owner?.thread(it)?.status } == ThreadStatus.Running)
+}
+
+data class PlanBuild(val owner: ThreadKey, val id: String, val revision: Long, val generation: Int)
+
+/** Separate attempts (even for the same revision) each require a fresh read after the reply. */
+class BuildAttempt(val target: PlanBuild, val status: Status) {
+    enum class Status {
+        Starting,
+        Accepted,
+        Unconfirmed,
+    }
+}
 
 @Serializable
 data class BriefDetail(
@@ -234,6 +258,9 @@ object DocumentsDecoder {
             threadTitle = obj.stringOrNull("threadTitle"),
             todos = todos,
             kind = obj.stringOrNull("kind"),
+            revision = (obj["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull,
+            builtRevision = (obj["builtRevision"] as? JsonPrimitive)?.longOrNull,
+            host = obj.stringOrNull("host"),
         )
     }
 
@@ -348,6 +375,7 @@ data class HostDocsState(
     val loaded: Boolean = false,
     val error: String? = null,
     val previews: Map<String, DocPreview> = emptyMap(),
+    val builds: Map<String, BuildAttempt> = emptyMap(),
 ) {
     fun preview(segment: DocSegment, version: String): DocPreview? =
         previews[previewKey(segment, version)]
@@ -369,6 +397,91 @@ class DocsStore {
     private val refreshGenerations = HashMap<String, Long>()
 
     fun state(hostId: String): HostDocsState = _hosts.value[hostId] ?: HostDocsState()
+
+    /** Never infer a revision from a card or route a build through a different host. */
+    fun buildTarget(
+        store: ThreadStore,
+        hostId: String,
+        generation: Int,
+        plan: PlanDetail,
+    ): PlanBuild? {
+        val owner = ThreadKey(hostId, plan.threadId ?: return null)
+        val host = store.currentOwner(owner, generation) ?: return null
+        val snapshot = host.snapshot ?: return null
+        val caps = snapshot.capabilities ?: return null
+        if (
+            caps.documents != true ||
+                caps.buildPlan != true ||
+                plan.host?.let { it != hostId } == true ||
+                plan.id.isBlank() ||
+                plan.id.trim() != plan.id ||
+                (plan.kind != null && plan.kind != "plan") ||
+                plan.state != "active" ||
+                plan.isBuilding(host)
+        )
+            return null
+        val thread = host.thread(owner.thread) ?: return null
+        if (
+            thread.status.turnUnfinished ||
+                thread.placement == Placement.Retired ||
+                thread.setup != null ||
+                snapshot.queued.any { it.threadId == owner.thread }
+        )
+            return null
+        val revision = plan.revision?.takeIf { it > 0 } ?: return null
+        val state = state(hostId)
+        val listed = state.plans.firstOrNull { it.id == plan.id }
+        if (listed?.revision != null && listed.revision > revision) return null
+        val attempt = state.builds[plan.id]
+        if (
+            attempt?.status == BuildAttempt.Status.Starting ||
+                (attempt?.status == BuildAttempt.Status.Accepted &&
+                    attempt.target.revision == revision &&
+                    attempt.target.owner == owner &&
+                    plan.builtRevision != revision)
+        )
+            return null
+        return PlanBuild(owner, plan.id, revision, generation)
+    }
+
+    suspend fun build(store: ThreadStore, plan: PlanDetail, confirmed: PlanBuild) {
+        val hostId = confirmed.owner.host
+        if (buildTarget(store, hostId, confirmed.generation, plan) != confirmed) return
+        val pending = BuildAttempt(confirmed, BuildAttempt.Status.Starting)
+        fun publish(attempt: BuildAttempt) {
+            _hosts.update { current ->
+                val state = current[hostId] ?: HostDocsState()
+                if (attempt !== pending && state.builds[confirmed.id] !== pending) current
+                else
+                    current +
+                        (hostId to state.copy(builds = state.builds + (confirmed.id to attempt)))
+            }
+        }
+        publish(pending)
+        var status = BuildAttempt.Status.Unconfirmed
+        try {
+            val args = buildJsonObject {
+                put("threadId", confirmed.owner.thread)
+                put("id", confirmed.id)
+                put("revision", confirmed.revision)
+            }
+            val reply =
+                store.callOwner(confirmed.owner, confirmed.generation, "build_plan", args)
+                    as? JsonObject
+            if (
+                reply?.get("id") == args["id"] &&
+                    reply?.get("threadId") == args["threadId"] &&
+                    reply?.get("builtRevision") == args["revision"]
+            )
+                status = BuildAttempt.Status.Accepted
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A stale revision and a lost reply both require a new read, never an automatic retry.
+        } finally {
+            publish(BuildAttempt(confirmed, status))
+        }
+    }
 
     suspend fun refresh(store: ThreadStore, hostId: String) {
         val (epoch, generation) =

@@ -114,6 +114,44 @@ fn asked_of(stand: &Stand) -> usize {
 }
 
 #[tokio::test]
+async fn welcome_waits_for_consent_before_probing_inference() -> Result<()> {
+    use crate::providers::check_connection;
+
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let presets = std::slice::from_ref(&stand.preset);
+    let core = signed_in_core(&stand, root.path()).await;
+    stand.service.lock().sharing = Some(offered(json!(1), false));
+    // Even a check already in flight as sign-in finishes can't probe before
+    // the first read. A service without a separate required flag needs consent.
+    check_connection(&core).await.unwrap_err();
+    assert!(shown(&core, presets).await[0].required);
+    check_connection(&core).await.unwrap_err();
+    assert!(stand.service.lock().inference.is_empty());
+    assert!(stand.service.lock().sharing_puts.is_empty());
+    assert!(core.state.notices.lock().is_empty());
+    respond(&core, presets, &stand.preset.sign_in, true, json!(1)).await?;
+    check_connection(&core).await?;
+    assert!(!stand.service.lock().inference.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn welcome_can_probe_when_the_offer_is_optional() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let stand = stand().await;
+    let core = signed_in_core(&stand, root.path()).await;
+    let mut optional = offered(json!(1), false);
+    optional["required"] = json!(false);
+    stand.service.lock().sharing = Some(optional);
+    let offers = shown(&core, &[stand.preset]).await;
+    assert!(!offers[0].required);
+    crate::providers::check_connection(&core).await?;
+    assert!(stand.service.lock().sharing_puts.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_offer_is_the_service_s_words_and_off_until_turned_on() {
     let root = tempfile::tempdir().unwrap();
     let stand = stand().await;

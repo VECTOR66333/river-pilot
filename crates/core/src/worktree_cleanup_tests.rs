@@ -798,7 +798,8 @@ async fn a_fork_prepared_before_parking_is_never_placed_in_the_removed_worktree(
     let core = fixture.core.clone();
     crate::worktree_cleanup::BEFORE_LAST_LOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
-            let result = core.state.store.lock().place_fork(&mut prepared);
+            let (a, g) = crate::team_sharing::tool::test_gate();
+            let result = core.state.store.lock().place_fork(&mut prepared, (&a, &g));
             *seen.lock() = Some(result.map(|_| ()).map_err(|error| format!("{error:#}")));
         }));
     });

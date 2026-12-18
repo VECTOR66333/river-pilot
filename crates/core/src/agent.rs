@@ -1617,7 +1617,6 @@ impl Agent {
                 .as_ref()
                 .is_some_and(|profile| profile.isolated || profile.read_only);
         let read_only = published
-            || external_team
             || memory_agent
             || session_profile
                 .as_ref()
@@ -3687,6 +3686,9 @@ impl Host for RiverPilotHost {
                 specs.retain(|s| s.name != crate::tools::SHARE_ARTIFACT);
             }
         }
+        if !crate::team_sharing::tool::tool_available(&self.core) {
+            specs.retain(|s| s.name != crate::tools::TEAM_SHARE);
+        }
         specs
     }
 
@@ -3826,61 +3828,252 @@ impl Host for RiverPilotHost {
         if let Some(reason) = tool_unavailable_reason(&self.core, name) {
             return Some(reason);
         }
-        external_team_tool_gate_for_session(&self.core, &self.thread_id, name, self.external_team)
+        external_team_tool_gate_for_session(
+            &self.core,
+            &self.thread_id,
+            name,
+            self.external_team,
+            self.external_cwd.as_deref(),
+        )
+    }
+
+    fn tool_unavailable_async<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<String>> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            if let Some(reason) = tool_unavailable_reason(&self.core, &name) {
+                return Some(reason);
+            }
+            external_team_tool_gate_for_session_async(
+                &self.core,
+                &self.thread_id,
+                &name,
+                self.external_team,
+                self.external_cwd.as_deref(),
+            )
+            .await
+        })
     }
 }
 
 #[cfg(test)]
-pub(crate) fn external_team_tool_gate(core: &Core, thread_id: &str, tool: &str) -> Option<String> {
-    external_team_tool_gate_for_session(core, thread_id, tool, false)
+type AfterProbeHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static AFTER_EXTERNAL_WRITE_PROBE: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::BTreeMap<String, AfterProbeHook>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::BTreeMap::new()));
+
+#[cfg(test)]
+pub(crate) fn set_after_external_write_probe(thread_id: &str, hook: AfterProbeHook) {
+    AFTER_EXTERNAL_WRITE_PROBE
+        .lock()
+        .insert(thread_id.to_owned(), hook);
 }
 
+#[cfg(test)]
+pub(crate) fn external_team_tool_gate(core: &Core, thread_id: &str, tool: &str) -> Option<String> {
+    external_team_tool_gate_for_session(core, thread_id, tool, false, None)
+}
+
+fn verify_external_turn_authorized(
+    core: &Core,
+    store: &mut crate::store::Store,
+    thread_id: &str,
+    tool: &str,
+    session_external: bool,
+) -> std::result::Result<bool, String> {
+    let team_cfg = core.state.config.lock().team_sharing;
+    let active_external = store.is_running_external_team_turn(thread_id).map_err(|error| {
+        tracing::warn!(thread = %thread_id, tool, error = %format!("{error:#}"), "external team turn check failed");
+        "External team authorization could not be verified".to_owned()
+    })?;
+    if (session_external || active_external)
+        && let Err(reason) = crate::team_sharing::check_external_team_tool_allowed(tool)
+    {
+        return Err(reason);
+    }
+    if session_external && !active_external {
+        return Err("External team authorization was revoked".to_owned());
+    }
+    match crate::team_sharing::authorize_external_team_turn(
+        &core.state.root,
+        &team_cfg,
+        store,
+        thread_id,
+        None,
+    ) {
+        Ok(true) => Ok(active_external),
+        Ok(false) => Err("External team authorization was revoked".to_owned()),
+        Err(error) => {
+            tracing::warn!(thread = %thread_id, tool, error = %format!("{error:#}"), "external team authorization check failed");
+            Err("External team authorization could not be verified".to_owned())
+        }
+    }
+}
+
+fn external_team_tool_gate_begin(
+    core: &Core,
+    thread_id: &str,
+    tool: &str,
+    session_external: bool,
+    session_cwd: Option<&Path>,
+) -> std::result::Result<Option<Vec<String>>, String> {
+    let mut store = core.state.store.lock();
+    let active_external =
+        verify_external_turn_authorized(core, &mut store, thread_id, tool, session_external)?;
+    if !(session_external || active_external)
+        || !crate::team_sharing::is_external_team_mutating_tool(tool)
+    {
+        return Ok(None);
+    }
+    if !session_external {
+        return Err("External writes require a confined external session".to_owned());
+    }
+    let mut checkouts = Vec::with_capacity(2);
+    if let Some(pinned) = session_cwd {
+        checkouts.push(pinned.to_string_lossy().into_owned());
+    }
+    match store.thread(thread_id) {
+        Ok(thread) => {
+            if !thread.cwd.is_empty() && !checkouts.iter().any(|existing| existing == &thread.cwd) {
+                checkouts.push(thread.cwd);
+            }
+        }
+        Err(_) => return Err("External team workspace could not be verified".to_owned()),
+    }
+    if checkouts.is_empty() {
+        return Err("External team workspace could not be verified".to_owned());
+    }
+    Ok(Some(checkouts))
+}
+
+fn external_team_tool_gate_recheck_after_probe(
+    core: &Core,
+    thread_id: &str,
+    tool: &str,
+    checkouts: &[String],
+) -> std::result::Result<(), String> {
+    let mut store = core.state.store.lock();
+    verify_external_turn_authorized(core, &mut store, thread_id, tool, true)?;
+    match store.thread(thread_id) {
+        Ok(thread)
+            if !thread.cwd.is_empty()
+                && !checkouts.iter().any(|existing| existing == &thread.cwd) =>
+        {
+            Err("External team workspace changed during write validation".to_owned())
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err("External team workspace could not be verified".to_owned()),
+    }
+}
+
+/// Async external-team tool & write admission choke point used by the
+/// coordinator and `LocalExecutor::execute_checked`: verifies checkout Git
+/// config (and kernel `no-exec` availability under W2) fails closed on risky
+/// repos, drains in-flight unsandboxed background Git inspections, and
+/// crash-atomically records the checkout in `sandboxed-checkouts.json`.
+pub(crate) async fn external_team_tool_gate_for_session_async(
+    core: &Core,
+    thread_id: &str,
+    tool: &str,
+    session_external: bool,
+    session_cwd: Option<&Path>,
+) -> Option<String> {
+    let checkouts =
+        match external_team_tool_gate_begin(core, thread_id, tool, session_external, session_cwd) {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(reason) => return Some(reason),
+        };
+    for checkout in &checkouts {
+        let checkout_path = Path::new(checkout);
+        if let Some(refusal) =
+            crate::git::checkout_risky_git_config_reason(checkout_path, true).await
+        {
+            return Some(refusal);
+        }
+    }
+    #[cfg(test)]
+    if let Some(f) = AFTER_EXTERNAL_WRITE_PROBE.lock().remove(thread_id) {
+        f();
+    }
+    if let Err(reason) =
+        external_team_tool_gate_recheck_after_probe(core, thread_id, tool, &checkouts)
+    {
+        return Some(reason);
+    }
+    let root = core.state.root.clone();
+    let checkouts_check = checkouts.clone();
+    let already_sandboxed = tokio::task::spawn_blocking(move || {
+        crate::team_sharing::checkouts_already_sandboxed(&root, &checkouts_check)
+    })
+    .await
+    .unwrap_or(false);
+    if !already_sandboxed {
+        let drain_guard = match crate::team_sharing::fence_unsandboxed_git_and_drain_async(
+            &core.state.root,
+            &checkouts,
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::warn!(
+                    thread = %thread_id,
+                    tool,
+                    error = %format!("{error:#}"),
+                    "draining in-flight background Git inspections failed before external write"
+                );
+                return Some(
+                    "Could not synchronize in-flight background Git inspections before external write"
+                        .to_owned(),
+                );
+            }
+        };
+        let root = core.state.root.clone();
+        let checkouts_bg = checkouts.clone();
+        let persist_res = tokio::task::spawn_blocking(move || {
+            crate::team_sharing::record_sandboxed_checkouts_atomic(&root, &checkouts_bg)
+        })
+        .await;
+        drop(drain_guard);
+        match persist_res {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    thread = %thread_id,
+                    tool,
+                    error = %format!("{error:#}"),
+                    "persisting sandboxed-checkouts.json failed before external write"
+                );
+                return Some(
+                    "Could not persist checkout sandbox record before external write".to_owned(),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(thread = %thread_id, tool, error = %error, "sandboxed-checkouts task panicked");
+                return Some(
+                    "Could not persist checkout sandbox record before external write".to_owned(),
+                );
+            }
+        }
+    }
+    external_team_tool_gate_recheck_after_probe(core, thread_id, tool, &checkouts).err()
+}
+
+/// Synchronous external-team tool gate (read-only tools only; mutating external
+/// writes must go through [`external_team_tool_gate_for_session_async`]).
 pub(crate) fn external_team_tool_gate_for_session(
     core: &Core,
     thread_id: &str,
     tool: &str,
     session_external: bool,
+    session_cwd: Option<&Path>,
 ) -> Option<String> {
-    let team_cfg = core.state.config.lock().team_sharing;
-    let mut store = core.state.store.lock();
-    let active_external = match store.is_running_external_team_turn(thread_id) {
-        Ok(active) => active,
-        Err(error) => {
-            tracing::warn!(
-                thread = %thread_id,
-                tool,
-                error = %format!("{error:#}"),
-                "external team turn check failed before tool execution"
-            );
-            return Some("External team authorization could not be verified".to_owned());
-        }
-    };
-    if (session_external || active_external)
-        && let Err(reason) = crate::team_sharing::check_external_team_tool_allowed(tool)
-    {
-        return Some(reason);
-    }
-    if session_external && !active_external {
-        return Some("External team authorization was revoked".to_owned());
-    }
-    match crate::team_sharing::authorize_external_team_turn(
-        &core.state.root,
-        &team_cfg,
-        &mut store,
-        thread_id,
-        None,
-    ) {
-        Ok(true) => None,
-        Ok(false) => Some("External team authorization was revoked".to_owned()),
-        Err(error) => {
-            tracing::warn!(
-                thread = %thread_id,
-                tool,
-                error = %format!("{error:#}"),
-                "external team authorization check failed before tool execution"
-            );
-            Some("External team authorization could not be verified".to_owned())
-        }
+    match external_team_tool_gate_begin(core, thread_id, tool, session_external, session_cwd) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some("External writes require async write validation".to_owned()),
+        Err(reason) => Some(reason),
     }
 }
 
@@ -4833,6 +5026,14 @@ fn mark_read(core: &Core, thread_id: &str, id: &str) -> Result<()> {
     for stored in unread {
         let mut item: Item = serde_json::from_value(stored).context("decoding a message")?;
         item.read_at = Some(now.clone());
+        // A refusal never delivers the input. Only name the message that
+        // triggered this delivery, not earlier messages it also carried.
+        if item.id == id
+            && !item.text.trim().is_empty()
+            && core.state.store.lock().thread(thread_id)?.untitled
+        {
+            crate::title::spawn(core.clone(), thread_id.to_owned(), item.text.clone());
+        }
         try_emit(
             core,
             thread_id,

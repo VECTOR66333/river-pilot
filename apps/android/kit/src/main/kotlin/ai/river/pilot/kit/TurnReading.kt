@@ -87,7 +87,7 @@ object TurnReading {
     }
 
     /** The clock changes each second. Parse the run's calls and times only when its items change. */
-    class WorkActivity(items: List<Item>) {
+    class WorkActivity(val items: List<Item>) {
         private val start = items.mapNotNull { millis(it.at) }.minOrNull()
         private val end = items.mapNotNull { millis(it.doneAt ?: it.at) }.maxOrNull()
         val duration: String? = if (start == null || end == null) null else formatDuration((end - start).coerceAtLeast(1000))
@@ -98,6 +98,7 @@ object TurnReading {
                     if (kind == ToolKind.Other) name else kind.activity
                 }
             } ?: "Thinking"
+        val eventCount: Int
         private val outcomes: List<String>
 
         init {
@@ -107,7 +108,9 @@ object TurnReading {
             var searches = 0
             var otherTools = 0
             var folded = 0
+            var events = 0
             for (item in items) {
+                events += item.work?.events ?: 1
                 if (item.work != null) {
                     folded += item.work.events
                     continue
@@ -127,6 +130,7 @@ object TurnReading {
                     else -> otherTools++
                 }
             }
+            eventCount = events
             outcomes = buildList {
                 fun part(count: Int, verb: String, noun: String, plural: String = noun + "s") {
                     if (count > 0) add("$verb $count " + if (count == 1) noun else plural)
@@ -137,15 +141,17 @@ object TurnReading {
                 part(searches, "ran", "search", "searches")
                 part(otherTools, "used", "tool")
                 // The compact host row carries an event count, without the kinds of those steps.
-                val steps = if (isEmpty()) items.sumOf { it.work?.events ?: 1 } else folded
+                val steps = if (isEmpty()) eventCount else folded
                 if (steps > 0) add(if (steps == 1) "1 step" else "$steps steps")
             }
         }
 
+        fun elapsed(nowMillis: Long): String? =
+            start?.let { formatDuration(maxOf(end ?: nowMillis, nowMillis) - it) }?.takeIf { it.isNotEmpty() }
+
         fun label(running: Boolean, nowMillis: Long): String {
             val lead = if (running) {
-                val last = maxOf(end ?: nowMillis, nowMillis)
-                start?.let { formatDuration(last - it) }?.takeIf { it.isNotEmpty() }?.let { "$it so far" }
+                elapsed(nowMillis)?.let { "$it so far" }
             } else {
                 duration?.let { "Worked for $it" } ?: "Worked"
             }

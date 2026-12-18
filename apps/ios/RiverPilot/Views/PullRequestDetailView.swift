@@ -37,6 +37,9 @@ struct PullRequestDetailSheet: View {
             }
             .background(Theme.Palette.page)
             .navigationTitle("Pull request")
+            .onChange(of: merge) { _, now in
+                if case .done(let reply) = now, reply.outcome == .merged { RatingPrompt.succeeded(host: hosted.hostId) }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

@@ -2,7 +2,6 @@
 <resources>
     <string name="conversation_earlier_work_only">Only background work that far back; it joined the Working row below. Load earlier to go on.</string>
     <string name="conversation_resume_hint">Send a message to pick up where it left off.</string>
-    <string name="conversation_pr_browser_failed">No browser could open this pull request.</string>
     <string name="conversation_turn_stopped">This thread stopped before it finished</string>
     <string name="conversation_sync_failed">Couldn’t refresh messages. Try again.</string>
     <string name="conversation_waiting_host">Waiting for this thread\'s host…</string>
@@ -51,6 +50,11 @@
     <string name="dictation_silent">No speech detected. Try again or type your message.</string>
     <string name="dictation_failed">Couldn’t transcribe on this device. Try again or type your message.</string>
     <string name="conversation_send_now">Send now</string>
+    <string name="conversation_send_options">Send options</string>
+    <string name="conversation_send_after_turn">Send after current turn</string>
+    <string name="conversation_steer_now">Steer now</string>
+    <string name="conversation_hold_to_queue">Steer or hold Send to queue…</string>
+    <string name="conversation_queueing_after_turn">Queuing after this turn…</string>
     <string name="conversation_restore">Restore</string>
     <string name="conversation_title">Thread</string>
     <string name="conversation_delete">Delete</string>

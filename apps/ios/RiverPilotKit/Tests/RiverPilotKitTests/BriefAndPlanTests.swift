@@ -184,23 +184,23 @@ struct SampleDocsTests {
     @Test func theSampleBuildsAPlanOnceForItsNewestRevision() throws {
         var host = SampleHost(now: Date())
         let listed = try #require(try host.answer("plans", [:]).result["plans"]?.arrayValue)
-        let plan = try #require(listed.first { $0["id"] == "plan-warmup" })
+        let plan = try #require(listed.first { $0["id"] == "plan-music" })
         #expect(plan["todos"] == nil && plan["tasks"]?["total"] == 3, "a list holds counts, not steps")
-        #expect(try host.answer("plan", ["id": "plan-warmup"]).result["builtRevision"] == nil)
+        #expect(try host.answer("plan", ["id": "plan-music"]).result["builtRevision"] == nil)
 
-        #expect(throws: SampleHost.Refusal.self) { try host.answer("build_plan", ["id": "plan-warmup", "revision": 9]) }
-        #expect(throws: SampleHost.Refusal.self) { try host.answer("build_plan", ["id": "plan-warmup"]) }
+        #expect(throws: SampleHost.Refusal.self) { try host.answer("build_plan", ["id": "plan-music", "revision": 9]) }
+        #expect(throws: SampleHost.Refusal.self) { try host.answer("build_plan", ["id": "plan-music"]) }
         #expect(throws: SampleHost.Refusal.self) { try host.answer("build_plan", ["id": "nope", "revision": 1]) }
         #expect(throws: SampleHost.Refusal.self) {
-            try host.answer("build_plan", ["id": "plan-warmup", "revision": 1, "threadId": .string(SampleContent.notes)])
+            try host.answer("build_plan", ["id": "plan-music", "revision": 1, "threadId": .string(SampleContent.artwork)])
         }
 
-        let reply = try host.answer("build_plan", PlanBuild.arguments(id: "plan-warmup", revision: 1, threadId: SampleContent.warmup))
-        #expect(reply.result["threadId"] == .string(SampleContent.warmup))
+        let reply = try host.answer("build_plan", PlanBuild.arguments(id: "plan-music", revision: 1, threadId: SampleContent.music))
+        #expect(reply.result["threadId"] == .string(SampleContent.music))
         #expect(reply.result["builtRevision"] == 1)
         #expect(reply.events.contains { $0.kind == "status" && $0.status == .running })
-        #expect(reply.later?.thread == SampleContent.warmup)
-        let built = try host.answer("plan", ["id": "plan-warmup"]).result
+        #expect(reply.later?.thread == SampleContent.music)
+        let built = try host.answer("plan", ["id": "plan-music"]).result
         #expect(built["builtRevision"] == 1)
         #expect(built["buildRequest"] == reply.result["buildRequest"])
         #expect(
@@ -213,25 +213,25 @@ struct SampleDocsTests {
         var host = SampleHost(now: Date())
         let listed = try #require(try host.answer("read_brief", [:]).result["briefs"]?.arrayValue)
         #expect(listed.count == 3)
-        let brief = try host.answer("read_brief", ["id": .string(SampleContent.restartBrief)]).result
+        let brief = try host.answer("read_brief", ["id": .string(SampleContent.hitsBrief)]).result
         let html = try #require(brief["html"]?.stringValue)
         #expect(html.contains("data-rp-questions"))
         #expect(brief["text"]?.stringValue?.isEmpty == false, "the same brief reads as Markdown")
-        #expect(brief["threadId"] == .string(SampleContent.restart))
+        #expect(brief["threadId"] == .string(SampleContent.captain))
 
         let snapshot = try host.answer("snapshot", [:]).result.decode(Snapshot.self)
         let decisions = BriefSandbox.decisions(thread: brief["threadId"]?.stringValue, in: snapshot.items)
-        #expect(decisions.map(\.id) == [SampleContent.restartQuestion])
+        #expect(decisions.map(\.id) == [SampleContent.hitsQuestion])
         let question = try #require(decisions.first?.request?.questions?.first)
         #expect(html.contains(question.question), "the page's own section is the question the thread asked")
 
         // Answering from the brief is the thread's own answer.
         let answered = try host.answer(
             "answer_question",
-            ["threadId": .string(SampleContent.restart), "id": .string(SampleContent.restartQuestion),
-             "answers": try JSONValue(encoding: [question.id: Answer(selected: ["Step 48,000"])])])
-        #expect(answered.later?.text.contains("Step 48,000") == true)
+            ["threadId": .string(SampleContent.captain), "id": .string(SampleContent.hitsQuestion),
+             "answers": try JSONValue(encoding: [question.id: Answer(selected: ["Three hits"])])])
+        #expect(answered.later?.text.contains("Three hits") == true)
         let after = try host.answer("snapshot", [:]).result.decode(Snapshot.self)
-        #expect(BriefSandbox.decisions(thread: SampleContent.restart, in: after.items).isEmpty)
+        #expect(BriefSandbox.decisions(thread: SampleContent.captain, in: after.items).isEmpty)
     }
 }

@@ -75,6 +75,23 @@ internal fun ModelSheet(
     thread: RiverPilotThread,
     onDismiss: () -> Unit,
 ) {
+    ModelPicker(model, key.host, thread, null, onDismiss) { picked ->
+        model.store.act(key.host, Action.SetModel(key.thread, picked.model, picked.effort, picked.contextWindow))
+    }
+}
+
+/** Applying to a new draft is local; an existing thread must wait for its computer. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ModelPicker(
+    model: AppModel,
+    host: String,
+    thread: RiverPilotThread?,
+    initial: ModelSettings?,
+    onDismiss: () -> Unit,
+    apply: suspend (ModelSettings) -> Boolean,
+) {
+    val key = host to thread?.id
     val store = model.store
     val scope = rememberCoroutineScope()
     var catalog by remember(key) { mutableStateOf<Catalog>(Catalog.Loading) }
@@ -87,7 +104,7 @@ internal fun ModelSheet(
         catalog = Catalog.Loading
         catalog =
             try {
-                Catalog.Loaded(store.models(key.host))
+                Catalog.Loaded(store.models(host))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -128,7 +145,9 @@ internal fun ModelSheet(
                     }
                     is Catalog.Loaded -> {
                         val list = shown.list
-                        val current = remember(list, thread) { list.settings(thread) }
+                        val current = remember(list, thread, initial) {
+                            thread?.let(list::settings) ?: initial ?: ModelSettings(list.defaultModel, list.defaultEffort, null)
+                        }
                         val picked = chosen ?: current
                         val option = list.option(picked.model)
                         RiverPilotTextField(query, { query = it }, "Search models", Modifier.fillMaxWidth().testTag("model-search"))
@@ -192,14 +211,14 @@ internal fun ModelSheet(
                         }
                         if (refused) Text("The computer did not make the change. Try again.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         Button(
-                            enabled = picked != current && !applying,
+                            enabled = picked.model.isNotBlank() && (thread == null || picked != current) && !applying,
                             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).testTag("model-apply"),
                             onClick = {
                                 applying = true
                                 refused = false
                                 scope.launch {
                                     try {
-                                        if (store.act(key.host, Action.SetModel(key.thread, picked.model, picked.effort, picked.contextWindow))) onDismiss() else refused = true
+                                        if (apply(picked)) onDismiss() else refused = true
                                     } finally {
                                         applying = false
                                     }

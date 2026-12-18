@@ -651,6 +651,13 @@ pub const DEFINITIONS: &[Definition] = &[
         schema: schema::<crate::artifact_shares::ShareArtifactArgs>,
     },
     Definition {
+        name: TEAM_SHARE,
+        operation: TEAM_SHARE,
+        description: "Share a thread or warp with teammates, update or pause writes on a share, revoke a share, or list local and teammate shares (reporting unreachable directories). Creating a share, adding recipients, or widening to org (Company) or write requires explicit human approval; narrowing, pausing writes, or revoking needs no prompt; target threads acting for the user are hard-capped to read-only externally.",
+        class: Class::Record,
+        schema: schema::<crate::team_sharing::TeamShareArgs>,
+    },
+    Definition {
         name: "ui",
         operation: "ui",
         description: "Drive the River Pilot UI for this thread: open a document in the workspace pane, change mode, placement, hold, or title. Retiring yourself schedules retirement after your final reply; finish delegated work first. A delegated child also waits for parent acceptance. New requests, Stop, or a failed turn cancel pending retirement. Input is one action object.",
@@ -661,6 +668,9 @@ pub const DEFINITIONS: &[Definition] = &[
 
 /// Built-in agent tool for publishing, listing, and revoking artifact shares (`crate::artifact_shares`).
 pub const SHARE_ARTIFACT: &str = "share_artifact";
+
+/// Built-in agent tool for sharing threads and warps with teammates (`crate::team_sharing`).
+pub const TEAM_SHARE: &str = "team_share";
 
 /// Offered to threads on a host with Xcode (macOS) or the Android SDK (`simulator::tool::available`).
 pub const SIMULATOR: &str = "simulator";

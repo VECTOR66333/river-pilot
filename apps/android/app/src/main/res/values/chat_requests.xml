@@ -1,0 +1,8 @@
+<resources>
+    <string name="request_minimize">Minimize request</string>
+    <string name="request_reopen">Reopen request</string>
+    <string name="request_count">%1$d of %2$d</string>
+    <string name="request_previous">Previous request</string>
+    <string name="request_next">Next request</string>
+    <string name="request_approval_preview">Approve: %1$s</string>
+</resources>

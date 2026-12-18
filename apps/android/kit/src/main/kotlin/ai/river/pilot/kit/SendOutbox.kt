@@ -95,8 +95,17 @@ internal class SendOutbox(
             (snapshot.retiredTitles?.containsKey(key.thread) == true || snapshot.threads.any { it.id == key.thread })
     }
 
-    /** A send to keep until the host confirms it. It waits for the turn: `ThreadStore.joinsNow` says why. */
-    fun command(item: Item) = PendingSend(item = item, commandId = UUID.randomUUID().toString(), queuedAt = now())
+    /** Only a live call can steer explicitly. An after-turn request is never a legacy send. */
+    fun command(item: Item, delivery: Delivery = Delivery.Queue) = PendingSend(
+        item = item, commandId = UUID.randomUUID().toString(), queuedAt = now(), delivery = delivery.deferred,
+    )
+
+    fun retry(send: PendingSend): PendingSend =
+        // A local failure can follow a lost reply. Only a confirmed refusal rules out success.
+        if (send.delivery == Delivery.QueueAfterTurn && send.commandId != null &&
+            !send.commandRefused && now() - send.queuedAt < LIFETIME) {
+            send.copy(error = null)
+        } else command(send.item, send.delivery)
 
     /** Save after every durable mutation, including an echo, deletion or expiry while offline. */
     fun changed(key: ThreadKey, command: String? = null, receipt: (Boolean) -> Unit = {}): Job = scope.launch {
@@ -124,12 +133,13 @@ internal class SendOutbox(
     }
 
     /** Only an explicit retry may use a live older host after a downgrade. Keep the send on disk until it replies. */
-    fun retryOnLegacyHost(key: ThreadKey, send: PendingSend): Job? {
-        if (running[key] != null) return null
+    fun retryOnLegacyHost(key: ThreadKey, send: PendingSend, connection: RelayUpdate.State): Job? {
+        if (running[key] != null || send.delivery == Delivery.QueueAfterTurn ||
+            pending.value[key]?.firstOrNull { it.commandId != null } != send) return null
         val worker = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 set(key, pending.value[key].orEmpty().map { if (it.id == send.id) it.copy(error = null) else it })
-                relay.call(key.host, "act", buildJsonObject { put("action", send.action(key.thread).json) })
+                relay.callOn(key.host, "act", buildJsonObject { put("action", send.action(key.thread).json) }, on = connection)
                 set(key, pending.value[key].orEmpty().filterNot { it.id == send.id })
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -201,6 +211,14 @@ internal class SendOutbox(
         while (ready(key.host)) {
             val send = pending.value[key]?.firstOrNull { it.commandId != null } ?: return
             if (send.error != null || expired(send)) return
+            // Saving can suspend across a reconnect. Check the *current* snapshot after the write.
+            if (!save(key)) return
+            val connection = relay.openFor(key.host)
+            if (!ready(key.host) || pending.value[key]?.firstOrNull { it.commandId != null } != send) continue
+            if (send.delivery == Delivery.QueueAfterTurn && host(key.host)?.snapshot?.capabilities?.queueAfterTurn != true) {
+                fail(key, send, "Update River Pilot on this computer to queue after the current turn")
+                return
+            }
             if (!accepts(key)) {
                 // A thread row can disappear between an import's reset and replacement events.
                 if (host(key.host)?.snapshot?.capabilities?.commands != true) {
@@ -208,16 +226,13 @@ internal class SendOutbox(
                 }
                 return
             }
-            // The send that became the head during another send must be durable before any call.
-            if (!save(key)) return
-            if (!ready(key.host) || pending.value[key]?.firstOrNull { it.commandId != null } != send) continue
             val generation = host(key.host)?.syncGeneration ?: return
             val args = buildJsonObject {
                 putJsonObject("command") { put("id", send.commandId); put("at", send.queuedAt) }
                 put("action", send.action(key.thread).json)
             }
             try {
-                relay.call(key.host, "command", args)
+                relay.callOn(key.host, "command", args, on = connection)
                 set(key, pending.value[key].orEmpty().filterNot { it.commandId == send.commandId })
                 refusal = null
                 backoff = RETRY
@@ -227,7 +242,7 @@ internal class SendOutbox(
                 if (failure is RelayError.HostError && !failure.hostMessage.startsWith("command still in progress:")) {
                     // The relay also sends a host-error frame just before announcing a disconnect.
                     if (refusal == (send.commandId to generation) && ready(key.host) && host(key.host)?.syncGeneration == generation) {
-                        fail(key, send, "The computer could not send this message")
+                        fail(key, send, "The computer could not send this message", commandRefused = true)
                         diagnostic(failure.message.orEmpty())
                         return
                     }
@@ -241,8 +256,10 @@ internal class SendOutbox(
         }
     }
 
-    private fun fail(key: ThreadKey, send: PendingSend, message: String) {
-        set(key, pending.value[key].orEmpty().map { if (it.commandId == send.commandId) it.copy(error = message) else it })
+    private fun fail(key: ThreadKey, send: PendingSend, message: String, commandRefused: Boolean = false) {
+        set(key, pending.value[key].orEmpty().map {
+            if (it.commandId == send.commandId) it.copy(error = message, commandRefused = commandRefused) else it
+        })
     }
 
     private companion object {

@@ -310,10 +310,9 @@ class IrohTest {
             assertEquals(0, session.pings)
             val call = async { runCatching { relay.call("h1", "snapshot") } }
             runCurrent()
-            assertEquals(
-                "snapshot",
-                RiverPilotJson.parseToJsonElement(session.sent.single()).jsonObjectValue("call"),
-            )
+            val calls = session.sent.map { RiverPilotJson.parseToJsonElement(it) }
+            assertEquals(listOf("away_hosts", "snapshot"), calls.map { it.jsonObjectValue("call") })
+            assertEquals("h1", calls.first().jsonObjectValue("host"))
             call.cancel()
         }
     }

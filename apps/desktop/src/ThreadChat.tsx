@@ -242,7 +242,7 @@ import { useTranscript } from './useTranscript';
 import { useWaitOwner } from './afterConfirmed';
 import { NotCreated, confirmedLatest } from './provisional';
 import { useTurns } from './useTurns';
-import { mergeItems, type TranscriptCache } from './transcripts';
+import { isCopyingFork, mergeItems, type TranscriptCache } from './transcripts';
 import { MessageAttachments } from './MessageAttachments';
 import { PlanTasks } from './PlanTasks';
 import {
@@ -382,7 +382,8 @@ export function ThreadChat({
   const createFailed = thread.provisional?.failed;
   /** The thread a send was refused for, as its host never created it: said in the composer, never silently. */
   const [notSent, setNotSent] = useState<string>();
-  const history = useTranscript(transcripts, thread.id, controlItems);
+  const copyingFork = isCopyingFork(thread);
+  const history = useTranscript(transcripts, thread.id, controlItems, copyingFork);
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   // A message in the transcript is one the host has taken: it records the
   // message's item as it takes the message off its queue. So the transcript's
@@ -435,7 +436,7 @@ export function ThreadChat({
   const opensAtLatest =
     !requestedReveal && !jump && !revealLatest && !savedAnchor && !thread.scroll;
   const previewing = (!history.loaded || restoring) && opensAtLatest;
-  const turns = useTurns(thread.id, previewing && !provisional);
+  const turns = useTurns(thread.id, previewing && !provisional && !copyingFork);
   const turnsShown = previewing && !!turns?.length;
   const heldItems = useMemo(
     () => (turnsShown ? mergeItems(items, controlItems) : items),

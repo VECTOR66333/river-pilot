@@ -519,6 +519,9 @@ class MultiRelayTest {
                 relay.call("host-a", "ping").jsonObject["from"]?.jsonPrimitive?.content,
             )
 
+            val direct = checkNotNull(relay.openFor("host-a"))
+            val other = checkNotNull(relay.openFor("host-b"))
+            val aggregate = relay.openUpdate
             // Drop A's direct connection: A stays advertised through B's proxy, so MultiRelay must
             // emit a boundary without host-a (keeping host-b intact) followed by host-a re-added on
             // B.
@@ -534,6 +537,12 @@ class MultiRelayTest {
             }
             assertEquals(listOf("host-b"), hostSnapshots[0])
             assertEquals(setOf("host-a", "host-b"), hostSnapshots[1].toSet())
+            assertTrue(aggregate === relay.openUpdate)
+            assertTrue(other === relay.openFor("host-b"))
+            assertTrue(direct !== relay.openFor("host-a"))
+            assertFailsWith<RelayError.NotConnected> {
+                relay.callOn("host-a", "command", on = direct)
+            }
             assertEquals(
                 "proxy-B",
                 relay.call("host-a", "ping").jsonObject["from"]?.jsonPrimitive?.content,

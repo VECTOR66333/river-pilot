@@ -48,6 +48,17 @@ class FixtureTest {
     }
 
     @Test
+    fun newActionsRequireExplicitSupportFromTheComputer() {
+        val current = assertNotNull(Fixtures.snapshot().capabilities)
+        val legacy = buildJsonObject { put("commands", true) }.decode<Capabilities>()
+        assertEquals(true, legacy.commands)
+        for (flag in listOf(Capabilities::awayHosts, Capabilities::queueAfterTurn, Capabilities::mergePr, Capabilities::buildPlan)) {
+            assertEquals(true, flag(current))
+            assertNull(flag(legacy))
+        }
+    }
+
+    @Test
     fun transcriptPageKeepsSeqOrderAndToolCalls() {
         val page = Fixtures.transcriptPage()
         assertEquals(Fixtures.SHIP, page.threadId)

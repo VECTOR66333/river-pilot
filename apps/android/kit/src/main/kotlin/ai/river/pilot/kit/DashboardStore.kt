@@ -1,6 +1,11 @@
 package ai.river.pilot.kit
 
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,9 +45,20 @@ class DashboardStore {
     private val snapshotsFlow = MutableStateFlow<Map<String, MobileDashboard>>(emptyMap())
     private val errorsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
     private val loading = HashSet<String>()
+    private val generations = MutableStateFlow<Map<String, Int>>(emptyMap())
+    private val attempts = MutableStateFlow<Map<String, MergeAttempt>>(emptyMap())
+    val currentGenerations: StateFlow<Map<String, Int>> = generations
+    val merges: StateFlow<Map<String, MergeAttempt>> = attempts
 
     val snapshots: StateFlow<Map<String, MobileDashboard>> = snapshotsFlow
     val errors: StateFlow<Map<String, String>> = errorsFlow
+
+    fun forget(hostId: String) {
+        generations.value = generations.value - hostId
+        snapshotsFlow.value = snapshotsFlow.value - hostId
+        errorsFlow.value = errorsFlow.value - hostId
+        attempts.value = attempts.value.filterValues { it.row.hostId != hostId && it.row.threadKey.host != hostId }
+    }
 
     fun snapshot(
         host: HostState,
@@ -66,6 +82,81 @@ class DashboardStore {
         val settled = newestSettled(snapshotsFlow.value.values.flatMap { it.settled.orEmpty() })
         return byUrl.values.filterNot { settled[it.pr.url]?.settles(it.pr) == true }.sortedBy { it.pr.url }
     }
+
+    /** Never substitute the dashboard's host for a missing owner or retarget a confirmation. */
+    fun target(row: HostedPR, store: ThreadStore): PullRequestTarget? {
+        val pr = row.pr
+        if (!githubPullRequest(pr.url, pr.number)) return null
+        val source = store.host(row.hostId) ?: return null
+        if (!source.hasCurrentSnapshot || source.snapshot?.capabilities?.dashboard != true ||
+            generations.value[source.id] != source.syncGeneration ||
+            (store.hostConnections.value[source.id] ?: store.connection.value) != ConnectionState.Open) return null
+        val generation = store.host(row.threadKey.host)?.syncGeneration ?: return null
+        val owner = store.currentOwner(row.threadKey, generation) ?: return null
+        if (owner.snapshot?.capabilities?.mergePr != true || row !in pullRequests(store)) return null
+        return PullRequestTarget(row, source.syncGeneration, generation)
+    }
+
+    suspend fun checkLog(target: PullRequestTarget, check: PullRequestCheck, store: ThreadStore): CheckLog? {
+        val row = target.row
+        val name = check.name?.takeIf { it.isNotBlank() } ?: return null
+        if (check.result != PullRequestCheck.Result.Failed || row.pr.checkDetails?.singleOrNull { it.name == name } != check ||
+            target != target(row, store)) return null
+        val args = buildJsonObject {
+            put("threadId", row.threadKey.thread)
+            put("url", row.pr.url)
+            put("check", name)
+        }
+        val reply = store.callOwner(row.threadKey, target.ownerGeneration, "pr_check_log", args)
+        val log = withContext(Dispatchers.Default) { CheckLog.decode(reply, name) }
+        return log.takeIf { target == target(row, store) }
+    }
+
+    suspend fun merge(confirmed: PullRequestTarget, method: MergeMethod, store: ThreadStore) {
+        val row = confirmed.row
+        val url = row.pr.url
+        val prior = attempts.value[url]
+        if (prior?.pending == true || prior?.outcome != null || row.pr.mergeObstacle != null || confirmed != target(row, store)) return
+        val pending = MergeAttempt(row, pending = true)
+        attempts.value = attempts.value + (url to pending)
+        var outcome: MergeOutcome? = null
+        try {
+            val args = buildJsonObject {
+                put("threadId", row.threadKey.thread)
+                put("url", url)
+                put("method", method.wire)
+            }
+            outcome = MergeOutcome.decode(store.callOwner(row.threadKey, confirmed.ownerGeneration, "merge_pr", args), url)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A lost reply is not evidence of a merge. Refresh, but never resend.
+        } finally {
+            if (attempts.value[url] === pending) {
+                val owner = snapshots.value[row.threadKey.host]?.prs?.firstOrNull { it.url == url }
+                val completed = MergeAttempt(row, pending = false, outcome, ownerObservation = owner?.observation())
+                attempts.value = attempts.value + (url to completed)
+            }
+        }
+        if (outcome != null) snapshotsFlow.value = snapshotsFlow.value.mapValues { it.value.withMergeResults() }
+        refresh(store)
+    }
+
+    /** A slow dashboard answer must not undo a confirmed outcome, including on another host. */
+    private fun MobileDashboard.withMergeResults(): MobileDashboard {
+        if (attempts.value.isEmpty()) return this
+        val updated = prs.mapNotNull { pr ->
+            when (attempts.value[pr.url]?.outcome) {
+                MergeOutcome.Merged -> null
+                MergeOutcome.Queued -> pr.copy(mergeQueue = "queued")
+                MergeOutcome.Armed -> pr.copy(autoMerge = true)
+                null -> pr
+            }
+        }
+        return copy(prs = updated, totalPRs = (totalPRs - (prs.size - updated.size)).coerceAtLeast(0))
+    }
+
+    private fun DashboardPR.observation(): Instant? = lastCheckedAt?.let { runCatching { Instant.parse(it) }.getOrNull() }
 
     private fun newestSettled(observations: List<SettledPR>): Map<String, SettledPR> {
         val newest = HashMap<String, SettledPR>()
@@ -131,6 +222,7 @@ class DashboardStore {
     ) {
         if (!loading.add(host.id)) return
         try {
+            val atRequest = attempts.value
             val result = store.dashboard(host.id, open)
             val current = store.host(host.id)
             if (current == null || current.syncGeneration != host.syncGeneration) return
@@ -140,11 +232,33 @@ class DashboardStore {
                 val listed = openUrls + result.prs.map { it.url }
                 settled = settled.filter { it.url in listed }
             }
-            snapshotsFlow.value = snapshotsFlow.value + (host.id to result.copy(settled = settled).visible(store, current.id))
+            // A newer observation can supersede queued/armed (for example, queue ejection).
+            for (pr in result.prs) {
+                val previous = attempts.value[pr.url] ?: continue
+                if (host.id != previous.row.threadKey.host) continue
+                val checkedAt = pr.observation() ?: continue
+                if (previous.ownerObservation != null && checkedAt <= previous.ownerObservation) continue
+                val superseded = when (previous.outcome) {
+                    MergeOutcome.Merged, null -> continue
+                    MergeOutcome.Queued -> pr.mergeQueue != "queued"
+                    MergeOutcome.Armed -> !pr.autoMerge
+                }
+                // merge_pr records the owner's PR before returning. Only an owner read
+                // started afterwards can supersede it. An in-flight read still advances
+                // the owner's watermark so a later cached copy cannot undo confirmation.
+                attempts.value = if (atRequest[pr.url] === previous && superseded) {
+                    attempts.value - pr.url
+                } else {
+                    attempts.value + (pr.url to previous.copy(ownerObservation = checkedAt))
+                }
+            }
+            snapshotsFlow.value = snapshotsFlow.value + (host.id to result.copy(settled = settled).visible(store, current.id).withMergeResults())
+            generations.value = generations.value + (host.id to host.syncGeneration)
             errorsFlow.value = errorsFlow.value - host.id
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            generations.value = generations.value - host.id
             errorsFlow.value = errorsFlow.value + (host.id to (failure.message ?: failure.toString()))
         } finally {
             loading.remove(host.id)

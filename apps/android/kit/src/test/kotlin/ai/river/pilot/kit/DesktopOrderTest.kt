@@ -27,15 +27,11 @@ class DesktopOrderTest {
             ThreadTriage.fleet(listOf(mac), includeBacklog = true).map { it.thread.id },
         )
         val group = sections(Placement.Active).last().rows
-        fun visible(needs: Boolean) = ThreadTriage.fold(group, false, Instant.EPOCH, needs).members
-        assertEquals(listOf(0, 1, 2, 1), visible(true).take(4).map { it.depth })
+        val visible = ThreadTriage.fold(group, false, Instant.EPOCH).members
+        assertEquals(listOf(0, 1, 2, 1), visible.take(4).map { it.depth })
         assertEquals(
             fixture.getValue("folded").decode<List<String>>(),
-            visible(false).map { it.row.thread.id },
-        )
-        assertEquals(
-            fixture.getValue("needs").decode<List<String>>(),
-            visible(true).map { it.row.thread.id },
+            visible.map { it.row.thread.id },
         )
     }
 

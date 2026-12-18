@@ -8,8 +8,9 @@
 
     <string name="message_answer_skipped">Skipped</string>
     <string name="message_answer_unavailable">Answer details unavailable</string>
-    <string name="message_answered">↳ Answered</string>
-    <string name="message_answered_at">↳ Answered · %1$s</string>
+    <string name="message_answer_heading">↳ Answer</string>
+    <string name="message_answered">Answered</string>
+    <string name="message_answered_at">Answered · %1$s</string>
     <string name="message_code_copy">Copy</string>
     <string name="message_code_copied">Copied</string>
     <string name="message_compacted">Context compacted</string>
