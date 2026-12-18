@@ -4,6 +4,31 @@ import Testing
 @testable import RiverPilotKit
 
 struct ReducerTests {
+    /// A `notification` event, as a host sends it, leaves the agent's message and the priority
+    /// it asked for with the thread; an item that is no such message leaves nothing.
+    @Test func aNotificationEventLeavesTheAgentsMessageWithItsThread() throws {
+        func event(_ json: String) throws -> RuntimeEvent { try JSONDecoder().decode(RuntimeEvent.self, from: Data(json.utf8)) }
+        let item = #"{"id":"n1","threadId":"t","kind":"assistant","text":"  The build is green.\n","state":"complete","notification":true,"display":"reply"}"#
+        var snapshot = Snapshot(threads: [RiverPilotThread(id: "t", title: "Build")])
+        snapshot = SnapshotReducer.apply(snapshot, metadataEvent: try event(#"{"kind":"item","threadId":"t","item":\#(item)}"#))
+        #expect(snapshot.notices == nil, "a reply is not a message to the user")
+        snapshot = SnapshotReducer.apply(
+            snapshot, metadataEvent: try event(#"{"kind":"notification","threadId":"t","inputId":"i","priority":"fyi","item":\#(item)}"#))
+        #expect(snapshot.notices?["t"] == ThreadNotice(item: "n1", text: "The build is green.", priority: "fyi"))
+        #expect(snapshot.notices?["t"]?.alerts == false)
+        #expect(snapshot.items.isEmpty, "the message itself stays out of the snapshot")
+
+        let long = ThreadNotice(item: "n2", text: String(repeating: "x", count: ThreadNotice.textLimit + 9))
+        #expect(long.text.count == ThreadNotice.textLimit)
+        #expect(long.alerts, "a host that names no priority asks for an alert")
+        #expect(ThreadNotice(item: "n3", text: "Down", priority: "urgent").alerts)
+
+        let host = HostState(id: "mac", name: "Studio Mac", online: true, lastSeen: Date(timeIntervalSince1970: 0), snapshot: snapshot)
+        #expect(Fleet.ownedThreads(hosts: [host]).first?.notice?.item == "n1")
+        snapshot = SnapshotReducer.apply(snapshot, metadataEvent: RuntimeEvent(kind: "threadDeleted", threadId: "t", deleted: true))
+        #expect(snapshot.notices?["t"] == nil)
+    }
+
     @Test func replayingTheFixtureEventsUpdatesSnapshotMetadata() throws {
         var snapshot = try Fixtures.snapshot()
         let events = try Fixtures.runtimeEvents()
@@ -207,6 +232,7 @@ struct ReducerTests {
             ("before", { $0.before = 5 }),
             ("error", { $0.error = "failed" }),
             ("generation", { $0.generation = 3 }),
+            ("hubCopy", { $0.hubCopy = true }),
             ("scrollAnchor", { $0.scrollAnchor = TranscriptAnchor(entryID: "a", itemID: "a", seq: 1) }),
         ]
         let fields = Set(Mirror(reflecting: TranscriptState()).children.compactMap(\.label))

@@ -606,22 +606,39 @@ async fn evaluate(
     )
     .await
     .ok();
-    let mut sandboxed = check
-        .matches_async(None, &group.path, live_repo.as_deref())
-        .await
-        || check
-            .matches_async(None, &group.primary, live_repo.as_deref())
-            .await;
-    if !sandboxed {
-        for bound in &group.threads {
-            if check
-                .matches_async(Some(&bound.thread.id), &group.path, live_repo.as_deref())
-                .await
-            {
-                sandboxed = true;
-                break;
-            }
+    let mut sandboxed = false;
+    for bound in &group.threads {
+        if check
+            .matches_async(Some(&bound.thread.id), &group.path, live_repo.as_deref())
+            .await
+        {
+            sandboxed = true;
+            break;
         }
+    }
+    let risky_reason =
+        match crate::git::checkout_risky_git_config_reason(Path::new(&group.path), false).await {
+            Some(reason) => Some(reason),
+            None if group.primary != group.path => {
+                crate::git::checkout_risky_git_config_reason(Path::new(&group.primary), false).await
+            }
+            None => None,
+        };
+    if let Some(reason) = risky_reason {
+        entry.reason = format!("Skipped risky checkout: {reason}");
+        return entry;
+    }
+    let unsandboxed_guard = if sandboxed {
+        None
+    } else {
+        check
+            .enter_unsandboxed_async(None, &[&group.path, &group.primary], live_repo.as_deref())
+            .await
+    };
+    sandboxed |= unsandboxed_guard.is_none();
+    if sandboxed && let Err(reason) = crate::git::kernel_no_exec_supported() {
+        entry.reason = format!("Skipped risky checkout: {reason}");
+        return entry;
     }
     match decide(settings, &group, merged, sandboxed).await {
         Ok(Decision::Keep(reason)) => entry.reason = reason,
@@ -644,6 +661,7 @@ async fn evaluate(
             entry.reason = format!("{error:#}");
         }
     }
+    drop(unsandboxed_guard);
     entry
 }
 
@@ -1878,6 +1896,8 @@ enum Folder {
     /// checkout finished: a thread already recreated it, and may have
     /// changed it since.
     Recreated,
+    /// Removal never began deleting the folder, but W2 prevents Git inspection.
+    Deferred(String),
     /// Something else, as a checkout Git stopped removing part way.
     Partial,
     Gone,
@@ -1887,6 +1907,15 @@ enum Folder {
 /// deleting it. One that never began is the worktree as its threads left
 /// it, changed or not.
 async fn look(removed: &RemovedWorktree, began: bool, sandboxed: bool) -> Folder {
+    if sandboxed && let Err(reason) = crate::git::kernel_no_exec_supported() {
+        return if !Path::new(&removed.path).exists() {
+            Folder::Gone
+        } else if !began {
+            Folder::Deferred(reason)
+        } else {
+            Folder::Partial
+        };
+    }
     // One operation: its git commands share one reading.
     let operation = Operation::new();
     let path = &removed.path;
@@ -1991,11 +2020,13 @@ pub(crate) async fn recover(core: &Core) -> Result<Vec<String>> {
             Some((thread.id.clone(), note.path.clone()))
         })
         .collect();
+    enum Recovery {
+        GiveBack(Option<RemovedWorktree>),
+        Deferred(String, Option<RemovedWorktree>),
+        Broken(String),
+    }
     let mut folders: std::collections::HashMap<String, Folder> = std::collections::HashMap::new();
-    // Each thread's note to go back to (`None` for ready), or the folder a
-    // removal left broken.
-    let mut decided: Vec<(String, std::result::Result<Option<RemovedWorktree>, String>)> =
-        Vec::new();
+    let mut decided: Vec<(String, Recovery)> = Vec::new();
     let check =
         crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store).await;
     for thread in parked {
@@ -2018,14 +2049,25 @@ pub(crate) async fn recover(core: &Core) -> Result<Vec<String>> {
                 // `removed.repository` is the main checkout path (not `.git`),
                 // so pass `live_repo = None` to allow on-disk common-dir
                 // discovery and also match against `removed.repository` directly.
-                let sandboxed = check
-                    .matches_async(Some(&thread.id), &removed.path, None)
-                    .await
-                    || check.matches_async(None, &removed.repository, None).await;
-                let folder = crate::workflow::at_destination(
-                    &removed.path,
-                    look(&removed, began, sandboxed),
-                )
+                let folder = crate::workflow::at_destination(&removed.path, async {
+                    let unsandboxed_guard = check
+                        .enter_unsandboxed_async(
+                            Some(&thread.id),
+                            &[&removed.path, &removed.repository],
+                            None,
+                        )
+                        .await;
+                    let sandboxed = unsandboxed_guard.is_none()
+                        || crate::git::checkout_risky_git_config_reason(
+                            Path::new(&removed.path),
+                            false,
+                        )
+                        .await
+                        .is_some();
+                    let result = look(&removed, began, sandboxed).await;
+                    drop(unsandboxed_guard);
+                    result
+                })
                 .await;
                 folders.insert(removed.path.clone(), folder.clone());
                 folder
@@ -2034,16 +2076,17 @@ pub(crate) async fn recover(core: &Core) -> Result<Vec<String>> {
         let here = Path::new(&thread.cwd).is_dir();
         let decision = match folder {
             // The removal never happened: back to what it was.
-            Folder::Whole(_) if previous.is_some() => Ok(previous),
-            Folder::Whole(_) | Folder::Recreated if here => Ok(None),
+            Folder::Whole(_) if previous.is_some() => Recovery::GiveBack(previous),
+            Folder::Whole(_) | Folder::Recreated if here => Recovery::GiveBack(None),
             // Its folder is not in the worktree there now: dormant on the
             // worktree's branch, so Retry takes the worktree as it is.
-            Folder::Whole(branch) => Ok(Some(RemovedWorktree {
+            Folder::Whole(branch) => Recovery::GiveBack(Some(RemovedWorktree {
                 branch,
                 ..removed.clone()
             })),
-            Folder::Recreated | Folder::Gone => Ok(Some(removed.clone())),
-            Folder::Partial => Err(removed.path.clone()),
+            Folder::Recreated | Folder::Gone => Recovery::GiveBack(Some(removed.clone())),
+            Folder::Deferred(reason) => Recovery::Deferred(reason, previous),
+            Folder::Partial => Recovery::Broken(removed.path.clone()),
         };
         decided.push((thread.id, decision));
     }
@@ -2066,14 +2109,38 @@ pub(crate) async fn recover(core: &Core) -> Result<Vec<String>> {
             // A claimed one is Preparing on its intent, which
             // `workflow::resume_setups` runs; its queued messages are
             // delivered after, and wait for it.
-            Ok(note) => match give_back(core, &id, note.as_ref(), None) {
+            Recovery::GiveBack(note) => match give_back(core, &id, note.as_ref(), None) {
                 Ok(Some(_)) => settled.push(id),
                 Ok(None) => {}
                 Err(error) => {
                     error!(error = format!("{error:#}"), thread = %id, "recovering a thread worktree cleanup parked")
                 }
             },
-            Err(path) => {
+            Recovery::Deferred(reason, previous) => {
+                let path = parked_paths.get(&id).map_or("", String::as_str);
+                let detail = format!(
+                    "Worktree recovery deferred for {path}: removal never began and cannot be verified without kernel no-exec support ({reason}). Folder kept intact; dismiss to keep using it or choose another folder."
+                );
+                settled.extend(settle(
+                    core,
+                    std::slice::from_ref(&id),
+                    |_| match &previous {
+                        Some(prev) => (
+                            Some(dormant(prev, Some(detail.as_str()))),
+                            Some(prev.clone()),
+                        ),
+                        None => (
+                            Some(Setup {
+                                state: SetupState::Failed,
+                                detail: detail.clone(),
+                                reason: None,
+                            }),
+                            None,
+                        ),
+                    },
+                )?);
+            }
+            Recovery::Broken(path) => {
                 settled.extend(settle(core, std::slice::from_ref(&id), |_| {
                     (
                         Some(broken(&path, "River Pilot stopped during the removal")),

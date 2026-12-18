@@ -22,6 +22,8 @@ final class ScriptedSocket: WebSocketConnection, @unchecked Sendable {
     var pingStalls = false
     private var pingWaiters: [CheckedContinuation<Void, any Error>] = []
     var responder: (@Sendable (JSONValue) -> JSONValue?)?
+    /// The computer whose welcome the socket stands in for having received; none asks for no away hosts.
+    var welcomedBy: String?
     private var sendWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(liveness: Liveness = .pinged) {

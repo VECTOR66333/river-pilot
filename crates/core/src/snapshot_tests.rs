@@ -2500,6 +2500,230 @@ fn retirement_needs_a_recorded_copy_and_a_directory_outside_the_stores() -> Resu
 }
 
 #[test]
+fn snapshot_v1_without_sandboxed_checkouts_and_v2_with_sandboxed_checkouts() -> Result<()> {
+    // Isolate process-wide `SHARED_WORKSPACES` registration triggered by
+    // `snapshot::restore(&v2, ...)` in a child subprocess so concurrent and
+    // later tests in single-process `cargo test` keep an unshared process state.
+    const CHILD_ENV: &str = "RIVER_PILOT_TEST_SNAPSHOT_V2_SANDBOXED_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "snapshot_tests::snapshot_v1_without_sandboxed_checkouts_and_v2_with_sandboxed_checkouts",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed;"),
+            "snapshot v2 child failed or matched 0 tests:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("data");
+    let config = dir.path().join("config.toml");
+    fs_err::write(&config, "")?;
+    let mut store = Store::open(&root)?;
+    create(&mut store, "Snapshot Version Test")?;
+
+    let tar_entry_names = |archive: &std::path::Path| -> Result<Vec<String>> {
+        let file = fs_err::File::open(archive)?;
+        let decoder = zstd::Decoder::new(file)?;
+        let mut tar = tar::Archive::new(decoder);
+        let mut names = Vec::new();
+        for entry in tar.entries()? {
+            names.push(entry?.path()?.to_string_lossy().into_owned());
+        }
+        Ok(names)
+    };
+
+    // 1) Absent `sandboxed-checkouts.json` -> v1 archive with ZERO extra tar member.
+    let v1_absent = dir.path().join("v1-absent.tar.zst");
+    let written_absent = snapshot::write(
+        &store.conn,
+        &root,
+        &config,
+        &store.host,
+        "0.0.0-test",
+        "/home/a",
+        Vec::new(),
+        "",
+        &v1_absent,
+        &mut |_| {},
+    )?;
+    assert_eq!(written_absent.manifest.version, snapshot::MANIFEST_VERSION);
+    assert_eq!(
+        snapshot::required_manifest_version(&root)?,
+        snapshot::MANIFEST_VERSION
+    );
+    let absent_entries = tar_entry_names(&v1_absent)?;
+    assert!(
+        !absent_entries
+            .iter()
+            .any(|n| n == crate::team_sharing::SANDBOXED_CHECKOUTS_FILE),
+        "v1 snapshot without sandboxed-checkouts.json must carry no extra tar member: {absent_entries:?}"
+    );
+
+    // 2) Empty `sandboxed-checkouts.json` (`[]`) -> still v1 with identical tar member list.
+    fs_err::write(
+        root.join(crate::team_sharing::SANDBOXED_CHECKOUTS_FILE),
+        "[]",
+    )?;
+    let v1_empty = dir.path().join("v1-empty.tar.zst");
+    let written_empty = snapshot::write(
+        &store.conn,
+        &root,
+        &config,
+        &store.host,
+        "0.0.0-test",
+        "/home/a",
+        Vec::new(),
+        "",
+        &v1_empty,
+        &mut |_| {},
+    )?;
+    assert_eq!(written_empty.manifest.version, snapshot::MANIFEST_VERSION);
+    assert_eq!(
+        snapshot::required_manifest_version(&root)?,
+        snapshot::MANIFEST_VERSION
+    );
+    assert_eq!(tar_entry_names(&v1_empty)?, absent_entries);
+
+    // 3) Non-empty `sandboxed-checkouts.json` -> v2 archive carrying `sandboxed-checkouts.json`.
+    fs_err::write(
+        root.join(crate::team_sharing::SANDBOXED_CHECKOUTS_FILE),
+        serde_json::to_string(&vec!["/home/a/code/shared-repo"])?,
+    )?;
+    let v2 = dir.path().join("v2.tar.zst");
+    let written_v2 = snapshot::write(
+        &store.conn,
+        &root,
+        &config,
+        &store.host,
+        "0.0.0-test",
+        "/home/a",
+        Vec::new(),
+        "",
+        &v2,
+        &mut |_| {},
+    )?;
+    assert_eq!(
+        written_v2.manifest.version,
+        snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+    );
+    assert_eq!(
+        snapshot::required_manifest_version(&root)?,
+        snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+    );
+    assert!(
+        tar_entry_names(&v2)?
+            .iter()
+            .any(|n| n == crate::team_sharing::SANDBOXED_CHECKOUTS_FILE)
+    );
+    // An older v1-only reader checks `manifest.version == 1` and fails explicitly.
+    let inspected_v2 = snapshot::inspect(&v2)?;
+    assert_eq!(inspected_v2.version, 2);
+    assert_ne!(inspected_v2.version, snapshot::MANIFEST_VERSION);
+
+    // Restoring v2 succeeds and relocates `sandboxed-checkouts.json`.
+    let dest = dir.path().join("restored-v2");
+    let restored = snapshot::restore(&v2, &dest, &dir.path().join("c2.toml"), false, "/home/b")?;
+    assert_eq!(
+        restored.version,
+        snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+    );
+    assert!(
+        crate::team_sharing::read_sandboxed_checkouts(&dest)?
+            .iter()
+            .any(|p| p == "/home/b/code/shared-repo")
+    );
+
+    // 4) Version > 2 fails with the explicit newer-version refusal, and malformed v1/v2 archives fail.
+    let write_custom_archive =
+        |path: &std::path::Path, version: u32, with_sc: bool| -> Result<()> {
+            let mut encoder = zstd::Encoder::new(fs_err::File::create(path)?, 3)?;
+            {
+                let mut tar = tar::Builder::new(&mut encoder);
+                tar.append_path_with_name(root.join("threads.sqlite"), "threads.sqlite")?;
+                if with_sc {
+                    let sc = br#"["/home/a/x"]"#;
+                    let mut h = tar::Header::new_gnu();
+                    h.set_size(sc.len() as u64);
+                    h.set_mode(0o600);
+                    h.set_cksum();
+                    tar.append_data(
+                        &mut h,
+                        crate::team_sharing::SANDBOXED_CHECKOUTS_FILE,
+                        &sc[..],
+                    )?;
+                }
+                let manifest = serde_json::to_vec(&snapshot::Manifest {
+                    version,
+                    host: "h".into(),
+                    taken_at: String::new(),
+                    river_pilot_version: "0.0.0".into(),
+                    schema: 2,
+                    root: String::new(),
+                    home: "/home/a".into(),
+                    worktrees: Vec::new(),
+                    move_id: String::new(),
+                    keybindings: String::new(),
+                })?;
+                let mut h = tar::Header::new_gnu();
+                h.set_size(manifest.len() as u64);
+                h.set_mode(0o600);
+                h.set_cksum();
+                tar.append_data(&mut h, "snapshot.json", manifest.as_slice())?;
+                tar.finish()?;
+            }
+            encoder.finish()?;
+            Ok(())
+        };
+    let v3 = dir.path().join("v3.tar.zst");
+    write_custom_archive(&v3, 3, true)?;
+    let v3_err = snapshot::restore(
+        &v3,
+        &dir.path().join("d3"),
+        &dir.path().join("c3.toml"),
+        false,
+        "/home/b",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{v3_err:#}").contains("newer River Pilot (snapshot version 3)"),
+        "{v3_err:#}"
+    );
+    let v1_smuggled = dir.path().join("v1-smuggled.tar.zst");
+    write_custom_archive(&v1_smuggled, 1, true)?;
+    assert!(
+        snapshot::restore(
+            &v1_smuggled,
+            &dir.path().join("d1s"),
+            &dir.path().join("c1s.toml"),
+            false,
+            "/home/b"
+        )
+        .is_err()
+    );
+    let v2_missing_sc = dir.path().join("v2-missing.tar.zst");
+    write_custom_archive(&v2_missing_sc, 2, false)?;
+    assert!(
+        snapshot::restore(
+            &v2_missing_sc,
+            &dir.path().join("d2m"),
+            &dir.path().join("c2m.toml"),
+            false,
+            "/home/b"
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn retirements_asked_for_at_once_set_each_tree_aside_once() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (old, root, aside, fence) = adopted_store(temp.path())?;
@@ -2830,5 +3054,179 @@ fn a_parked_worktree_keeps_its_origins_credentials_out_of_the_store() -> Result<
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn restore_replace_recovers_over_corrupt_local_db_and_refuses_corrupt_sandbox_sidecar() -> Result<()>
+{
+    // Isolate process-wide fail-closed latch mutation in a child subprocess.
+    if let Some(archive_env) = std::env::var_os("RIVER_PILOT_TEST_RESTORE_ARCHIVE") {
+        let archive = std::path::PathBuf::from(archive_env);
+        let root_b =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_RESTORE_ROOT").unwrap());
+        let home_b = std::env::var("RIVER_PILOT_TEST_RESTORE_HOME")?;
+        let tid = std::env::var("RIVER_PILOT_TEST_RESTORE_TID")?;
+        // 1) Corrupt `sandboxed-checkouts.json` MUST refuse explicitly (never
+        //    silently discard it or restore into a permanently latched state).
+        let sidecar = root_b.join(crate::team_sharing::SANDBOXED_CHECKOUTS_FILE);
+        fs_err::write(&sidecar, "{corrupt")?;
+        let err = snapshot::restore(
+            &archive,
+            &root_b,
+            &std::path::Path::new(&home_b).join("config.toml"),
+            true,
+            &home_b,
+        )
+        .expect_err("restore --replace must refuse corrupt sandboxed-checkouts.json explicitly");
+        assert!(
+            format!("{err:#}").contains(crate::team_sharing::SANDBOXED_CHECKOUTS_FILE),
+            "error must name corrupt sidecar path: {err:#}"
+        );
+        // 2) Once the operator removes the corrupt sidecar while `threads.sqlite`
+        //    is still corrupt, `restore --replace` recovers cleanly, parks
+        //    worktrees fail-closed during restore, and leaves subsequent
+        //    startup unlatched.
+        fs_err::remove_file(&sidecar)?;
+        let _ = snapshot::restore(
+            &archive,
+            &root_b,
+            &std::path::Path::new(&home_b).join("config.toml"),
+            true,
+            &home_b,
+        )?;
+        let restored = Store::open(&root_b)?;
+        let body: String =
+            restored
+                .conn
+                .query_row("SELECT body FROM threads WHERE id=?1", [&tid], |r| r.get(0))?;
+        assert!(
+            body.contains("local team-sharing sandbox records could not be loaded"),
+            "worktree thread must be parked fail-closed when replaced local DB is corrupt: {body}"
+        );
+        crate::team_sharing::seed_sandboxed_workspaces_from_conn(&root_b, &restored.conn);
+        assert!(
+            !river_pilot_harness::environment::is_shared_workspaces_fail_closed(),
+            "restored profile with valid/absent sidecar must boot unlatched"
+        );
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let origin = dir.join("origin.git");
+    let home_a = dir.join("home-a");
+    let home_b = dir.join("home-b");
+    fs_err::create_dir_all(&origin)?;
+    fs_err::create_dir_all(&home_a)?;
+    fs_err::create_dir_all(&home_b)?;
+    git(&origin, &["init", "--bare", "-q", "-b", "main"])?;
+    let checkout_a = home_a.join("code").join("repo");
+    fs_err::create_dir_all(checkout_a.parent().unwrap())?;
+    git(
+        &home_a,
+        &[
+            "clone",
+            "-q",
+            &origin.to_string_lossy(),
+            &checkout_a.to_string_lossy(),
+        ],
+    )?;
+    git(
+        &checkout_a,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )?;
+    git(&checkout_a, &["push", "-q", "origin", "main"])?;
+    let worktree_a = home_a.join("code").join("repo-feat");
+    git(
+        &checkout_a,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            &worktree_a.to_string_lossy(),
+        ],
+    )?;
+    git(&worktree_a, &["push", "-q", "origin", "feat"])?;
+
+    let root_a = home_a.join("data");
+    let config_a = home_a.join("config.toml");
+    fs_err::write(&config_a, "")?;
+    let mut store = Store::open(&root_a)?;
+    let tid = Uuid::new_v4().to_string();
+    store.create(
+        &tid,
+        "WT",
+        Workspace {
+            cwd: worktree_a.to_string_lossy().into_owned(),
+            repository: Some(checkout_a.join(".git").to_string_lossy().into_owned()),
+            branch: Some("feat".into()),
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    let (found, _) = migrate::worktrees(&root_a)?;
+    let archive = dir.join("snap.tar.zst");
+    snapshot::write(
+        &store.conn,
+        &root_a,
+        &config_a,
+        &store.host,
+        "0.0.0-test",
+        &home_a.to_string_lossy(),
+        found,
+        "",
+        &archive,
+        &mut |_| {},
+    )?;
+    drop(store);
+
+    // Existing broken local store at `root_b` with a corrupt `threads.sqlite`.
+    let checkout_b = home_b.join("code").join("repo");
+    fs_err::create_dir_all(checkout_b.parent().unwrap())?;
+    git(
+        &home_b,
+        &[
+            "clone",
+            "-q",
+            &origin.to_string_lossy(),
+            &checkout_b.to_string_lossy(),
+        ],
+    )?;
+    let root_b = home_b.join("data");
+    fs_err::create_dir_all(&root_b)?;
+    fs_err::write(root_b.join("threads.sqlite"), b"not-a-valid-sqlite-db")?;
+
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "snapshot_tests::restore_replace_recovers_over_corrupt_local_db_and_refuses_corrupt_sandbox_sidecar",
+            "--nocapture",
+        ])
+        .env("RIVER_PILOT_TEST_RESTORE_ARCHIVE", &archive)
+        .env("RIVER_PILOT_TEST_RESTORE_ROOT", &root_b)
+        .env("RIVER_PILOT_TEST_RESTORE_HOME", &home_b)
+        .env("RIVER_PILOT_TEST_RESTORE_TID", &tid)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "restore child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }

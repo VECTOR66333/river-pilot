@@ -3,8 +3,13 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
-import { Palette } from '../src/Palette';
-import { useLoadedModels, useModelCatalog } from '../src/model-catalog';
+import { Palette, retainedWindow, windowChoices } from '../src/Palette';
+import {
+  ensureModelCatalog,
+  loadedModels,
+  useLoadedModels,
+  useModelCatalog,
+} from '../src/model-catalog';
 import { defaultConfig, type Config, type ModelList } from '../src/types';
 
 vi.mock('../src/api', () => ({ backend: vi.fn() }));
@@ -89,6 +94,22 @@ it('reopens with cached choices without waiting for or requesting the backend', 
     });
   }
   expect(samples).toEqual(Array.from({ length: 3 }, () => ({ requests: 1, choices: 2 })));
+});
+
+it('uses newly configured tiers immediately instead of the cached provider default', async () => {
+  const id = 'work/vendor/model';
+  vi.mocked(backend).mockResolvedValueOnce({
+    models: [{ id, provider: 'work', api: 'chat', defaultContextWindow: 32_768 }],
+    errors: [],
+  });
+  await ensureModelCatalog(config);
+  expect(windowChoices(config, id, ['work'], loadedModels(config))).toEqual([32_768]);
+  config = { ...config, models: { [id]: { contextWindows: [16_000, 30_000], windows: {} } } };
+  const updated = loadedModels(config);
+  expect(windowChoices(config, id, ['work'], updated)).toEqual([16_000, 30_000]);
+  expect(retainedWindow(config, id, ['work'], updated, 30_000)).toBe(30_000);
+  await ensureModelCatalog(config);
+  expect(backend).toHaveBeenCalledTimes(2);
 });
 
 it('shows cold loading and shares the pending request across reopenings and consumers', async () => {

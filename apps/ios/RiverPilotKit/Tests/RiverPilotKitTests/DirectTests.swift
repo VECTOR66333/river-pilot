@@ -397,7 +397,9 @@ struct DirectTests {
         let opener = try DirectOpener(
             url: url, transport: good, key: SoftwareDeviceKey(), pin: try fixture.bytes("pin"),
             welcomed: { welcomed.add($0) }, refused: { refused.add($0) })
-        _ = try await opener.connect()
+        let connection = try await opener.connect()
+        #expect(connection.welcomedBy == welcomed.all.first?.host.id, "the computer `away_hosts` is asked of on this connection")
+        #expect(connection.welcomedBy?.isEmpty == false)
         #expect(good.request?.url == url)
         #expect(good.request?.value(forHTTPHeaderField: "Origin") == nil, "the daemon refuses a request with an Origin")
         #expect(welcomed.all.map(\.device) == ["9bda95bda1ef8f1b61f6d47223f4a119"])

@@ -243,7 +243,7 @@ impl Drop for Catalog {
 #[derive(Default)]
 pub struct CatalogState {
     pub accounts: Accounts,
-    listings: Mutex<HashMap<Listing, Arc<tokio::sync::Mutex<Slot>>>>,
+    listings: Mutex<HashMap<Listing, Arc<Slot>>>,
     /// Every listed model reference across providers, for nickname
     /// resolution, and the providers it was listed for.
     listed: tokio::sync::Mutex<Option<Listed>>,
@@ -655,12 +655,12 @@ struct CachedModels {
     models: Vec<ModelEntry>,
 }
 
-/// One listing's state, behind the lock that lets one request for it run
-/// at a time: its last listing, and how its last request failed.
+/// One refresh at a time. Routing reads the last successful snapshot even
+/// while another task is fetching the next one over the network.
 #[derive(Default)]
 struct Slot {
-    cached: Option<CachedModels>,
-    failed: Option<Failed>,
+    cached: RwLock<Option<CachedModels>>,
+    refresh: tokio::sync::Mutex<Option<Failed>>,
 }
 
 /// When a listing request failed and why, and whether it ran out of the
@@ -828,7 +828,7 @@ impl Catalog {
 
     /// Like `models`, sharing a caller-supplied `deadline` so recovery and
     /// listing fit in one budget while preserving `Catalog::listing`'s
-    /// single-flight failure recording (`slot.failed`).
+    /// single-flight failure recording (`slot.refresh`).
     pub(crate) async fn models_before(
         &self,
         provider: &Provider,
@@ -856,15 +856,50 @@ impl Catalog {
 
     /// `models` as far as it is known without asking anyone: the last
     /// listing, however old, or the fixed models of a provider that lists
-    /// none. `None` while it has never been listed or is being listed.
+    /// none. `None` while it has never been listed.
     fn known_models(&self, provider: &Provider) -> Option<Vec<ModelEntry>> {
         self.accounts.require_ready(provider).ok()?;
         if !provider.models.listed() {
             return Some(offered(provider, Vec::new()));
         }
         let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
-        let slot = slot.try_lock().ok()?;
-        Some(offered(provider, slot.cached.as_ref()?.models.clone()))
+        let models = slot.cached.read().as_ref()?.models.clone();
+        Some(offered(provider, models))
+    }
+
+    /// Catalog metadata is advisory. Never wait for a refresh (or start a
+    /// network request) on the path that starts a turn on a named model.
+    fn known_chat(
+        &self,
+        provider: &Provider,
+        id: &str,
+    ) -> Option<river_pilot_harness::responses::ChatCapabilities> {
+        if !provider.open_router() || !provider.models.listed() {
+            return None;
+        }
+        let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+        let cached = slot.cached.read();
+        let entry = cached
+            .as_ref()?
+            .models
+            .iter()
+            .find(|entry| entry.id == id)?;
+        Some(entry.chat.clone())
+    }
+
+    /// Use a listed context length as the default only. An explicit choice,
+    /// even one saved before the provider published metadata, still wins.
+    pub(crate) fn session_window(&self, config: &Config, reference: &str, chosen: u64) -> u64 {
+        if chosen == 0
+            && config.configured_model(reference).is_none()
+            && let Some((provider, id)) = crate::provider::split(&config.providers, reference)
+            && let Some(length) = self
+                .known_chat(provider, id)
+                .and_then(|chat| chat.context_length)
+        {
+            return length;
+        }
+        config.window(reference, chosen)
     }
 
     async fn listing_until(
@@ -883,10 +918,13 @@ impl Catalog {
         // budget, so a call ends within it however long it waited.
         let timed_out =
             || anyhow::anyhow!("Timed out listing {}'s models", provider.display_name());
-        let mut slot = deadline.run(slot.lock()).await.map_err(|()| timed_out())?;
+        let mut failure = deadline
+            .run(slot.refresh.lock())
+            .await
+            .map_err(|()| timed_out())?;
         // A listing made since this call asked serves it, fresh or not:
         // providers sharing a listing share one refresh.
-        if let Some(entry) = slot.cached.as_ref()
+        if let Some(entry) = slot.cached.read().as_ref()
             && (entry.loaded >= asked || (!fresh && entry.loaded.elapsed() < LISTING_TTL))
         {
             return Ok(entry.models.clone());
@@ -894,24 +932,24 @@ impl Catalog {
         // So does a request that failed since this call asked, out of time
         // included: a call that waited on it takes its failure as its own
         // answer and never asks the provider again.
-        let (error, timed_out) = match slot.failed.as_ref() {
+        let (error, timed_out) = match failure.as_ref() {
             Some(failed) if failed.at >= asked => {
                 (anyhow::anyhow!("{}", failed.error), failed.timed_out)
             }
             _ => {
                 let (error, timed_out) = match deadline.run(self.fetch(provider)).await {
                     Ok(Ok(models)) => {
-                        slot.cached = Some(CachedModels {
+                        *slot.cached.write() = Some(CachedModels {
                             loaded: Instant::now(),
                             models: models.clone(),
                         });
-                        slot.failed = None;
+                        *failure = None;
                         return Ok(models);
                     }
                     Ok(Err(error)) => (error, false),
                     Err(()) => (timed_out(), true),
                 };
-                slot.failed = Some(Failed {
+                *failure = Some(Failed {
                     at: Instant::now(),
                     error: format!("{error:#}"),
                     timed_out,
@@ -919,7 +957,7 @@ impl Catalog {
                 (error, timed_out)
             }
         };
-        match slot.cached.as_ref().filter(|_| !fresh && !timed_out) {
+        match slot.cached.read().as_ref().filter(|_| !fresh && !timed_out) {
             Some(stale) => {
                 warn!(provider = %provider.id, error = %format!("{error:#}"), "listing models failed; using the last listing");
                 Ok(stale.models.clone())
@@ -932,8 +970,8 @@ impl Catalog {
         let retry = RetryPolicy::default();
         let endpoint = provider.endpoint();
         let session = self.accounts.session(provider);
-        if let Some(url) = &provider.models.url {
-            return river_pilot_harness::auth::list_models_at(endpoint, session, url).await;
+        if let Some(url) = provider.models_url() {
+            return river_pilot_harness::auth::list_models_at(endpoint, session, &url).await;
         }
         match provider.api {
             Api::Responses => {
@@ -1462,8 +1500,15 @@ impl Catalog {
         } else {
             None
         };
+        let mut dialect = provider.dialect_for(model, owned_by.as_deref());
+        if dialect.open_router
+            && dialect.efforts.is_empty()
+            && let Some(chat) = self.known_chat(provider, model)
+        {
+            dialect.efforts = chat.efforts;
+        }
         Ok(Route {
-            dialect: provider.dialect_for(model, owned_by.as_deref()),
+            dialect,
             provider: provider.clone(),
             model: model.to_owned(),
             owned_by,
@@ -1556,15 +1601,16 @@ fn handle_reference(config: &Config, reference: &str) -> bool {
 /// What one listing request for `provider` reads (`Listing`).
 fn listing_key(provider: &Provider) -> Listing {
     let mut endpoint = provider.endpoint();
-    if provider.models.url.is_some() {
+    let url = provider.models_url();
+    if url.is_some() {
         // Providers at different paths read one `models.url` alike.
         endpoint.base_url.clear();
     }
-    let own = provider.models.url.is_none();
+    let own = url.is_none();
     Listing {
         endpoint,
         api: own.then_some(provider.api),
-        url: provider.models.url.clone(),
+        url,
         betas: if own && provider.api == Api::Messages {
             provider.dialect.betas.clone()
         } else {
@@ -1576,15 +1622,18 @@ fn listing_key(provider: &Provider) -> Listing {
 /// The models `provider` offers from `listing`: those its filters keep,
 /// and its fixed models.
 fn offered(provider: &Provider, listing: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let open_router = provider.open_router();
     let mut models: Vec<ModelEntry> = listing
         .into_iter()
+        // Batch-only entries cannot answer an interactive turn.
+        .filter(|entry| !open_router || entry.chat.supported != Some(false))
         .filter(|entry| provider.models.keeps(&entry.id, entry.owned_by.as_deref()))
         .collect();
     for id in &provider.models.fixed {
         if !models.iter().any(|entry| entry.id == *id) {
             models.push(ModelEntry {
                 id: id.clone(),
-                owned_by: None,
+                ..ModelEntry::default()
             });
         }
     }

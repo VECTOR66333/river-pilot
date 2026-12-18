@@ -66,6 +66,44 @@ struct SearchResultsTests {
         #expect(SearchResults("   ", threads: threads, pullRequests: [], history: []).isEmpty)
     }
 
+    @Test func searchFindsPlansAndBriefsByTitleSummaryOrThread() {
+        func document(_ id: String, _ kind: HostedDocument.Kind, title: String = "Other", summary: String? = nil, thread: String? = nil, at: String = "") -> HostedDocument {
+            HostedDocument(hostId: "h", documentId: id, kind: kind, title: title, summary: summary, threadTitle: thread, at: at)
+        }
+        let documents = [
+            document("title", .plan, title: "Split the Ledger", at: "2026-11-19T09:00:00Z"),
+            document("thread", .plan, thread: "Ledger exports", at: "2026-11-20T09:00:00Z"),
+            document("summary", .brief, summary: "The ledger drifts by a cent."),
+            document("neither", .brief, summary: "Nothing here."),
+        ]
+        let results = SearchResults("ledger", threads: [], documents: documents, pullRequests: [], history: [])
+        #expect(results.plans.map(\.documentId) == ["thread", "title"], "newest first")
+        #expect(results.briefs.map(\.documentId) == ["summary"])
+        #expect(results.count == 3)
+    }
+
+    @Test func aThreadIsFoundByItsWarpOrFolderAfterThoseNamedSo() {
+        func thread(_ id: String, title: String, cwd: String = "", warp: String? = nil) -> FleetThread {
+            FleetThread(hostId: "h", hostName: "Mac", thread: RiverPilotThread(id: id, title: title, cwd: cwd), warpName: warp)
+        }
+        let threads = [
+            thread("warp", title: "Fix the flake", warp: "Ledger"), thread("folder", title: "Docs", cwd: "/Users/me/ledger-web"),
+            thread("title", title: "Ledger exports", warp: "Ledger"), thread("parent", title: "Other", cwd: "/ledger/notes"),
+        ]
+        let results = SearchResults("ledger", threads: threads, pullRequests: [], history: [])
+        #expect(results.threads.map(\.thread.id) == ["title", "warp", "folder"])
+    }
+
+    @Test func aPullRequestIsFoundByItsThreadOrItsAddress() {
+        let prs = [HostedPR(hostId: "h", pr: pr("481"))]
+        func found(_ query: String) -> Int { SearchResults(query, threads: [], pullRequests: prs, history: []).pullRequests.count }
+        #expect(found("https://github.com/o/r/pull/481") == 1)
+        #expect(found("o/r") == 1)
+        #expect(found("github") == 0, "every address holds it")
+        #expect(found("481") == 1)
+        #expect(found("t") == 1, "its thread's title")
+    }
+
     @Test func aRunOfWorkFoldsToWhatItDid() throws {
         func tool(_ id: String, _ name: String, _ arguments: JSONValue, state: ItemState = .complete, at: String, done: String? = nil) -> Item {
             Item(id: id, threadId: "t", kind: .tool, text: "", state: state, tool: ToolCall(name: name, arguments: arguments, output: nil), at: at, doneAt: done)

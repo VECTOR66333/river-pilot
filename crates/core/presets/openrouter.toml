@@ -1,10 +1,13 @@
 # OpenRouter: many vendors' models behind one OpenAI-compatible API.
 id = "openrouter"
 name = "OpenRouter"
-description = "Models from many vendors through OpenRouter, with your OpenRouter key."
+description = "Use one key for models from OpenAI, Anthropic, Google and more."
 connect = "key"
 keyUrl = "https://openrouter.ai/keys"
-order = 60
+order = 15
+default = true
+recommendedModel = "openrouter/auto-code"
+openRouter = true
 # Its logo in Settings, from Simple Icons (https://simpleicons.org).
 # SPDX-SnippetBegin
 # SPDX-SnippetCopyrightText: Simple Icons contributors

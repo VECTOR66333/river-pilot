@@ -206,6 +206,10 @@ impl State {
                 "reconciling team-sharing sidecar host identity"
             );
         }
+        // Seed `harness::environment`'s shared-workspace registry synchronously
+        // before any background `git`, `gh`, or `ssh` task can spawn on startup
+        // (`read_sandboxed_checkouts` failure marks `environment` fail-closed).
+        crate::team_sharing::seed_sandboxed_workspaces_from_conn(&install.root, &store.conn);
         let replicas = store.replicas.clone();
         Ok(Self {
             host: store.host.clone(),
@@ -548,6 +552,9 @@ impl Core {
         match from {
             Some(host) => {
                 if forward_phones {
+                    if name == "river-pilot-hosts" || name == "river-pilot-peer-synced" {
+                        self.state.phone_feed.send_hosts(self);
+                    }
                     self.forward_proxied_peer_event(&host, name, &payload);
                 }
                 self.events.emit_from(&host, name, payload)
@@ -565,7 +572,7 @@ impl Core {
                 }
                 if forward_phones {
                     self.state.phone_feed.forward(name, &payload);
-                    if name == "river-pilot-hosts" {
+                    if name == "river-pilot-hosts" || name == "river-pilot-peer-synced" {
                         self.state.phone_feed.send_hosts(self);
                     } else if name == "river-pilot-warps" && !self.state.peers.is_shared() {
                         for peer in self.state.peers.all() {
@@ -604,6 +611,8 @@ impl Core {
             self.state.phone_feed.forward_sidebar(name, &payload);
             if name == "river-pilot-warps" {
                 self.state.phone_feed.forward(name, &payload);
+            } else if name == "river-pilot-hosts" || name == "river-pilot-peer-synced" {
+                self.state.phone_feed.send_hosts(self);
             }
             self.forward_proxied_peer_event(from, name, &payload);
         }
@@ -1170,7 +1179,21 @@ pub async fn models(
         .ok()
         .and_then(|landed| landed.clone());
     match landed.as_deref() {
-        Some(Ok(models)) => Ok(models.clone()),
+        Some(Ok(models)) => {
+            // A shared listing can span a settings edit. Apply overrides to
+            // this caller's copy, not the result shared by both callers.
+            let mut list = models.clone();
+            for model in list["models"].as_array_mut().into_iter().flatten() {
+                if model.get("defaultContextWindow").is_some()
+                    && let Some(id) = model["id"].as_str()
+                    && config.configured_model(id).is_some()
+                    && let Some(row) = model.as_object_mut()
+                {
+                    row.remove("defaultContextWindow");
+                }
+            }
+            Ok(list)
+        }
         Some(Err(error)) => Err(anyhow::anyhow!("{error}")),
         None => anyhow::bail!("the model listing stopped before it answered"),
     }
@@ -1320,7 +1343,7 @@ pub(crate) async fn list_models_until(
         };
         for entry in chat_entries(provider, &entries) {
             let dialect = provider.dialect_for(&entry.id, entry.owned_by.as_deref());
-            models.push(json!({
+            let mut model = json!({
                 "id": format!("{}/{}", provider.id, entry.id),
                 "model": entry.id,
                 "provider": provider.id,
@@ -1338,7 +1361,23 @@ pub(crate) async fn list_models_until(
                     provider,
                     &entry.id,
                 ),
-            }));
+            });
+            if dialect.open_router {
+                if dialect.efforts.is_empty() {
+                    model["efforts"] = json!(entry.chat.efforts);
+                }
+                if let Some(length) = entry.chat.context_length {
+                    // A single default is never persisted as a tier choice.
+                    model["defaultContextWindow"] = json!(length);
+                }
+                if let Some(images) = entry.chat.images {
+                    model["images"] = json!(images);
+                }
+                if let Some(tools) = entry.chat.tools {
+                    model["tools"] = json!(tools);
+                }
+            }
+            models.push(model);
         }
     }
     models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));

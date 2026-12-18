@@ -21,6 +21,27 @@ River Pilot checks the provider by listing its models before it saves it, and th
 models appear in the model picker (`⌘/`). Any number of providers can stand
 side by side, and River Pilot works fully with nothing but your own keys.
 
+### OpenRouter
+
+Choose **OpenRouter** under **Use an API key**, paste an [OpenRouter key](https://openrouter.ai/keys)
+and click **Connect**. River Pilot checks the key against your account’s model
+list, so your provider preferences and privacy settings apply. To use an
+environment variable instead, open **Advanced** and select **Read the key from
+an environment variable**.
+
+Search the picker for a model ID such as `openrouter/auto` or a variant such
+as `:free`. In a configuration file, include the provider ID too:
+`openrouter/openrouter/auto`. When OpenRouter supplies the default, River Pilot
+prefers Auto Code if your account lists it. OpenRouter charges for the model
+it routes to. River Pilot uses the listed context length when available unless
+you [configure a window](#context-window). A larger window can keep more
+input tokens in each request and cost more.
+
+Requests to the preset’s OpenRouter API identify River Pilot by its public
+repository URL, name and app categories for [OpenRouter’s rankings](https://openrouter.ai/docs/app-attribution).
+These headers contain no account, thread or workspace identifiers. River Pilot
+doesn’t add them when you change the API address to a proxy.
+
 ## Providers and models
 
 A model is a provider and a model that provider serves, written
@@ -46,8 +67,9 @@ Google, OpenRouter, Groq, DeepSeek, xAI, Together AI, Fireworks AI,
 Cerebras, Meta, Ollama and LM Studio on this machine, **Custom** for any
 OpenAI-compatible URL and key, and the sign-in presets. Presets are data, one
 file each in `crates/core/presets/`. Until you save a provider list, River Pilot
-starts with only the providers that are already set up: OpenAI, Anthropic and
-Google when `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is set
+starts with only the providers that are already set up: OpenRouter, OpenAI,
+Anthropic and Google when `OPENROUTER_API_KEY`, `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY` or `GEMINI_API_KEY` is set
 and not empty in the environment that launches it, and, in a build with its
 sign-in, ChatGPT when its account is signed in. With none of them, the list is
 empty until you add a provider. A list you saved is kept as it is: remove a

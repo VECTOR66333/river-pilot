@@ -11,37 +11,19 @@ nonisolated struct ComposerSlotKey: LayoutValueKey {
     static let defaultValue: ComposerSlot = .input
 }
 
-/// Arranges the thread composer in one single-line bar when collapsed
-/// (unfocused and empty) and in two rows when expanded (focused or non-empty):
+/// Arranges the thread composer in two rows, at rest and in use alike:
 /// - Row 1: full-width input text (zero side insets reserved for buttons).
-/// - Row 2: attach (`+`) and borderless model selector on the left; Stop and
-///   Send on the right.
-///
-/// Keeping the input `TextField` as one unchanging child across both states
-/// prevents recreating the field or dropping keyboard focus on tap.
+/// - Row 2: attach (`+`) and the borderless model selector on the left; Stop,
+///   the microphone and Send on the right.
 nonisolated struct ComposerLayout: Layout {
-    let expanded: Bool
-
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width ?? 360
         let slots = resolve(subviews)
-        if !expanded {
-            let outer: CGFloat = 5
-            let attachSize = slots.attach?.sizeThatFits(.unspecified) ?? .zero
-            let trailingSize = slots.trailing?.sizeThatFits(.unspecified) ?? .zero
-            let inputLeading: CGFloat = slots.attach != nil ? outer + attachSize.width + 4 : outer + 12
-            let inputTrailing: CGFloat = outer + trailingSize.width + 4
-            let inputWidth = max(0, width - inputLeading - inputTrailing)
-            let inputSize = slots.input?.sizeThatFits(ProposedViewSize(width: inputWidth, height: nil)) ?? .zero
-            let contentHeight = max(40, attachSize.height, trailingSize.height, inputSize.height)
-            return CGSize(width: width, height: contentHeight + outer * 2)
-        }
-
         let horizontalInset: CGFloat = 14
         let inputTop: CGFloat = 11
         let inputBottom: CGFloat = 4
-        let controlsGap: CGFloat = 2
-        let controlsBottom: CGFloat = 6
+        let controlsGap: CGFloat = 0
+        let controlsBottom: CGFloat = 4
 
         let inputWidth = max(0, width - horizontalInset * 2)
         let inputSize = slots.input?.sizeThatFits(ProposedViewSize(width: inputWidth, height: nil)) ?? .zero
@@ -57,44 +39,10 @@ nonisolated struct ComposerLayout: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let slots = resolve(subviews)
-        if !expanded {
-            let outer: CGFloat = 5
-            let midY = bounds.midY
-            let attachSize = slots.attach?.sizeThatFits(.unspecified) ?? .zero
-            let trailingSize = slots.trailing?.sizeThatFits(.unspecified) ?? .zero
-
-            if let attach = slots.attach {
-                attach.place(
-                    at: CGPoint(x: bounds.minX + outer, y: midY),
-                    anchor: .leading,
-                    proposal: ProposedViewSize(attachSize)
-                )
-            }
-            if let trailing = slots.trailing {
-                trailing.place(
-                    at: CGPoint(x: bounds.maxX - outer, y: midY),
-                    anchor: .trailing,
-                    proposal: ProposedViewSize(trailingSize)
-                )
-            }
-            if let input = slots.input {
-                let inputLeading: CGFloat = slots.attach != nil ? outer + attachSize.width + 4 : outer + 12
-                let inputTrailing: CGFloat = outer + trailingSize.width + 4
-                let inputWidth = max(0, bounds.width - inputLeading - inputTrailing)
-                let inputSize = input.sizeThatFits(ProposedViewSize(width: inputWidth, height: nil))
-                input.place(
-                    at: CGPoint(x: bounds.minX + inputLeading, y: midY),
-                    anchor: .leading,
-                    proposal: ProposedViewSize(width: inputWidth, height: max(40, inputSize.height))
-                )
-            }
-            return
-        }
-
         let horizontalInset: CGFloat = 14
         let inputTop: CGFloat = 11
         let inputBottom: CGFloat = 4
-        let controlsGap: CGFloat = 2
+        let controlsGap: CGFloat = 0
         let controlsSide: CGFloat = 6
 
         let inputWidth = max(0, bounds.width - horizontalInset * 2)

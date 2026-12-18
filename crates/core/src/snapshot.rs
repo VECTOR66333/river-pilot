@@ -56,6 +56,7 @@ pub struct Manifest {
 }
 
 pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION_SANDBOXED_CHECKOUTS: u32 = 2;
 const DATABASE: &str = "threads.sqlite";
 const DIRECTORIES: &[&str] = &["attachments", "captures", "daily"];
 /// The canonical memory store (`crate::memory`), added only once it holds
@@ -65,6 +66,26 @@ const MEMORY: &str = "memory";
 const MEMORY_JOURNAL: &str = "memory/journal.jsonl";
 const CONFIG: &str = "config.toml";
 const MANIFEST: &str = "snapshot.json";
+
+fn read_non_empty_sandboxed_checkouts(root: &Path) -> Result<Option<Vec<u8>>> {
+    let entries = crate::team_sharing::read_sandboxed_checkouts(root)
+        .context("validating sandboxed-checkouts.json before exporting snapshot")?;
+    Ok(entries
+        .iter()
+        .any(|p| !p.is_empty())
+        .then(|| serde_json::to_vec_pretty(&entries))
+        .transpose()?)
+}
+
+/// Snapshot manifest version exporting `root` requires: version 1 when
+/// `sandboxed-checkouts.json` is absent or empty, else version 2.
+pub fn required_manifest_version(root: &Path) -> Result<u32> {
+    Ok(if read_non_empty_sandboxed_checkouts(root)?.is_some() {
+        MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+    } else {
+        MANIFEST_VERSION
+    })
+}
 
 /// Where a copy went and how big it is.
 #[derive(Clone, Debug, Serialize)]
@@ -138,8 +159,13 @@ pub fn write(
         elapsed_ms = started.elapsed().as_millis(),
         "snapshot database copied"
     );
+    let sandboxed_checkouts_bytes = read_non_empty_sandboxed_checkouts(root)?;
     let manifest = Manifest {
-        version: MANIFEST_VERSION,
+        version: if sandboxed_checkouts_bytes.is_some() {
+            MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+        } else {
+            MANIFEST_VERSION
+        },
         host: host.to_owned(),
         taken_at: chrono::Utc::now().to_rfc3339(),
         river_pilot_version: river_pilot_version.to_owned(),
@@ -180,21 +206,28 @@ pub fn write(
                     .with_context(|| format!("adding {directory}/ to the snapshot"))?;
             }
         }
-        if config.is_file() {
+        let append_private = |tar: &mut tar::Builder<&mut zstd::Encoder<'_, fs_err::File>>,
+                              name: &str,
+                              bytes: &[u8]|
+         -> Result<()> {
             let mut header = tar::Header::new_gnu();
-            let text = fs_err::read(config)?;
-            header.set_size(text.len() as u64);
+            header.set_size(bytes.len() as u64);
             header.set_mode(0o600);
             header.set_cksum();
-            tar.append_data(&mut header, CONFIG, text.as_slice())
-                .context("adding config.toml to the snapshot")?;
+            tar.append_data(&mut header, name, bytes)
+                .with_context(|| format!("adding {name} to the snapshot"))
+        };
+        if config.is_file() {
+            append_private(&mut tar, CONFIG, &fs_err::read(config)?)?;
         }
-        let json = serde_json::to_vec_pretty(&manifest)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_size(json.len() as u64);
-        header.set_mode(0o600);
-        header.set_cksum();
-        tar.append_data(&mut header, MANIFEST, json.as_slice())?;
+        if let Some(text) = &sandboxed_checkouts_bytes {
+            append_private(
+                &mut tar,
+                crate::team_sharing::SANDBOXED_CHECKOUTS_FILE,
+                text,
+            )?;
+        }
+        append_private(&mut tar, MANIFEST, &serde_json::to_vec_pretty(&manifest)?)?;
         tar.finish()?;
     }
     encoder.finish()?.sync_all()?;
@@ -333,12 +366,23 @@ pub fn restore(
 ) -> Result<Manifest> {
     let manifest = inspect(archive)?;
     ensure!(
-        manifest.version == MANIFEST_VERSION,
+        manifest.version == MANIFEST_VERSION
+            || manifest.version == MANIFEST_VERSION_SANDBOXED_CHECKOUTS,
         "{} was written by a newer River Pilot (snapshot version {}); update this one first",
         archive.display(),
         manifest.version
     );
     fs_err::create_dir_all(root)?;
+    // Fail fast before unpacking if the destination root holds an unreadable or
+    // corrupt `sandboxed-checkouts.json` (never silently discard local sandbox
+    // records or restore into a permanently latched state).
+    if let Err(error) = crate::team_sharing::read_sandboxed_checkouts(root) {
+        let checkouts_path = root.join(crate::team_sharing::SANDBOXED_CHECKOUTS_FILE);
+        bail!(
+            "Cannot restore while {} is unreadable or corrupt ({error:#}); repair it or remove it explicitly if you intend to discard local team-sharing sandbox records",
+            checkouts_path.display()
+        );
+    }
     let existing = root.join(DATABASE);
     if existing.exists() && !replace {
         bail!(
@@ -351,6 +395,7 @@ pub fn restore(
         .tempdir_in(root)
         .context("creating the restore staging directory")?;
     let mut restored_config = None;
+    let mut restored_sandboxed_checkouts: Option<Vec<u8>> = None;
     {
         let file = fs_err::File::open(archive)?;
         let decoder = zstd::Decoder::new(file)?;
@@ -388,6 +433,25 @@ pub fn restore(
                 restored_config = Some(text);
                 continue;
             }
+            if name == crate::team_sharing::SANDBOXED_CHECKOUTS_FILE {
+                ensure!(
+                    manifest.version >= MANIFEST_VERSION_SANDBOXED_CHECKOUTS,
+                    "{} contains {} in a version {} snapshot",
+                    archive.display(),
+                    crate::team_sharing::SANDBOXED_CHECKOUTS_FILE,
+                    manifest.version
+                );
+                ensure!(
+                    entry_type == tar::EntryType::Regular,
+                    "{} has a non-regular {}",
+                    archive.display(),
+                    crate::team_sharing::SANDBOXED_CHECKOUTS_FILE
+                );
+                let mut text = Vec::new();
+                entry.read_to_end(&mut text)?;
+                restored_sandboxed_checkouts = Some(text);
+                continue;
+            }
             ensure!(
                 name == DATABASE
                     || DIRECTORIES
@@ -415,6 +479,39 @@ pub fn restore(
         "{} has no {DATABASE}",
         archive.display()
     );
+    ensure!(
+        manifest.version != MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+            || restored_sandboxed_checkouts.is_some(),
+        "{} is a version {} snapshot but has no {}",
+        archive.display(),
+        manifest.version,
+        crate::team_sharing::SANDBOXED_CHECKOUTS_FILE
+    );
+    let relocated_sandboxed_checkouts: Vec<String> =
+        if let Some(bytes) = &restored_sandboxed_checkouts {
+            let paths: Vec<String> = serde_json::from_slice(bytes).with_context(|| {
+                format!(
+                    "parsing {} from {}",
+                    crate::team_sharing::SANDBOXED_CHECKOUTS_FILE,
+                    archive.display()
+                )
+            })?;
+            let from_clean = manifest.home.trim_end_matches(['/', '\\']);
+            let to_clean = home.trim_end_matches(['/', '\\']);
+            let mut relocated = Vec::with_capacity(paths.len());
+            for path in paths {
+                let updated =
+                    if !from_clean.is_empty() && !to_clean.is_empty() && from_clean != to_clean {
+                        relocate(&path, from_clean, to_clean)
+                    } else {
+                        path
+                    };
+                relocated.push(updated);
+            }
+            relocated
+        } else {
+            Vec::new()
+        };
     {
         let conn = Connection::open(&staged_database).context("opening the restored database")?;
         let result: String = conn
@@ -457,7 +554,37 @@ pub fn restore(
                 info!(moved, "rewrote repository memory scopes");
             }
         }
-        let failed = crate::migrate::recreate_worktrees(&worktrees);
+        // Seed from the local store being replaced without aborting recovery
+        // when only `threads.sqlite` (which `--replace` is replacing) is
+        // corrupt: hold the fail-closed latch across `recreate_worktrees_checked`
+        // so worktree threads park cleanly instead of running unsandboxed `git`.
+        let local_seed_failed = match crate::team_sharing::seed_sandboxed_workspaces_from_root(root)
+        {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "local store unreadable during restore; failing closed on worktree recreation"
+                );
+                true
+            }
+        };
+        if !relocated_sandboxed_checkouts.is_empty() {
+            crate::team_sharing::record_sandboxed_checkouts_atomic(
+                root,
+                &relocated_sandboxed_checkouts,
+            )
+            .context("merging sandboxed-checkouts.json during snapshot restore")?;
+        }
+        crate::team_sharing::seed_sandboxed_workspaces_from_root(staging.path())
+            .context("loading snapshot team-sharing sandbox records before worktree restore")?;
+        let sandboxed = if local_seed_failed {
+            river_pilot_harness::environment::set_shared_workspaces_fail_closed(true);
+            crate::team_sharing::SandboxedGitCheck::Always
+        } else {
+            crate::team_sharing::load_sandboxed_git_check_from_conn(root, &conn)
+        };
+        let failed = crate::migrate::recreate_worktrees_checked(&worktrees, &sandboxed);
         // Recreate intents are staged beside the database and swapped in
         // with it, so a failed swap leaves the live store's own intents.
         reconcile_restored_threads(&conn, staging.path(), &worktrees, &failed)

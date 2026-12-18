@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use river_pilot_relay_protocol::{FORWARDED_EVENTS, HostInfo, RelayToClient};
+use river_pilot_relay_protocol::{FORWARDED_EVENTS, HostInfo};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
@@ -32,7 +32,9 @@ use tracing::warn;
 use crate::{
     app::Core,
     model::Placement,
-    remote_control::{SidebarChanges, for_phone, phone_repo_urls, sidebar_host_names},
+    remote_control::{
+        AdvertisedHost, SidebarChanges, for_phone, hosts_frame, phone_repo_urls, sidebar_host_names,
+    },
     store::Store,
     store_lock::TimedMutex,
 };
@@ -55,11 +57,16 @@ struct EventFrame<'a> {
     payload: &'a RawValue,
 }
 
-/// State for a direct phone transport that also proxies connected personal
-/// linked peers (`RelayToClient::Hosts` updates and peer-tagged live events).
+/// State for a direct phone transport that also proxies personal linked peers
+/// (`hosts` updates and peer-tagged live events).
 struct ProxyState {
     own: HostInfo,
-    last_hosts: Mutex<Vec<HostInfo>>,
+    /// Whether the phone on this transport asked to be sent the hosts that
+    /// are away too (`remote_control::AWAY_HOSTS`). One that has not is sent
+    /// only the hosts connected now, which is all a phone released before
+    /// the call takes an advertised host to be.
+    away: AtomicBool,
+    last_hosts: Mutex<Vec<AdvertisedHost>>,
 }
 
 /// One transport's end of the feed.
@@ -99,20 +106,21 @@ impl Sink {
         }
     }
 
-    fn queue_hosts(&self, core: &Core) {
+    /// Queues the hosts this transport is advertised where they changed
+    /// since it was last sent them, or `again` asks for them either way.
+    fn queue_hosts(&self, core: &Core, again: bool) {
         let Some(proxy) = &self.proxy else {
             return;
         };
         // Hold `last_hosts` while computing and queuing so racing
         // `river-pilot-hosts` events cannot enqueue an older host list last.
         let mut last = proxy.last_hosts.lock();
-        let hosts = crate::remote_control::advertised_hosts(core, &proxy.own);
-        if *last == hosts {
+        let away = proxy.away.load(Ordering::Relaxed);
+        let hosts = crate::remote_control::advertised_hosts(core, &proxy.own, away);
+        if !again && *last == hosts {
             return;
         }
-        let frame = RelayToClient::Hosts {
-            hosts: hosts.clone(),
-        };
+        let frame = hosts_frame(&hosts);
         match serde_json::to_string(&frame) {
             Ok(text) => {
                 *last = hosts;
@@ -159,7 +167,7 @@ impl Subscription {
     /// snapshot.
     pub(crate) fn sync_hosts(&self, core: &Core) {
         if self.sink.watching.load(Ordering::Relaxed) {
-            self.sink.queue_hosts(core);
+            self.sink.queue_hosts(core, false);
         }
     }
 
@@ -239,7 +247,7 @@ impl Feed {
         store: &Store,
         tx: mpsc::Sender<String>,
         own: HostInfo,
-        initial_hosts: Vec<HostInfo>,
+        initial_hosts: Vec<AdvertisedHost>,
     ) -> Result<Subscription> {
         let host = own.id.clone();
         self.subscribe_inner(
@@ -248,6 +256,7 @@ impl Feed {
             host,
             Some(ProxyState {
                 own,
+                away: AtomicBool::new(false),
                 last_hosts: Mutex::new(initial_hosts),
             }),
         )
@@ -421,7 +430,26 @@ impl Feed {
     /// transports whose advertised personal-peer list changed.
     pub(crate) fn send_hosts(&self, core: &Core) {
         for sink in self.watching() {
-            sink.queue_hosts(core);
+            sink.queue_hosts(core, false);
+        }
+    }
+
+    /// Advertises the hosts that are away too, from now on, to the direct
+    /// phone transport whose frames go through `tx`: its phone made the
+    /// `remote_control::AWAY_HOSTS` call. The whole list is queued before
+    /// this returns, so it reaches the phone ahead of the call's answer.
+    pub(crate) fn advertise_away_hosts(&self, core: &Core, tx: &mpsc::Sender<String>) {
+        let sink = self
+            .sinks
+            .lock()
+            .values()
+            .find(|sink| sink.tx.same_channel(tx))
+            .cloned();
+        if let Some(sink) = sink
+            && let Some(proxy) = &sink.proxy
+        {
+            proxy.away.store(true, Ordering::Relaxed);
+            sink.queue_hosts(core, true);
         }
     }
 

@@ -26,17 +26,45 @@ struct WarpArrangement: Identifiable {
         }
         blocks = WarpBlocks(sections: shown)
     }
+
+    /// `hostId`'s warps in `placement`, in the order its own list shows them.
+    init(store: ThreadStore, hostId: String, placement: Placement) {
+        self.init(
+            hostId: hostId, placement: placement,
+            sections: ThreadGrouping.byWarp(hosts: store.hosts, orderingHost: hostId, placement: placement))
+    }
+
+    /// The computers that let the phone reorder and rename their warps, by name.
+    static func computers(_ store: ThreadStore) -> [HostState] {
+        store.hosts.filter { $0.snapshot?.capabilities?.warpEdits == true }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+    }
 }
 
-/// A long press on a warp's header opens this: the Mac's warps, to
+/// A warp's menu and the list's own open this: the Mac's warps, to
 /// drag into a new order or rename. Each change goes to the Mac as the
 /// desktop's own action (`move_warp`, `update_warp`); the thread list
-/// follows the Mac's update.
+/// follows the Mac's update. With several computers paired it switches
+/// between them.
 struct ArrangeWarpsSheet: View {
     let model: AppModel
-    let arrangement: WarpArrangement
+    /// What the sheet opens on.
+    let opening: WarpArrangement
+    /// The computer chosen in the sheet since.
+    @State private var switched: WarpArrangement?
 
+    init(model: AppModel, arrangement: WarpArrangement) {
+        self.model = model
+        opening = arrangement
+    }
+
+    private var arrangement: WarpArrangement { switched ?? opening }
     private var canReorder: Bool { model.store.host(arrangement.hostId)?.canMoveWarps == true }
+    /// The computers the switcher offers: every one that takes warp edits, and the one shown.
+    private var computers: [HostState] {
+        let editable = WarpArrangement.computers(model.store)
+        if editable.contains(where: { $0.id == arrangement.hostId }) { return editable }
+        return (model.store.host(arrangement.hostId).map { [$0] } ?? []) + editable
+    }
 
     @Environment(\.dismiss) private var dismiss
     @State private var order: [Warp] = []
@@ -60,6 +88,22 @@ struct ArrangeWarpsSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                let computers = computers
+                if computers.count > 1 {
+                    Section {
+                        Picker("Computer", selection: Binding(get: { arrangement.hostId }, set: { choose($0) })) {
+                            ForEach(computers) { computer in
+                                Text(ThreadHostAvailability.cleanHostDisplayName(computer.name) ?? "A computer").tag(computer.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(.primary)
+                        // A change on its way belongs to the computer shown.
+                        .disabled(closing || moving > 0 || !saving.isEmpty)
+                        .listRowBackground(Theme.Palette.card)
+                        .accessibilityIdentifier("arrange-computer")
+                    }
+                }
                 Section {
                     ForEach(order) { warp in
                         HStack(spacing: 12) {
@@ -75,7 +119,8 @@ struct ArrangeWarpsSheet: View {
                     }
                     .onMove(perform: move)
                 } footer: {
-                    let help = canReorder ? "Drag to reorder. Tap a name to rename it." : "Tap a name to rename it."
+                    let help = order.isEmpty ? "This computer has no warps here."
+                        : canReorder ? "Drag to reorder. Tap a name to rename it." : "Tap a name to rename it."
                     Text(failed ? "That change was not saved. Check the connection and try again." : help)
                         .foregroundStyle(failed ? Theme.Palette.error : Theme.Palette.muted)
                 }
@@ -123,6 +168,26 @@ struct ArrangeWarpsSheet: View {
             if let previous, let warp = order.first(where: { $0.id == previous }) { rename(warp) }
         }
         .accessibilityIdentifier("arrange-warps")
+    }
+
+    /// Shows another computer's warps, once every name typed for this one is
+    /// saved; a name its computer refuses keeps the sheet here, to send again.
+    private func choose(_ hostId: String) {
+        guard hostId != arrangement.hostId, !closing else { return }
+        let placement = arrangement.placement
+        let refused = refusals
+        closing = true
+        Task {
+            for warp in order { await save(warp) }
+            while moving > 0 || !saving.isEmpty { try? await Task.sleep(for: .milliseconds(50)) }
+            closing = false
+            guard refusals == refused else { return }
+            let next = WarpArrangement(store: model.store, hostId: hostId, placement: placement)
+            editing = nil
+            (names, saved, failed, moveFailed) = ([:], [:], false, false)
+            (order, blocks) = (next.warps, next.blocks)
+            switched = next
+        }
     }
 
     private func name(_ warp: Warp) -> Binding<String> {

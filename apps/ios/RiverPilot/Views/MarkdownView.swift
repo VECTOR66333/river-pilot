@@ -5,16 +5,58 @@ struct MarkdownView: View {
     let text: String
     /// As wide as the page; a message bubble is only as wide as its text.
     var fills = true
+    @Environment(\.findQuery) private var findQuery
+    @Environment(\.referenceContext) private var references
 
     var body: some View {
-        let blocks = MarkdownParser.blocks(text)
+        let blocks = MarkdownCache.blocks(text)
+        let found = findQuery.flatMap { query in blocks.first { $0.holds(query) }?.id }
         VStack(alignment: .leading, spacing: 12) {
             ForEach(blocks) { block in
                 MarkdownBlockView(block: block)
+                    // Where the conversation scrolls to: the first block that holds the text being found.
+                    .background { if block.id == found { Color.clear.id(FindMark.anchor) } }
             }
         }
         .lineSpacing(3.5)
         .frame(maxWidth: fills ? .infinity : nil, alignment: .leading)
+        .opensReferences(references)
+    }
+}
+
+/// What a text parses to, kept while there is room: a message is parsed once, not each time it is drawn.
+@MainActor
+enum MarkdownCache {
+    private final class Box<Value>: NSObject {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    private static let parsed: NSCache<NSString, Box<[MarkdownBlock]>> = {
+        let cache = NSCache<NSString, Box<[MarkdownBlock]>>()
+        cache.totalCostLimit = 8_000_000
+        return cache
+    }()
+    private static let inlines: NSCache<NSString, Box<AttributedString>> = {
+        let cache = NSCache<NSString, Box<AttributedString>>()
+        cache.countLimit = 2_000
+        return cache
+    }()
+
+    static func blocks(_ text: String) -> [MarkdownBlock] {
+        let key = text as NSString
+        if let hit = parsed.object(forKey: key) { return hit.value }
+        let blocks = MarkdownParser.blocks(text)
+        parsed.setObject(Box(blocks), forKey: key, cost: text.utf8.count)
+        return blocks
+    }
+
+    static func inline(_ source: String, linking: Bool, make: () -> AttributedString?) -> AttributedString? {
+        let key = "\(linking ? "1" : "0")\(source)" as NSString
+        if let hit = inlines.object(forKey: key) { return hit.value }
+        guard let made = make() else { return nil }
+        inlines.setObject(Box(made), forKey: key)
+        return made
     }
 }
 
@@ -26,7 +68,7 @@ struct MarkdownBlockView: View {
         case .paragraph(_, let inline):
             InlineText(inline)
         case .heading(_, let level, let inline):
-            InlineText(inline).font(level <= 1 ? .title3.weight(.semibold) : level == 2 ? .headline : .callout.weight(.semibold))
+            InlineText(inline).font(level <= 1 ? .title3.weight(.bold) : level == 2 ? .headline : .callout.weight(.semibold))
         case .code(_, let language, let code):
             CodeCard(language: language, code: code)
         case .quote(_, let blocks):
@@ -39,20 +81,26 @@ struct MarkdownBlockView: View {
         case .list(_, let ordered, let items):
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    let task = Self.task(item)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Group {
-                            if ordered {
+                            if let task {
+                                TaskMark(done: task.done)
+                            } else if ordered {
                                 Text("\(index + 1).").monospacedDigit().foregroundStyle(Theme.Palette.muted)
                             } else {
                                 Circle().fill(Theme.Palette.muted).frame(width: 5, height: 5)
                                     .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3.5 }
                             }
                         }
-                        .frame(minWidth: 12, alignment: ordered ? .trailing : .center)
+                        .frame(minWidth: 12, alignment: ordered && task == nil ? .trailing : .center)
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(item) { MarkdownBlockView(block: $0) }
+                            ForEach(task?.blocks ?? item) { MarkdownBlockView(block: $0) }
                         }
+                        .foregroundStyle(task?.done == true ? Theme.Palette.muted : Color.primary)
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityValue(task.map { $0.done ? "Done" : "Not done" } ?? "")
                 }
             }
         case .table(_, let header, let rows):
@@ -61,29 +109,64 @@ struct MarkdownBlockView: View {
             Divider()
         }
     }
-}
 
-private extension View {
-    /// The one ground for what an agent sets apart from its text: code and tables.
-    func outputCard() -> some View {
-        background(Theme.Palette.card)
-            .clipShape(Theme.shape(Theme.Radius.control + 2))
-            .overlay(Theme.shape(Theme.Radius.control + 2).stroke(Theme.Palette.border, lineWidth: 0.5))
+    /// A task-list item: whether it is done, and its blocks without the box the parser wrote.
+    private static func task(_ item: [MarkdownBlock]) -> (done: Bool, blocks: [MarkdownBlock])? {
+        guard case .paragraph(let id, let inline) = item.first, let task = MarkdownParser.task(inline) else { return nil }
+        return (task.done, [.paragraph(id: id, inline: task.text)] + item.dropFirst())
     }
 }
 
-/// Code under its language's name, with a button that copies it.
+/// A task's box, drawn: empty, or filled with its tick.
+private struct TaskMark: View {
+    let done: Bool
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(done ? Theme.Palette.success.opacity(0.9) : Color.clear)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(done ? Color.clear : Theme.Palette.controlBorder, lineWidth: 1.5)
+            if done {
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy)).foregroundStyle(Theme.Palette.card)
+            }
+        }
+        .frame(width: 15, height: 15)
+        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2.5 }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Code under its language's name, in its colours. Its header wraps the
+/// lines, opens the code on the whole screen, and copies it. A long block
+/// shows its start here and the rest on that screen.
 private struct CodeCard: View {
     let language: String?
     let code: String
     @State private var copied = false
+    @State private var wrap = false
+    @State private var whole = false
+    @State private var coloured: AttributedString?
+    @Environment(\.findQuery) private var findQuery
+
+    /// The most lines a block shows in the conversation.
+    private static let lines = 60
 
     var body: some View {
+        let head = Self.head(code)
+        let name = language.flatMap { $0.isEmpty ? nil : $0 }
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.flatMap { $0.isEmpty ? nil : $0 } ?? "code")
+            HStack(spacing: 0) {
+                Text(name ?? "code")
                     .font(Theme.Typeface.codeSmall).foregroundStyle(Theme.Palette.muted)
                 Spacer(minLength: 12)
+                CardGlyphButton(title: wrap ? "Do not wrap lines" : "Wrap lines", symbol: "arrow.turn.down.left", identifier: "code-wrap", on: wrap) {
+                    wrap.toggle()
+                }
+                .accessibilityValue(wrap ? "On" : "Off")
+                CardGlyphButton(title: "Open on the whole screen", symbol: "arrow.up.left.and.arrow.down.right", identifier: "code-whole") {
+                    whole = true
+                }
                 Button {
                     UIPasteboard.general.string = code
                     copied = true
@@ -94,18 +177,63 @@ private struct CodeCard: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Copied" : "Copy code")
+                .accessibilityIdentifier("code-copy")
             }
             .padding(.leading, 14)
             Divider()
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code).font(Theme.Typeface.code).textSelection(.enabled).padding(.horizontal, 14).padding(.vertical, 12)
+            if wrap {
+                text(head.text)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) { text(head.text) }
+            }
+            if head.more > 0 {
+                Divider()
+                Button {
+                    whole = true
+                } label: {
+                    Text("Show all \(head.total) lines")
+                        .font(.footnote.weight(.medium)).foregroundStyle(Theme.Palette.muted)
+                        .frame(maxWidth: .infinity, minHeight: 36).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("code-show-all")
             }
         }
         .outputCard()
+        .task(id: head.text) {
+            guard name != nil, CodeHighlight.cached(head.text, language: name) == nil else { return }
+            coloured = await CodeHighlight.text(head.text, language: name)
+        }
         .task(id: copied) {
             guard copied, (try? await Task.sleep(for: .seconds(2))) != nil else { return }
             copied = false
         }
+        .fullScreenCover(isPresented: $whole) {
+            CodeScreen(title: name ?? "Code", content: .code(code, language: name, first: 1, marked: nil))
+        }
+    }
+
+    private func text(_ head: String) -> some View {
+        var shown = CodeHighlight.cached(head, language: language) ?? coloured ?? AttributedString(head)
+        if let findQuery { FindMark.mark(findQuery, in: &shown, with: Theme.Palette.warning.opacity(0.4)) }
+        return Text(shown)
+            .font(Theme.Typeface.code).textSelection(.enabled)
+            .fixedSize(horizontal: !wrap, vertical: true)
+            .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 12)
+    }
+
+    /// The first `lines` lines of `code`, and how many it has in all.
+    private static func head(_ code: String) -> (text: String, total: Int, more: Int) {
+        var total = 1
+        var cut: String.Index?
+        for index in code.utf8.indices where code.utf8[index] == 0x0A {
+            if total == lines { cut = index }
+            total += 1
+        }
+        // A few lines over are shown rather than put behind a button.
+        guard let cut, total > lines + 8 else { return (code, total, 0) }
+        return (String(code[..<cut]), total, total - lines)
     }
 }
 
@@ -149,8 +277,13 @@ private struct MarkdownTable: View {
 }
 
 /// Inline Markdown through Foundation's parser; falls back to plain text.
+/// Where the conversation can open what text points at, the file paths,
+/// thread, plan and brief names and web addresses in it are links.
 struct InlineText: View {
     let source: String
+
+    @Environment(\.findQuery) private var findQuery
+    @Environment(\.referenceContext) private var references
 
     init(_ source: String) {
         self.source = source
@@ -158,7 +291,7 @@ struct InlineText: View {
 
     var body: some View {
         Group {
-            if let attributed = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            if let attributed = Self.attributed(source, finding: findQuery, linking: references != nil) {
                 Text(attributed)
             } else {
                 Text(source)
@@ -167,5 +300,35 @@ struct InlineText: View {
         .textSelection(.enabled)
         // Wraps, and is never cut short, however little height it is offered.
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private static func attributed(_ source: String, finding query: String?, linking: Bool) -> AttributedString? {
+        guard var text = MarkdownCache.inline(source, linking: linking, make: { parsed(source, linking: linking) }) else { return nil }
+        FindMark.mark(query, in: &text, with: Theme.Palette.warning.opacity(0.4))
+        return text
+    }
+
+    private static func parsed(_ source: String, linking: Bool) -> AttributedString? {
+        guard var text = try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else { return nil }
+        var links: [(Range<AttributedString.Index>, URL)] = []
+        for run in text.runs {
+            let code = run.inlinePresentationIntent?.contains(.code) == true
+            if code { text[run.range].backgroundColor = Theme.Palette.code }
+            guard linking, run.link == nil else { continue }
+            let words = String(text[run.range].characters)
+            if code {
+                if let url = TextReference(target: words, bareFile: true)?.url { links.append((run.range, url)) }
+                continue
+            }
+            for found in TextReference.scan(words) {
+                guard let url = found.reference.url else { continue }
+                let characters = text.characters
+                let start = characters.index(run.range.lowerBound, offsetBy: words.distance(from: words.startIndex, to: found.range.lowerBound))
+                let end = characters.index(start, offsetBy: words.distance(from: found.range.lowerBound, to: found.range.upperBound))
+                links.append((start..<end, url))
+            }
+        }
+        for (range, url) in links { text[range].link = url }
+        return text
     }
 }

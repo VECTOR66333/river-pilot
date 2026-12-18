@@ -265,12 +265,21 @@ fn rows() -> Vec<Row> {
         // turn. The other Chat Completions servers are sent none: a strict
         // one refuses a field it does not know.
         Row {
+            name: "Chat Completions with structured reasoning, keyed by the thread",
+            routes: &["openrouter/openrouter"],
+            api: Api::Chat,
+            shape: Dialect {
+                open_router: true,
+                ..keyed_chat.clone()
+            },
+            seat: false,
+            models: &["openrouter/auto-code", "vendor/model:free"],
+            system: SystemPrompt::SystemMessage,
+            cache_key: CacheKey::Thread,
+        },
+        Row {
             name: "Chat Completions, keyed by the thread",
-            routes: &[
-                "openrouter/openrouter",
-                "fireworks/fireworks",
-                "cerebras/cerebras",
-            ],
+            routes: &["fireworks/fireworks", "cerebras/cerebras"],
             api: Api::Chat,
             shape: keyed_chat,
             seat: false,
@@ -292,6 +301,7 @@ fn shape(dialect: &Dialect) -> Dialect {
         message_phases,
         cache_key,
         chat_cache_key,
+        open_router,
         cache_breakpoints,
         annotations,
         hosted_search,
@@ -309,6 +319,7 @@ fn shape(dialect: &Dialect) -> Dialect {
         message_phases,
         cache_key,
         chat_cache_key,
+        open_router,
         cache_breakpoints,
         annotations,
         hosted_search,

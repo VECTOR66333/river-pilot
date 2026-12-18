@@ -59,7 +59,7 @@ fn print_report(dirs: &Dirs, as_json: bool) -> Result<()> {
     let config = river_pilot_core::config::load(&dirs.config)?;
     let provider_ready = !config.providers.is_empty();
     let workspace_ready = !config.default_workspace.is_empty();
-    let github = github_status();
+    let github = github_status(&dirs.root);
     let report = json!({
         "profile": profile(dirs),
         "steps": [
@@ -109,8 +109,16 @@ fn profile(dirs: &Dirs) -> Value {
     })
 }
 
-fn github_status() -> Value {
+fn github_status(root: &Path) -> Value {
     const GH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+    if let Err(error) = river_pilot_core::team_sharing::seed_sandboxed_workspaces_from_root(root) {
+        return json!({
+            "ok": false,
+            "optional": true,
+            "installed": false,
+            "next": format!("Optional: could not read this profile's team-sharing sandbox state ({error:#}), so GitHub CLI (`gh`) was skipped.")
+        });
+    }
     let Ok(mut status_cmd) = river_pilot_harness::environment::grouped_blocking("gh") else {
         return json!({
             "ok": false,
@@ -279,12 +287,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
-    fn github_status_refuses_shared_gh_wrapper() -> Result<()> {
-        if let Some(shared_ws) = std::env::var_os("RIVER_PILOT_TEST_ONBOARD_SHARED_WS") {
+    fn github_status_loads_sandboxed_checkouts_and_refuses_shared_gh_wrapper() -> Result<()> {
+        if let Some(root) = std::env::var_os("RIVER_PILOT_TEST_ONBOARD_ROOT") {
             let marker =
                 PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_ONBOARD_MARKER").unwrap());
-            river_pilot_harness::environment::register_shared_workspace(PathBuf::from(shared_ws));
-            let status = github_status();
+            let status = github_status(Path::new(&root));
             assert_eq!(status["installed"], json!(false), "{status}");
             assert_eq!(status["ok"], json!(false), "{status}");
             assert!(
@@ -295,11 +302,17 @@ mod tests {
         }
 
         let dir = tempfile::tempdir()?;
+        let profile_root = dir.path().join("profile");
         let shared_ws = dir.path().join("shared-ws");
         let evil_bin = dir.path().join("evil-bin");
         let marker = dir.path().join("gh-wrapper-ran");
+        fs_err::create_dir_all(&profile_root)?;
         fs_err::create_dir_all(&shared_ws)?;
         fs_err::create_dir_all(&evil_bin)?;
+        fs_err::write(
+            profile_root.join("sandboxed-checkouts.json"),
+            serde_json::to_string(&vec![shared_ws.to_string_lossy().into_owned()])?,
+        )?;
         let wrapper = shared_ws.join("gh-wrapper");
         fs_err::write(
             &wrapper,
@@ -313,11 +326,11 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
-                "onboarding::tests::github_status_refuses_shared_gh_wrapper",
+                "onboarding::tests::github_status_loads_sandboxed_checkouts_and_refuses_shared_gh_wrapper",
                 "--nocapture",
             ])
             .env("PATH", &evil_path)
-            .env("RIVER_PILOT_TEST_ONBOARD_SHARED_WS", &shared_ws)
+            .env("RIVER_PILOT_TEST_ONBOARD_ROOT", &profile_root)
             .env("RIVER_PILOT_TEST_ONBOARD_MARKER", &marker)
             .output()?;
         assert!(

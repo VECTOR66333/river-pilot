@@ -66,22 +66,19 @@ struct PullRequestsView: View {
 }
 
 /// A pull request: its title, number and project, then pills for checks,
-/// review and queue. A tap opens it on GitHub; its thread is in the menu.
+/// review and queue. A tap opens its page here; its thread and GitHub are in the menu.
 struct PullRequestRow: View {
     let model: AppModel
     let hosted: HostedPR
     var detail: String?
     var plain = false
     @Environment(\.openURL) private var openURL
+    @State private var showing = false
 
     var body: some View {
         let pr = hosted.pr
         Button {
-            if let url = pr.gitHubURL {
-                openURL(url)
-            } else {
-                model.push(.thread(hosted.threadKey))
-            }
+            showing = true
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "arrow.triangle.pull")
@@ -115,10 +112,14 @@ struct PullRequestRow: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button("Open thread", systemImage: "bubble.left") { model.push(.thread(hosted.threadKey)) }
+            if let page = pr.gitHubURL {
+                Button("Open in browser", systemImage: "safari") { openURL(page) }
+            }
             if let url = URL(string: pr.url) {
                 Button("Copy link", systemImage: "link") { UIPasteboard.general.url = url }
             }
         }
+        .sheet(isPresented: $showing) { PullRequestDetailSheet(model: model, opened: hosted).reportsScreen(.pullRequest, to: model) }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("pr-\(pr.id)")
     }

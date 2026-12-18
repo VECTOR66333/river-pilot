@@ -2406,6 +2406,11 @@ fn defaults_call_each_provider_directly_with_the_users_own_key() {
     });
     let keyed = [
         (
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Credential::Env("OPENROUTER_API_KEY".into()),
+        ),
+        (
             "openai",
             "https://api.openai.com/v1",
             Credential::Env("OPENAI_API_KEY".into()),

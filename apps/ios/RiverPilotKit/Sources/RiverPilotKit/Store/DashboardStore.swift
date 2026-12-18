@@ -8,6 +8,15 @@ public final class DashboardStore {
     public private(set) var loading: Set<String> = []
     public private(set) var errors: [String: String] = [:]
 
+    /// The merge asked for each pull request, by URL: shown where it was asked.
+    public private(set) var merges: [String: MergeState] = [:]
+
+    public enum MergeState: Equatable, Sendable {
+        case merging
+        case done(MergeReply)
+        case failed(String)
+    }
+
     static let settledLimit = 1000
 
     public init() {}
@@ -34,6 +43,96 @@ public final class DashboardStore {
             .filter { settled[$0.pr.url]?.settles($0.pr) != true }
             .sorted { $0.pr.url < $1.pr.url }
     }
+
+    // MARK: - One pull request
+
+    /// The computer that answers for a pull request: its thread's, when this phone reaches it.
+    public func host(for hosted: HostedPR, store: ThreadStore) -> HostState? {
+        store.host(hosted.threadKey.host) ?? store.host(hosted.hostId)
+    }
+
+    /// Why Merge is off, in a few words; nil when it can be asked now.
+    public func mergeObstacle(for hosted: HostedPR, store: ThreadStore) -> String? {
+        if let obstacle = hosted.pr.mergeObstacle { return obstacle }
+        guard let host = host(for: hosted, store: store) else { return "Its computer is not paired with this phone." }
+        guard store.connectionState(for: host.id) == .open, host.online else { return "\(host.name) is offline." }
+        guard host.snapshot?.capabilities?.mergePr == true else { return "Update River Pilot on \(host.name) to merge from here." }
+        return nil
+    }
+
+    /// Whether a failed check's log can be asked for now.
+    public func canReadLogs(for hosted: HostedPR, store: ThreadStore) -> Bool {
+        guard let host = host(for: hosted, store: store) else { return false }
+        return store.connectionState(for: host.id) == .open && host.online && host.snapshot?.capabilities?.mergePr == true
+    }
+
+    /// A failed check's log (`pr_check_log`).
+    public func checkLog(for hosted: HostedPR, check: String, store: ThreadStore) async throws -> String {
+        guard let host = host(for: hosted, store: store) else { throw DashboardError.unsupported }
+        let reply = try await store.call(
+            host: host.id, "pr_check_log",
+            args: ["threadId": .string(hosted.pr.threadId), "url": .string(hosted.pr.url), "check": .string(check)])
+        guard let log = PullRequestCheckLog.text(from: reply) else { throw DashboardError.unexpectedReply("The computer sent no log.") }
+        return log
+    }
+
+    /// Asks the pull request's computer to merge it (`merge_pr`). The state is
+    /// in `merges` at once, and the answer joins it whether or not the page
+    /// that asked is still open.
+    public func merge(_ hosted: HostedPR, method: MergeMethod, store: ThreadStore) {
+        let url = hosted.pr.url
+        guard merges[url] != .merging else { return }
+        if let obstacle = mergeObstacle(for: hosted, store: store) {
+            merges[url] = .failed(obstacle)
+            return
+        }
+        guard let host = host(for: hosted, store: store) else { return }
+        merges[url] = .merging
+        Task {
+            do {
+                let reply = try MergeReply(await store.call(
+                    host: host.id, "merge_pr",
+                    args: ["url": .string(url), "method": .string(method.rawValue), "threadId": .string(hosted.pr.threadId)]))
+                apply(reply.outcome, to: url)
+                merges[url] = .done(reply)
+                await refresh(store: store)
+            } catch {
+                merges[url] = .failed(Self.message(error))
+            }
+        }
+    }
+
+    /// Forgets a failed merge, so the sheet opens clean the next time.
+    public func clearMergeFailure(_ url: String) {
+        if case .failed = merges[url] { merges[url] = nil }
+    }
+
+    /// What a merge changed, before any host is asked again: a merged pull
+    /// request leaves the open ones, as one a host saw settled does.
+    func apply(_ outcome: MergeOutcome, to url: String, at now: Date = Date()) {
+        let checked = now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        for (host, var snapshot) in snapshots {
+            guard let index = snapshot.prs.firstIndex(where: { $0.url == url }) else { continue }
+            switch outcome {
+            case .merged:
+                snapshot.prs.remove(at: index)
+                snapshot.totalPRs = max(0, snapshot.totalPRs - 1)
+                snapshot.settled = (snapshot.settled ?? []).filter { $0.url != url } + [SettledPR(url: url, lastCheckedAt: checked)]
+            case .queued: snapshot.prs[index].mergeQueue = "queued"
+            case .armed: snapshot.prs[index].autoMerge = true
+            }
+            snapshots[host] = snapshot
+        }
+    }
+
+    /// What the computer said, without the call's name and host around it.
+    public nonisolated static func message(_ error: Error) -> String {
+        if case RelayError.hostError(_, _, let message) = error { return message }
+        return error.localizedDescription
+    }
+
+    /// Seeds a host's dashboard, for tests and previews.
+    func seed(_ snapshot: MobileDashboard, host: String) { snapshots[host] = snapshot }
 
     private var openURLs: Set<String> {
         Set(snapshots.values.flatMap { $0.prs.map(\.url) })
@@ -127,6 +226,15 @@ public final class DashboardStore {
     }
 }
 
-public enum DashboardError: Error {
+public enum DashboardError: Error, LocalizedError, Equatable {
     case unsupported
+    /// A reply that is not what the call answers with.
+    case unexpectedReply(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupported: "This computer cannot do this yet."
+        case .unexpectedReply(let message): message
+        }
+    }
 }

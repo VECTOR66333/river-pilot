@@ -61,35 +61,11 @@ struct ModelSheetRenderTests {
         }
     }
 
-    @Test func rendersCollapsedAndExpandedComposerLayout() throws {
+    @Test func rendersComposerLayout() throws {
         try RenderPreview.write("composer-states") {
             VStack(alignment: .leading, spacing: 18) {
-                // Collapsed 1-line state (unfocused & empty).
-                ComposerLayout(expanded: false) {
-                    Text("Message…")
-                        .foregroundStyle(Theme.Palette.subtle)
-                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                        .layoutValue(key: ComposerSlotKey.self, value: .input)
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .semibold))
-                        .frame(width: 40, height: 40)
-                        .layoutValue(key: ComposerSlotKey.self, value: .attach)
-                    HStack(spacing: 4) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(Theme.Palette.subtle)
-                            .frame(width: 40, height: 40)
-                            .background(Color.primary.opacity(0.07), in: Circle())
-                    }
-                    .layoutValue(key: ComposerSlotKey.self, value: .trailing)
-                }
-                .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)
-
-                // Expanded 2-row state (full-width multi-line text above borderless model selector + Stop/Send).
-                ComposerLayout(expanded: true) {
+                // Two rows (full-width multi-line text above borderless model selector + Stop/Send).
+                ComposerLayout {
                     Text(
                         "Focus on the sidebar cache first and skip image prefetch — notice how the input spans the entire width above both left and right controls."
                     )

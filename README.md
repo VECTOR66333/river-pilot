@@ -79,7 +79,8 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
   computer over Tailscale, a VPN or your Wi-Fi, with no relay.
 - **Private by default.** Your threads stay on your machines. River Pilot talks to
   the model providers you choose and to GitHub for updates, and sends no
-  telemetry.
+  telemetry. The iPhone app reports which of its pages and actions you
+  use ([Privacy](docs/privacy.md#usage-analytics-in-the-iphone-app)).
 - **Open source.** Apache-2.0, built in Rust and React.
 
 ## Install
@@ -137,8 +138,9 @@ For model access, choose **Use your own providers** and add one in
 - **Custom**: any OpenAI-compatible server, by its base URL and key;
 - a local server: Ollama or LM Studio.
 
-`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in the environment
-that launches River Pilot also works. Builds that include ChatGPT sign-in can use
+River Pilot also detects `OPENROUTER_API_KEY`, `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY` or `GEMINI_API_KEY` in its launch environment until you
+save a provider list. Builds that include ChatGPT sign-in can use
 a ChatGPT plan instead, and the first-run screen may offer a hosted sign-in.
 All of these are optional: River Pilot works fully with your own keys.
 [Connect a model](docs/providers.md) covers every option.

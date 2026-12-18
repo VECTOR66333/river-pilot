@@ -522,18 +522,22 @@ private struct RemotePictureLightboxSheet: View {
                     .tint(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.18), in: Circle())
+            HStack(spacing: 12) {
+                if let shown { LightboxShareButton(image: shown, name: attachment.name) }
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.18), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("picture-close")
             }
-            .buttonStyle(.plain)
             .padding(18)
-            .accessibilityLabel("Close")
         }
         .task {
             if let hit = AttachmentPreviewCache.image(host: source.host, cwd: source.cwd, path: attachment.path) {
@@ -866,6 +870,26 @@ private struct VideoLightboxSheet: View {
     }
 }
 
+/// Share, in a picture's lightbox: hands the picture shown to the system's share sheet.
+private struct LightboxShareButton: View {
+    let image: UIImage
+    let name: String
+
+    var body: some View {
+        let picture = Image(uiImage: image)
+        ShareLink(item: picture, preview: SharePreview(name, image: picture)) {
+            Image(systemName: "square.and.arrow.up")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .background(Color.white.opacity(0.18), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Share")
+        .accessibilityIdentifier("picture-share")
+    }
+}
+
 private struct PictureLightboxView: View {
     let image: UIImage
     let label: String
@@ -881,18 +905,22 @@ private struct PictureLightboxView: View {
                 .accessibilityLabel(label)
                 .accessibilityIdentifier("picture-whole")
                 .onTapGesture { dismiss() }
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color.white.opacity(0.18), in: Circle())
+            HStack(spacing: 12) {
+                LightboxShareButton(image: image, name: label)
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.white.opacity(0.18), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("picture-close")
             }
-            .buttonStyle(.plain)
             .padding(18)
-            .accessibilityLabel("Close")
         }
     }
 }

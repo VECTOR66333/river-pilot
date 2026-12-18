@@ -1,12 +1,16 @@
 import RiverPilotKit
 import SwiftUI
+import UserNotifications
 
-/// Paired computers, appearance, and Advanced diagnostics.
+/// The PR's grouped Settings: paired computers with how each is reached,
+/// appearance and reading, and storage and diagnostics. Adding a computer
+/// opens the pairing scanner.
 struct SettingsView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(SampleMode.self) private var sample: SampleMode?
     @AppStorage(Appearance.key) private var appearance = Appearance.automatic
+    @AppStorage(PaletteID.key) private var palette = PaletteID.standard
     @State private var forgetting: (id: String, name: String)?
 
     private var entries: [HostState] { model.knownComputerEntries }
@@ -20,137 +24,50 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            List {
                 if let notice = model.notice {
                     Section {
                         Label(notice, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                             .accessibilityIdentifier("settings-notice")
                     }
+                    .listRowBackground(Theme.Palette.card)
                 }
+                computers
                 Section {
-                    if entries.isEmpty {
-                        Text("Open River Pilot on a paired computer to connect.").foregroundStyle(.secondary)
-                    }
-                    ForEach(entries) { host in
-                        let direct = model.isDirectlyPaired(host.id)
-                        let status = model.pairingStatuses[host.id]
-                        let canDirect = model.canDirectPair(host)
-                        let connecting = model.directPairingHostId == host.id && !model.directPairIsAutomatic
-                        let directError = direct ? nil : model.directPairErrors[host.id]
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 10) {
-                                Button {
-                                    model.chooseOrderingHost(host.id)
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Circle()
-                                            .fill(dotColor(host: host, direct: direct, status: status))
-                                            .frame(width: 8, height: 8)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(host.name).foregroundStyle(.primary)
-                                            Text(hostDetail(host: host, direct: direct, status: status))
-                                                .font(.footnote)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        if host.id == shownHostId, entries.count > 1 {
-                                            Image(systemName: "checkmark")
-                                                .font(.footnote.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(host.id == shownHostId ? .isSelected : [])
-                                if model.isSample {
-                                    EmptyView()
-                                } else if direct {
-                                    Button("Forget", role: .destructive) {
-                                        forgetting = (id: host.id, name: host.name)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.footnote.weight(.medium))
-                                    .accessibilityIdentifier("forget-computer-\(host.id)")
-                                } else if connecting {
-                                    HStack(spacing: 6) {
-                                        ProgressView().controlSize(.small)
-                                        Text("Connecting…").font(.footnote).foregroundStyle(.secondary)
-                                    }
-                                    .accessibilityIdentifier("connect-directly-progress-\(host.id)")
-                                } else if canDirect {
-                                    Button("Connect directly") { model.connectDirectly(hostId: host.id) }
-                                        .buttonStyle(.borderless)
-                                        .font(.footnote.weight(.medium))
-                                        .disabled((model.directPairingHostId != nil && !model.directPairIsAutomatic) || model.pairingState.isPairing)
-                                        .accessibilityIdentifier("connect-directly-\(host.id)")
-                                }
-                            }
-                            if canDirect || connecting {
-                                Text("Pairs this phone directly with this computer so it works even when your desktop is off.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            if let directError {
-                                Text(directError).font(.caption).foregroundStyle(Theme.Palette.error)
-                                    .accessibilityIdentifier("connect-directly-error-\(host.id)")
-                            }
+                    NavigationLink { AppearanceSettingsView(model: model).reportsScreen(.appearance, to: model) } label: {
+                        HStack {
+                            Label("Appearance", systemImage: "paintpalette")
+                            Spacer()
+                            Text(palette.name).foregroundStyle(.secondary)
                         }
                     }
-                    if model.isSample {
-                        // The sample's model pairs with nothing: a computer is added once out of it.
-                        Button("Exit sample") { sample?.leave() }
-                            .accessibilityIdentifier("settings-leave-sample")
-                    } else {
-                        NavigationLink("Add a computer") {
-                            PairingView(model: model, adding: true)
-                        }
-                        .accessibilityIdentifier("add-computer")
+                    .accessibilityIdentifier("settings-appearance")
+                    NavigationLink { NotificationSettingsView(model: model).reportsScreen(.notifications, to: model) } label: {
+                        Label("Notifications", systemImage: "bell.badge")
                     }
-                } header: {
-                    Text("Computers")
-                } footer: {
-                    if model.isSample {
-                        Text("These threads are invented. Nothing you do here leaves this iPhone.")
-                    } else if entries.count > 1 {
-                        Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to filter to it." : "Threads shows the list of the computer with the tick.")
+                    .accessibilityIdentifier("settings-notifications")
+                    NavigationLink { StorageSettingsView(model: model).reportsScreen(.storage, to: model) } label: {
+                        Label("Storage & diagnostics", systemImage: "internaldrive")
                     }
+                    .accessibilityIdentifier("settings-storage")
                 }
-                Section {
-                    Picker("Appearance", selection: $appearance) {
-                        ForEach(Appearance.allCases) { Text($0.title).tag($0) }
-                    }
-                    Toggle(
-                        "Fold idle threads",
-                        isOn: Binding(get: { model.foldIdleThreads }, set: { model.chooseFoldIdleThreads($0) })
-                    )
-                    .accessibilityIdentifier("fold-idle-threads")
-                } header: {
-                    Text("Appearance")
-                } footer: {
-                    Text("Hides quiet threads unused for an hour once a group has more than four.")
-                }
-                Section {
-                    NavigationLink("Advanced") { AdvancedSettingsView(model: model) }
-                        .accessibilityIdentifier("advanced")
-                    LabeledContent("Version", value: BuildInfo(bundle: .main).label)
-                    NavigationLink("Third-party licenses") { ThirdPartyLicensesView() }
-                        .accessibilityIdentifier("third-party-licenses")
-                    if let privacy = BuildInfo.link(key: "RiverPilotPrivacyURL") {
-                        Link("Privacy policy", destination: privacy).accessibilityIdentifier("privacy-policy")
-                    }
-                    if let support = BuildInfo.link(key: "RiverPilotSupportURL") {
-                        Link("Support", destination: support).accessibilityIdentifier("support")
-                    }
-                }
+                .listRowBackground(Theme.Palette.card)
+                .labelStyle(SettingsLabelStyle())
+                about
             }
+            .listStyle(.insetGrouped)
+        .themedList()
+            .themedList()
+            // Rows that act read in ink; a destructive one stays red.
+            .tint(.primary)
             .confirmationDialog(
-                forgetting.map { "Forget \($0.name)?" } ?? "",
+                forgetting.map { "Disconnect \($0.name)?" } ?? "",
                 isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
                 titleVisibility: .visible
             ) {
                 if let target = forgetting {
-                    Button("Forget", role: .destructive) {
+                    Button("Disconnect", role: .destructive) {
                         forgetting = nil
                         Task {
                             await model.forget(hostId: target.id)
@@ -161,38 +78,657 @@ struct SettingsView: View {
                 }
             } message: {
                 if let target = forgetting {
-                    Text("This phone unpairs from \(target.name) and must pair again to connect.")
+                    Text("This iPhone forgets \(target.name) and must pair again to connect.")
                 }
             }
-            .scrollContentBackground(.hidden)
-            .background(Theme.Palette.page)
-            .listRowBackground(Theme.Palette.card)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .tint(Color.primary)
+                        .accessibilityIdentifier("settings-done")
+                }
             }
         }
     }
 
-    private func dotColor(host: HostState, direct: Bool, status: PairingConnectionStatus?) -> Color {
-        if host.online { return Theme.Palette.success }
-        if direct, status?.state == .connecting { return Theme.Palette.subtle }
-        return Theme.Palette.subtle
+    // MARK: Paired computers
+
+    @ViewBuilder
+    private var computers: some View {
+        Section {
+            if entries.isEmpty {
+                Text("Open River Pilot on a paired computer to connect.").foregroundStyle(.secondary)
+            }
+            ForEach(entries) { host in
+                computerRow(host)
+            }
+            if model.isSample {
+                // The sample's model pairs with nothing: a computer is added once out of it.
+                Button { sample?.leaveToPair() } label: {
+                    Label("Pair a computer", systemImage: "plus.circle")
+                }
+                .accessibilityIdentifier("add-computer")
+                Button(role: .destructive) { sample?.leave() } label: {
+                    Label("Leave sample computer", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                .accessibilityIdentifier("settings-leave-sample")
+            } else {
+                NavigationLink {
+                    PairingView(model: model, adding: true).reportsScreen(.pairing, to: model)
+                } label: {
+                    Label("Pair another computer", systemImage: "plus.circle")
+                }
+                .accessibilityIdentifier("add-computer")
+                if !entries.isEmpty {
+                    Button {
+                        model.reconnect()
+                        model.store.resync()
+                    } label: {
+                        Label("Reconnect all", systemImage: "arrow.clockwise")
+                    }
+                    .accessibilityIdentifier("reconnect-all")
+                }
+            }
+        } header: {
+            Text("Paired computers & VMs")
+        } footer: {
+            if model.isSample {
+                Text("These threads are invented. Nothing you do here leaves this iPhone. Pairing a computer leaves the sample.")
+            } else if entries.count > 1 {
+                Text(model.isUnifiedSidebar ? "Threads shows all computers together. Tap a computer to show only its threads." : "Threads shows the computer marked Shown.")
+            }
+        }
+        .listRowBackground(Theme.Palette.card)
+        .labelStyle(SettingsLabelStyle())
     }
 
-    private func hostDetail(host: HostState, direct: Bool, status: PairingConnectionStatus?) -> String {
+    private func computerRow(_ host: HostState) -> some View {
+        let direct = model.isDirectlyPaired(host.id)
+        let canDirect = model.canDirectPair(host)
+        let connecting = model.directPairingHostId == host.id && !model.directPairIsAutomatic
+        let directError = direct ? nil : model.directPairErrors[host.id]
+        let route = route(host, direct: direct)
+        let shown = host.id == shownHostId && entries.count > 1
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Button { model.chooseOrderingHost(host.id) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            HostGlyph(name: host.name, online: host.online)
+                            Text(host.name).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                            Spacer(minLength: 6)
+                            RoutePill(route: route)
+                        }
+                        HStack {
+                            Text(detail(host, direct: direct)).font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                            Spacer(minLength: 6)
+                            if shown { Text("Shown").font(.caption.weight(.medium)).foregroundStyle(.primary) }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(shown ? .isSelected : [])
+                .accessibilityIdentifier("computer-\(host.id)")
+                if !model.isSample {
+                    Menu {
+                        if entries.count > 1 {
+                            Button { model.chooseOrderingHost(host.id) } label: {
+                                Label("Show in Threads", systemImage: "list.bullet")
+                            }
+                        }
+                        if canDirect {
+                            Button { model.connectDirectly(hostId: host.id) } label: {
+                                Label("Connect directly", systemImage: "point.3.connected.trianglepath.dotted")
+                            }
+                            .disabled((model.directPairingHostId != nil && !model.directPairIsAutomatic) || model.pairingState.isPairing)
+                        }
+                        if direct {
+                            Button(role: .destructive) { forgetting = (id: host.id, name: host.name) } label: {
+                                Label("Disconnect…", systemImage: "trash")
+                            }
+                            .accessibilityIdentifier("forget-computer-\(host.id)")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 30, height: 30)
+                            .overlay(Circle().stroke(Theme.Palette.controlBorder, lineWidth: 1))
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("\(host.name) actions")
+                    .accessibilityIdentifier("computer-menu-\(host.id)")
+                }
+            }
+            if connecting {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Connecting directly…").font(.footnote).foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("connect-directly-progress-\(host.id)")
+            } else if canDirect {
+                Button("Connect directly") { model.connectDirectly(hostId: host.id) }
+                    .buttonStyle(.borderless)
+                    .font(.footnote.weight(.medium))
+                    .tint(.primary)
+                    .disabled((model.directPairingHostId != nil && !model.directPairIsAutomatic) || model.pairingState.isPairing)
+                    .accessibilityIdentifier("connect-directly-\(host.id)")
+                Text("Pairs this iPhone with this computer itself, so it works even when your desktop is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let directError {
+                Text(directError).font(.caption).foregroundStyle(Theme.Palette.error)
+                    .accessibilityIdentifier("connect-directly-error-\(host.id)")
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            if direct, !model.isSample {
+                Button("Disconnect…", role: .destructive) { forgetting = (id: host.id, name: host.name) }
+            }
+        }
+    }
+
+    /// How the phone reaches a computer now.
+    private func route(_ host: HostState, direct: Bool) -> RoutePill.Route {
+        guard host.online else { return .offline }
+        guard direct else { return .proxied }
+        guard let pairing = model.pairing(for: host.id), pairing.movedToIroh else { return .direct }
+        switch model.connectionPaths[host.id]?.kind {
+        case .relayed: return .relayed
+        case .direct: return .direct
+        default: return model.isSample ? .direct : .connecting
+        }
+    }
+
+    private func detail(_ host: HostState, direct: Bool) -> String {
         let threads = host.snapshot?.threads.filter { $0.placement == .active }.count
-        if host.online {
-            return ["Online", threads.map { $0 == 1 ? "1 thread" : "\($0) threads" }].compactMap { $0 }.joined(separator: " · ")
+        let via = direct || model.pairings.count != 1 ? nil : model.pairings.first.map { "via \($0.hostName)" }
+        let seen = !host.online && host.lastSeen > .distantPast ? "seen \(host.lastSeen.formatted(.relative(presentation: .named)))" : nil
+        return [threads.map { $0 == 1 ? "1 thread" : "\($0) threads" }, via, seen].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var about: some View {
+        Section {
+            HStack {
+                Label("Version", systemImage: "info.circle")
+                Spacer()
+                Text(BuildInfo(bundle: .main).label).foregroundStyle(.secondary)
+            }
+            NavigationLink { ThirdPartyLicensesView().reportsScreen(.licenses, to: model) } label: {
+                Label("Third-party licenses", systemImage: "doc.text")
+            }
+            .accessibilityIdentifier("third-party-licenses")
+            if let privacy = BuildInfo.link(key: "RiverPilotPrivacyURL") {
+                Link(destination: privacy) { Label("Privacy policy", systemImage: "hand.raised") }
+                    .accessibilityIdentifier("privacy-policy")
+            }
+            if let support = BuildInfo.link(key: "RiverPilotSupportURL") {
+                Link(destination: support) { Label("Support", systemImage: "questionmark.circle") }
+                    .accessibilityIdentifier("support")
+            }
         }
-        if direct, status?.state == .connecting {
-            return "Connecting…"
+        .listRowBackground(Theme.Palette.card)
+        .labelStyle(SettingsLabelStyle())
+    }
+}
+
+/// The theme, light or dark, the reading text size and folding.
+struct AppearanceSettingsView: View {
+    let model: AppModel
+    @AppStorage(Appearance.key) private var appearance = Appearance.automatic
+    @AppStorage(PaletteID.key) private var palette = PaletteID.standard
+    @AppStorage(ReadingSize.key) private var readingSize = ReadingSize.standard
+    @AppStorage(Theme.pureBlackKey) private var pureBlack = false
+    @AppStorage(Theme.showNeedsYouKey) private var showNeedsYou = true
+
+    var body: some View {
+        List {
+            Section {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Appearance.allCases) { mode in
+                        ModeCard(mode: mode, chosen: mode == appearance) { appearance = mode }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings-theme")
+                Toggle(isOn: $pureBlack) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pure black")
+                        Text("In dark, true black behind threads and conversations, for an OLED screen.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .tint(Theme.Palette.success)
+                .accessibilityIdentifier("pure-black")
+            } header: {
+                Text("Mode")
+            }
+            .listRowBackground(Theme.Palette.card)
+            .listRowBackground(Theme.Palette.card)
+            Section {
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 12) {
+                            ForEach(PaletteID.allCases) { choice in
+                                PaletteCard(palette: choice, chosen: choice == palette) { palette = choice }
+                                    .id(choice)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                    .scrollIndicators(.hidden)
+                    .onAppear { reader.scrollTo(palette, anchor: .center) }
+                }
+                .listRowInsets(EdgeInsets())
+            } header: {
+                Text("Theme")
+            }
+            .listRowBackground(Theme.Palette.card)
+            Section("Reading") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Text size")
+                        Spacer()
+                        Text("\(Int(readingSize)) pt").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Slider(value: Binding(get: { readingSize }, set: { readingSize = $0.rounded() }), in: ReadingSize.range) {
+                        Text("Reading text size")
+                    } minimumValueLabel: {
+                        Image(systemName: "textformat.size.smaller").foregroundStyle(.secondary)
+                    } maximumValueLabel: {
+                        Image(systemName: "textformat.size.larger").foregroundStyle(.secondary)
+                    }
+                    .tint(.primary)
+                    .accessibilityValue("\(Int(readingSize)) points")
+                    .accessibilityIdentifier("reading-size")
+                    Text("All checks pass. Ready to open the pull request?")
+                        .font(ReadingSize.font(readingSize))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.Palette.canvas, in: Theme.shape(Theme.Radius.bubble))
+                        .overlay(Theme.shape(Theme.Radius.bubble).stroke(Theme.Palette.border, lineWidth: 1))
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 4)
+            }
+            .listRowBackground(Theme.Palette.card)
+            Section {
+                Toggle(isOn: Binding(get: { model.foldIdleThreads }, set: { model.chooseFoldIdleThreads($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Fold quiet threads")
+                        Text("Hides threads unused for an hour once a warp has more than four.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .tint(Theme.Palette.success)
+                .accessibilityIdentifier("fold-idle-threads")
+                Toggle(isOn: $showNeedsYou) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show Needs you")
+                        Text("A count above the tabs of the threads waiting on you, which opens them in one list.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .tint(Theme.Palette.success)
+                .accessibilityIdentifier("show-needs-you")
+            } header: {
+                Text("Threads")
+            }
+            .listRowBackground(Theme.Palette.card)
         }
-        if host.lastSeen > .distantPast {
-            return "Last seen \(host.lastSeen.formatted(.relative(presentation: .named)))"
+        .listStyle(.insetGrouped)
+        .themedList()
+        .navigationTitle("Appearance")
+        .navigationBarTitleDisplayMode(.inline)
+        // Which look was changed, never what to.
+        .onChange(of: appearance) { model.usage.track(.themeChanged(.mode)) }
+        .onChange(of: palette) { model.usage.track(.themeChanged(.palette)) }
+        .onChange(of: pureBlack) { model.usage.track(.themeChanged(.pureBlack)) }
+    }
+}
+
+/// Light, dark or the system's, shown as the app in the chosen theme; the
+/// system's is half of each.
+private struct ModeCard: View {
+    let mode: Appearance
+    let chosen: Bool
+    let choose: () -> Void
+
+    var body: some View {
+        Button(action: choose) {
+            VStack(spacing: 8) {
+                preview
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .inset(by: -3)
+                            .stroke(Color.primary, lineWidth: chosen ? 2 : 0)
+                    }
+                Text(mode.shortTitle)
+                    .font(.footnote.weight(chosen ? .semibold : .regular))
+                    .foregroundStyle(chosen ? .primary : .secondary)
+            }
+            .padding(.top, 3)
+            .contentShape(Rectangle())
         }
-        return "Offline"
+        .buttonStyle(.plain)
+        .accessibilityLabel(mode.shortTitle)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .accessibilityIdentifier("mode-\(mode.rawValue)")
+    }
+
+    @ViewBuilder private var preview: some View {
+        switch mode.colorScheme {
+        case .some(let scheme):
+            PaletteSwatch().environment(\.colorScheme, scheme)
+        case .none:
+            PaletteSwatch()
+                .environment(\.colorScheme, .light)
+                .overlay {
+                    PaletteSwatch()
+                        .environment(\.colorScheme, .dark)
+                        .mask { Diagonal() }
+                }
+        }
+    }
+}
+
+/// The lower right half of a rectangle, cut corner to corner.
+nonisolated private struct Diagonal: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.closeSubpath()
+        }
+    }
+}
+
+/// One theme in the row: the app in miniature, in that theme, over its name.
+private struct PaletteCard: View {
+    let palette: PaletteID
+    let chosen: Bool
+    let choose: () -> Void
+
+    var body: some View {
+        Button(action: choose) {
+            VStack(spacing: 8) {
+                PaletteSwatch()
+                    .environment(\.palette, palette)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .inset(by: -3)
+                            .stroke(Color.primary, lineWidth: chosen ? 2 : 0)
+                    }
+                Text(palette.name)
+                    .font(.footnote.weight(chosen ? .semibold : .regular))
+                    .foregroundStyle(chosen ? .primary : .secondary)
+            }
+            .padding(.top, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(palette.name)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .accessibilityIdentifier("palette-\(palette.rawValue)")
+    }
+}
+
+/// A theme in miniature: the list's ground, two cards of threads on it, and the accent.
+private struct PaletteSwatch: View {
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Circle().fill(Theme.Palette.accent).frame(width: 9, height: 9)
+                Capsule().fill(Theme.Palette.muted).frame(width: 28, height: 4)
+            }
+            card(lines: [44, 32], dot: Theme.Palette.unread)
+            card(lines: [38], dot: Theme.Palette.success)
+        }
+        .padding(8)
+        .frame(width: 96, height: 84, alignment: .topLeading)
+        .background(Theme.Palette.page, in: shape)
+        .overlay(shape.stroke(Theme.Palette.border, lineWidth: 1))
+        .accessibilityHidden(true)
+    }
+
+    private func card(lines: [CGFloat], dot: Color) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { index, width in
+                HStack(spacing: 4) {
+                    Circle().fill(index == 0 ? dot : Theme.Palette.subtle).frame(width: 5, height: 5)
+                    Capsule().fill(index == 0 ? Color.primary : Theme.Palette.muted).frame(width: width, height: 3)
+                }
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.Palette.card, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Theme.Palette.border, lineWidth: 0.5))
+    }
+}
+
+/// What River Pilot tells the user of while it runs, and whether iOS lets it.
+struct NotificationSettingsView: View {
+    let model: AppModel
+    @AppStorage(NotifyPreference.needsYou.rawValue) private var needsYou = true
+    @AppStorage(NotifyPreference.unread.rawValue) private var unread = true
+    @AppStorage(NotifyPreference.badge.rawValue) private var badge = true
+    @State private var status: UNAuthorizationStatus?
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        List {
+            Section {
+                toggle("Needs you", "A thread asks a question or for an approval.", $needsYou, "notify-needs-you")
+                toggle("Finished replies", "A thread you are not looking at finishes a reply.", $unread, "notify-unread")
+                toggle("Badge the app icon", "The number of threads that need you.", $badge, "notify-badge")
+            } footer: {
+                Text("River Pilot tells you while it is open and for a short while after you leave it. While it is closed, alerts arrive when iOS lets it refresh, so they can be late. Nothing is sent through a notification service.")
+            }
+            .listRowBackground(Theme.Palette.card)
+            Section {
+                Button {
+                    Task {
+                        if status == .notDetermined {
+                            _ = await Notifier.allowed(asking: true)
+                            await read()
+                        } else if let settings = URL(string: UIApplication.openNotificationSettingsURLString) {
+                            openURL(settings)
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label(status == .notDetermined ? "Allow notifications" : "Notification settings", systemImage: "bell")
+                        Spacer()
+                        Text(statusLabel).foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("notify-permission")
+            } footer: {
+                if status == .denied {
+                    Text("Notifications are off for River Pilot in iOS Settings.")
+                }
+            }
+            .listRowBackground(Theme.Palette.card)
+            .labelStyle(SettingsLabelStyle())
+        }
+        .listStyle(.insetGrouped)
+        .themedList()
+        .tint(.primary)
+        .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: phase) { await read() }
+        .onChange(of: badge) { (UIApplication.shared.delegate as? AppDelegate)?.notifier.preferencesChanged() }
+    }
+
+    private var statusLabel: String {
+        switch status {
+        case .authorized, .provisional, .ephemeral: "Allowed"
+        case .denied: "Off"
+        case .notDetermined: "Not asked"
+        default: ""
+        }
+    }
+
+    private func read() async {
+        status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+    }
+
+    private func toggle(_ title: String, _ detail: String, _ value: Binding<Bool>, _ id: String) -> some View {
+        Toggle(isOn: value) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .tint(Theme.Palette.success)
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// What this iPhone keeps, and how its connections are doing.
+struct StorageSettingsView: View {
+    let model: AppModel
+    @State private var clearingCache = false
+    @State private var cacheBytes: Int64?
+    @State private var copied = false
+
+    var body: some View {
+        List {
+            Section {
+                LabeledContent("Cache", value: cacheLabel)
+                    .accessibilityIdentifier("cache-usage")
+                LabeledContent("Waiting to send", value: "\(model.store.pending.values.reduce(0) { $0 + $1.count })")
+                    .accessibilityIdentifier("outbox-count")
+                Button(role: .destructive) { clearingCache = true } label: {
+                    Label("Clear local cache…", systemImage: "trash")
+                }
+                .accessibilityIdentifier("clear-cache")
+            } header: {
+                Text("Storage")
+            }
+            .listRowBackground(Theme.Palette.card)
+            Section {
+                if !model.pairings.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = model.diagnosticsReport()
+                        copied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copied = false
+                        }
+                    } label: {
+                        HStack {
+                            Label("Copy connection diagnostics", systemImage: "doc.on.doc")
+                            Spacer()
+                            if copied { Text("Copied").foregroundStyle(.secondary) }
+                        }
+                    }
+                    .accessibilityIdentifier("copy-diagnostics")
+                }
+                NavigationLink { AdvancedSettingsView(model: model) } label: {
+                    Label("Connection details", systemImage: "network")
+                }
+                .accessibilityIdentifier("advanced")
+            } header: {
+                Text("Diagnostics")
+            }
+            .listRowBackground(Theme.Palette.card)
+        }
+        .listStyle(.insetGrouped)
+        .themedList()
+        .tint(.primary)
+        .labelStyle(SettingsLabelStyle())
+        .confirmationDialog("Clear the local cache?", isPresented: $clearingCache, titleVisibility: .visible) {
+            Button("Clear cache", role: .destructive) { clearCache() }
+                .accessibilityIdentifier("clear-cache-confirm")
+        } message: {
+            Text("Clears transcripts kept on this iPhone. Paired computers and messages waiting to send are kept.")
+        }
+        .task { cacheBytes = await model.store.cacheUsage() }
+        .navigationTitle("Storage & diagnostics")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var cacheLabel: String {
+        let budget = ByteCountFormatter.string(fromByteCount: ThreadStore.cacheBudget, countStyle: .memory)
+        guard let cacheBytes else { return "… of \(budget)" }
+        return "\(ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .memory)) of \(budget)"
+    }
+
+    private func clearCache() {
+        Task {
+            do {
+                try await model.store.clearCache()
+            } catch {
+                model.store.error = "Clearing the cache failed: \(error.localizedDescription)"
+            }
+            cacheBytes = await model.store.cacheUsage()
+        }
+    }
+}
+
+extension View {
+    /// A Settings list in the theme: its ground the page's. Each section sets its rows' card.
+    func themedList() -> some View {
+        scrollContentBackground(.hidden)
+            .background(Theme.Palette.page)
+    }
+}
+
+/// A Settings row's icon and words, the icon in a column of its own.
+private struct SettingsLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 12) {
+            configuration.icon.frame(width: 22)
+            configuration.title
+        }
+    }
+}
+
+/// How the phone reaches a computer, as a small coloured tag.
+private struct RoutePill: View {
+    enum Route { case direct, relayed, proxied, connecting, offline }
+    let route: Route
+
+    var body: some View {
+        let (words, color): (String, Color) = switch route {
+        case .direct: ("Direct", Theme.Palette.success)
+        case .relayed: ("Relayed", Theme.Palette.warning)
+        case .proxied: ("Via computer", Theme.Palette.muted)
+        case .connecting: ("Connecting", Theme.Palette.muted)
+        case .offline: ("Offline", Theme.Palette.error)
+        }
+        Text(words)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12), in: Capsule())
+            .fixedSize()
+    }
+}
+
+/// The transcript's text size, set in Settings. It follows the system's text
+/// size from there, as the text it replaces did.
+enum ReadingSize {
+    static let key = "readingSize"
+    /// The size `subheadline` has at the default text size.
+    static let standard: Double = 15
+    static let range: ClosedRange<Double> = 13...19
+
+    static func font(_ size: Double) -> Font {
+        .system(size: UIFontMetrics(forTextStyle: .subheadline).scaledValue(for: size))
     }
 }
 

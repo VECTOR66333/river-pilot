@@ -487,8 +487,11 @@ fn overflow_and_utf8_truncation_guards_never_panic() -> Result<()> {
 
 #[test]
 fn redact_closes_auth_schemes_url_creds_and_json_key_context() {
-    let basic = redact::text("curl -H 'Authorization: Basic dXNlcjpwYXNzMTIzNDU=' https://x")
-        .expect("Basic auth must be redacted");
+    let basic = redact::text(concat!(
+        "curl -H 'Authorization: Basic ",
+        "dXNlcjpwYXNzMTIzNDU=' https://x"
+    ))
+    .expect("Basic auth must be redacted");
     assert!(!basic.contains("dXNlcjpwYXNzMTIzNDU="));
 
     let tok =

@@ -345,7 +345,10 @@ pub struct Worktree {
 /// uncommitted changes, which stay on this machine. Nothing is pushed: committing and pushing their work is
 /// the agents' job before a move.
 pub fn worktrees(root: &Path) -> Result<(Vec<Worktree>, Vec<String>)> {
-    let Some(conn) = open_read_only(root)? else {
+    let conn = open_read_only(root)?;
+    let sandboxed =
+        crate::team_sharing::seed_sandboxed_workspaces_from_root_with_conn(root, conn.as_deref())?;
+    let Some(conn) = conn else {
         return Ok((Vec::new(), Vec::new()));
     };
     let mut query = conn.prepare(
@@ -357,29 +360,79 @@ pub fn worktrees(root: &Path) -> Result<(Vec<Worktree>, Vec<String>)> {
     let mut found = Vec::new();
     let mut dirty = Vec::new();
     for cwd in cwds {
+        let in_git_checkout = Path::new(&cwd)
+            .ancestors()
+            .any(|dir| dir.join(".git").exists());
+        let unsandboxed_guard = sandboxed.enter_unsandboxed(&[&cwd]);
+        let is_sandboxed = unsandboxed_guard.is_none();
+        if is_sandboxed && let Err(reason) = crate::git::kernel_no_exec_supported() {
+            if Path::new(&cwd).join(".git").is_file() {
+                bail!(
+                    "cannot export snapshot/move worktree metadata for shared linked worktree {cwd} without kernel no-exec support ({reason})"
+                );
+            }
+            if in_git_checkout {
+                dirty.push(cwd.clone());
+            }
+            continue;
+        }
+        if !is_sandboxed
+            && Path::new(&cwd).is_dir()
+            && let Some(reason) = risky_repo_blocking(&cwd)
+        {
+            if Path::new(&cwd).join(".git").is_file() {
+                bail!(
+                    "cannot export snapshot/move worktree metadata for risky linked worktree {cwd} ({reason})"
+                );
+            }
+            if in_git_checkout {
+                dirty.push(cwd.clone());
+            }
+            continue;
+        }
         // One operation per worktree: its git commands share one reading.
         let operation = Operation::new();
-        let git = |args: &[&str]| -> Option<String> {
-            git(&operation, &cwd, args)
+        let run_git_res = |args: &[&str]| run_git_mode(&operation, &cwd, args, is_sandboxed);
+        let run_git = |args: &[&str]| -> Option<String> {
+            run_git_res(args)
                 .ok()
                 .filter(|output| output.status.success())
                 .map(|output| output.stdout.trim().to_owned())
         };
-        if Path::new(&cwd).is_dir()
-            && git(&["status", "--porcelain"]).is_some_and(|status| !status.is_empty())
-        {
-            dirty.push(cwd.clone());
+        if Path::new(&cwd).is_dir() {
+            let status_args: &[&str] = if is_sandboxed {
+                &["status", "--porcelain", "--ignore-submodules=dirty"]
+            } else {
+                &["status", "--porcelain"]
+            };
+            // Conservative fail-closed check: any `160000` gitlink or refused
+            // `git` spawn on a sandboxed checkout marks it dirty so store moves
+            // warn instead of silently dropping uncommitted edits.
+            let has_submodule = is_sandboxed
+                && run_git(&["ls-files", "--stage"])
+                    .is_some_and(|stage| stage.lines().any(|line| line.starts_with("160000 ")));
+            let status_dirty = match run_git_res(status_args) {
+                Ok(output) => {
+                    (is_sandboxed && in_git_checkout && !output.status.success())
+                        || (output.status.success() && !output.stdout.trim().is_empty())
+                }
+                Err(_) => is_sandboxed && in_git_checkout,
+            };
+            if has_submodule || status_dirty {
+                dirty.push(cwd.clone());
+            }
         }
         if !Path::new(&cwd).join(".git").is_file() {
             continue;
         }
-        let Some(branch) = git(&["rev-parse", "--abbrev-ref", "HEAD"]) else {
+        let Some(branch) = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]) else {
             continue;
         };
         if branch == "HEAD" {
             continue;
         }
-        let Some(common) = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) else {
+        let Some(common) = run_git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        else {
             continue;
         };
         let Some(repository) = Path::new(&common).parent() else {
@@ -394,17 +447,77 @@ pub fn worktrees(root: &Path) -> Result<(Vec<Worktree>, Vec<String>)> {
     Ok((found, dirty))
 }
 
+/// Synchronous bridge to [`crate::git::checkout_risky_git_config_reason`] that
+/// fast-paths to `None` with zero runtime overhead when no shared workspaces
+/// are registered in this process.
+fn risky_repo_blocking(cwd: &str) -> Option<String> {
+    if !river_pilot_harness::environment::has_shared_workspaces() {
+        return None;
+    }
+    let path = Path::new(cwd).to_path_buf();
+    let run = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| rt.block_on(crate::git::checkout_risky_git_config_reason(&path, false)))
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run).join().ok().flatten()
+    } else {
+        run()
+    }
+}
+
 /// Creates each worktree that is missing here from its branch on `origin`,
 /// in the repository's main checkout at the same path, and fast-forwards
 /// one that already exists on that branch. Returns the ones that could not
 /// be created or brought to the branch, with the reason; `snapshot::restore`
 /// parks their threads.
+#[cfg(test)]
 pub fn recreate_worktrees(worktrees: &[Worktree]) -> Vec<(String, String)> {
+    recreate_worktrees_checked(worktrees, &crate::team_sharing::SandboxedGitCheck::Never)
+}
+
+pub(crate) fn recreate_worktrees_checked(
+    worktrees: &[Worktree],
+    sandboxed: &crate::team_sharing::SandboxedGitCheck,
+) -> Vec<(String, String)> {
     let mut failed = Vec::new();
     for worktree in worktrees {
+        let unsandboxed_guard = sandboxed.enter_unsandboxed(&[&worktree.cwd, &worktree.repository]);
+        let is_sandboxed = unsandboxed_guard.is_none();
+        if river_pilot_harness::environment::is_shared_workspaces_fail_closed() {
+            failed.push((
+                worktree.cwd.clone(),
+                "Refusing to run `git`: local team-sharing sandbox records could not be loaded"
+                    .to_owned(),
+            ));
+            continue;
+        }
+        if is_sandboxed && let Err(reason) = crate::git::kernel_no_exec_supported() {
+            failed.push((worktree.cwd.clone(), reason));
+            continue;
+        }
+        if !is_sandboxed {
+            let risky = risky_repo_blocking(&worktree.repository).or_else(|| {
+                Path::new(&worktree.cwd)
+                    .is_dir()
+                    .then(|| risky_repo_blocking(&worktree.cwd))
+                    .flatten()
+            });
+            if let Some(reason) = risky {
+                warn!(cwd = %worktree.cwd, %reason, "skipping worktree recreation for risky checkout");
+                failed.push((
+                    worktree.cwd.clone(),
+                    format!("skipped risky checkout: {reason}"),
+                ));
+                continue;
+            }
+        }
         if Path::new(&worktree.cwd).is_dir() {
             // One operation for the fast-forward: one reading.
-            match fast_forward(&Operation::new(), worktree) {
+            match fast_forward(&Operation::new(), worktree, is_sandboxed) {
                 Ok(()) => {
                     info!(cwd = %worktree.cwd, branch = %worktree.branch, "fast-forwarded worktree")
                 }
@@ -415,7 +528,7 @@ pub fn recreate_worktrees(worktrees: &[Worktree]) -> Vec<(String, String)> {
             }
             continue;
         }
-        if let Err(error) = recreate_worktree(worktree) {
+        if let Err(error) = recreate_worktree(worktree, is_sandboxed) {
             warn!(cwd = %worktree.cwd, "recreating worktree failed: {error:#}");
             failed.push((worktree.cwd.clone(), format!("{error:#}")));
         } else {
@@ -434,16 +547,68 @@ struct Printed {
     stderr: String,
 }
 
+/// Runs git in `cwd` with every configured repository helper (filters, diff
+/// textconv/external, hooks, fsmonitor, proxies, and uploadpack helpers)
+/// disabled. Remote `fetch` keeps standard network transports
+/// (`http`/`https`/`ssh`/`git` with `ssh -o BatchMode=yes` confined by kernel
+/// `no-exec`) while disabling local `file` transport so sandboxed worktrees
+/// can still recover cleanly during `snapshot::restore`. Fails closed under W2
+/// when kernel `no-exec` enforcement is unavailable.
+fn git_sandboxed(operation: &Operation, cwd: &str, args: &[&str]) -> Result<Printed> {
+    if let Err(reason) = crate::git::kernel_no_exec_supported() {
+        bail!("{reason}");
+    }
+    let allow_remote_transport = args.first() == Some(&"fetch");
+    let mut query = Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + 4);
+    query.extend_from_slice(crate::git::SAFE_INSPECT_ARGS);
+    query.extend_from_slice(if allow_remote_transport {
+        &["config", "--list", "--null"][..]
+    } else {
+        &["config", "--list", "--name-only", "--null"][..]
+    });
+    let config_out = git_env(operation, cwd, &query, crate::git::SANDBOXED_GIT_ENVS)?;
+    if !config_out.status.success() {
+        bail!(
+            "git config listing failed in sandboxed checkout {}: {}",
+            cwd,
+            config_out.stderr.trim()
+        );
+    }
+    let helpers =
+        crate::git::build_disabled_helpers(cwd, &config_out.stdout, allow_remote_transport)?;
+    let extra = helpers.arg_refs();
+    let mut envs = helpers.env_refs();
+    if allow_remote_transport {
+        envs.push(("LC_ALL", "C"));
+    }
+    let mut full =
+        Vec::with_capacity(crate::git::SAFE_INSPECT_ARGS.len() + extra.len() + args.len());
+    full.extend_from_slice(crate::git::SAFE_INSPECT_ARGS);
+    full.extend_from_slice(&extra);
+    full.extend_from_slice(args);
+    git_env(operation, cwd, &full, &envs)
+}
+
 /// Runs git in `cwd`: every git this module starts runs here, so its words
 /// are redacted before any message is made of them.
-fn git(operation: &Operation, cwd: &str, args: &[&str]) -> Result<Printed> {
-    let before = operation.before_blocking("git", args, cwd, &[]);
+fn git_env(
+    operation: &Operation,
+    cwd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<Printed> {
+    let before = operation.before_blocking("git", args, cwd, envs);
     // In a group of its own (`Grouped`): nothing git starts can signal the
     // daemon's. What a hook starts keeps running, as from a terminal.
-    let mut output = river_pilot_harness::environment::Grouped::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
+    let mut grouped = river_pilot_harness::environment::grouped_blocking("git")?;
+    grouped.arg("-C").arg(cwd).args(args);
+    for &(k, v) in envs {
+        grouped.env(k, v);
+    }
+    // `GIT_CONFIG` only overrides `git config` (never `git status`/`git fetch`),
+    // so strip any inherited value before running helper discovery or Git ops.
+    grouped.as_std_mut().env_remove("GIT_CONFIG");
+    let mut output = grouped
         .output_blocking(None, river_pilot_harness::environment::Leftovers::Keep)
         .with_context(|| format!("running git {}", args.join(" ")))?;
     // No credential in git's environment survives in its words
@@ -452,13 +617,27 @@ fn git(operation: &Operation, cwd: &str, args: &[&str]) -> Result<Printed> {
     Ok(Printed {
         status: output.status,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: before.stderr_blocking("git", cwd, &String::from_utf8_lossy(&output.stderr), &[]),
+        stderr: before.stderr_blocking("git", cwd, &String::from_utf8_lossy(&output.stderr), envs),
     })
 }
 
+/// Runs `git_sandboxed` when `sandboxed`, else `git`.
+fn run_git_mode(
+    operation: &Operation,
+    cwd: &str,
+    args: &[&str],
+    sandboxed: bool,
+) -> Result<Printed> {
+    if sandboxed {
+        git_sandboxed(operation, cwd, args)
+    } else {
+        git_env(operation, cwd, args, &[])
+    }
+}
+
 /// `git` that fails, with what git said, unless git succeeds.
-fn git_ok(operation: &Operation, cwd: &str, args: &[&str]) -> Result<String> {
-    let output = git(operation, cwd, args)?;
+fn git_ok(operation: &Operation, cwd: &str, args: &[&str], sandboxed: bool) -> Result<String> {
+    let output = run_git_mode(operation, cwd, args, sandboxed)?;
     if !output.status.success() {
         bail!(
             "git {} failed ({}): {}",
@@ -470,8 +649,8 @@ fn git_ok(operation: &Operation, cwd: &str, args: &[&str]) -> Result<String> {
     Ok(output.stdout.trim().to_owned())
 }
 
-fn fast_forward(operation: &Operation, worktree: &Worktree) -> Result<()> {
-    let git = |args: &[&str]| git_ok(operation, &worktree.cwd, args);
+fn fast_forward(operation: &Operation, worktree: &Worktree, sandboxed: bool) -> Result<()> {
+    let git = |args: &[&str]| git_ok(operation, &worktree.cwd, args, sandboxed);
     if git(&["rev-parse", "--abbrev-ref", "HEAD"])? != worktree.branch {
         bail!("{} is not on {}", worktree.cwd, worktree.branch);
     }
@@ -487,7 +666,10 @@ fn fast_forward(operation: &Operation, worktree: &Worktree) -> Result<()> {
     Ok(())
 }
 
-fn recreate_worktree(worktree: &Worktree) -> Result<()> {
+fn recreate_worktree(worktree: &Worktree, sandboxed: bool) -> Result<()> {
+    if river_pilot_harness::environment::is_shared_workspaces_fail_closed() {
+        bail!("Refusing to run `git`: local team-sharing sandbox records could not be loaded");
+    }
     if !Path::new(&worktree.repository).join(".git").exists() {
         bail!(
             "{} is not a git checkout on this machine; clone it there first",
@@ -497,37 +679,64 @@ fn recreate_worktree(worktree: &Worktree) -> Result<()> {
     // One operation for the worktree: its git commands, in the repository
     // and then the worktree, each share one reading there.
     let operation = Operation::new();
-    let git = |args: &[&str]| git_ok(&operation, &worktree.repository, args).map(drop);
+    let git = |args: &[&str]| git_ok(&operation, &worktree.repository, args, sandboxed).map(drop);
     git(&[
         "fetch",
         "--no-recurse-submodules",
         "origin",
         &worktree.branch,
     ])
-    .with_context(|| {
-        format!(
-            "{} is not on origin; push it from the machine that has it, then retry the workspace",
-            worktree.branch
-        )
+    .map_err(|error| {
+        if sandboxed && format!("{error:#}").contains("transport 'file' not allowed") {
+            error.context("sandboxed worktree restore cannot fetch from a local-path origin")
+        } else {
+            error.context(format!(
+                "{} is not on origin; push it from the machine that has it, then retry the workspace",
+                worktree.branch
+            ))
+        }
     })?;
     if let Some(parent) = Path::new(&worktree.cwd).parent() {
         fs_err::create_dir_all(parent)?;
     }
     let local = format!("refs/heads/{}", worktree.branch);
-    let has_local = self::git(
+    let has_local = run_git_mode(
         &operation,
         &worktree.repository,
         &["show-ref", "--verify", "--quiet", &local],
+        sandboxed,
     )
     .is_ok_and(|output| output.status.success());
+    // When sandboxed, create the worktree with `--no-checkout` first so any
+    // branch-conditional filters (e.g. `includeIf "onbranch:<branch>"`) are
+    // discovered from the new worktree's own effective config before populating
+    // working-tree files via `git reset --hard HEAD`.
+    let add_worktree = |extra: &[&str]| -> Result<()> {
+        let mut args = vec!["worktree", "add"];
+        if sandboxed {
+            args.push("--no-checkout");
+        }
+        args.extend_from_slice(extra);
+        git(&args)?;
+        if sandboxed
+            && let Err(err) = git_ok(
+                &operation,
+                &worktree.cwd,
+                &["reset", "--hard", "HEAD"],
+                true,
+            )
+        {
+            let _ = git(&["worktree", "remove", "--force", "--", &worktree.cwd]);
+            return Err(err);
+        }
+        Ok(())
+    };
     if has_local {
-        git(&["worktree", "add", "--", &worktree.cwd, &worktree.branch])?;
-        fast_forward(&operation, worktree)
+        add_worktree(&["--", &worktree.cwd, &worktree.branch])?;
+        fast_forward(&operation, worktree, sandboxed)
     } else {
         let upstream = format!("origin/{}", worktree.branch);
-        git(&[
-            "worktree",
-            "add",
+        add_worktree(&[
             "--track",
             "-b",
             &worktree.branch,

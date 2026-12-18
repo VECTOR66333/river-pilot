@@ -82,8 +82,10 @@ async fn a_change_waits_for_the_move_and_phone_migrate_runs_it() -> Result<()> {
         ),
     )?;
     // A computer that let phones in before Iroh, at a name that does not
-    // resolve now (`.invalid` never does).
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+    // resolve now (`.invalid` never does). `phones.toml` never listens at
+    // `.invalid`, while `phone_migrate` + `phones enable` bind the same port on
+    // UDP, so let UDP choose port 0.
+    let port = std::net::UdpSocket::bind(("127.0.0.1", 0))?
         .local_addr()?
         .port();
     fs_err::write(

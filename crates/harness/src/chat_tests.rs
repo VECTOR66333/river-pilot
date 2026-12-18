@@ -147,6 +147,283 @@ fn reasoning(scope: &str, text: &str) -> Item {
     })
 }
 
+fn router() -> Dialect {
+    Dialect {
+        open_router: true,
+        reasoning_scope: "account".into(),
+        chat_cache_key: true,
+        ..Dialect::default()
+    }
+}
+
+#[test]
+fn open_router_attribution_follows_the_final_destination_and_respects_explicit_headers() {
+    let client = |url: &str, dialect: Dialect| {
+        ChatClient::new(
+            Endpoint {
+                base_url: url.into(),
+                auth: AuthScheme::Bearer,
+                credential: Credential::None,
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap()
+        .with_dialect(dialect)
+    };
+    let root = "https://openrouter.ai/api/v1";
+    let request = |client: ChatClient| client.completion_request(&json!({})).build().unwrap();
+    let attributed = request(client(root, router()));
+    assert_eq!(
+        attributed.url().as_str(),
+        "https://openrouter.ai/api/v1/chat/completions"
+    );
+    assert_eq!(
+        attributed.headers()["HTTP-Referer"],
+        "https://github.com/riverai-org/river-pilot"
+    );
+    assert_eq!(attributed.headers()["X-OpenRouter-Title"], "River Pilot");
+    assert_eq!(
+        attributed.headers()["X-OpenRouter-Categories"],
+        "programming-app,personal-agent"
+    );
+    let custom = request(
+        client(root, router())
+            .with_header_policy(crate::responses::HeaderPolicy {
+                request_headers: vec![
+                    ("HTTP-Referer".into(), "https://example.org".into()),
+                    ("X-Title".into(), "Custom".into()),
+                    ("X-Test".into(), "kept".into()),
+                ],
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    assert_eq!(custom.headers()["http-referer"], "https://example.org");
+    assert_eq!(custom.headers()["x-test"], "kept");
+    assert!(!custom.headers().contains_key("x-openrouter-title"));
+    for other in [
+        client(root, Dialect::default()),
+        client("http://openrouter.ai/api/v1", router()),
+        client("https://openrouter.ai.example.com/api/v1", router()),
+        client("https://openrouter.ai@proxy.example/api/v1", router()),
+        client("https://openrouter.ai:8443/api/v1", router()),
+        client("https://openrouter.ai/api/proxy", router()),
+    ] {
+        let built = request(other);
+        for name in [
+            "http-referer",
+            "x-openrouter-title",
+            "x-openrouter-categories",
+        ] {
+            assert!(!built.headers().contains_key(name), "{}", built.url());
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_router_replays_structured_reasoning_once_with_the_parallel_calls_it_signed() {
+    let mut req = request(vec![Item::user_text("go")]);
+    req.model = "vendor/model:thinking".into();
+    req.effort = Some("high".into());
+    let dialect = router();
+    let first = body(&req, &dialect);
+    assert_eq!(first["reasoning"]["effort"], "high");
+    assert_eq!(first["prompt_cache_key"], "thread-1");
+    let details = json!([
+        {"type":"reasoning.text","id":"r","index":0,"text":"Read"},
+        {"type":"reasoning.text","id":"r","index":0,"text":" files","signature":"signed"},
+        {"type":"reasoning.encrypted","index":1,"data":"opaque"}
+    ]);
+    let mut chunks = Chunks::new(&dialect, &first["model"]);
+    let (sink, _events) = mpsc::channel(64);
+    for delta in [
+        json!({"reasoning":"Read", "reasoning_details":[details[0]]}),
+        json!({"reasoning_details":[details[1],details[2]]}),
+        json!({"tool_calls":[{"index":1,"id":"b","function":{"name":"read","arguments":"{"}},{"index":0,"id":"a","function":{"name":"search","arguments":"{}"}}]}),
+        json!({"tool_calls":[{"index":1,"function":{"arguments":"}"}}]}),
+    ] {
+        chunks
+            .chunk(&json!({"id":"answer","choices":[{"delta":delta}]}), &sink)
+            .await
+            .unwrap();
+    }
+    chunks.chunk(&json!({"choices":[{"finish_reason":"tool_calls"}],"usage":{"prompt_tokens_details":{"cache_write_tokens":42}}}), &sink).await.unwrap();
+    let result = chunks.finish(&sink).await.unwrap();
+    assert_eq!(result.usage.cache_creation_input_tokens, 42);
+    let Item::Reasoning(item) = &result.items[0] else {
+        panic!()
+    };
+    assert_eq!(item.text(), "Read files");
+    req.input
+        .extend(serde_json::from_value::<Vec<Item>>(json!(result.items)).unwrap());
+    req.input.extend([output("b", "two"), output("a", "one")]);
+    let replay = body(&req, &dialect);
+    let messages = &replay["messages"];
+    assert_eq!(
+        messages[2]["reasoning_details"],
+        json!([
+            {"type":"reasoning.text", "id":"r", "index":0, "text":"Read files", "signature":"signed"},
+            details[2]
+        ])
+    );
+    assert!(messages[2].get("reasoning_content").is_none());
+    assert_eq!(messages[2]["tool_calls"][0]["function"]["name"], "search");
+    assert_eq!(messages[2]["tool_calls"][1]["function"]["arguments"], "{}");
+    assert_eq!(messages[3]["tool_call_id"], "b");
+    assert_eq!(messages[4]["tool_call_id"], "a");
+    // The first compaction pass can run mid-turn. A signed call must
+    // survive it alongside the details, even for a large argument.
+    let Item::FunctionCall(call) = &mut req.input[2] else {
+        panic!()
+    };
+    call.arguments = json!({"query":"x".repeat(crate::compaction::CLEAR_ABOVE_CHARS)}).to_string();
+    let signed = body(&req, &dialect);
+    req.input = crate::compaction::clear_tools(&req.input, 0);
+    assert_eq!(body(&req, &dialect), signed);
+    for other in [
+        Dialect::default(),
+        Dialect {
+            reasoning_scope: "other".into(),
+            ..router()
+        },
+    ] {
+        assert!(
+            body(&req, &other)["messages"][2]
+                .get("reasoning_details")
+                .is_none()
+        );
+    }
+    req.model = "another/model".into();
+    assert!(
+        body(&req, &dialect)["messages"][2]
+            .get("reasoning_details")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn open_router_keeps_reasoning_only_length_stops_before_the_continuation() {
+    let mut req = request(vec![Item::user_text("go")]);
+    let dialect = router();
+    let mut chunks = Chunks::new(&dialect, &json!(req.model));
+    let (sink, _events) = mpsc::channel(16);
+    let details = json!([{"type":"reasoning.encrypted", "data":"checkpoint"}]);
+    chunks.chunk(&json!({"id":"answer", "choices":[{"delta":{"reasoning_details":details}, "finish_reason":"length"}]}), &sink).await.unwrap();
+    let result = chunks.finish(&sink).await.unwrap();
+    assert!(result.truncated);
+    req.input.extend(result.items);
+    req.input.push(Item::user_text("continue"));
+    let resumed = body(&req, &dialect);
+    assert_eq!(resumed["messages"][2]["role"], "assistant");
+    assert_eq!(resumed["messages"][2]["reasoning_details"], details);
+    assert_eq!(resumed["messages"][3]["role"], "user");
+    req.input.push(assistant("done"));
+    let replay = body(&req, &dialect);
+    assert!(replay["messages"][4].get("reasoning_details").is_none());
+}
+
+#[test]
+fn open_router_keeps_reasoning_with_its_reply_after_a_restored_tool_result() {
+    let details = json!([{"type":"reasoning.encrypted", "data":"checkpoint"}]);
+    let mut thought = reasoning("account", "");
+    let Item::Reasoning(item) = &mut thought else {
+        panic!()
+    };
+    item.native_step = Some(json!({"model":"local-a", "reasoning_details":details}));
+    let mut input = vec![
+        Item::user_text("go"),
+        call("a"),
+        call("b"),
+        output("a", "done"),
+        thought,
+        assistant("Halfway."),
+    ];
+    // Compaction can restore the running placeholder after the partial reply.
+    input.push(output("b", crate::context::RUNNING_PLACEHOLDER));
+    let replay = body(&request(input), &router());
+    let messages = &replay["messages"];
+    assert_eq!(messages[3]["tool_call_id"], "a");
+    assert_eq!(messages[4]["tool_call_id"], "b");
+    assert_eq!(messages[5]["reasoning_details"], details);
+    assert_eq!(messages[5]["content"], "Halfway.");
+}
+
+#[test]
+fn open_router_attaches_a_late_signature_without_combining_encrypted_checkpoints() {
+    let mut details = Vec::new();
+    let first = json!({"type":"reasoning.text", "format":"v1", "index":0, "text":"first", "signature":null});
+    let signed = json!({"type":"reasoning.text", "index":0, "text":null, "signature":"opaque"});
+    let second = json!({"type":"reasoning.text", "index":1, "text":"second"});
+    let encrypted = json!({"type":"reasoning.encrypted", "index":0, "data":"opaque"});
+    for detail in [&first, &signed, &second, &encrypted, &encrypted] {
+        push_detail(&mut details, detail);
+    }
+    assert_eq!(
+        json!(details),
+        json!([
+            {"type":"reasoning.text", "format":"v1", "index":0, "text":"first", "signature":"opaque"},
+            second, encrypted, encrypted
+        ])
+    );
+}
+
+#[tokio::test]
+async fn open_router_waits_for_tool_ids_and_never_completes_failed_choices() {
+    let (sink, mut events) = mpsc::channel(64);
+    let mut chunks = Chunks::new(&router(), &json!("vendor/model"));
+    for calls in [
+        json!([{"index":0,"function":{"name":"read","arguments":"{}"}},{"index":1,"function":{"name":"search","arguments":"{}"}}]),
+        json!([{"index":0,"id":"late"}]),
+    ] {
+        chunks
+            .chunk(&json!({"choices":[{"delta":{"tool_calls":calls}}]}), &sink)
+            .await
+            .unwrap();
+    }
+    chunks
+        .chunk(&json!({"choices":[{"finish_reason":"tool_calls"}]}), &sink)
+        .await
+        .unwrap();
+    let result = chunks.finish(&sink).await.unwrap();
+    let mut added = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let StreamEvent::ItemAdded(item) = event {
+            added.push(item);
+        }
+    }
+    assert_eq!(added.len(), 2);
+    for (start, end) in added.iter().zip(&result.items) {
+        let (Item::FunctionCall(start), Item::FunctionCall(end)) = (start, end) else {
+            panic!()
+        };
+        assert_eq!(start.call_id, end.call_id);
+        assert!(!end.call_id.contains(':'));
+        if start.name == "read" {
+            assert_eq!(end.call_id, "late");
+        }
+    }
+    for (error, is_context_limit) in [
+        (
+            json!({"code":400,"metadata":{"error_type":"context_length_exceeded"}}),
+            true,
+        ),
+        (Value::Null, false),
+    ] {
+        let mut chunks = Chunks::new(&router(), &json!("vendor/model"));
+        let err = chunks
+            .chunk(
+                &json!({"choices":[{"finish_reason":"error", "error":error}]}),
+                &sink,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(err, RequestError::ContextLimit(_)),
+            is_context_limit
+        );
+    }
+}
+
 #[test]
 fn the_conversation_becomes_chat_messages() {
     let input = vec![
@@ -497,10 +774,11 @@ async fn models_are_listed_with_their_owners() {
             ModelEntry {
                 id: "local-a".into(),
                 owned_by: Some("someone".into()),
+                ..ModelEntry::default()
             },
             ModelEntry {
                 id: "local-b".into(),
-                owned_by: None,
+                ..ModelEntry::default()
             },
         ]
     );

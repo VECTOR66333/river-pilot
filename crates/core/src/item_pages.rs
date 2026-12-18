@@ -60,6 +60,12 @@ fn listed(conn: &Connection, thread: &str) -> Result<()> {
 /// arguments.
 pub fn headers(conn: &Connection, args: ItemsArgs) -> Result<Value> {
     listed(conn, &args.thread_id)?;
+    stored_headers(conn, args)
+}
+
+/// [`headers`] of a thread the caller already found, whether or not this
+/// host lists it: a linked host's thread, as this host holds its items.
+pub(crate) fn stored_headers(conn: &Connection, args: ItemsArgs) -> Result<Value> {
     let limit = bytes(args.limit_bytes);
     let mut statement = conn.prepare_cached(
         "SELECT seq, CASE

@@ -565,6 +565,26 @@ struct ThreadStoreTests {
         store.stop()
     }
 
+    @Test func aLinkedComputerListedAsAwayIsDecodedAsAway() throws {
+        let frame = #"""
+            {"type":"hosts","hosts":[
+              {"id":"hub","name":"Hub","protocol":1,"version":"1","online":true,"synced":true,"directPair":false},
+              {"id":"vm","name":"VM","protocol":1,"version":"1","online":false,"synced":false,"directPair":false},
+              {"id":"old","name":"Old","protocol":1,"version":"1"}
+            ]}
+            """#
+        let decoded = try JSONDecoder().decode(RelayToClient.self, from: Data(frame.utf8))
+        guard case .hosts(let hosts) = decoded else {
+            Issue.record("not a hosts frame")
+            return
+        }
+        #expect(hosts.map(\.id) == ["hub", "vm", "old"])
+        #expect(hosts.map(\.online) == [true, false, nil])
+        #expect(hosts.map(\.synced) == [true, false, nil])
+        #expect(hosts.map(\.directPair) == [false, false, nil])
+        #expect(hosts.map(\.isAway) == [false, true, false])
+    }
+
     @Test func offlineHostsKeepTheirSnapshotAndResyncOnReturn() async throws {
         let (store, socket, _) = try await connectedStore()
         #expect(await eventually { store.host(Fixtures.mac)?.snapshot != nil })

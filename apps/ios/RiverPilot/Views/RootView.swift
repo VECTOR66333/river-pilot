@@ -2,12 +2,20 @@ import RiverPilotKit
 import SwiftUI
 
 /// The shell: four tabs, each its own navigation stack, under one tab bar
-/// the app draws itself, with New message beside it.
+/// the app draws itself, with New thread beside it.
 /// The system's tab bar is hidden, so a pushed thread has the whole screen.
 struct RootView: View {
     @Bindable var model: AppModel
     @AppStorage(Appearance.key) private var appearance = Appearance.automatic
+    @AppStorage(PaletteID.key) private var palette = PaletteID.standard
+    @AppStorage(Theme.pureBlackKey) private var pureBlack = false
+    @Environment(SampleMode.self) private var sample: SampleMode?
     @State private var keyboardUp = false
+    @State private var fold = FoldState()
+    @State private var window = WindowMetrics(total: 0, leading: 0)
+    /// The window is wide and nothing was there to open beside the list yet.
+    @State private var awaitsUnfold = false
+    @State private var showingNeeds = false
 
     var body: some View {
         Group {
@@ -16,12 +24,20 @@ struct RootView: View {
                     // While another River Pilot is still paired, a link's progress and failure show here.
                     .safeAreaInset(edge: .top) { PairingBanner(model: model) }
             } else {
-                NavigationStack { PairingView(model: model) }
+                NavigationStack {
+                    PairingView(model: model, page: sample?.pairing == true ? .computer : nil, fromSample: sample?.pairing == true)
+                        .reportsScreen(.pairing, to: model)
+                }
             }
         }
         .font(Theme.Typeface.body)
-        // The welcome and pairing pages are navy in either appearance, under a light status bar.
-        .preferredColorScheme(model.connects ? appearance.colorScheme : .dark)
+        .environment(\.palette, palette)
+        .environment(\.pureBlack, pureBlack)
+        .onChange(of: pureBlack) { wear() }
+        .onAppear { wear() }
+        .onChange(of: palette) { wear() }
+        .onChange(of: appearance) { wear() }
+        .onChange(of: model.connects) { wear() }
         .alert(
             model.offeredLink?.confirmationTitle ?? "Pair with this River Pilot?",
             isPresented: Binding(get: { model.offeredLink != nil }, set: { if !$0 { model.offeredLink = nil } }),
@@ -37,34 +53,70 @@ struct RootView: View {
         }
     }
 
+    private var twoPane: Bool { SplitLogic.mode(width: window.total) == .twoPane }
+
+    /// The thread open on Threads, under whatever it pushed.
+    private var openThread: ThreadKey? {
+        if case .thread(let key)? = model.path(.threads).first { return key }
+        return nil
+    }
+
     private var shell: some View {
-        TabView(selection: $model.selectedTab) {
-            ForEach(AppTab.allCases) { tab in
-                Tab(value: tab) {
-                    NavigationStack(path: path(tab)) {
-                        root(tab)
-                            .toolbar(.hidden, for: .tabBar)
-                            .navigationDestination(for: Route.self) { route in
-                                destination(route).toolbar(.hidden, for: .tabBar)
-                            }
-                    }
+        let twoPane = twoPane
+        return SplitLayout(
+            fold: fold, twoPane: twoPane, total: window.total, leadingInset: window.leading, defaults: model.defaults
+        ) {
+            tabs(twoPane: twoPane)
+        } detail: {
+            detailPane(model.selectedTab)
+        }
+        // Past the front camera or a corner the safe area does not clear.
+        // A navigation stack does not pass safe-area padding on to its pages, so the root bar reads this.
+        .environment(\.topBarClearance, fold.cornerTop)
+        .onGeometryChange(for: WindowMetrics.self) { proxy in
+            WindowMetrics(
+                total: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+                leading: proxy.safeAreaInsets.leading)
+        } action: { window = $0 }
+        .background { FoldReader(fold: fold).ignoresSafeArea().accessibilityHidden(true) }
+        .background { PlacementUndoShortcut(store: model.store) }
+        .onAppear { fold.loadWidth(model.defaults) }
+        .onChange(of: twoPane, initial: true) { _, wide in
+            if wide { unfold() } else { awaitsUnfold = false }
+        }
+        // The Chief of Staff, or the thread last open, arriving after the window grew wide.
+        .onChange(of: model.chief) { if twoPane, awaitsUnfold { unfold() } }
+        .onChange(of: openThread) { _, key in
+            if let key { model.defaults.set(SplitLogic.encode(key), forKey: SplitLogic.lastThreadKey) }
+        }
+        .onChange(of: ShownPath(tab: model.selectedTab, routes: model.path(model.selectedTab))) { old, new in
+            guard twoPane, old.tab == new.tab else { return }
+            if !new.routes.isEmpty { awaitsUnfold = false }
+            // A row of the list opens its page in place of the one beside it.
+            let listEdge = window.leading + SplitLogic.clamp(fold.listWidth, total: window.total - window.leading)
+            if let routes = SplitLogic.replacing(old: old.routes, new: new.routes, fromList: fold.lastTouchX <= listEdge) {
+                model.paths[new.tab] = routes
+            }
+        }
+        .tracksNeeds(model.store)
+        .sheet(isPresented: $showingNeeds) {
+            NeedsInboxView(store: model.store, showing: model.threadOnScreen) { key in
+                let shown = model.selectedTab == .threads && model.threadOnScreen == key
+                model.selectedTab = .threads
+                if twoPane {
+                    model.open(host: key.host, thread: key.thread)
+                } else if !shown {
+                    model.push(.thread(key))
                 }
             }
+            .reportsScreen(.needs, to: model)
         }
-        .background { PlacementUndoShortcut(store: model.store) }
-        .overlay(alignment: .bottom) {
-            // The keyboard takes the dock's place.
-            if model.path(model.selectedTab).isEmpty, !keyboardUp {
-                TabDock(model: model)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(.snappy(duration: 0.25), value: model.path(model.selectedTab).isEmpty)
-        .sheet(isPresented: $model.composing) { NewMessageView(model: model) }
-        .sheet(isPresented: $model.showingSettings) { SettingsView(model: model) }
+        .sheet(isPresented: $model.composing) { NewMessageView(model: model, warp: model.composingWarp, host: model.composingHost).reportsScreen(.newThread, to: model) }
+        .sheet(isPresented: $model.showingSettings) { SettingsView(model: model).reportsScreen(.settings, to: model) }
         .sheet(isPresented: $model.showingAddComputer, onDismiss: { model.closeAddComputer() }) {
             NavigationStack {
                 PairingView(model: model, adding: true, targetHostName: model.pairingTarget?.hostName)
+                    .reportsScreen(.pairing, to: model)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("Cancel") { model.closeAddComputer() }
@@ -81,6 +133,69 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
     }
 
+    /// The four tabs under the dock. In two panes each shows its root page
+    /// alone, as the list, and what it pushed shows beside it.
+    private func tabs(twoPane: Bool) -> some View {
+        TabView(selection: $model.selectedTab) {
+            ForEach(AppTab.allCases) { tab in
+                Tab(value: tab) {
+                    NavigationStack(path: twoPane ? .constant([]) : path(tab)) {
+                        root(tab)
+                            .toolbar(.hidden, for: .tabBar)
+                            .navigationDestination(for: Route.self) { route in
+                                destination(route).toolbar(.hidden, for: .tabBar)
+                            }
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            // The keyboard takes the dock's place. In two panes the dock stays with the list, clear of the seam.
+            if twoPane || model.path(model.selectedTab).isEmpty, !keyboardUp {
+                TabDock(model: model) { showingNeeds = true }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy(duration: 0.25), value: model.path(model.selectedTab).isEmpty)
+    }
+
+    /// The pane beside the list: the tab's first pushed page as the root of
+    /// its own stack, and the rest of the tab's path on that stack.
+    @ViewBuilder
+    private func detailPane(_ tab: AppTab) -> some View {
+        if let first = model.path(tab).first {
+            NavigationStack(
+                path: Binding(
+                    get: { Array(model.path(tab).dropFirst()) },
+                    set: { rest in
+                        guard let head = model.path(tab).first else { return }
+                        model.paths[tab] = [head] + rest
+                    })
+            ) {
+                destination(first)
+                    .environment(\.inSplitDetail, true)
+                    .navigationDestination(for: Route.self) { destination($0) }
+            }
+            // Another page beside the list is another stack, not a push on this one.
+            .id(ShownPath(tab: tab, routes: [first]))
+        } else {
+            SplitPlaceholder(tab: tab) { model.compose() }
+        }
+    }
+
+    /// The window grew wide with nothing open on Threads: the thread last
+    /// open shows beside the list, else the Chief of Staff, else the empty
+    /// pane until one of them arrives.
+    private func unfold() {
+        guard model.path(.threads).isEmpty else { return awaitsUnfold = false }
+        let store = model.store
+        let target = SplitLogic.unfoldTarget(
+            lastActive: SplitLogic.decode(model.defaults.string(forKey: SplitLogic.lastThreadKey)), chief: model.chief
+        ) { store.host($0.host)?.thread($0.thread) != nil }
+        awaitsUnfold = target == nil
+        if let target { model.paths[.threads] = [.thread(target)] }
+    }
+
     private func path(_ tab: AppTab) -> Binding<[Route]> {
         Binding(get: { model.path(tab) }, set: { model.paths[tab] = $0 })
     }
@@ -88,32 +203,56 @@ struct RootView: View {
     @ViewBuilder
     private func root(_ tab: AppTab) -> some View {
         switch tab {
-        case .threads: ThreadListView(model: model)
-        case .docs: DocsView(model: model)
-        case .pullRequests: PullRequestsView(model: model)
-        case .search: SearchView(model: model)
+        case .threads: ThreadListView(model: model).reportsScreen(.threads, to: model)
+        case .docs: DocsView(model: model).reportsScreen(.docs, to: model)
+        case .pullRequests: PullRequestsView(model: model).reportsScreen(.pullRequests, to: model)
+        case .search: SearchView(model: model).reportsScreen(.search, to: model)
         }
     }
 
     @ViewBuilder
     private func destination(_ route: Route) -> some View {
         switch route {
-        case .thread(let key): ThreadView(model: model, key: key)
-        case .docs(let hostId): DocsView(model: model, hostId: hostId)
-        case .plan(let hostId, let id): PlanDetailView(model: model, hostId: hostId, planId: id)
-        case .brief(let hostId, let id): BriefDetailView(model: model, hostId: hostId, briefId: id)
+        case .thread(let key): ThreadView(model: model, key: key).reportsScreen(.thread, to: model)
+        case .docs(let hostId): DocsView(model: model, hostId: hostId).reportsScreen(.docs, to: model)
+        case .plan(let hostId, let id): PlanDetailView(model: model, hostId: hostId, planId: id).reportsScreen(.plan, to: model)
+        case .brief(let hostId, let id): BriefDetailView(model: model, hostId: hostId, briefId: id).reportsScreen(.brief, to: model)
         }
     }
+}
+
+/// The window's whole width, safe areas included, and its leading safe area.
+nonisolated struct WindowMetrics: Equatable, Sendable {
+    var total: CGFloat
+    var leading: CGFloat
+}
+
+/// A tab and what it has pushed.
+struct ShownPath: Hashable {
+    let tab: AppTab
+    let routes: [Route]
 }
 
 /// The tab bar: a glass capsule of icons, 64 by 44 pt a tab, and New
 /// message as a round button in the same glass beside it.
 struct TabDock: View {
     @Bindable var model: AppModel
+    /// Opens the Needs you inbox; its button shows over the dock on Threads while anything waits.
+    var openNeeds: (() -> Void)?
 
     var body: some View {
-        let waiting = NeedsYou.count(model: model)
-        HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            if let openNeeds, model.selectedTab == .threads {
+                NeedsInboxButton(store: model.store, open: openNeeds)
+            }
+            bar
+        }
+    }
+
+    private var bar: some View {
+        // The same count the inbox's pill shows, so the two never disagree.
+        let waiting = max(NeedsYou.count(model: model), NeedsInboxView.needsCount(store: model.store))
+        return HStack(spacing: 10) {
             HStack(spacing: 4) {
                 ForEach(AppTab.allCases) { tab in
                     let selected = model.selectedTab == tab
@@ -128,6 +267,11 @@ struct TabDock: View {
                                 if selected { Capsule().fill(Color.primary.opacity(0.1)) }
                             }
                             .overlay(alignment: .topTrailing) {
+                                if tab == .docs, model.briefMarks.unreadCount > 0 {
+                                    Circle().fill(Theme.Palette.unread).frame(width: 8, height: 8)
+                                        .offset(x: -14, y: 8)
+                                        .accessibilityHidden(true)
+                                }
                                 if tab == .threads, waiting > 0 {
                                     Text("\(waiting)")
                                         .font(.caption2.weight(.bold))
@@ -151,21 +295,55 @@ struct TabDock: View {
             .padding(5)
             .riverPilotGlass(Capsule(), interactive: true)
             Button {
-                model.composing = true
+                model.compose()
             } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 19, weight: .semibold))
+                Image(systemName: "plus")
+                    .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 54, height: 54)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .riverPilotGlass(Circle(), interactive: true)
-            .accessibilityLabel("New message")
+            .accessibilityLabel("New thread")
             .accessibilityIdentifier("new-message")
         }
         .padding(.bottom, 4)
         .frame(height: Theme.Metrics.dockHeight)
+    }
+}
+
+/// The way into the Needs you inbox: how many requests wait, on every
+/// computer. It reads the count itself, so a change draws the dock alone.
+private struct NeedsInboxButton: View {
+    let store: ThreadStore
+    let open: () -> Void
+    @AppStorage(Theme.showNeedsYouKey) private var shown = true
+
+    var body: some View {
+        let count = shown ? NeedsInboxView.needsCount(store: store) : 0
+        if count > 0 {
+            Button(action: open) {
+                HStack(spacing: 7) {
+                    Circle().fill(Theme.Palette.needsYou).frame(width: 8, height: 8)
+                    Text(count == 1 ? "1 needs you" : "\(count) need you")
+                        .font(.footnote.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                    Image(systemName: "chevron.up")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.Palette.muted)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .riverPilotGlass(Capsule(), interactive: true)
+            .accessibilityLabel("Needs you")
+            .accessibilityValue("\(count)")
+            .accessibilityIdentifier("needs-inbox-open")
+        }
     }
 }
 
@@ -191,7 +369,9 @@ struct RootChrome<Trailing: View>: ViewModifier {
     let scrolled: Bool
     let trailing: Trailing
     var fadeHeight: CGFloat = 130
+    var margin = Theme.Metrics.margin
     @Environment(SampleMode.self) private var sample: SampleMode?
+    @Environment(\.topBarClearance) private var topBarClearance
 
     func body(content: Content) -> some View {
         content
@@ -214,10 +394,10 @@ struct RootChrome<Trailing: View>: ViewModifier {
                         trailing
                     }
                 }
-                .padding(.horizontal, Theme.Metrics.margin)
+                .padding(.horizontal, margin)
                 .frame(height: 52)
+                .padding(.top, topBarClearance)
                 .frame(maxWidth: .infinity)
-                .background(Theme.Palette.page.opacity(scrolled ? 1 : 0))
             }
             .animation(.easeOut(duration: 0.15), value: scrolled)
     }
@@ -250,11 +430,10 @@ struct BarButtonLabel: View {
 
     var body: some View {
         Image(systemName: systemImage)
-            .font(.footnote.weight(.semibold))
+            .font(.body.weight(.medium))
             .foregroundStyle(.primary)
             .frame(width: Theme.Metrics.barButton, height: Theme.Metrics.barButton)
-            .background(Circle().fill(Theme.Palette.card))
-            .overlay(Circle().stroke(Theme.Palette.border, lineWidth: 0.5))
+            .riverPilotGlass(Circle(), interactive: true)
             .contentShape(Circle())
     }
 }
@@ -264,8 +443,9 @@ extension View {
         modifier(RootChrome(model: model, title: title, scrolled: scrolled, trailing: EmptyView()))
     }
 
-    func rootChrome(model: AppModel, title: String, scrolled: Bool, fadeHeight: CGFloat = 130, @ViewBuilder trailing: () -> some View) -> some View {
-        modifier(RootChrome(model: model, title: title, scrolled: scrolled, trailing: trailing(), fadeHeight: fadeHeight))
+    func rootChrome(model: AppModel, title: String, scrolled: Bool, fadeHeight: CGFloat = 130, margin: CGFloat = Theme.Metrics.margin,
+                    @ViewBuilder trailing: () -> some View) -> some View {
+        modifier(RootChrome(model: model, title: title, scrolled: scrolled, trailing: trailing(), fadeHeight: fadeHeight, margin: margin))
     }
 
     /// Reports whether the page has scrolled past its headline.
@@ -328,6 +508,14 @@ struct HostButton: View {
             : (host.map { Self.isHostConnected($0, store: model.store) } ?? false)
     }
     var isSyncing: Bool { !isConnected && available }
+    /// Any computer the list shows is syncing or connecting, as the list's own line had it.
+    /// The same computers the list reads: a paired one that has not announced itself yet is
+    /// among them, so one still connecting for the first time turns the ring too.
+    var busy: Bool {
+        let entries = model.knownComputerEntries
+        let hosts = model.isUnifiedSidebar ? entries : entries.filter { $0.id == model.orderingHost }
+        return SyncBanner(store: model.store, hosts: hosts, pairingStatuses: model.pairingStatuses).isBusy
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -339,9 +527,12 @@ struct HostButton: View {
                     BrandMark()
                         .foregroundStyle(Theme.Palette.page)
                         .padding(8)
-                        // The size of the round button at the bar's other end.
-                        .frame(width: Theme.Metrics.barButton, height: Theme.Metrics.barButton)
+                        .frame(width: 34, height: 34)
                         .background(Circle().fill(Theme.Palette.accent))
+                        // While a computer is being read or reached, a ring turns around the mark: the
+                        // bar says so itself, and the list keeps its place.
+                        // It turns through an outage too: a Retry there is progress the dot alone would hide.
+                        .background { if busy { SyncRing().padding(-3.5) } }
                         .overlay(alignment: .bottomTrailing) {
                             // The connection's state, ringed in the page's colour so it sits apart from the mark.
                             Circle()
@@ -365,10 +556,15 @@ struct HostButton: View {
                         }
                     }
                 }
-                .contentShape(Rectangle())
+                // Glass like the bar's other buttons, so the name reads over rows that scroll under it.
+                .padding(.leading, 5)
+                .padding(.trailing, compact ? 5 : 14)
+                .frame(height: Theme.Metrics.barButton)
+                .riverPilotGlass(Capsule(), interactive: true)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(offline ? "Offline. Connection settings" : isSyncing ? "Syncing. Settings" : "Settings")
+            .accessibilityLabel(busy ? (offline ? "Connecting. Connection settings" : "Syncing. Settings") : offline ? "Offline. Connection settings" : isSyncing ? "Syncing. Settings" : "Settings")
             .accessibilityValue(displayName)
             .accessibilityIdentifier("settings")
         }
@@ -579,6 +775,16 @@ struct SectionLabel: View {
 }
 
 /// What the app looks like, set in Settings.
+extension RootView {
+    /// The welcome and pairing pages are navy in either appearance.
+    private var scheme: ColorScheme? { model.connects ? appearance.colorScheme : .dark }
+
+    /// Puts the theme and light or dark on every window together, so sheets
+    /// and UIKit's own views wear them as the screens under them do. SwiftUI's
+    /// `preferredColorScheme` is not used: an open sheet keeps the one it was shown with.
+    private func wear() { Theme.wear(palette, pureBlack: pureBlack, scheme: scheme) }
+}
+
 enum Appearance: String, CaseIterable, Identifiable {
     case automatic, light, dark
 
@@ -594,11 +800,31 @@ enum Appearance: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Its name beside the others in a segmented control.
+    var shortTitle: String { self == .automatic ? "System" : title }
+
     var colorScheme: ColorScheme? {
         switch self {
         case .automatic: nil
         case .light: .light
         case .dark: .dark
         }
+    }
+}
+
+/// An arc turning around the bar's mark while a computer syncs. It stands still where motion is reduced.
+private struct SyncRing: View {
+    @State private var turning = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.3)
+            .stroke(Theme.Palette.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            .background(Circle().stroke(Theme.Palette.accent.opacity(0.2), lineWidth: 2))
+            .rotationEffect(.degrees(turning ? 360 : 0))
+            .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: turning)
+            .onAppear { turning = true }
+            .accessibilityHidden(true)
     }
 }

@@ -149,6 +149,24 @@ impl Provider {
         }
     }
 
+    /// Only the preset's own API gets its app identity and native Chat
+    /// extensions. Settings can rename or duplicate a provider, or point it
+    /// at a proxy. Match the destination, not the provider id.
+    pub(crate) fn open_router(&self) -> bool {
+        self.api == Api::Chat
+            && preset(&self.preset).is_some_and(|preset| preset.open_router)
+            && self.endpoint().is_open_router()
+    }
+
+    /// The public catalog accepts invalid keys. Use the account catalog for
+    /// both the connection check and the picker, unless explicitly overridden.
+    pub(crate) fn models_url(&self) -> Option<String> {
+        self.models.url.clone().or_else(|| {
+            self.open_router()
+                .then(|| self.endpoint().url("models/user"))
+        })
+    }
+
     /// What Settings and the model picker call it.
     pub fn display_name(&self) -> &str {
         if self.name.is_empty() {
@@ -180,6 +198,10 @@ impl Provider {
         let preset = preset(&self.preset);
         if preset.is_some_and(|preset| preset.chat_cache_key) {
             dialect.chat_cache_key = true;
+        }
+        if self.open_router() {
+            dialect.open_router = true;
+            dialect.progress_keepalives = true;
         }
         if let Some(preset) = preset {
             if self.owner_matches(&preset.progress_keepalive_owners, owned_by) {
@@ -621,6 +643,10 @@ pub struct Preset {
     /// a provider saved before the preset set it gets it too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_cache_key: bool,
+    /// Use OpenRouter's authenticated catalog, attribution and Chat extensions
+    /// at this preset's own API. Like `chat_cache_key`, never saved.
+    #[serde(default, skip_serializing)]
+    pub open_router: bool,
     /// The reasoning efforts a model its providers serve takes, by model
     /// id, lowest first, where they differ from its provider's
     /// (`Dialect::efforts`): a model that thinks at a level the provider's

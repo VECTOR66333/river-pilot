@@ -331,6 +331,26 @@ pub const ATTACHMENT_PREVIEW: &str = "attachment_preview";
 /// safe for a hub to proxy phone `read_attachment_preview` calls to this peer.
 pub const PHONE_ATTACHMENT_PREVIEW: &str = "phone_attachment_preview";
 
+/// A daemon capability: its `create` workflow accepts `firstMessage.attachments`
+/// and `firstMessage.advance: true`, sampling stop/kill epochs before creating
+/// the thread, queueing the initial message in the creation lock hold, and
+/// advancing it with `Delivery::Queue` so an intervening Stop or Stop All
+/// holds the message.
+pub const CREATE_FIRST_MESSAGE_ADVANCE: &str = "create_first_message_advance";
+
+/// A daemon capability: its `create` workflow honors `warpProject: true`,
+/// starting a thread that names a warp and no folder in the project of the
+/// warp's most recently used thread it owns. A hub asks it of the host that
+/// owns the warp's threads, whose folders the hub cannot see.
+pub const CREATE_WARP_PROJECT: &str = "create_warp_project";
+
+/// A daemon capability: its `create` workflow, retried for a thread whose
+/// creation was cut short, records the settings and the worktree setup still
+/// missing before it returns the thread or delivers anything to it. A hub
+/// asks no other host to start a thread in a new worktree: a retry there
+/// could run a message in the checkout the worktree was to spare.
+pub const CREATE_FINISHES_SETUP: &str = "create_finishes_setup";
+
 /// A daemon capability: it serves `Request::ReadMediaSlice`, returning bounded
 /// magic-byte-verified MP4/MOV/WebM slices (`<= 2 MiB` per slice, `<= 20 MiB`
 /// total) for streaming video playback across local, peer, and phone sessions.
@@ -404,6 +424,10 @@ pub const COMMAND_SET_PLACEMENT: &str = "command_set_placement";
 /// The owner keeps moves reversible and accepts `place_with_undo` and
 /// `undo_placement`. A hub forwards their receipts to that owner.
 pub const PLACEMENT_UNDO: &str = "placement_undo";
+
+/// The owner honors explicit `delivery: "queue_after_turn"` on phone `send`
+/// requests (queuing behind a running turn instead of steering it).
+pub const PHONE_QUEUE_AFTER_TURN: &str = "phone_queue_after_turn";
 
 /// A daemon capability: it answers `process_memory`, its own memory and its
 /// machine's now (`crate::process::Memory`).

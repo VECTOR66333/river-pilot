@@ -42,6 +42,8 @@ final class Dictation {
     private var session: UUID?
     private var startup: Task<Void, Never>?
     private var draft: Destination?
+    /// Called as dictation starts, for usage analytics.
+    @ObservationIgnored var onStart: (() -> Void)?
 
     init(input: any SpeechInput = Microphone.shared) {
         #if DEBUG && targetEnvironment(simulator)
@@ -59,6 +61,7 @@ final class Dictation {
 
     func start(_ destination: Destination) {
         guard supported == true, phase == .idle else { return }
+        onStart?()
         let id = UUID()
         session = id
         draft = destination

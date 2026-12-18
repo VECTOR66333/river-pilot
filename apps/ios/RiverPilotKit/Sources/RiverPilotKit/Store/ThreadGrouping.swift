@@ -85,6 +85,34 @@ public struct WarpSection: Identifiable, Hashable, Sendable {
     public var rows: [ThreadRow]
 }
 
+/// The retired threads the list's foot shows: how many there are in all, and
+/// the ones loaded so far by when each was last used.
+public struct RetiredArchive: Hashable, Sendable {
+    public struct Group: Identifiable, Hashable, Sendable {
+        public var heading: String
+        public var rows: [ThreadRow]
+        public var id: String { heading }
+    }
+
+    /// How many more rows each "Load more" shows.
+    public static let page = 50
+    /// A thread used this recently is not filed under its month.
+    static let recent: TimeInterval = 7 * 24 * 60 * 60
+    public static let recentHeading = "Last 7 days"
+    public static let undatedHeading = "Earlier"
+
+    public var total: Int
+    public var groups: [Group]
+
+    public var shown: Int { groups.reduce(0) { $0 + $1.rows.count } }
+    public var hasMore: Bool { shown < total }
+
+    public init(total: Int = 0, groups: [Group] = []) {
+        self.total = total
+        self.groups = groups
+    }
+}
+
 public enum ThreadGrouping {
     public static let allHosts = "all"
 
@@ -256,6 +284,84 @@ public enum ThreadGrouping {
             return family
         }
     }
+
+    /// How many retired threads the shown computers keep. Cheap enough to
+    /// run while the archive is closed: it sorts and parses nothing.
+    public static func retiredCount(hosts: [HostState], orderingHost: String? = nil) -> Int {
+        let unified = isAllHosts(orderingHost)
+        var count = 0
+        for host in hosts where unified || host.id == orderingHost {
+            guard let snapshot = host.snapshot else { continue }
+            let titles = snapshot.retiredTitles ?? [:]
+            count += titles.count
+            for thread in snapshot.threads where thread.placement == .retired && titles[thread.id] == nil { count += 1 }
+        }
+        return count
+    }
+
+    /// The retired threads of the shown computers, the latest used first, at
+    /// most `limit` of them, under a heading for when each was last used. A
+    /// host sends a read, idle retired thread as its title alone
+    /// (`Snapshot.retiredTitles`), with no date: those come last, by title,
+    /// under "Earlier".
+    public static func retired(
+        hosts: [HostState], orderingHost: String? = nil, limit: Int = RetiredArchive.page,
+        now: Date = Date(), calendar: Calendar = .current, pairedHostNames: [String: String] = [:]
+    ) -> RetiredArchive {
+        let unified = isAllHosts(orderingHost)
+        let total = retiredCount(hosts: hosts, orderingHost: orderingHost)
+        guard total > 0, limit > 0 else { return RetiredArchive(total: total, groups: []) }
+        var dated: [(row: ThreadRow, used: Date)] = []
+        var undated: [ThreadRow] = []
+        for host in hosts where unified || host.id == orderingHost {
+            guard let snapshot = host.snapshot else { continue }
+            let name = ThreadHostAvailability.cleanHostDisplayName(host.name)
+                ?? ThreadHostAvailability.cleanHostDisplayName(pairedHostNames[host.id]) ?? ""
+            func row(_ thread: RiverPilotThread) -> ThreadRow {
+                ThreadRow(
+                    hostId: host.id, hostName: name, hostOnline: host.online, thread: thread, attention: .idle,
+                    resolvedParentKey: .some(nil))
+            }
+            var full: Set<String> = []
+            for thread in snapshot.threads where thread.placement == .retired {
+                full.insert(thread.id)
+                if let used = thread.lastUsed { dated.append((row(thread), used)) } else { undated.append(row(thread)) }
+            }
+            for (id, title) in snapshot.retiredTitles ?? [:] where !full.contains(id) {
+                undated.append(row(RiverPilotThread(id: id, title: title, placement: .retired)))
+            }
+        }
+        dated.sort { ($1.used, $0.row.id) < ($0.used, $1.row.id) }
+        var groups: [RetiredArchive.Group] = []
+        func add(_ row: ThreadRow, under heading: String) {
+            if let last = groups.indices.last, groups[last].heading == heading { groups[last].rows.append(row) }
+            else { groups.append(RetiredArchive.Group(heading: heading, rows: [row])) }
+        }
+        let month = Date.FormatStyle(locale: calendar.locale ?? .current, calendar: calendar, timeZone: calendar.timeZone)
+            .month(.wide).year()
+        for entry in dated.prefix(limit) {
+            let recent = now.timeIntervalSince(entry.used) <= RetiredArchive.recent
+            add(entry.row, under: recent ? RetiredArchive.recentHeading : entry.used.formatted(month))
+        }
+        let room = limit - dated.count
+        if room > 0, !undated.isEmpty {
+            undated.sort { ($0.thread.title, $0.id) < ($1.thread.title, $1.id) }
+            for row in undated.prefix(room) { add(row, under: RetiredArchive.undatedHeading) }
+        }
+        return RetiredArchive(total: total, groups: groups)
+    }
+
+    /// One offline computer among several, as the list's header says it:
+    /// who, for how long, and how many of its threads the phone still shows.
+    public static func offlineLine(name: String?, since: Date?, cached: Int, now: Date) -> String {
+        var parts = ["\(cleanName(name) ?? "A computer") offline"]
+        // A computer the phone never reached has no time to give.
+        if let since, since > .distantPast, since <= now { parts.append(timeAgo(since: since, now: now)) }
+        if cached > 0 { parts.append("\(cached) cached") }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func cleanName(_ raw: String?) -> String? { ThreadHostAvailability.cleanHostDisplayName(raw) }
 
     public static func timeAgo(since: Date, now: Date) -> String {
         let minutes = Int(now.timeIntervalSince(since) / 60)
@@ -445,12 +551,15 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
     /// matches receipts exactly answers it; a host that steers every phone
     /// send steers it all the same. Every other send steers.
     public var sentAsQueue = false
+    /// How it joins a running turn: at once, or once the turn ends.
+    public var delivery = SendDelivery.steer
     public var id: String { item.id }
 
-    public init(item: Item, error: String? = nil, command: SendCommand? = nil) {
+    public init(item: Item, error: String? = nil, command: SendCommand? = nil, delivery: SendDelivery = .steer) {
         self.item = item
         self.error = error
         self.command = command
+        self.delivery = delivery
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -464,7 +573,8 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
         command = try container.decodeIfPresent(SendCommand.self, forKey: .command)
         attempted = try container.decodeIfPresent(Bool.self, forKey: .attempted) ?? false
         let delivery = try container.decodeIfPresent(String.self, forKey: .delivery)
-        sentAsQueue = command != nil && attempted && delivery != "steer"
+        self.delivery = delivery == SendDelivery.afterTurn.rawValue ? .afterTurn : .steer
+        sentAsQueue = command != nil && attempted && delivery != "steer" && self.delivery == .steer
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -473,7 +583,7 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
         try container.encodeIfPresent(error, forKey: .error)
         try container.encodeIfPresent(command, forKey: .command)
         try container.encode(attempted, forKey: .attempted)
-        try container.encode(sentAsQueue ? "queue" : "steer", forKey: .delivery)
+        try container.encode(delivery == .afterTurn ? delivery.rawValue : sentAsQueue ? "queue" : "steer", forKey: .delivery)
     }
 }
 

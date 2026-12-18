@@ -132,7 +132,7 @@ struct PendingRemovalTests {
         session.responder = answersCalls
         dial.give(.welcomed(session: session, welcome: fakeWelcome()))
         #expect(await until { (try? removals.load())?.isEmpty == true })
-        #expect(session.sentFrames.map { $0["call"]?.stringValue } == ["unpair"])
+        #expect(session.sentFrames.map { $0["call"]?.stringValue }.filter { $0 != "away_hosts" } == ["unpair"])
         #expect(await until { endpoints.client(0)?.isClosed == true }, "its endpoint closes once told")
         model.foregrounded()
         model.networkChanged()

@@ -6,7 +6,7 @@ import Foundation
 public enum SnapshotReducer {
     public static func apply(_ state: Snapshot, metadataEvent event: RuntimeEvent) -> Snapshot {
         if (event.kind == "item" || event.kind == "notification"), let item = event.item, !item.isMetadata {
-            guard item.kind == .tool else { return state }
+            guard item.kind == .tool else { return noting(event, item, in: state) }
             var next = state
             next.items.removeAll { $0.threadId == event.threadId && $0.id == item.id }
             return next.items.count == state.items.count ? state : next
@@ -16,6 +16,17 @@ public enum SnapshotReducer {
             filtered.items = items.filter(\.isMetadata)
         }
         return apply(state, event: filtered)
+    }
+
+    /// Keeps what a `notification` event says, for the phone's own notification of it: the
+    /// agent's message and the priority it asked for, which no later snapshot or row repeats.
+    private static func noting(_ event: RuntimeEvent, _ item: Item, in state: Snapshot) -> Snapshot {
+        guard event.kind == "notification", item.kind == .assistant, item.state == .complete else { return state }
+        var next = state
+        next.notices = (state.notices ?? [:]).merging(
+            [event.threadId: ThreadNotice(item: item.id, text: item.text, priority: event.priority)]
+        ) { _, new in new }
+        return next
     }
 
     public static func apply(_ initial: Snapshot, event: RuntimeEvent) -> Snapshot {
@@ -45,6 +56,7 @@ public enum SnapshotReducer {
             }
             state.threads.removeAll { $0.id == event.threadId }
             state.retiredTitles?[event.threadId] = nil
+            state.notices?[event.threadId] = nil
             if event.deleted == true { state.sidebarThreads?.removeAll { $0.id == event.threadId } }
             state.items.removeAll { $0.threadId == event.threadId }
             state.queued.removeAll { $0.threadId == event.threadId }

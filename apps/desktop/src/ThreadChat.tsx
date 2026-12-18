@@ -181,7 +181,7 @@ import { HostSegment } from './HostSegment';
 import { InlineRecovery, type RecoverySource, RoutePrivacyIndicator } from './ProviderWallet';
 import { act, backend as call, isLinkError, type ThreadPatch } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
-import { modelWindow, OfferChip, windowChoices, windowLabel, windowProviders } from './Palette';
+import { modelWindow, OfferChip, retainedWindow, windowLabel, windowProviders } from './Palette';
 import { modelEffort, modelLabel, threadContextWindow } from './models';
 import { listsNoModels, useLoadedModels, useModelCatalog, useOwnModels } from './model-catalog';
 import {
@@ -570,9 +570,10 @@ export function ThreadChat({
   const modelHost = useHostDirectory((hosts) => fileHost(thread, hosts));
   const modelHostName = useHostDirectory((hosts) => hostName(thread, hosts));
   // Its windows too: the host reads the model by its own providers.
-  const providers = windowProviders(config, modelHost, useLoadedModels(config, modelHost));
+  const modelList = useLoadedModels(config, modelHost);
+  const providers = windowProviders(config, modelHost, modelList);
   const windowText = windowLabel(
-    threadContextWindow(thread) ?? modelWindow(config, model, providers),
+    threadContextWindow(thread) ?? modelWindow(config, model, providers, modelList),
   );
   const resumesOutage = useOwnerSupports(thread.host, RESUME_OUTAGE);
   const askAvailability = useOwnerSupports(thread.host, 'model_availability');
@@ -2013,11 +2014,7 @@ export function ThreadChat({
                   id: thread.id,
                   model: replacement,
                   effort,
-                  contextWindow:
-                    window !== null &&
-                    windowChoices(config, replacement, providers).includes(window)
-                      ? window
-                      : null,
+                  contextWindow: retainedWindow(config, replacement, providers, modelList, window),
                 });
                 setHeldSend(undefined);
                 await submitComposer(heldSend);

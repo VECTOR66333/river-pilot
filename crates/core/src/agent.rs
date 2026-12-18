@@ -81,9 +81,14 @@ pub(crate) struct TurnShape {
 
 impl TurnShape {
     pub(crate) fn of(thread: &Thread, config: &crate::config::Config) -> Self {
+        let model = if thread.model.is_empty() {
+            &config.default_model
+        } else {
+            &thread.model
+        };
         Self {
             cwd: thread.cwd.clone(),
-            model: thread.model.clone(),
+            model: model.clone(),
             effort: thread.effort.clone(),
             window: thread.context_window.unwrap_or(thread.window),
             warp_styling: config.warp_styling,
@@ -97,14 +102,21 @@ impl TurnShape {
                 && config.memory.enabled
                 && config.memory_agent.autonomous,
             release_after: release_after(thread),
-            sampling_steer: config.steering.sampling_steer(if thread.model.is_empty() {
-                &config.default_model
-            } else {
-                &thread.model
-            }),
+            sampling_steer: config.steering.sampling_steer(model),
             compaction_max_tokens: compaction_max_tokens(thread, &config.compaction),
             external_team: false,
         }
+    }
+
+    /// Compare the same budget we give the harness. A late model listing
+    /// can change the default between turns without a thread settings edit.
+    pub(crate) fn with_catalog(
+        mut self,
+        config: &crate::config::Config,
+        catalog: &crate::providers::Catalog,
+    ) -> Self {
+        self.window = catalog.session_window(config, &self.model, self.window);
+        self
     }
 
     pub(crate) fn with_search(self, search: SearchOffer) -> Self {
@@ -743,6 +755,7 @@ impl Agent {
             )
         };
         let shape = TurnShape::of(thread, &config)
+            .with_catalog(&config, &core.state.catalog)
             .with_search(search_offer(
                 &config.web_search_mode,
                 core.state.web_search.configured(),
@@ -1583,13 +1596,9 @@ impl Agent {
         shape: &TurnShape,
         stored: Stored,
     ) -> Result<Handle> {
-        let model = if thread.model.is_empty() {
-            config.default_model.clone()
-        } else {
-            thread.model.clone()
-        };
+        let model = shape.model.clone();
         config.validate_context_window(&model, thread.context_window)?;
-        let window = config.window(&model, thread.context_window.unwrap_or(thread.window));
+        let window = shape.window;
         let published = thread.published.is_some();
         let memory_agent = crate::memory_agent::is_agent(thread);
         let mut routed_client = crate::providers::RoutedClient::new(core.clone())
@@ -1636,7 +1645,16 @@ impl Agent {
                 .filter(|_| !restricted)
                 .map(|source| (thread.id.as_str(), source.thread_id.as_str())),
         );
-        let budget = compaction_budget(thread, window, config);
+        let mut budget = compaction_budget(thread, window, config);
+        // A provider can advertise a window smaller than the configured
+        // output reserve. Don't compact on every turn before the first token.
+        if window != config.window(&model, 0)
+            && thread.context_window.is_none()
+            && thread.window == 0
+            && budget.trigger() == 0
+        {
+            budget.reserved_output_tokens = 0;
+        }
         // Validate the confined workspace root BEFORE workspace discovery or
         // model startup so an unsafe root (such as `$HOME` or `/`) can never
         // disclose `$HOME/AGENTS.md` into the prompt.

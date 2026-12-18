@@ -29,6 +29,8 @@ struct QuestionCard: View {
     private let onClearWritten: ((String) -> Void)?
     private let chrome: DockedRequestChrome?
     private let actionsDisabled: Bool
+    /// The questions the thread was asked to explain.
+    @State private var explained: Set<String> = []
     @State private var typing: Set<String> = []
     @Environment(Dictation.self) private var voice: Dictation?
     @State private var reading = false
@@ -118,6 +120,11 @@ struct QuestionCard: View {
                     actions(question)
                 }
                 .disabled(actionsDisabled || sending)
+                if explained.contains(question.id) {
+                    Text("Asked the thread to explain. Its reply shows in the thread; the question still waits for you.")
+                        .font(.footnote).foregroundStyle(Theme.Palette.muted)
+                        .accessibilityIdentifier("explain-sent")
+                }
             }
         }
         .padding(.top, placement == .docked && chrome != nil ? 8 : placement == .sheet ? Theme.Metrics.margin : placement == .transcript ? 14 : 16)
@@ -125,7 +132,7 @@ struct QuestionCard: View {
         .background {
             if placement != .sheet {
                 Theme.shape(Theme.Radius.card).fill(background)
-                Theme.shape(Theme.Radius.card).stroke(Theme.Palette.border, lineWidth: 0.5)
+                Theme.shape(Theme.Radius.card).stroke(RequestGround.edge(placement), lineWidth: 1)
             }
         }
         .onChange(of: item.state) { _, state in
@@ -140,7 +147,7 @@ struct QuestionCard: View {
     }
 
     private var background: Color {
-        placement == .docked ? Theme.Palette.card.mix(with: Theme.Palette.needsYou, by: 0.14) : Theme.Palette.card
+        RequestGround.fill(placement)
     }
 
     @ViewBuilder
@@ -343,16 +350,32 @@ struct QuestionCard: View {
                 .foregroundStyle(Theme.Palette.muted)
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("skip")
+            Button("Explain") { explain(question) }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(explained.contains(question.id) ? Theme.Palette.subtle : Theme.Palette.muted)
+                .frame(minHeight: 44)
+                .padding(.leading, 8)
+                .disabled(explained.contains(question.id))
+                .accessibilityHint("Asks the thread to explain this question")
+                .accessibilityIdentifier("explain")
             Spacer(minLength: 0)
             Button {
                 if last { submit(outgoing) } else { step = shown + 1 }
             } label: {
                 Text(sending ? "Sending…" : last ? "Answer" : "Next").frame(minWidth: 70)
             }
-            .buttonStyle(InkButtonStyle())
+            .buttonStyle(InkButtonStyle(amber: placement == .docked))
             .disabled(sending || !ready || (boxAnswers && (voice?.phase ?? .idle) != .idle))
             .accessibilityIdentifier(last ? "answer" : "next")
         }
+    }
+
+    /// Asks the thread, in an ordinary message, to explain the question
+    /// before it is answered. The message shows as sent at once, and the
+    /// store keeps it if it cannot go yet.
+    private func explain(_ question: Question) {
+        explained.insert(question.id)
+        store.send(host: hostId, threadId: item.threadId, prompt: NeedsInbox.explainPrompt(question.question))
     }
 
     /// Skips the shown question and opens the next one still open; with
@@ -390,6 +413,16 @@ struct QuestionCard: View {
                 store.editComposer(threadKey).failQuestionSubmission(for: item.id, token: token)
             }
         }
+    }
+}
+
+/// The ground and edge a waiting request sits on: amber while it is docked.
+enum RequestGround {
+    static let docked = Theme.Palette.panel.mix(with: Theme.Palette.needsYou, by: 0.14)
+
+    static func fill(_ placement: RequestPlacement) -> Color { placement == .docked ? docked : Theme.Palette.panel }
+    static func edge(_ placement: RequestPlacement) -> Color {
+        placement == .docked ? Theme.Palette.needsYou.opacity(0.5) : Theme.Palette.border
     }
 }
 
@@ -439,20 +472,21 @@ private struct OptionDivider: View {
     }
 }
 
-/// The one solid button on a card: ink, ivory in dark. Until it can be
-/// pressed it is only a hairline outline.
+/// The one solid button on a card: ink, or amber on a request docked over a
+/// conversation. Until it can be pressed it is only a hairline outline.
 struct InkButtonStyle: ButtonStyle {
+    var amber = false
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(enabled ? Theme.Palette.page : Theme.Palette.subtle)
+            .foregroundStyle(!enabled ? Theme.Palette.subtle : amber ? Theme.Palette.needsYouInk : Theme.Palette.card)
             .padding(.horizontal, 20)
             .frame(minHeight: 44)
-            .background(enabled ? Theme.Palette.accent.opacity(configuration.isPressed ? 0.8 : 1) : Color.clear, in: Capsule())
+            .background(enabled ? (amber ? Theme.Palette.needsYou : Theme.Palette.accent).opacity(configuration.isPressed ? 0.8 : 1) : Color.clear, in: Capsule())
             .overlay {
-                if !enabled { Capsule().stroke(Theme.Palette.border, lineWidth: 1) }
+                if !enabled { Capsule().stroke(Theme.Palette.controlBorder.opacity(0.5), lineWidth: 1) }
             }
     }
 }
@@ -466,7 +500,7 @@ struct OutlineButtonStyle: ButtonStyle {
             .padding(.horizontal, 20)
             .frame(minHeight: 44)
             .background(configuration.isPressed ? Theme.Palette.surface : Color.clear, in: Capsule())
-            .overlay(Capsule().stroke(Theme.Palette.border, lineWidth: 1))
+            .overlay(Capsule().stroke(Theme.Palette.controlBorder, lineWidth: 1))
     }
 }
 
@@ -505,6 +539,10 @@ struct LongQuestionSheet: View {
 }
 
 /// A pending approval: what it would run, in a mono block, with Deny and Allow.
+///
+/// There is no "Allow for this thread": a computer takes `approve` with
+/// `for_thread` only from its own window (`action.rs`, `permitted`), and
+/// refuses it from a phone, so the card does not offer what would fail.
 struct ApprovalCard: View {
     let item: Item
     let hostId: String
@@ -571,18 +609,15 @@ struct ApprovalCard: View {
                         Button { respond(true) } label: {
                             Text(response == true ? feedback.title("Allow", pending: "Sending…") : "Allow").frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(InkButtonStyle())
+                        .buttonStyle(InkButtonStyle(amber: placement == .docked))
                         .accessibilityIdentifier("approve")
                         .disabled(!ApprovalWait.allows(item, canSubmit: feedback.canSubmit && live && !actionsDisabled, transcript: store.transcript(key)))
                     }
                 }
                 .padding(.top, placement == .docked && chrome != nil ? 8 : 16)
                 .padding([.horizontal, .bottom], 16)
-                .background(
-                    placement == .docked ? Theme.Palette.card.mix(with: Theme.Palette.needsYou, by: 0.14) : Theme.Palette.card,
-                    in: Theme.shape(Theme.Radius.card)
-                )
-                .overlay(Theme.shape(Theme.Radius.card).stroke(Theme.Palette.border, lineWidth: 0.5))
+                .background(RequestGround.fill(placement), in: Theme.shape(Theme.Radius.card))
+                .overlay(Theme.shape(Theme.Radius.card).stroke(RequestGround.edge(placement), lineWidth: 1))
             }
         }
         .onChange(of: item.state) { _, state in
@@ -633,3 +668,276 @@ struct ApprovalCard: View {
         }
     }
 }
+
+// MARK: - Needs that are not transcript items
+
+private extension View {
+    /// The ground a request card sits on.
+    func requestGround(_ placement: RequestPlacement) -> some View {
+        padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RequestGround.fill(placement), in: Theme.shape(Theme.Radius.card))
+            .overlay(Theme.shape(Theme.Radius.card).stroke(RequestGround.edge(placement), lineWidth: 1))
+    }
+}
+
+/// A card's small heading, and the computer it is on: two computers can hold the same request.
+private struct NeedHeading: View {
+    let title: String
+    let need: InboxNeed
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline).foregroundStyle(Theme.Palette.muted)
+            Text("On \(need.hostName)").font(.footnote).foregroundStyle(Theme.Palette.muted)
+        }
+    }
+}
+
+/// Why a card's buttons wait, or that its last answer did not go.
+private struct NeedNote: View {
+    let text: String
+    var failed = false
+
+    var body: some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(failed ? Theme.Palette.error : Theme.Palette.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(failed ? "need-failed" : "need-note")
+    }
+}
+
+/// A pull request that waits on the user: what its checks and review say,
+/// Open PR, and Merge with a choice of how, once it is ready and its
+/// computer merges for a phone (`merge_pr`).
+struct PullRequestNeedCard: View {
+    let need: InboxNeed
+    let store: ThreadStore
+    var placement = RequestPlacement.transcript
+    @Environment(\.openURL) private var openURL
+    @State private var choosing = false
+    @State private var merging: MergeMethod?
+    @State private var requested = false
+    /// Why the computer refused the merge, in its words: a check still running, a conflict.
+    @State private var refusal: String?
+
+    private var pull: NeedPullRequest? { need.row?.pr }
+    private var link: URL? { need.row?.pullRequestURL.flatMap(URL.init(string:)) }
+    private var live: Bool { store.hasCurrentSnapshot(need.hostId) }
+    private var merges: Bool { store.host(need.hostId)?.snapshot?.capabilities?.mergePr == true }
+    private var ready: Bool { pull?.readyToMerge == true && link != nil }
+
+    private var heading: String {
+        let number = pull?.number.map { " #\($0)" } ?? ""
+        return "Pull request\(number)"
+    }
+
+    /// Why Merge is not offered, or cannot be pressed now.
+    private var wait: String? {
+        if requested { return "Merge requested. It leaves this list once it is merged." }
+        if !ready { return need.blockedOn ?? "Not ready to merge yet." }
+        if !merges { return "This computer does not merge from the phone yet. Open the pull request to merge it." }
+        if !live { return "This computer is out of reach, so it cannot merge now." }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NeedHeading(title: heading, need: need)
+            Text(pull?.title.flatMap { $0.isEmpty ? nil : $0 } ?? need.title)
+                .font(.body.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if let badges = pull?.badges, !badges.isEmpty {
+                FlowLayout { ForEach(badges, id: \.self) { Pill(badge: $0) } }
+            }
+            if let context = need.context { MarkdownView(text: context) }
+            if let wait { NeedNote(text: wait) }
+            if let refusal { NeedNote(text: refusal, failed: true) }
+            HStack(spacing: 10) {
+                Button {
+                    if let link { openURL(link) }
+                } label: {
+                    Text("Open PR").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(OutlineButtonStyle())
+                .disabled(link == nil)
+                .accessibilityIdentifier("need-open-pr")
+                if ready, merges {
+                    Button { choosing = true } label: {
+                        Text(merging != nil ? "Merging…" : "Merge").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(InkButtonStyle(amber: placement == .docked))
+                    .disabled(!live || merging != nil || requested)
+                    .accessibilityIdentifier("need-merge")
+                }
+            }
+        }
+        .requestGround(placement)
+        .confirmationDialog("Merge this pull request?", isPresented: $choosing, titleVisibility: .visible) {
+            ForEach(MergeMethod.allCases) { method in
+                Button(method.confirmTitle) { merge(method) }.accessibilityIdentifier("need-merge-\(method.rawValue)")
+            }
+            Button("Cancel", role: .cancel) {}.accessibilityIdentifier("need-merge-cancel")
+        } message: {
+            Text("It merges on \(need.hostName), as that computer's GitHub account.")
+        }
+    }
+
+    private func merge(_ method: MergeMethod) {
+        guard merging == nil else { return }
+        merging = method
+        refusal = nil
+        Task {
+            do {
+                try await NeedsCenter.of(store).merge(need, method: method, store: store)
+                requested = true
+            } catch {
+                let reason = error.localizedDescription
+                refusal = reason.isEmpty ? "The merge was not accepted. Check the pull request, then try again." : "Not merged. \(reason)"
+            }
+            merging = nil
+        }
+    }
+}
+
+/// A need the user settles by hand or by reading: something to do, with
+/// Done and Dismiss, or a decision its thread takes, with Dismiss.
+struct UserNeedCard: View {
+    private enum Sent { case done, dismiss }
+
+    let need: InboxNeed
+    let store: ThreadStore
+    var placement = RequestPlacement.transcript
+    @State private var sending: Sent?
+    @State private var failed: Sent?
+    @State private var settled = false
+
+    private var row: NeedRow? { need.row }
+    private var live: Bool { store.hasCurrentSnapshot(need.hostId) }
+    private var isAction: Bool { if case .action = need.kind { true } else { false } }
+    /// A memory's proposal settles with the memory, on the computer.
+    private var completes: Bool { isAction && row?.memory != true }
+    private var recommended: [String] {
+        let many = row?.recommendations ?? []
+        return many.isEmpty ? [row?.recommendation].compactMap { $0 }.filter { !$0.isEmpty } : many
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            NeedHeading(title: isAction ? "For you to do" : "Decision", need: need)
+            Text(row?.action.flatMap { $0.isEmpty ? nil : $0 } ?? need.title)
+                .font(.body.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if isAction, let title = row?.title, !title.isEmpty, title != row?.action {
+                Text(title).font(.subheadline).foregroundStyle(Theme.Palette.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if let due = ISODate.parse(row?.due) {
+                Text("Due \(due.formatted(date: .abbreviated, time: .shortened))").font(.footnote).foregroundStyle(Theme.Palette.muted)
+            }
+            if let blocked = need.blockedOn { NeedNote(text: "Blocked on \(blocked)") }
+            if let context = need.context { MarkdownView(text: context) }
+            ForEach(recommended, id: \.self) { choice in
+                Text("Recommended: \(choice)").font(.footnote).foregroundStyle(Theme.Palette.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if !completes {
+                NeedNote(text: row?.memory == true ? "Settle this in Memory on the computer." : "Answer this in its thread.")
+            }
+            if !live { NeedNote(text: "This computer is out of reach, so this waits until it is back.") }
+            if let failed {
+                NeedNote(text: failed == .done ? "Marking this done did not go through. Try again." : "Dismissing this did not go through. Try again.", failed: true)
+            }
+            HStack(spacing: 10) {
+                Button { send(.dismiss) } label: {
+                    Text(sending == .dismiss ? "Dismissing…" : "Dismiss").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(OutlineButtonStyle())
+                .accessibilityIdentifier("need-dismiss")
+                if completes {
+                    Button { send(.done) } label: {
+                        Text(sending == .done ? "Sending…" : "Done").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(InkButtonStyle(amber: placement == .docked))
+                    .accessibilityIdentifier("need-done")
+                }
+            }
+            .disabled(!live || sending != nil || settled)
+        }
+        .requestGround(placement)
+    }
+
+    private func send(_ what: Sent) {
+        guard sending == nil else { return }
+        sending = what
+        failed = nil
+        Task {
+            do {
+                let center = NeedsCenter.of(store)
+                if what == .done { try await center.complete(need, store: store) } else { try await center.dismiss(need, store: store) }
+                settled = true
+            } catch {
+                failed = what
+            }
+            sending = nil
+        }
+    }
+}
+
+/// Any open request as its card: a question, an approval, a pull request,
+/// something to do, or a decision. The inbox shows one at a time with it.
+struct RequestCard: View {
+    let need: InboxNeed
+    let store: ThreadStore
+    var placement = RequestPlacement.transcript
+
+    var body: some View {
+        switch need.kind {
+        case .question(let item): QuestionCard(item: item, hostId: need.hostId, store: store, placement: placement)
+        case .approval(let item): ApprovalCard(item: item, hostId: need.hostId, store: store, placement: placement)
+        case .pullRequest: PullRequestNeedCard(need: need, store: store, placement: placement)
+        case .action, .decision: UserNeedCard(need: need, store: store, placement: placement)
+        }
+    }
+}
+
+// MARK: - Several requests, one at a time
+
+/// Which of several requests shows, with the buttons to the one before and
+/// the one after: "2 of 5".
+struct RequestSteps: View {
+    /// The shown request's place, from zero.
+    let index: Int
+    let count: Int
+    /// Nil at the first.
+    let previous: (() -> Void)?
+    /// Nil at the last.
+    let next: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            arrow("chevron.left", "Previous request", "request-previous", previous)
+            Text("\(index + 1) of \(count)")
+                .font(.footnote.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(Theme.Palette.muted)
+                .frame(minWidth: 56)
+                .accessibilityIdentifier("request-position")
+            arrow("chevron.right", "Next request", "request-next", next)
+        }
+    }
+
+    private func arrow(_ symbol: String, _ label: String, _ identifier: String, _ action: (() -> Void)?) -> some View {
+        Button { action?() } label: {
+            Image(systemName: symbol)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(action == nil ? Theme.Palette.quiet : Theme.Palette.accent)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(action == nil)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+    }
+}
+

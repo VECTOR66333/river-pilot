@@ -20,6 +20,7 @@ final class PerfScenario: XCTestCase {
             throw XCTSkip("RIVER_PILOT_PERF is unset; run through scripts/ios-test.sh perf")
         }
         let app = XCUIApplication()
+        app.launchArguments = ["-ui-testing"]
         app.launch()
         try FakeHostPairing(control: control).pairIfAsked(app)
         XCTAssertTrue(app.buttons["tab-threads"].firstMatch.exists, "the app is paired")
@@ -38,7 +39,7 @@ final class PerfScenario: XCTestCase {
         let active = try XCTUnwrap(ids["active"] as? [String])
         let perMinute = environment["RIVER_PILOT_PERF_EVENTS_PER_MINUTE"] ?? "429"
         let app = XCUIApplication()
-        app.launchArguments = ["-hang-watchdog"]
+        app.launchArguments = ["-hang-watchdog", "-ui-testing"]
         let row = app.buttons["thread-\(largest)"].firstMatch
 
         if environment["RIVER_PILOT_PERF_LAUNCHED"] == "1" {

@@ -1,2 +1,4 @@
 # The Linux packaging test put only the word "fake" inside PGP armor.
 f9ea202605b65d64d7b1d850fbe969c06abef862:scripts/test_linux_packages.py:private-key:404
+# The Basic auth redaction test encoded the dummy credentials user:pass12345.
+07588adb5f546d55167b3ac32fe4ef21bd4fc133:crates/core/src/hardening_tests.rs:curl-auth-header:490

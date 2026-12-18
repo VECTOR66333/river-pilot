@@ -63,7 +63,9 @@ struct IrohConnectorTests {
         #expect(heard.paths == [session.path, path], "the path it starts on once it is served, then each change")
         let snapshot = try await relay.call(host: Fixtures.mac, "snapshot")
         #expect(snapshot["capabilities"] != nil)
-        #expect(session.sentFrames.first?["call"]?.stringValue == "snapshot")
+        // The computer that welcomed it is asked for the ones that are away, then the call goes.
+        #expect(session.sentFrames.map { $0["call"]?.stringValue } == ["away_hosts", "snapshot"])
+        #expect(session.sentFrames.first?["host"]?.stringValue == fakeWelcome().hostId)
         await relay.close()
         #expect(session.isClosed, "closing the client closes the session")
     }

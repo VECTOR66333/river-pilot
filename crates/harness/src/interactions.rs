@@ -584,7 +584,7 @@ impl InteractionsClient {
                     {
                         models.push(ModelEntry {
                             id: id.to_owned(),
-                            owned_by: None,
+                            ..ModelEntry::default()
                         });
                     }
                 }

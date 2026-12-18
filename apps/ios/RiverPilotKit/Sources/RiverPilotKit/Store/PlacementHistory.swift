@@ -176,6 +176,7 @@ extension ThreadStore {
         let action = Action.placeWithUndo(threadId: move.key.thread, from: move.from, placement: move.to, token: move.id)
         try await sendPlacement(action, move: move, command: SendCommand(id: move.id, at: move.at), expected: move.to)
         placementUndo.finish(move, state: .moved, at: now())
+        if let event = action.usageEvent { onUsage?(event) }
     }
 
     private func sendPlacement(_ action: Action, move: PlacementMove, command: SendCommand, expected: Placement) async throws {

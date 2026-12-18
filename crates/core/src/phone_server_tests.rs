@@ -2070,3 +2070,64 @@ async fn live_phone_session_advertises_and_proxies_personal_peer_excluding_share
     assert_eq!(refused_shared["type"], json!("error"), "{refused_shared}");
     Ok(())
 }
+
+/// A phone is advertised only the hosts connected now until it makes the
+/// `away_hosts` call; the list that names the others reaches it ahead of
+/// the call's answer.
+#[tokio::test]
+async fn a_phone_is_advertised_away_hosts_only_once_it_asks_for_them() -> Result<()> {
+    struct Away;
+    impl crate::peers::Session for Away {
+        fn request(
+            &self,
+            _request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn connected(&self) -> bool {
+            false
+        }
+        fn state(&self) -> Value {
+            json!({"state": "disconnected", "daemon": {"shared": false, "capabilities": []}})
+        }
+    }
+
+    let daemon = daemon(WAIT).await?;
+    daemon
+        .core
+        .state
+        .peers
+        .register(Arc::new(crate::peers::Peer::new(
+            "peer-vm-1".into(),
+            "dev-vm".into(),
+            Arc::new(Away),
+        )))?;
+    let phone = Phone::new()?;
+    daemon.register(&phone)?;
+    let host = daemon.core.state.host.clone();
+    let mut socket = daemon.hello(&phone, None).await?;
+    let welcome = next(&mut socket).await?;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    let hosts = next(&mut socket).await?;
+    assert_eq!(hosts["type"], "hosts", "{hosts}");
+    assert_eq!(
+        hosts["hosts"].as_array().map(Vec::len),
+        Some(1),
+        "a host that is away is not advertised unasked: {hosts}"
+    );
+
+    send(
+        &mut socket,
+        &json!({"type": "call", "host": host, "id": 1, "call": "away_hosts", "args": {}}),
+    )
+    .await?;
+    let hosts = next(&mut socket).await?;
+    assert_eq!(hosts["type"], "hosts", "{hosts}");
+    assert_eq!(hosts["hosts"][1]["id"], "peer-vm-1", "{hosts}");
+    assert_eq!(hosts["hosts"][1]["online"], false, "{hosts}");
+    let answer = next(&mut socket).await?;
+    assert_eq!(answer["type"], "result", "{answer}");
+    assert_eq!(answer["id"], 1, "{answer}");
+    Ok(())
+}

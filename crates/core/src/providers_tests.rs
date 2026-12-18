@@ -599,6 +599,122 @@ fn config_with(providers: Vec<Provider>) -> Config {
 }
 
 #[tokio::test]
+async fn open_router_picker_and_runtime_share_the_account_catalog() -> Result<()> {
+    let server = ModelServer::respond(|request| {
+        assert!(request.starts_with("GET /v1/models/user "));
+        assert!(!request.to_lowercase().contains("http-referer"));
+        if !request.to_lowercase().contains("authorization: bearer fixture") {
+            return answer("401 Unauthorized", "", &json!({"error":{"message":"Unauthorized"}}));
+        }
+        answer("200 OK", "", &json!({"data":[
+            {"id":"vendor/model:batch", "endpoints":["/api/v1/batches"]},
+            {"id":"vendor/model:free", "top_provider":{"context_length":32768}, "supported_parameters":["tools"], "architecture":{"input_modalities":["text","image"]}, "reasoning":{"supported_efforts":["high","medium","low"]}},
+            {"id":"vendor/model:thinking", "context_length":64000, "top_provider":{"context_length":32000}, "supported_parameters":["reasoning"], "reasoning":{"mandatory":true,"supported_efforts":null}},
+            {"id":"openrouter/auto"},
+            {"id":"openrouter/auto-code", "endpoints":["/api/v1/chat/completions"]}
+        ]}))
+    }).await;
+    let mut provider = crate::provider::preset("openrouter").unwrap().providers[0].clone();
+    provider.id = "work".into();
+    provider.models.url = Some(format!("{}/models/user", server.base_url));
+    provider.credential = Credential::Token("bad-key".into());
+    let catalog = Catalog::default();
+    let check = crate::app::check_provider(&Config::default(), &catalog, json!(provider)).await?;
+    assert!(check["error"].as_str().unwrap().contains("401"));
+    provider.credential = Credential::Token("fixture".into());
+    let check = crate::app::check_provider(&Config::default(), &catalog, json!(provider)).await?;
+    assert_eq!(
+        check["models"],
+        json!([
+            "vendor/model:free",
+            "vendor/model:thinking",
+            "openrouter/auto",
+            "openrouter/auto-code"
+        ])
+    );
+    let mut config = config_with(vec![provider]);
+    let list = crate::app::models(&config, &catalog, false).await?;
+    let id = "work/vendor/model:free";
+    let row = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    assert_eq!(row["defaultContextWindow"], 32768);
+    let peer = crate::remote_control::phone_models(&config, json!({"models":[row]}));
+    // Linked desktops and phones both receive the peer response.
+    assert_eq!(peer["models"][0]["defaultContextWindow"], 32768);
+    assert_eq!(
+        peer["models"][0]["contextWindows"],
+        json!([]),
+        "a phone must not send a catalog default as an explicit tier"
+    );
+    assert_eq!(row["tools"], true);
+    assert_eq!(row["images"], true);
+    // Start a fresh listing but don't poll it to completion. A turn must
+    // still use the last successful catalog while the response is in flight.
+    let mut refresh = std::pin::pin!(catalog.models(&config.providers[0], true));
+    assert!(futures_util::poll!(&mut refresh).is_pending());
+    let route = catalog.route(&config, id).await?;
+    assert_eq!(route.model, "vendor/model:free");
+    assert_eq!(route.dialect.efforts, ["low", "medium", "high"]);
+    assert_eq!(row["efforts"], json!(route.dialect.efforts));
+    let mandatory = catalog.route(&config, "work/vendor/model:thinking").await?;
+    assert_eq!(
+        mandatory.dialect.efforts,
+        ["minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert!(
+        catalog
+            .route(&config, "work/openrouter/auto-code")
+            .await?
+            .dialect
+            .efforts
+            .is_empty()
+    );
+    assert_eq!(catalog.session_window(&config, id, 0), 32768);
+    refresh.await?;
+    assert_eq!(catalog.session_window(&config, id, 200_000), 200_000);
+    assert_eq!(
+        catalog.session_window(&config, "work/vendor/model:thinking", 0),
+        64000
+    );
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "work/openrouter/auto-code"
+    );
+    let before_edit = config.clone();
+    config.models.insert(
+        "work/vendor/*".into(),
+        ModelInfo {
+            context_windows: vec![30_000],
+            ..Default::default()
+        },
+    );
+    assert_eq!(catalog.session_window(&config, id, 0), 30_000);
+    // Both callers join the same refresh, but only the second has configured tiers.
+    let (first, second) = tokio::join!(
+        biased;
+        crate::app::models(&before_edit, &catalog, true),
+        crate::app::models(&config, &catalog, true),
+    );
+    let default_for = |list: Value| {
+        list["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()["defaultContextWindow"]
+            .clone()
+    };
+    assert_eq!(default_for(first?), 32768);
+    assert_eq!(default_for(second?), Value::Null);
+    assert_eq!(server.listings(), 4);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reference_routes_to_its_provider_without_a_listing() {
     let server = ModelServer::serving(&[]).await;
     let mut chat = server.provider("local", Api::Chat);

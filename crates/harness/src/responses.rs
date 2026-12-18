@@ -100,10 +100,50 @@ pub struct Request {
 }
 
 /// One entry of an endpoint's `GET /models`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelEntry {
     pub id: String,
     pub owned_by: Option<String>,
+    pub chat: ChatCapabilities,
+}
+
+/// Optional hints from a Chat catalog. Missing metadata is not a refusal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatCapabilities {
+    pub supported: Option<bool>,
+    pub tools: Option<bool>,
+    pub images: Option<bool>,
+    pub context_length: Option<u64>,
+    pub efforts: Vec<String>,
+}
+
+impl ChatCapabilities {
+    pub(crate) fn from_listing(model: &Value) -> Self {
+        let contains =
+            |list: &Value, name: &str| list.as_array().map(|items| items.iter().any(|v| v == name));
+        let length = |value: &Value| value.as_u64().filter(|n| *n > 0);
+        let reasoning = &model["reasoning"];
+        // The provider lists these highest first. An explicit null allows
+        // every effort, unlike a missing field (e.g. automatic routers).
+        let efforts = match reasoning.get("supported_efforts") {
+            Some(Value::Array(allowed)) => allowed.iter().rev().filter_map(Value::as_str).collect(),
+            Some(Value::Null) => vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            _ => vec![],
+        };
+        let efforts = efforts
+            .into_iter()
+            .filter(|name| *name != "none" || reasoning["mandatory"] != true)
+            .map(str::to_owned)
+            .collect();
+        Self {
+            supported: contains(&model["endpoints"], "/api/v1/chat/completions"),
+            tools: contains(&model["supported_parameters"], "tools"),
+            images: contains(&model["architecture"]["input_modalities"], "image"),
+            context_length: length(&model["context_length"])
+                .or_else(|| length(&model["top_provider"]["context_length"])),
+            efforts,
+        }
+    }
 }
 
 impl Request {

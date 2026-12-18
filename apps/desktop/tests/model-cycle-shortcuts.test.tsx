@@ -503,8 +503,9 @@ it('discards pending cold-fetch presses when an overlay opens and closes before 
 
 it('cycles a linked-host thread through the windows that host gives its model', async () => {
   // The host has a Gemini provider; this computer, only Hosted.
-  linked = [{ id: 'vm-host', name: 'vm-ada', state: 'connected', data: 'up' }];
-  const thread = { ...makeThread('t-linked', 'gemini/gemini-4-carbon', 'high'), host: 'vm-host' };
+  // Give each host its own catalog: context shortcuts load it too.
+  linked = [{ id: 'vm-gemini', name: 'vm-ada', state: 'connected', data: 'up' }];
+  const thread = { ...makeThread('t-linked', 'gemini/gemini-4-carbon', 'high'), host: 'vm-gemini' };
   const { actions } = await mountApp(thread, async () => ({ models: [], errors: [] }));
 
   // 1M, the host's default, to its other tier, then back to the default as no choice.
@@ -517,6 +518,35 @@ it('cycles a linked-host thread through the windows that host gives its model', 
   });
   expect(actions.at(-1)).toMatchObject({ id: 't-linked', contextWindow: null });
   expect(actions).toHaveLength(2);
+});
+
+it('loads a remote-only default before cycling context on a cold host', async () => {
+  const host = 'vm-router';
+  linked = [{ id: host, name: host, state: 'connected', data: 'up' }];
+  const model = 'work/vendor/model:free';
+  const listed = deferred<ModelList>();
+  const { actions } = await mountApp(
+    { ...makeThread('t-router', model, 'high'), host },
+    () => listed.promise,
+  );
+  await act(async () => press("'", 'Quote'));
+  expect(backend).toHaveBeenCalledWith('models', { host });
+  expect(actions).toEqual([]);
+  await act(async () =>
+    listed.resolve({
+      providers: ['work'],
+      models: [
+        {
+          id: model,
+          provider: 'work',
+          api: 'chat',
+          defaultContextWindow: 32_768,
+        },
+      ],
+      errors: [],
+    }),
+  );
+  expect(actions).toEqual([]);
 });
 
 it('cycles a linked-host thread by the providers that host’s loaded list names', async () => {

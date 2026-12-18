@@ -165,35 +165,135 @@ const CONFIG_PORT: u16 = 9001;
 static WSS_SOCKET: parking_lot::Mutex<Option<TcpSocket>> = parking_lot::Mutex::new(None);
 static ENDPOINT_SOCKET: parking_lot::Mutex<Option<UdpSocket>> = parking_lot::Mutex::new(None);
 
-/// `phones.toml` disables WSS at port zero. Let TCP pick its port instead of
-/// trying numbers from UDP, which can fall in a Windows TCP exclusion range.
-/// Bind without listening: a rollback must still be able to prove WSS is off.
-fn reserve_wss_port(udp: Option<Ipv4Addr>) -> Result<u16> {
-    let bind = |tcp: &TcpSocket| -> std::io::Result<_> {
-        tcp.bind((Ipv4Addr::LOCALHOST, 0).into())?;
-        let port = tcp.local_addr()?.port();
-        let socket = udp.map(|ip| UdpSocket::bind((ip, port))).transpose()?;
-        Ok((port, socket))
-    };
-    let mut tried = Vec::new();
-    loop {
-        let tcp = TcpSocket::new_v4()?;
-        match bind(&tcp) {
-            Ok((port, socket)) => {
-                *ENDPOINT_SOCKET.lock() = socket;
-                *WSS_SOCKET.lock() = Some(tcp);
-                return Ok(port);
-            }
-            Err(error) => {
-                let busy = error.kind() == std::io::ErrorKind::AddrInUse
-                    || cfg!(windows) && error.raw_os_error() == Some(10013);
-                if !busy || tried.len() + 1 == 16 {
-                    return Err(error).context("reserving a phone test port");
-                }
-                // Keep rejected sockets bound so TCP picks a different port.
-                tried.push(tcp);
-            }
+fn is_port_busy_error(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+        || cfg!(windows) && error.raw_os_error() == Some(10013)
+}
+
+/// `phones.toml` disables WSS at port zero. Let TCP pick port 0 and keep the
+/// socket bound without listening until `phone_server::bind` adopts it, so a
+/// rollback test can still prove WSS is off with no close/rebind gap and no
+/// cross-protocol port reuse.
+fn reserve_wss_port() -> Result<u16> {
+    reset_ports();
+    let tcp = TcpSocket::new_v4()?;
+    tcp.bind((Ipv4Addr::LOCALHOST, 0).into())
+        .context("reserving a phone WSS test port")?;
+    let port = tcp.local_addr()?.port();
+    *WSS_SOCKET.lock() = Some(tcp);
+    Ok(port)
+}
+
+/// Reserves one port number usable on both TCP (`127.0.0.1`) and UDP (`udp`)
+/// for tests of production flows that copy one port between `phones.toml` and
+/// `connections.toml` (migration and rollback fallback).
+///
+/// Asks the OS for port 0 on TCP first, then on UDP (whose ephemeral cursors
+/// are independent on Windows). Because Windows Hyper-V/WinNAT excludes
+/// separate 100-port blocks per protocol while allocating ephemeral ports
+/// sequentially, if both cursors sit inside the other protocol's excluded
+/// range, falls back to scanning below every OS's ephemeral range with a
+/// coprime stride larger than a 100-port block and a cross-process file lock.
+/// Always keeps both sockets bound until the server adopts TCP and the
+/// endpoint binds UDP.
+fn reserve_shared_phone_port(udp: Ipv4Addr) -> Result<u16> {
+    reset_ports();
+
+    // 1. Let TCP choose port 0 and try matching it on UDP.
+    let tcp = TcpSocket::new_v4()?;
+    tcp.bind((Ipv4Addr::LOCALHOST, 0).into())
+        .context("reserving a phone test port")?;
+    let tcp_port = tcp.local_addr()?.port();
+    match UdpSocket::bind((udp, tcp_port)) {
+        Ok(socket) => {
+            *ENDPOINT_SOCKET.lock() = Some(socket);
+            *WSS_SOCKET.lock() = Some(tcp);
+            return Ok(tcp_port);
         }
+        Err(error) if is_port_busy_error(&error) => {}
+        Err(error) => return Err(error).context("reserving a phone test port"),
+    }
+    drop(tcp);
+
+    // 2. Let UDP choose port 0 (independent ephemeral cursor on Windows) and
+    //    try matching it on TCP.
+    let socket = UdpSocket::bind((udp, 0)).context("reserving a phone test port")?;
+    let udp_port = socket.local_addr()?.port();
+    let tcp = TcpSocket::new_v4()?;
+    let last_error = match tcp.bind((Ipv4Addr::LOCALHOST, udp_port).into()) {
+        Ok(()) => {
+            *ENDPOINT_SOCKET.lock() = Some(socket);
+            *WSS_SOCKET.lock() = Some(tcp);
+            return Ok(udp_port);
+        }
+        Err(error) if is_port_busy_error(&error) => Some(error),
+        Err(error) => return Err(error).context("reserving a phone test port"),
+    };
+    drop(socket);
+
+    // 3. Both ephemeral cursors collided or landed in opposite excluded ranges.
+    let (port, tcp, socket, reservation) = bind_shared_port_in(udp, 20_000, 12_000, last_error)?;
+    RESERVED.lock().push(reservation);
+    *ENDPOINT_SOCKET.lock() = Some(socket);
+    *WSS_SOCKET.lock() = Some(tcp);
+    Ok(port)
+}
+
+fn port_scan_start(count: u16) -> Result<u64> {
+    ensure!(count > 0, "empty port range");
+    Ok(u64::from(std::process::id())
+        .wrapping_mul(7919)
+        .wrapping_add(u64::from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .subsec_nanos(),
+        ))
+        % u64::from(count))
+}
+
+fn port_scan_stride(count: u16) -> u64 {
+    // Prime > 100 so consecutive steps escape any 100-port Windows exclusion
+    // block while still visiting every port in `0..count` when coprime.
+    const STRIDE: u64 = 137;
+    if u64::from(count).is_multiple_of(STRIDE) {
+        1
+    } else {
+        STRIDE
+    }
+}
+
+fn try_bind_shared_on_port(udp: Ipv4Addr, port: u16) -> std::io::Result<(TcpSocket, UdpSocket)> {
+    let tcp = TcpSocket::new_v4()?;
+    tcp.bind((Ipv4Addr::LOCALHOST, port).into())?;
+    let socket = UdpSocket::bind((udp, port))?;
+    Ok((tcp, socket))
+}
+
+fn bind_shared_port_in(
+    udp: Ipv4Addr,
+    first: u16,
+    count: u16,
+    mut last_error: Option<std::io::Error>,
+) -> Result<(u16, TcpSocket, UdpSocket, std::fs::File)> {
+    let start = port_scan_start(count)?;
+    let stride = port_scan_stride(count);
+    for step in 0..u64::from(count) {
+        let offset = (start + step.wrapping_mul(stride)) % u64::from(count);
+        let port = first
+            .checked_add(u16::try_from(offset)?)
+            .context("port range overflow")?;
+        let Some(reservation) = reserve(port)? else {
+            continue;
+        };
+        match try_bind_shared_on_port(udp, port) {
+            Ok((tcp, socket)) => return Ok((port, tcp, socket, reservation)),
+            Err(error) if is_port_busy_error(&error) => last_error = Some(error),
+            Err(error) => return Err(error).context("reserving a phone test port"),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error).context("reserving a phone test port"),
+        None => bail!("no port from {first} free for both paths"),
     }
 }
 
@@ -236,24 +336,22 @@ pub(crate) fn free_port_below_ephemeral() -> Result<u16> {
 /// reserved by this process (`reserve`), so no other copy of a test chooses
 /// it while this one uses it.
 fn free_port_in(first: u16, count: u16) -> Result<u16> {
-    let start = u64::from(std::process::id())
-        .wrapping_mul(7919)
-        .wrapping_add(u64::from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .subsec_nanos(),
-        ))
-        % u64::from(count);
+    let start = port_scan_start(count)?;
+    let stride = port_scan_stride(count);
     for step in 0..u64::from(count) {
-        let port = first + u16::try_from((start + step) % u64::from(count))?;
+        let offset = (start + step.wrapping_mul(stride)) % u64::from(count);
+        let port = first
+            .checked_add(u16::try_from(offset)?)
+            .context("port range overflow")?;
         let Some(reservation) = reserve(port)? else {
             continue;
         };
-        let udp_any = std::net::UdpSocket::bind(("::", port))
-            .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", port)))
+        let udp_any = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        let udp_lo = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+        let tcp_lo = TcpSocket::new_v4()
+            .and_then(|socket| socket.bind((Ipv4Addr::LOCALHOST, port).into()))
             .is_ok();
-        let udp_lo = std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
-        if udp_any && udp_lo && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if udp_any && udp_lo && tcp_lo {
             RESERVED.lock().push(reservation);
             return Ok(port);
         }
@@ -302,7 +400,7 @@ async fn live() -> Result<Live> {
     let root = tempfile::tempdir()?;
     let statuses = Arc::new(Statuses::default());
     let core = core_with(root.path(), statuses.clone())?;
-    let port = reserve_wss_port(None)?;
+    let port = reserve_wss_port()?;
     // connections.toml first, with the move's marker: a computer that moved
     // to Iroh from phones.toml, as its first start writes them.
     crate::config::patch(&core, json!({"connections": direct_only(0)})).await?;
@@ -1482,7 +1580,7 @@ async fn a_connections_change_is_refused_while_the_move_waits_and_older_phones_s
     crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = reserve_wss_port(None)?;
+    let port = reserve_wss_port()?;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -1633,10 +1731,9 @@ async fn a_phones_off_start_with_a_name_that_does_not_resolve_stays_unmigrated()
 async fn turning_phones_off_and_on_while_the_move_waits_keeps_the_older_path() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
     crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
-    crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = reserve_wss_port(Some(Ipv4Addr::LOCALHOST))?;
+    let port = reserve_wss_port()?;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -1689,7 +1786,9 @@ async fn turning_phones_off_and_on_while_the_move_waits_keeps_the_older_path() -
     assert_eq!(answer["type"], "result", "the older path is back: {answer}");
     assert!(!crate::config::connections_path(&crate::config::file()).exists());
 
-    // The address resolves: the move keeps it, and maps no port.
+    // The address resolves: the move keeps it, and maps no port. Hold the
+    // endpoint down so the migration does not start a background UDP bind.
+    crate::phone_endpoint::halt(river_pilot_net::Close::restarting(), None).await;
     crate::phones::HOLD_MIGRATION.store(false, std::sync::atomic::Ordering::SeqCst);
     crate::phones::migrate(&core, Some(&["127.0.0.1".parse()?])).await;
     let moved = core
@@ -1760,7 +1859,7 @@ async fn phone_migrate_moves_now_with_the_chosen_listen_and_port_mapping_off() -
     crate::phone_endpoint::DIRECT_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let port = reserve_wss_port(Some(Ipv4Addr::UNSPECIFIED))?;
+    let port = reserve_shared_phone_port(Ipv4Addr::UNSPECIFIED)?;
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": port}}),
@@ -2556,7 +2655,7 @@ async fn tcp_open(port: u16) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_computer_provides_a_rollback_fallback_and_a_rollback_serves_it() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = reserve_wss_port(Some(Ipv4Addr::LOCALHOST))?;
+    let port = reserve_shared_phone_port(Ipv4Addr::LOCALHOST)?;
     let (root, core, supervise) = fresh(direct_only(port)).await?;
     assert_eq!(
         older_phones()?,
@@ -2655,7 +2754,7 @@ async fn a_list_computer_provides_a_rollback_fallback_and_a_rollback_serves_it()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_computer_on_every_network_provides_nothing_for_a_rollback() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = reserve_wss_port(Some(Ipv4Addr::UNSPECIFIED))?;
+    let port = reserve_shared_phone_port(Ipv4Addr::UNSPECIFIED)?;
     let (root, core, supervise) = fresh(json!({
         "phones": true, "relays": "none", "lookup": "none",
         "listen": "all", "port": port, "portMapping": false,
@@ -3247,7 +3346,17 @@ async fn a_thread_a_phone_creates_across_a_stop_is_made_with_its_message() -> Re
 #[tokio::test]
 async fn the_reserved_phone_port_listens_only_when_the_server_starts() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
-    let port = reserve_wss_port(Some(Ipv4Addr::LOCALHOST))?;
+
+    let wss_port = reserve_wss_port()?;
+    let wss_address = SocketAddr::from((Ipv4Addr::LOCALHOST, wss_port));
+    assert!(std::net::TcpListener::bind(wss_address).is_err());
+    assert!(!tcp_open(wss_port).await);
+    let wss_listeners = crate::phone_server::bind(&[wss_address.ip()], wss_port).await?;
+    assert_eq!(wss_listeners[0].local_addr()?, wss_address);
+    assert!(tcp_open(wss_port).await);
+    drop(wss_listeners);
+
+    let port = reserve_shared_phone_port(Ipv4Addr::LOCALHOST)?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     assert!(std::net::TcpListener::bind(address).is_err());
     assert!(UdpSocket::bind(address).is_err());
@@ -3257,6 +3366,33 @@ async fn the_reserved_phone_port_listens_only_when_the_server_starts() -> Result
     assert_eq!(listeners[0].local_addr()?, address);
     assert!(tcp_open(port).await);
     assert!(UdpSocket::bind(address).is_err());
+    release_udp(port);
+    assert!(UdpSocket::bind(address).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_phone_port_fallback_scan_holds_both_sockets_and_detects_busy_ports() -> Result<()> {
+    let tcp_taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let tcp_err = try_bind_shared_on_port(Ipv4Addr::LOCALHOST, tcp_taken.local_addr()?.port())
+        .expect_err("TCP port already taken must fail");
+    assert!(is_port_busy_error(&tcp_err), "unexpected error: {tcp_err}");
+
+    let udp_taken = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let udp_err = try_bind_shared_on_port(Ipv4Addr::LOCALHOST, udp_taken.local_addr()?.port())
+        .expect_err("UDP port already taken must fail");
+    assert!(is_port_busy_error(&udp_err), "unexpected error: {udp_err}");
+
+    let (port, _tcp, _udp, _reservation) =
+        bind_shared_port_in(Ipv4Addr::LOCALHOST, 20_000, 12_000, None)?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    assert!(std::net::TcpListener::bind(address).is_err());
+    assert!(UdpSocket::bind(address).is_err());
+    assert!(!tcp_open(port).await);
+    assert!(
+        bind_shared_port_in(Ipv4Addr::LOCALHOST, port, 1, None).is_err(),
+        "already-reserved port {port} must not be picked again"
+    );
     Ok(())
 }
 

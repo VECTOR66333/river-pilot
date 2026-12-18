@@ -975,6 +975,43 @@ async fn a_move_round_trips_through_rsync_and_a_restore_retry_is_a_no_op() -> Re
     let data = home.join(".local/share/river-pilot");
     assert!(!data.join("moved-to").exists());
     assert!(!data.join("snapshots").join("legacy.tar.zst").exists());
+    assert_eq!(
+        host.max_snapshot_version,
+        river_pilot_core::snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+    );
+
+    // With non-empty `sandboxed-checkouts.json` on the remote host, an older v1-only
+    // caller that omits `--max-snapshot-version` MUST be refused BEFORE writing an
+    // archive or idling the remote source (`bin/pr-review` #2).
+    fs_err::write(
+        data.join("sandboxed-checkouts.json"),
+        serde_json::to_string(&vec!["/Users/someone/code/shared-repo"])?,
+    )?;
+    command(&target, "stop", &|_| {}).await?;
+    let refused_v2 = ssh_output(
+        &target,
+        &format!(
+            "d=\"$HOME/.local/share/river-pilot\"; \"$d/daemon/current/river-pilot-daemon\" snapshot --without-branch-push --move-id x --expect-move-id {move_id} \"$d/snapshots/v2-old-caller.tar.zst\""
+        ),
+    )
+    .await?;
+    command(&target, "start", &|_| {}).await?;
+    assert!(
+        !refused_v2.status.success(),
+        "old v1-only caller must be refused before idling a v2 store"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused_v2.stderr).contains("snapshot version 2"),
+        "{}",
+        String::from_utf8_lossy(&refused_v2.stderr)
+    );
+    assert!(!data.join("moved-to").exists());
+    assert!(
+        !data
+            .join("snapshots")
+            .join("v2-old-caller.tar.zst")
+            .exists()
+    );
 
     let back = river_pilot_core::migrate::MovedTo {
         host: "mac".into(),
@@ -995,7 +1032,26 @@ async fn a_move_round_trips_through_rsync_and_a_restore_retry_is_a_no_op() -> Re
     );
     let to = root.path().join("back").join("back-test.tar.zst");
     download_snapshot(&target, &host, &snapshot, &to, &|_| {}).await?;
-    assert_eq!(river_pilot_core::snapshot::inspect(&to)?.move_id, back.id);
+    let back_manifest = river_pilot_core::snapshot::inspect(&to)?;
+    assert_eq!(back_manifest.move_id, back.id);
+    assert_eq!(
+        back_manifest.version,
+        river_pilot_core::snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+    );
+
+    // Forward move preflight: uploading a v2 snapshot to a v1-only destination refuses
+    // BEFORE invoking rsync/ssh or idling the source.
+    let v1_only_host = river_pilot_daemon::install::MoveHost {
+        data: host.data.clone(),
+        max_snapshot_version: river_pilot_core::snapshot::MANIFEST_VERSION,
+    };
+    let upload_err = upload_snapshot(&target, &v1_only_host, &to, &|_| {})
+        .await
+        .expect_err("uploading v2 snapshot to v1-only destination must fail preflight");
+    assert!(
+        format!("{upload_err:#}").contains("supports up to snapshot version 1"),
+        "{upload_err:#}"
+    );
 
     let reinstalled = install(&target, &binaries, &test_config(), FORCED, &quiet()).await?;
     assert_eq!(

@@ -25,6 +25,16 @@ beforeEach(async () => {
       { id: 'gpt-5.5', provider: 'openai', api: 'responses' },
       { id: 'claude-opus-5', provider: 'anthropic', api: 'messages' },
       {
+        id: 'openrouter/vendor/model:free',
+        model: 'vendor/model:free',
+        provider: 'openrouter',
+        api: 'chat',
+        defaultContextWindow: 32_768,
+        images: true,
+        tools: false,
+        efforts: ['low', 'high'],
+      },
+      {
         id: 'muse-wonder-1.0',
         provider: 'meta',
         api: 'responses',
@@ -93,6 +103,54 @@ async function search(value: string) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+it('searches slashed ids and applies a listed default without saving it as a fixed tier', async () => {
+  await search(':free');
+  await act(async () => option('vendor/model:free').click());
+  expect(container.querySelector('.palette-side')?.textContent).toContain(
+    'Image input · No tool calls',
+  );
+  expect(defaultWindow().textContent).toContain('33K');
+  expect(button('1M')).toBeUndefined();
+  expect(button('xhigh')).toBeUndefined();
+  await act(async () => button('low').click());
+  await act(async () => button('Apply').click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(
+    'openrouter/vendor/model:free',
+    'low',
+    null,
+    expect.anything(),
+  );
+});
+
+it.each([false, true])('keeps a saved tier on an effort edit unless reset: %s', async (reset) => {
+  const model = 'openrouter/vendor/model:free';
+  await act(async () => {
+    root.render(
+      <Palette
+        key={model}
+        config={defaultConfig}
+        current={model}
+        currentEffort="high"
+        currentWindow={200_000}
+        recent={[]}
+        choose={choose}
+        close={close}
+      />,
+    );
+  });
+  expect(button('200K').getAttribute('aria-checked')).toBe('true');
+  expect(button('1M')).toBeUndefined();
+  await act(async () => button('low').click());
+  if (reset) await act(async () => defaultWindow().click());
+  await act(async () => button('Apply').click());
+  expect(choose).toHaveBeenCalledExactlyOnceWith(
+    model,
+    'low',
+    reset ? null : 200_000,
+    expect.anything(),
+  );
+});
 
 it('keeps model and settings stable on hover, then applies a clicked selection together', async () => {
   await act(async () => {
@@ -171,7 +229,9 @@ it('requires typed nicknames to be applied before their resolved model can be st
     ),
   );
   await act(async () => option('claude-opus-5').querySelector('button')!.click());
-  expect(JSON.parse(localStorage.getItem('river-pilot-favorite-models')!)).toEqual(['claude-opus-5']);
+  expect(JSON.parse(localStorage.getItem('river-pilot-favorite-models')!)).toEqual([
+    'claude-opus-5',
+  ]);
 });
 
 it.each(['', 'custom'])(

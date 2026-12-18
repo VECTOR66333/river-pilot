@@ -106,7 +106,7 @@ platform :ios do
         signingStyle: "manual",
         provisioningProfiles: { APP_IDENTIFIER => PROFILE }
       },
-      xcargs: ["CURRENT_PROJECT_VERSION=#{build_number}", "DEVELOPMENT_TEAM=#{TEAM_ID}", *pages].shelljoin
+      xcargs: ["CURRENT_PROJECT_VERSION=#{build_number}", "DEVELOPMENT_TEAM=#{TEAM_ID}", *pages, *usage_project].shelljoin
     )
 
     bundled = sh(
@@ -314,6 +314,16 @@ def publisher_pages
     UI.user_error!("#{setting} must be an https:// URL, not #{url}") unless url.match?(%r{\Ahttps://[^\s/]+\S*\z})
     "#{setting}=#{url}"
   end
+end
+
+# The build setting naming the Mixpanel project usage analytics report to
+# (docs/privacy.md), from the environment. Unset, the app sends nothing.
+def usage_project
+  token = ENV["RIVER_PILOT_MIXPANEL_TOKEN"].to_s.strip
+  return [] if token.empty?
+
+  UI.user_error!("RIVER_PILOT_MIXPANEL_TOKEN must be a Mixpanel project token: 32 hex digits") unless token.match?(/\A\h{32}\z/)
+  ["RIVER_PILOT_MIXPANEL_TOKEN=#{token}"]
 end
 
 def git_output(*args)

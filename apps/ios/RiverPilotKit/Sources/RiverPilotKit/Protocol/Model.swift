@@ -354,6 +354,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var placementEdits: Bool?
     /// The owner accepts reversible placement commands and restores the whole family.
     public var placementUndo: Bool?
+    /// The host lets the phone rename a thread (`set_title`).
+    public var titleEdits: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
     /// The host serves `models`.
@@ -372,6 +374,10 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var directPair: Bool?
     /// The host re-issues `direct_pair` offers idempotently for an already-paired phone key.
     public var directPairRecoverable: Bool?
+    /// The host builds a plan the phone asks for (`build_plan`).
+    public var buildPlan: Bool?
+    /// The host merges a pull request the phone asks for (`merge_pr`), and serves `pr_check_log`.
+    public var mergePr: Bool?
 
     public init(
         dashboard: Bool? = nil, questionBatches: Bool? = nil, questionDismiss: Bool? = nil,
@@ -380,8 +386,10 @@ public struct Capabilities: Codable, Hashable, Sendable {
         newThreads: Bool? = nil,
         models: Bool? = nil, modelSettings: Bool? = nil,
         attachments: Bool? = nil, attachmentPreviews: Bool? = nil, mediaSlices: Bool? = nil,
-        documents: Bool? = nil, directPair: Bool? = nil, directPairRecoverable: Bool? = nil
+        documents: Bool? = nil, directPair: Bool? = nil, directPairRecoverable: Bool? = nil,
+        titleEdits: Bool? = nil, buildPlan: Bool? = nil, mergePr: Bool? = nil
     ) {
+        self.titleEdits = titleEdits
         self.dashboard = dashboard
         self.questionBatches = questionBatches
         self.questionDismiss = questionDismiss
@@ -402,6 +410,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
         self.documents = documents
         self.directPair = directPair
         self.directPairRecoverable = directPairRecoverable
+        self.buildPlan = buildPlan
+        self.mergePr = mergePr
     }
 }
 
@@ -594,6 +604,9 @@ public struct Snapshot: Codable, Hashable, Sendable {
     /// its title alone, in `retiredTitles`.
     public var retired: Bool?
     public var retiredTitles: [String: String]?
+    /// The last message each thread's agent sent the user (`notify_user`) while this phone
+    /// listened, by thread. The phone's own: no host sends it, and a new snapshot starts without.
+    public var notices: [String: ThreadNotice]?
 
     /// Every thread's title, a retired one's that `threads` leaves out too.
     public var titles: [String: String] {
@@ -617,12 +630,44 @@ public struct Snapshot: Codable, Hashable, Sendable {
     }
 }
 
+/// A message a thread's agent sent the user with `notify_user`, as its `notification`
+/// event carried it: what a notification on this phone says in the agent's own words.
+public struct ThreadNotice: Codable, Hashable, Sendable {
+    /// The most of a message that is kept.
+    public static let textLimit = 240
+
+    /// The message's item.
+    public var item: String
+    /// The start of the message, trimmed.
+    public var text: String
+    /// `fyi`, `normal` or `urgent`; nil from a host that names none, which is `normal`.
+    public var priority: String?
+
+    public init(item: String, text: String, priority: String? = nil) {
+        self.item = item
+        self.text = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.textLimit))
+        self.priority = priority
+    }
+
+    /// Whether the agent asked for an alert: `fyi` is for the transcript and the unread mark only.
+    public var alerts: Bool { priority != "fyi" }
+}
+
 /// The `transcript_page` result.
 public struct TranscriptPage: Codable, Hashable, Sendable {
     public var threadId: String
     public var items: [Item]
     public var related: [Item]?
     public var before: Int?
+    /// Set when the page is another computer's copy of the thread, not its
+    /// owner's answer: the owner is away (`offline`) or slow (`fetching`).
+    public var stale: Stale?
+
+    public struct Stale: Codable, Hashable, Sendable {
+        public var host: String?
+        public var state: String?
+        public var since: String?
+    }
 }
 
 /// A `river-pilot-event` payload: `RuntimeEvent` with the `threadId` the host adds.
@@ -650,13 +695,15 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
     public var itemId: String?
     /// On `reply`: the reply answers a human, so the item shows as one.
     public var human: Bool?
+    /// On `notification`: how loudly the agent asked to tell the user, `fyi`, `normal` or `urgent`.
+    public var priority: String?
 
     public init(
         kind: String, threadId: String, status: ThreadStatus? = nil, turn: Bool? = nil, item: Item? = nil,
         items: [Item]? = nil, thread: RiverPilotThread? = nil, compacting: Bool? = nil, running: [String]? = nil,
         waiting: Bool? = nil, retry: RetryState? = nil, discarded: [String]? = nil, queued: [QueuedMessage]? = nil,
         outstandingRequests: [OutstandingRequest]? = nil, deleted: Bool? = nil, sidebar: [SidebarUpdate]? = nil,
-        itemId: String? = nil, human: Bool? = nil
+        itemId: String? = nil, human: Bool? = nil, priority: String? = nil
     ) {
         self.kind = kind
         self.threadId = threadId
@@ -676,6 +723,7 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
         self.sidebar = sidebar
         self.itemId = itemId
         self.human = human
+        self.priority = priority
     }
 }
 
@@ -716,6 +764,8 @@ public enum Action: Sendable, Equatable {
     case setModel(threadId: String, model: String, effort: String, contextWindow: Int64?)
     case cancelTool(threadId: String, call: String)
     case killThread(threadId: String)
+    /// Only for a host that lists `titleEdits`: any other refuses it from a phone.
+    case setTitle(threadId: String, title: String)
     case setPlacement(threadId: String, placement: Placement)
     case placeWithUndo(threadId: String, from: Placement, placement: Placement, token: String)
     case undoPlacement(threadId: String, token: String)
@@ -766,6 +816,8 @@ public enum Action: Sendable, Equatable {
             return ["action": "cancel_tool", "id": .string(threadId), "call": .string(call)]
         case .killThread(let threadId):
             return ["action": "kill_thread", "id": .string(threadId)]
+        case .setTitle(let threadId, let title):
+            return ["action": "set_title", "id": .string(threadId), "title": .string(title)]
         case .setPlacement(let threadId, let placement):
             return ["action": "set_placement", "id": .string(threadId), "placement": .string(placement.rawValue)]
         case .placeWithUndo(let threadId, let from, let placement, let token):

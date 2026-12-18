@@ -776,7 +776,10 @@ pub(crate) fn steer_from_phone(actor: &Actor, action: &mut Action) {
     if matches!(actor, Actor::RemoteControl)
         && let Action::Send { delivery, .. } = action
     {
-        *delivery = Delivery::Steer;
+        *delivery = match *delivery {
+            Delivery::QueueAfterTurn => Delivery::Queue,
+            _ => Delivery::Steer,
+        };
     }
 }
 
@@ -1602,6 +1605,11 @@ pub(crate) async fn dispatch_with_receipt(
                     },
                 ),
             };
+            let delivery = if delivery == Delivery::QueueAfterTurn {
+                Delivery::Queue
+            } else {
+                delivery
+            };
             let (request, delivered) = queue::submit_as(
                 core,
                 &id,
@@ -1702,7 +1710,7 @@ pub(crate) async fn dispatch_with_receipt(
             prompt,
             attachments,
         } => {
-            if delivery == Delivery::Queue {
+            if matches!(delivery, Delivery::Queue | Delivery::QueueAfterTurn) {
                 bail!("Choose Send now or Steer for a queued message");
             }
             // A Stop (or Stop All) at any point after the user pressed Send

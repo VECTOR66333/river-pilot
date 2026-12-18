@@ -9,6 +9,7 @@ struct ThreadView: View {
     /// Single entry point for pairing an unpaired owning host; defaults to `model.pairHost`.
     var onPairHost: ((String, String?) -> Void)?
     @State private var voice = Dictation()
+    @AppStorage(ReadingSize.key) private var readingSize = ReadingSize.standard
     private var uploading: Bool { store.composers[key]?.isUploading == true }
     private var draft: ComposerDraft {
         get { store.composers[key]?.draft ?? ComposerDraft() }
@@ -24,6 +25,22 @@ struct ThreadView: View {
     @State private var selectedWork: WorkSelection?
     @State private var showingModelSheet = false
     @FocusState private var composerFocused: Bool
+    /// The find bar, while it is open.
+    @State private var find: FindState?
+    @FocusState private var findFocused: Bool
+    @State private var actions = ThreadActions()
+    /// How the thread notifies: the ⋯ menu shows and sets it.
+    @State private var notify = ThreadNotify.standard
+    /// The plan the thread is working through, as last listed and read.
+    @State private var activePlan: ActivePlan?
+    /// The plan whose strip the user put away for this thread.
+    @State private var openedPullRequest: HostedPR?
+    @State private var clipboard = ClipboardImages()
+    /// The reply that was newest when the user last read the conversation's foot.
+    @State private var replySeen: String?
+    @Environment(\.dismiss) private var dismiss
+    /// Shown beside the list on a wide screen: there is nothing to go back to.
+    @Environment(\.inSplitDetail) private var inSplitDetail
 
     private func questionDraft(for requestID: String) -> ComposerDraft {
         store.composers[key]?.questionDraft(for: requestID) ?? ComposerDraft()
@@ -127,12 +144,34 @@ struct ThreadView: View {
     }
 
     /// The thread's open pull request: the one checked last, when it has several.
-    private var pullRequest: DashboardPR? {
+    private var pullRequest: HostedPR? {
         model.dashboard.pullRequests(store: store).filter { $0.threadKey == key }
-            .max { ($0.pr.lastCheckedAt ?? "") < ($1.pr.lastCheckedAt ?? "") }?.pr
+            .max { ($0.pr.lastCheckedAt ?? "") < ($1.pr.lastCheckedAt ?? "") }
     }
 
+    // In parts: as one chain of modifiers, Xcode 26 gives up type-checking it.
     var body: some View {
+        lived
+        .photosPicker(
+            isPresented: $attacher.pickingPhotos,
+            selection: $attacher.selectedPhotos,
+            maxSelectionCount: 10,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: attacher.selectedPhotos) { _, picked in
+            guard !picked.isEmpty else { return }
+            attacher.uploadPhotos(picked, host: key.host, store: store, session: store.editComposer(key))
+        }
+        .fileImporter(
+            isPresented: $attacher.pickingFiles,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            attacher.uploadFiles(result, host: key.host, store: store, session: store.editComposer(key))
+        }
+    }
+
+    private var page: some View {
         VStack(spacing: 0) {
             if let host, let snapshot = host.snapshot, let thread {
                 conversation(host: host, snapshot: snapshot, thread: thread)
@@ -161,16 +200,23 @@ struct ThreadView: View {
                 }
             }
         }
-        .background(Theme.Palette.page)
-        .toolbarBackground(Theme.Palette.page, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .background(Theme.Palette.canvas)
+        // The bar has no fill of its own: the transcript scrolls under it and fades out there.
+        .toolbarBackground(.hidden, for: .navigationBar)
         .navigationTitle(thread?.title ?? fallbackTitle ?? "Thread")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(inSplitDetail)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 if let thread {
                     let label = ThreadTitle.syncLabel(store: store, host: host, key: key)
-                    ThreadTitle(thread: thread, state: state(thread), project: project(thread), syncLabel: label)
+                    ThreadTitle(
+                        thread: thread, state: state(thread), project: project(thread),
+                        computer: ThreadHostAvailability.cleanHostDisplayName(host?.name), syncLabel: label,
+                        offlineCached: host?.online != true && host?.error == nil && !store.transcript(key).items.isEmpty,
+                        hubCopy: store.transcript(key).hubCopy)
+                        // The bar sizes a title by its ideal width, so ask for all there is.
+                        .frame(minWidth: 0, idealWidth: 500, maxWidth: .infinity, alignment: .leading)
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -182,9 +228,38 @@ struct ThreadView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
+                if thread != nil {
+                    Button("Find in thread", systemImage: "magnifyingglass") {
+                        if find == nil { find = FindState() } else { closeFind() }
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("find-in-thread")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 if let thread { threadMenu(thread) }
             }
         }
+    }
+
+    private var watched: some View {
+        page
+        .sheet(item: $openedPullRequest) { opened in
+            PullRequestDetailSheet(model: model, opened: opened).reportsScreen(.pullRequest, to: model)
+        }
+        .onChange(of: notify) { _, choice in
+            guard choice != ThreadNotify.of(key, in: model.defaults) else { return }
+            ThreadNotify.set(choice, for: key, in: model.defaults)
+            (UIApplication.shared.delegate as? AppDelegate)?.notifier.preferencesChanged()
+        }
+        // The thread's plans are listed when it opens and when a turn starts or ends.
+        .task(id: PlanWatch(online: host?.online == true, running: thread?.isRunning == true)) { await readPlan(listing: true) }
+        // While it works, the plan is read again as work arrives: a step at a time, not a message.
+        .task(id: store.transcript(key).entries.count / 12) {
+            if thread?.isRunning == true, activePlan != nil { await readPlan(listing: false) }
+        }
+        .watching(clipboard)
+        .modifier(ThreadActionDialogs(model: model, key: key, title: thread?.title ?? "", actions: $actions, place: place))
         .onChange(of: thread?.status) { _, status in
             if status?.isBusy != true { stopAction.reconcile(effectConfirmed: true) }
         }
@@ -203,6 +278,10 @@ struct ThreadView: View {
             .presentationDetents([.medium, .large])
             .presentationBackground(Theme.Palette.card)
         }
+    }
+
+    private var lived: some View {
+        watched
         .sheet(isPresented: $showingModelSheet) {
             if let thread {
                 ModelSheet(store: store, key: key, thread: thread)
@@ -210,21 +289,18 @@ struct ThreadView: View {
             }
         }
         .onAppear {
-            #if DEBUG && targetEnvironment(simulator)
-                if CommandLine.arguments.contains("-dictation-media-draft"), draft.isEmpty, draft.generation == 0 {
-                    draft = ComposerDraft(text: "typed", attachments: [
-                        Attachment(path: "/fixtures/movie.mp4", name: "movie.mp4", mediaType: "video/mp4"),
-                        Attachment(path: "/fixtures/photo.png", name: "photo.png", mediaType: "image/png"),
-                    ])
-                }
-            #endif
+            voice.onStart = { [usage = model.usage] in usage.track(.dictationStarted) }
+            seedFixtureDraft()
             if !atBottom { store.setTranscriptAnchor(key, entryID: visibleEntryID) }
             store.ensureTranscript(key)
+            notify = ThreadNotify.of(key, in: model.defaults)
         }
         .onChange(of: host?.syncGeneration) { _, _ in
             store.ensureTranscript(key)
             stopAction.reconcile(effectConfirmed: thread?.isRunning != true)
         }
+        // Back, by button or swipe, puts the keyboard away as the page starts to leave.
+        .background(leavingWatch)
         .onDisappear {
             store.composers[key]?.uploadError = nil
             store.releaseTranscript(key)
@@ -234,23 +310,6 @@ struct ThreadView: View {
         // Sheets can cover the controls without making the thread disappear.
         .onChange(of: selectedWork != nil || showingModelSheet || attacher.pickingFiles || attacher.pickingPhotos) { voice.interrupt() }
         .onChange(of: model.offeredLink != nil || model.showingOffline || model.showingAddComputer) { voice.interrupt() }
-        .photosPicker(
-            isPresented: $attacher.pickingPhotos,
-            selection: $attacher.selectedPhotos,
-            maxSelectionCount: 10,
-            matching: .any(of: [.images, .videos])
-        )
-        .onChange(of: attacher.selectedPhotos) { _, picked in
-            guard !picked.isEmpty else { return }
-            attacher.uploadPhotos(picked, host: key.host, store: store, session: store.editComposer(key))
-        }
-        .fileImporter(
-            isPresented: $attacher.pickingFiles,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            attacher.uploadFiles(result, host: key.host, store: store, session: store.editComposer(key))
-        }
     }
 
     @ViewBuilder
@@ -258,7 +317,8 @@ struct ThreadView: View {
         let transcript = store.transcript(key)
         let queued = snapshot.queued.filter { $0.threadId == key.thread && $0.isOwnPrompt }
         let steering = queued.filter(\.isSteering)
-        let afterTurn = queued.filter { !$0.isSteering }
+        let queueControl = store.queueControl(key)
+        let afterTurn = queued.filter { !$0.isSteering && !queueControl.deleting.contains($0.id) }
         let pending = store.pending[key] ?? []
         let sendingNow = pending.filter { $0.command == nil }
         let outboxed = pending.filter { $0.command != nil }
@@ -275,6 +335,7 @@ struct ThreadView: View {
             selectedID: store.composers[key]?.selectedDockedRequestID,
             isCollapsed: store.composers[key]?.isDockedCollapsed ?? false
         )
+        let replyStart = Self.latestReplyStart(entries)
         let byId = Self.workItems(entries, in: transcript.items)
         let working = thread.isRunning && dockedSelection == nil && !entries.contains { entry in
             if case .work(_, _, let running) = entry { return running }
@@ -283,15 +344,17 @@ struct ThreadView: View {
         }
         let summaries: Set<String> =
             transcript.loaded ? [] : Set(transcript.items.filter { $0.kind == .tool && $0.tool == nil }.map(\.id))
+        let conclusions = Self.conclusions(entries)
+        let turnTotals = TurnTotals.footers(entries: entries, work: byId, running: thread.isRunning)
+        let references = ReferenceContext(model: model, key: key, cwd: thread.cwd)
         let latestNotification = entries.last { entry in
             if case .item(let item) = entry { return item.notification == true }
             return false
         }?.id
 
-        if let pullRequest {
-            PullRequestStrip(pr: pullRequest)
-                .padding(.horizontal, Theme.Metrics.margin)
-                .padding(.vertical, 6)
+        if find != nil {
+            FindBar(find: Binding(get: { find ?? FindState() }, set: { if find != nil { find = $0 } }), focused: $findFocused, onDone: closeFind)
+                .transition(.move(edge: .top).combined(with: .opacity))
         }
         ScrollViewReader { proxy in
             ScrollView {
@@ -322,23 +385,29 @@ struct ThreadView: View {
                         case .item(let item) where pendingRequestIDs.contains(item.id):
                             Color.clear.frame(height: 0).id(item.id)
                         case .item(let item):
-                            MessageView(item: item, hostId: key.host, store: store, fromTitle: item.from.flatMap { titles[$0] }, onOpenThread: { model.open(host: key.host, thread: $0) })
-                                .disabled(item.isPendingRequest && !transcript.loaded && !host.online)
-                                .id(item.id)
-                        case .work(let id, let itemIDs, let running):
-                            Button {
-                                store.setTranscriptAnchor(key, entryID: entry.id)
-                                selectedWork = WorkSelection(id: id, itemIDs: itemIDs)
-                            } label: {
-                                WorkLine(
-                                    summary: WorkSummary(items: itemIDs.compactMap { byId[$0] }),
-                                    live: running && thread.isRunning)
+                            VStack(alignment: .leading, spacing: 6) {
+                                MessageView(
+                                    item: item, hostId: key.host, store: store, fromTitle: item.from.flatMap { titles[$0] },
+                                    concludes: conclusions.contains(item.id),
+                                    onOpenThread: { model.open(host: key.host, thread: $0) })
+                                    .disabled(item.isPendingRequest && !transcript.loaded && !host.online)
+                                // What the turn this reply ends took.
+                                if let totals = turnTotals[entry.id] { TurnFooter(totals: totals) }
                             }
-                            .buttonStyle(.plain)
-                            .disabled(itemIDs.contains(where: summaries.contains))
-                            .accessibilityIdentifier("work-\(id)")
-                            .accessibilityHint("Open work details")
-                            .id(entry.id)
+                            .id(item.id)
+                        case .work(let id, let itemIDs, let running):
+                            // Opens in place; skipped while its items are unchanged, so a
+                            // streaming reply does not draw every run of work again.
+                            WorkEntryRow(
+                                model: model, key: key, id: id, items: itemIDs.compactMap { byId[$0] },
+                                live: running && thread.isRunning,
+                                disabled: itemIDs.contains(where: summaries.contains), cwd: thread.cwd,
+                                onShowAll: {
+                                    store.setTranscriptAnchor(key, entryID: entry.id)
+                                    selectedWork = WorkSelection(id: id, itemIDs: itemIDs)
+                                })
+                                .equatable()
+                                .id(entry.id)
                         }
                         }
                         .background {
@@ -346,6 +415,15 @@ struct ThreadView: View {
                                 if let anchor = keeper.moved(entry.id, to: frame) { proxy.scrollTo(entry.id, anchor: anchor) }
                             }
                         }
+                        // The message found: a bar in the margin beside it, and its words marked.
+                        .overlay(alignment: .leading) {
+                            if find?.current == entry.id {
+                                Capsule().fill(Theme.Palette.warning).frame(width: 3).offset(x: -10)
+                                    .accessibilityIdentifier("find-match")
+                            }
+                        }
+                        .environment(\.findQuery, find?.current == entry.id ? find?.answered : nil)
+                        .environment(\.referenceContext, references)
                         .onDisappear { keeper.gone(entry.id) }
                     }
                     if working {
@@ -364,16 +442,6 @@ struct ThreadView: View {
                     ForEach(sendingNow) { send in
                         pendingRow(send, host: host)
                     }
-                    ForEach(afterTurn) { message in
-                        UserBubble(
-                            text: message.prompt,
-                            note: message.isEditing ? "Being edited" : "Queued",
-                            attachments: message.attachments ?? []
-                        )
-                            .padding(.top, Theme.Metrics.turnGap)
-                            .accessibilityHint(message.isEditing ? "Being edited on another device" : "Goes after this turn")
-                            .accessibilityIdentifier("queued-\(message.id)")
-                    }
                     ForEach(outboxed) { send in
                         pendingRow(send, host: host)
                     }
@@ -383,31 +451,39 @@ struct ThreadView: View {
                     Color.clear.frame(height: 1).id("bottom")
                 }
                 .scrollTargetLayout()
-                .font(Theme.Typeface.reading)
-                .padding(.horizontal, Theme.Metrics.margin)
+                .font(ReadingSize.font(readingSize))
+                .padding(.horizontal, Theme.Metrics.reading)
                 .padding(.vertical, 10)
             }
-            // The transcript runs under the message box and fades toward the screen's foot.
-            .fadesTowardFoot()
+            // The transcript runs under the message box and fades toward the screen's foot. At its head it
+            // runs under the bar, which has no fill: the system's soft edge blurs it there.
+            // The transcript runs under the message box and fades toward the screen's foot, and runs under
+            // the bar and fades out behind it. The fade is the thread's own, so the system's edge is off.
+            .fadesTowardHeadAndFoot()
+            .noSystemTopScrollEdge()
+            // Opens at the latest message from its first frame, so the bar's soft edge is there at once
+            // and does not wait for the scroll to the foot.
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom {
-                    Button {
-                        jumpToLatest(proxy)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 40, height: 40)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .riverPilotGlass(Circle(), interactive: true)
-                    .padding(16)
-                    .accessibilityLabel("Jump to the latest")
-                    .accessibilityIdentifier("jump-to-latest")
-                    .transition(.scale.combined(with: .opacity))
+                    JumpControls(
+                        showsNewReply: replyStart != nil && replyStart != replySeen,
+                        toNewReply: { if let replyStart { jumpToReply(replyStart, proxy) } },
+                        toLatest: { jumpToLatest(proxy) })
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
+            .overlay(alignment: .trailing) {
+                TurnScrubber(
+                    source: TurnScrubber.Source(count: transcript.entries.count, first: transcript.entries.first?.id),
+                    entries: { [store, key] in store.transcript(key).entries },
+                    onScrub: { scrub(to: $0, proxy) })
+                    .equatable()
+            }
+            .environment(\.quoteInChat, QuoteAction { text, source in quote(text, from: source) })
+            .onChange(of: replyStart) { _, start in if atBottom { replySeen = start } }
             .animation(.snappy(duration: 0.2), value: atBottom)
             .scrollPosition(id: $visibleEntryID, anchor: .top)
             .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { old, geometry in
@@ -432,7 +508,7 @@ struct ThreadView: View {
                 if selectedWork == nil, !atBottom, let entryID { store.setTranscriptAnchor(key, entryID: entryID) }
             }
             .onChange(of: atBottom) { _, bottom in
-                if bottom { visibleEntryID = nil }
+                if bottom { visibleEntryID = nil; replySeen = replyStart }
                 if selectedWork == nil { store.setTranscriptAnchor(key, entryID: bottom ? nil : visibleEntryID) }
             }
             .onChange(of: transcript.scrollAnchor) { _, anchor in
@@ -450,12 +526,28 @@ struct ThreadView: View {
                     acknowledge(thread: thread)
                 }
             }
+            .onChange(of: find?.target) { _, target in
+                if let target { show(match: target.entry, proxy) }
+            }
+            // Every loaded message is searched, off the main thread, once typing pauses and when one arrives.
+            .task(id: FindRequest(query: find?.query, entries: transcript.entries.count)) {
+                guard let query = find?.query else { return }
+                let entries = transcript.entries
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                let found = await Task.detached { ThreadFind.matches(query, in: entries) }.value
+                guard !Task.isCancelled, find?.query == query else { return }
+                find?.take(found, for: query)
+            }
             .onChange(of: latestNotification) { _, _ in acknowledge(thread: thread) }
             .onChange(of: thread.unread) { _, unread in if unread { acknowledge(thread: thread) } }
             .onAppear {
                 proxy.scrollTo("bottom", anchor: .bottom)
                 acknowledge(thread: thread)
+                replySeen = replyStart
             }
+            // The thread's plan and pull request float over the top of the transcript, which scrolls under them.
+            .safeAreaInset(edge: .top, spacing: 0) { chipsRow }
             // The docked request and the message box float over the transcript, with no ground of their own.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
@@ -491,6 +583,25 @@ struct ThreadView: View {
                         )
                         .id(currentID)
                     }
+                    ForEach(afterTurn) { message in
+                        QueuedPill(
+                            message: message, control: queueControl,
+                            canEdit: queueControl.editing == nil && draft.isEmpty && !uploading && dockedSelection == nil,
+                            online: host.online,
+                            sendNow: { store.sendQueuedNow(key, id: message.id) },
+                            edit: {
+                                store.beginQueuedEdit(key, message: message)
+                                composerFocused = true
+                            },
+                            delete: { store.deleteQueued(key, id: message.id) },
+                            release: { store.releaseQueuedEdit(key, id: message.id) })
+                    }
+                    if let notice = queueControl.notice {
+                        QueueNotice(text: notice) { store.dismissQueueNotice(key) }
+                    }
+                    if queueControl.editing != nil {
+                        QueuedEditBar(saving: queueControl.saving) { store.cancelQueuedEdit(key) }
+                    }
                     composer(host: host, thread: thread, docked: dockedSelection?.composerTarget)
                 }
                 .padding(.horizontal, 12)
@@ -500,6 +611,29 @@ struct ThreadView: View {
                 .animation(.snappy(duration: 0.22), value: composerFocused)
             }
         }
+    }
+
+    /// Where the newest reply starts: the first entry after the user's last
+    /// message. `nil` when nothing follows it. It walks back from the end, and so stops within the last turn.
+    private static func latestReplyStart(_ shown: ArraySlice<TranscriptEntry>) -> String? {
+        var start: String?
+        for entry in shown.reversed() {
+            if case .item(let item) = entry, item.kind == .user, item.from == nil { break }
+            start = entry.id
+        }
+        return start
+    }
+
+    /// The replies that end a run of work, which a hairline sets off from it.
+    private static func conclusions(_ shown: ArraySlice<TranscriptEntry>) -> Set<String> {
+        var found: Set<String> = []
+        var afterWork = false
+        for entry in shown {
+            if case .work = entry { afterWork = true; continue }
+            if afterWork, case .item(let item) = entry, item.kind == .assistant { found.insert(item.id) }
+            afterWork = false
+        }
+        return found
     }
 
     /// The items of the shown work entries, by ID, for their summaries.
@@ -536,30 +670,133 @@ struct ThreadView: View {
         host != nil && store.canSetModel(host: key.host, threadId: thread.id)
     }
 
-    @ViewBuilder
     private func threadMenu(_ thread: RiverPilotThread) -> some View {
-        Menu {
-            Button(thread.unread ? "Mark as read" : "Mark as unread", systemImage: thread.unread ? "checkmark.circle" : "circle.fill") {
-                Task { await store.act(host: key.host, .setUnread(threadId: key.thread, unread: !thread.unread)) }
+        let transcript = store.transcript(key)
+        let earlier: EarlierHistory =
+            transcript.hidesEarlier ? .hidden : transcript.before == nil ? .none : transcript.loading ? .loading : .onComputer
+        return ThreadMenu(
+            model: model, key: key, thread: thread, pullRequest: pullRequest?.pr.gitHubURL, earlier: earlier,
+            notify: notify, chooseNotify: { notify = $0 }, actions: $actions, place: place)
+            .equatable()
+    }
+
+    /// Moves the thread. A retired thread has no conversation left to show, so this leaves it.
+    private func place(_ edit: PlacementEdit) {
+        Task {
+            do {
+                try await store.applyPlacement(edit)
+                if edit.to == .retired { dismiss() }
+            } catch {
+                actions.failure = PlacementEdit.failure(error)
             }
-            if host?.snapshot?.capabilities?.documents == true {
-                Button("Plans & Briefs", systemImage: "doc.text") {
-                    model.push(.docs(key.host))
-                }
-            }
-            if let url = pullRequest?.gitHubURL {
-                Link(destination: url) { Label("Open pull request", systemImage: "arrow.triangle.pull") }
-            }
-            if thread.isRunning {
-                Divider()
-                Button("Force stop", systemImage: "xmark.octagon", role: .destructive) {
-                    Task { await store.act(host: key.host, .killThread(threadId: key.thread)) }
-                }
-            }
-        } label: {
-            Label("Thread actions", systemImage: "ellipsis").labelStyle(.iconOnly)
         }
-        .accessibilityIdentifier("thread-menu")
+    }
+
+    /// A UI test's draft with media in it. Its own function: inside the body's chain of modifiers
+    /// it cost the type checker more than an older compiler allows.
+    private func seedFixtureDraft() {
+        #if DEBUG && targetEnvironment(simulator)
+            let asked: Bool = CommandLine.arguments.contains("-dictation-media-draft")
+            let current: ComposerDraft = draft
+            let untouched: Bool = current.isEmpty && current.generation == 0
+            guard asked, untouched else { return }
+            let movie = Attachment(path: "/fixtures/movie.mp4", name: "movie.mp4", mediaType: "video/mp4")
+            let photo = Attachment(path: "/fixtures/photo.png", name: "photo.png", mediaType: "image/png")
+            draft = ComposerDraft(text: "typed", attachments: [movie, photo])
+        #endif
+    }
+
+    private var leavingWatch: some View {
+        LeavingPage {
+            composerFocused = false
+            findFocused = false
+        }
+    }
+
+    @ViewBuilder private var chipsRow: some View {
+        if find == nil, activePlan != nil || pullRequest != nil {
+            ThreadChips(
+                plan: activePlan, pullRequest: pullRequest?.pr, openPlan: openPlan,
+                openPullRequest: { openedPullRequest = pullRequest })
+                .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                .padding(.horizontal, Theme.Metrics.reading)
+                .padding(.vertical, 2)
+        }
+    }
+
+    private func openPlan() {
+        guard let activePlan else { return }
+        model.push(.plan(hostId: key.host, id: activePlan.id))
+    }
+
+    /// Finds the thread's plan among the ones its computer lists, and reads
+    /// it for the step in hand. Offline, what was listed before still shows.
+    private func readPlan(listing: Bool) async {
+        let documents = model.documents
+        let canAsk = host?.online == true && host?.snapshot?.capabilities?.documents == true
+            && store.connectionState(for: key.host) == .open
+        if listing, canAsk { await documents.refresh(store: store) }
+        guard !Task.isCancelled else { return }
+        var plan = ActivePlan.of(thread: key.thread, among: documents.plans(hosts: [key.host]).map(\.doc))
+        if let listed = plan {
+            let ref = DocRef(host: key.host, id: listed.id)
+            let detail = canAsk ? (try? await documents.readPlan(ref, store: store)) ?? documents.planDetail(ref) : documents.planDetail(ref)
+            guard !Task.isCancelled else { return }
+            if let detail { plan = listed.read(detail) }
+        }
+        if activePlan != plan { activePlan = plan }
+    }
+
+    private func closeFind() {
+        findFocused = false
+        find = nil
+    }
+
+    /// Brings a found message into view, and stops following the newest while it is read.
+    private func show(match id: String, _ proxy: ScrollViewProxy) {
+        keeper.cancel()
+        follower.state.leaveBottom()
+        // The window widens to hold the anchored entry, where it lies above what is shown.
+        visibleEntryID = id
+        store.setTranscriptAnchor(key, entryID: id)
+        syncAtBottom()
+        DispatchQueue.main.async {
+            withAnimation(.snappy(duration: 0.2)) {
+                proxy.scrollTo(id, anchor: .center)
+                // Within a long message, to the block that holds the text.
+                proxy.scrollTo(FindMark.anchor, anchor: .center)
+            }
+        }
+    }
+
+    /// Goes to one of the user's turns as the scrubber passes it: at once, and no longer following the newest.
+    private func scrub(to id: String, _ proxy: ScrollViewProxy) {
+        keeper.cancel()
+        follower.state.leaveBottom()
+        visibleEntryID = id
+        store.setTranscriptAnchor(key, entryID: id)
+        syncAtBottom()
+        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
+    }
+
+    /// Scrolls to where the newest reply starts, to read it from its first line.
+    private func jumpToReply(_ id: String, _ proxy: ScrollViewProxy) {
+        replySeen = id
+        keeper.cancel()
+        follower.state.leaveBottom()
+        visibleEntryID = id
+        store.setTranscriptAnchor(key, entryID: id)
+        syncAtBottom()
+        DispatchQueue.main.async {
+            withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo(id, anchor: .top) }
+        }
+    }
+
+    /// Adds a passage to the message box as a quote, after what it holds, ready to reply under.
+    private func quote(_ text: String, from source: String?) {
+        guard thread != nil else { return }
+        QuoteRequest(key: key, text: text, source: source).prefill(store)
+        composerFocused = true
     }
 
     private func syncAtBottom() {
@@ -600,7 +837,7 @@ struct ThreadView: View {
     }
 
     private func acknowledge(thread: RiverPilotThread) {
-        guard store.transcript(key).loaded, thread.unread else { return }
+        guard store.transcript(key).loaded, thread.unread, !actions.keptUnread else { return }
         Task { await store.act(host: key.host, .setUnread(threadId: key.thread, unread: false)) }
     }
 
@@ -608,14 +845,28 @@ struct ThreadView: View {
     private func pendingRow(_ send: PendingSend, host: HostState) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
             let waiting = store.isWaiting(send, in: key)
+            // A message kept for a computer that is away says what it waits for.
+            let away = waiting && (!host.online || store.connectionState(for: key.host) != .open)
             UserBubble(
                 text: send.item.text,
-                note: send.error == nil && !waiting ? "Sending…" : nil,
+                note: send.error != nil
+                    ? nil
+                    : away ? "Queued — sends when connected"
+                    : waiting ? nil
+                    : send.delivery == .afterTurn ? "Queuing after this turn…" : "Sending…",
                 attachments: send.item.attachments ?? []
             )
                 .padding(.top, Theme.Metrics.turnGap)
                 .help(waiting ? "Waiting to send" : "")
-            if send.error != nil {
+                .accessibilityIdentifier("pending-\(send.id)")
+            if let reason = send.error {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(3)
+                    .padding(.leading, 56)
+                    .accessibilityIdentifier("send-failure-\(send.id)")
                 HStack(spacing: 14) {
                     Text("Not sent").fontWeight(.semibold).foregroundStyle(Theme.Palette.error)
                     Button("Retry") { store.retry(key, id: send.id) }
@@ -627,8 +878,10 @@ struct ThreadView: View {
                             store.discardPending(key, id: send.id)
                         }
                         .disabled(!draft.isEmpty || uploading)
+                        .accessibilityIdentifier("restore-send")
                     }
                     Button("Delete") { store.discardPending(key, id: send.id) }
+                        .accessibilityIdentifier("delete-send")
                 }
                 .font(.footnote)
                 .tint(Theme.Palette.accent)
@@ -636,8 +889,14 @@ struct ThreadView: View {
         }
     }
 
-    private func sendMessage() {
-        guard !uploading, let submission = draft.takeSubmission() else { return }
+    private func sendMessage(_ delivery: SendDelivery = .steer) {
+        guard !uploading else { return }
+        // The box holds a queued message's text: Send saves it over that message.
+        if store.queueControl(key).editing != nil {
+            if store.saveQueuedEdit(key) != nil { composerFocused = false }
+            return
+        }
+        guard let submission = draft.takeSubmission() else { return }
         composerFocused = false
         follower.state.jumpToBottom()
         syncAtBottom()
@@ -647,7 +906,8 @@ struct ThreadView: View {
             host: key.host,
             threadId: key.thread,
             prompt: submission.prompt,
-            attachments: submission.attachments
+            attachments: submission.attachments,
+            delivery: delivery
         )
     }
 
@@ -663,12 +923,13 @@ struct ThreadView: View {
         composerFocused = false
     }
 
-    /// The composer expands on focus or when there's a draft. The input takes
-    /// the full first row; the model picker and actions share the second.
-    /// Send joins a running turn or answers the single docked question.
+    /// The message box: the input takes the full first row; attach, the model
+    /// and the actions share the second. Send joins a running turn or answers
+    /// the single docked question.
     @ViewBuilder
     private func composer(host: HostState, thread: RiverPilotThread, docked: Item?) -> some View {
-        let question = docked?.singleQuestion
+        // While the box holds a queued message's text it answers nothing: Send saves the edit.
+        let question = store.queueControl(key).editing == nil ? docked?.singleQuestion : nil
         // Only a single question redirects the message box. An approval can arrive mid-sentence.
         let answerID = question == nil ? nil : docked?.id
         let activeDraft = answerID.map { questionDraft(for: $0) } ?? draft
@@ -692,9 +953,16 @@ struct ThreadView: View {
             guard let current = live?.singleQuestion else { return answerID == nil }
             return live?.id == answerID && current.id == questionID
         }
-        let isExpanded = composerFocused || !text.isEmpty || (question == nil && !draft.attachments.isEmpty)
-        let showsModelButton = isExpanded && question == nil && canOfferModelPicker(host: host, thread: thread)
-        let cornerRadius: CGFloat = isExpanded ? 22 : 25
+        let showsModelButton = question == nil && canOfferModelPicker(host: host, thread: thread)
+        let shape = Theme.shape(Theme.Radius.composer)
+        let editingQueued = question == nil && store.queueControl(key).editing != nil
+        // Holding Send offers to wait for the turn, where the computer can.
+        let queues = question == nil && !editingQueued && thread.isRunning && store.canQueueAfterTurn(key)
+        let placeholder = question != nil
+            ? "Or answer in your own words…"
+            : editingQueued ? "Edit the queued message…"
+            : queues ? "Steer this turn, or hold Send to queue…"
+            : thread.isRunning ? "Steer this turn…" : "Message thread…"
 
         VStack(alignment: .leading, spacing: 6) {
             ComposerAttachmentsStrip(
@@ -710,21 +978,21 @@ struct ThreadView: View {
                     .accessibilityIdentifier("attach-status")
             }
             modelChangeFeedback(showPendingLine: !showsModelButton)
-            DictationBar(destination: destination, generation: session, requestID: answerID, expanded: isExpanded) {
+            DictationBar(destination: destination, generation: session, requestID: answerID) {
                 TextField(
-                    question == nil ? "Message…" : "Or answer in your own words…",
+                    placeholder,
                     text: activeBinding.text(for: session),
                     axis: .vertical
                 )
                 .lineLimit(1...5)
-                .frame(maxWidth: .infinity, minHeight: isExpanded ? 24 : 40, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .focused($composerFocused)
                 .accessibilityIdentifier("composer")
                 .id(fieldIdentity)
                 .layoutValue(key: ComposerSlotKey.self, value: .input)
 
                 if canAttach {
-                    attachButton(host: host, expanded: isExpanded)
+                    attachButton(host: host)
                         .layoutValue(key: ComposerSlotKey.self, value: .attach)
                 }
 
@@ -733,48 +1001,55 @@ struct ThreadView: View {
                         .layoutValue(key: ComposerSlotKey.self, value: .model)
                 }
             } stop: {
-                if thread.isRunning { stopButton(expanded: isExpanded) }
+                if thread.isRunning { stopButton }
             } submit: {
                 sendButton(
                     docked: docked,
                     question: question,
                     session: session,
                     hasContent: hasContent,
-                    sendable: sendable,
+                    sendable: sendable && store.queueControl(key).saving == false,
                     running: thread.isRunning,
-                    expanded: isExpanded
+                    queues: queues,
+                    saves: editingQueued
                 )
             }
             .id(key)
-            .riverPilotGlass(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: true)
-            .animation(.snappy(duration: 0.22), value: isExpanded)
+            .background(Theme.Palette.panel, in: shape)
+            .overlay(shape.stroke(Theme.Palette.border, lineWidth: 1).allowsHitTesting(false))
         }
     }
 
-    private func attachButton(host: HostState, expanded: Bool) -> some View {
-        let size: CGFloat = expanded ? 36 : 40
-        return Menu {
+    private func attachButton(host: HostState) -> some View {
+        Menu {
             Button("Photo Library", systemImage: "photo.on.rectangle") {
                 attacher.pickingPhotos = true
             }
+            .accessibilityIdentifier("attach-photos")
             Button("Choose Files…", systemImage: "doc") {
                 attacher.pickingFiles = true
             }
+            .accessibilityIdentifier("attach-files")
+            if clipboard.available {
+                Button("Paste", systemImage: "doc.on.clipboard") {
+                    attacher.uploadPasted(host: key.host, store: store, session: store.editComposer(key))
+                }
+                .accessibilityIdentifier("attach-paste")
+            }
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(host.online && !uploading ? Color.primary : Theme.Palette.subtle)
-                .frame(width: size, height: size)
-                .contentShape(Circle())
+            ComposerCircle(fill: Theme.Palette.inset) {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(host.online && !uploading ? Color.primary : Theme.Palette.subtle)
+            }
         }
         .disabled(!host.online || uploading)
         .accessibilityLabel("Attach")
         .accessibilityIdentifier("attach")
     }
 
-    private func stopButton(expanded: Bool) -> some View {
-        let size: CGFloat = expanded ? 34 : 40
-        return Button {
+    private var stopButton: some View {
+        Button {
             guard let request = stopAction.begin() else { return }
             Task {
                 do {
@@ -784,26 +1059,13 @@ struct ThreadView: View {
                 }
             }
         } label: {
-            Group {
+            ComposerCircle(fill: Theme.Palette.error.opacity(0.14)) {
                 if stopAction.feedback == .pending || stopAction.feedback == .unknown {
-                    ProgressView()
+                    ProgressView().controlSize(.small)
                 } else {
-                    Image(systemName: "stop.fill").font(.system(size: expanded ? 13 : 15, weight: .semibold))
+                    Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.Palette.error)
                 }
             }
-            .foregroundStyle(.primary)
-            .frame(width: size, height: size)
-            .background {
-                if expanded {
-                    Circle().fill(Theme.Palette.surface)
-                }
-            }
-            .overlay {
-                if expanded {
-                    Circle().stroke(Theme.Palette.border, lineWidth: 0.5)
-                }
-            }
-            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(!stopAction.feedback.canSubmit)
@@ -819,10 +1081,10 @@ struct ThreadView: View {
         hasContent: Bool,
         sendable: Bool,
         running: Bool,
-        expanded: Bool
+        queues: Bool,
+        saves: Bool
     ) -> some View {
-        let size: CGFloat = expanded ? 34 : 40
-        return Button {
+        let submit = {
             if let docked, let question {
                 let current = questionDraft(for: docked.id).trimmedText
                 guard !current.isEmpty else { return }
@@ -830,18 +1092,36 @@ struct ThreadView: View {
                 return
             }
             sendMessage()
-        } label: {
-            Image(systemName: "arrow.up")
-                .font(.system(size: expanded ? 15 : 16, weight: .bold))
-                .foregroundStyle(!hasContent ? Theme.Palette.subtle : Theme.Palette.page)
-                .frame(width: size, height: size)
-                .background(!hasContent ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
         }
-        .buttonStyle(.plain)
+        let label = ComposerCircle(fill: hasContent ? Theme.Palette.accent : Theme.Palette.inset) {
+            Image(systemName: saves ? "checkmark" : "arrow.up")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(hasContent ? Theme.Palette.canvas : Theme.Palette.subtle)
+        }
+        return Group {
+            if queues {
+                // A tap steers, as ever; holding it offers to wait for the turn.
+                Menu {
+                    Button("Send after current turn", systemImage: "clock") { sendMessage(.afterTurn) }
+                        .accessibilityIdentifier("send-after-turn")
+                    Button("Steer now", systemImage: "arrow.up") { sendMessage(.steer) }
+                        .accessibilityIdentifier("send-steer-now")
+                } label: {
+                    label
+                } primaryAction: {
+                    submit()
+                }
+                .menuOrder(.fixed)
+                .buttonStyle(.plain)
+            } else {
+                Button(action: submit) { label }
+                    .buttonStyle(.plain)
+            }
+        }
         .disabled(!sendable)
         .accessibilityIdentifier("send")
-        .accessibilityLabel(question == nil ? "Send" : "Answer")
-        .accessibilityHint(running ? "Joins the running turn" : "")
+        .accessibilityLabel(question != nil ? "Answer" : saves ? "Save queued message" : "Send")
+        .accessibilityHint(queues ? "Joins the running turn. Hold to send after the turn instead." : running ? "Joins the running turn" : "")
     }
 
     @ViewBuilder
@@ -863,17 +1143,18 @@ struct ThreadView: View {
             composerFocused = false
             showingModelSheet = true
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 if isPending {
                     ProgressView().controlSize(.mini)
                 }
                 Text(label)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(isPending || !enabled ? Theme.Palette.subtle : Theme.Palette.muted)
+                    .font(.caption.weight(.medium))
                     .lineLimit(1)
-                    .truncationMode(.tail)
+                    .truncationMode(.middle)
+                if enabled { Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)) }
             }
-            .padding(.horizontal, 6)
+            .foregroundStyle(Theme.Palette.subtle)
+            .padding(.horizontal, 4)
             .frame(minHeight: 36)
             .contentShape(Rectangle())
         }
@@ -1070,6 +1351,13 @@ struct BottomFollow: Equatable {
         geometry.visibleRect.maxY - geometry.contentInsets.bottom >= geometry.contentSize.height - tolerance
     }
 
+    /// The view went to a message of its own choosing, as a found one: what arrives
+    /// below no longer pulls it down.
+    mutating func leaveBottom() {
+        atBottom = false
+        jumpingToBottom = false
+    }
+
     /// The user tapped "Jump to the latest" or sent a message.
     mutating func jumpToBottom() {
         atBottom = true
@@ -1159,28 +1447,55 @@ private final class BottomFollowBox {
     var pendingForce = false
 }
 
+/// When the thread's plans are listed again.
+private struct PlanWatch: Equatable {
+    let online: Bool
+    let running: Bool
+}
+
+/// What a search of the thread answers: the text typed, over the messages loaded.
+private struct FindRequest: Equatable {
+    let query: String?
+    let entries: Int
+}
+
 private struct WorkSelection: Identifiable {
     let id: String
     let itemIDs: [String]
 }
 
+/// One of the message box's round controls: a small disc in a target a finger can hit.
+struct ComposerCircle<Content: View>: View {
+    let fill: Color
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .frame(width: 30, height: 30)
+            .background(fill, in: Circle())
+            .frame(width: 36, height: 40)
+            .contentShape(Rectangle())
+    }
+}
+
+/// The user's message, and under it when it was sent or what it waits for.
 struct UserBubble: View {
     let text: String
     var note: String?
     var attachments: [Attachment] = []
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: attachments.isEmpty ? 2 : 6) {
+        VStack(alignment: .trailing, spacing: attachments.isEmpty ? 4 : 6) {
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments.isEmpty {
                 MarkdownView(text: text, fills: false)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
                     .background(Theme.Palette.userBubble, in: Theme.bubble)
             }
             MessageAttachmentsView(attachments: attachments)
             if let note {
-                Text(note).font(.caption).foregroundStyle(Theme.Palette.muted)
+                Text(note).font(.caption.monospacedDigit()).foregroundStyle(Theme.Palette.subtle)
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -1209,8 +1524,8 @@ struct AnswerBubble: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .background(Theme.Palette.userBubble, in: Theme.bubble)
         .contentShape(Rectangle())
         .onTapGesture { expanded.toggle() }
@@ -1226,13 +1541,17 @@ struct MessageView: View {
     let hostId: String
     let store: ThreadStore
     let fromTitle: String?
+    /// It ends a run of work: a hairline parts them.
+    var concludes = false
     let onOpenThread: (String) -> Void
+
+    private var sent: String? { item.kind == .user ? item.date.map { Theme.sentTime($0) } : nil }
 
     var body: some View {
         switch item.kind {
         case .user, .peer, .assistant:
             VStack(alignment: .leading, spacing: 4) {
-                if let from = item.from {
+                if let from = item.from, item.kind == .assistant || item.answers != nil {
                     Button {
                         onOpenThread(from)
                     } label: {
@@ -1241,24 +1560,33 @@ struct MessageView: View {
                     .disabled(fromTitle == nil)
                 }
                 if item.kind == .assistant {
+                    if concludes {
+                        Rectangle().fill(Theme.Palette.border).frame(height: 1).padding(.bottom, 10)
+                    }
                     MarkdownView(text: item.text)
+                        // A long press is the message's menu; a code block keeps its own selection.
+                        .textSelection(.disabled)
+                        .contentShape(Rectangle())
+                        .modifier(MessageQuoteMenu(text: item.text, source: "Assistant", id: item.id))
                         .accessibilityIdentifier("assistant-\(item.id)")
                 } else if let answers = item.answers {
                     AnswerBubble(answers: answers)
                         .accessibilityIdentifier("answer-\(item.id)")
                 } else if item.from != nil {
-                    MarkdownView(text: item.text)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(Theme.Palette.card, in: Theme.shape(Theme.Radius.bubble))
-                        .overlay(Theme.shape(Theme.Radius.bubble).stroke(Theme.Palette.border, lineWidth: 0.5))
+                    PeerMessageCard(item: item, fromTitle: fromTitle, onOpenThread: onOpenThread)
+                        .textSelection(.disabled)
+                        .modifier(MessageQuoteMenu(text: item.text, source: fromTitle ?? "Another thread", id: item.id))
                 } else if let page = item.message?.pageReply {
                     Text("From \(page.fileName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    UserBubble(text: page.text, attachments: item.attachments ?? [])
+                    UserBubble(text: page.text, note: sent, attachments: item.attachments ?? [])
+                        .textSelection(.disabled)
+                        .modifier(MessageQuoteMenu(text: page.text, source: "Your message", id: item.id))
                 } else {
-                    UserBubble(text: item.text, attachments: item.attachments ?? [])
+                    UserBubble(text: item.text, note: sent, attachments: item.attachments ?? [])
+                        .textSelection(.disabled)
+                        .modifier(MessageQuoteMenu(text: item.text, source: "Your message", id: item.id))
                 }
             }
             .padding(.top, item.kind == .user ? Theme.Metrics.turnGap : 0)
@@ -1267,22 +1595,17 @@ struct MessageView: View {
         case .approval:
             ApprovalCard(item: item, hostId: hostId, store: store)
         case .error:
-            Label("This turn stopped with an error.", systemImage: "exclamationmark.circle")
-                .font(.footnote)
-                .foregroundStyle(Theme.Palette.error)
-                .contextMenu {
-                    Button("Copy the error", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
-                }
-                .accessibilityIdentifier("error-\(item.id)")
+            NoticeCard(item: item)
         case .compaction:
             Text("Context compacted").font(.caption).foregroundStyle(.secondary)
+        case .system where !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            NoticeCard(item: item)
         case .system, .reasoning, .tool:
             Text(item.text).font(.caption).foregroundStyle(.secondary)
         }
     }
 }
 
-/// The thread's title, and under it its state and project as one quiet line.
 /// The thread's pull request under the header: its number, then as many of
 /// its pills (draft, checks, review, queue) as fit. A tap opens it on GitHub.
 struct PullRequestStrip: View {
@@ -1339,11 +1662,18 @@ struct PullRequestStrip: View {
     }
 }
 
+/// The thread's title, and under it its mark, warp and computer as one quiet
+/// line. The line says the state in words only when it is not the usual one.
 struct ThreadTitle: View {
     let thread: RiverPilotThread
     let state: FleetState
     let project: String?
+    var computer: String?
     var syncLabel: String?
+    /// The computer is away and what shows is the transcript kept on the phone.
+    var offlineCached = false
+    /// That transcript is the copy another computer keeps, which may be behind.
+    var hubCopy = false
 
     @MainActor
     static func syncLabel(store: ThreadStore, host: HostState?, key: ThreadKey) -> String? {
@@ -1360,21 +1690,26 @@ struct ThreadTitle: View {
     }
 
     var body: some View {
-        VStack(spacing: 1) {
+        let place = [project, computer].compactMap { $0 }
+        let said = syncLabel ?? (state == .stopped || place.isEmpty ? word : nil)
+        VStack(alignment: .leading, spacing: 1) {
             Text(thread.title.isEmpty ? "Untitled" : thread.title)
-                .font(.headline)
+                .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
             HStack(spacing: 4) {
                 StatusMark(mark: ThreadMark(status: thread.status, unread: false, needsYou: state == .needsYou, compacting: thread.compacting == true))
                     .scaleEffect(0.75)
                     .frame(width: 12, height: 12)
-                Text([word, project].compactMap { $0 }.joined(separator: " · "))
+                Text(offlineCached ? "\(computer ?? "Computer") offline · \(hubCopy ? "synced copy, may be behind" : "cached")" : ([said].compactMap { $0 } + place).joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(Theme.Palette.muted)
                     .lineLimit(1)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            ([thread.title.isEmpty ? "Untitled" : thread.title, offlineCached ? (hubCopy ? "Offline, showing another computer's copy, which may be behind" : "Offline, showing the saved copy") : word] + place)
+                .joined(separator: ", "))
     }
 
     private var word: String {
@@ -1395,8 +1730,8 @@ struct ThreadTitle: View {
     }
 }
 
-/// A run of work as one line: what it did and how long it took. While it
-/// runs, its newest step shows in place, with how long so far.
+/// A run of work as one quiet card: what it did and how long it took. While
+/// it runs, its newest step shows in place, with how long so far.
 struct WorkLine: View {
     let summary: WorkSummary
     let live: Bool
@@ -1404,43 +1739,50 @@ struct WorkLine: View {
     var body: some View {
         if live {
             TimelineView(.periodic(from: .now, by: 10)) { context in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        StatusMark(mark: ThreadMark(status: .running, unread: false))
-                        Text(summary.current?.verb ?? "Thinking").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                VStack(alignment: .leading, spacing: 3) {
+                    line {
+                        Text(summary.current?.verb ?? "Thinking").fontWeight(.semibold).foregroundStyle(.primary).layoutPriority(1)
                         if let object = summary.current?.object, !object.isEmpty {
-                            Text(object).font(Theme.Typeface.codeSmall).foregroundStyle(Theme.Palette.muted).lineLimit(1)
+                            Text(object).font(Theme.Typeface.codeSmall).foregroundStyle(Theme.Palette.muted)
                         }
-                        Spacer(minLength: 0)
                     }
                     if summary.started != nil {
-                        HStack(spacing: 3) {
-                            Text(summary.label(now: context.date))
-                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                        }
-                        .font(.caption)
-                        .foregroundStyle(Theme.Palette.muted)
-                        .padding(.leading, 24)
+                        Text(summary.label(now: context.date))
+                            .font(.caption)
+                            .foregroundStyle(Theme.Palette.muted)
+                            .padding(.leading, 15)
                     }
                 }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(Theme.shape(16).stroke(Theme.Palette.border, lineWidth: 1))
-                .contentShape(Rectangle())
+                .workCard()
             }
         } else {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                Text(summary.label())
-                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                Spacer(minLength: 0)
-            }
-            .font(.footnote)
-            .foregroundStyle(Theme.Palette.muted)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
+            line { Text(summary.label()).foregroundStyle(Theme.Palette.muted) }.workCard()
         }
+    }
+
+    private func line(@ViewBuilder _ text: () -> some View) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(live ? Theme.Palette.unread : Theme.Palette.subtle.opacity(0.7)).frame(width: 7, height: 7)
+            text()
+            Spacer(minLength: 0)
+            // Thinking has no details to open yet.
+            if !live || summary.started != nil {
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.muted)
+            }
+        }
+        .font(.footnote.weight(.medium).monospacedDigit())
+        .lineLimit(1)
+    }
+}
+
+private extension View {
+    func workCard() -> some View {
+        padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .background(Theme.Palette.panel, in: Theme.shape(Theme.Radius.control))
+            .overlay(Theme.shape(Theme.Radius.control).stroke(Theme.Palette.border, lineWidth: 1))
+            .contentShape(Rectangle())
     }
 }
 
@@ -1464,5 +1806,25 @@ struct StoppedBanner: View {
         .background(Theme.Palette.error.opacity(0.09), in: Theme.shape(16))
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("stopped-banner")
+    }
+}
+
+
+/// Tells its page when it starts to leave the screen, before the transition
+/// runs: SwiftUI's `onDisappear` comes only after it.
+private struct LeavingPage: UIViewControllerRepresentable {
+    let leaving: () -> Void
+
+    func makeUIViewController(context: Context) -> Watcher { Watcher() }
+    func updateUIViewController(_ watcher: Watcher, context: Context) { watcher.leaving = leaving }
+
+    final class Watcher: UIViewController {
+        var leaving: (() -> Void)?
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            leaving?()
+            view.window?.endEditing(true)
+        }
     }
 }

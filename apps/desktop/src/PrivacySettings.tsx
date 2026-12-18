@@ -108,7 +108,9 @@ export function PrivacySettings({
           <dd>
             Each thread’s messages, the files you share with it and its tool output go to its
             model’s provider, under your key or sign-in. River Pilot also asks each provider you set
-            up which models it serves, and checks that it answers.
+            up which models it serves, and checks that it answers. If you use the OpenRouter preset,
+            requests to OpenRouter include River Pilot’s name, public repository URL and app
+            categories for its public rankings.
           </dd>
           <dt>{link('Web search', { page: 'agent', group: 'Web search' })}</dt>
           <dd>

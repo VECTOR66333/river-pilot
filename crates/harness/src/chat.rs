@@ -33,8 +33,9 @@ use crate::{
 
 /// Request parameters a server may refuse by name. Each one refused is left
 /// out of that client's later requests.
-const OPTIONAL: [&str; 4] = [
+const OPTIONAL: [&str; 5] = [
     "stream_options",
+    "reasoning",
     "reasoning_effort",
     "parallel_tool_calls",
     "prompt_cache_key",
@@ -87,7 +88,9 @@ impl ChatClient {
         self
     }
 
-    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+    pub fn with_dialect(mut self, mut dialect: Dialect) -> Self {
+        // A routing policy can change the destination after dialect selection.
+        dialect.open_router &= self.endpoint().is_open_router();
         self.dialect = dialect;
         self
     }
@@ -121,20 +124,38 @@ impl ChatClient {
         crate::auth::list_models(&self.authorizer, &url, || self.http.get(&url)).await
     }
 
+    fn completion_request(&self, body: &Value) -> reqwest::RequestBuilder {
+        let mut headers = self.headers.clone();
+        if self.dialect.open_router {
+            // https://openrouter.ai/docs/app-attribution. No user or thread
+            // data, and no extra request. Explicit headers take precedence.
+            for (key, value) in [
+                ("http-referer", "https://github.com/riverai-org/river-pilot"),
+                ("x-openrouter-title", "River Pilot"),
+                ("x-openrouter-categories", "programming-app,personal-agent"),
+            ] {
+                if key == "x-openrouter-title" && headers.contains_key("x-title") {
+                    continue;
+                }
+                headers
+                    .entry(key)
+                    .or_insert(reqwest::header::HeaderValue::from_static(value));
+            }
+        }
+        self.http
+            .post(self.endpoint().url("chat/completions"))
+            .headers(headers)
+            .json(body)
+    }
+
     async fn send(
         &self,
         body: &Value,
         resends: Option<&AtomicU32>,
     ) -> Result<SentResponse, RequestError> {
-        let url = self.endpoint().url("chat/completions");
         let send = self.authorizer.send(
             "chat/completions",
-            || {
-                self.http
-                    .post(&url)
-                    .headers(self.headers.clone())
-                    .json(body)
-            },
+            || self.completion_request(body),
             resends,
         );
         let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
@@ -174,7 +195,9 @@ impl ChatClient {
         let error = serde_json::from_str::<Value>(&text)
             .map(|body| body["error"].clone())
             .unwrap_or(Value::Null);
-        if error["code"] == "context_length_exceeded" {
+        if error["code"] == "context_length_exceeded"
+            || error["metadata"]["error_type"] == "context_length_exceeded"
+        {
             return Err(RequestError::ContextLimit(message));
         }
         if status == reqwest::StatusCode::BAD_REQUEST
@@ -210,7 +233,7 @@ impl ChatClient {
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
-        let mut state = Chunks::new(self.dialect.reasoning_source());
+        let mut state = Chunks::new(&self.dialect, &body["model"]);
         let started_at = tokio::time::Instant::now();
         let mut last_event_at = started_at;
         let mut phase = StreamPhase::FirstEvent;
@@ -376,7 +399,11 @@ pub fn body(request: &Request, dialect: &Dialect) -> Value {
         .as_deref()
         .filter(|effort| !effort.is_empty())
     {
-        body["reasoning_effort"] = json!(effort);
+        if dialect.open_router {
+            body["reasoning"] = json!({"effort": effort});
+        } else {
+            body["reasoning_effort"] = json!(effort);
+        }
     }
     if dialect.chat_cache_key
         && let Some(key) = dialect.cache_key.as_ref().or(request.thread.as_ref())
@@ -419,7 +446,7 @@ fn messages(request: &Request, dialect: &Dialect) -> Vec<Value> {
     // user messages waiting for them.
     let mut awaiting: HashSet<&str> = HashSet::new();
     let mut held: Vec<Value> = Vec::new();
-    let mut reasoning = String::new();
+    let mut reasoning = PendingReasoning::default();
     let source = dialect.reasoning_source();
     let user = |messages: &mut Vec<Value>,
                 held: &mut Vec<Value>,
@@ -432,6 +459,11 @@ fn messages(request: &Request, dialect: &Dialect) -> Vec<Value> {
         }
     };
     for item in &request.input {
+        // Assistant text and signed reasoning belong together. Before the
+        // first tool result they join the calls; after it they must both
+        // wait for the rest of the batch, including restored placeholders.
+        let hold_reply =
+            !awaiting.is_empty() && messages.last().is_some_and(|last| last["role"] == "tool");
         match item {
             Item::Message(message) => match message.role {
                 Role::Developer | Role::System if messages.is_empty() => {
@@ -445,16 +477,8 @@ fn messages(request: &Request, dialect: &Dialect) -> Vec<Value> {
                 ),
                 Role::Assistant => {
                     let text = text_of(&message.content);
-                    let joins = messages
-                        .last()
-                        .is_some_and(|last| last["role"] == "assistant");
-                    if !joins && !awaiting.is_empty() {
-                        // Text after some of a batch's results waits for
-                        // the rest of them, as a message of its own.
-                        held.push(json!({"role": "assistant", "content": text}));
-                        continue;
-                    }
-                    let assistant = open_assistant(&mut messages, &mut reasoning);
+                    let replies = if hold_reply { &mut held } else { &mut messages };
+                    let assistant = open_assistant(replies, &mut reasoning);
                     let content = match assistant["content"].as_str() {
                         Some(previous) if !previous.is_empty() => format!("{previous}{text}"),
                         _ => text,
@@ -462,8 +486,23 @@ fn messages(request: &Request, dialect: &Dialect) -> Vec<Value> {
                     assistant["content"] = json!(content);
                 }
             },
-            Item::Reasoning(item) if dialect.reasoning_text && item.source() == source => {
-                reasoning.push_str(&item.text());
+            Item::Reasoning(item) if item.source() == source => {
+                if dialect.open_router
+                    && let Some(step) = &item.native_step
+                    && step["model"] == request.model
+                {
+                    if let Some(details) = step["reasoning_details"].as_array() {
+                        reasoning.details.extend_from_slice(details);
+                    } else {
+                        reasoning.text.push_str(&item.text());
+                    }
+                    // A length stop may end the reply before any text or tool
+                    // call. Don't move its signature past a continuation prompt.
+                    let replies = if hold_reply { &mut held } else { &mut messages };
+                    open_assistant(replies, &mut reasoning);
+                } else if dialect.reasoning_text {
+                    reasoning.text.push_str(&item.text());
+                }
             }
             Item::Reasoning(_) | Item::Other(_) => {}
             Item::FunctionCall(call) => {
@@ -526,23 +565,43 @@ fn messages(request: &Request, dialect: &Dialect) -> Vec<Value> {
     messages
 }
 
-/// The assistant message a reply's text or tool call joins: the last
-/// message when it is an assistant's, else a new one carrying any pending
-/// plaintext reasoning.
-fn open_assistant<'a>(messages: &'a mut Vec<Value>, reasoning: &mut String) -> &'a mut Value {
+#[derive(Default)]
+struct PendingReasoning {
+    text: String,
+    details: Vec<Value>,
+}
+
+/// The assistant message a reply's text or tool call joins. Replay the
+/// original signed blocks in preference to the duplicate plaintext stream.
+fn open_assistant<'a>(
+    messages: &'a mut Vec<Value>,
+    reasoning: &mut PendingReasoning,
+) -> &'a mut Value {
     if messages
         .last()
         .is_none_or(|last| last["role"] != "assistant")
     {
-        let mut message = json!({"role": "assistant", "content": ""});
-        if !reasoning.is_empty() {
-            message["reasoning_content"] = json!(std::mem::take(reasoning));
-        }
-        messages.push(message);
+        messages.push(json!({"role": "assistant", "content": ""}));
     }
-    messages
+    let message = messages
         .last_mut()
-        .expect("an assistant message was just ensured")
+        .expect("an assistant message was just ensured");
+    let pending = std::mem::take(reasoning);
+    if !pending.details.is_empty() {
+        if let Some(details) = message["reasoning_details"].as_array_mut() {
+            details.extend(pending.details);
+        } else {
+            message["reasoning_details"] = Value::Array(pending.details);
+        }
+    } else if !pending.text.is_empty() {
+        let mut text = message["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        text.push_str(&pending.text);
+        message["reasoning_content"] = Value::String(text);
+    }
+    message
 }
 
 fn text_of(content: &[Content]) -> String {
@@ -580,11 +639,49 @@ fn user_content(content: &[Content]) -> Value {
     )
 }
 
+/// Assemble adjacent deltas of the same reasoning block. A signature can
+/// arrive alone, after the last bit of text. Keep separate blocks, opaque
+/// checkpoints and any extension fields in the order they came in.
+fn push_detail(details: &mut Vec<Value>, next: &Value) {
+    let field = match next["type"].as_str() {
+        Some("reasoning.text") => Some("text"),
+        Some("reasoning.summary") => Some("summary"),
+        _ => None,
+    };
+    if let Some(field) = field
+        && let Some(last) = details.last_mut()
+        && last["type"] == next["type"]
+        && last["signature"].as_str().is_none_or(str::is_empty)
+        && ["index", "id"]
+            .iter()
+            .any(|key| !last[*key].is_null() && last[*key] == next[*key])
+        && let Some(fields) = next.as_object()
+        && fields.iter().all(|(key, value)| {
+            key == field || value.is_null() || last[key].is_null() || &last[key] == value
+        })
+    {
+        for (key, value) in fields {
+            if key == field
+                && let Some(chunk) = value.as_str()
+                && let Value::String(text) = &mut last[key]
+            {
+                text.push_str(chunk);
+            } else if !value.is_null() {
+                last[key] = value.clone();
+            }
+        }
+        return;
+    }
+    details.push(next.clone());
+}
+
 /// What a streamed completion has built so far.
 struct Chunks {
     id: String,
     source: crate::item::ReasoningSource,
     reasoning: Option<String>,
+    open_router_model: Option<Value>,
+    details: Vec<Value>,
     text: Option<String>,
     calls: BTreeMap<u64, OpenCall>,
     usage: Usage,
@@ -600,11 +697,13 @@ struct OpenCall {
 }
 
 impl Chunks {
-    fn new(source: crate::item::ReasoningSource) -> Self {
+    fn new(dialect: &Dialect, model: &Value) -> Self {
         Self {
             id: String::new(),
-            source,
+            source: dialect.reasoning_source(),
             reasoning: None,
+            open_router_model: dialect.open_router.then(|| model.clone()),
+            details: Vec::new(),
             text: None,
             calls: BTreeMap::new(),
             usage: Usage::default(),
@@ -678,7 +777,12 @@ impl Chunks {
     }
 
     async fn chunk(&mut self, event: &Value, sink: &EventSink) -> Result<bool, RequestError> {
-        if let Some(error) = event.get("error").filter(|error| !error.is_null()) {
+        let choice = &event["choices"][0];
+        if let Some(error) = [&event["error"], &choice["error"]]
+            .into_iter()
+            .find(|error| !error.is_null())
+            .or_else(|| (choice["finish_reason"] == "error").then_some(&Value::Null))
+        {
             let message = error["message"]
                 .as_str()
                 .unwrap_or("completion failed")
@@ -696,18 +800,36 @@ impl Chunks {
             self.usage = usage_of(usage);
             substantive = true;
         }
-        let Some(choice) = event["choices"]
-            .as_array()
-            .and_then(|choices| choices.first())
-        else {
+        if choice.is_null() {
             return Ok(substantive);
-        };
+        }
         let delta = &choice["delta"];
         let reasoning = delta["reasoning_content"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .or_else(|| delta["reasoning"].as_str())
             .unwrap_or_default();
-        if !reasoning.is_empty() {
+        let mut visible = String::new();
+        let mut detailed = false;
+        if self.open_router_model.is_some() {
+            for detail in delta["reasoning_details"].as_array().into_iter().flatten() {
+                detailed = true;
+                if reasoning.is_empty()
+                    && let Some(text) = detail["text"]
+                        .as_str()
+                        .or_else(|| detail["summary"].as_str())
+                {
+                    visible.push_str(text);
+                }
+                push_detail(&mut self.details, detail);
+            }
+        }
+        let reasoning = if reasoning.is_empty() {
+            visible.as_str()
+        } else {
+            reasoning
+        };
+        if detailed || !reasoning.is_empty() {
             substantive = true;
             if self.reasoning.is_none() {
                 self.reasoning = Some(String::new());
@@ -717,12 +839,14 @@ impl Chunks {
             if let Some(text) = &mut self.reasoning {
                 text.push_str(reasoning);
             }
-            let _ = sink
-                .send(StreamEvent::ReasoningDelta {
-                    item_id: self.item_id("reasoning"),
-                    delta: reasoning.to_owned(),
-                })
-                .await;
+            if !reasoning.is_empty() {
+                let _ = sink
+                    .send(StreamEvent::ReasoningDelta {
+                        item_id: self.item_id("reasoning"),
+                        delta: reasoning.to_owned(),
+                    })
+                    .await;
+            }
         }
         let content = delta["content"].as_str().unwrap_or_default();
         if !content.is_empty() {
@@ -760,7 +884,12 @@ impl Chunks {
             }
             let arguments = delta["function"]["arguments"].as_str().unwrap_or_default();
             call.arguments.push_str(arguments);
-            if !call.announced && !call.name.is_empty() {
+            // The name can arrive before the id. Wait for the real id
+            // rather than announcing an item whose id changes mid-stream.
+            if !call.announced
+                && !call.name.is_empty()
+                && (self.open_router_model.is_none() || !call.id.is_empty())
+            {
                 if call.id.is_empty() {
                     call.id = fallback;
                 }
@@ -807,7 +936,19 @@ impl Chunks {
         };
         let mut items = Vec::new();
         if let Some(text) = self.reasoning.take() {
-            items.push(self.reasoning_item(&text));
+            let mut item = self.reasoning_item(&text);
+            if let Item::Reasoning(reasoning) = &mut item
+                && let Some(model) = &self.open_router_model
+            {
+                let mut step = json!({"model": model});
+                if self.details.is_empty() {
+                    step["reasoning_content"] = Value::String(text);
+                } else {
+                    step["reasoning_details"] = Value::Array(std::mem::take(&mut self.details));
+                }
+                reasoning.native_step = Some(step);
+            }
+            items.push(item);
         }
         if let Some(text) = self.text.take() {
             items.push(self.message_item(&text));
@@ -820,7 +961,16 @@ impl Chunks {
                 ));
             }
             if call.id.is_empty() {
-                call.id = format!("{prefix}{index}");
+                // An upstream behind the router may disallow the colon in
+                // our usual fallback. Keep it unique across assistant turns.
+                call.id = if self.open_router_model.is_some() {
+                    format!("call_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    format!("{prefix}{index}")
+                };
+                let _ = sink
+                    .send(StreamEvent::ItemAdded(Self::call_item(call, false)))
+                    .await;
             }
             items.push(Self::call_item(call, true));
         }
@@ -857,7 +1007,9 @@ fn usage_of(usage: &Value) -> Usage {
         cached_input_tokens: usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or(0),
-        cache_creation_input_tokens: 0,
+        cache_creation_input_tokens: usage["prompt_tokens_details"]["cache_write_tokens"]
+            .as_u64()
+            .unwrap_or(0),
         output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
         reasoning_output_tokens: usage["completion_tokens_details"]["reasoning_tokens"]
             .as_u64()
@@ -869,10 +1021,14 @@ fn usage_of(usage: &Value) -> Usage {
 
 /// Classifies an error a server streamed after accepting the request.
 fn stream_error(error: &Value, message: String) -> RequestError {
-    let names: Vec<&str> = [&error["code"], &error["type"]]
-        .into_iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let names: Vec<&str> = [
+        &error["code"],
+        &error["type"],
+        &error["metadata"]["error_type"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .collect();
     let numeric = error["code"].as_u64();
     if names.contains(&"context_length_exceeded") {
         RequestError::ContextLimit(message)

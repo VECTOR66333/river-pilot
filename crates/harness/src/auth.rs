@@ -27,6 +27,12 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Only the canonical HTTPS API. In particular, a proxy or a lookalike
+    /// host must never receive app attribution or signed reasoning blocks.
+    pub fn is_open_router(&self) -> bool {
+        self.base_url.trim_end_matches('/') == "https://openrouter.ai/api/v1"
+    }
+
     /// `path` under the base URL.
     pub fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), path)
@@ -491,6 +497,7 @@ pub async fn list_models(
             Some(crate::responses::ModelEntry {
                 id: model["id"].as_str()?.to_owned(),
                 owned_by: model["owned_by"].as_str().map(str::to_owned),
+                chat: crate::responses::ChatCapabilities::from_listing(model),
             })
         })
         .collect())

@@ -305,6 +305,7 @@ fn billing_preset(origin: &str) -> Preset {
         }),
         team: None,
         chat_cache_key: false,
+        open_router: false,
         model_efforts: BTreeMap::new(),
         progress_keepalive_owners: Vec::new(),
         preserve_tool_choice_on_compaction_owners: Vec::new(),

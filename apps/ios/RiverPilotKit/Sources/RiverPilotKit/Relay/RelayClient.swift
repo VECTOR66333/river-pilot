@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// One connection to a River Pilot that carries the client frames, whatever
 /// carries it: a WebSocket on the older `wss://` path, an Iroh stream on
@@ -19,6 +20,9 @@ public protocol RiverPilotConnection: AnyObject, Sendable {
     /// Whether the connection has ended, read without waiting and without
     /// reading from it: asked of a connection waiting to be adopted.
     var hasEnded: Bool { get }
+    /// The ID of the computer whose welcome admitted this connection, where
+    /// the connection knows it: the one `away_hosts` is asked of.
+    var welcomedBy: String? { get }
 }
 
 extension RiverPilotConnection {
@@ -26,6 +30,7 @@ extension RiverPilotConnection {
     public func seal() { close() }
     /// A connection that cannot tell ends where it is read.
     public var hasEnded: Bool { false }
+    public var welcomedBy: String? { nil }
 }
 
 /// How an offer to `RelayClient.adopt` ended.
@@ -197,6 +202,8 @@ public actor RelayClient: RelayTransport {
     private var openWaiters: [UUID: CheckedContinuation<Void, any Error>] = [:]
     public private(set) var state: ConnectionState = .connecting
     public private(set) var hosts: [HostInfo] = []
+
+    private static let log = Logger(subsystem: "ai.river.pilot", category: "relay")
 
     private struct Pending {
         let host: String
@@ -558,6 +565,7 @@ public actor RelayClient: RelayTransport {
         openedAt = now()
         set(state: .open)
         swapEnded(current)
+        askForAwayHosts(connection)
         let pinger: Task<Void, Never>? =
             connection.liveness == .pinged
             ? Task { [timing, sleep] in
@@ -577,6 +585,27 @@ public actor RelayClient: RelayTransport {
             } catch {
                 ended(generation: current, by: error)
                 return
+            }
+        }
+    }
+
+    /// The call a computer is asked on each connection, once it has welcomed
+    /// the phone, to list the computers it links that are away too
+    /// (`remote_control.rs`, `AWAY_HOSTS`).
+    static let awayHosts = "away_hosts"
+
+    /// Asks the computer that welcomed `connection` to name the computers
+    /// that are away in its `hosts` frames, which it does for a connection
+    /// only once asked: the copy it keeps of one is read from that list. A
+    /// River Pilot from before the call refuses it, and lists only the
+    /// computers connected now, as before.
+    private func askForAwayHosts(_ connection: any RiverPilotConnection) {
+        guard let host = connection.welcomedBy else { return }
+        Task {
+            do {
+                _ = try await self.call(host: host, Self.awayHosts)
+            } catch {
+                Self.log.debug("away hosts not listed by \(host, privacy: .public): \(String(describing: error), privacy: .public)")
             }
         }
     }

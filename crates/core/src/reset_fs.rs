@@ -185,6 +185,38 @@ pub(crate) fn rename_owned(root: &Owned, from: &Path, to: &Path) -> Result<()> {
         .with_context(|| format!("moving {} to {}", from.display(), to.display()))
 }
 
+/// Like [`rename_owned`], using `MoveFileExW(MOVEFILE_WRITE_THROUGH)` on
+/// Windows so metadata hits stable storage before returning.
+pub(crate) fn rename_owned_write_through(root: &Owned, from: &Path, to: &Path) -> Result<()> {
+    within(root, from)?;
+    within(root, to)?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let from_w = river_pilot_installer::ipc::to_wide_null(from.as_os_str());
+        let to_w = river_pilot_installer::ipc::to_wide_null(to.as_os_str());
+        let ok = unsafe {
+            MoveFileExW(
+                from_w.as_ptr(),
+                to_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("moving {} to {}", from.display(), to.display()));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+            .with_context(|| format!("moving {} to {}", from.display(), to.display()))
+    }
+}
+
 /// Copies the file `from` to `to`, both under `root`: `from` must be a file
 /// itself, not a link, and `to` must not be there yet, so the copy never
 /// writes through a link.

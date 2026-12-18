@@ -13,13 +13,17 @@ struct PairingView: View {
     let adding: Bool
     /// Optional name of the specific unpaired computer being added, for step 1's words.
     let targetHostName: String?
+    /// Reached from the sample's Settings: Back from the first step returns to the sample.
+    let fromSample: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(SampleMode.self) private var sampleMode: SampleMode?
     @State private var page: Page
     /// Kept here, since an attempt under way takes the scan step's place.
     @State private var entry = PairingEntry()
 
-    init(model: AppModel, adding: Bool = false, targetHostName: String? = nil, page: Page? = nil) {
+    init(model: AppModel, adding: Bool = false, targetHostName: String? = nil, page: Page? = nil, fromSample: Bool = false) {
+        self.fromSample = fromSample
         self.model = model
         self.adding = adding
         self.targetHostName = targetHostName
@@ -66,7 +70,10 @@ struct PairingView: View {
         .toolbar {
             if let previous {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Back", systemImage: "chevron.left") { go(previous) }
+                    Button("Back", systemImage: "chevron.left") {
+                        // The welcome is not where someone who came from the sample was.
+                        if fromSample, page == .computer, let sampleMode { sampleMode.enter() } else { go(previous) }
+                    }
                         .labelStyle(.iconOnly)
                         .accessibilityIdentifier("pairing-back")
                 }

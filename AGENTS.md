@@ -27,12 +27,20 @@ River Pilot must stay self-sustainable. Do not add a dependency (a crate, packag
 
 - The OAuth sign-ins River Pilot already implements: the hosted sign-in preset, OpenAI, Anthropic, and the others already in place. A new OAuth provider is not among them.
 - Iroh, which is community-driven.
+- Usage analytics in the iPhone app: names, counts and flags only, sent to the publisher's Mixpanel project by a build that names one.
 
 Anything else that needs a third-party service needs the maintainer's approval first.
 
 ## Telemetry
 
-River Pilot sends no telemetry or usage analytics. Do not add analytics, OTLP export, crash reporting, or identifier-carrying pings.
+The desktop app, the daemon and the Android app send no telemetry or usage analytics. Do not add analytics, OTLP export, crash reporting, or identifier-carrying pings to them, and add no crash reporting or OTLP export anywhere.
+
+The iPhone app reports which pages are shown and which actions are taken to a Mixpanel project (`apps/ios/RiverPilotKit/Sources/RiverPilotKit/Usage`). `docs/privacy.md` lists every event; keep it, the App Store privacy answers and `PrivacyInfo.xcprivacy` current.
+
+- On in every build that names a project, with no setting, no prompt and nothing shown in the app. The install id is random, made on first launch and kept until the app is deleted. Events wait in memory only.
+- Send only names that are literals in the source, with counts and flags. Never send a title, message text, path, computer name, id, or anything typed: no case of `UsageEvent` carries a string, and none may. A new event or value goes into `UsageEvent`, `UsageAllowlist`, `usage-allowlist.json` (`UPDATE_USAGE_ALLOWLIST=1 swift test --filter UsageAllowlistTests`) and `docs/privacy.md` in the same change; `UsageAllowlistTests` holds the four to each other.
+- No Mixpanel SDK and no package for it: `UsageAnalytics` posts to Mixpanel's HTTP API with `URLSession`. The project token comes from the build (`RIVER_PILOT_MIXPANEL_TOKEN`, `docs/releasing.md`); a build without one makes, queues and stores nothing, and has no install id. The sample computer never reports.
+- Report an action where it is done, through the store's `onUsage` or `model.usage.track`, never from a shared listener. Errors go to the log (`Logger`, category `usage`), never to the screen.
 
 Run `pnpm run check`, relevant `pnpm test` cases, and focused native regressions with `pnpm run test:desktop -- --spec tests/<file>.e2e.mjs` from `apps/desktop`. The desktop runner creates a fresh app, database, home, Git configuration, workspace, and provider for each spec. Use fixture gates for pending operations and completion barriers for streamed results; fixed sleeps are not synchronization. Native tests run without retries, not during publication. Never point a test at the user's database or run the app's live agents as a test fixture.
 

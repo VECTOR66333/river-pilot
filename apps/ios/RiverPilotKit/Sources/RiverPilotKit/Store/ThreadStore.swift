@@ -18,11 +18,14 @@ public struct HostState: Identifiable, Hashable, Sendable {
     /// Counts successful snapshots; a transcript loaded under an older
     /// generation is reloaded.
     public var syncGeneration: Int
+    /// The snapshot is the copy another computer keeps of this one, read
+    /// while this one is away. It may be behind, and nothing can be sent to it.
+    public var hubCopy = false
 
     public init(
         id: String, name: String, online: Bool, lastSeen: Date, snapshot: Snapshot? = nil,
         warps: [Warp] = [], questionBatches: Bool = false, questionDismiss: Bool = false,
-        error: String? = nil, syncGeneration: Int = 0
+        error: String? = nil, syncGeneration: Int = 0, hubCopy: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -34,6 +37,7 @@ public struct HostState: Identifiable, Hashable, Sendable {
         self.questionDismiss = questionDismiss
         self.error = error
         self.syncGeneration = syncGeneration
+        self.hubCopy = hubCopy
     }
 
     /// Older hosts can rename warps but place moves by stored member, not displayed root.
@@ -105,6 +109,9 @@ public struct TranscriptState: Hashable, Sendable {
     public var before: Int? { didSet { revise() } }
     public var error: String? { didSet { revise() } }
     public var generation = -1 { didSet { revise() } }
+    /// The loaded pages are the copy another computer keeps of the thread,
+    /// read while its own computer is away. They may be behind.
+    public var hubCopy = false { didSet { revise() } }
     public var scrollAnchor: TranscriptAnchor? { didSet { reframe() } }
     public private(set) var revision = 0
 
@@ -194,6 +201,12 @@ public final class ThreadStore {
     public private(set) var syncingHosts: Set<String> = []
     public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
     public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
+    /// What the phone is doing with each thread's queued messages (`QueueControl`).
+    public internal(set) var queueControls: [ThreadKey: QueueControl] = [:]
+    /// The last thing asked of each queued message, by `QueuedAction`'s thread and request: the next waits for it.
+    @ObservationIgnored var queueChains: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    /// Computers that refused a send that waits for the turn: none is offered to them again.
+    var afterTurnRefused: Set<String> = []
     /// Pending or recently refused `set_model` requests per thread.
     public private(set) var modelChanges: [ThreadKey: ModelChangeState] = [:]
     public private(set) var composers: [ThreadKey: ComposerSession] = [:]
@@ -215,11 +228,19 @@ public final class ThreadStore {
     public let placementUndo = PlacementHistory()
     public var error: String?
     public private(set) var dashboardRevision = 0
+    /// Raised each time a computer says what it needs of the user changed
+    /// (`river-pilot-needs-changed`, `phone_feed.rs`): one request can take
+    /// another's place with no snapshot and the same counts.
+    public private(set) var needsRevision = 0
     /// Monotonic counter incremented when a host snapshot or `thread` event updates a thread row,
     /// preventing a late `set_model` reply from overwriting a newer owner event.
     private var threadEventEpochs: [ThreadKey: Int] = [:]
     /// Invoked on `@MainActor` whenever a host finishes loading a snapshot.
     public var onHostSynced: ((String) -> Void)?
+    /// Told of each action the user took here, for usage analytics, which
+    /// drop it unless the user turned them on (`UsageAnalytics`). An event
+    /// carries no thread, text or computer.
+    public var onUsage: ((UsageEvent) -> Void)?
     private var stopped = false
 
     private let relay: any RelayTransport
@@ -260,6 +281,10 @@ public final class ThreadStore {
     /// replaces exactly these.
     private var cachedItems: [ThreadKey: Set<String>] = [:]
     private var syncs: [String: Sync] = [:]
+    /// The computers listed as away, whose lister was asked for its copy:
+    /// ready once that copy shows. One the lister refused stays, not ready,
+    /// so it is not asked again until the computer is listed anew.
+    private var hubCopies: [String: HubCopy] = [:]
     private(set) var loads: [ThreadKey: TranscriptLoad] = [:]
     private var activeTranscripts: Set<ThreadKey> = []
     private var cachedOrder: [ThreadKey] = []
@@ -273,6 +298,8 @@ public final class ThreadStore {
         var task: Task<Void, Never>?
         var stagedItems: [Item] = []
         var stagedBytes = 0
+        /// A page staged was another computer's copy.
+        var stale = false
     }
     private var bufferedTranscriptEvents: [ThreadKey: [RuntimeEvent]] = [:]
     private var deletedThreads: Set<String> = []
@@ -290,10 +317,16 @@ public final class ThreadStore {
         var warps: [Warp]?
     }
 
+    private final class HubCopy {
+        var ready = false
+    }
+
     /// What a stopped store hands the store that replaces it: its unsent
     /// sends, as it last gave them to the outbox.
     public struct OutboxHandover: Sendable {
         fileprivate let entries: [Outbox.Entry]
+        /// The new threads still waiting for their computer.
+        fileprivate var threads: [QueuedThread] = []
     }
 
     /// `handover`, from the store this one replaces, stands in for reading
@@ -334,6 +367,7 @@ public final class ThreadStore {
         }
         self.outbox = outbox
         self.now = now
+        queuedThreads = handover?.threads ?? outbox?.loadThreads() ?? []
         placementUndo.onQueueRemoval = { [weak self] in self?.drainPlacementUndos() }
         self.error = failure
         for entry in loaded {
@@ -341,6 +375,7 @@ public final class ThreadStore {
         }
         hosts = cacheDirectory.map(SavedSidebar.hosts(in:)) ?? []
         if let handover, !handover.entries.isEmpty { confirm(handover) }
+        if let handover, !handover.threads.isEmpty { confirmQueuedThreads() }
     }
 
     /// Makes the sends `handover` brought this store's own to save: the old
@@ -392,7 +427,7 @@ public final class ThreadStore {
     /// Stops this store and hands its unsent sends, in memory, to the store
     /// that replaces it.
     public func stopHandingOver() -> OutboxHandover {
-        let handover = OutboxHandover(entries: outboxEntries())
+        let handover = OutboxHandover(entries: outboxEntries(), threads: queuedThreads)
         stop()
         return handover
     }
@@ -451,6 +486,7 @@ public final class ThreadStore {
         var targetGenerations: [String: Int] = [:]
         for id in ids {
             syncs.removeValue(forKey: id)
+            hubCopies.removeValue(forKey: id)
             syncingHosts.remove(id)
             hostConnections.removeValue(forKey: id)
             let nextGen = cacheGenerations[id, default: 0] + 1
@@ -461,6 +497,7 @@ public final class ThreadStore {
         for key in Array(threadEventEpochs.keys) where ids.contains(key.host) { threadEventEpochs.removeValue(forKey: key) }
         hosts.removeAll { ids.contains($0.id) }
         composers = composers.filter { !ids.contains($0.key.host) }
+        dropQueuedThreads(hosts: ids)
         for key in Array(loads.keys) where ids.contains(key.host) { cancelTranscriptLoad(key) }
         for key in Array(activeTranscripts) where ids.contains(key.host) { activeTranscripts.remove(key) }
         for key in Array(transcripts.keys) where ids.contains(key.host) {
@@ -583,27 +620,43 @@ public final class ThreadStore {
                     hosts[index].lastSeen = at
                 }
                 syncs.removeAll()
+                hubCopies.removeAll()
                 syncingHosts.removeAll()
                 for key in Array(loads.keys) { cancelTranscriptLoad(key) }
             }
             connection = state
             drainPlacementUndos()
         case .hosts(let incoming):
-            let online = incoming.filter { suppressedHosts[$0.id] == nil }
+            // A computer listed as away does not answer: it stays offline here,
+            // and the one that lists it is asked for its copy.
+            let listed = incoming.filter { suppressedHosts[$0.id] == nil }
+            let online = listed.filter { !$0.isAway }
             let onlineIds = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let away = Dictionary(
+                listed.filter { $0.isAway && onlineIds[$0.id] == nil }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let known = Set(hosts.map(\.id))
             let at = now()
             for index in hosts.indices {
                 if let info = onlineIds[hosts[index].id] {
                     hosts[index].name = info.name
                     hosts[index].online = true
-                } else if hosts[index].online {
+                } else {
+                    if let info = away[hosts[index].id] { hosts[index].name = info.name }
+                    guard hosts[index].online else { continue }
                     hosts[index].online = false
                     hosts[index].lastSeen = at
                     syncs[hosts[index].id] = nil
                     syncingHosts.remove(hosts[index].id)
                     for key in Array(loads.keys) where key.host == hosts[index].id { cancelTranscriptLoad(key) }
                 }
+            }
+            for id in Array(hubCopies.keys) where away[id] == nil {
+                hubCopies[id] = nil
+                guard onlineIds[id] == nil else { continue }
+                for key in Array(loads.keys) where key.host == id { cancelTranscriptLoad(key) }
+            }
+            for info in listed where away[info.id] != nil && hubCopies[info.id] == nil {
+                readHubCopy(info.id, name: info.name)
             }
             for info in online where !known.contains(info.id) {
                 hosts.append(
@@ -623,6 +676,7 @@ public final class ThreadStore {
     private func receive(host id: String, event: String, payload: JSONValue) {
         guard suppressedHosts[id] == nil else { return }
         if event == "river-pilot-changed" { dashboardRevision += 1 }
+        if event == "river-pilot-needs-changed" { needsRevision += 1 }
         if event == "river-pilot-sync" {
             guard let cache = turnCache(id), let generation = payload["generation"]?.stringValue,
                 let head = payload["head"]?.numberValue
@@ -730,6 +784,62 @@ public final class ThreadStore {
         change(&hosts[index])
     }
 
+    /// Whether `id`'s transcripts can be read now: from the computer once its
+    /// snapshot has loaded, or, while it is away, from the computer that
+    /// lists it and has given its copy.
+    private func readsTranscripts(_ id: String) -> Bool {
+        guard let host = host(id) else { return false }
+        return host.online ? syncs[id]?.ready == true : hubCopies[id]?.ready == true
+    }
+
+    /// Asks the computer that lists `id` as away for the copy it keeps of
+    /// it, and shows that. It is the call a snapshot is read with, which
+    /// that computer answers itself for one that is away. The host stays
+    /// offline, so nothing is sent to it, and no send waiting for it is
+    /// reconciled against the copy. A computer that keeps no copy refuses,
+    /// and the host stays as it was.
+    private func readHubCopy(_ id: String, name: String) {
+        let entry = HubCopy()
+        hubCopies[id] = entry
+        Task {
+            do {
+                let result = try await relay.call(host: id, "snapshot", args: ["retired": false])
+                guard hubCopies[id] === entry, suppressedHosts[id] == nil else { return }
+                var snapshot = try result.decode(Snapshot.self)
+                for thread in deletedThreads {
+                    snapshot = SnapshotReducer.apply(snapshot, metadataEvent: RuntimeEvent(kind: "threadDeleted", threadId: thread, deleted: true))
+                }
+                // What the computer can do is what it last said itself: the copy lists only what
+                // its keeper serves for it, and a send still waits for a computer that takes commands.
+                if let known = host(id)?.snapshot?.capabilities { snapshot.capabilities = known }
+                if host(id) == nil {
+                    hosts.append(HostState(id: id, name: name, online: false, lastSeen: now()))
+                }
+                guard host(id)?.online == false else { return }
+                entry.ready = true
+                update(host: id) { host in
+                    host.snapshot = snapshot
+                    host.questionBatches = snapshot.capabilities?.questionBatches == true
+                    host.questionDismiss = snapshot.capabilities?.questionDismiss == true
+                    host.warps = snapshot.warps ?? []
+                    host.error = nil
+                    host.hubCopy = true
+                    host.syncGeneration += 1
+                }
+                for thread in snapshot.threads {
+                    threadEventEpochs[ThreadKey(host: id, thread: thread.id), default: 0] += 1
+                }
+                if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: host.lastSeen) }
+                for key in activeTranscripts where key.host == id {
+                    ensureTranscript(key)
+                }
+            } catch {
+                guard hubCopies[id] === entry else { return }
+                TurnCache.log.debug("no copy of away host \(id, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
     private func sync(_ id: String) {
         let entry = Sync()
         syncs[id] = entry
@@ -754,6 +864,7 @@ public final class ThreadStore {
                     host.questionDismiss = snapshot.capabilities?.questionDismiss == true
                     host.warps = entry.warps ?? snapshot.warps ?? []
                     host.error = nil
+                    host.hubCopy = false
                     host.syncGeneration += 1
                 }
                 for thread in snapshot.threads {
@@ -770,6 +881,7 @@ public final class ThreadStore {
                 }
                 dropSendsToGoneThreads(host: id, sent: decoded, shown: snapshot)
                 for key in pending.keys where key.host == id { drain(key) }
+                drainQueuedThreads(host: id)
                 for key in Array(loads.keys) where key.host == id { cancelTranscriptLoad(key) }
                 for key in activeTranscripts where key.host == id {
                     ensureTranscript(key)
@@ -1079,6 +1191,7 @@ public final class ThreadStore {
             self.error = error.localizedDescription
             throw error
         }
+        if let event = action.usageEvent { onUsage?(event) }
     }
 
     @discardableResult
@@ -1197,6 +1310,7 @@ public final class ThreadStore {
             _ = try await relay.call(
                 host: host, "answer_question",
                 args: ["threadId": .string(threadId), "id": .string(id), "answers": try JSONValue(encoding: answers)])
+            onUsage?(.questionAnswered)
             return
         }
         guard answers.count == 1, let answer = answers[id] else {
@@ -1205,6 +1319,7 @@ public final class ThreadStore {
         _ = try await relay.call(
             host: host, "answer_question",
             args: ["threadId": .string(threadId), "id": .string(id), "answer": try JSONValue(encoding: answer)])
+        onUsage?(.questionAnswered)
     }
 
     /// Resolves a question batch without sending the agent anything.
@@ -1225,22 +1340,195 @@ public final class ThreadStore {
     public func startThread(
         host: String, id: String, request: String, prompt: String, warp: String? = nil
     ) async throws -> ThreadKey {
-        guard syncs[host]?.ready == true else {
+        try await startThread(NewThreadRequest(host: host, id: id, request: request, prompt: prompt, warp: warp))
+    }
+
+    /// Starts the thread `new` describes on its computer, which must be
+    /// here. A message and a warp alone go as `create_thread`, which every
+    /// computer that starts threads serves; a folder, a worktree, a model or
+    /// attachments go as `create_thread_with_options`, and a computer that
+    /// does not know that call is answered with `NewThreadError.updateNeeded`.
+    public func startThread(_ new: NewThreadRequest) async throws -> ThreadKey {
+        guard syncs[new.host]?.ready == true else {
             throw StoreError.hostNotReady
         }
-        guard self.host(host)?.snapshot?.capabilities?.newThreads == true else {
+        guard self.host(new.host)?.snapshot?.capabilities?.newThreads == true else {
             throw StoreError.newThreadsUnsupported
         }
-        var args: [String: JSONValue] = ["id": .string(id), "request": .string(request), "prompt": .string(prompt)]
-        if let warp { args["warp"] = .string(warp) }
-        _ = try await relay.call(host: host, "create_thread", args: .object(args))
-        return ThreadKey(host: host, thread: id)
+        do {
+            _ = try await relay.call(host: new.host, new.call, args: new.args)
+        } catch RelayError.hostError(_, _, let message) where new.hasOptions && NewThreadError.isUnknownCall(message) {
+            throw NewThreadError.updateNeeded
+        }
+        return ThreadKey(host: new.host, thread: new.id)
+    }
+
+    /// The new threads asked for while their computer was away, oldest
+    /// first. Each is sent, with the IDs it was asked with, when its computer
+    /// is next here; one the computer refuses stays, with why, until the
+    /// user retries or discards it.
+    public private(set) var queuedThreads: [QueuedThread] = []
+    /// The computers a queued thread is on its way to; they take one at a time, in order.
+    private var startingQueued: Set<String> = []
+    /// The sync generation in which a queued thread last got an error frame.
+    private var queuedRefusedIn: [String: Int] = [:]
+    /// Queued threads not yet in the outbox's file; none is started before it is.
+    private var unsavedThreads: Set<String> = []
+
+    /// Makes the queued threads a handover brought this store's own to
+    /// save, as `confirm` does its sends: the old store's write may not have
+    /// landed, or may fail. None starts before this store's save has; one
+    /// it could not save says so, and waits for the user.
+    private func confirmQueuedThreads() {
+        let ids = Set(queuedThreads.map(\.id))
+        unsavedThreads.formUnion(ids)
+        let saved = saveQueuedThreads()
+        Task { [weak self] in
+            let reason = await saved.value
+            guard let self else { return }
+            unsavedThreads.subtract(ids)
+            if let reason {
+                for index in queuedThreads.indices where ids.contains(queuedThreads[index].id) && queuedThreads[index].error == nil {
+                    queuedThreads[index].error = "Not saved: \(reason)"
+                }
+                return
+            }
+            for host in Set(queuedThreads.map(\.request.host)) { drainQueuedThreads(host: host) }
+        }
+    }
+
+    /// Starts `new` now if its computer is here, else keeps it in
+    /// `queuedThreads` for when it is. Asking again for one already kept
+    /// changes nothing.
+    public func submitThread(_ new: NewThreadRequest) async throws -> NewThreadOutcome {
+        if queuedThreads.contains(where: { $0.id == new.id }) { return .queued }
+        guard syncs[new.host]?.ready != true else {
+            let key = try await startThread(new)
+            onUsage?(.threadStarted(queued: false))
+            return .started(key)
+        }
+        guard outbox != nil else { throw StoreError.hostNotReady }
+        // Its computer may come back while the file is written: it starts only once it is kept.
+        unsavedThreads.insert(new.id)
+        queuedThreads.append(QueuedThread(request: new, at: now()))
+        let reason = await saveQueuedThreads().value
+        unsavedThreads.remove(new.id)
+        if let reason {
+            queuedThreads.removeAll { $0.id == new.id }
+            // A later write made meanwhile may have taken it along.
+            saveQueuedThreads()
+            throw NewThreadError.notSaved(reason)
+        }
+        // The computer may have come back while the file was written.
+        drainQueuedThreads(host: new.host)
+        onUsage?(.threadStarted(queued: true))
+        return .queued
+    }
+
+    /// Whether a new thread for `host` can wait for it: it is away, and was
+    /// last seen starting threads for a phone.
+    public func queuesNewThreads(host id: String) -> Bool {
+        guard outbox != nil, syncs[id]?.ready != true, let host = host(id) else { return false }
+        return host.snapshot?.capabilities?.newThreads == true
+    }
+
+    /// Forgets a queued thread; its computer never hears of it. One the
+    /// file still holds comes back as not deleted if the file cannot be
+    /// rewritten, since it would return, and start, on the next launch; it
+    /// waits there for the user, and is not started.
+    public func discardQueuedThread(_ id: String) {
+        guard let index = queuedThreads.firstIndex(where: { $0.id == id }) else { return }
+        let removed = queuedThreads.remove(at: index)
+        queuedRefusedIn[id] = nil
+        let saved = saveQueuedThreads()
+        Task {
+            guard let reason = await saved.value, !queuedThreads.contains(where: { $0.id == id }) else { return }
+            var kept = removed
+            kept.error = "Not deleted: \(reason)"
+            queuedThreads.insert(kept, at: min(index, queuedThreads.count))
+        }
+    }
+
+    /// Sends a refused queued thread again, with the IDs it has.
+    public func retryQueuedThread(_ id: String) {
+        guard let index = queuedThreads.firstIndex(where: { $0.id == id }) else { return }
+        queuedThreads[index].error = nil
+        saveQueuedThreads()
+        drainQueuedThreads(host: queuedThreads[index].request.host)
+    }
+
+    private func dropQueuedThreads(hosts ids: Set<String>) {
+        guard queuedThreads.contains(where: { ids.contains($0.request.host) }) else { return }
+        queuedThreads.removeAll { ids.contains($0.request.host) }
+        saveQueuedThreads()
+    }
+
+    /// Sends `host`'s oldest queued thread, then the next once it answers.
+    /// A lost connection leaves it waiting for the next one. An error frame
+    /// is the computer's refusal only when the same call, sent again in the
+    /// same sync generation, gets one too, as for a queued send (`drain`).
+    private func drainQueuedThreads(host: String) {
+        guard !stopped, syncs[host]?.ready == true, !startingQueued.contains(host),
+            let next = queuedThreads.first(where: { $0.request.host == host && $0.error == nil && !unsavedThreads.contains($0.id) })
+        else { return }
+        startingQueued.insert(host)
+        let generation = self.host(host)?.syncGeneration
+        Task {
+            var again = true
+            do {
+                _ = try await startThread(next.request)
+                finishQueuedThread(next.id, error: nil)
+            } catch let error as NewThreadError {
+                finishQueuedThread(next.id, error: error.localizedDescription)
+            } catch StoreError.newThreadsUnsupported {
+                finishQueuedThread(next.id, error: StoreError.newThreadsUnsupported.localizedDescription)
+            } catch RelayError.hostError(_, _, let message)
+                where syncs[host]?.ready == true && self.host(host)?.syncGeneration == generation
+            {
+                if queuedRefusedIn.updateValue(generation ?? 0, forKey: next.id) == generation {
+                    finishQueuedThread(next.id, error: message)
+                }
+            } catch {
+                // The connection ended, or the answer came after a newer sync: that
+                // sync's own drain found this one still under way and sent nothing,
+                // so the next goes now. Otherwise the next sync sends it.
+                again = syncs[host]?.ready == true && self.host(host)?.syncGeneration != generation
+            }
+            startingQueued.remove(host)
+            if again { drainQueuedThreads(host: host) }
+        }
+    }
+
+    private func finishQueuedThread(_ id: String, error: String?) {
+        queuedRefusedIn[id] = nil
+        guard let index = queuedThreads.firstIndex(where: { $0.id == id }) else { return }
+        if let error {
+            queuedThreads[index].error = error
+        } else {
+            queuedThreads.remove(at: index)
+        }
+        saveQueuedThreads()
+    }
+
+    /// Writes the queued threads, and answers why it could not, or `nil` once it did.
+    @discardableResult
+    private func saveQueuedThreads() -> Task<String?, Never> {
+        guard let outbox, !stopped else { return Task { nil } }
+        let (failures, failed) = AsyncStream.makeStream(of: String.self)
+        outbox.saveThreads(queuedThreads) { error in
+            if let error { failed.yield(error.localizedDescription) }
+            failed.finish()
+        }
+        return Task {
+            for await reason in failures { return reason }
+            return nil
+        }
     }
 
     /// Sends `prompt` to the thread and shows it as pending until the host
-    /// echoes it back as a transcript item or a steering message. Every send
-    /// steers (`Action.send`): it joins a running turn, and on an idle thread
-    /// it starts one. A host that lists `commands` gets it through the
+    /// echoes it back as a transcript item or a queued message. A send
+    /// steers unless `delivery` says to wait for the turn: it joins a running
+    /// turn, and on an idle thread it starts one. A host that lists `commands` gets it through the
     /// outbox, with or without a connection, and so does a host this
     /// connection has no live snapshot of, whatever a saved list says: the
     /// outbox holds it, in order, until the host takes it.
@@ -1250,6 +1538,7 @@ public final class ThreadStore {
         threadId: String,
         prompt: String,
         attachments: [Attachment] = [],
+        delivery: SendDelivery = .steer,
         request: String = UUID().uuidString.lowercased()
     ) -> Task<Void, Never> {
         let key = ThreadKey(host: host, thread: threadId)
@@ -1257,27 +1546,50 @@ public final class ThreadStore {
             id: request, threadId: threadId, kind: .user, text: prompt, state: .complete,
             at: ISO8601DateFormatter().string(from: now()),
             attachments: attachments.isEmpty ? nil : attachments)
+        onUsage?(.messageSent(attachments: attachments.count, afterTurn: delivery == .afterTurn))
         if outbox != nil && (syncs[host]?.ready != true || queuesSends(key)) {
             let command = SendCommand(id: UUID().uuidString.lowercased(), at: now())
-            pending[key, default: []].append(PendingSend(item: item, command: command))
+            pending[key, default: []].append(PendingSend(item: item, command: command, delivery: delivery))
             return drainOnceSaved(key, command: command)
         }
-        pending[key, default: []].append(PendingSend(item: item))
-        return sendBare(key, request: request, prompt: prompt, attachments: attachments)
+        pending[key, default: []].append(PendingSend(item: item, delivery: delivery))
+        return sendBare(key, request: request, prompt: prompt, attachments: attachments, delivery: delivery)
+    }
+
+    /// A computer that does not know how to wait for the turn refused the
+    /// send: none is offered to it again, and Retry sends this one now.
+    private func afterTurnRefused(_ key: ThreadKey, id: String, by error: any Error) -> Bool {
+        guard case RelayError.hostError(_, _, let message) = error, refusedAfterTurn(key, id: id, message: message) else { return false }
+        return true
+    }
+
+    private func refusedAfterTurn(_ key: ThreadKey, id: String, message: String) -> Bool {
+        guard pending[key]?.first(where: { $0.id == id })?.delivery == .afterTurn, SendDelivery.refusesAfterTurn(message) else { return false }
+        afterTurnRefused.insert(key.host)
+        change(key, id) {
+            $0.delivery = .steer
+            $0.error = SendDelivery.afterTurnRefusal
+        }
+        return true
     }
 
     private func sendBare(
         _ key: ThreadKey,
         request: String,
         prompt: String,
-        attachments: [Attachment]
+        attachments: [Attachment],
+        delivery: SendDelivery = .steer
     ) -> Task<Void, Never> {
         Task {
             do {
                 _ = try await relay.call(
                     host: key.host, "act",
-                    args: ["action": Action.send(threadId: key.thread, request: request, prompt: prompt, attachments: attachments).json])
+                    args: [
+                        "action": Action.send(threadId: key.thread, request: request, prompt: prompt, attachments: attachments)
+                            .json(delivery: delivery)
+                    ])
             } catch {
+                if afterTurnRefused(key, id: request, by: error) { return }
                 guard let index = pending[key]?.firstIndex(where: { $0.item.id == request }) else { return }
                 pending[key]?[index].error = error.localizedDescription
             }
@@ -1358,12 +1670,15 @@ public final class ThreadStore {
             do {
                 _ = try await relay.call(
                     host: key.host, "act",
-                    args: ["action": Action.send(threadId: key.thread, request: id, prompt: send.item.text, attachments: attachments).json])
+                    args: [
+                        "action": Action.send(threadId: key.thread, request: id, prompt: send.item.text, attachments: attachments)
+                            .json(delivery: send.delivery)
+                    ])
                 pending[key]?.removeAll { $0.id == id }
                 if pending[key]?.isEmpty == true { pending[key] = nil }
                 saveOutbox()
             } catch {
-                change(key, id) { $0.error = error.localizedDescription }
+                if !afterTurnRefused(key, id: id, by: error) { change(key, id) { $0.error = error.localizedDescription } }
             }
             delivering[key] = nil
             await drain(key).value
@@ -1430,7 +1745,8 @@ public final class ThreadStore {
         let attachments = send.item.attachments ?? []
         let action = send.sentAsQueue
             ? Action.legacyQueuedSend(threadId: key.thread, request: send.id, prompt: send.item.text, attachments: attachments)
-            : Action.send(threadId: key.thread, request: send.id, prompt: send.item.text, attachments: attachments).json
+            : Action.send(threadId: key.thread, request: send.id, prompt: send.item.text, attachments: attachments)
+                .json(delivery: send.delivery)
         let args: JSONValue = [
             "command": ["id": .string(command.id), "at": .number((command.at.timeIntervalSince1970 * 1000).rounded())],
             "action": action,
@@ -1461,7 +1777,7 @@ public final class ThreadStore {
                 delivering[key] = nil
                 if refusedIn.updateValue(generation ?? 0, forKey: send.id) == generation {
                     refusedIn[send.id] = nil
-                    change(key, send.id) { $0.error = message }
+                    if !refusedAfterTurn(key, id: send.id, message: message) { change(key, send.id) { $0.error = message } }
                 }
                 await drain(key).value
             } catch RelayError.hostError {
@@ -1550,11 +1866,13 @@ public final class ThreadStore {
         cachedBytes[key] = nil
         showCachedTurns(key)
         drain(key)
-        guard loads[key] == nil, let host = host(key.host), host.online, syncs[key.host]?.ready == true,
+        guard loads[key] == nil, let host = host(key.host), readsTranscripts(key.host),
             host.thread(key.thread) != nil
         else { return }
         var current = transcripts[key] ?? TranscriptState()
         if current.loaded, current.generation == host.syncGeneration, current.error == nil { return }
+        // What the computer itself gave stays while it is away: another's copy of it holds no more.
+        if current.loaded, !host.online { return }
         if !current.loaded {
             let metadata = host.snapshot?.items.filter { $0.threadId == key.thread && $0.isMetadata } ?? []
             current.items = TranscriptReducer.merge(current.items, metadata)
@@ -1718,10 +2036,17 @@ public final class ThreadStore {
     public func loadEarlier(_ key: ThreadKey) {
         let current = transcripts[key] ?? TranscriptState()
         guard loads[key] == nil, current.loaded, let before = current.before,
-            let host = host(key.host), host.online, syncs[key.host]?.ready == true
+            let host = host(key.host), readsTranscripts(key.host)
         else { return }
         guard current.generation == host.syncGeneration else {
-            ensureTranscript(key)
+            // What the computer itself gave stays while it is away, so nothing
+            // reads it again at the copy's generation. The copy keeps the
+            // computer's own numbering, so the page before it comes from there.
+            if host.online {
+                ensureTranscript(key)
+            } else {
+                load(key, state: current, before: before, generation: host.syncGeneration)
+            }
             return
         }
         load(key, state: current, before: before, generation: current.generation)
@@ -1770,7 +2095,9 @@ public final class ThreadStore {
                     }
                     if deferredReloads.remove(key) != nil, let current = transcripts[key], current.loaded {
                         reloadTranscript(key)
-                    } else if activeTranscripts.contains(key), let host = host(key.host), host.online, host.syncGeneration != generation {
+                    } else if activeTranscripts.contains(key), let host = host(key.host), readsTranscripts(key.host),
+                        host.syncGeneration != generation
+                    {
                         ensureTranscript(key)
                     }
                     cacheReleasedTranscript(key)
@@ -1819,6 +2146,7 @@ public final class ThreadStore {
                 next.loaded = true
                 next.loading = false
                 next.generation = generation
+                next.hubCopy = load.stale || (before != nil && next.hubCopy)
                 transcripts[key] = next
                 cachedItems[key] = nil
                 prunePending(key)
@@ -1827,8 +2155,12 @@ public final class ThreadStore {
                 next.loading = false
                 if error as? StoreError == .visibleHistoryLimit {
                     self.error = "Could not refresh visible history for \(key.thread) on \(key.host): \(error.localizedDescription)"
-                } else {
+                } else if host(key.host)?.online == true {
                     next.error = "Could not load messages: \(error.localizedDescription)"
+                } else {
+                    // The computer is away and the one that lists it holds no copy of this thread: it stays as it was.
+                    TurnCache.log.debug(
+                        "no copy of \(key.thread, privacy: .public) of away host \(key.host, privacy: .public): \(String(describing: error), privacy: .public)")
                 }
                 transcripts[key] = next
             }
@@ -1840,6 +2172,7 @@ public final class ThreadStore {
         let page = try result.decode(TranscriptPage.self)
         guard page.threadId == key.thread else { throw StoreError.wrongThread(page.threadId, key.thread) }
         if let before, let next = page.before, next >= before { throw StoreError.invalidTranscriptCursor(next, before) }
+        if page.stale != nil { load.stale = true }
         load.stagedItems = TranscriptReducer.merge(page.items + (page.related ?? []), load.stagedItems)
         load.stagedBytes = load.stagedItems.reduce(0) { $0 + Self.cacheCost($1) }
         return page.before

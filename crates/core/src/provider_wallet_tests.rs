@@ -309,6 +309,7 @@ async fn start_wallet_stand(preset_id: &str) -> WalletStand {
         billing: None,
         team: None,
         chat_cache_key: false,
+        open_router: false,
         model_efforts: BTreeMap::new(),
         progress_keepalive_owners: vec!["hosted".into()],
         preserve_tool_choice_on_compaction_owners: vec!["hosted".into()],

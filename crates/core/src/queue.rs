@@ -15,6 +15,7 @@ use crate::{
 pub enum Delivery {
     #[default]
     Queue,
+    QueueAfterTurn,
     Steer,
     Now,
 }
@@ -207,6 +208,9 @@ pub(crate) fn submit_as(
     epochs: crate::agent::Epochs,
 ) -> Result<(String, tokio::task::JoinHandle<Result<()>>)> {
     let state = &core.state;
+    if delivery == Delivery::QueueAfterTurn {
+        delivery = Delivery::Queue;
+    }
     let from_user = matches!(
         origin,
         RequestOrigin::Send { from: None, .. } | RequestOrigin::PageReply { .. }
@@ -386,7 +390,7 @@ pub(crate) fn submit_as(
             delivery = Delivery::Steer;
         }
         let pick = match delivery {
-            Delivery::Queue => Pick::Next,
+            Delivery::Queue | Delivery::QueueAfterTurn => Pick::Next,
             Delivery::Steer if from_user => Pick::Steer,
             Delivery::Steer | Delivery::Now if automatic => Pick::Automatic(message.id.clone()),
             Delivery::Steer | Delivery::Now => Pick::Request(message.id.clone()),

@@ -30,15 +30,17 @@ struct SampleComputerTests {
         let store = try await store()
         defer { store.stop() }
         let snapshot = try #require(store.host(host)?.snapshot)
-        #expect(snapshot.threads.count == 6)
+        let live = snapshot.threads.filter { $0.placement != .retired }
+        #expect(live.count == 7)
+        #expect(snapshot.threads.count > live.count, "the sample has a Retired archive to show")
         #expect(Set(QuestionInbox.rows(hosts: store.hosts).map(\.item.kind)) == [.question, .approval])
-        for thread in snapshot.threads {
+        for thread in live {
             store.ensureTranscript(key(thread.id))
             #expect(await eventually { !store.transcript(key(thread.id)).items.isEmpty })
         }
         #expect(try await store.dashboard(host: host).prs.count == 3)
         #expect(try await store.models(host: host).models.count == 2)
-        for (list, one, field, count) in [("plans", "plan", "plans", 4), ("read_brief", "read_brief", "briefs", 2)] {
+        for (list, one, field, count) in [("plans", "plan", "plans", 4), ("read_brief", "read_brief", "briefs", 3)] {
             let documents = try #require(try await store.call(host: host, list)[field]?.arrayValue)
             #expect(documents.count == count)
             for document in documents {
@@ -46,6 +48,22 @@ struct SampleComputerTests {
                 #expect(whole["text"]?.stringValue?.isEmpty == false)
             }
         }
+    }
+
+    /// The thread's menu works in the sample: it renames a thread and moves it to the backlog.
+    @Test func aThreadIsRenamedAndMoved() async throws {
+        let store = try await store()
+        defer { store.stop() }
+        let notes = key(SampleContent.notes)
+        #expect(store.host(host)?.snapshot?.capabilities?.titleEdits == true)
+        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.notes, title: "  Notes for Friday  ")))
+        #expect(await eventually { store.host(host)?.thread(SampleContent.notes)?.title == "Notes for Friday" })
+        #expect(await store.act(host: host, .setTitle(threadId: SampleContent.notes, title: " ")) == false, "a thread keeps a title")
+
+        let move = try #require(store.placementEdits[notes]?.first { $0.to == .backlog })
+        try await store.applyPlacement(move)
+        #expect(await eventually { store.host(host)?.thread(SampleContent.notes)?.placement == .backlog })
+        #expect(store.placementEdits[notes]?.map(\.to).contains(.active) == true, "it can be moved back")
     }
 
     @Test func aSendIsShownAndAnswered() async throws {

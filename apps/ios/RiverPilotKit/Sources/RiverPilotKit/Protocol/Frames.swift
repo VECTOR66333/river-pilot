@@ -7,18 +7,37 @@ public struct HostInfo: Codable, Hashable, Sendable, Identifiable {
     public var name: String
     public var protocolVersion: Int
     public var version: String
+    /// Whether the computer answers now. A computer lists the ones it links
+    /// to even while they are away (`false`), and then serves its own copy of
+    /// them. An older computer does not say, and lists only those that answer.
+    public var online: Bool?
+    /// Whether the listing computer holds everything the listed one has. An
+    /// older computer does not say.
+    public var synced: Bool?
+    /// Whether the listed computer can offer the phone a pairing of its own.
+    public var directPair: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version
+        case id, name, version, online, synced, directPair
         case protocolVersion = "protocol"
     }
 
-    public init(id: String, name: String, protocolVersion: Int = 1, version: String) {
+    public init(
+        id: String, name: String, protocolVersion: Int = 1, version: String, online: Bool? = nil, synced: Bool? = nil,
+        directPair: Bool? = nil
+    ) {
         self.id = id
         self.name = name
         self.protocolVersion = protocolVersion
         self.version = version
+        self.online = online
+        self.synced = synced
+        self.directPair = directPair
     }
+
+    /// The computer is listed but does not answer: what its lister serves is
+    /// its own copy.
+    public var isAway: Bool { online == false }
 }
 
 /// River Pilot to phone, after the handshake (`DirectHandshake`).

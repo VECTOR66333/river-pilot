@@ -2,14 +2,16 @@ import RiverPilotKit
 import SwiftUI
 
 /// The desktop's thread list: the same warps, marks and order, each
-/// warp a card in its colour. A busy row also says what the thread is
-/// doing, since a phone has no hover to ask.
+/// warp a card in its colour and each thread one line. What the user acts on
+/// most, the Chief of Staff, stays above the scroll.
 struct ThreadListView: View {
     let model: AppModel
-    @AppStorage("threadFocus") private var focus = ThreadFocus.all
+    /// Every thread shows: what waits on the user is marked in its row.
+    private let focus = ThreadFocus.all
     @State private var placement: Placement = .active
     @State private var unfolded: Set<String> = []
-    @State private var scrolled = false
+    /// The warps whose threads are put away, one section ID a line.
+    @AppStorage("collapsedWarps") private var collapsedWarps = ""
     /// The host and placement whose warps the arrange sheet shows.
     @State private var arranging: WarpArrangement?
     @State private var scopePicker: (isStop: Bool, hosts: [HostState])?
@@ -17,6 +19,28 @@ struct ThreadListView: View {
     @State private var confirming: PlacementEdit?
     @State private var reviewingMoves = false
     @State private var moveErrors: [ThreadKey: String] = [:]
+    /// The archive at the list's foot is closed until asked for, and shows a page at a time.
+    @State private var retiredLimit = RetiredArchive.page
+    /// Retired threads on their way back to Active.
+    @State private var restoring: Set<ThreadKey> = []
+    @State private var highlight = ReturnHighlight()
+    @State private var peeking: PeekTarget?
+    /// How wide a row is drawn when its menu lifts it: the list's width inside its margins.
+    @State private var liftedWidth: CGFloat = 340
+    /// The row whose menu is open. Only then is the card drawn under it by the row above: left
+    /// there, that slice would cover the row once the system puts its cell back on top.
+    @State private var liftedRow: ThreadKey?
+    /// A pull to refresh is under way.
+    @State private var pulling = false
+    /// The warp whose name's menu is open: its first row draws the card under the name meanwhile.
+    @State private var liftedWarp: String?
+    /// How far inside its warp's card a row is lit for its menu.
+    private static let liftInset: CGFloat = 5
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var renaming: RenameTarget?
+    @State private var renameText = ""
+    /// Why the last rename did not happen, said in its dialog when it opens again.
+    @State private var renameFailure: String?
 
     private var entries: [HostState] { model.knownComputerEntries }
     private var host: HostState? { model.isUnifiedSidebar ? nil : entries.first { $0.id == model.orderingHost } }
@@ -41,8 +65,11 @@ struct ThreadListView: View {
 
     var body: some View {
         let moves = model.store.placementUndo.visible
+        let shown = contents
         VStack(spacing: 0) {
-            threadList
+            header(shown)
+            threadList(shown)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { liftedWidth = max(240, $0 - 2 * Theme.Metrics.list) }
                 .frame(minHeight: 52) // Keep the root controls clear even with a long batch.
                 .contentMargins(.bottom, moves.isEmpty ? Theme.Metrics.dockClearance : 8, for: .scrollContent)
             if !moves.isEmpty {
@@ -53,13 +80,21 @@ struct ThreadListView: View {
                     .layoutPriority(1)
             }
         }
+        .background { ReturnHighlightWatcher(model: model, highlight: highlight) }
         .onChange(of: moves.count) { if moves.count < 2 { reviewingMoves = false } }
-        .rootChrome(model: model, title: placement == .backlog ? "Backlog" : "Threads", scrolled: scrolled,
-                    fadeHeight: moves.isEmpty ? 130 : 0) {
+        .rootChrome(model: model, title: placement == .backlog ? "Backlog" : placement == .retired ? "Retired" : "Threads", scrolled: false,
+                    fadeHeight: moves.isEmpty ? 130 : 0, margin: Theme.Metrics.list) {
+            if placement == .active, let chief = model.chief,
+               let thread = Fleet.ownedThreads(hosts: model.store.hosts).first(where: { $0.key == chief }) {
+                ChiefButton(unread: thread.thread.unread) {
+                    Haptics.rowTap()
+                    model.push(.thread(chief))
+                }
+            }
             Menu {
                 sidebarOptions
             } label: {
-                BarButtonLabel(systemImage: "line.3.horizontal.decrease")
+                BarButtonLabel(systemImage: "ellipsis")
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Sidebar options")
@@ -67,58 +102,171 @@ struct ThreadListView: View {
         }
     }
 
-    private var threadList: some View {
+    /// What the list draws, grouped once a render for the header and the rows.
+    private struct Contents {
+        var sections: [WarpSection] = []
+        var families: [[ThreadFamily]] = []
+        var empty = ThreadListEmptyState.empty
+        /// How many retired threads the shown computers keep, and the ones loaded once the archive is open.
+        var retiredCount = 0
+        var retired: RetiredArchive?
+    }
+
+    private var contents: Contents {
         let store = model.store
-        let chief = placement == .active ? model.chief : nil
         let pairedNames = Dictionary(model.pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
-        let directHostIds = model.directHostIds
         // The Chief of Staff is pinned above the list and keeps its row in it, as on the desktop.
-        let sections = ThreadGrouping.byWarp(
+        let all = ThreadGrouping.byWarp(
             hosts: store.hosts, orderingHost: model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost,
-            placement: placement, preferredOrderingHost: model.unifiedOrderingHost, pairedHostNames: pairedNames)
-        let edits = store.placementEdits
-        let families = sections.map { SidebarFocus.families($0.rows) }
-        let rows = sections.flatMap(\.rows)
-        let showHost = Set(rows.map(\.hostId)).count > 1
-        let count = FleetCount(rows.map { row in
-            FleetThread(hostId: row.hostId, hostName: row.hostName, thread: row.thread, alerts: row.attention == .waiting ? 1 : 0)
-        })
-        let parts = BarPart.threads(count)
-        let needs = rows.filter { Urgency($0) <= .failed }.count
-        let empty = ThreadListEmptyState.resolve(
+            placement: placement == .active ? nil : placement, preferredOrderingHost: model.unifiedOrderingHost, pairedHostNames: pairedNames)
+        var shown = Contents()
+        // The retired archive lists by when each thread was last active, not by warp.
+        shown.sections = placement == .retired ? [] : all.filter { $0.placement == placement }
+        shown.families = shown.sections.map { SidebarFocus.families($0.rows) }
+        // Only the archive's own view counts and sorts its threads.
+        if placement == .retired {
+            let scope = model.isUnifiedSidebar ? ThreadGrouping.allHosts : model.orderingHost
+            shown.retiredCount = ThreadGrouping.retiredCount(hosts: store.hosts, orderingHost: scope)
+            if shown.retiredCount > 0 {
+                shown.retired = ThreadGrouping.retired(
+                    hosts: store.hosts, orderingHost: scope, limit: retiredLimit, pairedHostNames: pairedNames)
+            }
+        }
+        shown.empty = ThreadListEmptyState.resolve(
             hosts: shownHosts, store: store, pairingStatuses: model.pairingStatuses,
             fallbackHostId: fallbackHostId, hasPairings: !model.pairings.isEmpty)
-        let showSyncBanner = SyncBanner.shouldShow(hasRows: !sections.isEmpty, emptyState: empty)
-        let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
-        return List {
-            Group {
-                RootHeader(
-                    label: placement == .backlog ? "Backlog" : "Threads",
-                    headline: rows.count == 1 ? "1 thread" : "\(rows.count) threads",
-                    bar: parts, key: parts)
-                if showSyncBanner {
-                    SyncBanner(store: store, hosts: shownHosts, pairingStatuses: model.pairingStatuses)
+        return shown
+    }
+
+    private func header(_ shown: Contents) -> some View {
+        let syncing = SyncBanner.shouldShow(hasRows: !shown.sections.isEmpty, emptyState: shown.empty)
+        // With nothing pinned the list starts under the bar, with no rule above it;
+        // the sync line draws nothing while every computer is up to date.
+        let empty = placement == .active && model.stopAllNotice == nil
+        return VStack(spacing: 6) {
+            if placement != .active {
+                HStack {
+                    Text(placement == .retired ? "Retired" : "Backlog").font(Theme.Typeface.warpName).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("Show active") {
+                        Haptics.control()
+                        placement = .active
+                    }
+                        .font(Theme.Typeface.warpName)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("show-active")
                 }
-                if let notice = model.stopAllNotice {
-                    HStack(spacing: 8) {
-                        Text(notice).font(.caption).foregroundStyle(Theme.Palette.muted).frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Dismiss", systemImage: "xmark") { model.clearStopAllNotice() }.labelStyle(.iconOnly).font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.subtle).buttonStyle(.plain)
-                    }.padding(.vertical, 4).accessibilityIdentifier("stop-resume-notice")
-                }
-                if let chief, let thread = Fleet.ownedThreads(hosts: store.hosts).first(where: { $0.key == chief }) {
-                    ChiefCard(chief: thread, waiting: NeedsYou.count(model: model)) { model.push(.thread(chief)) }
-                        .padding(.horizontal, -4)
-                        .padding(.bottom, 14)
-                }
-                // The card and the switch span the list's width, past the header's text inset.
-                if placement == .active {
-                    FocusSwitch(focus: $focus, needsYou: needs)
-                        .padding(.horizontal, -4)
-                }
+                .frame(minHeight: 32)
+                .padding(.horizontal, 6)
             }
-            .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
+            // With threads to show, the sync line is the list's first row and scrolls away with it.
+            if syncing, shown.sections.isEmpty {
+                syncLine
+            }
+            if let notice = model.stopAllNotice {
+                HStack(spacing: 8) {
+                    Text(notice).font(.caption).foregroundStyle(Theme.Palette.muted).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss", systemImage: "xmark") { model.clearStopAllNotice() }.labelStyle(.iconOnly).font(.caption2.weight(.semibold)).foregroundStyle(Theme.Palette.subtle).buttonStyle(.plain)
+                }
+                .padding(.horizontal, 6).padding(.vertical, 4)
+                .accessibilityIdentifier("stop-resume-notice")
+            }
+        }
+        .padding(.horizontal, Theme.Metrics.list)
+        .padding(.bottom, empty ? 0 : 6)
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .bottom) { if !empty { Rectangle().fill(Theme.Palette.border).frame(height: 0.5) } }
+    }
+
+    private func isCollapsed(_ section: WarpSection) -> Bool {
+        section.warpId != nil && focus == .all && collapsedWarps.split(separator: "\n").contains { $0 == section.id }
+    }
+
+    private func toggleCollapsed(_ id: String) {
+        var ids = collapsedWarps.split(separator: "\n").map(String.init)
+        Haptics.fold(collapsing: !ids.contains(id))
+        if let index = ids.firstIndex(of: id) { ids.remove(at: index) } else { ids.append(id) }
+        withAnimation(.snappy(duration: 0.2)) { collapsedWarps = ids.joined(separator: "\n") }
+    }
+
+    private var syncLine: SyncBanner {
+        let store = model.store
+        var line = SyncBanner(store: store, hosts: shownHosts, pairingStatuses: model.pairingStatuses) { offline in
+            let only = offline.count == 1 ? offline[0].id : nil
+            model.reconnect(hostId: only)
+            store.resync(host: only)
+        }
+        line.saysBusy = false
+        return line
+    }
+
+    private func threadList(_ shown: Contents) -> some View {
+        let store = model.store
+        let pairedNames = Dictionary(model.pairings.map { ($0.hostId, $0.hostName) }, uniquingKeysWith: { first, _ in first })
+        let directHostIds = model.directHostIds
+        let sections = shown.sections
+        let edits = store.placementEdits
+        // The computers the rows run on, in order: one alone goes unsaid, and a third and later ones have colours.
+        var hostOrder: [String] = []
+        for row in sections.lazy.flatMap(\.rows) where !hostOrder.contains(row.hostId) { hostOrder.append(row.hostId) }
+        for row in (shown.retired?.groups ?? []).lazy.flatMap(\.rows) where !hostOrder.contains(row.hostId) { hostOrder.append(row.hostId) }
+        let syncingHosts = Set(hostOrder.filter { store.isSyncing(host: $0) })
+        let hostTints = Dictionary(uniqueKeysWithValues: hostOrder.dropFirst(2).map { ($0, HostGlyph.tint($0)) })
+        let pullRequests = Dictionary(
+            model.dashboard.pullRequests(store: store).map { ($0.threadKey, $0.pr) },
+            uniquingKeysWith: { ($0.lastCheckedAt ?? "") >= ($1.lastCheckedAt ?? "") ? $0 : $1 })
+        let settled = Date().addingTimeInterval(-SidebarFocus.foldIdle)
+        func row(_ row: ThreadRow, depth: Int, warp: WarpSection? = nil, retired: Bool = false) -> some View {
+            let restore: (() -> Void)? = retired && canRestore(row) ? { self.restore(row) } : nil
+            func button(lifted: Bool) -> ThreadRowButton {
+                ThreadRowButton(
+                    model: model, row: row, depth: depth, showHost: hostOrder.count > 1, moveError: moveErrors[row.key],
+                    pullRequest: retired ? nil : pullRequests[row.key], hostTint: hostTints[row.hostId], backlogWarp: warp,
+                    isChief: row.key == model.chief, syncing: syncingHosts.contains(row.hostId), retired: retired,
+                    busyNote: restoring.contains(row.key) ? "Moving…" : nil, highlight: lifted ? nil : highlight
+                )
+            }
+            return button(lifted: false)
+            .contextMenu {
+                ThreadRowMenu(
+                    model: model, row: row, edits: retired ? [] : edits[row.key] ?? [], retired: retired,
+                    peek: { peeking = PeekTarget(key: row.key) },
+                    rename: { thread in startRenaming(.thread(row.key, title: thread.title)) },
+                    place: { edit in
+                        if edit.confirmation == nil { submit(edit) } else { confirming = edit }
+                    },
+                    restore: restore)
+            } preview: {
+                // The row lit where it lies, a little inside its warp, its title and marks in their
+                // places. The system hides the cell it lifts; the row above draws the card under it
+                // meanwhile (`WarpSlice.below`), so the warp stays whole around the lit row.
+                button(lifted: true)
+                    .frame(width: liftedWidth)
+                    .padding(.horizontal, -Self.liftInset)
+                    .background(Theme.Palette.card)
+                    .clipped()
+                    .environment(\.colorScheme, colorScheme)
+                    .onAppear { liftedRow = row.key }
+                    .onDisappear { if liftedRow == row.key { liftedRow = nil } }
+            }
+            .accessibilityActions {
+                if let restore { Button("Move to Active", action: restore) }
+                placementButtons(row, edits: retired ? [] : edits[row.key] ?? [])
+            }
+        }
+        return List {
+            if !sections.isEmpty, !pulling, SyncBanner.shouldShow(hasRows: true, emptyState: shown.empty) {
+                // As much page above the line as the first card leaves under it.
+                syncLine
+                    .listRowInsets(EdgeInsets(top: WarpSlice.gap, leading: Theme.Metrics.list, bottom: 0, trailing: Theme.Metrics.list))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+            if !store.queuedThreads.isEmpty {
+                QueuedThreadsList(model: model)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
             ForEach(recoverableDrafts, id: \.self) { key in
                 if let editor = store.composers[key], let owner = store.host(key.host) {
                     DisclosureGroup("Unsent draft · \(owner.name)") {
@@ -129,85 +277,153 @@ struct ThreadListView: View {
                             Button("Copy draft", systemImage: "doc.on.doc") { UIPasteboard.general.string = editor.recoveryText }
                         }
                     }
+                    .listRowBackground(Color.clear)
                 }
             }
-            if sections.isEmpty {
-                emptyState(empty)
+            if placement == .retired, shown.retiredCount == 0 {
+                ContentUnavailableView("No retired threads", systemImage: "archivebox", description: Text("Threads you retire appear here."))
+                    .accessibilityIdentifier("retired-empty")
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            } else if sections.isEmpty, placement != .retired {
+                emptyState(shown.empty)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                let families = shown.families[index]
+                let collapsed = isCollapsed(section)
                 let arranged = SidebarFocus.arrange(
-                    families[index], focus: placement == .active ? focus : .all, unfolded: unfolded.contains(section.id), settledBefore: settled,
+                    families, focus: placement == .active ? focus : .all, unfolded: unfolded.contains(section.id), settledBefore: settled,
                     foldsIdle: placement == .active && model.foldIdleThreads)
                 if focus == .all || !arranged.shown.isEmpty {
                     let refolds = model.foldIdleThreads && unfolded.contains(section.id) && arranged.quiet > SidebarFocus.foldAfter
+                    let named = section.warpId != nil
+                    let folds = !collapsed && (arranged.folded || refolds)
+                    let members = collapsed ? [] : arranged.shown.flatMap(\.members)
                     Section {
                         // Threads in no warp are one plain card, as on the desktop; only a warp has a header.
-                        if section.warpId != nil {
+                        if named {
                             // Only a Mac that lets the phone reorder and rename warps offers the arrange sheet.
                             let arrange: (() -> Void)? = store.host(section.hostId)?.snapshot?.capabilities?.warpEdits == true
-                                ? { arranging = WarpArrangement(hostId: section.hostId, placement: section.placement, sections: ThreadGrouping.byWarp(hosts: store.hosts, orderingHost: section.hostId, placement: section.placement)) }
+                                ? { arranging = WarpArrangement(store: store, hostId: section.hostId, placement: section.placement) }
                                 : nil
-                            ProjectHeader(section: section, families: families[index], fold: refolds, arrange: arrange) {
-                                unfolded.remove(section.id)
+                            // Only a computer that can start a thread now offers the button.
+                            let warp = store.host(section.hostId).flatMap { owner in
+                                owner.startsThreads ? owner.warps.first { $0.id == section.warpId } : nil
                             }
-                            .listRowBackground(Theme.Palette.tint(section.color))
-                        }
-                        ForEach(arranged.shown) { family in
-                            ForEach(family.members, id: \.row.id) { member in
-                                ThreadRowButton(model: model, row: member.row, depth: member.depth, showHost: showHost,
-                                                moveError: moveErrors[member.row.key])
-                                    .contextMenu { placementButtons(member.row, edits: edits[member.row.key] ?? []) }
-                                    .accessibilityActions { placementButtons(member.row, edits: edits[member.row.key] ?? []) }
-                                    .listRowBackground(Theme.Palette.tint(section.color))
+                            // The same computers rename a warp from its own menu.
+                            let rename: (() -> Void)? = arrange == nil ? nil : section.warpId.map { id in
+                                { startRenaming(.warp(host: section.hostId, id: id, name: section.title)) }
                             }
+                            WarpHeader(
+                                section: section, families: families, collapsed: collapsed, arrange: arrange, rename: rename,
+                                start: warp.map { warp in { model.compose(in: warp, on: section.hostId) } },
+                                lift: WarpHeader.Lift(width: liftedWidth, scheme: colorScheme, whole: members.isEmpty && !folds) { open in
+                                    if open { liftedWarp = section.id } else if liftedWarp == section.id { liftedWarp = nil }
+                                }
+                            ) {
+                                if focus == .all { toggleCollapsed(section.id) }
+                            }
+                            .warpSlice(
+                                section.color, top: true, bottom: members.isEmpty && !folds,
+                                below: members.first?.row.key == liftedRow && liftedRow != nil ? members.count == 1 && !folds : nil)
                         }
-                        if arranged.folded {
+                        ForEach(Array(members.enumerated()), id: \.element.row.id) { at, member in
+                            row(member.row, depth: member.depth)
+                                .warpSlice(
+                                    section.color, top: !named && at == 0, bottom: at == members.count - 1 && !folds,
+                                    below: at < members.count - 1 && members[at + 1].row.key == liftedRow ? at + 1 == members.count - 1 && !folds : nil,
+                                    above: named && at == 0 && liftedWarp == section.id)
+                        }
+                        if folds {
                             Button {
-                                unfolded.insert(section.id)
+                                Haptics.fold(collapsing: !arranged.folded)
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    if arranged.folded { unfolded.insert(section.id) } else { unfolded.remove(section.id) }
+                                }
                             } label: {
                                 HStack(spacing: 5) {
-                                    Text(arranged.quiet == 1 ? "1 quiet thread" : "\(arranged.quiet) quiet threads")
-                                    Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+                                    Text(!arranged.folded ? "Show fewer" : arranged.quiet == 1 ? "1 quiet thread" : "\(arranged.quiet) quiet threads")
+                                    Image(systemName: arranged.folded ? "chevron.down" : "chevron.up").font(.caption2.weight(.semibold))
                                 }
-                                .font(.subheadline)
+                                .font(.footnote)
                                 .foregroundStyle(Theme.Palette.muted)
-                                .padding(.leading, 26)
+                                .padding(.leading, ThreadRowButton.titleInset)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .listRowBackground(Theme.Palette.tint(section.color))
                             .accessibilityIdentifier("fold-\(section.id)")
-                        } else if refolds, section.warpId == nil {
+                            .warpSlice(section.color, top: !named && members.isEmpty, bottom: true)
+                        }
+                    }
+                }
+            }
+            if placement == .retired, let archive = shown.retired {
+                Section {
+                    do {
+                        let last = archive.hasMore ? nil : archive.groups.last?.rows.last?.id
+                        ForEach(archive.groups) { group in
+                            Text(group.heading)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.Palette.subtle)
+                                .padding(.leading, ThreadRowButton.titleInset)
+                                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                                .accessibilityAddTraits(.isHeader)
+                                .warpSlice(nil, top: group.id == archive.groups.first?.id, bottom: false)
+                            ForEach(group.rows) { retired in
+                                row(retired, depth: 0, retired: true)
+                                    .warpSlice(nil, top: false, bottom: retired.id == last)
+                            }
+                        }
+                        if archive.hasMore {
                             Button {
-                                unfolded.remove(section.id)
+                                Haptics.control()
+                                retiredLimit += RetiredArchive.page
                             } label: {
-                                HStack(spacing: 5) {
-                                    Text("Show fewer")
-                                    Image(systemName: "chevron.up").font(.caption2.weight(.semibold))
-                                }
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.Palette.muted)
-                                .padding(.leading, 26)
+                                Text("Load more retired…")
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.Palette.muted)
+                                    .padding(.leading, ThreadRowButton.titleInset)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .listRowBackground(Theme.Palette.tint(section.color))
-                            .accessibilityIdentifier("fold-\(section.id)")
+                            .accessibilityIdentifier("retired-more")
+                            .warpSlice(nil, top: false, bottom: true)
                         }
                     }
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(14)
+        .listStyle(.plain)
+        .listSectionSpacing(0)
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 0, for: .scrollContent)
-        .environment(\.defaultMinListRowHeight, 40)
-        .onScrolledPastHeader($scrolled)
+        .environment(\.defaultMinListRowHeight, 1)
         .sensoryFeedback(.selection, trigger: arranging?.id)
         .sheet(item: $arranging) { arrangement in
             ArrangeWarpsSheet(model: model, arrangement: arrangement)
                 .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $peeking) { target in
+            // In a split layout the thread beside the list can be peeked: its transcript stays the detail pane's.
+            ThreadPeekView(store: model.store, key: target.key, keepsTranscript: target.key == model.threadOnScreen) {
+                model.push(.thread(target.key))
+            }
+                .presentationDetents([.medium, .large])
+        }
+        .alert(
+            renaming?.isWarp == true ? "Rename warp" : "Rename thread",
+            isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming
+        ) { target in
+            TextField(target.isWarp ? "Warp name" : "Title", text: $renameText)
+                .accessibilityIdentifier("rename-field")
+            Button("Cancel", role: .cancel) { renameFailure = nil }.accessibilityIdentifier("rename-cancel")
+            Button("Save") { rename(target) }.accessibilityIdentifier("rename-save")
+        } message: { _ in
+            if let renameFailure { Text(renameFailure) }
         }
         .confirmationDialog(
             scopePicker?.isStop == true ? "Choose which computer to stop" : "Choose which computer to resume",
@@ -242,7 +458,16 @@ struct ThreadListView: View {
         .onChange(of: placement) { moveErrors.removeAll() }
         .refreshable {
             moveErrors.removeAll()
+            // The pull's own spinner stands for the sync it starts: it stays until the computers
+            // are read, and the sync line stays out meanwhile, so the list moves once, not twice.
+            pulling = true
+            defer { pulling = false }
             store.resync(host: model.isUnifiedSidebar ? nil : host?.id)
+            try? await Task.sleep(for: .milliseconds(300))
+            let until = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < until, shownHosts.contains(where: { store.isSyncing(host: $0.id) }) {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
         }
     }
 
@@ -262,12 +487,64 @@ struct ThreadListView: View {
         moveErrors[edit.key] = nil
         Task {
             do { try await model.store.applyPlacement(edit) }
-            catch is PlacementRefused { moveErrors[edit.key] = "The computer declined the move." }
-            catch is PlacementChanged { moveErrors[edit.key] = "The thread or connection changed. Check the list and try again." }
-            catch RelayError.hostError(_, _, let reason) { moveErrors[edit.key] = reason }
-            catch RelayError.notConnected { moveErrors[edit.key] = "Not sent. Reconnect and try again." }
-            catch { moveErrors[edit.key] = "Couldn’t confirm the move. Refresh the list before trying again." }
+            catch { moveErrors[edit.key] = PlacementEdit.failure(error) }
         }
+    }
+
+    /// A retired thread comes back only on a computer that takes moves, is
+    /// online, and whose list the phone holds as it is now: what the other
+    /// moves ask too.
+    private func canRestore(_ row: ThreadRow) -> Bool {
+        let store = model.store
+        return row.hostOnline && !restoring.contains(row.key) && store.hasCurrentSnapshot(row.hostId)
+            && store.host(row.hostId)?.snapshot?.capabilities?.placementEdits == true
+    }
+
+    private func restore(_ row: ThreadRow) {
+        let key = row.key
+        let store = model.store
+        moveErrors[key] = nil
+        restoring.insert(key)
+        Task {
+            do { try await store.performAction(host: key.host, .setPlacement(threadId: key.thread, placement: .active)) }
+            catch { moveErrors[key] = PlacementEdit.failure(error) }
+            restoring.remove(key)
+            // The reply can beat the change event; do not keep offering the move on a stale row.
+            if store.hasCurrentSnapshot(key.host), store.host(key.host)?.thread(key.thread)?.placement == .retired {
+                store.resync(host: key.host)
+            }
+        }
+    }
+
+    private func startRenaming(_ target: RenameTarget) {
+        renameFailure = nil
+        renameText = target.current
+        renaming = target
+    }
+
+    /// Sends the typed name. One the computer refuses opens the dialog again
+    /// with the name as typed and why, so it can be sent again.
+    private func rename(_ target: RenameTarget) {
+        let next = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        renameFailure = nil
+        guard !next.isEmpty, next != target.current else { return }
+        Task {
+            let sent: Bool
+            switch target {
+            case .thread(let key, _): sent = await model.store.act(host: key.host, .setTitle(threadId: key.thread, title: next))
+            case .warp(let host, let id, _): sent = await model.store.act(host: host, .renameWarp(warp: id, name: next))
+            }
+            guard !sent, renaming == nil else { return }
+            renameFailure = "The computer did not rename it. Check the connection and try again."
+            renameText = next
+            renaming = target
+        }
+    }
+
+    /// The computers whose warps the phone may arrange, among the ones the list shows.
+    private var arrangeableHosts: [HostState] {
+        let shown = Set(shownHosts.map(\.id))
+        return WarpArrangement.computers(model.store).filter { shown.contains($0.id) }
     }
 
     private func applyScope(isStop: Bool, targets: [HostState]) {
@@ -299,6 +576,15 @@ struct ThreadListView: View {
             }
             Divider()
         }
+        // The sheet starts on the computer whose order the list follows, and lets the user pick another.
+        let arrangeable = arrangeableHosts
+        if let first = arrangeable.first(where: { $0.id == (model.isUnifiedSidebar ? model.unifiedOrderingHost : model.orderingHost) }) ?? arrangeable.first {
+            Button("Arrange warps…", systemImage: "arrow.up.arrow.down") {
+                arranging = WarpArrangement(store: model.store, hostId: first.id, placement: placement)
+            }
+            .accessibilityIdentifier("arrange-warps-menu")
+            Divider()
+        }
         let stopScope = ThreadListStopAllScope.resolve(model: model)
         Button("Stop all threads…") { triggerStopOrResume(isStop: true, scope: stopScope) }
             .disabled(stopScope == .disabled || model.stopAllBusy).accessibilityIdentifier("stop-all")
@@ -319,6 +605,7 @@ struct ThreadListView: View {
         Picker("Placement", selection: $placement) {
             Text("Active").tag(Placement.active)
             Text("Backlog").tag(Placement.backlog)
+            Text("Retired").tag(Placement.retired)
         }
         .accessibilityIdentifier("sidebar-placement")
     }
@@ -364,271 +651,277 @@ struct ThreadListView: View {
     }
 }
 
-/// All, or only what waits on the user, with their counts; the Needs you
-/// count in amber. The desktop's switch.
-private struct FocusSwitch: View {
-    @Binding var focus: ThreadFocus
-    let needsYou: Int
+/// One row's slice of a card that spans several list rows: the card's ground,
+/// its outline, and its rounded end at the first and last row. The system's
+/// grouped list has the shape but cannot outline it.
+private struct WarpSlice: View {
+    let color: Int?
+    let top: Bool
+    let bottom: Bool
+    /// A thread's row follows in this card, and whether it ends the card. Its slice is drawn here
+    /// too, under it: a row's menu hides the row's whole cell, and this keeps the card whole there.
+    var below: Bool?
+    /// The card's name is lifted for its menu: its slice is drawn here, over where it was.
+    var above = false
+    /// A thread's row at its least, which is what is drawn under the next one.
+    @ScaledMetric(relativeTo: .callout) private var rowHeight: CGFloat = 41
+
+    /// The page between two cards.
+    static let gap: CGFloat = 12
 
     var body: some View {
-        // Only Needs you carries a count, since the headline already counts every thread.
-        PillSwitch(selection: $focus, name: "focus", segments: [
-            .init(value: .all, title: "All"), .init(value: .needsYou, title: "Needs you", count: needsYou),
-        ])
-    }
-}
-
-/// A capsule of segments, one chosen: what a root page's list shows.
-/// Each is named `name-value` for tests.
-struct PillSwitch<Value: RawRepresentable<String> & Hashable>: View {
-    struct Segment {
-        let value: Value
-        let title: String
-        var count: Int?
-    }
-
-    @Binding var selection: Value
-    let name: String
-    let segments: [Segment]
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(segments, id: \.value) { segment($0) }
-        }
-        .padding(3)
-        .background(Color.primary.opacity(0.07), in: Capsule())
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(name)
-    }
-
-    private func segment(_ item: Segment) -> some View {
-        let selected = selection == item.value
-        return Button {
-            withAnimation(.snappy(duration: 0.2)) { selection = item.value }
-        } label: {
-            HStack(spacing: 6) {
-                Text(item.title).font(.subheadline.weight(selected ? .semibold : .medium))
-                if let count = item.count {
-                    Text("\(count)")
-                        .font(.caption.weight(.bold))
-                        .monospacedDigit()
-                        .padding(.horizontal, 6)
-                        .frame(minWidth: 20, minHeight: 20)
-                        .foregroundStyle(Theme.Palette.muted)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
+        slice(top: top, bottom: bottom)
+            .padding(.top, top ? Self.gap : 0)
+            .background(alignment: .top) {
+                if above {
+                    slice(top: true, bottom: false).frame(height: WarpHeader.height).offset(y: -WarpHeader.height)
                 }
             }
-            .foregroundStyle(selected ? Color.primary : Theme.Palette.muted)
-            .frame(maxWidth: .infinity, minHeight: 34)
             .background {
-                if selected { Capsule().fill(Theme.Palette.card).shadow(color: .black.opacity(0.1), radius: 3, y: 1) }
+                if let below {
+                    GeometryReader { cell in
+                        slice(top: false, bottom: below).frame(height: rowHeight).offset(y: cell.size.height)
+                    }
+                }
             }
-            .contentShape(Capsule())
+    }
+
+    private func slice(top: Bool, bottom: Bool) -> some View {
+        let radius = Theme.Radius.warp
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top ? radius : 0, bottomLeadingRadius: bottom ? radius : 0,
+            bottomTrailingRadius: bottom ? radius : 0, topTrailingRadius: top ? radius : 0, style: .circular
+        )
+        .fill(Theme.Palette.warpFill(color))
+        .overlay { Edge(top: top, bottom: bottom).stroke(Theme.Palette.warpEdge(color), lineWidth: 1) }
+        .padding(.horizontal, Theme.Metrics.list)
+    }
+
+    private nonisolated struct Edge: Shape {
+        let top: Bool
+        let bottom: Bool
+
+        func path(in bounds: CGRect) -> Path {
+            let radius = Theme.Radius.warp
+            let rect = bounds.insetBy(dx: 0.5, dy: 0)
+            let start = rect.minY + (top ? 0.5 : 0), end = rect.maxY - (bottom ? 0.5 : 0)
+            var path = Path()
+            // Down the left side and up the right one, meeting wherever the card ends.
+            path.move(to: CGPoint(x: rect.minX, y: top ? start + radius : start))
+            if bottom {
+                path.addArc(tangent1End: CGPoint(x: rect.minX, y: end), tangent2End: CGPoint(x: rect.maxX, y: end), radius: radius)
+                path.addArc(tangent1End: CGPoint(x: rect.maxX, y: end), tangent2End: CGPoint(x: rect.maxX, y: start), radius: radius)
+            } else {
+                path.addLine(to: CGPoint(x: rect.minX, y: end))
+                path.move(to: CGPoint(x: rect.maxX, y: end))
+            }
+            path.addLine(to: CGPoint(x: rect.maxX, y: top ? start + radius : start))
+            if top {
+                path.addArc(tangent1End: CGPoint(x: rect.maxX, y: start), tangent2End: CGPoint(x: rect.minX, y: start), radius: radius)
+                path.addArc(tangent1End: CGPoint(x: rect.minX, y: start), tangent2End: CGPoint(x: rect.minX, y: end), radius: radius)
+            }
+            return path
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(item.count.map { "\(item.title), \($0)" } ?? item.title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("\(name)-\(item.value.rawValue)")
     }
 }
 
-/// A warp's name with its dot, its counts as marks, and, once unfolded,
-/// a control to fold its quiet threads again.
-private struct ProjectHeader: View {
+private extension View {
+    /// Draws a list row as its slice of the card in its warp's colour.
+    /// `below` is set where a thread's row follows in the same card: whether that row ends the card.
+    /// `above` is set on a card's first row while its name's menu is open.
+    func warpSlice(_ color: Int?, top: Bool, bottom: Bool, below: Bool? = nil, above: Bool = false) -> some View {
+        listRowInsets(EdgeInsets(top: top ? WarpSlice.gap : 0, leading: Theme.Metrics.list, bottom: 0, trailing: Theme.Metrics.list))
+            .listRowBackground(WarpSlice(color: color, top: top, bottom: bottom, below: below, above: above))
+            .listRowSeparator(.hidden)
+    }
+}
+
+/// A warp's name in its colour, how many of its threads work or wait, and a
+/// button that starts a thread in it. A tap puts its threads away or back.
+private struct WarpHeader: View {
     let section: WarpSection
     let families: [ThreadFamily]
-    let fold: Bool
-    /// Opens the sheet that reorders and renames the Mac's warps; a long press calls it.
+    let collapsed: Bool
+    /// Opens the sheet that reorders and renames the Mac's warps.
     let arrange: (() -> Void)?
-    let refold: () -> Void
+    /// Asks for the warp's new name.
+    let rename: (() -> Void)?
+    /// Starts a thread in the warp.
+    let start: (() -> Void)?
+    /// How the name is lifted for its menu; none for the lifted copy itself.
+    var lift: Lift?
+    let toggle: () -> Void
+
+    /// The name's line at its least.
+    static let height: CGFloat = 40
+
+    struct Lift {
+        let width: CGFloat
+        let scheme: ColorScheme
+        /// The name is its whole card: no row follows it.
+        let whole: Bool
+        let changed: (Bool) -> Void
+    }
+
+    private struct Count {
+        let symbol: String
+        let count: Int
+        let color: Color
+        let state: FleetState
+    }
 
     var body: some View {
-        let rows = families.flatMap(\.members).map(\.row)
-        let marks: [(ThreadMark, Int, FleetState)] = [
-            (ThreadMark(status: .waiting, unread: false), rows.filter { $0.attention == .waiting }.count, .needsYou),
-            (
-                ThreadMark(status: .failed, unread: false),
-                rows.filter { $0.attention != .waiting && ($0.thread.status == .failed || $0.thread.status == .disconnected) }.count,
-                .stopped
-            ),
-            (ThreadMark(status: .running, unread: false), rows.filter { $0.attention == .running }.count, .working),
-            (ThreadMark(status: .idle, unread: true), rows.filter { $0.attention == .unread }.count, .finished),
-        ]
+        let color = section.color.map(Theme.Palette.warp) ?? Theme.Palette.muted
+        let counts = counts
         HStack(spacing: 8) {
-            if let color = section.color {
-                Circle().fill(Theme.Palette.warp(color)).frame(width: 9, height: 9)
+            Button(action: toggle) {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(minWidth: 16, minHeight: 40)
+                    .contentShape(Rectangle())
             }
-            Text(section.title).font(.headline).foregroundStyle(.primary).lineLimit(1)
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(section.title) threads")
+            .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
+            .accessibilityIdentifier("collapse-\(section.warpId ?? section.id)")
+            Text(section.title).font(Theme.Typeface.warpName).lineLimit(1).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
-            HStack(spacing: 8) {
-                ForEach(Array(marks.enumerated()), id: \.offset) { _, entry in
-                    if entry.1 > 0 {
-                        HStack(spacing: 2) {
-                            StatusMark(mark: entry.0).scaleEffect(0.8)
-                            Text("\(entry.1)").font(.footnote.weight(.medium)).monospacedDigit().foregroundStyle(Theme.Palette.muted)
-                        }
-                    }
+            HStack(spacing: 6) {
+                ForEach(counts, id: \.symbol) { entry in
+                    Text("\(entry.symbol)\(entry.count)").foregroundStyle(entry.color)
                 }
             }
+            .font(.footnote.monospacedDigit())
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(marks.filter { $0.1 > 0 }.map { $0.2.phrase($0.1) }.joined(separator: ", "))
-            if fold {
-                Button(action: refold) {
-                    Image(systemName: "chevron.up").font(.caption.weight(.semibold)).foregroundStyle(Theme.Palette.subtle)
+            .accessibilityLabel(counts.map { $0.state.phrase($0.count) }.joined(separator: ", "))
+            if let start {
+                Button {
+                    Haptics.control()
+                    start()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Fold quiet threads")
+                .accessibilityLabel("New thread in \(section.title)")
+                .accessibilityIdentifier("new-in-\(section.warpId ?? section.id)")
             }
         }
-        .padding(.top, 4)
+        .foregroundStyle(color)
+        .padding(.leading, 14)
+        // The button's target reaches the card's edge; its glyph lines up with the rows' ends.
+        .padding(.trailing, start == nil ? 14 : 0)
+        .frame(minHeight: 40)
         .contentShape(Rectangle())
-        .onLongPressGesture(minimumDuration: 0.45) { arrange?() }
+        .onTapGesture(perform: toggle)
+        // A long press offers what the warp can do; a computer that takes none of it shows no menu.
+        .contextMenu {
+            if lift != nil, let start {
+                Button("New thread in \(section.title)…", systemImage: "plus.bubble", action: start)
+                    .accessibilityIdentifier("warp-new-\(section.warpId ?? section.id)")
+            }
+            if let rename {
+                Button("Rename warp…", systemImage: "pencil", action: rename)
+                    .accessibilityIdentifier("warp-rename-\(section.warpId ?? section.id)")
+            }
+            if let arrange {
+                Button("Arrange warps…", systemImage: "arrow.up.arrow.down", action: arrange)
+                    .accessibilityIdentifier("warp-arrange-\(section.warpId ?? section.id)")
+            }
+        } preview: {
+            if let lift { lifted(lift) }
+        }
+        .accessibilityAction(named: "Rename warp") { rename?() }
         .accessibilityAction(named: "Arrange warps") { arrange?() }
     }
-}
 
-/// A thread as a row: its mark, its title, what it is doing, and when it
-/// was last used. Swipe for Read or Unread, and Stop while it works.
-struct ThreadRowButton: View {
-    let model: AppModel
-    let row: ThreadRow
-    let depth: Int
-    let showHost: Bool
-    var moveError: String?
-
-    var body: some View {
-        let store = model.store
-        let owner = store.host(row.hostId)
-        let thread = owner?.thread(row.thread.id) ?? row.thread
-        let items = (owner?.snapshot?.items ?? []).filter { $0.threadId == thread.id }
-        let requests = items.filter(\.isPendingRequest)
-        let alerts = owner?.snapshot?.alerts[thread.id] ?? 0
-        let running = (owner?.snapshot?.threads ?? []).filter { $0.parent == thread.id && $0.status.isBusy }.count
-        let activity = ThreadActivity(
-            thread: thread, requests: requests, alerts: alerts, runningChildren: running,
-            toolNames: ThreadActivity.toolNames(items))
-        let activityText = [activity.label, showHost && !row.hostName.isEmpty ? row.hostName : nil].compactMap { $0 }.joined(separator: " · ")
-        let detail = store.moving.contains(row.key) ? "Moving…" : moveError ?? activityText
-        let state = FleetState(thread, needsYou: row.attention == .waiting)
-        Button {
-            model.push(.thread(ThreadKey(host: row.hostId, thread: row.thread.id)))
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                StatusMark(mark: row.mark).padding(.top, 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(thread.title.isEmpty ? "Untitled" : thread.title)
-                        .font(thread.unread ? Theme.Typeface.rowTitleUnread : Theme.Typeface.rowTitle)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    if !detail.isEmpty {
-                        Text(detail).font(Theme.Typeface.detail)
-                            .foregroundStyle(moveError == nil ? Theme.Palette.muted : Theme.Palette.error)
-                            .lineLimit(moveError == nil ? 1 : nil)
-                    }
-                }
-                Spacer(minLength: 8)
-                if let used = thread.lastUsed {
-                    Text(Theme.shortTime(used)).font(.footnote).foregroundStyle(Theme.Palette.subtle).monospacedDigit()
+    /// The name lit where it lies for its menu, as a thread's row is. The system hides the cell
+    /// it lifts: a name with rows under it has its slice of the card drawn by the first of them
+    /// meanwhile, and a name that is its whole card is lifted as that card.
+    private func lifted(_ lift: Lift) -> some View {
+        var copy = self
+        copy.lift = nil
+        let card = Theme.shape(Theme.Radius.warp)
+        return AnyView(copy)
+            .frame(width: lift.width)
+            .padding(.horizontal, lift.whole ? 0 : -5)
+            .background {
+                if lift.whole {
+                    card.fill(Theme.Palette.warpFill(section.color))
+                        .overlay(card.strokeBorder(Theme.Palette.warpEdge(section.color), lineWidth: 1))
+                        .background(Theme.Palette.page)
+                } else {
+                    Theme.Palette.card
                 }
             }
-            .padding(.leading, CGFloat(min(depth, 4)) * 22)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityLabel(thread: thread, state: state, detail: detail))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("thread-\(row.thread.id)")
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if thread.isRunning {
-                Button {
-                    Task { await store.act(host: row.hostId, .stop(threadId: thread.id)) }
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                }
-                .tint(Theme.Palette.error)
-            }
-            Button {
-                Task { await store.act(host: row.hostId, .setUnread(threadId: thread.id, unread: !thread.unread)) }
-            } label: {
-                Label(thread.unread ? "Read" : "Unread", systemImage: thread.unread ? "checkmark" : "circle.fill")
-            }
-            .tint(Theme.Palette.accent)
-        }
+            .clipped()
+            .environment(\.colorScheme, lift.scheme)
+            .onAppear { lift.changed(true) }
+            .onDisappear { lift.changed(false) }
     }
 
-    private func accessibilityLabel(thread: RiverPilotThread, state: FleetState, detail: String) -> String {
-        let word: String? =
-            switch thread.status {
-            case .failed: "failed"
-            case .disconnected: "disconnected"
-            case .killed: "stopped"
-            default:
-                switch state {
-                case .needsYou: "needs you"
-                case .working: "working"
-                case .finished: "unread"
-                case .stopped, .quiet: nil
-                }
-            }
-        return [thread.title.isEmpty ? "Untitled" : thread.title, word, detail.isEmpty ? nil : detail].compactMap { $0 }.joined(separator: ", ")
+    private var counts: [Count] {
+        let rows = families.flatMap(\.members).map(\.row)
+        let stopped = rows.filter { $0.attention != .waiting && ($0.thread.status == .failed || $0.thread.status == .disconnected) }.count
+        // The rows say who is unread themselves, until they are put away.
+        let unread = collapsed ? rows.filter { $0.attention == .unread }.count : 0
+        return [
+            Count(symbol: "↻", count: rows.filter { $0.attention == .running }.count, color: Theme.Palette.muted, state: .working),
+            Count(symbol: "◆", count: rows.filter { $0.attention == .waiting }.count, color: Theme.Palette.needsYouMark, state: .needsYou),
+            Count(symbol: "■", count: stopped, color: Theme.Palette.error, state: .stopped),
+            Count(symbol: "●", count: unread, color: Theme.Palette.unread, state: .finished),
+        ].filter { $0.count > 0 }
     }
 }
 
-/// The Chief of Staff, pinned above the list: the thread that runs the others
-/// and tells the user what needs them, larger than a row, with how many
-/// threads wait on the user. A tap opens its conversation.
-private struct ChiefCard: View {
-    let chief: FleetThread
-    let waiting: Int
+/// The thread whose latest messages the peek sheet shows.
+private struct PeekTarget: Identifiable {
+    let key: ThreadKey
+    var id: String { "\(key.host)/\(key.thread)" }
+}
+
+/// What the list's rename dialog names: a thread, or a warp on its computer.
+private enum RenameTarget: Equatable {
+    case thread(ThreadKey, title: String)
+    case warp(host: String, id: String, name: String)
+
+    var isWarp: Bool {
+        if case .warp = self { return true }
+        return false
+    }
+
+    var current: String {
+        switch self {
+        case .thread(_, let title): title
+        case .warp(_, _, let name): name
+        }
+    }
+}
+
+/// The Chief of Staff in the list's bar: its mark, with a dot while it has
+/// something unread. A tap opens its conversation.
+private struct ChiefButton: View {
+    let unread: Bool
     let open: () -> Void
 
     var body: some View {
         Button(action: open) {
-            HStack(spacing: 14) {
-                Image(systemName: "shield.fill")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(Theme.Palette.page)
-                    .frame(width: 46, height: 46)
-                    .background(Theme.Palette.accent, in: Circle())
-                    .overlay(alignment: .bottomTrailing) {
-                        StatusMark(mark: chief.mark)
-                            .scaleEffect(0.8)
-                            .padding(3)
-                            .background(Theme.Palette.card, in: Circle())
-                            .offset(x: 4, y: 4)
-                    }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(chief.thread.title.isEmpty ? "Chief of Staff" : chief.thread.title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(chief.activity.label ?? "Runs your threads and tells you what needs you")
-                        .font(Theme.Typeface.detail)
-                        .foregroundStyle(Theme.Palette.muted)
-                        .lineLimit(1)
+            DelegateMark()
+                .scaleEffect(1.3)
+                .frame(width: Theme.Metrics.barButton, height: Theme.Metrics.barButton)
+                .riverPilotGlass(Circle(), interactive: true)
+                .overlay(alignment: .topTrailing) {
+                    if unread { Circle().fill(Theme.Palette.unread).frame(width: 8, height: 8).offset(x: -1, y: 1) }
                 }
-                Spacer(minLength: 8)
-                if waiting > 0 {
-                    Text("\(waiting)")
-                        .font(.footnote.weight(.bold))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.Palette.needsYouInk)
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 24)
-                        .background(Theme.Palette.needsYou, in: Capsule())
-                }
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.Palette.subtle)
-            }
-            .padding(16)
-            .background(Theme.Palette.card.mix(with: Theme.Palette.accent, by: 0.06), in: Theme.shape(Theme.Radius.card))
-            .overlay(Theme.shape(Theme.Radius.card).stroke(Theme.Palette.border, lineWidth: 0.5))
-            .contentShape(Theme.shape(Theme.Radius.card))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityValue(waiting > 0 ? "\(waiting) need you" : "")
+        .accessibilityLabel("Chief of Staff")
+        .accessibilityValue(unread ? "unread" : "")
         .accessibilityIdentifier("chief-card")
     }
 }
@@ -749,9 +1042,13 @@ struct SyncBanner: View {
     let store: ThreadStore
     let hosts: [HostState]
     var pairingStatuses: [String: PairingConnectionStatus] = [:]
+    /// Tries the computers that are offline or failed to sync again.
+    var retry: (([HostState]) -> Void)?
+    /// Whether syncing and connecting get a line. The Threads list leaves them to its bar's mark.
+    var saysBusy = true
 
-    init(store: ThreadStore, hosts: [HostState], pairingStatuses: [String: PairingConnectionStatus] = [:]) {
-        self.store = store; self.hosts = hosts; self.pairingStatuses = pairingStatuses
+    init(store: ThreadStore, hosts: [HostState], pairingStatuses: [String: PairingConnectionStatus] = [:], retry: (([HostState]) -> Void)? = nil) {
+        self.store = store; self.hosts = hosts; self.pairingStatuses = pairingStatuses; self.retry = retry
     }
     init(store: ThreadStore, host: HostState?, pairingStatuses: [String: PairingConnectionStatus] = [:]) {
         self.store = store; self.hosts = host.map { [$0] } ?? []; self.pairingStatuses = pairingStatuses
@@ -763,33 +1060,78 @@ struct SyncBanner: View {
     }
 
     var body: some View {
-        let label = syncLabel
-        if !label.isEmpty {
-            if isBusy {
-                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(label).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
-                    Spacer(minLength: 0)
+        // Nothing shows once every computer is up to date.
+        let troubled = troubledHosts
+        let offline = offlineLines
+        if !offline.isEmpty {
+            // Several computers, some away: each says so on a line of its own, with its own Retry.
+            VStack(spacing: 4) {
+                ForEach(offline) { host in
+                    line(
+                        busy: false, glyph: host.name,
+                        label: ThreadGrouping.offlineLine(name: host.name, since: host.lastSeen, cached: Self.cached(host), now: Date()),
+                        retryId: "sync-retry-\(host.id)", retry: retry.map { retry in { retry([host]) } })
+                    .accessibilityIdentifier("sync-offline-\(host.id)")
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(Theme.Palette.card, in: shape)
-                .overlay(shape.stroke(Theme.Palette.border, lineWidth: 0.5))
-                .padding(.bottom, 10)
-                .accessibilityIdentifier("sync-banner")
-            } else {
-                Text(label)
-                    .font(.caption)
-                    .foregroundStyle(isError ? Theme.Palette.error : Theme.Palette.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 2)
-                    .accessibilityIdentifier("sync-banner")
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sync-banner")
+        } else if (isBusy && saysBusy) || (!isBusy && !troubled.isEmpty) {
+            line(
+                busy: isBusy, glyph: troubled.first?.name ?? "", label: syncLabel, retryId: "sync-retry",
+                retry: isBusy ? nil : retry.map { retry in { retry(troubled) } })
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("sync-banner")
         }
     }
 
+    private func line(busy: Bool, glyph: String, label: String, retryId: String, retry: (() -> Void)?) -> some View {
+        HStack(spacing: 8) {
+            if busy {
+                ProgressView().controlSize(.mini)
+            } else {
+                HostGlyph(name: glyph, online: false)
+            }
+            Text(label).font(.caption).foregroundStyle(Theme.Palette.muted).lineLimit(1)
+            Spacer(minLength: 0)
+            if let retry {
+                Button {
+                    Haptics.control()
+                    retry()
+                } label: {
+                    Text("Retry").font(.caption.weight(.semibold)).foregroundStyle(.primary)
+                        .padding(.horizontal, 10).frame(minHeight: 30).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(retryId)
+            }
+        }
+        // A plain line under the bar, starting where the warps' names do.
+        .padding(.leading, 14)
+        .frame(minHeight: 30)
+    }
+
+    /// The offline computers that each get a line: only among several, once
+    /// nothing is syncing or connecting and none failed to sync, which the one
+    /// line says first.
+    var offlineLines: [HostState] {
+        guard hosts.count > 1, !isBusy, !hosts.contains(where: { $0.error != nil }) else { return [] }
+        return hosts.filter { !$0.online || activeConnection(for: $0) != .open }
+    }
+
+    /// How many of an offline computer's threads the phone still lists.
+    static func cached(_ host: HostState) -> Int {
+        guard let snapshot = host.snapshot else { return 0 }
+        let own = snapshot.threads.count { $0.placement != .retired }
+        return own > 0 ? own : (snapshot.sidebarThreads ?? []).count { $0.host == host.id && $0.thread.placement != .retired }
+    }
+
     var isBusy: Bool { !syncingHosts.isEmpty || !connectingHosts.isEmpty }
-    private var isError: Bool { !isBusy && hosts.contains { $0.error != nil } }
+    /// The computers a retry would help: each failed to sync, or is offline.
+    private var troubledHosts: [HostState] {
+        let errored = hosts.filter { $0.error != nil }
+        return errored.isEmpty ? hosts.filter { !$0.online || activeConnection(for: $0) != .open } : errored
+    }
 
     private func activeConnection(for host: HostState) -> ConnectionState {
         ThreadListEmptyState.effectiveConnection(for: host.id, store: store, pairingStatuses: pairingStatuses)

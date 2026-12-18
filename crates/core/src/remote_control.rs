@@ -67,6 +67,8 @@ pub fn start(core: &Core) {
 pub(crate) struct TranscriptArgs {
     pub(crate) thread_id: String,
     pub(crate) before: Option<i64>,
+    #[serde(default, alias = "allow_stale")]
+    pub(crate) allow_stale: bool,
 }
 
 #[derive(Deserialize)]
@@ -132,34 +134,7 @@ pub(crate) async fn create_for_phone(
     let mut input = json!({"title": "New thread", "untitled": true, "humanCreated": true});
     if let Some(warp) = &args.warp {
         input["warp"] = json!(warp);
-        // Each candidate's folder, newest first, read under the lock; whether
-        // the folder is still there is checked after it is released.
-        let candidates: Vec<(String, String)> = {
-            let store = core.state.store.lock();
-            let mut threads: Vec<_> = store
-                .threads()?
-                .into_iter()
-                .filter(|thread| {
-                    thread.warp.as_deref() == Some(warp.as_str())
-                        && thread.remote.is_none()
-                        && thread.worktree_removed.is_none()
-                        && store.owns(thread)
-                })
-                .collect();
-            threads.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at));
-            threads
-                .into_iter()
-                .filter_map(|thread| {
-                    let workspace =
-                        crate::workflow::quick_workspace(&store, &thread.id, Some(warp)).ok()?;
-                    Some((thread.id, workspace.cwd))
-                })
-                .collect()
-        };
-        if let Some((thread, _)) = candidates
-            .into_iter()
-            .find(|(_, cwd)| std::path::Path::new(cwd).is_dir())
-        {
+        if let Some(thread) = crate::workflow::warp_project(core, warp)? {
             input["projectOf"] = json!(thread);
         }
     }
@@ -177,24 +152,57 @@ pub(crate) fn first_message_sent(
     store: &crate::store::Store,
     args: &NewThreadArgs,
 ) -> Result<bool> {
-    let recorded = match store.item(&args.id, &args.request)? {
-        Some(item) => item["text"].as_str().map(str::to_owned),
-        None => store
-            .queued_message(&args.id, &args.request)
-            .ok()
-            .map(|message| message.prompt),
-    };
-    if let Some(text) = recorded {
+    first_message_sent_with(store, &args.id, &args.request, &args.prompt, &[])
+}
+
+fn normalize_attachments(
+    attachments: &[crate::model::Attachment],
+) -> Vec<crate::model::Attachment> {
+    attachments
+        .iter()
+        .map(|att| crate::model::Attachment {
+            path: crate::snapshot::current_attachment_path(&att.path),
+            ..att.clone()
+        })
+        .collect()
+}
+
+fn item_attachments(item: &Value) -> Result<Vec<crate::model::Attachment>> {
+    match item.get("attachments").filter(|val| !val.is_null()) {
+        Some(val) => serde_json::from_value(val.clone())
+            .context("Invalid recorded first-message attachments"),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn first_message_sent_with(
+    store: &crate::store::Store,
+    id: &str,
+    request: &str,
+    prompt: &str,
+    attachments: &[crate::model::Attachment],
+) -> Result<bool> {
+    let normalized = normalize_attachments(attachments);
+    if let Some(item) = store.item(id, request)? {
+        let text = item["text"].as_str().unwrap_or_default();
+        let recorded_attachments = normalize_attachments(&item_attachments(&item)?);
         anyhow::ensure!(
-            text.trim() == args.prompt.trim(),
-            "Thread {} was started with a different first message; start a new thread instead of reusing its IDs",
-            args.id
+            text.trim() == prompt.trim() && recorded_attachments == normalized,
+            "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
+        );
+        return Ok(true);
+    }
+    if let Ok(message) = store.queued_message(id, request) {
+        let recorded_attachments = normalize_attachments(&message.attachments);
+        anyhow::ensure!(
+            message.prompt.trim() == prompt.trim() && recorded_attachments == normalized,
+            "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
         );
         return Ok(true);
     }
     Ok(store
-        .find_thread(&args.id)?
-        .is_some_and(|row| row.request_id.as_deref() == Some(args.request.as_str())))
+        .find_thread(id)?
+        .is_some_and(|row| row.request_id.as_deref() == Some(request)))
 }
 
 #[derive(Deserialize)]
@@ -234,6 +242,85 @@ struct AttachmentArgs {
     media_type: String,
     bytes_base64: String,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrCheckLogArgs {
+    #[serde(default, alias = "thread_id")]
+    thread_id: String,
+    #[serde(default)]
+    url: Option<String>,
+    check: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListDirArgs {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateThreadWithOptionsArgs {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    request: Option<String>,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default, alias = "warpId")]
+    warp: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default, alias = "newWorktree")]
+    create_worktree: bool,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default, alias = "window")]
+    context_window: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    attachments: Vec<crate::model::Attachment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateWorktreePhoneArgs {
+    #[serde(alias = "thread_id")]
+    thread_id: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    destination: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildPlanPhoneArgs {
+    id: String,
+    revision: u64,
+    #[serde(default, alias = "thread_id")]
+    thread_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergePrPhoneArgs {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default, alias = "thread_id")]
+    thread_id: Option<String>,
+}
+
+pub(crate) const LIST_DIR_LIMIT: usize = 200;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -479,7 +566,7 @@ fn with_own_host_name(
 }
 
 fn phone_capabilities() -> Value {
-    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "placementUndo": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "documents": true})
+    json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "rootWarpMoves": true, "placementEdits": true, "placementUndo": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "attachmentPreviews": true, "mediaSlices": true, "steers": true, "queueAfterTurn": true, "documents": true, "buildPlan": true, "mergePr": true, "awayHosts": true})
 }
 
 fn is_shared_hub(core: &Core) -> bool {
@@ -487,10 +574,8 @@ fn is_shared_hub(core: &Core) -> bool {
 }
 
 /// Capabilities advertised for a linked personal peer reached through this
-/// hub's phone proxy fallback. Derived from the peer's advertised link
-/// capabilities where relevant, with `models`/`modelSettings`, `sidebarOrder`,
-/// `sync`/`turns`/`items`, `dashboard`, `documents`, and `newThreads` disabled
-/// on the proxy route.
+/// hub's phone proxy. Derived from the peer's advertised link capabilities
+/// where relevant.
 fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Value {
     let direct_pair = !is_shared_hub(core)
         && !peer.is_shared()
@@ -507,54 +592,147 @@ fn proxied_phone_capabilities(core: &Core, peer: &Peer, snapshot: &Value) -> Val
             .pointer("/config/phonesMoving")
             .is_none_or(Value::is_null);
     let direct_pair_recoverable = direct_pair && peer.runs(crate::link::PHONE_PAIR_REISSUE);
+    let supports_pull = peer.runs(crate::link::PULL);
     json!({
         "questionBatches": true,
         "questionDismiss": peer.runs(crate::link::DISMISS_QUESTION),
         "directPair": direct_pair,
         "directPairRecoverable": direct_pair_recoverable,
-        "models": false,
+        "models": true,
         "sidebarOrder": false,
-        "dashboard": false,
-        "sync": false,
-        "turns": false,
-        "items": false,
+        "dashboard": true,
+        "sync": supports_pull,
+        "turns": supports_pull,
+        "items": true,
         "syncHead": false,
         "commands": true,
         "warpEdits": true,
         "rootWarpMoves": peer.runs(crate::link::ROOT_WARP_MOVES),
         "placementEdits": peer.runs(crate::link::COMMAND_SET_PLACEMENT),
         "placementUndo": peer.runs(crate::link::PLACEMENT_UNDO),
-        "newThreads": false,
-        "modelSettings": false,
+        "newThreads": true,
+        "modelSettings": true,
         "needs": true,
         "attachments": peer.runs(crate::link::ANSWER_ATTACHMENTS),
         "attachmentPreviews": peer.runs(crate::link::ATTACHMENT_PREVIEW) && peer.runs(crate::link::PHONE_ATTACHMENT_PREVIEW),
         "mediaSlices": peer.runs(crate::link::MEDIA_SLICE),
         "steers": peer.runs(crate::link::RIVER_PILOT_EVENTS),
-        "documents": false,
+        "queueAfterTurn": peer.runs(crate::link::PHONE_QUEUE_AFTER_TURN),
+        "documents": true,
+        "buildPlan": true,
+        "mergePr": true,
     })
 }
 
-/// Hosts this daemon advertises to a paired phone: itself plus every connected
-/// **personal** linked peer (`peer.session.connected() && !peer.is_shared()`).
-/// A shared daemon never proxies peers, and a shared peer is never advertised
-/// or proxied.
-pub(crate) fn advertised_hosts(core: &Core, own: &HostInfo) -> Vec<HostInfo> {
-    let mut hosts = vec![own.clone()];
-    if core.state.peers.is_shared() {
+fn offline_phone_capabilities() -> Value {
+    json!({
+        "questionBatches": false,
+        "questionDismiss": false,
+        "directPair": false,
+        "directPairRecoverable": false,
+        "models": false,
+        "sidebarOrder": false,
+        "dashboard": true,
+        "sync": true,
+        "turns": false,
+        "items": true,
+        "syncHead": false,
+        "commands": false,
+        "warpEdits": false,
+        "rootWarpMoves": false,
+        "placementEdits": false,
+        "newThreads": false,
+        "modelSettings": false,
+        "needs": true,
+        "attachments": false,
+        "attachmentPreviews": false,
+        "mediaSlices": false,
+        "steers": false,
+        "queueAfterTurn": false,
+        "documents": true,
+        "buildPlan": false,
+        "mergePr": false,
+    })
+}
+
+/// A River Pilot host advertised to a paired phone: extends [`HostInfo`]
+/// (`id`, `name`, `protocol`, `version`) backwards-compatibly with live 3-state
+/// sync status (`online`, `synced`) and `directPair`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdvertisedHost {
+    pub id: String,
+    pub name: String,
+    pub protocol: u32,
+    pub version: String,
+    pub online: bool,
+    pub synced: bool,
+    pub direct_pair: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct HostsFrame<'a> {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub hosts: &'a [AdvertisedHost],
+}
+
+pub(crate) fn hosts_frame(hosts: &[AdvertisedHost]) -> HostsFrame<'_> {
+    HostsFrame {
+        kind: "hosts",
+        hosts,
+    }
+}
+
+/// The call a phone makes of this host, on each connection once it is
+/// welcomed, to be sent the linked hosts that are away too. Its `hosts` frames
+/// name them from then on, the first ahead of the call's answer. A phone
+/// released before the call takes every advertised host to be one it reaches
+/// now, and picks the first route that names a host: it is sent only the
+/// hosts connected now, so a route through a hub that lost a host never
+/// hides one through a hub that still reaches it.
+pub(crate) const AWAY_HOSTS: &str = "away_hosts";
+
+/// Hosts this daemon advertises to a paired phone: itself (`online: true`,
+/// `synced: true`) plus every **personal** linked peer (`!peer.is_shared()`) in
+/// `core.state.peers` that is connected, whether synced or still syncing,
+/// and, for a phone that asked for them (`away`, [`AWAY_HOSTS`]), the offline
+/// ones too. A shared daemon never proxies peers, and a shared peer is never
+/// advertised or proxied.
+pub(crate) fn advertised_hosts(core: &Core, own: &HostInfo, away: bool) -> Vec<AdvertisedHost> {
+    let mut hosts = vec![AdvertisedHost {
+        id: own.id.clone(),
+        name: own.name.clone(),
+        protocol: own.protocol,
+        version: own.version.clone(),
+        online: true,
+        synced: true,
+        direct_pair: false,
+    }];
+    if is_shared_hub(core) {
         return hosts;
     }
-    let mut peers: Vec<HostInfo> = core
+    let mut peers: Vec<AdvertisedHost> = core
         .state
         .peers
         .all()
         .into_iter()
-        .filter(|peer| peer.host != own.id && peer.session.connected() && !peer.is_shared())
-        .map(|peer| HostInfo {
-            id: peer.host.clone(),
-            name: peer.name.clone(),
-            protocol: PROTOCOL,
-            version: core.state.version.clone(),
+        .filter(|peer| {
+            peer.host != own.id && !peer.is_shared() && (away || peer.session.connected())
+        })
+        .map(|peer| {
+            let online = peer.session.connected();
+            let synced = online && peer.synced();
+            let direct_pair = online && peer.runs(crate::link::PHONE_PAIR_OFFER);
+            AdvertisedHost {
+                id: peer.host.clone(),
+                name: peer.name.clone(),
+                protocol: PROTOCOL,
+                version: core.state.version.clone(),
+                online,
+                synced,
+                direct_pair,
+            }
         })
         .collect();
     peers.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
@@ -907,7 +1085,14 @@ pub(crate) fn phone_models(config: &crate::config::Config, mut list: Value) -> V
         let Some(id) = model["id"].as_str().map(str::to_owned) else {
             continue;
         };
-        model["contextWindows"] = json!(config.model_info(&id).context_windows);
+        // Existing phones can carry any listed window over as an explicit
+        // tier when switching models. A catalog-only default isn't a valid
+        // set_model override, so offer no tiers and let the host select it.
+        model["contextWindows"] = if model["defaultContextWindow"].is_null() {
+            json!(config.model_info(&id).context_windows)
+        } else {
+            json!([])
+        };
     }
     list["defaultModel"] = json!(config.default_model);
     list["defaultEffort"] = json!(config.default_effort);
@@ -921,12 +1106,13 @@ pub struct Sender {
     pub name: String,
 }
 
-/// Routes a phone RPC to this daemon when `host == own`, or proxies an
-/// explicitly allowlisted subset of calls over the existing host link to a
-/// connected **personal** peer (`!peer.session.is_shared()`). Every proxied
-/// call runs on the peer as `Actor::Peer`, keeping the central privacy filter
-/// in front of every read and action, and enforces `Actor::RemoteControl`
-/// action authorization on the hub before forwarding.
+/// Routes a phone RPC to this daemon when `host == own`, proxies calls over
+/// the existing host link to a connected **personal** peer (`!peer.is_shared()`),
+/// or serves read-only replica queries from this hub's local store and
+/// [`crate::tail_cache::PeerTailCache`] when a personal peer is offline. Every
+/// online proxied call runs on the peer as `Actor::Peer`, keeping the central
+/// privacy filter in front of every read and action, and enforces
+/// `Actor::RemoteControl` action authorization on the hub before forwarding.
 pub(crate) async fn answer_for_host(
     core: &Core,
     own: &str,
@@ -944,11 +1130,18 @@ pub(crate) async fn answer_for_host(
     let Some(peer) = core.state.peers.get(host) else {
         bail!("This River Pilot is {own}; it does not serve host {host}");
     };
-    if peer.is_shared() {
+    let is_remembered_shared = || {
+        core.state
+            .reader
+            .lock()
+            .remembered_shared(host)
+            .unwrap_or(false)
+    };
+    if peer.is_shared() || crate::peers::is_shared_host(core, host) || is_remembered_shared() {
         bail!("This River Pilot does not proxy phone calls to shared host {host}");
     }
     if !peer.session.connected() {
-        bail!("Linked host {host} is not connected");
+        return answer_offline_peer(core, &peer, call, args).await;
     }
     answer_peer(core, &peer, device, call, args).await
 }
@@ -975,6 +1168,15 @@ fn prepare_proxied_action(core: &Core, peer: &Peer, action: &mut Action) -> Resu
             if !peer.runs(crate::link::PLACEMENT_UNDO) =>
         {
             bail!("Linked host {} cannot undo thread moves", peer.host);
+        }
+        Action::Send {
+            delivery: crate::queue::Delivery::QueueAfterTurn,
+            ..
+        } if !peer.runs(crate::link::PHONE_QUEUE_AFTER_TURN) => {
+            bail!(
+                "Linked host {} cannot queue messages after the current turn",
+                peer.host
+            );
         }
         Action::SetPlacement { .. } if !peer.runs(crate::link::COMMAND_SET_PLACEMENT) => {
             bail!(
@@ -1031,6 +1233,1698 @@ fn filter_proxied_action_reply(peer_host: &str, action: &Action, mut reply: Valu
         _ => {}
     }
     reply
+}
+
+fn apply_phone_transcript_fallback(page: &mut Value) {
+    for key in ["items", "related"] {
+        for item in page
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            phone_item_answer_fallback(item);
+        }
+    }
+}
+
+fn ensure_not_foreign_thread(core: &Core, peer_host: &str, thread_id: &str) -> Result<()> {
+    if thread_id.is_empty() {
+        return Ok(());
+    }
+    let reader = core.state.reader.lock();
+    if let Some(thread) = reader.find_thread(thread_id)?
+        && thread.host != peer_host
+    {
+        bail!("Thread {thread_id} does not belong to host {peer_host}");
+    }
+    Ok(())
+}
+
+fn is_known_foreign_thread(core: &Core, peer_host: &str, thread_id: &str) -> bool {
+    if thread_id.is_empty() {
+        return false;
+    }
+    if let Some(owner) = core.state.replicas.lock().get(thread_id) {
+        return owner != peer_host;
+    }
+    core.state
+        .reader
+        .lock()
+        .find_thread(thread_id)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.host != peer_host)
+}
+
+pub(crate) fn has_forbidden_dot_component(path: &std::path::Path) -> bool {
+    if crate::session::has_git_metadata_component(path) {
+        return true;
+    }
+    let mut remainder = path;
+    let mut temp_roots = vec![std::env::temp_dir()];
+    if let Ok(canon_tmp) = fs_err::canonicalize(std::env::temp_dir()) {
+        let stripped = river_pilot_installer::ipc::strip_windows_verbatim(canon_tmp);
+        if !temp_roots.contains(&stripped) {
+            temp_roots.push(stripped);
+        }
+    }
+    for tmp in &temp_roots {
+        if let Ok(rel) = path.strip_prefix(tmp) {
+            let mut comps = rel.components();
+            if let Some(std::path::Component::Normal(first)) = comps.next()
+                && first.to_str().is_some_and(|name| name.starts_with(".tmp"))
+            {
+                remainder = comps.as_path();
+                break;
+            }
+        }
+    }
+    for comp in remainder.components() {
+        if let std::path::Component::Normal(os) = comp
+            && os.to_string_lossy().starts_with('.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The folder `list_dir` lists when it is given no path: the configured
+/// `default_workspace` where that is a folder it may list, else `$HOME`.
+pub(crate) fn list_dir_default(core: &Core) -> Result<String> {
+    let default_ws = core.state.config.lock().default_workspace.trim().to_owned();
+    let expanded_ws = (!default_ws.is_empty()).then(|| crate::machine::expand_home(&default_ws));
+    match expanded_ws.filter(|ws| {
+        let p = std::path::Path::new(ws);
+        p.is_dir() && !has_forbidden_dot_component(p)
+    }) {
+        Some(ws) => Ok(ws),
+        None => crate::machine::home_dir()
+            .filter(|h| !h.trim().is_empty())
+            .context("No default workspace or HOME directory is configured on this host"),
+    }
+}
+
+/// Lists non-hidden subdirectories of `path` (defaulting to the daemon's
+/// configured `default_workspace` or `$HOME`), refusing `.git` and dot-prefixed
+/// directories, sorted by name and capped at [`LIST_DIR_LIMIT`] (200) entries.
+pub(crate) async fn list_dir_local(core: &Core, args: Value) -> Result<Value> {
+    let parsed = serde_json::from_value::<Option<ListDirArgs>>(args)?.unwrap_or_default();
+    let explicit = parsed
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_raw = if let Some(raw) = explicit {
+        crate::legacy::reject_remote_cwd(raw)?;
+        let expanded = crate::machine::expand_home(raw);
+        let raw_path = std::path::Path::new(&expanded);
+        if has_forbidden_dot_component(raw_path) {
+            bail!("Refusing hidden or Git metadata directory: {raw}");
+        }
+        expanded
+    } else {
+        list_dir_default(core)?
+    };
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let target_path = std::path::Path::new(&target_raw);
+        if has_forbidden_dot_component(target_path) {
+            bail!("Refusing hidden or Git metadata directory: {target_raw}");
+        }
+        let canonical = river_pilot_installer::ipc::strip_windows_verbatim(
+            fs_err::canonicalize(target_path)
+                .with_context(|| format!("Opening directory {target_raw}"))?,
+        );
+        anyhow::ensure!(
+            canonical.is_dir(),
+            "Not a directory: {}",
+            canonical.display()
+        );
+        if has_forbidden_dot_component(&canonical) {
+            bail!(
+                "Refusing hidden or Git metadata directory: {}",
+                canonical.display()
+            );
+        }
+        let mut subdirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(&canonical)
+            .with_context(|| format!("Reading directory {}", canonical.display()))?
+        {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let entry_path = canonical.join(name);
+            if ft.is_dir() {
+                subdirs.push((name.to_owned(), entry_path));
+            } else if ft.is_symlink()
+                && let Ok(meta) = std::fs::metadata(&entry_path)
+                && meta.is_dir()
+                && let Ok(resolved) = fs_err::canonicalize(&entry_path)
+            {
+                let resolved = river_pilot_installer::ipc::strip_windows_verbatim(resolved);
+                if !has_forbidden_dot_component(&resolved) {
+                    subdirs.push((name.to_owned(), entry_path));
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        subdirs.truncate(LIST_DIR_LIMIT);
+        let entries: Vec<Value> = subdirs
+            .into_iter()
+            .map(|(name, dir_path)| {
+                let is_git_repo = dir_path.join(".git").exists();
+                json!({
+                    "name": name,
+                    "path": dir_path.to_string_lossy(),
+                    "isGitRepo": is_git_repo,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "path": canonical.to_string_lossy(),
+            "entries": entries,
+        }))
+    })
+    .await
+    .context("joining list_dir")?
+}
+
+fn build_create_thread_input(core: &Core, opts: &CreateThreadWithOptionsArgs) -> Result<Value> {
+    let title = opts
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let mut input = json!({
+        "title": title.unwrap_or("New thread"),
+        "untitled": title.is_none(),
+        "humanCreated": true,
+    });
+    if let Some(warp) = opts
+        .warp
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+    {
+        if let Ok(found) = core.state.reader.lock().warp(warp)
+            && found.shared_host.is_some()
+        {
+            bail!("Warp {warp} is not a personal warp");
+        }
+        input["warp"] = json!(warp);
+        // The host that creates the thread chooses the folder, from the
+        // warp's threads it owns: a hub cannot see a linked host's folders.
+        if opts.cwd.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            input["warpProject"] = json!(true);
+        }
+    }
+    if let Some(cwd) = opts.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        crate::legacy::reject_remote_cwd(cwd)?;
+        input["cwd"] = json!(cwd);
+    }
+    if opts.create_worktree {
+        input["newWorktree"] = json!(true);
+    }
+    if let Some(branch) = opts
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        input["branch"] = json!(branch);
+    }
+    if let Some(model) = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        input["model"] = json!(model);
+    }
+    if let Some(effort) = opts
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        input["effort"] = json!(effort);
+    }
+    if let Some(window) = opts.context_window {
+        input["contextWindow"] = json!(window);
+    }
+    Ok(input)
+}
+
+async fn create_thread_with_options_local(
+    core: &Core,
+    opts: CreateThreadWithOptionsArgs,
+) -> Result<Value> {
+    let id = opts
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+    let request_id = opts
+        .request
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+    let normalized_warp = opts
+        .warp
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    if let Some(existing) = core.state.store.lock().find_thread(&id)? {
+        anyhow::ensure!(
+            existing.warp.as_deref() == normalized_warp,
+            "Thread {id} was started in another warp; start a new thread instead of reusing its ID"
+        );
+    }
+    let has_initial_message = !opts.prompt.trim().is_empty() || !opts.attachments.is_empty();
+    let mut input = build_create_thread_input(core, &opts)?;
+    if has_initial_message {
+        input["firstMessage"] = json!({
+            "prompt": opts.prompt,
+            "request": request_id,
+            "attachments": opts.attachments,
+            "advance": true,
+        });
+    }
+    let _ = crate::workflow::execute(core, &id, "create", input, false).await?;
+    let mut thread = {
+        let store = core.state.store.lock();
+        let updated = store.thread(&id)?;
+        serde_json::to_value(store.view(&updated)?)?
+    };
+    phone_thread(&mut thread);
+    Ok(thread)
+}
+
+fn legacy_peer_thread_holds_queue(snapshot: &Value, id: &str) -> bool {
+    let Some(thread) = snapshot["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["id"].as_str() == Some(id))
+    else {
+        return false;
+    };
+    thread["queuePaused"] == true
+        || thread.get("setup").is_some_and(|s| !s.is_null())
+        || thread["activeTurn"] == true
+        || matches!(
+            thread["status"].as_str(),
+            Some("running" | "waiting" | "delegating")
+        )
+}
+
+async fn verify_legacy_peer_first_message_after_edit_err(
+    peer: &Peer,
+    id: &str,
+    request_id: &str,
+    prompt: &str,
+    edit_err: anyhow::Error,
+) -> Result<()> {
+    let Ok(snapshot) = peer.call(Request::Snapshot).await else {
+        return Err(edit_err);
+    };
+    if let Some(raw_queued) = snapshot["queued"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|msg| msg["threadId"].as_str() == Some(id) && msg["id"].as_str() == Some(request_id))
+    {
+        let Ok(msg) = serde_json::from_value::<crate::queue::QueuedMessage>(raw_queued.clone())
+        else {
+            return Err(edit_err);
+        };
+        let recorded_attachments = normalize_attachments(&msg.attachments);
+        anyhow::ensure!(
+            msg.prompt.trim() == prompt.trim() && recorded_attachments.is_empty(),
+            "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
+        );
+        // Legacy `"create"` already enqueues the finalized prompt in `QueueState::Queued`
+        // without calling `queue::advance`, so a queued entry proves completion only once
+        // delivery has claimed it (`Sending`) or the thread itself holds the queue.
+        if msg.state == crate::queue::QueueState::Sending
+            || (msg.state == crate::queue::QueueState::Queued
+                && legacy_peer_thread_holds_queue(&snapshot, id))
+        {
+            return Ok(());
+        }
+    }
+    let Ok(items_page) = peer
+        .call(Request::ItemsSince {
+            thread_id: id.to_owned(),
+            after_seq: i64::MAX,
+            refresh: vec![request_id.to_owned()],
+            gone_after: None,
+            confirm: Vec::new(),
+            limit_bytes: None,
+            changed: false,
+        })
+        .await
+    else {
+        return Err(edit_err);
+    };
+    if let Some(item) = items_page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["id"].as_str() == Some(request_id))
+    {
+        let Ok(attachments) = item_attachments(item) else {
+            return Err(edit_err);
+        };
+        let text = item["text"].as_str().unwrap_or_default();
+        let recorded_attachments = normalize_attachments(&attachments);
+        anyhow::ensure!(
+            text.trim() == prompt.trim() && recorded_attachments.is_empty(),
+            "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
+        );
+        return Ok(());
+    }
+    Err(edit_err)
+}
+
+async fn advance_legacy_peer_retry(
+    peer: &Peer,
+    id: &str,
+    request_id: &str,
+    prompt: &str,
+) -> Result<()> {
+    let snapshot = peer.call(Request::Snapshot).await?;
+    if let Some(raw_queued) = snapshot["queued"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|msg| msg["threadId"].as_str() == Some(id) && msg["id"].as_str() == Some(request_id))
+    {
+        let msg: crate::queue::QueuedMessage =
+            serde_json::from_value(raw_queued.clone()).context("decoding peer queued message")?;
+        let recorded_attachments = normalize_attachments(&msg.attachments);
+        anyhow::ensure!(
+            msg.prompt.trim() == prompt.trim() && recorded_attachments.is_empty(),
+            "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
+        );
+        if msg.state == crate::queue::QueueState::Queued {
+            let edit_action = Action::EditQueued {
+                id: id.to_owned(),
+                request: request_id.to_owned(),
+                prompt: None,
+                attachments: None,
+                editing: false,
+            };
+            if let Err(edit_err) = peer
+                .call(Request::Act {
+                    action: edit_action,
+                })
+                .await
+            {
+                verify_legacy_peer_first_message_after_edit_err(
+                    peer, id, request_id, prompt, edit_err,
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+    let items_page = peer
+        .call(Request::ItemsSince {
+            thread_id: id.to_owned(),
+            after_seq: i64::MAX,
+            refresh: vec![request_id.to_owned()],
+            gone_after: None,
+            confirm: Vec::new(),
+            limit_bytes: None,
+            changed: false,
+        })
+        .await?;
+    if let Some(item) = items_page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["id"].as_str() == Some(request_id))
+    {
+        let text = item["text"].as_str().unwrap_or_default();
+        let recorded_attachments = normalize_attachments(&item_attachments(item)?);
+        anyhow::ensure!(
+            text.trim() == prompt.trim() && recorded_attachments.is_empty(),
+            "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
+        );
+        return Ok(());
+    }
+    bail!(
+        "Thread {id} was started with a different first message; start a new thread instead of reusing its IDs"
+    )
+}
+
+async fn create_thread_with_options_peer(
+    core: &Core,
+    peer: &Peer,
+    opts: CreateThreadWithOptionsArgs,
+) -> Result<Value> {
+    let id = opts
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+    let request_id = opts
+        .request
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+    let normalized_warp = opts
+        .warp
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    ensure_not_foreign_thread(core, &peer.host, &id)?;
+    if !peer.runs(crate::link::CREATE_FIRST_MESSAGE_ADVANCE) && !opts.attachments.is_empty() {
+        bail!(
+            "Linked host {} must be updated before starting a new thread with attachments from a phone",
+            peer.name
+        );
+    }
+    if opts.create_worktree && !peer.runs(crate::link::CREATE_FINISHES_SETUP) {
+        bail!(
+            "Linked host {} must be updated before starting a new thread in a new worktree from a phone",
+            peer.name
+        );
+    }
+    let has_initial_message = !opts.prompt.trim().is_empty() || !opts.attachments.is_empty();
+    let mut input = build_create_thread_input(core, &opts)?;
+    if input["warpProject"] == true && !peer.runs(crate::link::CREATE_WARP_PROJECT) {
+        bail!(
+            "Linked host {} must be updated before starting a new thread in a warp from a phone",
+            peer.name
+        );
+    }
+    if has_initial_message && peer.runs(crate::link::CREATE_FIRST_MESSAGE_ADVANCE) {
+        input["firstMessage"] = json!({
+            "prompt": opts.prompt,
+            "request": request_id,
+            "attachments": opts.attachments,
+            "advance": true,
+        });
+        let mut thread = peer
+            .call(Request::Workflow {
+                thread_id: id,
+                operation: "create".to_owned(),
+                input: Some(input),
+            })
+            .await?;
+        phone_thread(&mut thread);
+        return Ok(thread);
+    }
+    if has_initial_message {
+        input["firstMessage"] = json!({
+            "prompt": opts.prompt,
+            "request": request_id,
+        });
+    }
+    let mut thread = peer
+        .call(Request::Workflow {
+            thread_id: id.clone(),
+            operation: "create".to_owned(),
+            input: Some(input),
+        })
+        .await?;
+    let is_new_thread = thread[crate::peers::NEW_THREAD] == true;
+    if !is_new_thread {
+        anyhow::ensure!(
+            thread["warp"].as_str() == normalized_warp,
+            "Thread {id} was started in another warp; start a new thread instead of reusing its ID"
+        );
+    }
+    if has_initial_message {
+        #[cfg(test)]
+        crate::action::action_pause::at(&id, "phone_created").await;
+        if is_new_thread {
+            let edit_action = Action::EditQueued {
+                id: id.clone(),
+                request: request_id.clone(),
+                prompt: None,
+                attachments: None,
+                editing: false,
+            };
+            if let Err(edit_err) = peer
+                .call(Request::Act {
+                    action: edit_action,
+                })
+                .await
+            {
+                verify_legacy_peer_first_message_after_edit_err(
+                    peer,
+                    &id,
+                    &request_id,
+                    &opts.prompt,
+                    edit_err,
+                )
+                .await?;
+            }
+        } else {
+            advance_legacy_peer_retry(peer, &id, &request_id, &opts.prompt).await?;
+        }
+        if let Ok(details) = peer
+            .call(Request::Workflow {
+                thread_id: id,
+                operation: "details".to_owned(),
+                input: Some(json!({"milestones": "newest"})),
+            })
+            .await
+            && details["thread"].is_object()
+        {
+            thread = details["thread"].clone();
+        }
+    }
+    phone_thread(&mut thread);
+    Ok(thread)
+}
+
+fn filter_peer_plan_summaries(mut index: Value, peer_host: &str) -> Value {
+    let mut owned_tids = HashSet::new();
+    if let Some(threads) = index.get_mut("threads").and_then(Value::as_array_mut) {
+        threads.retain(|t| {
+            let keep = t["deleted"] != true && t["host"].as_str() == Some(peer_host);
+            if keep && let Some(id) = t["id"].as_str().filter(|s| !s.is_empty()) {
+                owned_tids.insert(id.to_owned());
+            }
+            keep
+        });
+    }
+    if let Some(plans) = index.get_mut("plans").and_then(Value::as_array_mut) {
+        plans.retain(|p| {
+            p["threadId"]
+                .as_str()
+                .is_some_and(|tid| owned_tids.contains(tid))
+                && p.get("host")
+                    .and_then(Value::as_str)
+                    .is_none_or(|h| h == peer_host)
+        });
+        for plan in plans.iter_mut() {
+            if plan.get("host").is_none() {
+                plan["host"] = json!(peer_host);
+            }
+        }
+    }
+    if let Some(warps) = index.get_mut("warps").and_then(Value::as_array_mut) {
+        warps.retain(is_personal_warp);
+    }
+    index
+}
+
+fn filter_online_peer_plan_summaries(core: &Core, index: Value, peer_host: &str) -> Value {
+    let mut filtered = filter_peer_plan_summaries(index, peer_host);
+    if let Some(threads) = filtered.get_mut("threads").and_then(Value::as_array_mut) {
+        threads.retain(|t| {
+            t["id"]
+                .as_str()
+                .is_some_and(|tid| !is_known_foreign_thread(core, peer_host, tid))
+        });
+    }
+    if let Some(plans) = filtered.get_mut("plans").and_then(Value::as_array_mut) {
+        plans.retain(|p| {
+            p["threadId"]
+                .as_str()
+                .is_some_and(|tid| !is_known_foreign_thread(core, peer_host, tid))
+        });
+    }
+    filtered
+}
+
+fn peer_owned_artifact_thread_ids(
+    core: &Core,
+    summaries: &Value,
+    peer_host: &str,
+) -> HashSet<String> {
+    summaries["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["deleted"] != true && t["host"].as_str() == Some(peer_host))
+        .filter_map(|t| t["id"].as_str().filter(|s| !s.is_empty()))
+        .filter(|tid| !is_known_foreign_thread(core, peer_host, tid))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn peer_owned_thread_ids_from_snapshot(
+    core: &Core,
+    snapshot: &Value,
+    peer_host: &str,
+) -> HashSet<String> {
+    snapshot["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["deleted"] != true && t["host"].as_str() == Some(peer_host))
+        .filter_map(|t| t["id"].as_str().filter(|s| !s.is_empty()))
+        .filter(|tid| !is_known_foreign_thread(core, peer_host, tid))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn strip_brief_scheme(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed.get(..6) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("brief:") => trimmed[6..].trim(),
+        _ => trimmed,
+    }
+}
+
+async fn read_brief_from_peer(core: &Core, peer: &Peer, args: Value) -> Result<Value> {
+    let requested_id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(raw) = requested_id else {
+        let raw_index = peer
+            .call(Request::Workflow {
+                thread_id: String::new(),
+                operation: "plans".to_owned(),
+                input: Some(json!({"local": true, "summaries": true})),
+            })
+            .await?;
+        let filtered = filter_online_peer_plan_summaries(core, raw_index, &peer.host);
+        let briefs: Vec<Value> = filtered["plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|artifact| artifact["kind"] == "brief")
+            .cloned()
+            .collect();
+        return Ok(json!({"briefs": briefs, "unreachable": []}));
+    };
+    let id = strip_brief_scheme(&raw);
+    if id.is_empty() {
+        bail!("No brief {raw}");
+    }
+    let (mut brief, owned_tids) = if crate::records::is_id_prefix(id) && id.len() < 36 {
+        let raw_index = peer
+            .call(Request::Workflow {
+                thread_id: String::new(),
+                operation: "plans".to_owned(),
+                input: Some(json!({"local": true, "summaries": true})),
+            })
+            .await?;
+        let owned = peer_owned_artifact_thread_ids(core, &raw_index, &peer.host);
+        let filtered = filter_online_peer_plan_summaries(core, raw_index, &peer.host);
+        let needle = id.to_ascii_lowercase();
+        let matches: Vec<&str> = filtered["plans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|artifact| artifact["kind"] == "brief")
+            .filter_map(|artifact| artifact["id"].as_str())
+            .filter(|cand| cand.to_ascii_lowercase().starts_with(&needle))
+            .collect();
+        let full_id = match matches.as_slice() {
+            [] => bail!("No brief {id}"),
+            [single] => (*single).to_owned(),
+            _ => bail!("Brief prefix {id} is ambiguous"),
+        };
+        let fetched = peer
+            .call(Request::Workflow {
+                thread_id: String::new(),
+                operation: "plan".to_owned(),
+                input: Some(json!({"id": full_id, "local": true})),
+            })
+            .await?;
+        (fetched, owned)
+    } else {
+        let full_id = if crate::records::is_id_prefix(id) {
+            id.to_ascii_lowercase()
+        } else {
+            id.to_owned()
+        };
+        let (fetched, summaries) = tokio::try_join!(
+            peer.call(Request::Workflow {
+                thread_id: String::new(),
+                operation: "plan".to_owned(),
+                input: Some(json!({"id": full_id, "local": true})),
+            }),
+            peer.call(Request::Workflow {
+                thread_id: String::new(),
+                operation: "plans".to_owned(),
+                input: Some(json!({"local": true, "summaries": true})),
+            }),
+        )?;
+        let owned = peer_owned_artifact_thread_ids(core, &summaries, &peer.host);
+        (fetched, owned)
+    };
+    if brief.is_null()
+        || brief["kind"] != "brief"
+        || !brief["threadId"]
+            .as_str()
+            .is_some_and(|tid| owned_tids.contains(tid))
+        || brief
+            .get("host")
+            .and_then(Value::as_str)
+            .is_some_and(|h| h != peer.host)
+    {
+        bail!("No brief {id}");
+    }
+    if brief.get("host").is_none() {
+        brief["host"] = json!(peer.host);
+    }
+    Ok(brief)
+}
+
+async fn build_plan_local(core: &Core, args: BuildPlanPhoneArgs) -> Result<Value> {
+    let plan_id = args.id.trim().to_owned();
+    anyhow::ensure!(!plan_id.is_empty(), "Missing plan id");
+    let explicit_tid = args
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let thread_id = {
+        let reader = core.state.reader.lock();
+        let plan = reader.plan(&plan_id)?;
+        let tid = match explicit_tid {
+            Some(tid) => {
+                if !plan.is_null()
+                    && let Some(owner) = plan["threadId"].as_str()
+                    && owner != tid
+                {
+                    bail!("Plan not found in this thread");
+                }
+                tid
+            }
+            None => {
+                if plan.is_null() {
+                    bail!("Plan {plan_id} not found");
+                }
+                plan["threadId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Plan is missing its owning thread")?
+                    .to_owned()
+            }
+        };
+        let thread = reader.thread(&tid)?;
+        anyhow::ensure!(
+            reader.owns(&thread),
+            "Thread {tid} does not belong to host {}",
+            core.state.host
+        );
+        tid
+    };
+    crate::workflow::execute(
+        core,
+        &thread_id,
+        "build_plan",
+        json!({"id": plan_id, "revision": args.revision}),
+        false,
+    )
+    .await?;
+    let build_request = core
+        .state
+        .reader
+        .lock()
+        .plan(&plan_id)
+        .ok()
+        .and_then(|p| p.get("buildRequest").cloned())
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "id": plan_id,
+        "threadId": thread_id,
+        "builtRevision": args.revision,
+        "buildRequest": build_request,
+    }))
+}
+
+async fn build_plan_peer(core: &Core, peer: &Peer, args: BuildPlanPhoneArgs) -> Result<Value> {
+    let plan_id = args.id.trim().to_owned();
+    anyhow::ensure!(!plan_id.is_empty(), "Missing plan id");
+    let explicit_tid = args
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let thread_id = match explicit_tid {
+        Some(tid) => {
+            ensure_not_foreign_thread(core, &peer.host, &tid)?;
+            tid
+        }
+        None => {
+            let summaries = peer
+                .call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "plans".to_owned(),
+                    input: Some(json!({"local": true, "summaries": true})),
+                })
+                .await?;
+            let filtered = filter_online_peer_plan_summaries(core, summaries, &peer.host);
+            let found = filtered["plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["id"].as_str() == Some(plan_id.as_str()) && p["kind"] != "brief")
+                .context(format!("Plan {plan_id} not found"))?;
+            found["threadId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Plan is missing its owning thread")?
+                .to_owned()
+        }
+    };
+    peer.call(Request::Workflow {
+        thread_id: thread_id.clone(),
+        operation: "build_plan".to_owned(),
+        input: Some(json!({"id": plan_id, "revision": args.revision})),
+    })
+    .await?;
+    let build_request = peer
+        .call(Request::Workflow {
+            thread_id: String::new(),
+            operation: "plan".to_owned(),
+            input: Some(json!({"id": plan_id, "local": true})),
+        })
+        .await
+        .ok()
+        .and_then(|p| p.get("buildRequest").cloned())
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "id": plan_id,
+        "threadId": thread_id,
+        "builtRevision": args.revision,
+        "buildRequest": build_request,
+    }))
+}
+
+fn normalize_merge_method(raw: Option<&str>) -> Result<&'static str> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("squash")
+    {
+        "squash" => Ok("squash"),
+        "rebase" => Ok("rebase"),
+        "merge" => Ok("merge"),
+        other => bail!("method must be squash, rebase, or merge, got {other:?}"),
+    }
+}
+
+async fn merge_pr_local(core: &Core, args: MergePrPhoneArgs) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+
+    let method = normalize_merge_method(args.method.as_deref())?;
+    let url = args
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref u) = url {
+        crate::pr::parse_url(u)?;
+    }
+    let explicit_tid = args
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let thread_id = {
+        let reader = core.state.reader.lock();
+        let tid = match explicit_tid {
+            Some(tid) => tid,
+            None => {
+                let Some(ref u) = url else {
+                    bail!("Missing threadId or pull request URL");
+                };
+                reader
+                    .conn
+                    .query_row(
+                        "SELECT thread_id FROM prs
+                         WHERE lower(id)=lower(?1)
+                           AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)
+                         ORDER BY id=?1 DESC LIMIT 1",
+                        [u],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .with_context(|| {
+                        format!(
+                            "No thread on host {} owns pull request {u}; pass threadId",
+                            core.state.host
+                        )
+                    })?
+            }
+        };
+        let thread = reader.thread(&tid)?;
+        anyhow::ensure!(
+            reader.owns(&thread),
+            "Thread {tid} does not belong to host {}",
+            core.state.host
+        );
+        tid
+    };
+    let mut input = json!({"method": method});
+    if let Some(u) = url {
+        input["url"] = json!(u);
+    }
+    crate::workflow::execute(core, &thread_id, "merge_pr", input, false).await
+}
+
+async fn merge_pr_peer(core: &Core, peer: &Peer, args: MergePrPhoneArgs) -> Result<Value> {
+    let method = normalize_merge_method(args.method.as_deref())?;
+    let url = args
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref u) = url {
+        crate::pr::parse_url(u)?;
+    }
+    let explicit_tid = args
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let thread_id = match explicit_tid {
+        Some(tid) => {
+            ensure_not_foreign_thread(core, &peer.host, &tid)?;
+            let snapshot = peer.call(Request::Snapshot).await?;
+            let owned = peer_owned_thread_ids_from_snapshot(core, &snapshot, &peer.host);
+            anyhow::ensure!(
+                owned.contains(&tid),
+                "Thread {tid} does not belong to host {}",
+                peer.host
+            );
+            tid
+        }
+        None => {
+            let Some(ref u) = url else {
+                bail!("Missing threadId or pull request URL");
+            };
+            let (snapshot, pr_index) = tokio::try_join!(
+                peer.call(Request::Snapshot),
+                peer.call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "pr_index".to_owned(),
+                    input: Some(json!({"openOnly": false})),
+                }),
+            )?;
+            let owned = peer_owned_thread_ids_from_snapshot(core, &snapshot, &peer.host);
+            let needle = u.to_ascii_lowercase();
+            pr_index["prs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|pr| {
+                    let cand_url = pr["url"].as_str().or_else(|| pr["id"].as_str())?;
+                    if cand_url.to_ascii_lowercase() != needle {
+                        return None;
+                    }
+                    let tid = pr["threadId"].as_str()?;
+                    owned.contains(tid).then(|| tid.to_owned())
+                })
+                .with_context(|| {
+                    format!(
+                        "No thread on host {} owns pull request {u}; pass threadId",
+                        peer.host
+                    )
+                })?
+        }
+    };
+    let mut input = json!({"method": method});
+    if let Some(u) = url {
+        input["url"] = json!(u);
+    }
+    peer.call(Request::Workflow {
+        thread_id,
+        operation: "merge_pr".to_owned(),
+        input: Some(input),
+    })
+    .await
+}
+
+fn format_items_headers_from_slice(
+    thread_id: &str,
+    items_slice: &[Value],
+    from: i64,
+    through: i64,
+    limit_bytes: Option<usize>,
+) -> Value {
+    let limit = crate::sync::bytes(limit_bytes);
+    let mut out = Vec::new();
+    let mut held = 0usize;
+    let mut next = None;
+    for raw in items_slice {
+        let Some(seq) = raw["seq"].as_i64() else {
+            continue;
+        };
+        if seq < from {
+            continue;
+        }
+        if seq > through {
+            break;
+        }
+        if held >= limit {
+            next = Some(seq);
+            break;
+        }
+        let mut item = raw.clone();
+        if let Some(output_str) = item
+            .pointer("/tool/output")
+            .and_then(Value::as_str)
+            .map(str::len)
+        {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("text");
+            }
+            if let Some(tool) = item.get_mut("tool").and_then(Value::as_object_mut) {
+                tool.remove("output");
+                tool.insert("outputBytes".to_owned(), json!(output_str));
+            }
+        }
+        let mut header = crate::turns::entry(item, seq);
+        phone_item_answer_fallback(&mut header);
+        held += header.to_string().len();
+        out.push(header);
+    }
+    json!({"threadId": thread_id, "items": out, "next": next})
+}
+
+fn format_body_chunk_from_item(args: &crate::item_pages::BodyArgs, item: &Value) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+
+    let whole = match args.part {
+        crate::item_pages::Part::Text => item["text"].as_str().unwrap_or_default(),
+        crate::item_pages::Part::Output => item
+            .pointer("/tool/output")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    };
+    anyhow::ensure!(
+        whole.is_char_boundary(args.offset),
+        "Offset {} is not the start of a character in the {} bytes of item {}",
+        args.offset,
+        whole.len(),
+        args.item_id
+    );
+    let mut end = whole
+        .len()
+        .min(args.offset + crate::sync::bytes(args.limit_bytes));
+    while !whole.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(json!({
+        "threadId": args.thread_id,
+        "itemId": args.item_id,
+        "bytes": whole.len(),
+        "hash": hex::encode(Sha256::digest(whole.as_bytes())),
+        "offset": args.offset,
+        "text": &whole[args.offset..end],
+        "next": (end < whole.len()).then_some(end),
+    }))
+}
+
+async fn answer_offline_peer(core: &Core, peer: &Peer, call: &str, args: Value) -> Result<Value> {
+    match call {
+        "transcript_page" => {
+            let TranscriptArgs {
+                thread_id, before, ..
+            } = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &thread_id)?;
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            let peer_name = peer.name.clone();
+            let since = peer.session.state()["since"].as_str().map(str::to_owned);
+            let mut page = tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let thread = reader
+                    .find_thread(&thread_id)?
+                    .filter(|t| !t.deleted && t.host == peer_host)
+                    .with_context(|| {
+                        format!(
+                            "Linked host {peer_name} is offline and thread {thread_id} is not cached locally"
+                        )
+                    })?;
+                let mut page = reader.transcript_page(&thread.id, before)?;
+                let mut marker = json!({
+                    "host": peer_name,
+                    "state": "offline",
+                });
+                if let Some(since) = since {
+                    marker["since"] = json!(since);
+                }
+                page["stale"] = marker;
+                Ok(page)
+            })
+            .await
+            .context("joining offline peer transcript page")??;
+            apply_phone_transcript_fallback(&mut page);
+            Ok(page)
+        }
+        "snapshot" => {
+            let snap_args =
+                serde_json::from_value::<Option<SnapshotArgs>>(args)?.unwrap_or_default();
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            let cached_repos = peer.repo_urls.lock().clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let mut snapshot = reader.startup_snapshot()?;
+                let mut repo_urls = reader.repo_urls().unwrap_or_default();
+                if let Some(map) = cached_repos.as_object() {
+                    for (tid, url) in map {
+                        if let Some(u) = url.as_str() {
+                            repo_urls.insert(tid.clone(), u.to_owned());
+                        }
+                    }
+                }
+                snapshot["repoUrls"] = json!(repo_urls);
+                snapshot["warps"] = json!(reader.warps()?);
+                Ok(phone_snapshot_from_peer(
+                    snapshot,
+                    &peer_host,
+                    offline_phone_capabilities(),
+                    snap_args,
+                ))
+            })
+            .await
+            .context("joining offline peer snapshot")?
+        }
+        "sync" if args["replica"] == true => offline_peer_replica_sync(core, peer, args).await,
+        "needs" => Ok(crate::mobile_needs::read_peer(peer)),
+        "dashboard" => {
+            let dash_args = serde_json::from_value::<Option<crate::mobile_dashboard::Args>>(args)?
+                .unwrap_or_default();
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::mobile_dashboard::read_for_host(
+                    &core_cl.state.reader.lock(),
+                    Some(&peer_host),
+                    dash_args,
+                )
+            })
+            .await
+            .context("joining offline peer dashboard")?
+        }
+        "plans" => {
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                Ok(filter_peer_plan_summaries(
+                    reader.plan_summaries()?,
+                    &peer_host,
+                ))
+            })
+            .await
+            .context("joining offline peer plans")?
+        }
+        "plan" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .context("Missing plan id")?
+                .to_owned();
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let mut plan = reader.plan(&id)?;
+                if !plan.is_null() {
+                    let owned = plan["threadId"]
+                        .as_str()
+                        .and_then(|tid| reader.find_thread(tid).ok().flatten())
+                        .is_some_and(|t| !t.deleted && t.host == peer_host);
+                    if !owned {
+                        return Ok(Value::Null);
+                    }
+                    if plan.get("host").is_none() {
+                        plan["host"] = json!(peer_host);
+                    }
+                }
+                Ok(plan)
+            })
+            .await
+            .context("joining offline peer plan")?
+        }
+        "read_brief" => {
+            let requested_id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            let peer_name = peer.name.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let Some(raw) = requested_id else {
+                    let filtered = filter_peer_plan_summaries(reader.plan_summaries()?, &peer_host);
+                    let briefs: Vec<Value> = filtered["plans"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|artifact| artifact["kind"] == "brief")
+                        .cloned()
+                        .collect();
+                    return Ok(json!({
+                        "briefs": briefs,
+                        "unreachable": [{"name": peer_name, "error": "offline"}],
+                    }));
+                };
+                let id = strip_brief_scheme(&raw);
+                if id.is_empty() {
+                    bail!("No brief {raw}");
+                }
+                let mut matches: Vec<Value> = reader
+                    .plans_matching(id)?
+                    .into_iter()
+                    .filter(|item| {
+                        item["kind"] == "brief"
+                            && item["threadId"]
+                                .as_str()
+                                .and_then(|tid| reader.find_thread(tid).ok().flatten())
+                                .is_some_and(|t| !t.deleted && t.host == peer_host)
+                    })
+                    .collect();
+                match matches.len() {
+                    0 => bail!(
+                        "Linked host {peer_name} is offline and brief {id} is not cached locally"
+                    ),
+                    1 => {
+                        let mut brief = matches.remove(0);
+                        if brief.get("host").is_none() {
+                            brief["host"] = json!(peer_host);
+                        }
+                        Ok(brief)
+                    }
+                    _ => bail!("Brief prefix {id} is ambiguous"),
+                }
+            })
+            .await
+            .context("joining offline peer read_brief")?
+        }
+        "items" => {
+            let item_args: crate::item_pages::ItemsArgs = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &item_args.thread_id)?;
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            let peer_name = peer.name.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let found = reader
+                    .find_thread(&item_args.thread_id)?
+                    .filter(|t| !t.deleted && t.host == peer_host)
+                    .with_context(|| {
+                        format!(
+                            "Linked host {peer_name} is offline and thread {} is not cached locally",
+                            item_args.thread_id
+                        )
+                    })?;
+                // Read as this host's own items are: tool output is left
+                // out before a row leaves the database, and nothing is read
+                // past the page.
+                let mut page = crate::item_pages::stored_headers(
+                    &reader.conn,
+                    crate::item_pages::ItemsArgs {
+                        thread_id: found.id,
+                        ..item_args
+                    },
+                )?;
+                for item in page
+                    .get_mut("items")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    phone_item_answer_fallback(item);
+                }
+                Ok(page)
+            })
+            .await
+            .context("joining offline peer items")?
+        }
+        "body" => {
+            let body_args: crate::item_pages::BodyArgs = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &body_args.thread_id)?;
+            let core_cl = core.clone();
+            let peer_host = peer.host.clone();
+            let peer_name = peer.name.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let reader = core_cl.state.reader.lock();
+                let found = reader
+                    .find_thread(&body_args.thread_id)?
+                    .filter(|t| !t.deleted && t.host == peer_host)
+                    .with_context(|| {
+                        format!(
+                            "Linked host {peer_name} is offline and thread {} is not cached locally",
+                            body_args.thread_id
+                        )
+                    })?;
+                let item = reader
+                    .item(&found.id, &body_args.item_id)?
+                    .with_context(|| {
+                        format!(
+                            "Linked host {peer_name} is offline and item {} is not cached locally",
+                            body_args.item_id
+                        )
+                    })?;
+                format_body_chunk_from_item(&body_args, &item)
+            })
+            .await
+            .context("joining offline peer body")?
+        }
+        _ => bail!(
+            "Linked host {} ({}) is offline (not connected)",
+            peer.name,
+            peer.host
+        ),
+    }
+}
+
+async fn offline_peer_replica_sync(core: &Core, peer: &Peer, args: Value) -> Result<Value> {
+    let parsed: crate::sync::ReplicaArgs = serde_json::from_value(args)?;
+    let core_cl = core.clone();
+    let peer_host = peer.host.clone();
+    let cached_needs = peer.needs_human.lock().clone();
+    let cached_repos = peer.repo_urls.lock().clone();
+    let emitted = core
+        .state
+        .emit_seq
+        .load(std::sync::atomic::Ordering::Acquire);
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let reader = core_cl.state.reader.lock();
+        let tx = reader.conn.unchecked_transaction()?;
+        let head = crate::log::head(&tx)?;
+        let hub_gen = crate::log::generation(&tx)?;
+        let offline_gen = format!("offline:{hub_gen}:{peer_host}");
+        let max_bytes = if parsed.boot.is_some() {
+            256 * 1024
+        } else {
+            60 * 1024
+        };
+        let limit = parsed.limit_bytes.unwrap_or(16 * 1024).clamp(1024, max_bytes);
+
+        let build_thread_entry = |tid: &str, view: Option<&crate::model::Thread>, refreshed: bool| -> Result<Value> {
+            let mut row = json!({});
+            match view {
+                Some(view) => {
+                    row["flags"] = json!(view.flags);
+                    row["thread"] = json!(view);
+                    let db_max_seq: Option<i64> = tx
+                        .query_row(
+                            "SELECT max(seq) FROM items INDEXED BY items_thread_seq WHERE thread_id=?1",
+                            [tid],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if let Some(seq) = db_max_seq {
+                        row["items"] = json!(true);
+                        row["maxItemSeq"] = json!(seq);
+                    }
+                    let mut open: Vec<Value> = rows(
+                        &tx,
+                        "SELECT json_set(body,'$.seq',seq) FROM items INDEXED BY items_replica_refresh
+                            WHERE thread_id=?1 AND (json_extract(body,'$.state') IN ('running','pending')
+                                OR (json_extract(body,'$.kind') IN ('system','question','approval') AND json_extract(body,'$.state')!='resolved'))
+                            ORDER BY seq",
+                        [tid],
+                    )?
+                    .into_iter()
+                    .filter(crate::sync::open_item)
+                    .collect();
+                    for item in &mut open {
+                        phone_item_answer_fallback(item);
+                    }
+                    row["openItems"] = json!(open);
+                }
+                None => row["gone"] = json!(true),
+            }
+            if refreshed {
+                row["refreshed"] = json!(true);
+            }
+            Ok(json!({"tbl": "thread", "key": tid, "thread": tid, "row": row}))
+        };
+
+        if let Some(boot) = &parsed.boot {
+            let through = match parsed.through {
+                None => head,
+                Some(t) if parsed.generation == offline_gen => crate::log::Seq(t),
+                Some(_) => return Ok(json!({"rebase": true})),
+            };
+            let ids: Vec<String> = tx
+                .prepare_cached(
+                    "SELECT id FROM threads
+                     WHERE json_extract(body,'$.host')=?1
+                       AND coalesce(json_extract(body,'$.deleted'),0)=0
+                       AND id>?2
+                     ORDER BY id LIMIT 256",
+                )?
+                .query_map(rusqlite::params![peer_host, boot], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut found_threads = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(t) = reader.find_thread(id)?.filter(|t| !t.deleted && t.host == peer_host) {
+                    found_threads.push(t);
+                }
+            }
+            let views: HashMap<String, crate::model::Thread> = reader
+                .views(&found_threads)?
+                .into_iter()
+                .map(|t| (t.id.clone(), t))
+                .collect();
+            let mut entries = Vec::new();
+            let mut used = 256usize;
+            let mut last_id: Option<String> = None;
+            let mut next: Option<String> = None;
+            for id in &ids {
+                let thread_ent = build_thread_entry(id, views.get(id), false)?;
+                let mut thread_batch = vec![thread_ent];
+                let queued = reader.queued(Some(id))?;
+                if !queued.is_empty() {
+                    let flags = views.get(id).map(|v| &v.flags);
+                    thread_batch.push(json!({
+                        "tbl": "queue",
+                        "key": id,
+                        "thread": id,
+                        "row": {"flags": flags},
+                    }));
+                    for msg in queued {
+                        let mut msg_val = serde_json::to_value(msg)?;
+                        phone_item_answer_fallback(&mut msg_val);
+                        let key = msg_val["id"].clone();
+                        thread_batch.push(json!({
+                            "tbl": "queued",
+                            "key": key,
+                            "thread": id,
+                            "row": msg_val,
+                        }));
+                    }
+                }
+                let pending = reader.inbox_pending(id)?;
+                if pending > 0 {
+                    thread_batch.push(json!({
+                        "tbl": "inbox",
+                        "key": id,
+                        "thread": id,
+                        "row": pending,
+                    }));
+                }
+                let batch_bytes: usize = thread_batch
+                    .iter()
+                    .map(|e| crate::peers::json_bytes(e) + 1)
+                    .sum();
+                if last_id.is_some() && used + batch_bytes > limit {
+                    next = last_id.clone();
+                    break;
+                }
+                used += batch_bytes;
+                last_id = Some(id.clone());
+                entries.extend(thread_batch);
+            }
+            if next.is_none() && ids.len() == 256 {
+                next = ids.last().cloned();
+            }
+            let is_last = next.is_none();
+            if is_last {
+                for req in reader.outstanding_requests()? {
+                    let owned_req = req["threadId"]
+                        .as_str()
+                        .and_then(|tid| reader.find_thread(tid).ok().flatten())
+                        .is_some_and(|t| t.host == peer_host);
+                    if owned_req {
+                        let key = req["id"].as_str().unwrap_or_default().to_owned();
+                        let callee = req["threadId"].clone();
+                        entries.push(json!({
+                            "tbl": "request",
+                            "key": key,
+                            "thread": callee,
+                            "row": req,
+                        }));
+                    }
+                }
+                for warp in reader.warps()? {
+                    if warp.shared_host.is_none() {
+                        entries.push(json!({"tbl": "warp", "key": warp.id, "row": warp}));
+                    }
+                }
+                for dissolved in reader.dissolved_warps()? {
+                    entries.push(json!({"tbl": "dissolved", "key": dissolved, "row": true}));
+                }
+                for (idx, need) in cached_needs
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| {
+                        item.get("ownerHost")
+                            .and_then(Value::as_str)
+                            .is_none_or(|h| h == peer_host)
+                            && item
+                                .get("host")
+                                .and_then(Value::as_str)
+                                .is_none_or(|h| h == peer_host)
+                    })
+                    .enumerate()
+                {
+                    let mut row = need.clone();
+                    if row.get("ownerHost").is_none() {
+                        row["ownerHost"] = json!(peer_host);
+                    }
+                    let thread = row["threadId"].clone();
+                    entries.push(json!({
+                        "tbl": "need",
+                        "key": idx.to_string(),
+                        "thread": thread,
+                        "row": row,
+                    }));
+                }
+                let mut repo_map = reader.repo_urls().unwrap_or_default();
+                if let Some(obj) = cached_repos.as_object() {
+                    for (tid, url) in obj {
+                        if let Some(u) = url.as_str() {
+                            repo_map.insert(tid.clone(), u.to_owned());
+                        }
+                    }
+                }
+                for (tid, url) in repo_map {
+                    if reader
+                        .find_thread(&tid)?
+                        .is_some_and(|t| !t.deleted && t.host == peer_host)
+                    {
+                        entries.push(json!({
+                            "tbl": "repo",
+                            "key": tid,
+                            "thread": tid,
+                            "row": url,
+                        }));
+                    }
+                }
+            }
+            return Ok(json!({
+                "entries": entries,
+                "generation": offline_gen,
+                "through": through,
+                "next": next,
+                "requests": is_last,
+                "warps": is_last,
+                "needs": is_last,
+                "emptyUnnamed": true,
+                "boot": true,
+                "emitSeq": emitted,
+            }));
+        }
+
+        let Some(after) = parsed.after else {
+            bail!("a replica read names a cursor (after) or a boot page (boot)");
+        };
+        if parsed.generation != offline_gen || after > head.0 {
+            return Ok(json!({"rebase": true}));
+        }
+        let mut entries = Vec::new();
+        if !parsed.refresh.is_empty() {
+            let mut found = Vec::new();
+            for tid in &parsed.refresh {
+                if let Some(t) = reader.find_thread(tid)?.filter(|t| !t.deleted && t.host == peer_host) {
+                    found.push(t);
+                }
+            }
+            let views: HashMap<String, crate::model::Thread> = reader
+                .views(&found)?
+                .into_iter()
+                .map(|t| (t.id.clone(), t))
+                .collect();
+            for tid in &parsed.refresh {
+                entries.push(build_thread_entry(tid, views.get(tid), true)?);
+            }
+        }
+        Ok(json!({
+            "entries": entries,
+            "generation": offline_gen,
+            "through": head,
+            "more": false,
+            "requests": false,
+            "warps": false,
+            "needs": false,
+            "queuedAll": false,
+            "inboxAll": false,
+            "emitSeq": emitted,
+        }))
+    })
+    .await
+    .context("joining offline peer replica sync")?
 }
 
 async fn answer_peer(
@@ -1100,25 +2994,322 @@ async fn answer_peer(
             )
         }
         "transcript_page" => {
-            let TranscriptArgs { thread_id, before } = serde_json::from_value(args)?;
-            let mut page = peer
+            let TranscriptArgs {
+                thread_id,
+                before,
+                allow_stale,
+            } = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &thread_id)?;
+            let mut page = match peer
                 .call(Request::TranscriptPage {
-                    thread_id,
+                    thread_id: thread_id.clone(),
                     before,
-                    allow_stale: false,
+                    allow_stale,
+                })
+                .await
+            {
+                Ok(reply) => reply,
+                Err(err) if allow_stale && format!("{err:#}").contains(crate::link::LINK_ERROR) => {
+                    let core_cl = core.clone();
+                    let peer_host = peer.host.clone();
+                    let peer_name = peer.name.clone();
+                    tokio::task::spawn_blocking(move || -> Result<Value> {
+                        let reader = core_cl.state.reader.lock();
+                        let _snapshot = reader
+                            .conn
+                            .is_autocommit()
+                            .then(|| reader.conn.unchecked_transaction())
+                            .transpose()?;
+                        let thread = reader
+                            .find_thread(&thread_id)?
+                            .filter(|t| !t.deleted && t.host == peer_host)
+                            .with_context(|| format!("{err}"))?;
+                        let mut fallback = reader.transcript_page(&thread.id, before)?;
+                        fallback["stale"] = json!({
+                            "host": peer_name,
+                            "state": "fetching",
+                        });
+                        Ok(fallback)
+                    })
+                    .await
+                    .context("joining allow_stale peer transcript fallback")??
+                }
+                Err(err) => return Err(err),
+            };
+            apply_phone_transcript_fallback(&mut page);
+            Ok(page)
+        }
+        "directory" => {
+            peer.call(Request::Pull {
+                call: call.to_owned(),
+                args,
+                bulk: false,
+            })
+            .await
+        }
+        "sync" | "turns" => {
+            let is_replica = call == "sync" && args["replica"].as_bool() == Some(true);
+            let mut reply = peer
+                .call(Request::Pull {
+                    call: call.to_owned(),
+                    args,
+                    bulk: false,
                 })
                 .await?;
-            for key in ["items", "related"] {
-                for item in page
-                    .get_mut(key)
-                    .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                {
-                    phone_item_answer_fallback(item);
+            phone_sync_answer_fallback(&mut reply);
+            if is_replica
+                && reply["more"].as_bool() != Some(true)
+                && reply["next"].is_null()
+                && reply["bootTailPartial"].as_bool() != Some(true)
+            {
+                reply["capabilities"] = proxied_phone_capabilities(core, peer, &Value::Null);
+            }
+            Ok(reply)
+        }
+        "dashboard" => {
+            let dash_args = serde_json::from_value::<Option<crate::mobile_dashboard::Args>>(args)?
+                .unwrap_or_default();
+            let open = crate::mobile_dashboard::normalize_open(dash_args.open)?;
+            let open_len = open.len();
+            let (snapshot, pr_index, status_activity) = tokio::try_join!(
+                peer.call(Request::Snapshot),
+                peer.call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "pr_index".to_owned(),
+                    input: Some(json!({"openOnly": true})),
+                }),
+                peer.call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "status_activity".to_owned(),
+                    input: Some(json!({
+                        "local": true,
+                        "limit": crate::mobile_dashboard::ROW_LIMIT,
+                        "open": open,
+                    })),
+                }),
+            )?;
+            let owned_tids = peer_owned_thread_ids_from_snapshot(core, &snapshot, &peer.host);
+            crate::mobile_dashboard::format_peer_dashboard(
+                &peer.host,
+                &pr_index,
+                &status_activity,
+                open_len,
+                |tid| owned_tids.contains(tid),
+            )
+        }
+        "plans" => {
+            let reply = peer
+                .call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "plans".to_owned(),
+                    input: Some(json!({"local": true, "summaries": true})),
+                })
+                .await?;
+            Ok(filter_online_peer_plan_summaries(core, reply, &peer.host))
+        }
+        "plan" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .context("Missing plan id")?
+                .to_owned();
+            let (mut plan, summaries) = tokio::try_join!(
+                peer.call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "plan".to_owned(),
+                    input: Some(json!({"id": id, "local": true})),
+                }),
+                peer.call(Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "plans".to_owned(),
+                    input: Some(json!({"local": true, "summaries": true})),
+                }),
+            )?;
+            if !plan.is_null() {
+                let owned_tids = peer_owned_artifact_thread_ids(core, &summaries, &peer.host);
+                let owned = plan["threadId"]
+                    .as_str()
+                    .is_some_and(|tid| owned_tids.contains(tid))
+                    && plan
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .is_none_or(|h| h == peer.host);
+                if !owned {
+                    return Ok(Value::Null);
+                }
+                if plan.get("host").is_none() {
+                    plan["host"] = json!(peer.host);
                 }
             }
-            Ok(page)
+            Ok(plan)
+        }
+        "read_brief" => read_brief_from_peer(core, peer, args).await,
+        "build_plan" => {
+            let build_args: BuildPlanPhoneArgs = serde_json::from_value(args)?;
+            build_plan_peer(core, peer, build_args).await
+        }
+        "merge_pr" => {
+            let merge_args: MergePrPhoneArgs = serde_json::from_value(args)?;
+            merge_pr_peer(core, peer, merge_args).await
+        }
+        "models" => {
+            let list = peer
+                .call(Request::Backend {
+                    method: "models".to_owned(),
+                    params: json!({}),
+                })
+                .await?;
+            if list.get("defaultModel").is_some() {
+                Ok(list)
+            } else {
+                Ok(phone_models(&crate::config::Config::default(), list))
+            }
+        }
+        "items" => {
+            let item_args: crate::item_pages::ItemsArgs = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &item_args.thread_id)?;
+            let page = peer
+                .call(Request::ItemsSince {
+                    thread_id: item_args.thread_id.clone(),
+                    after_seq: item_args.from.saturating_sub(1),
+                    refresh: Vec::new(),
+                    gone_after: None,
+                    confirm: Vec::new(),
+                    limit_bytes: Some(256 * 1024),
+                    changed: false,
+                })
+                .await?;
+            if page["missing"] == true {
+                bail!("This host lists no thread {}", item_args.thread_id);
+            }
+            let slice = page["items"].as_array().map_or(&[][..], Vec::as_slice);
+            let mut formatted = format_items_headers_from_slice(
+                &item_args.thread_id,
+                slice,
+                item_args.from,
+                item_args.through,
+                item_args.limit_bytes,
+            );
+            if formatted["next"].is_null()
+                && page["more"] == true
+                && let Some(last_seq) = slice.last().and_then(|item| item["seq"].as_i64())
+                && last_seq < item_args.through
+            {
+                formatted["next"] = json!(last_seq.saturating_add(1));
+            }
+            Ok(formatted)
+        }
+        "body" => {
+            let body_args: crate::item_pages::BodyArgs = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &body_args.thread_id)?;
+            let reply = peer
+                .call(Request::ItemsSince {
+                    thread_id: body_args.thread_id.clone(),
+                    after_seq: i64::MAX,
+                    refresh: vec![body_args.item_id.clone()],
+                    gone_after: None,
+                    confirm: Vec::new(),
+                    limit_bytes: None,
+                    changed: false,
+                })
+                .await?;
+            if reply["missing"] == true {
+                bail!("This host lists no thread {}", body_args.thread_id);
+            }
+            let item = reply["items"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|i| i["id"].as_str() == Some(body_args.item_id.as_str()))
+                })
+                .with_context(|| {
+                    format!(
+                        "Thread {} has no item {}",
+                        body_args.thread_id, body_args.item_id
+                    )
+                })?;
+            format_body_chunk_from_item(&body_args, item)
+        }
+        "pr_check_log" => {
+            let PrCheckLogArgs {
+                thread_id,
+                url,
+                check,
+            } = serde_json::from_value(args)?;
+            anyhow::ensure!(!thread_id.trim().is_empty(), "Missing threadId");
+            ensure_not_foreign_thread(core, &peer.host, &thread_id)?;
+            let mut input = json!({"check": check});
+            if let Some(url) = url.filter(|u| !u.trim().is_empty()) {
+                input["url"] = json!(url);
+            }
+            peer.call(Request::Workflow {
+                thread_id,
+                operation: "pr_check_log".to_owned(),
+                input: Some(input),
+            })
+            .await
+        }
+        "list_dir" => {
+            peer.call(Request::Backend {
+                method: "list_dir".to_owned(),
+                params: args,
+            })
+            .await
+        }
+        "create_thread" => {
+            let args: NewThreadArgs = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                !args.prompt.trim().is_empty(),
+                "A new thread needs a first message"
+            );
+            create_thread_with_options_peer(
+                core,
+                peer,
+                CreateThreadWithOptionsArgs {
+                    id: Some(args.id),
+                    request: Some(args.request),
+                    prompt: args.prompt,
+                    warp: args.warp,
+                    cwd: None,
+                    create_worktree: false,
+                    branch: None,
+                    model: None,
+                    effort: None,
+                    context_window: None,
+                    title: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+        }
+        "create_thread_with_options" => {
+            let opts: CreateThreadWithOptionsArgs = serde_json::from_value(args)?;
+            create_thread_with_options_peer(core, peer, opts).await
+        }
+        "create_worktree" => {
+            let CreateWorktreePhoneArgs {
+                thread_id,
+                branch,
+                destination,
+            } = serde_json::from_value(args)?;
+            ensure_not_foreign_thread(core, &peer.host, &thread_id)?;
+            let mut input = json!({});
+            if let Some(branch) = branch.filter(|b| !b.trim().is_empty()) {
+                input["branch"] = json!(branch);
+            }
+            if let Some(dest) = destination.filter(|d| !d.trim().is_empty()) {
+                crate::legacy::reject_remote_cwd(&dest)?;
+                input["destination"] = json!(dest);
+            }
+            let mut reply = peer
+                .call(Request::Workflow {
+                    thread_id,
+                    operation: "create_worktree".to_owned(),
+                    input: Some(input),
+                })
+                .await?;
+            phone_thread(&mut reply);
+            Ok(reply)
         }
         "act" => {
             let ActArgs { mut action } = serde_json::from_value(args)?;
@@ -1206,25 +3397,7 @@ async fn answer_peer(
             })
             .await
         }
-        "needs" => {
-            let raw = peer.needs_human.lock().clone();
-            let needs: Vec<crate::needs_human::NeedsHuman> = raw
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|item| {
-                    item.get("ownerHost")
-                        .and_then(Value::as_str)
-                        .is_none_or(|host| host == peer.host)
-                        && item
-                            .get("host")
-                            .and_then(Value::as_str)
-                            .is_none_or(|host| host == peer.host)
-                })
-                .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                .collect();
-            Ok(crate::mobile_needs::format_rows(&needs))
-        }
+        "needs" => Ok(crate::mobile_needs::read_peer(peer)),
         "read_image" => {
             let ImageArgs { path, cwd } = serde_json::from_value(args)?;
             anyhow::ensure!(
@@ -1329,24 +3502,29 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             .context("joining the mobile dashboard")?
         }
         "transcript_page" => {
-            let TranscriptArgs { thread_id, before } = serde_json::from_value(args)?;
-            let mut page = crate::session::transcript_page(core, thread_id, before).await?;
-            for key in ["items", "related"] {
-                for item in page
-                    .get_mut(key)
-                    .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                {
-                    phone_item_answer_fallback(item);
-                }
-            }
+            let TranscriptArgs {
+                thread_id,
+                before,
+                allow_stale,
+            } = serde_json::from_value(args)?;
+            let mut page =
+                crate::session::transcript_page_with_stale(core, thread_id, before, allow_stale)
+                    .await?;
+            apply_phone_transcript_fallback(&mut page);
             Ok(page)
         }
         "directory" => crate::sync::answer(core, call, args).await,
         "sync" | "turns" => {
+            let is_replica = call == "sync" && args["replica"].as_bool() == Some(true);
             let mut reply = crate::sync::answer(core, call, args).await?;
             phone_sync_answer_fallback(&mut reply);
+            if is_replica
+                && reply["more"].as_bool() != Some(true)
+                && reply["next"].is_null()
+                && reply["bootTailPartial"].as_bool() != Some(true)
+            {
+                reply["capabilities"] = phone_capabilities();
+            }
             Ok(reply)
         }
         "items" => {
@@ -1581,6 +3759,64 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             .context("joining the phone plan read")?
         }
         "read_brief" => crate::briefs::read_for(core, None, args).await,
+        "build_plan" => {
+            let build_args: BuildPlanPhoneArgs = serde_json::from_value(args)?;
+            build_plan_local(core, build_args).await
+        }
+        "merge_pr" => {
+            let merge_args: MergePrPhoneArgs = serde_json::from_value(args)?;
+            merge_pr_local(core, merge_args).await
+        }
+        "pr_check_log" => {
+            let PrCheckLogArgs {
+                thread_id,
+                url,
+                check,
+            } = serde_json::from_value(args)?;
+            anyhow::ensure!(!thread_id.trim().is_empty(), "Missing threadId");
+            {
+                let reader = core.state.reader.lock();
+                let thread = reader.thread(&thread_id)?;
+                anyhow::ensure!(
+                    reader.owns(&thread),
+                    "Thread {thread_id} does not belong to host {}",
+                    core.state.host
+                );
+            }
+            let mut input = json!({"check": check});
+            if let Some(url) = url.filter(|u| !u.trim().is_empty()) {
+                input["url"] = json!(url);
+            }
+            crate::workflow::execute(core, &thread_id, "pr_check_log", input, false).await
+        }
+        "list_dir" => {
+            // A phone is not this computer's user: a shared daemon lists it
+            // no folders, as it lists none to a linked host.
+            if core.state.config.lock().shared_daemon.enabled {
+                bail!("Directory listing is not available on a shared daemon");
+            }
+            list_dir_local(core, args).await
+        }
+        "create_thread_with_options" => {
+            let opts: CreateThreadWithOptionsArgs = serde_json::from_value(args)?;
+            create_thread_with_options_local(core, opts).await
+        }
+        "create_worktree" => {
+            let CreateWorktreePhoneArgs {
+                thread_id,
+                branch,
+                destination,
+            } = serde_json::from_value(args)?;
+            let mut input = json!({});
+            if let Some(branch) = branch.filter(|b| !b.trim().is_empty()) {
+                input["branch"] = json!(branch);
+            }
+            if let Some(dest) = destination.filter(|d| !d.trim().is_empty()) {
+                crate::legacy::reject_remote_cwd(&dest)?;
+                input["destination"] = json!(dest);
+            }
+            crate::workflow::execute(core, &thread_id, "create_worktree", input, false).await
+        }
         "save_attachment" => {
             let AttachmentArgs {
                 name,

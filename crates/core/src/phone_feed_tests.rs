@@ -352,7 +352,7 @@ async fn direct_phone_feed_forwards_personal_peer_events_and_hosts_updates_witho
     relay_sub.watch(true);
 
     let (direct_tx, mut direct_rx) = mpsc::channel(16);
-    let initial = crate::remote_control::advertised_hosts(&core, &own);
+    let initial = crate::remote_control::advertised_hosts(&core, &own, false);
     let direct_sub =
         feed.subscribe_with_peers(&core.state.store.lock(), direct_tx, own.clone(), initial)?;
     direct_sub.watch(true);
@@ -487,7 +487,7 @@ async fn app_emit_wiring_forwards_hosts_owned_events_warps_and_withdrawals() -> 
         version: hub.state.version.clone(),
     };
     let (tx, mut rx) = mpsc::channel(64);
-    let initial = crate::remote_control::advertised_hosts(&hub, &own);
+    let initial = crate::remote_control::advertised_hosts(&hub, &own, false);
     let sub =
         hub.state
             .phone_feed
@@ -631,5 +631,203 @@ async fn app_emit_wiring_forwards_hosts_owned_events_warps_and_withdrawals() -> 
             .all(|v| v["payload"]["threadId"] != foreign_tid),
         "foreign threadDeleted must remain blocked"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_phone_that_asks_for_away_hosts_is_pushed_three_state_sync_transitions_and_one_that_does_not_only_connected_hosts()
+-> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TogglePeerSession {
+        connected: Arc<AtomicBool>,
+        shared: bool,
+        state_shared: bool,
+        direct_pair: bool,
+    }
+    impl crate::peers::Session for TogglePeerSession {
+        fn request(
+            &self,
+            _request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            Box::pin(async { Ok(Value::Null) })
+        }
+        fn connected(&self) -> bool {
+            self.connected.load(Ordering::Acquire)
+        }
+        fn is_shared(&self) -> bool {
+            self.shared
+        }
+        fn state(&self) -> Value {
+            let caps = if self.direct_pair {
+                vec![crate::link::PHONE_PAIR_OFFER]
+            } else {
+                Vec::new()
+            };
+            json!({
+                "state": if self.connected() { "connected" } else { "disconnected" },
+                "daemon": {
+                    "shared": self.state_shared,
+                    "capabilities": caps,
+                }
+            })
+        }
+    }
+
+    let _guard = crate::phones::lock_for_test().await;
+    let hub_root = tempfile::tempdir()?;
+    let hub = core(hub_root.path())?;
+    crate::phones::own_core_for_test(&hub);
+
+    let own = river_pilot_relay_protocol::HostInfo {
+        id: hub.state.host.clone(),
+        name: "Ada's Mac".into(),
+        protocol: river_pilot_relay_protocol::PROTOCOL,
+        version: hub.state.version.clone(),
+    };
+
+    let vm_connected = Arc::new(AtomicBool::new(false));
+    let vm_peer = Arc::new(crate::peers::Peer::new(
+        "peer-vm-1".into(),
+        "dev-vm".into(),
+        Arc::new(TogglePeerSession {
+            connected: vm_connected.clone(),
+            shared: false,
+            state_shared: false,
+            direct_pair: true,
+        }),
+    ));
+    let shared_peer = Arc::new(crate::peers::Peer::new(
+        "peer-shared-1".into(),
+        "team-shared".into(),
+        Arc::new(TogglePeerSession {
+            connected: Arc::new(AtomicBool::new(true)),
+            shared: true,
+            state_shared: false,
+            direct_pair: true,
+        }),
+    ));
+    let offline_state_shared_peer = Arc::new(crate::peers::Peer::new(
+        "peer-offline-shared".into(),
+        "offline-shared".into(),
+        Arc::new(TogglePeerSession {
+            connected: Arc::new(AtomicBool::new(false)),
+            shared: false,
+            state_shared: true,
+            direct_pair: false,
+        }),
+    ));
+    hub.state.peers.register(vm_peer.clone())?;
+    hub.state.peers.register(shared_peer)?;
+    hub.state.peers.register(offline_state_shared_peer)?;
+
+    // 1. A phone that has not asked for away hosts is advertised only this host while the
+    //    personal VM is offline. One that asked is advertised the VM with online=false,
+    //    synced=false, directPair=false; shared peers (live and remembered offline) are
+    //    excluded either way; legacy RelayToClient decodes it.
+    let connected_only = crate::remote_control::advertised_hosts(&hub, &own, false);
+    assert_eq!(connected_only.len(), 1, "{connected_only:?}");
+    assert_eq!(connected_only[0].id, hub.state.host);
+    let initial = crate::remote_control::advertised_hosts(&hub, &own, true);
+    assert_eq!(initial.len(), 2, "{initial:?}");
+    assert_eq!(initial[0].id, hub.state.host);
+    assert!(initial[0].online && initial[0].synced && !initial[0].direct_pair);
+    assert_eq!(initial[1].id, "peer-vm-1");
+    assert!(!initial[1].online && !initial[1].synced && !initial[1].direct_pair);
+    let initial_wire = serde_json::to_string(&crate::remote_control::hosts_frame(&initial))?;
+    assert!(initial_wire.starts_with("{\"type\":\"hosts\""));
+    let legacy_decoded: river_pilot_relay_protocol::RelayToClient =
+        serde_json::from_str(&initial_wire)?;
+    assert!(matches!(
+        legacy_decoded,
+        river_pilot_relay_protocol::RelayToClient::Hosts { ref hosts } if hosts.len() == 2
+    ));
+
+    // Both transports start as every session does, with the connected hosts. `legacy` never
+    // asks for more; `sub`'s phone makes the `away_hosts` call and is queued the whole list
+    // at once, the offline VM included.
+    let (legacy_tx, mut legacy_rx) = mpsc::channel(32);
+    let legacy = hub.state.phone_feed.subscribe_with_peers(
+        &hub.state.store.lock(),
+        legacy_tx,
+        own.clone(),
+        connected_only.clone(),
+    )?;
+    legacy.watch(true);
+    let (tx, mut rx) = mpsc::channel(32);
+    let sub = hub.state.phone_feed.subscribe_with_peers(
+        &hub.state.store.lock(),
+        tx.clone(),
+        own.clone(),
+        connected_only,
+    )?;
+    sub.watch(true);
+    hub.state.phone_feed.advertise_away_hosts(&hub, &tx);
+    let asked_frames = frames(&mut rx)?;
+    assert_eq!(asked_frames.len(), 1, "{asked_frames:?}");
+    assert_eq!(asked_frames[0]["type"], json!("hosts"));
+    assert_eq!(asked_frames[0]["hosts"], serde_json::to_value(&initial)?);
+    assert!(
+        frames(&mut legacy_rx)?.is_empty(),
+        "one phone's call changes nothing for another"
+    );
+
+    // 2. Peer connects (unsynced) -> `river-pilot-hosts` pushes online=true, synced=false, directPair=true.
+    vm_connected.store(true, Ordering::Release);
+    hub.emit("river-pilot-hosts", json!([]))?;
+    let legacy_connect_frames = frames(&mut legacy_rx)?;
+    assert_eq!(legacy_connect_frames.len(), 1, "{legacy_connect_frames:?}");
+    assert_eq!(
+        legacy_connect_frames[0]["hosts"][1]["id"],
+        json!("peer-vm-1"),
+        "a connected host is advertised to every phone"
+    );
+    let connect_frames = frames(&mut rx)?;
+    assert_eq!(connect_frames.len(), 1, "{connect_frames:?}");
+    assert_eq!(connect_frames[0]["type"], json!("hosts"));
+    assert_eq!(
+        connect_frames[0]["hosts"][1],
+        json!({
+            "id": "peer-vm-1",
+            "name": "dev-vm",
+            "protocol": river_pilot_relay_protocol::PROTOCOL,
+            "version": hub.state.version,
+            "online": true,
+            "synced": false,
+            "directPair": true,
+        })
+    );
+
+    // 3. Peer finishes `river-pilot-peer-synced` -> `Core::emit_from` pushes online=true, synced=true.
+    vm_peer.synced.store(true, Ordering::Release);
+    hub.emit_from(
+        "peer-vm-1",
+        "river-pilot-peer-synced",
+        json!({"host": "peer-vm-1"}),
+    )?;
+    let synced_frames = frames(&mut rx)?;
+    assert_eq!(synced_frames.len(), 1, "{synced_frames:?}");
+    assert_eq!(synced_frames[0]["hosts"][1]["online"], json!(true));
+    assert_eq!(synced_frames[0]["hosts"][1]["synced"], json!(true));
+
+    // 4. Peer disconnects (even while `vm_peer.synced` atomic stays true) -> online=false, synced=false, directPair=false.
+    vm_connected.store(false, Ordering::Release);
+    hub.emit("river-pilot-hosts", json!([]))?;
+    let offline_frames = frames(&mut rx)?;
+    assert_eq!(offline_frames.len(), 1, "{offline_frames:?}");
+    assert_eq!(offline_frames[0]["hosts"][1]["online"], json!(false));
+    assert_eq!(offline_frames[0]["hosts"][1]["synced"], json!(false));
+    assert_eq!(offline_frames[0]["hosts"][1]["directPair"], json!(false));
+    // A phone that never asked loses the host from its list, as before away hosts were
+    // advertised: it takes every advertised host to be one this route reaches now.
+    let legacy_offline_frames = frames(&mut legacy_rx)?;
+    let last = legacy_offline_frames.last().context("a hosts frame")?;
+    assert_eq!(
+        last["hosts"].as_array().map(Vec::len),
+        Some(1),
+        "{legacy_offline_frames:?}"
+    );
+    assert_eq!(last["hosts"][0]["id"], json!(hub.state.host));
     Ok(())
 }

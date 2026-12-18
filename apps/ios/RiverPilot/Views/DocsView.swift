@@ -1,8 +1,9 @@
 import RiverPilotKit
 import SwiftUI
 
-/// Read-only Plans & Briefs: a root page that fetches them from the host on
-/// appear, or the same page pushed for one host, and detail views that render Markdown.
+/// Plans & Briefs: every paired computer's as one list, or one computer's when
+/// pushed for it. What was listed before shows at once and is asked for again
+/// behind it. Briefs are unread until opened, and can be put away.
 struct DocsView: View {
     let model: AppModel
     var hostId: String?
@@ -11,15 +12,9 @@ struct DocsView: View {
     var preloadedPreviews: [String: DocPreview] = [:]
 
     @State var segment = DocSegment.plans
-    @State private var plans: [PlanSummary] = []
-    @State private var briefs: [BriefSummary] = []
-    /// The host has answered, so an empty list is known to be empty.
-    @State private var loaded = false
-    /// The host whose documents show: they stay while it is asked again.
-    @State private var shownHost: String?
-    /// Documents read so far, by `DocCard.version`.
+    @State var filter = BriefMarkState.Filter.all
+    /// Documents read so far, by a card's `key` and `version`.
     @State private var previews: [String: DocPreview] = [:]
-    @State private var error: String?
     @State private var scrolled = false
     @Environment(\.dynamicTypeSize) private var textSize
 
@@ -27,35 +22,38 @@ struct DocsView: View {
     private var large: Bool { textSize.isAccessibilitySize }
 
     private var store: ThreadStore { model.store }
-    private var resolvedHost: String? { hostId ?? model.selectedHost?.id }
+    private var index: DocumentIndex { model.documents }
+    private var marks: BriefMarks { model.briefMarks }
+    /// The computers whose documents show.
+    private var hosts: [String] { hostId.map { [$0] } ?? store.hosts.map(\.id) }
 
     var body: some View {
-        let host = resolvedHost.flatMap { store.host($0) }
-        let supported = preloadedPlans != nil || host?.snapshot?.capabilities?.documents == true
-        let waiting = preloadedPlans == nil && resolvedHost != nil && host?.snapshot == nil
+        let hosts = hosts
+        let known = hosts.compactMap { store.host($0) }
+        let listed = preloadedPlans != nil || hosts.contains { index.hasListed($0) }
+        let supported = known.contains { $0.snapshot?.capabilities?.documents == true }
+        let waiting = known.contains { $0.snapshot == nil }
         let page = ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                if supported {
-                    list
+                if listed || supported {
+                    list(hosts: hosts, listed: listed)
+                } else if hosts.isEmpty || known.isEmpty {
+                    ContentUnavailableView("No computer connected", systemImage: "desktopcomputer",
+                        description: Text("Connect to a River Pilot to see its plans and briefs."))
                 } else if waiting {
                     ContentUnavailableView("Loading…", systemImage: "clock",
                         description: Text("Waiting for your computer to respond."))
-                } else if resolvedHost != nil {
+                } else {
                     ContentUnavailableView("Update your computer", systemImage: "arrow.clockwise",
                         description: Text("Plans & Briefs require a newer River Pilot on your computer."))
-                } else {
-                    ContentUnavailableView("No computer connected", systemImage: "desktopcomputer",
-                        description: Text("Connect to a River Pilot to see its plans and briefs."))
                 }
             }
             .padding(.horizontal, Theme.Metrics.margin)
         }
         .contentMargins(.bottom, Theme.Metrics.dockClearance, for: .scrollContent)
-        .onAppear { refresh() }
-        .onChange(of: resolvedHost) { _, _ in refresh() }
-        // A computer that answers after the page opened is asked then.
-        .onChange(of: supported) { _, now in if now { refresh() } }
-        .refreshable { refresh() }
+        // Asked on opening, and again whenever a computer comes back or answers for the first time.
+        .task(id: DocumentIndex.sources(store: store)) { await refresh() }
+        .refreshable { await refresh() }
         if hostId == nil {
             page.onScrolledPastHeader($scrolled).rootChrome(model: model, title: "Docs", scrolled: scrolled)
         } else {
@@ -63,126 +61,264 @@ struct DocsView: View {
         }
     }
 
+    private var plans: [Listed<PlanSummary>] {
+        if let preloadedPlans { return preloadedPlans.map { Listed(host: "", owner: "", doc: $0, documentId: $0.id, at: $0.at) } }
+        return index.plans(hosts: hosts)
+    }
+
+    private var briefs: [Listed<BriefSummary>] {
+        if preloadedPlans != nil {
+            return (preloadedBriefs ?? []).map { Listed(host: "", owner: "", doc: $0, documentId: $0.id, at: $0.at) }
+        }
+        return index.briefs(hosts: hosts)
+    }
+
+    /// A computer's name on its cards, once there is more than one computer to tell apart.
+    private func computer(_ owner: String) -> String? {
+        guard hostId == nil, store.hosts.count > 1 else { return nil }
+        return store.host(owner)?.name
+    }
+
     @ViewBuilder
-    private var list: some View {
-        PillSwitch(selection: $segment, name: "docs", segments: [
-            .init(value: .plans, title: "Plans"), .init(value: .briefs, title: "Briefs"),
-        ])
+    private func list(hosts: [String], listed: Bool) -> some View {
+        Picker("Show", selection: $segment) {
+            Text("Plans").tag(DocSegment.plans)
+            Text("Briefs").tag(DocSegment.briefs)
+        }
+        .pickerStyle(.segmented)
         .padding(.top, 8)
-        .padding(.bottom, 18)
-        if let error {
-            Text(error).foregroundStyle(Theme.Palette.error).font(.footnote)
-        } else if !loaded {
-            HStack(spacing: 8) {
-                ProgressView()
-                Text("Loading…").foregroundStyle(Theme.Palette.muted)
+        .padding(.bottom, segment == .briefs ? 12 : 18)
+        .accessibilityIdentifier("docs-segment")
+        if !listed {
+            // Nothing was ever listed: why, when every computer asked has failed, or that it is on its way.
+            if let error = hosts.compactMap({ index.errors[$0] }).first, !index.firstLoad {
+                Text("Could not load: \(error)").foregroundStyle(Theme.Palette.error).font(.footnote)
+            } else if !DocumentIndex.sources(store: store).contains(where: hosts.contains) {
+                Text("Plans and briefs show here once your computer is back online.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.Palette.muted)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading…").foregroundStyle(Theme.Palette.muted)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 60)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 60)
-        } else if segment == .plans ? plans.isEmpty : briefs.isEmpty {
-            DocsEmpty(segment: segment)
-        } else {
-            let cards = segment == .plans ? plans.map(DocCard.init) : briefs.map(DocCard.init)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: large ? 300 : 150), spacing: 14, alignment: .top)], spacing: 22) {
-                ForEach(cards) { card in
-                    Button { open(card) } label: {
-                        DocCardView(card: card, preview: preloadedPreviews[card.id] ?? previews[card.version])
+        } else if segment == .plans {
+            let plans = plans
+            if plans.isEmpty {
+                DocsEmpty(segment: .plans)
+            } else {
+                grid(plans.map { DocCard($0, computer: computer($0.owner)) }) { card in
+                    Button { model.push(.plan(hostId: card.host, id: card.id)) } label: {
+                        DocCardView(card: card, preview: preview(card))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("\(segment == .plans ? "plan" : "brief")-\(card.id)")
-                    // Read as its card comes on screen, so a long list opens at once.
-                    .task(id: card.version) { await read(card, in: segment) }
+                    .accessibilityIdentifier("plan-\(card.id)")
                 }
             }
-            // Plans and briefs never hand a card's state to each other.
-            .id(segment)
+        } else {
+            let briefs = briefs
+            if briefs.isEmpty {
+                DocsEmpty(segment: .briefs)
+            } else {
+                let marks = marks
+                let shown = briefs.filter { marks.shows(filter, $0) }
+                BriefFilterBar(filter: $filter, unread: briefs.count { marks.shows(.unread, $0) })
+                    .padding(.bottom, 18)
+                if shown.isEmpty {
+                    Text(filter == .unread ? "You’ve read every brief." : filter == .archived ? "No archived briefs." : "Every brief is archived.")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.Palette.muted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
+                        .accessibilityIdentifier("briefs-none-shown")
+                } else {
+                    let byKey = Dictionary(shown.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    grid(shown.map { DocCard($0, computer: computer($0.owner)) }) { card in
+                        if let brief = byKey[card.key] {
+                            briefCard(card, brief, among: shown)
+                        }
+                    }
+                    // A filter never hands a card's state to another's.
+                    .id(filter)
+                }
+            }
         }
     }
 
-    private func open(_ card: DocCard) {
-        guard let host = resolvedHost else { return }
-        model.push(segment == .plans ? .plan(hostId: host, id: card.id) : .brief(hostId: host, id: card.id))
+    private func grid<Cell: View>(_ cards: [DocCard], @ViewBuilder cell: @escaping (DocCard) -> Cell) -> some View {
+        let segment = segment
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: large ? 300 : 150), spacing: 14, alignment: .top)], spacing: 22) {
+            ForEach(cards, id: \.key) { card in
+                cell(card)
+                    // Read as its card comes on screen, so a long list opens at once.
+                    .task(id: card.version) { await read(card, in: segment) }
+            }
+        }
+        // Plans and briefs never hand a card's state to each other.
+        .id(segment)
+    }
+
+    private func briefCard(_ card: DocCard, _ brief: Listed<BriefSummary>, among shown: [Listed<BriefSummary>]) -> some View {
+        let marks = marks
+        let unread = marks.isUnread(brief)
+        let archived = marks.isArchived(brief)
+        let read = BriefSwipeAction(
+            label: unread ? "Mark as read" : "Mark as unread", symbol: unread ? "envelope.open" : "envelope.badge"
+        ) { marks.setRead(unread, brief) }
+        let archive = BriefSwipeAction(
+            label: archived ? "Unarchive" : "Archive", symbol: archived ? "tray.and.arrow.up" : "archivebox"
+        ) { withAnimation { marks.setArchived(!archived, brief) } }
+        return BriefSwipe(leading: read, trailing: archive) {
+            Button {
+                // Previous and Next step through the list as it showed.
+                index.shownBriefs = shown.map(\.ref)
+                model.push(.brief(hostId: card.host, id: card.id))
+            } label: {
+                DocCardView(card: card, preview: preview(card), unread: unread && !archived)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("brief-\(card.id)")
+        }
+        .contextMenu {
+            Button(read.label, systemImage: read.symbol, action: read.run).accessibilityIdentifier("brief-toggle-read")
+            Button(archive.label, systemImage: archive.symbol, action: archive.run).accessibilityIdentifier("brief-toggle-archive")
+        }
+        .accessibilityAction(named: Text(read.label), read.run)
+        .accessibilityAction(named: Text(archive.label), archive.run)
+    }
+
+    private func preview(_ card: DocCard) -> DocPreview? {
+        preloadedPreviews[card.id] ?? previews["\(card.key)|\(card.version)"]
     }
 
     /// Reads the start of `card`'s document, once for each version of it. One
     /// that cannot be read shows its summary, and opening it says why.
     private func read(_ card: DocCard, in segment: DocSegment) async {
-        guard preloadedPlans == nil, previews[card.version] == nil, let host = resolvedHost else { return }
+        let key = "\(card.key)|\(card.version)"
+        guard preloadedPlans == nil, previews[key] == nil else { return }
         let preview: DocPreview
         do {
             switch segment {
             case .plans:
-                let plan = try await store.call(host: host, "plan", args: ["id": .string(card.id)]).decode(PlanDetail.self)
+                let plan = try await index.readPlan(card.ref, store: store)
                 preview = DocPreview(title: card.title, steps: plan.todos, text: plan.text ?? plan.summary)
             case .briefs:
-                let brief = try await store.call(host: host, "read_brief", args: ["id": .string(card.id)]).decode(BriefDetail.self)
+                let brief = try await index.readBrief(card.ref, store: store)
                 preview = DocPreview(title: card.title, text: brief.text ?? brief.summary)
             }
         } catch {
             guard !Task.isCancelled else { return }
             preview = DocPreview(title: card.title, text: card.summary)
         }
-        guard resolvedHost == host else { return }
-        previews[card.version] = preview
+        previews[key] = preview
     }
 
-    private func refresh() {
-        if let preloadedPlans {
-            plans = preloadedPlans
-            briefs = preloadedBriefs ?? []
-            loaded = true
-            return
+    private func refresh() async {
+        guard preloadedPlans == nil else { return }
+        let asked = DocumentIndex.sources(store: store)
+        await index.refresh(store: store)
+        // A computer that answered knows which of its own briefs are left.
+        for host in asked where index.errors[host] == nil && index.hasListed(host) {
+            let own = index.briefs(hosts: [host]).filter { $0.owner == host }
+            marks.prune(owner: host, keeping: Set(own.map(\.documentId)))
         }
-        guard let host = resolvedHost else { return }
-        error = nil
-        if shownHost != host {
-            shownHost = host
-            loaded = false
-            plans = []
-            briefs = []
-            previews = [:]
-        }
-        Task {
-            do {
-                let plansResult = try await store.call(host: host, "plans")
-                guard resolvedHost == host else { return }
-                var decoded = ((try? plansResult.decode([PlanSummary].self)) ?? decodePlans(plansResult))
-                    .filter { $0.kind == "plan" || $0.kind == nil }
-                var threadIndex: [String: String] = [:]
-                if case .object(let obj) = plansResult {
-                    if case .array(let arr) = obj["threads"] {
-                        for t in arr {
-                            if let id = t["id"]?.stringValue, let title = t["title"]?.stringValue {
-                                threadIndex[id] = title
-                            }
-                        }
-                    } else if case .object(let dict) = obj["threads"] {
-                        for (id, val) in dict {
-                            threadIndex[id] = val.stringValue ?? val["title"]?.stringValue ?? ""
-                        }
-                    }
-                    for i in decoded.indices {
-                        if decoded[i].threadTitle == nil, let tid = decoded[i].threadId,
-                           let title = threadIndex[tid] {
-                            decoded[i].threadTitle = title
-                        }
-                    }
+    }
+}
+
+/// All, Unread and Archived: which briefs the list shows.
+private struct BriefFilterBar: View {
+    @Binding var filter: BriefMarkState.Filter
+    let unread: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(BriefMarkState.Filter.allCases, id: \.self) { choice in
+                let chosen = choice == filter
+                Button {
+                    filter = choice
+                } label: {
+                    Text(name(choice))
+                        .font(.subheadline.weight(chosen ? .semibold : .regular))
+                        .foregroundStyle(chosen ? Theme.Palette.card : Color.primary)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 34)
+                        .background(chosen ? Theme.Palette.accent : Color.clear, in: Capsule())
+                        .overlay { if !chosen { Capsule().stroke(Theme.Palette.controlBorder, lineWidth: 1) } }
+                        .contentShape(Capsule())
                 }
-                plans = decoded
-                let briefsResult = try await store.call(host: host, "read_brief", args: [:])
-                guard resolvedHost == host else { return }
-                briefs = decodeBriefs(briefsResult).map { brief in
-                    var brief = brief
-                    if brief.threadTitle == nil { brief.threadTitle = brief.threadId.flatMap { threadIndex[$0] } }
-                    return brief
-                }
-                loaded = true
-            } catch {
-                guard resolvedHost == host else { return }
-                // What showed before stays, rather than an error in its place.
-                if !loaded { self.error = "Could not load: \(error.localizedDescription)" }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("brief-filter-\(choice.rawValue)")
+                .accessibilityAddTraits(chosen ? .isSelected : [])
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func name(_ choice: BriefMarkState.Filter) -> String {
+        switch choice {
+        case .all: "All"
+        case .unread: unread > 0 ? "Unread \(unread)" : "Unread"
+        case .archived: "Archived"
+        }
+    }
+}
+
+private struct BriefSwipeAction {
+    let label: String
+    let symbol: String
+    let run: () -> Void
+}
+
+/// A brief's card, swiped: right marks it read or unread, left archives it or
+/// brings it back. The card follows the finger and the action shows behind it;
+/// past the threshold, letting go does it.
+private struct BriefSwipe<Content: View>: View {
+    let leading: BriefSwipeAction
+    let trailing: BriefSwipeAction
+    @ViewBuilder var content: Content
+
+    @State private var offset: CGFloat = 0
+    /// Whether this drag is a swipe across: decided once, as it starts, so a scroll stays a scroll.
+    @State private var across: Bool?
+
+    private static var threshold: CGFloat { 64 }
+
+    var body: some View {
+        content
+            .offset(x: offset)
+            .background(alignment: offset > 0 ? .leading : .trailing) {
+                if offset != 0 {
+                    let action = offset > 0 ? leading : trailing
+                    let armed = abs(offset) >= Self.threshold
+                    VStack(spacing: 4) {
+                        Image(systemName: action.symbol).font(.title3)
+                        Text(action.label).font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(armed ? Color.primary : Theme.Palette.muted)
+                    .frame(width: 84)
+                    .multilineTextAlignment(.center)
+                    .accessibilityHidden(true)
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 18)
+                    .onChanged { drag in
+                        if across == nil { across = abs(drag.translation.width) > abs(drag.translation.height) * 1.5 }
+                        guard across == true else { return }
+                        offset = max(-96, min(96, drag.translation.width))
+                    }
+                    .onEnded { _ in
+                        let action = offset >= Self.threshold ? leading : offset <= -Self.threshold ? trailing : nil
+                        across = nil
+                        withAnimation(.snappy(duration: 0.2)) { offset = 0 }
+                        action?.run()
+                    })
     }
 }
 
@@ -267,258 +403,4 @@ private struct DocsSketch: View {
 
 enum DocSegment: String, CaseIterable {
     case plans, briefs
-}
-
-struct PlanSummary: Codable, Identifiable, Hashable {
-    var id: String
-    var title: String
-    var state: String?
-    var threadId: String?
-    var threadTitle: String?
-    var summary: String?
-    var kind: String?
-    var tasks: DocProgress?
-    var at: String?
-    var revision: Double?
-}
-
-struct BriefSummary: Codable, Identifiable, Hashable {
-    var id: String
-    var title: String
-    var summary: String?
-    var threadId: String?
-    var threadTitle: String?
-    var at: String?
-    var revision: Double?
-}
-
-struct PlanDetail: Codable {
-    var id: String
-    var title: String?
-    var summary: String?
-    var text: String?
-    var state: String?
-    var threadId: String?
-    var threadTitle: String?
-    var todos: [PlanTask]?
-    var kind: String?
-}
-
-struct PlanTask: Codable, Identifiable, Hashable {
-    var id: String
-    var content: String
-    var status: String?
-}
-
-struct BriefDetail: Codable {
-    var id: String
-    var title: String?
-    var summary: String?
-    var text: String?
-    var threadId: String?
-    var threadTitle: String?
-}
-
-func decodePlans(_ value: JSONValue) -> [PlanSummary] {
-    guard case .array(let items) = value else {
-        if case .object(let obj) = value, case .array(let items) = obj["plans"] ?? obj["items"] ?? .null {
-            return items.compactMap { decodePlanSummary($0) }
-        }
-        return []
-    }
-    return items.compactMap { decodePlanSummary($0) }
-}
-
-private func decodePlanSummary(_ value: JSONValue) -> PlanSummary? {
-    guard case .object(let obj) = value,
-          let id = obj["id"]?.stringValue, obj["trashed"]?.boolValue != true else { return nil }
-    let tasks = obj["tasks"]
-    return PlanSummary(
-        id: id,
-        title: obj["title"]?.stringValue ?? obj["name"]?.stringValue ?? "Untitled",
-        state: obj["state"]?.stringValue,
-        threadId: obj["threadId"]?.stringValue,
-        threadTitle: obj["threadTitle"]?.stringValue,
-        summary: obj["summary"]?.stringValue ?? obj["overview"]?.stringValue,
-        kind: obj["kind"]?.stringValue,
-        tasks: tasks?["total"]?.numberValue.map { DocProgress(done: Int(tasks?["done"]?.numberValue ?? 0), total: Int($0)) },
-        at: obj["at"]?.stringValue,
-        revision: obj["revision"]?.numberValue)
-}
-
-func decodeBriefs(_ value: JSONValue) -> [BriefSummary] {
-    let items: [JSONValue]
-    if case .array(let arr) = value {
-        items = arr
-    } else if case .object(let obj) = value, case .array(let arr) = obj["briefs"] ?? .null {
-        items = arr
-    } else {
-        return []
-    }
-    return items.compactMap { item -> BriefSummary? in
-        guard case .object(let obj) = item,
-              let id = obj["id"]?.stringValue, obj["trashed"]?.boolValue != true else { return nil }
-        return BriefSummary(
-            id: id,
-            title: obj["title"]?.stringValue ?? "Untitled",
-            summary: obj["summary"]?.stringValue,
-            threadId: obj["threadId"]?.stringValue,
-            threadTitle: obj["threadTitle"]?.stringValue,
-            at: obj["at"]?.stringValue,
-            revision: obj["revision"]?.numberValue)
-    }
-}
-
-struct PlanDetailView: View {
-    let model: AppModel
-    let hostId: String
-    let planId: String
-    var preloaded: PlanDetail?
-
-    @State private var detail: PlanDetail?
-    @State private var loading = true
-    @State private var error: String?
-
-    var body: some View {
-        ScrollView {
-            if loading {
-                ProgressView().padding()
-            } else if let error {
-                Text(error).foregroundStyle(Theme.Palette.error).padding()
-            } else if let detail {
-                planContent(detail)
-            }
-        }
-        .background(Theme.Palette.page)
-        .navigationTitle(detail?.title ?? "Plan")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if let preloaded {
-                detail = preloaded
-                loading = false
-            } else {
-                load()
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func planContent(_ plan: PlanDetail) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if let title = plan.title {
-                Text(title).font(.title2.weight(.bold))
-            }
-            if let state = plan.state {
-                Text(state.capitalized)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(state == "completed" ? Theme.Palette.success.opacity(0.15) : Color.primary.opacity(0.07), in: Capsule())
-            }
-            if let summary = plan.summary, !summary.isEmpty {
-                MarkdownView(text: summary)
-            }
-            if let todos = plan.todos, !todos.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Tasks").font(.headline)
-                    ForEach(todos) { task in
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: DocStep.symbol(task.status))
-                                .font(.footnote)
-                                .foregroundStyle(DocStep.color(task.status))
-                                .frame(width: 16)
-                            Text(task.content)
-                                .font(.subheadline)
-                                .strikethrough(task.status == "cancelled")
-                                .foregroundStyle(task.status == "cancelled" ? .secondary : .primary)
-                        }
-                    }
-                }
-            }
-            if let text = plan.text, !text.isEmpty {
-                Divider()
-                MarkdownView(text: text)
-            }
-        }
-        .padding()
-    }
-
-    private func load() {
-        loading = true
-        Task {
-            do {
-                let result = try await model.store.call(host: hostId, "plan", args: ["id": .string(planId)])
-                detail = try result.decode(PlanDetail.self)
-            } catch {
-                self.error = "Could not load plan: \(error.localizedDescription)"
-            }
-            loading = false
-        }
-    }
-}
-
-struct BriefDetailView: View {
-    let model: AppModel
-    let hostId: String
-    let briefId: String
-    var preloaded: BriefDetail?
-
-    @State private var detail: BriefDetail?
-    @State private var loading = true
-    @State private var error: String?
-
-    var body: some View {
-        ScrollView {
-            if loading {
-                ProgressView().padding()
-            } else if let error {
-                Text(error).foregroundStyle(Theme.Palette.error).padding()
-            } else if let detail {
-                briefContent(detail)
-            }
-        }
-        .background(Theme.Palette.page)
-        .navigationTitle(detail?.title ?? "Brief")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if let preloaded {
-                detail = preloaded
-                loading = false
-            } else {
-                load()
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func briefContent(_ brief: BriefDetail) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if let title = brief.title {
-                Text(title).font(.title2.weight(.bold))
-            }
-            if let summary = brief.summary, !summary.isEmpty {
-                Text(summary)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            if let text = brief.text, !text.isEmpty {
-                Divider()
-                MarkdownView(text: text)
-            }
-        }
-        .padding()
-    }
-
-    private func load() {
-        loading = true
-        Task {
-            do {
-                let result = try await model.store.call(host: hostId, "read_brief", args: ["id": .string(briefId)])
-                detail = try result.decode(BriefDetail.self)
-            } catch {
-                self.error = "Could not load brief: \(error.localizedDescription)"
-            }
-            loading = false
-        }
-    }
 }

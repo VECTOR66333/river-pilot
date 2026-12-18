@@ -2531,3 +2531,294 @@ fn a_hidden_edit_to_a_file_named_like_a_credential_keeps_the_worktree() -> Resul
             Ok(())
         })
 }
+
+#[tokio::test]
+async fn cleanup_skips_risky_repo_with_plain_kept_status_and_sandboxes_shared_worktree()
+-> Result<()> {
+    if std::env::var_os("RIVER_PILOT_TEST_IB2_CLEANUP_CHILD").is_none() {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "worktree_cleanup_tests::cleanup_skips_risky_repo_with_plain_kept_status_and_sandboxes_shared_worktree",
+                    "--nocapture",
+                ])
+                .env("RIVER_PILOT_TEST_IB2_CLEANUP_CHILD", "1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed;"),
+            "cleanup risky/shared child failed or matched 0 tests:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+    let fixture = Fixture::new(ON)?;
+    let shared_ws = tempfile::tempdir()?;
+    river_pilot_harness::environment::register_shared_workspace(shared_ws.path());
+
+    // 1) Risky worktree: `core.hooksPath` points inside a registered shared workspace.
+    let risky_branch = "river-pilot/risky-skip";
+    let (risky_path, risky_head) = fixture.worktree(risky_branch)?;
+    let risky_tid = fixture.thread(&risky_path).await?;
+    fixture.merged(&risky_tid, risky_branch, &risky_head, Duration::hours(2))?;
+    git(
+        &risky_path,
+        &[
+            "config",
+            "core.hooksPath",
+            &shared_ws.path().join("hooks").to_string_lossy(),
+        ],
+    )?;
+
+    let report = sweep(&fixture.core, false).await?;
+    let risky_entry = entry(&report, &risky_path);
+    assert_eq!(risky_entry.outcome, Outcome::Kept, "{risky_entry:?}");
+    assert!(
+        risky_entry.reason.contains("Skipped risky checkout:"),
+        "risky worktree must be skipped with a plain Kept reason: {risky_entry:?}"
+    );
+    assert!(risky_path.is_dir(), "risky worktree must remain untouched");
+
+    // Unset `core.hooksPath` (repo-level config shared by primary/worktrees)
+    // before testing a normal shared worktree with a clean filter.
+    git(&fixture.primary, &["config", "--unset", "core.hooksPath"])?;
+
+    // 2) Normal shared worktree: recorded in `sandboxed-checkouts.json` with a
+    // clean filter that would create `marker` if cleanup ran unsandboxed Git.
+    let shared_branch = "river-pilot/shared-sandboxed";
+    let (shared_path, _) = fixture.worktree(shared_branch)?;
+    let marker = shared_ws.path().join("cleanup_clean_filter_ran");
+    git(
+        &fixture.primary,
+        &[
+            "config",
+            "filter.cleancheck.clean",
+            &format!("sh -c 'touch \"{}\" && cat'", marker.display()),
+        ],
+    )?;
+    fs_err::write(
+        shared_path.join(".gitattributes"),
+        "*.txt filter=cleancheck\n",
+    )?;
+    git(&shared_path, &["add", ".gitattributes"])?;
+    git(&shared_path, &["commit", "-m", "add gitattributes"])?;
+    let shared_head = git(&shared_path, &["rev-parse", "HEAD"])?;
+    let shared_tid = fixture.thread(&shared_path).await?;
+    fixture.merged(&shared_tid, shared_branch, &shared_head, Duration::hours(2))?;
+    crate::team_sharing::record_sandboxed_checkouts_atomic(
+        &fixture.core.state.root,
+        &[shared_path.to_string_lossy().into_owned()],
+    )?;
+    let _ = fs_err::remove_file(&marker);
+
+    let report2 = sweep(&fixture.core, false).await?;
+    let shared_entry = entry(&report2, &shared_path);
+    if crate::git::kernel_no_exec_supported().is_ok() {
+        assert_eq!(shared_entry.outcome, Outcome::Removed, "{shared_entry:?}");
+    } else {
+        assert_eq!(shared_entry.outcome, Outcome::Kept, "{shared_entry:?}");
+    }
+    assert!(
+        !marker.exists(),
+        "sandboxed worktree cleanup MUST NOT execute repository clean filter"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn w2_cleanup_skips_shared_worktree_while_removing_unshared_worktree() -> Result<()> {
+    if std::env::var_os("RIVER_PILOT_TEST_W2_CLEANUP_CHILD").is_some() {
+        crate::git::set_force_no_kernel_no_exec_for_test(true);
+
+        // Shared fixture: worktree recorded in `sandboxed-checkouts.json` -> skipped cleanly.
+        let shared_fixture = Fixture::new(ON)?;
+        let shared_branch = "river-pilot/w2-shared";
+        let (shared_path, shared_head) = shared_fixture.worktree(shared_branch)?;
+        let shared_tid = shared_fixture.thread(&shared_path).await?;
+        shared_fixture.merged(&shared_tid, shared_branch, &shared_head, Duration::hours(2))?;
+        crate::team_sharing::record_sandboxed_checkouts_atomic(
+            &shared_fixture.core.state.root,
+            &[shared_path.to_string_lossy().into_owned()],
+        )?;
+        let shared_report = sweep(&shared_fixture.core, false).await?;
+        let shared_entry = entry(&shared_report, &shared_path);
+        assert_eq!(shared_entry.outcome, Outcome::Kept, "{shared_entry:?}");
+        assert!(
+            shared_entry.reason.contains("Skipped risky checkout:")
+                && shared_entry
+                    .reason
+                    .contains("kernel no-exec sandbox is unavailable"),
+            "{shared_entry:?}"
+        );
+        assert!(shared_path.is_dir());
+
+        // Unshared fixture in the same process (while SHARED_WORKSPACES is non-empty):
+        // automatic cleanup keeps working and removes the merged worktree.
+        let unshared_fixture = Fixture::new(ON)?;
+        let unshared_branch = "river-pilot/w2-unshared";
+        let (unshared_path, unshared_head) = unshared_fixture.worktree(unshared_branch)?;
+        let unshared_tid = unshared_fixture.thread(&unshared_path).await?;
+        unshared_fixture.merged(
+            &unshared_tid,
+            unshared_branch,
+            &unshared_head,
+            Duration::hours(2),
+        )?;
+        let unshared_report = sweep(&unshared_fixture.core, false).await?;
+        let unshared_entry = entry(&unshared_report, &unshared_path);
+        assert_eq!(
+            unshared_entry.outcome,
+            Outcome::Removed,
+            "{unshared_entry:?}"
+        );
+        return Ok(());
+    }
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "worktree_cleanup_tests::w2_cleanup_skips_shared_worktree_while_removing_unshared_worktree",
+                "--nocapture",
+            ])
+            .env("RIVER_PILOT_TEST_W2_CLEANUP_CHILD", "1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed;"),
+        "w2 cleanup child failed or matched 0 tests:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn w2_recover_defers_unstarted_removal_without_marking_broken_and_marks_begun_broken()
+-> Result<()> {
+    if std::env::var_os("RIVER_PILOT_TEST_W2_RECOVER_CHILD").is_none() {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "worktree_cleanup_tests::w2_recover_defers_unstarted_removal_without_marking_broken_and_marks_begun_broken",
+                    "--nocapture",
+                ])
+                .env("RIVER_PILOT_TEST_W2_RECOVER_CHILD", "1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed;"),
+            "w2 recover child failed or matched 0 tests:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+
+    let fixture = Fixture::new(ON)?;
+    let (not_begun_path, _) = fixture.worktree("river-pilot/w2-not-begun")?;
+    let (begun_path, _) = fixture.worktree("river-pilot/w2-begun")?;
+    // Uncommitted work inside the `!began` worktree must remain completely intact.
+    fs_err::write(not_begun_path.join("unsaved.txt"), "keep me")?;
+    let not_begun_id = fixture.thread(&not_begun_path).await?;
+    let begun_id = fixture.thread(&begun_path).await?;
+    park_by_hand(
+        &fixture,
+        &not_begun_id,
+        &not_begun_path,
+        "river-pilot/w2-not-begun-2",
+    )?;
+    park_by_hand(&fixture, &begun_id, &begun_path, "river-pilot/w2-begun-2")?;
+    {
+        let store = fixture.core.state.store.lock();
+        let mut thread = store.thread(&not_begun_id)?;
+        if let Some(note) = thread.worktree_removed.as_mut() {
+            note.deleting = false;
+        }
+        store.save_thread(&thread)?;
+    }
+    crate::team_sharing::record_sandboxed_checkouts_atomic(
+        &fixture.core.state.root,
+        &[
+            not_begun_path.to_string_lossy().into_owned(),
+            begun_path.to_string_lossy().into_owned(),
+        ],
+    )?;
+
+    crate::git::set_force_no_kernel_no_exec_for_test(true);
+    let settled = crate::worktree_cleanup::recover(&fixture.core).await?;
+    assert!(
+        settled.contains(&not_begun_id),
+        "!began worktree under W2 must settle out of Preparing so dismiss/rebind still work: {settled:?}"
+    );
+    assert!(
+        settled.contains(&begun_id),
+        "began worktree under W2 settles as broken: {settled:?}"
+    );
+
+    let not_begun_thread = fixture.core.state.store.lock().thread(&not_begun_id)?;
+    let nb_setup = not_begun_thread.setup.as_ref().context("deferred setup")?;
+    assert_eq!(nb_setup.state, SetupState::Failed, "{nb_setup:?}");
+    assert!(
+        nb_setup.detail.contains("Worktree recovery deferred")
+            && nb_setup.detail.contains("kernel no-exec")
+            && nb_setup.detail.contains("Folder kept intact")
+            && !nb_setup.detail.contains("Remove the folder"),
+        "unexpected deferred setup detail: {nb_setup:?}"
+    );
+    assert!(
+        not_begun_thread.worktree_removed.is_none(),
+        "deferred thread must clear removing note so dismiss/rebind are not stranded: {:?}",
+        not_begun_thread.worktree_removed
+    );
+    assert_eq!(
+        fs_err::read_to_string(not_begun_path.join("unsaved.txt"))?,
+        "keep me"
+    );
+    assert!(!crate::workflow::intent_path(&fixture.core.state, &not_begun_id).exists());
+    // `resume_setups` must keep the deferred thread untouched.
+    assert!(crate::workflow::resume_setups(&fixture.core)?.is_empty());
+
+    let begun_thread = fixture.core.state.store.lock().thread(&begun_id)?;
+    let b_setup = begun_thread.setup.as_ref().context("broken setup")?;
+    assert_eq!(b_setup.state, SetupState::Failed, "{b_setup:?}");
+    assert!(
+        b_setup.detail.contains("Remove the folder"),
+        "began removal under W2 must still report broken: {b_setup:?}"
+    );
+
+    // The user can dismiss the deferred failure banner immediately and keep
+    // using the intact worktree with all uncommitted files preserved.
+    crate::workflow::execute(
+        &fixture.core,
+        &not_begun_id,
+        "dismiss_setup",
+        serde_json::json!({}),
+        false,
+    )
+    .await?;
+    let dismissed = fixture.core.state.store.lock().thread(&not_begun_id)?;
+    assert!(
+        dismissed.setup.is_none() && dismissed.worktree_removed.is_none(),
+        "dismiss must clear deferred setup without stranding thread: {:?}",
+        dismissed.setup
+    );
+    assert_eq!(
+        fs_err::read_to_string(not_begun_path.join("unsaved.txt"))?,
+        "keep me"
+    );
+    crate::git::set_force_no_kernel_no_exec_for_test(false);
+    Ok(())
+}

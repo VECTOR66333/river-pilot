@@ -12,6 +12,8 @@ final class AppModel {
     private(set) var store: ThreadStore
     /// The PRs and History of the store's hosts.
     private(set) var dashboard = DashboardStore()
+    /// Their plans and briefs, for Search.
+    let documents = DocumentIndex()
     /// Every River Pilot computer this phone is directly paired with.
     private(set) var pairings: [DirectPairing]
     /// Pairing from a link now, or how the last attempt ended.
@@ -35,6 +37,9 @@ final class AppModel {
     /// Each tab's stack of pushed pages; a tab with none shows its root and the tab bar.
     var paths: [AppTab: [Route]] = [:]
     var composing = false
+    /// The warp and computer New Thread opens on: the one whose header started it.
+    private(set) var composingWarp: Warp?
+    private(set) var composingHost: String?
     var showingSettings = false
     /// Whether the Add a computer pairing sheet is presented (e.g. from an unpaired thread).
     var showingAddComputer = false
@@ -257,13 +262,30 @@ final class AppModel {
     private let sleep: @Sendable (Duration) async throws -> Void
     /// Where the app keeps its settings; the views' own go here too.
     let defaults: UserDefaults
+    /// Usage analytics, on in a build that names a Mixpanel project. The sample's send nothing.
+    let usage: UsageAnalytics
     private let autoDirectPair: Bool
     /// Whether this is the model of the sample computer (`SampleMode`), which pairs with nothing.
     let isSample: Bool
+    /// Whether this run has already put the notification question, so each sync does not read the settings again.
+    private var askedToNotify = false
     private var directPairOptOut: Set<String>
     private var autoDirectPairAttempted: Set<String> = []
     private var isBackgrounded = false
+    /// How long the connections stay up after the user leaves the app, so that a reply that
+    /// finishes just then still tells them.
     private let backgroundPauseDelay: Duration
+    /// The seconds the system still allows in the background; a test's own in tests.
+    private let backgroundTimeRemaining: @MainActor () -> TimeInterval
+    /// Whether the app is in the background as the system has it: one it started there has no scene to say so.
+    private let appInBackground: @MainActor () -> Bool
+    /// What the pause must leave of the system's allowance to seal and drain the connections in.
+    static let backgroundPauseMargin: TimeInterval = 5
+    /// Work that needs the connections while the app is in the background: a notification's
+    /// action, or a background refresh. The pause waits for the last of it.
+    private var backgroundWork = 0
+    /// Told once a pause has drained what the computers had sent, before the app may be suspended.
+    var beforeBackgroundSuspend: (() async -> Void)?
     private let onForgetTransportKey: (@Sendable (String) -> Void)?
     private let caches: URL?
     private let outbox: Outbox
@@ -333,13 +355,16 @@ final class AppModel {
         pairingTiming: RelayTiming = RelayTiming(),
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         defaults: UserDefaults = .standard,
-        backgroundPauseDelay: Duration = .seconds(5),
+        backgroundPauseDelay: Duration = .seconds(25),
+        backgroundTimeRemaining: @escaping @MainActor () -> TimeInterval = { UIApplication.shared.backgroundTimeRemaining },
+        appInBackground: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .background },
         cacheDirectory: URL? = nil,
         legacyCacheDirectory: URL? = nil,
         outboxFile: URL? = nil,
         isSample: Bool = false,
         onForgetTransportKey: (@Sendable (String) -> Void)? = nil,
-        autoDirectPair: Bool = true
+        autoDirectPair: Bool = true,
+        usage: UsageAnalytics? = nil
     ) {
         self.keys = keys
         self.pairingsStore = pairings
@@ -351,10 +376,16 @@ final class AppModel {
         self.pairingTiming = pairingTiming
         self.sleep = sleep
         self.defaults = defaults
+        self.usage = usage ?? (isSample
+            ? .unavailable(defaults: defaults)
+            : UsageAnalytics(
+                defaults: defaults, token: BuildInfo.mixpanelToken(), appVersion: BuildInfo(bundle: .main).version))
         self.autoDirectPair = autoDirectPair
         self.isSample = isSample
         self.directPairOptOut = Set(defaults.stringArray(forKey: Self.directPairOptOutKey) ?? [])
         self.backgroundPauseDelay = backgroundPauseDelay
+        self.backgroundTimeRemaining = backgroundTimeRemaining
+        self.appInBackground = appInBackground
         self.onForgetTransportKey = onForgetTransportKey
         self.orderingHost = defaults.string(forKey: Self.orderingHostKey) ?? ""
         self.foldIdleThreads = defaults.object(forKey: Self.foldIdleThreadsKey) as? Bool ?? true
@@ -448,8 +479,22 @@ final class AppModel {
             self?.seenHostIds.insert(hostId)
             self?.pruneUnownedCacheIfSettled()
             self?.scheduleAutoDirectPair()
+            self?.askToNotifyOnce()
+            // The Docs tab's unread mark is counted from the index, so a computer's sync fills it.
+            if let self { Task { await self.documents.refresh(store: self.store) } }
         }
+        self.store.onUsage = { [usage = self.usage] in usage.track($0) }
         syncLegacyTransportKey()
+    }
+
+    /// Asks to send notifications as soon as a computer first answers, while the
+    /// user is looking: iOS shows its question once, and a later call is silent.
+    /// The sample computer and the UI tests never ask.
+    private func askToNotifyOnce() {
+        let testing = CommandLine.arguments.contains("-ui-testing") || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        guard !askedToNotify, !isSample, !testing, !appInBackground() else { return }
+        askedToNotify = true
+        Task { _ = await Notifier.allowed(asking: true) }
     }
 
     deinit {
@@ -957,16 +1002,32 @@ final class AppModel {
         }
     }
 
-    /// The app went to the background. Saves sidebars immediately and, after a short grace period
+    /// The app went to the background. Saves sidebars immediately and, after a grace period
     /// (or when iOS expires the background task), pauses settled computer connections by sealing
     /// and draining buffered frames before releasing their Iroh endpoints. Active pairing attempts
     /// waiting for Allow stay under way: only the user's Cancel ends them.
     func backgrounded() {
         isBackgrounded = true
+        usage.appEnteredBackground()
         if directPairIsAutomatic { cancelDirectPair(requeueAuto: true) }
         store.saveSidebars()
         _ = cancelPendingPauseAndReturnActiveCleanup()
         guard connects else { return }
+        schedulePause(after: backgroundPauseDelay)
+    }
+
+    /// How long the connections may stay up from now: `wanted`, or less where the system
+    /// allows less, so that the pause ends before its limit.
+    func backgroundGrace(_ wanted: Duration) -> Duration {
+        let remaining = backgroundTimeRemaining()
+        // In the foreground, and where the system sets no limit, the time left is not a number of seconds.
+        guard remaining.isFinite, remaining < 3_600 else { return wanted }
+        return min(wanted, .seconds(max(0, remaining - Self.backgroundPauseMargin)))
+    }
+
+    /// Pauses the connections after `wanted`, under a background task that pauses them at
+    /// once if the system ends it first.
+    private func schedulePause(after wanted: Duration) {
         backgroundEpoch += 1
         let epoch = backgroundEpoch
         let taskIdBox = Shared<UIBackgroundTaskIdentifier>(.invalid)
@@ -986,7 +1047,7 @@ final class AppModel {
         }
         taskIdBox.value = bgId
         let sleep = self.sleep
-        let delay = self.backgroundPauseDelay
+        let delay = backgroundGrace(wanted)
         pauseTask = Task { [weak self] in
             do {
                 if delay > .zero {
@@ -996,7 +1057,91 @@ final class AppModel {
                 return
             }
             guard !Task.isCancelled, let self, self.backgroundEpoch == epoch else { return }
+            // Work under way keeps the connections: it pauses them when it ends.
+            if self.backgroundWork > 0 {
+                self.pauseTask = nil
+                return
+            }
             self.startPauseCleanupIfNeeded(epoch: epoch, taskIdBox: taskIdBox)
+        }
+    }
+
+    /// Runs `work` with the connections up though the app is in the background, as a
+    /// notification's action and a background refresh need, and pauses them again after it,
+    /// before returning. In the foreground it only runs `work`.
+    func withBackgroundConnection<T>(_ work: @MainActor () async -> T) async -> T {
+        // An app the system started in the background has no scene to tell it so.
+        if !isBackgrounded, appInBackground() { isBackgrounded = true }
+        backgroundWork += 1
+        // The app stays awake until the work and the pause after it are done.
+        let awake = Shared<UIBackgroundTaskIdentifier>(.invalid)
+        awake.value = UIApplication.shared.beginBackgroundTask(withName: "river-pilot-background-work") {
+            Task { @MainActor in Self.endBackgroundTask(in: awake) }
+        }
+        defer { Self.endBackgroundTask(in: awake) }
+        if isBackgrounded, connects {
+            if pauseTask == nil {
+                await resumeInBackground()
+            } else {
+                // Still within the grace period: only what dropped needs dialing again.
+                await multiRelay.reconnectOfflineIfUnsuspended()
+            }
+        }
+        let result = await work()
+        backgroundWork -= 1
+        if backgroundWork == 0, isBackgrounded, connects, pauseTask == nil {
+            await pauseNow()
+        }
+        return result
+    }
+
+    /// Brings paused connections back as foregrounding does, the app staying in the background.
+    private func resumeInBackground() async {
+        let pendingCleanup = cancelPendingPauseAndReturnActiveCleanup()
+        let epoch = backgroundEpoch
+        rebuildSessionsIfNeeded()
+        for session in sessions.values { session.suspended = false }
+        await pendingCleanup?.value
+        guard backgroundEpoch == epoch, isBackgrounded else { return }
+        irohEndpoints.networkChange()
+        await multiRelay.resume()
+        guard backgroundEpoch == epoch, isBackgrounded else { return }
+        if store.connection == .open { store.resync() }
+    }
+
+    /// Pauses the connections now and waits until they are sealed, drained and saved.
+    private func pauseNow() async {
+        _ = cancelPendingPauseAndReturnActiveCleanup()
+        schedulePause(after: .zero)
+        await pauseTask?.value
+        await activePauseCleanup?.value
+    }
+
+    /// Connects to every paired computer and waits, for `budget` at most, until each has sent
+    /// its threads as they are now; then `flush` tells of what changed and the connections
+    /// pause again. False when a computer could not be reached in time. The sample has no
+    /// computer to ask.
+    func backgroundSync(budget: Duration, step: Duration = .milliseconds(200), then flush: () async -> Void) async -> Bool {
+        guard !isSample, connects else { return true }
+        start()
+        let hosts = pairings.map(\.hostId)
+        // A computer whose connection is still up holds its threads as they are; any other must sync again.
+        let live = Set(hosts.filter { store.hasCurrentSnapshot($0) })
+        let before = Dictionary(hosts.map { ($0, store.host($0)?.syncGeneration ?? 0) }, uniquingKeysWith: { first, _ in first })
+        let synced = { [store] in
+            hosts.allSatisfy { host in
+                store.hasCurrentSnapshot(host) && (live.contains(host) || (store.host(host)?.syncGeneration ?? 0) > (before[host] ?? 0))
+            }
+        }
+        return await withBackgroundConnection {
+            var waited = Duration.zero
+            while !synced(), waited < budget, !Task.isCancelled {
+                do { try await sleep(step) } catch { break }
+                waited += step
+            }
+            let done = synced()
+            await flush()
+            return done
         }
     }
 
@@ -1034,6 +1179,8 @@ final class AppModel {
                 // finish writing updated sidebars to disk before ending the iOS background task.
                 await self.multiRelay.waitUntilUpdatesProcessed()
                 await self.store.saveSidebarsAndWait()
+                // What the drain brought is told of now: nothing runs once the task ends.
+                await self.beforeBackgroundSuspend?()
                 let keeping = self.multiRelay.activePairingEndpoints()
                 for (hostId, session) in self.sessions {
                     if let ep = self.pairing(for: hostId)?.iroh?.endpointId, !keeping.contains(ep) {
@@ -1114,6 +1261,13 @@ final class AppModel {
     }
 
     /// Pushes a page on the current tab's stack.
+    /// Opens New Thread, on `warp` and its computer when a warp's own button asked for it.
+    func compose(in warp: Warp? = nil, on host: String? = nil) {
+        composingWarp = warp
+        composingHost = host
+        composing = true
+    }
+
     func push(_ route: Route) {
         paths[selectedTab, default: []].append(route)
     }
@@ -1719,6 +1873,7 @@ final class AppModel {
             pairingState = .idle
             notice = nil
         }
+        usage.track(.computerPaired(automatic: isAutomaticUpgrade))
         directPairErrors.removeValue(forKey: paired.hostId)
         if !isAutomaticUpgrade { clearAutoDirectPairOptOut(paired.hostId) }
         let upgradingKnownHost = isDirectUpgrade || store.host(paired.hostId) != nil

@@ -182,7 +182,7 @@ struct DockedRequestRenderTests {
     private func composerPreview(answersSingle: Bool, expanded: Bool, draftText: String) -> some View {
         let placeholder = answersSingle ? "Or answer in your own words…" : "Message…"
         let hasText = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return ComposerLayout(expanded: expanded) {
+        return ComposerLayout() {
             Text(hasText ? draftText : placeholder)
                 .foregroundStyle(hasText ? Color.primary : Theme.Palette.subtle)
                 .frame(maxWidth: .infinity, minHeight: expanded ? 24 : 40, alignment: .leading)

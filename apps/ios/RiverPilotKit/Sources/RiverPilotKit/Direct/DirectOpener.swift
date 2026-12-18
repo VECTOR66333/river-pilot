@@ -178,7 +178,7 @@ public final class DirectOpener: RiverPilotConnector {
         do {
             let welcome = try await DirectHandshake.run(on: connection, key: key, pin: pin, claim: claim())
             welcomed(welcome)
-            return DirectConnection(connection, refused: refused)
+            return DirectConnection(connection, welcomedBy: welcome.host.id, refused: refused)
         } catch {
             connection.close()
             if let refusal = error as? DirectRefusal { refused(refusal) }
@@ -196,8 +196,11 @@ final class DirectConnection: RiverPilotConnection, @unchecked Sendable {
     /// A ping and a receive can both see the one close; it is reported once.
     private var reported = false
 
-    init(_ connection: any WebSocketConnection, refused: @escaping @Sendable (DirectRefusal) -> Void) {
+    let welcomedBy: String?
+
+    init(_ connection: any WebSocketConnection, welcomedBy: String? = nil, refused: @escaping @Sendable (DirectRefusal) -> Void) {
         self.connection = connection
+        self.welcomedBy = welcomedBy
         self.refused = refused
     }
 

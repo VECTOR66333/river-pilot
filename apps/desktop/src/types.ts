@@ -1266,6 +1266,10 @@ export interface ModelOption extends ModelGroup {
   endpoint?: string;
   /** The reasoning efforts it takes, lowest first; empty when it takes none. */
   efforts?: string[];
+  /** Provider-reported defaults and capabilities, when known by the host. */
+  defaultContextWindow?: number;
+  images?: boolean;
+  tools?: boolean;
   /** Offered for Tab suggestions (`next_message::offered`). Absent from older hosts. */
   nextMessage?: boolean;
 }

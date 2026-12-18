@@ -103,6 +103,47 @@ describe('Add provider', () => {
     await row.waitForExist({ reverse: true });
   });
 
+  it('offers OpenRouter first among API keys and checks a pasted key against the chosen server', async () => {
+    await $('button=Add provider').click();
+    const first = sheet().$('h3=Use an API key').$('..').$('[role="option"]');
+    await first.waitForExist();
+    assert.equal(await first.$('.add-provider-option-name').getText(), 'OpenRouter');
+    assert.ok(await first.$('.provider-icon svg path').isExisting());
+    await first.click();
+    const key = sheet().$('[aria-label="API key"]');
+    await key.waitForDisplayed();
+    assert.equal(await key.getAttribute('type'), 'password');
+    assert.equal(
+      await sheet().$('a.add-provider-link').getAttribute('href'),
+      'https://openrouter.ai/keys',
+    );
+    await sheet().$('summary=Advanced').click();
+    const env = sheet().$('label.check input');
+    await env.click();
+    assert.equal(
+      await sheet().$('[aria-label="Key environment variable"]').getAttribute('placeholder'),
+      'OPENROUTER_API_KEY',
+    );
+    await env.click();
+    // Never submit even a fixture credential to a live provider.
+    const url = sheet().$('[aria-label="Provider base URL"]');
+    const fixture = process.env.RIVER_PILOT_TEST_MODEL_URL;
+    await url.setValue(fixture);
+    assert.equal(await url.getValue(), fixture);
+    await key.setValue('fixture-key');
+    await sheet().$('button[type="submit"]').click();
+    await sheet().$('.add-provider-done').waitForDisplayed();
+    const added = (await providers()).find((p) => p.preset === 'openrouter');
+    assert.equal(added.baseUrl, fixture);
+    assert.equal(added.api, 'chat');
+    assert.match(added.credential, /^session:key-/);
+    assert.ok(!JSON.stringify(added).includes('fixture-key'));
+    await sheet().$('button=Done').click();
+    await sheet().waitForExist({ reverse: true });
+    await $(`[aria-label="Remove ${added.id}"]`).click();
+    await browser.waitUntil(async () => (await providers()).every((p) => p.id !== added.id));
+  });
+
   it('says why a server cannot be listed, saves nothing, and saves a custom one only when asked', async () => {
     await $('.settings-window').waitForDisplayed();
     const before = await providers();

@@ -3243,6 +3243,38 @@ async fn execute_inner(
         }
         "create" => {
             Uuid::parse_str(id).context("invalid new thread ID")?;
+            let pressed = state.agent.epochs(id);
+            struct FirstMessageSpec {
+                prompt: String,
+                request: String,
+                attachments: Vec<crate::model::Attachment>,
+                advance: bool,
+            }
+            let first_message = match input.get("firstMessage").filter(|first| !first.is_null()) {
+                Some(first) => {
+                    let attachments: Vec<crate::model::Attachment> = match first.get("attachments")
+                    {
+                        Some(val) if !val.is_null() => serde_json::from_value(val.clone())
+                            .context("Invalid firstMessage attachments")?,
+                        _ => Vec::new(),
+                    };
+                    let prompt = first
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if prompt.trim().is_empty() && attachments.is_empty() {
+                        bail!("A new thread needs a first message");
+                    }
+                    Some(FirstMessageSpec {
+                        prompt,
+                        request: required(first, "request")?.to_owned(),
+                        attachments,
+                        advance: first["advance"].as_bool().unwrap_or(false),
+                    })
+                }
+                None => None,
+            };
             let explicit_flags: Vec<String> = match input.get("flags") {
                 Some(Value::Array(items)) => items
                     .iter()
@@ -3279,17 +3311,86 @@ async fn execute_inner(
                     &parent,
                 ));
             }
-            if let Ok(thread) = state.store.lock().thread(id) {
+            let existing_thread = state.store.lock().thread(id).ok();
+            if let Some(thread) = existing_thread {
                 if !initial_flags.is_subset(&thread.flags) {
                     bail!("Existing thread {id} is missing requested flags");
+                }
+                let advance = first_message.as_ref().filter(|first| first.advance);
+                if advance.is_some() {
+                    anyhow::ensure!(
+                        thread.warp.as_deref() == input["warp"].as_str(),
+                        "Thread {id} was started in another warp; start a new thread instead of reusing its ID"
+                    );
+                }
+                // Before anything is returned, queued or advanced: a retry
+                // with no first message is finished the same way, so no
+                // later message finds the thread half made either.
+                finish_cut_short_creation(core, &thread, &input, agent).await?;
+                let thread = state.store.lock().thread(id)?;
+                if let Some(first) = advance {
+                    let waiting = {
+                        let mut store = state.store.lock();
+                        if !crate::remote_control::first_message_sent_with(
+                            &store,
+                            id,
+                            &first.request,
+                            &first.prompt,
+                            &first.attachments,
+                        )? {
+                            // The thread holds no trace of this message, as
+                            // one whose creation was cut short before the
+                            // message was queued: the retry queues it now,
+                            // in the hold that found it missing, so it is
+                            // never acknowledged unrecorded nor queued twice.
+                            store.enqueue_sent(
+                                id,
+                                first.prompt.clone(),
+                                Vec::new(),
+                                first.attachments.clone(),
+                                None,
+                                Some(first.request.clone()),
+                            )?;
+                        }
+                        store
+                            .queued_message(id, &first.request)
+                            .is_ok_and(|msg| msg.state == crate::queue::QueueState::Queued)
+                    };
+                    crate::queue::emit(core, id)?;
+                    if waiting {
+                        crate::queue::advance(
+                            core,
+                            id,
+                            None,
+                            crate::queue::Delivery::Queue,
+                            pressed,
+                        );
+                    }
+                    let reply = {
+                        let store = state.store.lock();
+                        let current = store.thread(id)?;
+                        json!(store.view(&current)?)
+                    };
+                    return Ok(reply);
                 }
                 return Ok(json!(thread));
             }
             let title = required(&input, "title")?;
-            let parent = input["fromThread"]
-                .as_str()
-                .or_else(|| input["projectOf"].as_str());
             let warp = input["warp"].as_str();
+            let named = input["fromThread"]
+                .as_str()
+                .or_else(|| input["projectOf"].as_str())
+                .map(str::to_owned);
+            let parent = match (named, warp) {
+                (None, Some(warp))
+                    if input["warpProject"] == true
+                        && input["cwd"].as_str().is_none_or(str::is_empty) =>
+                {
+                    warp_project(core, warp)?
+                }
+                (named, _) => named,
+            };
+            let parent = parent.as_deref();
             let workspace = match parent {
                 Some(parent) => {
                     let workspace = quick_workspace(&state.store.lock(), parent, warp)?;
@@ -3365,15 +3466,16 @@ async fn execute_inner(
                     thread = store.patch(json!({"id": id, "untitled": true}))?;
                 }
                 // A phone's first message, queued in this same hold as the
-                // thread's creation (`remote_control::create_for_phone`).
-                if let Some(first) = input.get("firstMessage").filter(|first| !first.is_null()) {
+                // thread's creation (`remote_control::create_for_phone` and
+                // `create_thread_with_options`).
+                if let Some(ref first) = first_message {
                     store.enqueue_sent(
                         id,
-                        required(first, "prompt")?.to_owned(),
+                        first.prompt.clone(),
                         Vec::new(),
-                        Vec::new(),
+                        first.attachments.clone(),
                         None,
-                        Some(required(first, "request")?.to_owned()),
+                        Some(first.request.clone()),
                     )?;
                 }
                 let moved = if warp.is_some() {
@@ -3414,7 +3516,27 @@ async fn execute_inner(
                     });
                 }
             }
-            let mut reply = json!(state.store.lock().view(&thread)?);
+            if let Some(ref first) = first_message
+                && first.advance
+            {
+                #[cfg(test)]
+                crate::action::action_pause::at(id, "phone_created").await;
+                let waiting = {
+                    let store = state.store.lock();
+                    store
+                        .queued_message(id, &first.request)
+                        .is_ok_and(|msg| msg.state == crate::queue::QueueState::Queued)
+                };
+                crate::queue::emit(core, id)?;
+                if waiting {
+                    crate::queue::advance(core, id, None, crate::queue::Delivery::Queue, pressed);
+                }
+                thread = state.store.lock().thread(id)?;
+            }
+            let mut reply = {
+                let store = state.store.lock();
+                json!(store.view(&thread)?)
+            };
             reply[crate::peers::NEW_THREAD] = json!(true);
             reply
         }
@@ -3547,6 +3669,15 @@ async fn execute_inner(
             json!({"check": name, "head": snapshot.head, "log": crate::pr::check_log(&machine, &cwd, &snapshot, name).await?})
         }
         "merge_pr" => {
+            if peer_policy.is_some() {
+                let store = state.store.lock();
+                let thread = store.thread(id)?;
+                anyhow::ensure!(
+                    store.owns(&thread),
+                    "Thread {id} does not belong to host {}",
+                    state.host
+                );
+            }
             let url = resolve_pr(core, id, &input, peer_policy).await?;
             if let Some(slot) = resolved_pr_url {
                 *slot = Some(url.clone());
@@ -3834,6 +3965,11 @@ async fn create_agent_worktree(
     .await
     .with_context(|| format!("Creating worktree {branch} at {destination}"))?;
     let thread = bind_agent_worktree(&mut state.store.lock(), id, generation, workspace, branch)?;
+    crate::team_sharing::refresh_sandboxed_workspaces_for_thread(
+        &state.root,
+        &state.store,
+        &thread,
+    );
     crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
     let _ = core.emit("river-pilot-changed", id);
     crate::git::observe_head(core, id).await;
@@ -4037,14 +4173,18 @@ pub(crate) async fn bind_existing_workspace(
     let workspace =
         inspect_workspace_in_mode(&Machine, &Operation::new(), path, Some((&check, Some(id))))
             .await?;
-    let mut store = store.lock();
-    let thread = if agent {
-        store.switch_workspace(id, workspace.clone())?
-    } else {
-        store.bind(id, workspace.clone())?
+    let (thread, removed) = {
+        let mut store = store.lock();
+        let thread = if agent {
+            store.switch_workspace(id, workspace.clone())?
+        } else {
+            store.bind(id, workspace.clone())?
+        };
+        let removed = remove_intent(&root.join(format!("worktree-{id}.json")));
+        (thread, removed)
     };
-    remove_intent(&root.join(format!("worktree-{id}.json")))
-        .context("Workspace binding saved, but removing the old worktree intent failed")?;
+    crate::team_sharing::refresh_sandboxed_workspaces_for_thread(root, store, &thread);
+    removed.context("Workspace binding saved, but removing the old worktree intent failed")?;
     Ok((thread, workspace))
 }
 
@@ -4155,7 +4295,16 @@ pub(crate) fn spawn_setup(core: Core, id: String) -> Result<()> {
             outcome,
         );
         let thread = match result {
-            Ok(thread) => thread,
+            Ok(thread) => {
+                if let Some(ref bound) = thread {
+                    crate::team_sharing::refresh_sandboxed_workspaces_for_thread(
+                        &state.root,
+                        &state.store,
+                        bound,
+                    );
+                }
+                thread
+            }
             Err(error) => {
                 error!(%error, "recording workspace setup outcome");
                 crate::errors::report(
@@ -4163,13 +4312,21 @@ pub(crate) fn spawn_setup(core: Core, id: String) -> Result<()> {
                     Some(&id),
                     &format!("Recording workspace setup for {id}: {error:#}"),
                 );
-                match state.store.lock().thread(&id) {
+                let recovered = match state.store.lock().thread(&id) {
                     Ok(thread) => Some(thread),
                     Err(error) => {
                         error!(%error, "reading committed workspace setup outcome");
                         None
                     }
+                };
+                if let Some(ref bound) = recovered {
+                    crate::team_sharing::refresh_sandboxed_workspaces_for_thread(
+                        &state.root,
+                        &state.store,
+                        bound,
+                    );
                 }
+                recovered
             }
         };
         if let Some(thread) = thread {
@@ -4531,6 +4688,102 @@ pub(crate) async fn recreate_worktree(
     recreate_worktree_with(machine, input, limit, None).await
 }
 
+#[cfg(test)]
+pub(crate) async fn recreate_worktree_in_mode(
+    machine: &Machine,
+    input: &Value,
+    limit: Duration,
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
+) -> Result<Workspace> {
+    recreate_worktree_with(machine, input, limit, check).await
+}
+
+async fn run_recreate_git(
+    machine: &Machine,
+    operation: &Operation,
+    limit: Duration,
+    sandboxed: bool,
+    cwd: &str,
+    args: &[&str],
+    allow_remote: bool,
+) -> Result<String> {
+    if sandboxed {
+        crate::git::run_sandboxed_with_transport(operation, limit, cwd, args, allow_remote).await
+    } else if args.first() == Some(&"ls-remote") {
+        crate::git::run_inspect_within(machine, operation, limit, cwd, args).await
+    } else {
+        machine.run_within(operation, limit, "git", cwd, args).await
+    }
+}
+
+async fn enter_worktree_git_mode(
+    check: Option<(&crate::team_sharing::SandboxedGitCheck, Option<&str>)>,
+    cwds: &[&str],
+) -> Result<(Option<crate::team_sharing::UnsandboxedGitGuard>, bool)> {
+    let mut guard = match check {
+        Some((policy, tid)) => policy.enter_unsandboxed_async(tid, cwds, None).await,
+        None => None,
+    };
+    let mut sandboxed = check.is_some() && guard.is_none();
+    for cwd in cwds {
+        if !sandboxed
+            && Path::new(cwd).is_dir()
+            && crate::git::checkout_risky_git_config_reason(Path::new(cwd), false)
+                .await
+                .is_some()
+        {
+            (sandboxed, guard) = (true, None);
+        }
+    }
+    if sandboxed && let Err(reason) = crate::git::kernel_no_exec_supported() {
+        bail!("{reason}");
+    }
+    Ok((guard, sandboxed))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal worktree add helper forwarding command context"
+)]
+async fn worktree_add_checked(
+    machine: &Machine,
+    operation: &Operation,
+    limit: Duration,
+    sandboxed: bool,
+    repository: &str,
+    destination: &str,
+    created_branch: Option<&str>,
+    extra_args: &[&str],
+) -> Result<()> {
+    // When sandboxed, create the worktree with `--no-checkout` first so any
+    // branch-conditional filters (e.g. `includeIf "onbranch:<branch>"`) are
+    // discovered from the new worktree's own effective config before populating
+    // working-tree files via `git reset --hard HEAD`.
+    let run = async |cwd: &str, args: &[&str]| {
+        run_recreate_git(machine, operation, limit, sandboxed, cwd, args, false).await
+    };
+    let mut args = Vec::with_capacity(extra_args.len() + 3);
+    args.extend_from_slice(if sandboxed {
+        &["worktree", "add", "--no-checkout"][..]
+    } else {
+        &["worktree", "add"][..]
+    });
+    args.extend_from_slice(extra_args);
+    run(repository, &args).await?;
+    if sandboxed && let Err(err) = run(destination, &["reset", "--hard", "HEAD"]).await {
+        let _ = run(
+            repository,
+            &["worktree", "remove", "--force", "--", destination],
+        )
+        .await;
+        if let Some(branch) = created_branch {
+            let _ = run(repository, &["branch", "-D", "--", branch]).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn recreate_worktree_with(
     machine: &Machine,
     input: &Value,
@@ -4547,6 +4800,11 @@ async fn recreate_worktree_with(
     if !machine.stat(repository).await?.exists {
         bail!("{repository} is not on this machine; clone the repository there first");
     }
+    let (unsandboxed_guard, sandboxed) =
+        enter_worktree_git_mode(check, &[repository, destination]).await?;
+    let run_git = async |cwd: &str, args: &[&str], remote: bool| {
+        run_recreate_git(machine, &operation, limit, sandboxed, cwd, args, remote).await
+    };
     if machine.stat(destination).await?.exists {
         // A checkout that is already here is adopted only once it is on
         // the branch and fast-forwarded to what origin has for it: a park
@@ -4565,49 +4823,28 @@ async fn recreate_worktree_with(
                 observed.repository.as_deref().unwrap_or("no repository")
             );
         }
-        machine
-            .run_within(
-                &operation,
-                limit,
-                "git",
-                destination,
-                // Never into submodules: their remotes are not this
-                // repository's, so their errors' credentials could not be
-                // told apart (`crate::credentials`).
-                &[
-                    "fetch",
-                    "--no-recurse-submodules",
-                    "origin",
-                    &format!("refs/heads/{from}"),
-                ],
-            )
-            .await
-            .with_context(|| format!("fetching {from} from origin for {destination}"))?;
-        machine
-            .run_within(
-                &operation,
-                limit,
-                "git",
-                destination,
-                &["merge", "--ff-only", "FETCH_HEAD"],
-            )
+        let refspec = format!("refs/heads/{from}");
+        // Never into submodules: their remotes are not this repository's.
+        run_git(
+            destination,
+            &["fetch", "--no-recurse-submodules", "origin", &refspec],
+            true,
+        )
+        .await
+        .with_context(|| format!("fetching {from} from origin for {destination}"))?;
+        run_git(destination, &["merge", "--ff-only", "FETCH_HEAD"], false)
             .await
             .with_context(|| {
                 format!("{destination} could not be fast-forwarded to origin's {from}")
             })?;
+        drop(unsandboxed_guard);
         return inspect_workspace_in_mode(machine, &operation, destination, check).await;
     }
-    let listed = crate::git::run_inspect_within(
-        machine,
-        &operation,
-        limit,
+    let ls_ref = format!("refs/heads/{from}");
+    let listed = run_git(
         repository,
-        &[
-            "ls-remote",
-            "--heads",
-            "origin",
-            &format!("refs/heads/{from}"),
-        ],
+        &["ls-remote", "--heads", "origin", &ls_ref],
+        true,
     )
     .await?;
     if !lists_branch(&listed, from) {
@@ -4616,20 +4853,13 @@ async fn recreate_worktree_with(
     let upstream = format!("origin/{from}");
     // An explicit destination: a single-branch clone's fetch mapping would
     // leave `origin/<from>` unwritten.
-    machine
-        .run_within(
-            &operation,
-            limit,
-            "git",
-            repository,
-            &[
-                "fetch",
-                "--no-recurse-submodules",
-                "origin",
-                &format!("+refs/heads/{from}:refs/remotes/{upstream}"),
-            ],
-        )
-        .await?;
+    let fetch_spec = format!("+refs/heads/{from}:refs/remotes/{upstream}");
+    run_git(
+        repository,
+        &["fetch", "--no-recurse-submodules", "origin", &fetch_spec],
+        true,
+    )
+    .await?;
     if let Some(parent) = Path::new(destination).parent() {
         machine.create_dir_all(&parent.to_string_lossy()).await?;
     }
@@ -4643,47 +4873,35 @@ async fn recreate_worktree_with(
     .await
     .is_ok();
     if has_local {
-        machine
-            .run_within(
-                &operation,
-                limit,
-                "git",
-                repository,
-                &["worktree", "add", "--", destination, branch],
-            )
-            .await?;
+        worktree_add_checked(
+            machine,
+            &operation,
+            limit,
+            sandboxed,
+            repository,
+            destination,
+            None,
+            &["--", destination, branch],
+        )
+        .await?;
         // The local branch may lag origin's; bring it to what was pushed.
-        machine
-            .run_within(
-                &operation,
-                limit,
-                "git",
-                destination,
-                &["merge", "--ff-only", &upstream],
-            )
+        run_git(destination, &["merge", "--ff-only", &upstream], false)
             .await
             .with_context(|| {
                 format!("{destination} could not be fast-forwarded to origin's {from}")
             })?;
     } else {
-        machine
-            .run_within(
-                &operation,
-                limit,
-                "git",
-                repository,
-                &[
-                    "worktree",
-                    "add",
-                    "--no-track",
-                    "-b",
-                    branch,
-                    "--",
-                    destination,
-                    &upstream,
-                ],
-            )
-            .await?;
+        worktree_add_checked(
+            machine,
+            &operation,
+            limit,
+            sandboxed,
+            repository,
+            destination,
+            Some(branch),
+            &["--no-track", "-b", branch, "--", destination, &upstream],
+        )
+        .await?;
         // `--track` refuses a start point outside the remote's fetch mapping.
         // When that mapping leaves `<from>` out (a single-branch clone of
         // another branch), the user's config is not widened to take it in:
@@ -4694,16 +4912,20 @@ async fn recreate_worktree_with(
         // (`github_files`).
         let merge = format!("refs/heads/{from}");
         for (key, value) in [("remote", "origin"), ("merge", merge.as_str())] {
-            machine
-                .run(
-                    &operation,
-                    "git",
-                    repository,
-                    &["config", &format!("branch.{branch}.{key}"), value],
-                )
-                .await?;
+            let cfg_key = format!("branch.{branch}.{key}");
+            run_recreate_git(
+                machine,
+                &operation,
+                limit,
+                sandboxed,
+                repository,
+                &["config", &cfg_key, value],
+                false,
+            )
+            .await?;
         }
     }
+    drop(unsandboxed_guard);
     inspect_workspace_in_mode(machine, &operation, destination, check).await
 }
 
@@ -4887,6 +5109,95 @@ async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value>
     )
 }
 
+/// Finishes, for a retried `create`, what creation records after the thread
+/// itself and so leaves out where it is cut short or one of those writes
+/// fails: the user's model settings, the untitled mark, and the worktree the
+/// thread was to work in. It runs before the retry returns the thread or
+/// queues or advances a first message, so no message runs on another model
+/// or in the checkout the worktree was to spare. Each is done only where the
+/// thread shows it was never done, and nothing is done for a thread that
+/// holds an item: it has been used as it is, and stays as the user has it.
+async fn finish_cut_short_creation(
+    core: &Core,
+    thread: &crate::model::Thread,
+    input: &Value,
+    agent: bool,
+) -> Result<()> {
+    let state = &core.state;
+    let id = thread.id.as_str();
+    {
+        let store = state.store.lock();
+        if !store.owns(thread) || store.has_items(id)? {
+            return Ok(());
+        }
+    }
+    // Creation stamps `userModelAt` with the settings of a thread the user
+    // starts, so a thread without it never took them.
+    if !agent && input["humanCreated"] == true && thread.user_model_at.is_none() {
+        let mut settings = model_settings(state, id, input).await?;
+        state
+            .store
+            .lock()
+            .with_journal_actor(JournalActor::Human, |store| {
+                settings["userModelAt"] = json!(store.now()?);
+                store.patch(settings)
+            })?;
+    }
+    // Only a title nobody changed since: a name the user gave stays.
+    if input["untitled"] == true && !thread.untitled && input["title"] == thread.title.as_str() {
+        state
+            .store
+            .lock()
+            .patch(json!({"id": id, "untitled": true}))?;
+    }
+    // A worktree asked for is recorded as the thread's setup until the
+    // thread moves into it: a thread with no setup that still works where it
+    // was created never had it recorded.
+    if input["newWorktree"] == true
+        && thread.setup.is_none()
+        && state.store.lock().created_cwd(id)?.as_deref() == Some(thread.cwd.as_str())
+    {
+        let project = crate::project::root(&Machine, &thread.cwd).await?;
+        let (branch, destination) =
+            resolve_worktree(state, &project.root, &thread.title, input).await?;
+        begin_worktree(core, id, &project.root, &branch, &destination)?;
+    }
+    Ok(())
+}
+
+/// The thread whose project a new thread in `warp` starts in when it names
+/// no folder (`create`'s `warpProject`): the warp's most recently used thread
+/// this host owns whose folder is still there.
+pub(crate) fn warp_project(core: &Core, warp: &str) -> Result<Option<String>> {
+    // Each candidate's folder, newest first, read under the lock; whether
+    // the folder is still there is checked after it is released.
+    let candidates: Vec<(String, String)> = {
+        let store = core.state.store.lock();
+        let mut threads: Vec<_> = store
+            .threads()?
+            .into_iter()
+            .filter(|thread| {
+                thread.warp.as_deref() == Some(warp)
+                    && thread.remote.is_none()
+                    && thread.worktree_removed.is_none()
+                    && store.owns(thread)
+            })
+            .collect();
+        threads.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at));
+        threads
+            .into_iter()
+            .filter_map(|thread| {
+                let workspace = quick_workspace(&store, &thread.id, Some(warp)).ok()?;
+                Some((thread.id, workspace.cwd))
+            })
+            .collect()
+    };
+    Ok(candidates
+        .into_iter()
+        .find(|(_, cwd)| Path::new(cwd).is_dir())
+        .map(|(thread, _)| thread))
+}
+
 pub(crate) fn quick_workspace(
     store: &crate::store::Store,
     parent: &str,
@@ -4989,10 +5300,26 @@ pub(crate) async fn refresh_created_workspace(core: &Core, id: &str, cwd: &str) 
         debug!(%id, "discarding workspace refresh for deleted thread");
         return Ok(());
     }
+    let path = Machine.directory(cwd).await?;
+    if Path::new(&path).parent().is_none() {
+        bail!("Choose a working folder, not the filesystem root");
+    }
     let check =
         crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store).await;
+    if let Some(reason) =
+        crate::git::checkout_risky_git_config_reason(Path::new(&path), false).await
+    {
+        debug!(%id, %cwd, %reason, "skipping automatic workspace refresh for risky git checkout");
+        return Ok(());
+    }
+    if let Err(reason) = crate::git::kernel_no_exec_supported()
+        && check.matches_async(Some(id), &path, None).await
+    {
+        debug!(%id, %cwd, %reason, "skipping automatic workspace refresh for shared git checkout without kernel no-exec");
+        return Ok(());
+    }
     let mut workspace =
-        inspect_workspace_in_mode(&Machine, &Operation::new(), cwd, Some((&check, Some(id))))
+        inspect_workspace_in_mode(&Machine, &Operation::new(), &path, Some((&check, Some(id))))
             .await?;
     #[cfg(test)]
     refresh_pause::at(id).await;
@@ -5036,6 +5363,7 @@ pub(crate) async fn inspect_workspace_in_mode(
     if Path::new(&path).parent().is_none() {
         bail!("Choose a working folder, not the filesystem root");
     }
+    crate::git::ensure_no_exec_for_shared_probe(&path, check).await?;
     let output = crate::git::run_inspect(
         machine,
         operation,
@@ -5064,10 +5392,18 @@ pub(crate) async fn inspect_workspace_in_mode(
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .await?;
-    let sandboxed = match check {
-        Some((policy, tid)) => policy.matches_async(tid, &path, Some(&repository)).await,
-        None => false,
+    let guard = match check {
+        Some((policy, tid)) => {
+            policy
+                .enter_unsandboxed_async(tid, &[&path], Some(&repository))
+                .await
+        }
+        None => None,
     };
+    let sandboxed = (check.is_some() && guard.is_none())
+        || crate::git::checkout_risky_git_config_reason(Path::new(&path), false)
+            .await
+            .is_some();
     let status = if sandboxed {
         crate::git::run_sandboxed_within(
             operation,
@@ -5091,6 +5427,7 @@ pub(crate) async fn inspect_workspace_in_mode(
         )
         .await?
     };
+    drop(guard);
     let head = status
         .lines()
         .find_map(|line| line.strip_prefix("# branch.oid "))
@@ -5139,6 +5476,8 @@ async fn create_worktree_with(
     if branch.starts_with('-') || !Path::new(destination).is_absolute() {
         bail!("Use a valid branch name and an absolute worktree destination");
     }
+    let (unsandboxed_guard, sandboxed) =
+        enter_worktree_git_mode(check, &[cwd, destination]).await?;
     crate::git::run_inspect(
         machine,
         operation,
@@ -5152,11 +5491,17 @@ async fn create_worktree_with(
     if let Some(parent) = Path::new(destination).parent() {
         machine.create_dir_all(&parent.to_string_lossy()).await?;
     }
-    let refs = crate::git::run_inspect(
+    let run_remote = async |args: &[&str]| {
+        run_recreate_git(machine, operation, limit, sandboxed, cwd, args, true).await
+    };
+    let refs = run_recreate_git(
         machine,
         operation,
+        Duration::from_secs(30),
+        sandboxed,
         cwd,
         &["ls-remote", "--symref", "origin", "HEAD"],
+        true,
     )
     .await
     .context("Reading origin's default branch failed; no worktree created")?;
@@ -5167,19 +5512,8 @@ async fn create_worktree_with(
                 .and_then(|s| s.strip_suffix("\tHEAD"))
         })
         .context("Remote did not identify its default branch")?;
-    machine
-        .run_within(
-            operation,
-            limit,
-            "git",
-            cwd,
-            &[
-                "fetch",
-                "--no-recurse-submodules",
-                "origin",
-                &format!("+refs/heads/{default}:refs/remotes/origin/{default}"),
-            ],
-        )
+    let refspec = format!("+refs/heads/{default}:refs/remotes/origin/{default}");
+    run_remote(&["fetch", "--no-recurse-submodules", "origin", &refspec])
         .await
         .context("Fetching fresh default branch failed; no worktree created")?;
     let base = crate::git::run_inspect(
@@ -5189,21 +5523,24 @@ async fn create_worktree_with(
         &["rev-parse", &format!("refs/remotes/origin/{default}")],
     )
     .await?;
-    machine
-        .run_within(
-            operation,
-            limit,
-            "git",
-            cwd,
-            &["worktree", "add", "-b", branch, "--", destination, &base],
+    worktree_add_checked(
+        machine,
+        operation,
+        limit,
+        sandboxed,
+        cwd,
+        destination,
+        Some(branch),
+        &["-b", branch, "--", destination, &base],
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "Creating worktree {}; any created files were retained",
+            machine.label(destination)
         )
-        .await
-        .with_context(|| {
-            format!(
-                "Creating worktree {}; any created files were retained",
-                machine.label(destination)
-            )
-        })?;
+    })?;
+    drop(unsandboxed_guard);
     inspect_workspace_in_mode(machine, operation, destination, check).await
 }
 
@@ -5232,6 +5569,27 @@ pub async fn gh_at(
     .await
 }
 
+#[cfg(test)]
+type TestGhHandler = std::sync::Arc<dyn Fn(&[&str]) -> Result<String> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_GH_BY_CWD: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, TestGhHandler>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_test_gh_for_cwd(cwd: &str, handler: Option<TestGhHandler>) {
+    let mut map = TEST_GH_BY_CWD.lock();
+    match handler {
+        Some(h) => {
+            map.insert(cwd.to_owned(), h);
+        }
+        None => {
+            map.remove(cwd);
+        }
+    }
+}
+
 /// `gh_at` with an explicit timeout, extra environment variables (such as a
 /// pinned `GH_TOKEN`), and optional stdin bytes streamed over a pipe.
 pub(crate) fn gh_at_env<'a>(
@@ -5244,6 +5602,15 @@ pub(crate) fn gh_at_env<'a>(
     stdin: Option<&'a [u8]>,
 ) -> river_pilot_harness::tools::BoxFuture<'a, Result<String>> {
     Box::pin(async move {
+        if let Some(reason) =
+            crate::git::checkout_risky_git_config_reason(Path::new(cwd), false).await
+        {
+            bail!("{reason}");
+        }
+        #[cfg(test)]
+        if let Some(handler) = TEST_GH_BY_CWD.lock().get(cwd).cloned() {
+            return handler(args).map(|s| s.trim().into());
+        }
         let mut envs: Vec<(&str, &str)> = host.map(|h| ("GH_HOST", h)).into_iter().collect();
         envs.extend_from_slice(extra_envs);
         #[cfg(feature = "desktop-test")]
@@ -5265,6 +5632,14 @@ pub async fn gh_raw(
     cwd: &str,
     args: &[&str],
 ) -> Result<String> {
+    if let Some(reason) = crate::git::checkout_risky_git_config_reason(Path::new(cwd), false).await
+    {
+        bail!("{reason}");
+    }
+    #[cfg(test)]
+    if let Some(handler) = TEST_GH_BY_CWD.lock().get(cwd).cloned() {
+        return handler(args);
+    }
     let envs: Vec<(&str, &str)> = host.map(|h| ("GH_HOST", h)).into_iter().collect();
     #[cfg(feature = "desktop-test")]
     if let Ok(program) = std::env::var("RIVER_PILOT_TEST_GH") {
@@ -6000,6 +6375,16 @@ async fn run_raw_with_stdin(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // `GIT_CONFIG` applies ONLY to `git config` (not `git diff`/`git fetch`),
+    // so an inherited `GIT_CONFIG=/dev/null` would blind helper discovery and
+    // admission probes while leaving repo helpers active in subsequent Git
+    // commands. Strip it on every `git` invocation.
+    if Path::new(program)
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("git"))
+    {
+        command.as_std_mut().env_remove("GIT_CONFIG");
+    }
     // A command given up on, by its timeout or by the daemon stopping under
     // it, takes what it started with it: a Git hook's children, say.
     let owner = TOOL_OWNER.try_with(ToolOwner::clone).ok();

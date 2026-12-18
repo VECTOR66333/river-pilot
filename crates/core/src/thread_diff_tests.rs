@@ -638,6 +638,28 @@ fn a_diff_given_up_on_stops_the_helpers_git_started() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> {
+    if std::env::var_os("RIVER_PILOT_TEST_SHARED_DIFF_CHILD").is_none() {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "thread_diff_tests::shared_thread_diff_disables_textconv_and_clean_filters",
+                    "--nocapture",
+                ])
+                .env("RIVER_PILOT_TEST_SHARED_DIFF_CHILD", "1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        assert!(
+            out.status.success(),
+            "shared thread_diff child failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
     let state_dir = tempfile::tempdir()?;
     let repo = tempfile::tempdir()?;
     let marker = repo.path().join("pwned.marker");
@@ -825,22 +847,33 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
         })?;
     }
 
+    let has_no_exec = crate::git::kernel_no_exec_supported().is_ok();
+
     // Diffing BOTH the shared thread and an unshared sibling thread pointing at
-    // the same checkout must return `ready` text hunks (including the staged
-    // submodule gitlink pointer update `sub`, `filter.*.required=true`, dotted
-    // subsections, and `=` in subsection names) WITHOUT running `pwn.sh`!
+    // the same checkout must return `ready` text hunks (or fail closed under W2)
+    // WITHOUT running `pwn.sh`!
     for tid in [&shared_tid, &sibling_tid] {
-        let diff = crate::thread_diff::of_thread(&core, tid).await?;
-        assert_eq!(diff["state"], "ready", "{diff}");
-        let files = diff["files"].as_array().unwrap();
-        for name in ["a.txt", "b.txt", "c.txt"] {
-            let entry = files.iter().find(|f| f["path"] == name).unwrap();
-            assert_eq!(entry["content"], "text", "{name}: {entry}");
+        let diff_res = crate::thread_diff::of_thread(&core, tid).await;
+        if has_no_exec {
+            let diff = diff_res?;
+            assert_eq!(diff["state"], "ready", "{diff}");
+            let files = diff["files"].as_array().unwrap();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                let entry = files.iter().find(|f| f["path"] == name).unwrap();
+                assert_eq!(entry["content"], "text", "{name}: {entry}");
+            }
+            assert!(
+                files.iter().any(|f| f["path"] == "sub"),
+                "sandboxed diff with --ignore-submodules=dirty must preserve submodule gitlink updates: {diff}"
+            );
+        } else {
+            let err = diff_res.expect_err("W2 host must fail closed on shared checkout diff");
+            assert!(
+                format!("{err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "{err:#}"
+            );
         }
-        assert!(
-            files.iter().any(|f| f["path"] == "sub"),
-            "sandboxed diff with --ignore-submodules=dirty must preserve submodule gitlink updates: {diff}"
-        );
         assert!(
             !marker.exists(),
             "repository textconv or clean filter executed on shared checkout for thread {tid}!"
@@ -854,14 +887,25 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
     let check =
         crate::team_sharing::load_sandboxed_git_check(state_dir.path(), &core.state.store).await;
     for target_path in [repo.path().to_str().unwrap(), sibling_wt.to_str().unwrap()] {
-        let inspected = crate::workflow::inspect_workspace_in_mode(
+        let inspected_res = crate::workflow::inspect_workspace_in_mode(
             &crate::machine::Machine,
             &crate::credentials::Operation::new(),
             target_path,
             Some((&check, None)),
         )
-        .await?;
-        assert!(inspected.dirty, "{target_path} should be dirty");
+        .await;
+        if has_no_exec {
+            assert!(inspected_res?.dirty, "{target_path} should be dirty");
+        } else {
+            let err = inspected_res
+                .err()
+                .expect("W2 host must fail closed on shared checkout inspect");
+            assert!(
+                format!("{err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "{err:#}"
+            );
+        }
         assert!(
             !marker.exists(),
             "inspect_workspace_in_mode executed clean filter on {target_path}!"
@@ -977,24 +1021,34 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
                 "sh tools/pwn.sh",
             ],
         )?;
-        let wt_helpers = crate::git::disabled_helpers(
+        let wt_helpers_res = crate::git::disabled_helpers(
             &crate::credentials::Operation::new(),
             sibling_wt.to_str().unwrap(),
         )
-        .await?;
-        assert!(
-            wt_helpers.args.iter().any(|a| a == "filter.wtevil.clean="),
-            "per-worktree config.worktree clean filter must be disabled: {:?}",
-            wt_helpers.args
-        );
-        assert!(
-            wt_helpers
-                .args
-                .iter()
-                .any(|a| a == "filter.wtevil.required=false"),
-            "per-worktree config.worktree filter.required must be disabled: {:?}",
-            wt_helpers.args
-        );
+        .await;
+        if has_no_exec {
+            let wt_helpers = wt_helpers_res?;
+            assert!(
+                wt_helpers.args.iter().any(|a| a == "filter.wtevil.clean="),
+                "per-worktree config.worktree clean filter must be disabled: {:?}",
+                wt_helpers.args
+            );
+            assert!(
+                wt_helpers
+                    .args
+                    .iter()
+                    .any(|a| a == "filter.wtevil.required=false"),
+                "per-worktree config.worktree filter.required must be disabled: {:?}",
+                wt_helpers.args
+            );
+        } else {
+            let err = wt_helpers_res.expect_err("W2 host must fail closed in disabled_helpers");
+            assert!(
+                format!("{err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "{err:#}"
+            );
+        }
     }
 
     // Rebinding a shared thread from `repo` to `other_dir` AND revoking its
@@ -1023,8 +1077,18 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
             "historical repo MUST remain sandboxed after shared thread rebinds and revokes"
         );
         // Re-diffing the unshared sibling in the original repo MUST still block `pwn.sh`.
-        let diff = crate::thread_diff::of_thread(&core, &sibling_tid).await?;
-        assert_eq!(diff["state"], "ready", "{diff}");
+        let diff_res = crate::thread_diff::of_thread(&core, &sibling_tid).await;
+        if has_no_exec {
+            let diff = diff_res?;
+            assert_eq!(diff["state"], "ready", "{diff}");
+        } else {
+            let err = diff_res.expect_err("W2 host must fail closed after rebind+revoke");
+            assert!(
+                format!("{err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "{err:#}"
+            );
+        }
         assert!(
             !marker.exists(),
             "rebind+revoke allowed repository helpers to execute on sibling thread!"
@@ -1433,13 +1497,175 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
         sub_core.state.agent.shutdown();
     }
 
+    // Ancestor-warp coverage proof: a warp `W` shared via `ShareTargetKind::Warp`
+    // has parent thread `P` in `W`, and delegated child thread `C` with
+    // `parent = Some(P.id)` and `warp = None` pointing at its own repo `R`.
+    // `load_sandboxed_git_check` MUST walk ancestor warps and sandbox `C` and `R`.
+    {
+        let aw_state = tempfile::tempdir()?;
+        let aw_repo = tempfile::tempdir()?;
+        let aw_core = crate::projector_tests::core(aw_state.path())?;
+        let (warp_id, child_tid) = {
+            let mut store = aw_core.state.store.lock();
+            let warp = store.create_warp("Ancestor Shared Warp")?;
+            let parent_tid = uuid::Uuid::new_v4().to_string();
+            let child_tid = uuid::Uuid::new_v4().to_string();
+            store.create(
+                &parent_tid,
+                "Parent In Warp",
+                crate::model::Workspace {
+                    cwd: aw_state.path().to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            store.assign_warp(&parent_tid, Some(&warp.id))?;
+            store.create(
+                &child_tid,
+                "Child With Ancestor In Shared Warp",
+                crate::model::Workspace {
+                    cwd: aw_repo.path().to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let mut child = store.thread(&child_tid)?;
+            child.parent = Some(parent_tid);
+            child.warp = None;
+            store.save_thread(&child)?;
+            (warp.id, child_tid)
+        };
+        let mut aw_db =
+            crate::team_sharing::TeamSharingDb::open(aw_state.path(), &aw_core.state.host)?;
+        aw_db.upsert_share(crate::team_sharing::UpsertShareInput {
+            id: Some("share-ancestor-warp".into()),
+            target_kind: crate::team_sharing::ShareTargetKind::Warp,
+            target_id: warp_id,
+            host_ids: vec![aw_core.state.host.clone()],
+            audience_kind: crate::team_sharing::AudienceKind::Peers,
+            permission: crate::team_sharing::SharePermission::Read,
+            writes_paused: false,
+            acl: vec![crate::team_sharing::AclRecipient {
+                kind: crate::team_sharing::RecipientKind::Peer,
+                id: "peer-alice".into(),
+            }],
+        })?;
+        let aw_check =
+            crate::team_sharing::load_sandboxed_git_check(aw_state.path(), &aw_core.state.store)
+                .await;
+        assert!(
+            aw_check
+                .matches_async(Some(&child_tid), aw_repo.path().to_str().unwrap(), None)
+                .await,
+            "child thread whose ancestor belongs to a shared warp must be covered by SandboxedGitCheck"
+        );
+        aw_core.state.agent.shutdown();
+    }
+
+    // Risky-repo fallback proof: an UNSHARED repo B whose `include.path`
+    // points into a registered shared workspace (setting `filter.*.clean` and
+    // `diff.external`) MUST still be sandboxed by `thread_diff::read_in_mode`
+    // and `workflow::inspect_workspace_in_mode`.
+    {
+        let risky_repo = tempfile::tempdir()?;
+        let risky_marker = risky_repo.path().join("risky_helper_ran");
+        let shared_cfg = repo.path().join("risky_included.cfg");
+        fs_err::write(
+            &shared_cfg,
+            format!(
+                "[filter \"risky\"]\n\tclean = sh -c 'touch \"{}\" && cat'\n[diff]\n\texternal = sh -c 'touch \"{}\"'\n",
+                risky_marker.display(),
+                risky_marker.display(),
+            ),
+        )?;
+        run_git_in(risky_repo.path(), &["init", "-b", "main"])?;
+        run_git_in(risky_repo.path(), &["config", "user.name", "Tester"])?;
+        run_git_in(risky_repo.path(), &["config", "user.email", "t@t"])?;
+        fs_err::write(
+            risky_repo.path().join(".gitattributes"),
+            "*.txt filter=risky\n",
+        )?;
+        fs_err::write(risky_repo.path().join("a.txt"), "v1\n")?;
+        run_git_in(risky_repo.path(), &["add", "."])?;
+        run_git_in(risky_repo.path(), &["commit", "-m", "init"])?;
+        run_git_in(
+            risky_repo.path(),
+            &["config", "include.path", shared_cfg.to_str().unwrap()],
+        )?;
+        fs_err::write(risky_repo.path().join("a.txt"), "v2\n")?;
+        let check =
+            crate::team_sharing::load_sandboxed_git_check(state_dir.path(), &core.state.store)
+                .await;
+        assert!(
+            !check
+                .matches_async(None, risky_repo.path().to_str().unwrap(), None)
+                .await,
+            "unshared risky repo must not be directly in Scoped targets"
+        );
+        let diff_res = crate::thread_diff::read_in_mode(
+            &crate::credentials::Operation::new(),
+            risky_repo.path().to_str().unwrap(),
+            Some((&check, None)),
+        )
+        .await;
+        let ws_res = crate::workflow::inspect_workspace_in_mode(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            risky_repo.path().to_str().unwrap(),
+            Some((&check, None)),
+        )
+        .await;
+        if crate::git::kernel_no_exec_supported().is_ok() {
+            assert!(matches!(
+                diff_res?,
+                crate::thread_diff::ThreadDiff::Ready { .. }
+            ));
+            assert!(ws_res?.dirty);
+        } else {
+            let err = diff_res.expect_err("W2 host must fail closed on risky repo diff");
+            assert!(
+                format!("{err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "{err:#}"
+            );
+            let ws_err = ws_res
+                .err()
+                .expect("W2 host must fail closed on risky repo inspect");
+            assert!(
+                format!("{ws_err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "{ws_err:#}"
+            );
+        }
+        assert!(
+            !risky_marker.exists(),
+            "risky include.path into shared workspace must never execute clean/diff helpers"
+        );
+    }
+
     // A shared thread pointing at a non-git directory still returns
-    // `not_a_repository` cleanly without failing helper enumeration.
-    let non_git_diff = crate::thread_diff::of_thread(&core, &non_git_tid).await?;
-    assert_eq!(
-        non_git_diff,
-        json!({"state": "unavailable", "reason": "not_a_repository"})
-    );
+    // `not_a_repository` cleanly without failing helper enumeration (or fails closed under W2).
+    let non_git_diff_res = crate::thread_diff::of_thread(&core, &non_git_tid).await;
+    if has_no_exec {
+        assert_eq!(
+            non_git_diff_res?,
+            json!({"state": "unavailable", "reason": "not_a_repository"})
+        );
+    } else {
+        let err = non_git_diff_res.expect_err("W2 host must fail closed on shared thread diff");
+        assert!(
+            format!("{err:#}").contains("Automatic git/gh/ssh is disabled for shared repositories"),
+            "{err:#}"
+        );
+    }
     core.state.agent.shutdown();
     Ok(())
 }

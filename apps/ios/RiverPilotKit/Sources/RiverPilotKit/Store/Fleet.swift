@@ -46,10 +46,13 @@ public struct FleetThread: Identifiable, Hashable, Sendable {
     public let runningChildren: Int
     /// Its tool calls' names by call ID, to say which tool runs.
     public let toolNames: [String: String]
+    /// The last message its agent sent the user while this phone listened.
+    public let notice: ThreadNotice?
 
     public init(
         hostId: String, hostName: String, thread: RiverPilotThread, requests: [Item] = [], alerts: Int = 0,
-        warpName: String? = nil, warpColor: Int? = nil, runningChildren: Int = 0, toolNames: [String: String] = [:]
+        warpName: String? = nil, warpColor: Int? = nil, runningChildren: Int = 0, toolNames: [String: String] = [:],
+        notice: ThreadNotice? = nil
     ) {
         self.hostId = hostId
         self.hostName = hostName
@@ -60,6 +63,7 @@ public struct FleetThread: Identifiable, Hashable, Sendable {
         self.warpColor = warpColor
         self.runningChildren = runningChildren
         self.toolNames = toolNames
+        self.notice = notice
     }
 
     public var id: String { "\(hostId)/\(thread.id)" }
@@ -131,7 +135,7 @@ public enum Fleet {
                 return FleetThread(
                     hostId: host.id, hostName: host.name, thread: thread, requests: waiting, alerts: alerts,
                     warpName: warp?.name, warpColor: warp?.color, runningChildren: running[thread.id] ?? 0,
-                    toolNames: ThreadActivity.toolNames(tools[thread.id] ?? []))
+                    toolNames: ThreadActivity.toolNames(tools[thread.id] ?? []), notice: snapshot.notices?[thread.id])
             }
         }
     }

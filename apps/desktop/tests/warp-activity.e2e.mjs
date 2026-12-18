@@ -177,10 +177,14 @@ describe('Warp activity', () => {
       await browser.saveScreenshot('test-results/warp-activity-collapsed.png');
       await $('[aria-label="Search threads"]').setValue('Coordinator');
       await $(`[data-match-thread="${ids[0]}"]`).waitForDisplayed();
-      await group().waitForExist({ reverse: true });
+      // Search hides the sidebar without unmounting the collapsed warp.
+      assert.equal(await group().isExisting(), true);
+      assert.equal(await group().isDisplayed(), false);
       await $('[aria-label="Search threads"]').setValue('');
+      await group().$('.warp-activity').waitForDisplayed();
       await activity('1 needs you · 3 working');
       assert.equal(await group().getAttribute('data-collapsed'), 'true');
+      assert.equal(await group().$('.thread-row').isDisplayed(), false);
       await update(3, { status: 'idle', parent: ids[2], delegation: 'result_ready' });
       await activity('1 needs you · 2 working');
       await group().$('.warp-toggle').click();

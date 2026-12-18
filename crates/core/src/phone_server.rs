@@ -830,7 +830,7 @@ impl Server {
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = mpsc::channel::<String>(QUEUE);
         let device = admitted.phone.id.clone();
-        let initial_hosts = crate::remote_control::advertised_hosts(&self.core, &self.host);
+        let initial_hosts = crate::remote_control::advertised_hosts(&self.core, &self.host, false);
         // On the feed and listed as connected before the phone hears it is
         // in, so nothing after its welcome passes it by.
         let feed = {
@@ -891,9 +891,7 @@ impl Server {
             host: self.host.clone(),
             iroh: crate::phone_endpoint::offer(),
         };
-        let hosts = RelayToClient::Hosts {
-            hosts: initial_hosts,
-        };
+        let hosts = crate::remote_control::hosts_frame(&initial_hosts);
         // Wait a full period before the first ping: the phone just finished
         // its handshake, and an immediate t=0 ping can race a revocation
         // right after `hosts` and drop the close frame.
@@ -1026,8 +1024,9 @@ impl Server {
         if line.hung_up().is_some() {
             return;
         }
-        let (core, tx, own, device, generation, line) = (
+        let (core, feed, tx, own, device, generation, line) = (
             self.core.clone(),
+            self.feed.clone(),
             tx.clone(),
             self.host.id.clone(),
             device.to_owned(),
@@ -1054,7 +1053,10 @@ impl Server {
             if line.hung_up().is_some() {
                 return;
             }
-            let answered = if host == own {
+            let answered = if host == own && call == crate::remote_control::AWAY_HOSTS {
+                feed.advertise_away_hosts(&core, &tx);
+                Ok(Value::Object(Default::default()))
+            } else if host == own {
                 answer(&core, &call, args, &device, &generation).await
             } else {
                 crate::remote_control::answer_for_host(&core, &own, &host, &device, &call, args)

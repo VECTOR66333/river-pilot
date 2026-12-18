@@ -62,27 +62,77 @@ extension HistoryEntry {
     }
 }
 
-/// One search over what the phone holds: thread titles, pull requests and
-/// recorded results. It matches the way the system's search does, ignoring
+/// A plan or a brief as its computer lists it.
+public struct HostedDocument: Identifiable, Hashable, Sendable {
+    public enum Kind: Hashable, Sendable { case plan, brief }
+
+    public let hostId: String
+    public let documentId: String
+    public let kind: Kind
+    public let title: String
+    public let summary: String?
+    public let threadTitle: String?
+    /// How far a plan is, in words.
+    public let progress: String?
+    public let completed: Bool
+    public let at: String?
+
+    public init(
+        hostId: String, documentId: String, kind: Kind, title: String, summary: String? = nil, threadTitle: String? = nil,
+        progress: String? = nil, completed: Bool = false, at: String? = nil
+    ) {
+        (self.hostId, self.documentId, self.kind, self.title) = (hostId, documentId, kind, title)
+        (self.summary, self.threadTitle, self.progress, self.completed, self.at) = (summary, threadTitle, progress, completed, at)
+    }
+
+    public var id: String { "\(hostId)/\(kind)/\(documentId)" }
+}
+
+/// One search over what the phone holds: threads, briefs, plans, pull requests
+/// and recorded results. It matches the way the system's search does, ignoring
 /// case, accents and width.
 public struct SearchResults: Sendable {
     public var threads: [FleetThread] = []
+    public var briefs: [HostedDocument] = []
+    public var plans: [HostedDocument] = []
     public var pullRequests: [HostedPR] = []
     public var history: [HostedHistory] = []
 
-    public var count: Int { threads.count + pullRequests.count + history.count }
+    public var count: Int { threads.count + briefs.count + plans.count + pullRequests.count + history.count }
     public var isEmpty: Bool { count == 0 }
 
     public init() {}
 
-    public init(_ query: String, threads: [FleetThread], pullRequests: [HostedPR], history: [HostedHistory], limit: Int = 25) {
+    public init(
+        _ query: String, threads: [FleetThread], documents: [HostedDocument] = [], pullRequests: [HostedPR], history: [HostedHistory],
+        limit: Int = 25
+    ) {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-        func matches(_ text: String?) -> Bool { text?.localizedStandardContains(query) == true }
-        self.threads = Array(threads.filter { matches($0.thread.title) }.prefix(limit))
+        func matches(_ text: String?) -> Bool { Self.matches(text, query) }
+        // A thread's own title counts for more than the warp or folder it shares with others.
+        let titled = threads.filter { matches($0.thread.title) }
+        let named = Set(titled.map(\.id))
+        let placed = threads.filter { !named.contains($0.id) && (matches($0.warpName) || matches($0.folder)) }
+        self.threads = Array((titled + placed).prefix(limit))
+        let found = documents.filter { matches($0.title) || matches($0.summary) || matches($0.threadTitle) }
+            .sorted { ($0.at ?? "", $1.id) > ($1.at ?? "", $0.id) }
+        self.briefs = Array(found.filter { $0.kind == .brief }.prefix(limit))
+        self.plans = Array(found.filter { $0.kind == .plan }.prefix(limit))
+        // Every address holds "github" and "pull": only a pasted one, or an owner/name, is looked for there.
+        let address = query.contains("/")
         self.pullRequests = Array(
-            pullRequests.filter { matches($0.pr.title) || matches($0.pr.number.map { "#\($0)" }) }.prefix(limit))
+            pullRequests.filter {
+                matches($0.pr.title) || matches($0.pr.number.map { "#\($0)" }) || matches($0.pr.threadTitle) || (address && matches($0.pr.url))
+            }.prefix(limit))
         self.history = Array(
             HostedHistory.merged(history).filter { matches($0.entry.text) || matches($0.entry.threadTitle) }.prefix(limit))
     }
+
+    public static func matches(_ text: String?, _ query: String) -> Bool { text?.localizedStandardContains(query) == true }
+}
+
+extension FleetThread {
+    /// The name of the folder it works in.
+    public var folder: String? { thread.cwd.split(separator: "/").last.map(String.init) }
 }

@@ -12,12 +12,14 @@ final class IrohConnection: RiverPilotConnection, @unchecked Sendable {
     private let lock = NSLock()
     private var reported = false
     private var served = false
+    let welcomedBy: String?
 
     init(
-        _ session: any IrohSession, events: @escaping @Sendable (IrohSessionEvent) -> Void,
+        _ session: any IrohSession, welcomedBy: String? = nil, events: @escaping @Sendable (IrohSessionEvent) -> Void,
         refused: @escaping @Sendable (DirectRefusal) -> Void
     ) {
         self.session = session
+        self.welcomedBy = welcomedBy
         self.events = events
         self.refused = refused
     }
@@ -164,7 +166,7 @@ public final class IrohConnector: RiverPilotConnector {
                     throw IrohWelcomeMismatch()
                 }
                 welcomed(welcome)
-                return (connection(session), welcome)
+                return (connection(session, welcome), welcome)
             }
         } catch {
             throw report(error)
@@ -192,15 +194,15 @@ public final class IrohConnector: RiverPilotConnector {
                     throw IrohWelcomeMismatch()
                 }
                 welcomed(welcome)
-                return self.connection(session)
+                return self.connection(session, welcome)
             }
         } catch {
             throw report(error)
         }
     }
 
-    private func connection(_ session: any IrohSession) -> IrohConnection {
-        IrohConnection(session, events: events, refused: refused)
+    private func connection(_ session: any IrohSession, _ welcome: IrohWelcome) -> IrohConnection {
+        IrohConnection(session, welcomedBy: welcome.hostId, events: events, refused: refused)
     }
 
     private func report(_ error: any Error) -> any Error {

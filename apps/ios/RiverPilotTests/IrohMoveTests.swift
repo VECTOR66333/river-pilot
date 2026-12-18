@@ -306,15 +306,19 @@ struct IrohMoveTests {
         let model = model()
         model.start()
         #expect(await until { model.store.connection == .open })
+        // The question every connection opens with is answered first: it is a call in flight too.
+        #expect(await until { socket.calls.contains { $0["call"]?.stringValue == "away_hosts" } })
+        let asked = try #require(socket.calls.first { $0["call"]?.stringValue == "away_hosts" }?["id"])
+        socket.deliver(String(decoding: try JSONCoding.encoder.encode(["type": "result", "host": "h1", "id": asked, "result": [:]] as JSONValue), as: UTF8.self))
         let call = Task { try await model.store.call(host: "h1", "snapshot") }
-        #expect(await until { !socket.calls.isEmpty })
+        #expect(await until { socket.calls.contains { $0["call"]?.stringValue == "snapshot" } })
 
         try await irohDial(0).give(.welcomed(session: FakeSession(), welcome: fakeWelcome()))
         #expect(
             await until(.milliseconds(300)) { socket.isClosed || model.pairing?.irohPrimary == true } == false,
             "a call in flight keeps the session on wss://, and nothing is saved before it moves")
 
-        let id = try #require(socket.calls.first?["id"])
+        let id = try #require(socket.calls.first { $0["call"]?.stringValue == "snapshot" }?["id"])
         socket.deliver(String(decoding: try JSONCoding.encoder.encode(["type": "result", "host": "h1", "id": id, "result": ["done": true]] as JSONValue), as: UTF8.self))
         #expect(try await call.value["done"]?.boolValue == true, "the call in flight was answered, not failed")
         #expect(await until { model.pairing?.irohPrimary == true })
@@ -1049,7 +1053,7 @@ struct IrohMoveTests {
         model.start()
         try await irohDial(0).fail(.unreachable("no path"))
         #expect(await until { (try? removals.load())?.isEmpty == true })
-        #expect(socket.calls.map { $0["call"]?.stringValue } == ["unpair"])
+        #expect(socket.calls.map { $0["call"]?.stringValue }.filter { $0 != "away_hosts" } == ["unpair"])
     }
 }
 

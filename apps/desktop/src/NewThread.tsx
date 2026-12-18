@@ -9,8 +9,7 @@ import {
 import { defaultHost, hostChoices, hostIdOf, hostOffline, useHosts } from './hosts';
 import { onBackdropClick, useEscape } from './hooks';
 import { ImportSessions } from './ImportSessions';
-import { useLoadedModels } from './model-catalog';
-import { windowChoices, windowLabel, windowProviders } from './Palette';
+import { useWindowChoices, windowLabel } from './Palette';
 import { defaultThreadModel } from './threadTree';
 
 /**
@@ -99,11 +98,7 @@ export function NewThread({
   const attachedHost = remote ? host : '';
   const [chosenWindow, setChosenWindow] = useState<number | null>(null);
   // The tiers the chosen host offers, read by its providers.
-  const windows = windowChoices(
-    config,
-    model,
-    windowProviders(config, hostId, useLoadedModels(config, hostId)),
-  );
+  const windows = useWindowChoices(config, model, hostId);
   // Only a tier past the default is a choice: the default is none.
   const contextWindow =
     chosenWindow !== null && windows.indexOf(chosenWindow) > 0 ? chosenWindow : null;

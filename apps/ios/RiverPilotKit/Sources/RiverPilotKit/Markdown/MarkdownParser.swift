@@ -28,6 +28,16 @@ public enum MarkdownParser {
         return blocks(of: document.children, counter: &counter)
     }
 
+    /// A task-list item's first paragraph, taken apart: whether its box is
+    /// ticked, and the text after the box. Nil for any other text. The parser
+    /// leads such a paragraph with "☑ " or "☐ ", which reads as it is
+    /// wherever a view draws no mark of its own.
+    public static func task(_ inline: String) -> (done: Bool, text: String)? {
+        if inline.hasPrefix("☑ ") { return (true, String(inline.dropFirst(2))) }
+        if inline.hasPrefix("☐ ") { return (false, String(inline.dropFirst(2))) }
+        return nil
+    }
+
     private static func blocks(of children: MarkupChildren, counter: inout Int) -> [MarkdownBlock] {
         var result: [MarkdownBlock] = []
         for child in children {

@@ -612,6 +612,7 @@ impl Request {
                     "search_threads"
                         | "context"
                         | "models"
+                        | "list_dir"
                         | "model_route"
                         | "model_availability"
                         | "check_provider"
@@ -680,6 +681,13 @@ impl Request {
             Request::Act {
                 action: crate::action::Action::Send { page: Some(_), .. },
             } => Some(crate::link::PAGE_REPLY),
+            Request::Act {
+                action:
+                    crate::action::Action::Send {
+                        delivery: crate::queue::Delivery::QueueAfterTurn,
+                        ..
+                    },
+            } => Some(crate::link::PHONE_QUEUE_AFTER_TURN),
             Request::Act {
                 action: crate::action::Action::KillThreadAndTools { .. },
             } => Some(crate::link::KILL_THREAD_AND_TOOLS),
@@ -2934,6 +2942,7 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "open_external"
                     | "open_image"
                     | "open_project"
+                    | "list_dir"
                     | "worktree_cleanup_run"
                     | "check_provider"
                     | "web_search_set_key"
@@ -5447,6 +5456,23 @@ pub async fn transcript_page(core: &Core, thread_id: String, before: Option<i64>
     .await
 }
 
+pub(crate) async fn transcript_page_with_stale(
+    core: &Core,
+    thread_id: String,
+    before: Option<i64>,
+    allow_stale: bool,
+) -> Result<Value> {
+    transcript_page_for_session(
+        core,
+        &Actor::RemoteControl,
+        &CallPolicy::default(),
+        thread_id,
+        before,
+        allow_stale,
+    )
+    .await
+}
+
 async fn transcript_page_for_session(
     core: &Core,
     actor: &Actor,
@@ -5579,6 +5605,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("dismiss_welcome", Replay::Unsafe),
     ("welcome_connectivity", Replay::Safe),
     ("models", Replay::Safe),
+    ("list_dir", Replay::Safe),
     ("model_route", Replay::Safe),
     ("model_availability", Replay::Safe),
     ("check_provider", Replay::Safe),
@@ -5723,6 +5750,7 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("dismiss_welcome", &[]),
     ("welcome_connectivity", &[]),
     ("models", &["refresh", "host", "threadId"]),
+    ("list_dir", &["path"]),
     ("model_route", &["model", "host"]),
     ("model_availability", &["model", "host"]),
     ("provider_presets", &[]),
@@ -5909,6 +5937,7 @@ fn forwardable(request: &Request) -> Result<()> {
 /// `Actor::User`, and every other non-user actor may call no backend method.
 pub(crate) const PEER_BACKEND_ALLOWLIST: &[&str] = &[
     "models",
+    "list_dir",
     "model_route",
     "model_availability",
     "process_memory",
@@ -6252,7 +6281,20 @@ async fn backend_method(
             }
             let config = state.config.lock().clone();
             let fresh = params["refresh"].as_bool().unwrap_or(false);
-            crate::app::models(&config, &state.catalog, fresh).await
+            let list = crate::app::models(&config, &state.catalog, fresh).await?;
+            if matches!(actor, Actor::Peer(_)) {
+                return Ok(crate::remote_control::phone_models(&config, list));
+            }
+            Ok(list)
+        }
+        "list_dir" => {
+            if core.state.config.lock().shared_daemon.enabled && !matches!(actor, Actor::User) {
+                bail!("Directory listing is not available on a shared daemon");
+            }
+            match actor {
+                Actor::Peer(host) => list_dir_for_peer(core, actor, host, params).await,
+                _ => crate::remote_control::list_dir_local(core, params).await,
+            }
         }
         "model_route" => {
             if let Some(host) = model_host(core, &params) {
@@ -7663,6 +7705,340 @@ async fn confine_peer_target(
     .await
     .context("Joining peer document confinement check")??;
     Ok(Some(resolved))
+}
+
+/// Lists a folder for a linked daemon, which asks for the phone paired with
+/// it that is picking where a new thread works. A peer reads only inside the
+/// workspaces this host's threads use, as its every other file read does
+/// (`confine_peer_target`), and a shared host reads none. With no path it
+/// lists the default workspace where that is such a folder; where it is not,
+/// the answer names the default workspace, lists those workspaces in place of
+/// its folders, and says so (`roots`), so the picker has somewhere to start.
+async fn list_dir_for_peer(core: &Core, actor: &Actor, host: &str, params: Value) -> Result<Value> {
+    if crate::peers::is_shared_host(core, host) {
+        bail!("Directory listing is not available to a shared daemon");
+    }
+    let asked = params["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let target = match asked {
+        Some(raw) => {
+            crate::legacy::reject_remote_cwd(raw)?;
+            crate::machine::expand_home(raw)
+        }
+        None => match crate::remote_control::list_dir_default(core) {
+            Ok(default) => default,
+            Err(_) => return peer_workspace_roots(core, String::new()).await,
+        },
+    };
+    let confined = match confine_peer_target(core, actor, false, PathBuf::from(&target)).await {
+        Ok(confined) => confined.context("A peer's folder is always confined")?,
+        Err(_) if asked.is_none() => return peer_workspace_roots(core, target).await,
+        Err(error) => return Err(error),
+    };
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        if crate::remote_control::has_forbidden_dot_component(&confined) {
+            bail!(
+                "Refusing hidden or Git metadata directory: {}",
+                confined.display()
+            );
+        }
+        // Read through the folder as it is opened here, so a link put in its
+        // path once it is confined shows nothing of where the link leads.
+        let folder = OpenFolder::open(&confined).with_context(|| {
+            format!(
+                "Opening directory {}: it is no folder, or a link now stands in its path",
+                confined.display()
+            )
+        })?;
+        let entries: Vec<Value> = folder
+            .folders()?
+            .into_iter()
+            .map(|(name, is_git_repo)| {
+                json!({
+                    "path": confined.join(&name).to_string_lossy(),
+                    "name": name,
+                    "isGitRepo": is_git_repo,
+                })
+            })
+            .collect();
+        Ok(json!({ "path": confined.to_string_lossy(), "entries": entries }))
+    })
+    .await
+    .context("Joining a peer's folder listing")?
+}
+
+/// A folder opened where its path says it is, through no link in any part of
+/// that path (`open_verified_subdir`). Its entries and its Git marker are read
+/// from the handle on every system, never by its path, so they are this
+/// folder's even if its path leads elsewhere by then: the handle does not
+/// keep the folder from being made a link in place, nor one above it from
+/// being replaced.
+pub(crate) struct OpenFolder {
+    path: PathBuf,
+    dir: std::fs::File,
+}
+
+impl OpenFolder {
+    /// Opens `path`, which names no link: a resolved path
+    /// (`resolve_for_confinement`).
+    pub(crate) fn open(path: &Path) -> Option<Self> {
+        let dir = open_verified_subdir(path.parent()?, path.file_name()?)?;
+        Some(Self {
+            path: path.to_path_buf(),
+            dir,
+        })
+    }
+
+    /// The folders in this one that `list_dir` shows, and whether each is a
+    /// Git checkout: those that are folders themselves, never a link to one,
+    /// under no hidden name, sorted and capped as `list_dir_local` does.
+    pub(crate) fn folders(&self) -> Result<Vec<(String, bool)>> {
+        let mut names = self.folder_names()?;
+        names.retain(|name| !name.is_empty() && !name.starts_with('.'));
+        names.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        names.truncate(crate::remote_control::LIST_DIR_LIMIT);
+        Ok(names
+            .into_iter()
+            .map(|name| {
+                let is_git_repo = self.child(&name).is_some_and(|child| child.holds_git());
+                (name, is_git_repo)
+            })
+            .collect())
+    }
+
+    #[cfg(unix)]
+    fn folder_names(&self) -> Result<Vec<String>> {
+        use rustix::fs::{Dir, FileType};
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&self.dir)
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("Reading directory {}", self.path.display()))?
+        {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            let is_folder = match entry.file_type() {
+                FileType::Directory => true,
+                // A file system that does not say what an entry is.
+                FileType::Unknown => !matches!(name, "." | "..") && self.child(name).is_some(),
+                _ => false,
+            };
+            if is_folder {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    #[cfg(windows)]
+    fn folder_names(&self) -> Result<Vec<String>> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        Ok(self
+            .entries()?
+            .into_iter()
+            .filter(|(_, attributes)| {
+                attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                    && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    /// Every entry of this folder and its attributes, read from the handle
+    /// itself and never by the folder's path: a folder made a junction once
+    /// it is open still gives its own entries, not those the junction leads
+    /// to.
+    #[cfg(windows)]
+    fn entries(&self) -> Result<Vec<(String, u32)>> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::{
+            Foundation::ERROR_NO_MORE_FILES,
+            Storage::FileSystem::{
+                FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+                GetFileInformationByHandleEx,
+            },
+        };
+        let handle = self.dir.as_raw_handle().cast();
+        // `u64`s, so every record in it is aligned as the system writes it.
+        let mut buffer = vec![0u64; 4096];
+        let bytes = std::mem::size_of_val(buffer.as_slice());
+        let mut class = FileIdBothDirectoryRestartInfo;
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: `handle` is live while `self.dir` is, and `buffer`
+            // holds `bytes` writable bytes.
+            let read = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    bytes as u32,
+                )
+            };
+            if read == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    return Ok(entries);
+                }
+                return Err(error)
+                    .with_context(|| format!("Reading directory {}", self.path.display()));
+            }
+            class = FileIdBothDirectoryInfo;
+            let start = buffer.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            loop {
+                anyhow::ensure!(
+                    offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() <= bytes,
+                    "Reading directory {}: a record runs past its buffer",
+                    self.path.display()
+                );
+                // SAFETY: the system wrote a record at `offset`, inside the
+                // buffer as checked above and aligned for it.
+                let record = unsafe { start.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>() };
+                // SAFETY: `record` points at a record the system filled in.
+                let (next, attributes, name_bytes) = unsafe {
+                    (
+                        (*record).NextEntryOffset as usize,
+                        (*record).FileAttributes,
+                        (*record).FileNameLength as usize,
+                    )
+                };
+                let name_offset = offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                anyhow::ensure!(
+                    name_offset + name_bytes <= bytes,
+                    "Reading directory {}: a name runs past its buffer",
+                    self.path.display()
+                );
+                // SAFETY: the name is `name_bytes` bytes of UTF-16 at
+                // `name_offset`, inside the buffer as checked above.
+                let name = unsafe {
+                    std::slice::from_raw_parts(start.add(name_offset).cast::<u16>(), name_bytes / 2)
+                };
+                if let Ok(name) = String::from_utf16(name)
+                    && !matches!(name.as_str(), "." | "..")
+                {
+                    entries.push((name, attributes));
+                }
+                if next == 0 {
+                    break;
+                }
+                offset += next;
+            }
+        }
+    }
+
+    /// The folder `name` in this one, opened through no link: on Unix from
+    /// this folder's handle, on Windows by its path, as a folder that is no
+    /// junction itself and whose handle says it is at that path.
+    #[cfg(unix)]
+    fn child(&self, name: &str) -> Option<Self> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let dir = openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        Some(Self {
+            path: self.path.join(name),
+            dir: std::fs::File::from(dir),
+        })
+    }
+
+    #[cfg(windows)]
+    fn child(&self, name: &str) -> Option<Self> {
+        let dir = open_verified_subdir(&self.path, std::ffi::OsStr::new(name))?;
+        Some(Self {
+            path: self.path.join(name),
+            dir,
+        })
+    }
+
+    /// Whether this folder holds a `.git`, whatever that is.
+    #[cfg(unix)]
+    pub(crate) fn holds_git(&self) -> bool {
+        rustix::fs::statat(&self.dir, ".git", rustix::fs::AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn holds_git(&self) -> bool {
+        self.entries().is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(".git"))
+        })
+    }
+}
+
+/// The workspaces a peer may list, as `list_dir` gives a folder's folders:
+/// each one that opens as a folder now (`OpenFolder`), outside River Pilot's
+/// own directories, and under no other of them, under `path`, the default
+/// workspace's, or none where this host has neither that nor a home.
+async fn peer_workspace_roots(core: &Core, path: String) -> Result<Value> {
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let root = core.state.root.clone();
+    tokio::task::spawn_blocking(move || {
+        let workspaces = resolve_owned_workspaces(raw_workspaces);
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let listable: Vec<&PathBuf> = workspaces
+            .iter()
+            .filter(|workspace| {
+                !crate::remote_control::has_forbidden_dot_component(workspace)
+                    && check_peer_path_confinement(
+                        workspace,
+                        &workspaces,
+                        &strict_denied,
+                        &data_denied,
+                    )
+                    .is_ok()
+            })
+            .collect();
+        let mut roots: Vec<(String, &PathBuf, bool)> = listable
+            .iter()
+            .filter(|workspace| {
+                !listable
+                    .iter()
+                    .any(|other| other != *workspace && workspace.starts_with(other))
+            })
+            .filter_map(|workspace| {
+                let name = workspace.file_name()?.to_str()?.to_owned();
+                let is_git_repo = OpenFolder::open(workspace)?.holds_git();
+                Some((name, *workspace, is_git_repo))
+            })
+            .collect();
+        roots.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.1.cmp(b.1))
+        });
+        roots.truncate(crate::remote_control::LIST_DIR_LIMIT);
+        let entries: Vec<Value> = roots
+            .into_iter()
+            .map(|(name, workspace, is_git_repo)| {
+                json!({
+                    "name": name,
+                    "path": workspace.to_string_lossy(),
+                    "isGitRepo": is_git_repo,
+                })
+            })
+            .collect();
+        json!({ "path": path, "entries": entries, "roots": true })
+    })
+    .await
+    .context("Joining the listing of a peer's workspaces")
 }
 
 async fn confine_peer_workspace_dir(

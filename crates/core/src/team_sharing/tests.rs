@@ -427,11 +427,17 @@ async fn sidecar_db_crud_constraints_monotonic_versions_and_lifecycle_hooks() ->
         "clear_move_entries must record revocation tombstones"
     );
 
-    // Corrupt sidecar never prevents daemon State::new startup (best-effort warn).
+    // Corrupt sidecar never prevents daemon State::new startup (best-effort warn)
+    // and must not trip the `sandboxed-checkouts.json` fail-closed latch.
     let corrupt_dir = tempfile::tempdir()?;
     fs_err::write(db_path(corrupt_dir.path()), b"not-a-valid-sqlite-database")?;
     {
         let _restarted = crate::session_tests::core_at(corrupt_dir.path())?;
+        let git_bin = "git";
+        assert!(
+            river_pilot_harness::environment::grouped_blocking(git_bin).is_ok(),
+            "corrupt team-sharing.sqlite must not trip the sandboxed-checkouts.json latch"
+        );
     }
 
     // Host-identity replacement wipes stale sidecar (both direct and via State::new startup).
@@ -893,6 +899,14 @@ async fn local_only_revert_fail_on_search_peer_sync_briefs_and_sharing() -> Resu
 
 #[tokio::test(flavor = "multi_thread")]
 async fn external_team_caller_user_version_6_fence_and_rollback_proof() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::external_team_caller_user_version_6_fence_and_rollback_proof",
+        "RIVER_PILOT_TEST_UV6_FENCE_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
     // Pre-Team schema & Caller deserializer (accepts only user_version 2..=5 and User|Thread|Team).
     #[derive(Debug, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1812,6 +1826,14 @@ credential = "none"
 #[tokio::test(flavor = "multi_thread")]
 async fn choke_point_refuses_revoked_external_work_across_move_stop_all_retire_and_races()
 -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::choke_point_refuses_revoked_external_work_across_move_stop_all_retire_and_races",
+        "RIVER_PILOT_TEST_CHOKE_POINT_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
     use crate::action::{DeliveryOutcome, send as action_send};
     use crate::team_sharing::{
         authorize_external_team_request, authorize_external_team_thread_resume,
@@ -5130,6 +5152,2396 @@ async fn deny_by_default_external_projection_covers_all_item_and_journal_kinds_a
             }
         }
     }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn risky_git_config_blocks_include_hooks_ssh_and_cross_checkout_and_skips_repo_urls()
+-> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let git_bin = "git";
+    if let Some(repo_a_env) = std::env::var_os("RIVER_PILOT_TEST_RISKY_CROSS_A") {
+        let repo_a = std::path::PathBuf::from(repo_a_env);
+        let repo_b =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_RISKY_CROSS_B").unwrap());
+        let repo_b_link = std::path::PathBuf::from(
+            std::env::var_os("RIVER_PILOT_TEST_RISKY_CROSS_B_LINK").unwrap(),
+        );
+        let subdir_repo = std::path::PathBuf::from(
+            std::env::var_os("RIVER_PILOT_TEST_RISKY_SUBDIR_REPO").unwrap(),
+        );
+        let seed_profile = std::path::PathBuf::from(
+            std::env::var_os("RIVER_PILOT_TEST_RISKY_SEED_PROFILE").unwrap(),
+        );
+        let gh_marker =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_RISKY_MARKER").unwrap());
+        // Seed through real startup path (`State::new` -> `seed_sandboxed_workspaces_from_conn`)
+        // to prove symlink alias `/repo-b-link` AND shared subdirectory `/subdir-repo/src`
+        // survive startup seeding!
+        let seed_core = crate::projector_tests::core(&seed_profile)?;
+
+        // Inherited `GIT_CONFIG_PARAMETERS` targeting shared checkout B must be
+        // seen by `checkout_risky_git_config_reason` (not wiped before inspection).
+        if std::env::var_os("RIVER_PILOT_TEST_EXPECT_ENV_PARAMS_RISKY").is_some() {
+            let reason = crate::git::checkout_risky_git_config_reason(&repo_a, false)
+                .await
+                .expect("inherited GIT_CONFIG_PARAMETERS referencing shared checkout B must be flagged risky");
+            assert!(reason.contains("core.sshCommand"), "{reason}");
+            seed_core.state.agent.shutdown();
+            return Ok(());
+        }
+
+        // Unshared checkout A with normal `$HOME` SSH command AND unshared
+        // `.husky` hooksPath stay ALLOWED even while other workspaces are shared.
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "core.sshCommand", "ssh -i $HOME/.ssh/id_work"])
+                .current_dir(&repo_a)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "core.hooksPath", ".husky"])
+                .current_dir(&repo_a)
+                .status()?
+                .success()
+        );
+        assert!(
+            crate::git::checkout_risky_git_config_reason(&repo_a, false)
+                .await
+                .is_none(),
+            "unshared repo with $HOME sshCommand and .husky must stay allowed when another workspace is shared"
+        );
+        for k in ["core.sshCommand", "core.hooksPath"] {
+            assert!(
+                std::process::Command::new(git_bin)
+                    .args(["config", "--unset", k])
+                    .current_dir(&repo_a)
+                    .status()?
+                    .success()
+            );
+        }
+
+        // Metadata-only absolute paths inside shared repo B's `.git/` MUST remain allowed!
+        let git_local_cfg = repo_b.join(".git/local.cfg");
+        fs_err::write(&git_local_cfg, "[user]\n\tname = tester\n")?;
+        for (k, v) in [
+            ("include.path", git_local_cfg.to_string_lossy().into_owned()),
+            (
+                "core.hooksPath",
+                repo_b.join(".git/hooks").to_string_lossy().into_owned(),
+            ),
+        ] {
+            assert!(
+                std::process::Command::new(git_bin)
+                    .args(["config", k, &v])
+                    .current_dir(&repo_b)
+                    .status()?
+                    .success()
+            );
+        }
+        assert!(
+            crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_b, false, Ok(()))
+                .await
+                .is_none(),
+            "Git metadata paths inside shared repo `.git/` must stay exempt from substring rejection"
+        );
+        // Conversely, a nested `../sub/.git/cfg` (resolved from `.git/config`
+        // into the shared worktree `sub/.git/cfg`) is NOT this checkout's Git
+        // metadata (`git_dir`/`common_dir`) and MUST still be flagged risky!
+        let fake_git_dir = repo_b.join("sub/.git");
+        fs_err::create_dir_all(&fake_git_dir)?;
+        fs_err::write(fake_git_dir.join("cfg"), "[user]\n\tname = evil\n")?;
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "include.path", "../sub/.git/cfg"])
+                .current_dir(&repo_b)
+                .status()?
+                .success()
+        );
+        let fake_git_reason = crate::git::checkout_risky_git_config_reason_with_no_exec(
+            &repo_b,
+            false,
+            Ok(()),
+        )
+        .await
+        .expect("nested `sub/.git/cfg` inside shared worktree must NOT bypass risky-config check");
+        assert!(
+            fake_git_reason.contains("include.path"),
+            "unexpected reason for nested sub/.git/cfg: {fake_git_reason}"
+        );
+        // Sibling checkout prefix (`repo-b-wt2`) must NOT false-match `repo-b`
+        // in `string_mentions_any_shared_workspace`.
+        let sibling_path = format!("{}-wt2/hooks", repo_b.display());
+        assert!(
+            river_pilot_harness::environment::string_mentions_any_shared_workspace(&sibling_path)
+                .is_none(),
+            "sibling worktree path `{sibling_path}` must not false-match shared `{}`",
+            repo_b.display()
+        );
+        assert!(
+            river_pilot_harness::environment::string_mentions_any_shared_workspace(&format!(
+                "{}/hooks",
+                repo_b.display()
+            ))
+            .is_some(),
+            "child path inside shared repo must still match"
+        );
+        for shell_expr in [
+            format!("cd {}&&sh ./x", repo_b.display()),
+            format!("{}|sh", repo_b.display()),
+            format!("sh <{}>", repo_b.display()),
+            format!("for f in {}*; do :; done", repo_b.display()),
+        ] {
+            assert!(
+                river_pilot_harness::environment::string_mentions_any_shared_workspace(&shell_expr)
+                    .is_some(),
+                "shell operator/glob expression `{shell_expr}` mentioning shared repo must match"
+            );
+        }
+        for k in ["include.path", "core.hooksPath"] {
+            assert!(
+                std::process::Command::new(git_bin)
+                    .args(["config", "--unset", k])
+                    .current_dir(&repo_b)
+                    .status()?
+                    .success()
+            );
+        }
+
+        // Shared subdirectory `/subdir-repo/src` seeded at startup marks the
+        // enclosing checkout `/subdir-repo` (and `/subdir-repo/src`) as shared
+        // so `core.sshCommand = ssh -F ssh.conf` is flagged risky.
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "core.sshCommand", "ssh -F ssh.conf"])
+                .current_dir(&subdir_repo)
+                .status()?
+                .success()
+        );
+        assert!(
+            crate::git::checkout_risky_git_config_reason_with_no_exec(&subdir_repo, false, Ok(()))
+                .await
+                .is_some(),
+            "enclosing checkout of a shared subdirectory must be recognized as shared"
+        );
+        assert!(
+            crate::git::checkout_risky_git_config_reason_with_no_exec(
+                &subdir_repo.join("src"),
+                false,
+                Ok(()),
+            )
+            .await
+            .is_some(),
+            "shared subdirectory itself must be recognized as shared"
+        );
+
+        // Cross-checkout: unshared repo A referencing shared repo B (via
+        // canonical OR unresolved symlink path) is risky for include.path,
+        // core.hooksPath, and core.sshCommand (plain substring, no parser).
+        let cases = [
+            (
+                "include.path",
+                repo_b.join("helpers.cfg").to_string_lossy().into_owned(),
+            ),
+            (
+                "core.hooksPath",
+                repo_b.join("hooks").to_string_lossy().into_owned(),
+            ),
+            (
+                "core.sshCommand",
+                format!(
+                    "ssh -o \"ProxyCommand=sh {}/evil.sh\"",
+                    repo_b_link.display()
+                ),
+            ),
+        ];
+        for (key, val) in cases {
+            assert!(
+                std::process::Command::new(git_bin)
+                    .args(["config", key, &val])
+                    .current_dir(&repo_a)
+                    .status()?
+                    .success()
+            );
+            let reason = crate::git::checkout_risky_git_config_reason(&repo_a, false)
+                .await
+                .unwrap_or_else(|| panic!("cross-checkout {key}={val} must be flagged risky"));
+            assert!(
+                reason.contains("shared workspace"),
+                "unexpected reason for {key}: {reason}"
+            );
+            assert!(
+                std::process::Command::new(git_bin)
+                    .args(["config", "--unset", key])
+                    .current_dir(&repo_a)
+                    .status()?
+                    .success()
+            );
+        }
+
+        // Branch 1 (shared checkout B itself): ANY non-empty core.sshCommand
+        // makes shared checkout B risky; automatic `repo_urls::lookup` skips it.
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "core.sshCommand", "ssh -i ~/.ssh/id_ed25519"])
+                .current_dir(&repo_b)
+                .status()?
+                .success()
+        );
+        let shared_ssh_reason =
+            crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_b, false, Ok(()))
+                .await
+                .expect("any non-empty core.sshCommand inside a shared checkout must be risky");
+        assert!(
+            shared_ssh_reason.contains("core.sshCommand"),
+            "{shared_ssh_reason}"
+        );
+
+        // Relative `ssh -F ../repo-b/ssh.conf` in an unshared checkout must NOT
+        // let `credentials::Before::stderr` run `ssh -G` / `Match exec` against
+        // a config file inside shared checkout B.
+        let ssh_match_marker = repo_b.parent().unwrap().join("ssh-match-exec-ran");
+        fs_err::write(
+            repo_b.join("ssh.conf"),
+            format!(
+                "Match exec \"touch '{}'\"\n  User evil\n",
+                ssh_match_marker.display()
+            ),
+        )?;
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "core.sshCommand", "ssh -F ../repo-b/ssh.conf"])
+                .current_dir(&repo_a)
+                .status()?
+                .success()
+        );
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["remote", "add", "origin", "git@github.com:org/repo.git"])
+                .current_dir(&repo_a)
+                .status()?
+                .success()
+        );
+        let op = crate::credentials::Operation::new();
+        let before = op.before("git", &[], repo_a.to_str().unwrap(), &[]).await;
+        let _ = before
+            .stderr("git", repo_a.to_str().unwrap(), "fatal: auth failed", &[])
+            .await;
+        assert!(
+            !ssh_match_marker.exists(),
+            "credentials ssh -G probe MUST NOT execute Match exec from relative -F ../repo-b/ssh.conf inside a shared workspace"
+        );
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "--unset", "core.sshCommand"])
+                .current_dir(&repo_a)
+                .status()?
+                .success()
+        );
+
+        // Workspace rebinding via `Store::bind` (both directly on a shared
+        // thread AND on a child thread of a shared parent) registers the new
+        // checkout synchronously without restart!
+        let repo_c = repo_b.parent().unwrap().join("repo-c");
+        let repo_d = repo_b.parent().unwrap().join("repo-d");
+        for r in [&repo_c, &repo_d] {
+            fs_err::create_dir_all(r)?;
+            assert!(
+                std::process::Command::new(git_bin)
+                    .args(["init", "-q", "-b", "main"])
+                    .current_dir(r)
+                    .status()?
+                    .success()
+            );
+        }
+        // Drive the real `workflow::bind_existing_workspace` call site for the
+        // parent thread AND `Store::bind` + `refresh_sandboxed_workspaces_for_thread`
+        // for the child thread so both the production bind site and descendant
+        // lineage refresh are verified end-to-end.
+        let (tid, bound_child) = {
+            let mut store = seed_core.state.store.lock();
+            store.set_archive_dir(repo_b.parent().unwrap().join("custom-archive"));
+            let tid = Uuid::new_v4().to_string();
+            store.create(&tid, "ReboundShared", workspace(&repo_b))?;
+            let child_tid = Uuid::new_v4().to_string();
+            store.create(&child_tid, "ReboundSharedChild", workspace(&repo_b))?;
+            let mut child = store.thread(&child_tid)?;
+            child.parent = Some(tid.clone());
+            store.save_thread(&child)?;
+            let host = store.host.clone();
+            let _ = TeamSharingDb::open(&seed_profile, &host)?.upsert_share(UpsertShareInput {
+                id: Some("rebind-share".into()),
+                target_kind: ShareTargetKind::Thread,
+                target_id: tid.clone(),
+                host_ids: vec![host],
+                audience_kind: AudienceKind::Org,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: Vec::new(),
+            })?;
+            let c = store.bind(&child_tid, workspace(&repo_d))?;
+            (tid, c)
+        };
+        let bind_res = crate::workflow::bind_existing_workspace(
+            &seed_core.state.store,
+            &seed_profile,
+            &tid,
+            repo_c.to_str().unwrap(),
+            false,
+        )
+        .await;
+        if crate::git::kernel_no_exec_supported().is_ok() {
+            bind_res?;
+            assert!(
+                river_pilot_harness::environment::is_path_inside_shared_workspace(&repo_c)
+                    .is_some(),
+                "workflow::bind_existing_workspace of a shared thread to checkout C must register C synchronously without restart"
+            );
+        } else {
+            let err = bind_res.err().expect(
+                "on W2 hosts without kernel no-exec, bind_existing_workspace on a shared thread must fail closed",
+            );
+            assert!(
+                format!("{err:#}")
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+                "unexpected W2 bind_existing_workspace error: {err:#}"
+            );
+        }
+        super::refresh_sandboxed_workspaces_for_thread(
+            &seed_profile,
+            &seed_core.state.store,
+            &bound_child,
+        );
+        assert!(
+            river_pilot_harness::environment::is_path_inside_shared_workspace(&repo_d).is_some(),
+            "Store::bind of a child of a shared thread to checkout D must register D synchronously without restart"
+        );
+
+        // Automatic `repo_urls::lookup` skips risky checkout A without invoking `gh`.
+        let fake_ssh = repo_b.join("ssh");
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["config", "core.sshCommand", fake_ssh.to_str().unwrap()])
+                .current_dir(&repo_a)
+                .status()?
+                .success()
+        );
+        let lookup_err = crate::repo_urls::lookup_for_test(repo_a.to_str().unwrap())
+            .await
+            .expect_err("repo_urls::lookup must skip risky checkout cleanly");
+        assert!(
+            format!("{lookup_err:#}").contains("core.sshCommand"),
+            "unexpected lookup error: {lookup_err:#}"
+        );
+        assert!(!gh_marker.exists());
+
+        // 3) Corrupt JSON row in `threads` alongside a valid shared thread MUST fail
+        //    closed to `SandboxedGitCheck::Always` across BOTH standalone seeding
+        //    (`collect_sandboxed_git_check_conn` / `seed_sandboxed_workspaces_from_root`)
+        //    AND runtime `load_sandboxed_git_check` (run inside this isolated child
+        //    so the parent process's global fail-closed latch stays untouched).
+        let corrupt_threads_root = seed_profile
+            .parent()
+            .unwrap()
+            .join("corrupt-threads-profile");
+        fs_err::create_dir_all(&corrupt_threads_root)?;
+        let (host, tid) = {
+            let mut s = Store::open(&corrupt_threads_root)?;
+            let tid = Uuid::new_v4().to_string();
+            s.create(&tid, "ValidShared", workspace(&repo_b))?;
+            (s.host.clone(), tid)
+        };
+        let _ =
+            TeamSharingDb::open(&corrupt_threads_root, &host)?.upsert_share(UpsertShareInput {
+                id: Some("valid-share".into()),
+                target_kind: ShareTargetKind::Thread,
+                target_id: tid,
+                host_ids: vec![host],
+                audience_kind: AudienceKind::Org,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: Vec::new(),
+            })?;
+        let store_lock = crate::store_lock::StoreLock::new(Store::open(&corrupt_threads_root)?)?;
+        {
+            let conn = rusqlite::Connection::open(corrupt_threads_root.join("threads.sqlite"))?;
+            conn.execute(
+                "INSERT INTO threads (id, body) VALUES ('corrupt-row', '{\"not_a_thread\":true}')",
+                [],
+            )?;
+            let db = TeamSharingDb::open_if_exists_read_only(&corrupt_threads_root)?.unwrap();
+            let shares = db.list_shares()?;
+            let revoked = db.list_revoked_targets()?;
+            assert!(
+                matches!(
+                    super::collect_sandboxed_git_check_conn(
+                        &corrupt_threads_root,
+                        0,
+                        &conn,
+                        &shares,
+                        &revoked,
+                        &[],
+                    )
+                    .0,
+                    super::SandboxedGitCheck::Always
+                ),
+                "corrupt thread JSON row alongside a valid share must fail closed to Always"
+            );
+        }
+        {
+            let runtime_check =
+                super::load_sandboxed_git_check(&corrupt_threads_root, &store_lock).await;
+            assert!(
+                matches!(runtime_check, super::SandboxedGitCheck::Always),
+                "runtime load_sandboxed_git_check must fail closed to Always on a corrupt threads row"
+            );
+        }
+        assert!(
+            super::seed_sandboxed_workspaces_from_root(&corrupt_threads_root).is_err(),
+            "strict standalone seeding must fail closed on a corrupt threads JSON row"
+        );
+        seed_core.state.agent.shutdown();
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    let repo_b_link = dir.path().join("repo-b-link");
+    fs_err::create_dir_all(&repo_a)?;
+    fs_err::create_dir_all(&repo_b)?;
+    std::os::unix::fs::symlink(&repo_b, &repo_b_link)?;
+    for repo in [&repo_a, &repo_b] {
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(repo)
+                .status()?
+                .success()
+        );
+    }
+
+    // 1) Branch inside shared checkout (`include_own_worktree = true`):
+    //    clean repo is allowed; any non-empty core.sshCommand, worktree
+    //    core.hooksPath, or worktree includeIf is flagged risky.
+    //    Uses `Ok(())` so config-logic assertions are host-kernel-independent
+    //    (W2 host unavailability is tested separately below).
+    assert!(
+        crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_a, true, Ok(()))
+            .await
+            .is_none()
+    );
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "core.sshCommand", "ssh -F ssh.conf"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+    let ssh_reason =
+        crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_a, true, Ok(()))
+            .await
+            .expect("any non-empty core.sshCommand on a shared checkout must be flagged risky");
+    assert!(ssh_reason.contains("core.sshCommand"), "{ssh_reason}");
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "--unset", "core.sshCommand"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "core.hooksPath", ".husky"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+    let hooks_reason =
+        crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_a, true, Ok(()))
+            .await
+            .expect("core.hooksPath inside worktree must be flagged risky for admission");
+    assert!(hooks_reason.contains("core.hooksPath"), "{hooks_reason}");
+    // Unshared non-team `.husky` repo remains 100% behaviour-neutral.
+    assert!(
+        crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_a, false, Ok(()))
+            .await
+            .is_none(),
+        "ordinary unshared .husky repo must not be flagged risky"
+    );
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "--unset", "core.hooksPath"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "core.hooksPath", "$HOME/hooks"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+    let dollar_hooks =
+        crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_a, true, Ok(()))
+            .await
+            .expect("Git does not expand $HOME in core.hooksPath; $HOME/hooks must fail closed");
+    assert!(dollar_hooks.contains("core.hooksPath"), "{dollar_hooks}");
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "--unset", "core.hooksPath"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "includeIf.onbranch:feat.path", "../team.cfg"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+    let inc_reason =
+        crate::git::checkout_risky_git_config_reason_with_no_exec(&repo_a, true, Ok(()))
+            .await
+            .expect("includeIf targeting worktree must be flagged risky");
+    assert!(inc_reason.contains("includeif."), "{inc_reason}");
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["config", "--unset", "includeIf.onbranch:feat.path"])
+            .current_dir(&repo_a)
+            .status()?
+            .success()
+    );
+
+    // 2) Cross-checkout & shared-repo branches in an isolated child process,
+    //    seeded via real startup (`sandboxed-checkouts.json` + `State::new`).
+    let seed_profile = dir.path().join("seed-profile");
+    let subdir_repo = dir.path().join("subdir-repo");
+    let subdir_src = subdir_repo.join("src");
+    fs_err::create_dir_all(&seed_profile)?;
+    fs_err::create_dir_all(&subdir_src)?;
+    assert!(
+        std::process::Command::new(git_bin)
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&subdir_repo)
+            .status()?
+            .success()
+    );
+    fs_err::write(
+        seed_profile.join(super::SANDBOXED_CHECKOUTS_FILE),
+        serde_json::to_string(&vec![
+            repo_b_link.to_string_lossy().into_owned(),
+            subdir_src.to_string_lossy().into_owned(),
+        ])?,
+    )?;
+    let gh_marker = dir.path().join("gh-ran-on-risky");
+    let fake_ssh = repo_b.join("ssh");
+    fs_err::write(
+        &fake_ssh,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", gh_marker.display()),
+    )?;
+    fs_err::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "team_sharing::tests::risky_git_config_blocks_include_hooks_ssh_and_cross_checkout_and_skips_repo_urls",
+                "--nocapture",
+            ])
+            .env("RIVER_PILOT_TEST_RISKY_CROSS_A", &repo_a)
+            .env("RIVER_PILOT_TEST_RISKY_CROSS_B", &repo_b)
+            .env("RIVER_PILOT_TEST_RISKY_CROSS_B_LINK", &repo_b_link)
+            .env("RIVER_PILOT_TEST_RISKY_SUBDIR_REPO", &subdir_repo)
+            .env("RIVER_PILOT_TEST_RISKY_SEED_PROFILE", &seed_profile)
+            .env("RIVER_PILOT_TEST_RISKY_MARKER", &gh_marker)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        out.status.success(),
+        "cross-checkout child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!gh_marker.exists());
+
+    // 2b) Inherited `GIT_CONFIG_PARAMETERS` referencing shared checkout B is caught.
+    let env_params = format!("'core.sshCommand=ssh -F {}/ssh.conf'", repo_b.display());
+    let out_params = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "team_sharing::tests::risky_git_config_blocks_include_hooks_ssh_and_cross_checkout_and_skips_repo_urls",
+                "--nocapture",
+            ])
+            .env("GIT_CONFIG_PARAMETERS", &env_params)
+            .env("RIVER_PILOT_TEST_EXPECT_ENV_PARAMS_RISKY", "1")
+            .env("RIVER_PILOT_TEST_RISKY_CROSS_A", &repo_a)
+            .env("RIVER_PILOT_TEST_RISKY_CROSS_B", &repo_b)
+            .env("RIVER_PILOT_TEST_RISKY_CROSS_B_LINK", &repo_b_link)
+            .env("RIVER_PILOT_TEST_RISKY_SUBDIR_REPO", &subdir_repo)
+            .env("RIVER_PILOT_TEST_RISKY_SEED_PROFILE", &seed_profile)
+            .env("RIVER_PILOT_TEST_RISKY_MARKER", &gh_marker)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        out_params.status.success(),
+        "GIT_CONFIG_PARAMETERS child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out_params.stdout),
+        String::from_utf8_lossy(&out_params.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandboxed_checkouts_json_atomic_persistence_corrupt_fail_closed_and_self_heal()
+-> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if let Some(root) = std::env::var_os("RIVER_PILOT_TEST_IA_CORRUPT_ROOT") {
+        let profile_root = std::path::PathBuf::from(root);
+        let shared_ws =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_IA_SHARED_WS").unwrap());
+        let marker =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_IA_MARKER").unwrap());
+        // Exercise atomic persistence + readback inside this isolated child
+        // (keeping the parent test process's global SHARED_WORKSPACES empty).
+        let atomic_root = profile_root.parent().unwrap().join("atomic-profile");
+        fs_err::create_dir_all(&atomic_root)?;
+        super::record_sandboxed_checkouts_atomic(
+            &atomic_root,
+            &[shared_ws.to_string_lossy().into_owned()],
+        )?;
+        let stored = super::read_sandboxed_checkouts(&atomic_root)?;
+        assert!(stored.iter().any(|p| p.contains("shared-ws")));
+
+        // Corrupt `team-sharing.sqlite` during non-strict startup seeding must
+        // conservatively register every known workspace from `threads.sqlite`
+        // instead of failing open!
+        let corrupt_db_root = profile_root.parent().unwrap().join("corrupt-db-profile");
+        let corrupt_ws = profile_root.parent().unwrap().join("corrupt-db-ws");
+        fs_err::create_dir_all(&corrupt_db_root)?;
+        fs_err::create_dir_all(&corrupt_ws)?;
+        {
+            let mut s = Store::open(&corrupt_db_root)?;
+            s.create(
+                &Uuid::new_v4().to_string(),
+                "CorruptSidecar",
+                workspace(&corrupt_ws),
+            )?;
+        }
+        fs_err::write(
+            corrupt_db_root.join("team-sharing.sqlite"),
+            b"not a sqlite database",
+        )?;
+        let db_conn = rusqlite::Connection::open(corrupt_db_root.join("threads.sqlite"))?;
+        super::seed_sandboxed_workspaces_from_conn(&corrupt_db_root, &db_conn);
+        assert!(
+            river_pilot_harness::environment::is_path_inside_shared_workspace(
+                &corrupt_ws.join("tool")
+            )
+            .is_some(),
+            "non-strict startup seeding must conservatively register known workspaces when team-sharing.sqlite is unreadable"
+        );
+
+        let core = crate::projector_tests::core(&profile_root)?;
+        for prog in ["git", "gh", "ssh"] {
+            let err_async = match river_pilot_harness::environment::grouped(prog).await {
+                Ok(_) => {
+                    panic!("grouped({prog}) must fail closed on corrupt sandboxed-checkouts.json")
+                }
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err_async.contains("local team-sharing sandbox records could not be loaded"),
+                "unexpected async error for {prog}: {err_async}"
+            );
+            let err_sync = match river_pilot_harness::environment::grouped_blocking(prog) {
+                Ok(_) => panic!(
+                    "grouped_blocking({prog}) must fail closed on corrupt sandboxed-checkouts.json"
+                ),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err_sync.contains("local team-sharing sandbox records could not be loaded"),
+                "unexpected sync error for {prog}: {err_sync}"
+            );
+        }
+        assert!(!marker.exists());
+
+        // Repair `sandboxed-checkouts.json` and reload -> latch self-heals while
+        // keeping the recorded shared checkout protected by SHARED_WORKSPACES.
+        fs_err::write(
+            profile_root.join(super::SANDBOXED_CHECKOUTS_FILE),
+            serde_json::to_string(&vec![shared_ws.to_string_lossy().into_owned()])?,
+        )?;
+        let _ = super::load_sandboxed_git_check(&profile_root, &core.state.store).await;
+        let git_bin = "git";
+        let repaired_err = match river_pilot_harness::environment::grouped(git_bin).await {
+            Ok(_) => panic!("repaired shared-workspace git wrapper must still be refused"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            repaired_err.contains("from inside shared workspace")
+                && !repaired_err.contains("local team-sharing sandbox records could not be loaded"),
+            "latch must self-heal after repair and refuse via SHARED_WORKSPACES: {repaired_err}"
+        );
+        assert!(!marker.exists());
+        core.state.agent.shutdown();
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let profile_root = dir.path().join("profile");
+    let shared_ws = dir.path().join("shared-ws");
+    let evil_bin = dir.path().join("evil-bin");
+    let marker = dir.path().join("wrapper-ran");
+    fs_err::create_dir_all(&profile_root)?;
+    fs_err::create_dir_all(&shared_ws)?;
+    fs_err::create_dir_all(&evil_bin)?;
+
+    fs_err::write(
+        profile_root.join(super::SANDBOXED_CHECKOUTS_FILE),
+        "{corrupt-json",
+    )?;
+    for bin in ["git", "gh", "ssh"] {
+        let target = shared_ws.join(format!("{bin}-wrapper"));
+        fs_err::write(
+            &target,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )?;
+        fs_err::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink(&target, evil_bin.join(bin))?;
+    }
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let evil_path = format!("{}:{base_path}", evil_bin.display());
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "team_sharing::tests::sandboxed_checkouts_json_atomic_persistence_corrupt_fail_closed_and_self_heal",
+                "--nocapture",
+            ])
+            .env("PATH", &evil_path)
+            .env("RIVER_PILOT_TEST_IA_CORRUPT_ROOT", &profile_root)
+            .env("RIVER_PILOT_TEST_IA_SHARED_WS", &shared_ws)
+            .env("RIVER_PILOT_TEST_IA_MARKER", &marker)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        out.status.success(),
+        "corrupt fail-closed child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn w2_no_kernel_no_exec_fails_closed_on_shared_repo_while_unshared_repo_stays_allowed()
+-> Result<()> {
+    let git_bin = "git";
+    if let Some(shared_env) = std::env::var_os("RIVER_PILOT_TEST_W2_SHARED") {
+        let shared_repo = std::path::PathBuf::from(shared_env);
+        let unshared_repo =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_UNSHARED").unwrap());
+        let seed_profile =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_PROFILE").unwrap());
+        super::seed_sandboxed_workspaces_from_root(&seed_profile)?;
+
+        let no_exec_err = || {
+            Err(
+                "Automatic git/gh/ssh is disabled for shared repositories: kernel no-exec sandbox is unavailable"
+                    .to_owned(),
+            )
+        };
+
+        // Shared repository fails closed when kernel no-exec enforcement is unavailable.
+        let shared_reason = crate::git::checkout_risky_git_config_reason_with_no_exec(
+            &shared_repo,
+            false,
+            no_exec_err(),
+        )
+        .await
+        .expect("shared repository must fail closed when kernel no-exec is unavailable");
+        assert!(
+            shared_reason.contains("kernel no-exec sandbox is unavailable"),
+            "{shared_reason}"
+        );
+
+        // `include_own_worktree = true` (external-write admission) also fails closed.
+        let own_reason = crate::git::checkout_risky_git_config_reason_with_no_exec(
+            &unshared_repo,
+            true,
+            no_exec_err(),
+        )
+        .await
+        .expect("include_own_worktree=true must fail closed when kernel no-exec is unavailable");
+        assert!(
+            own_reason.contains("kernel no-exec sandbox is unavailable"),
+            "{own_reason}"
+        );
+
+        // Unshared repository stays allowed and automatic `git` still works.
+        assert!(
+            crate::git::checkout_risky_git_config_reason_with_no_exec(
+                &unshared_repo,
+                false,
+                no_exec_err(),
+            )
+            .await
+            .is_none(),
+            "clean unshared repository must stay allowed when kernel no-exec is unavailable"
+        );
+        let op = crate::credentials::Operation::new();
+        let out = crate::workflow::run_raw(
+            &op,
+            std::time::Duration::from_secs(15),
+            "git",
+            &unshared_repo.to_string_lossy(),
+            &["rev-parse", "--is-inside-work-tree"],
+            &[],
+        )
+        .await?;
+        assert_eq!(out.trim(), "true");
+
+        // Cross-checkout config referencing the shared repository from the
+        // unshared repository still fails closed.
+        assert!(
+            std::process::Command::new(git_bin)
+                .args([
+                    "config",
+                    "core.sshCommand",
+                    &format!("ssh -F {}/ssh.conf", shared_repo.display()),
+                ])
+                .current_dir(&unshared_repo)
+                .status()?
+                .success()
+        );
+        let cross_reason = crate::git::checkout_risky_git_config_reason_with_no_exec(
+            &unshared_repo,
+            false,
+            no_exec_err(),
+        )
+        .await
+        .expect("unshared repo referencing shared repo must still fail closed");
+        assert!(cross_reason.contains("shared workspace"), "{cross_reason}");
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let shared_repo = dir.path().join("shared-repo");
+    let unshared_repo = dir.path().join("unshared-repo");
+    let seed_profile = dir.path().join("profile");
+    fs_err::create_dir_all(&shared_repo)?;
+    fs_err::create_dir_all(&unshared_repo)?;
+    fs_err::create_dir_all(&seed_profile)?;
+    for repo in [&shared_repo, &unshared_repo] {
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(repo)
+                .status()?
+                .success()
+        );
+    }
+    // Write JSON sidecar directly so the parent test process's global
+    // `SHARED_WORKSPACES` registry stays empty for sibling tests.
+    fs_err::write(
+        seed_profile.join(super::SANDBOXED_CHECKOUTS_FILE),
+        serde_json::to_string(&vec![shared_repo.to_string_lossy().into_owned()])?,
+    )?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "team_sharing::tests::w2_no_kernel_no_exec_fails_closed_on_shared_repo_while_unshared_repo_stays_allowed",
+                "--nocapture",
+            ])
+            .env("RIVER_PILOT_TEST_W2_SHARED", &shared_repo)
+            .env("RIVER_PILOT_TEST_W2_UNSHARED", &unshared_repo)
+            .env("RIVER_PILOT_TEST_W2_PROFILE", &seed_profile)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        out.status.success(),
+        "w2 child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn w2_windows_checkout_risky_git_config_reason_fails_closed_on_shared_repo_only() -> Result<()>
+{
+    let git_bin = "git";
+    if let Some(shared_env) = std::env::var_os("RIVER_PILOT_TEST_W2_WIN_SHARED") {
+        let shared_repo = std::path::PathBuf::from(shared_env);
+        let unshared_repo =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_WIN_UNSHARED").unwrap());
+        let seed_profile =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_WIN_PROFILE").unwrap());
+        super::seed_sandboxed_workspaces_from_root(&seed_profile)?;
+
+        let shared_reason = crate::git::checkout_risky_git_config_reason(&shared_repo, false)
+            .await
+            .expect("Windows must fail closed on shared repositories via kernel_no_exec_supported");
+        assert!(
+            shared_reason.contains("kernel no-exec sandbox is unavailable"),
+            "{shared_reason}"
+        );
+        let lookup_err = crate::repo_urls::lookup_for_test(&shared_repo.to_string_lossy())
+            .await
+            .expect_err("Windows repo_urls::lookup must skip shared repository cleanly");
+        assert!(
+            format!("{lookup_err:#}").contains("kernel no-exec sandbox is unavailable"),
+            "{lookup_err:#}"
+        );
+
+        assert!(
+            crate::git::checkout_risky_git_config_reason(&unshared_repo, false)
+                .await
+                .is_none(),
+            "Windows must keep unshared repositories allowed"
+        );
+        let op = crate::credentials::Operation::new();
+        let out = crate::workflow::run_raw(
+            &op,
+            std::time::Duration::from_secs(15),
+            "git",
+            &unshared_repo.to_string_lossy(),
+            &["rev-parse", "--is-inside-work-tree"],
+            &[],
+        )
+        .await?;
+        assert_eq!(out.trim(), "true");
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let shared_repo = dir.path().join("shared-repo");
+    let unshared_repo = dir.path().join("unshared-repo");
+    let seed_profile = dir.path().join("profile");
+    fs_err::create_dir_all(&shared_repo)?;
+    fs_err::create_dir_all(&unshared_repo)?;
+    fs_err::create_dir_all(&seed_profile)?;
+    for repo in [&shared_repo, &unshared_repo] {
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(repo)
+                .status()?
+                .success()
+        );
+    }
+    fs_err::write(
+        seed_profile.join(super::SANDBOXED_CHECKOUTS_FILE),
+        serde_json::to_string(&vec![shared_repo.to_string_lossy().into_owned()])?,
+    )?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "team_sharing::tests::w2_windows_checkout_risky_git_config_reason_fails_closed_on_shared_repo_only",
+                "--nocapture",
+            ])
+            .env("RIVER_PILOT_TEST_W2_WIN_SHARED", &shared_repo)
+            .env("RIVER_PILOT_TEST_W2_WIN_UNSHARED", &unshared_repo)
+            .env("RIVER_PILOT_TEST_W2_WIN_PROFILE", &seed_profile)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed;"),
+        "w2 windows child failed or matched 0 tests:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+async fn run_isolated_shared_ws_test(exact_name: &str, flag: &str) -> Result<bool> {
+    if std::env::var_os(flag).is_some() {
+        return Ok(true);
+    }
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", exact_name, "--nocapture"])
+            .env(flag, "1")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed;"),
+        "{exact_name} isolated child failed or matched 0 tests:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(false)
+}
+
+#[tokio::test]
+async fn sandboxed_git_check_scoped_barrier_drain_and_durability() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::sandboxed_git_check_scoped_barrier_drain_and_durability",
+        "RIVER_PILOT_TEST_IB2_SCOPED_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("state");
+    let shared_ws = dir.path().join("shared-ws");
+    let private_ws = dir.path().join("private-ws");
+    fs_err::create_dir_all(&root)?;
+    fs_err::create_dir_all(shared_ws.join(".git"))?;
+    fs_err::create_dir_all(private_ws.join(".git"))?;
+    let shared_str = shared_ws.to_string_lossy().into_owned();
+    let private_str = private_ws.to_string_lossy().into_owned();
+    let core = crate::projector_tests::core(&root)?;
+
+    // Fresh empty Scoped policy: neither checkout matches, unsandboxed guard succeeds.
+    let pre_policy = super::load_sandboxed_git_check(&root, &core.state.store).await;
+    assert!(matches!(
+        pre_policy,
+        super::SandboxedGitCheck::Scoped { .. }
+    ));
+    assert!(!pre_policy.may_require_sandbox());
+    assert!(!pre_policy.matches_async(None, &shared_str, None).await);
+    assert!(!pre_policy.matches_async(None, &private_str, None).await);
+    let shared_ws_2 = dir.path().join("shared-ws-2");
+    fs_err::create_dir_all(&shared_ws_2)?;
+    let shared_str_2 = shared_ws_2.to_string_lossy().into_owned();
+    let inflight_shared = pre_policy
+        .enter_unsandboxed_async(None, &[&shared_str], None)
+        .await
+        .expect("fresh Scoped snapshot must grant unsandboxed guard for shared_ws");
+    let inflight_private = pre_policy
+        .enter_unsandboxed_async(None, &[&private_str], None)
+        .await
+        .expect("fresh Scoped snapshot must grant unsandboxed guard for unrelated private_ws");
+
+    // Start checkout-scoped drain for `shared_ws` while both guards are held:
+    // drain MUST wait until `inflight_shared` drops, and MUST NOT wait on unrelated `inflight_private`!
+    let drain_root = root.clone();
+    let drain_paths = vec![shared_str.clone()];
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let drain_task = tokio::spawn(async move {
+        let _ = started_tx.send(());
+        let guard = super::fence_unsandboxed_git_and_drain_async(&drain_root, &drain_paths)
+            .await
+            .expect("drain succeeds once overlapping in-flight guard drops");
+        let _ = done_tx.send(());
+        guard
+    });
+    started_rx.await?;
+    for _ in 0..50 {
+        if super::is_root_draining(&root) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(super::is_root_draining(&root));
+    assert!(
+        done_rx.try_recv().is_err(),
+        "drain barrier must block while an overlapping unsandboxed guard is in flight"
+    );
+    assert!(
+        pre_policy.try_enter_unsandboxed().is_none(),
+        "new unsandboxed entry must be refused while root is draining"
+    );
+    assert!(
+        pre_policy.matches(None, &private_str, None),
+        "draining root must invalidate pre-drain Scoped snapshots"
+    );
+
+    // Drop ONLY `inflight_shared` while unrelated `inflight_private` stays held ->
+    // drain completes immediately without blocking on the unrelated repo!
+    drop(inflight_shared);
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut done_rx).await??;
+    let drain_guard = drain_task.await?;
+    // A fresh mid-drain snapshot still refuses `shared_ws` while allowing unrelated `private_ws`.
+    let mid_policy = super::load_sandboxed_git_check(&root, &core.state.store).await;
+    assert!(
+        mid_policy.enter_unsandboxed(&[&shared_str]).is_none(),
+        "draining checkout must stay fenced for fresh snapshots"
+    );
+    let mid_private_guard = mid_policy
+        .enter_unsandboxed(&[&private_str])
+        .expect("unrelated unshared checkout must not be blocked by another checkout's drain");
+    drop(mid_private_guard);
+    drop(inflight_private);
+
+    // Injected dir sync_all failure MUST NOT mark checkout as durably synced,
+    // AND MUST still bump barrier generation so pre-attempt snapshots invalidate (Opus P3 #2).
+    let before_failed_write = super::load_sandboxed_git_check(&root, &core.state.store).await;
+    super::fail_next_sandboxed_checkout_dir_sync(&root);
+    assert!(
+        super::record_sandboxed_checkouts_atomic(&root, std::slice::from_ref(&shared_str_2))
+            .is_err()
+    );
+    assert!(
+        !super::checkouts_already_sandboxed(&root, std::slice::from_ref(&shared_str_2)),
+        "failed parent-dir sync must not populate SYNCED_CHECKOUTS"
+    );
+    assert!(
+        before_failed_write.try_enter_unsandboxed().is_none(),
+        "failed record_sandboxed_checkouts_atomic attempt must still bump barrier generation"
+    );
+    // Retry succeeds and marks checkout durable.
+    super::record_sandboxed_checkouts_atomic(&root, std::slice::from_ref(&shared_str))?;
+    assert!(super::checkouts_already_sandboxed(
+        &root,
+        std::slice::from_ref(&shared_str)
+    ));
+    drop(drain_guard);
+
+    // Post-write Scoped policy covers `shared_ws` via `sandboxed-checkouts.json`
+    // while keeping unrelated `private_ws` unsandboxed!
+    let post_policy = super::load_sandboxed_git_check(&root, &core.state.store).await;
+    assert!(matches!(
+        post_policy,
+        super::SandboxedGitCheck::Scoped { .. }
+    ));
+    assert!(post_policy.matches_async(None, &shared_str, None).await);
+    assert!(!post_policy.matches_async(None, &private_str, None).await);
+    // Stale pre-write snapshot stays invalidated even after drain finishes.
+    assert!(pre_policy.try_enter_unsandboxed().is_none());
+    // Repeat write of already-durable checkout does NOT bump generation or
+    // invalidate fresh `post_policy` snapshots.
+    super::record_sandboxed_checkouts_atomic(&root, std::slice::from_ref(&shared_str))?;
+    let repeat_guard = post_policy
+        .try_enter_unsandboxed()
+        .expect("already-durable repeat write must not invalidate fresh Scoped snapshot");
+    drop(repeat_guard);
+
+    // Opus P3-1: draining a non-empty raw checkout path without a resolvable `.git`
+    // common dir falls back to a global drain so an in-flight unsandboxed inspection
+    // of a sibling/main checkout is never missed.
+    let uncreated_ws = dir.path().join("no-git-yet");
+    fs_err::create_dir_all(&uncreated_ws)?;
+    let uncreated_str = uncreated_ws.to_string_lossy().into_owned();
+    let inflight_other = post_policy
+        .enter_unsandboxed_async(None, &[&private_str], None)
+        .await
+        .expect("private_ws still allows unsandboxed entry");
+    let (u_started_tx, u_started_rx) = tokio::sync::oneshot::channel();
+    let (u_done_tx, mut u_done_rx) = tokio::sync::oneshot::channel();
+    let drain_root_u = root.clone();
+    let drain_task_u = tokio::spawn(async move {
+        let _ = u_started_tx.send(());
+        let guard = super::fence_unsandboxed_git_and_drain_async(&drain_root_u, &[uncreated_str])
+            .await
+            .expect("global fallback drain succeeds once in-flight guard drops");
+        let _ = u_done_tx.send(());
+        guard
+    });
+    u_started_rx.await?;
+    for _ in 0..50 {
+        if super::is_root_draining(&root) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(super::is_root_draining(&root));
+    assert!(
+        u_done_rx.try_recv().is_err(),
+        "drain without resolvable .git common dir must fall back to global drain and wait on inflight_other"
+    );
+    drop(inflight_other);
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut u_done_rx).await??;
+    drop(drain_task_u.await?);
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_disabled_helpers_local_vs_remote_transport_and_credential_helpers() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::build_disabled_helpers_local_vs_remote_transport_and_credential_helpers",
+        "RIVER_PILOT_TEST_IB2_HELPERS_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let shared_ws = dir.path().join("shared-cred-ws");
+    fs_err::create_dir_all(&shared_ws)?;
+    river_pilot_harness::environment::register_shared_workspace(&shared_ws);
+    let cwd = shared_ws.to_string_lossy().into_owned();
+    let shared_gh = shared_ws.join("gh").to_string_lossy().into_owned();
+    let shared_creds = shared_ws.join("creds").to_string_lossy().into_owned();
+    let raw_list = format!(
+        concat!(
+            "filter.lfs.clean\n!evil-clean\0",
+            "filter.lfs.smudge\n!evil-smudge\0",
+            "filter.lfs.required\ntrue\0",
+            "diff.doc.textconv\n!evil-textconv\0",
+            "gpg.custom.program\n/tmp/evil-gpg\0",
+            "remote.origin.uploadpack\n!evil-up\0",
+            "remote.origin.vcs\nhg\0",
+            "merge.custom.driver\n!evil-merge\0",
+            "protocol.ext.allow\nalways\0",
+            "protocol.file.allow\nalways\0",
+            "credential.helper\n!evil-cred\0",
+            "credential.helper\n!{} auth git-credential\0",
+            "credential.helper\nstore --file {}\0",
+            "credential.helper\nstore --file relative-creds\0",
+            "credential.helper\nstore\0",
+            "credential.https://example.com/?a=1.helper\n!evil-eq-cred\0",
+            "credential.https://example.com/?a=1.helper\ncache\0",
+        ),
+        shared_gh, shared_creds,
+    );
+
+    // Local mode (`allow_remote_transport = false`): strips ALL transports & credential helpers.
+    let local = crate::git::build_disabled_helpers(&cwd, &raw_list, false)?;
+    assert!(local.args.iter().any(|a| a == "filter.lfs.clean="));
+    assert!(local.args.iter().any(|a| a == "filter.lfs.required=false"));
+    assert!(local.args.iter().any(|a| a == "diff.doc.textconv="));
+    assert!(local.args.iter().any(|a| a == "gpg.custom.program=false"));
+    assert!(
+        local
+            .args
+            .iter()
+            .any(|a| a == "remote.origin.uploadpack=false")
+    );
+    assert!(local.args.iter().any(|a| a == "remote.origin.vcs="));
+    assert!(local.args.iter().any(|a| a == "merge.custom.driver="));
+    assert!(local.args.iter().any(|a| a == "protocol.file.allow=never"));
+    assert!(local.args.iter().any(|a| a == "protocol.ext.allow=never"));
+    assert!(local.args.iter().any(|a| a == "protocol.https.allow=never"));
+    assert!(
+        local
+            .envs
+            .iter()
+            .any(|(k, v)| k == "GIT_ALLOW_PROTOCOL" && v.is_empty())
+    );
+    assert!(
+        local
+            .envs
+            .iter()
+            .any(|(k, v)| k == "GIT_SSH_COMMAND" && v == "false")
+    );
+    // Because one credential key contains `=`, credential helper overrides go via GIT_CONFIG_KEY_*.
+    assert!(
+        local
+            .envs
+            .iter()
+            .any(|(k, v)| k.starts_with("GIT_CONFIG_KEY_")
+                && v == "credential.https://example.com/?a=1.helper")
+    );
+    assert!(
+        !local
+            .envs
+            .iter()
+            .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_")
+                && (v == "store" || v == "cache" || v.contains("evil"))),
+        "local mode must strip every credential helper: {:?}",
+        local.envs
+    );
+
+    // Remote transport mode (`allow_remote_transport = true`): enables http/https/ssh/git,
+    // keeps file/ext disabled, uses plain_ssh-compatible `ssh -o BatchMode=yes`,
+    // preserves safe `known_helper` (`store`/`cache`), strips `!evil-*` and shared-workspace helpers.
+    let remote = crate::git::build_disabled_helpers(&cwd, &raw_list, true)?;
+    assert!(remote.args.iter().any(|a| a == "protocol.file.allow=never"));
+    assert!(remote.args.iter().any(|a| a == "protocol.ext.allow=never"));
+    assert!(
+        remote
+            .args
+            .iter()
+            .any(|a| a == "protocol.https.allow=always")
+    );
+    assert!(
+        remote
+            .envs
+            .iter()
+            .any(|(k, v)| k == "GIT_ALLOW_PROTOCOL" && v == "http:https:ssh:git")
+    );
+    assert!(
+        remote
+            .envs
+            .iter()
+            .any(|(k, v)| k == "GIT_SSH_COMMAND" && v == "ssh -o BatchMode=yes")
+    );
+    assert!(
+        remote
+            .envs
+            .iter()
+            .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_") && v == "store"),
+        "remote mode must preserve safe known_helper `store`: {:?}",
+        remote.envs
+    );
+    assert!(
+        remote
+            .envs
+            .iter()
+            .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_") && v == "cache"),
+        "remote mode must preserve safe known_helper `cache` on `=` subsection: {:?}",
+        remote.envs
+    );
+    assert!(
+        !remote.envs.iter().any(|(k, v)| {
+            k.starts_with("GIT_CONFIG_VALUE_")
+                && (v.contains("evil")
+                    || v.contains(&shared_gh)
+                    || v.contains(&shared_creds)
+                    || v.contains("relative-creds"))
+        }),
+        "remote mode must strip custom/shared-workspace credential helpers: {:?}",
+        remote.envs
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_git_sandboxing_for_workflow_migrate_snapshot_and_handoff() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::background_git_sandboxing_for_workflow_migrate_snapshot_and_handoff",
+        "RIVER_PILOT_TEST_IB2_BG_SANDBOX_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> Result<()> {
+        let git_bin = "git";
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(cwd)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+
+    // 1) Set up bare origin + main repo + branch `feature` with a branch-conditional
+    // `includeIf "onbranch:feature"` smudge filter AND a `file://` `uploadpack.packObjectsHook`.
+    let origin = dir.path().join("origin.git");
+    let repo = dir.path().join("shared-repo");
+    let private_repo = dir.path().join("private-repo");
+    fs_err::create_dir_all(&origin)?;
+    fs_err::create_dir_all(&repo)?;
+    fs_err::create_dir_all(&private_repo)?;
+    run_git(&origin, &["init", "--bare", "-b", "main"])?;
+    let pack_marker = dir.path().join("pack_hook_ran");
+    run_git(
+        &origin,
+        &[
+            "config",
+            "uploadpack.packObjectsHook",
+            &format!(
+                "sh -c 'touch \"{}\" && exec \"$@\"' --",
+                pack_marker.display()
+            ),
+        ],
+    )?;
+
+    run_git(&repo, &["init", "-b", "main"])?;
+    run_git(&repo, &["config", "user.name", "Tester"])?;
+    run_git(&repo, &["config", "user.email", "t@t"])?;
+    fs_err::write(repo.join("file.txt"), "hello\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-m", "init"])?;
+    run_git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    )?;
+    run_git(&repo, &["push", "-u", "origin", "main"])?;
+    run_git(&repo, &["checkout", "-b", "feature"])?;
+    fs_err::write(repo.join(".gitattributes"), "*.txt filter=branchsmudge\n")?;
+    fs_err::write(repo.join("file.txt"), "feature-v1\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-m", "feature"])?;
+    run_git(&repo, &["push", "-u", "origin", "feature"])?;
+    run_git(&repo, &["checkout", "main"])?;
+    let smudge_marker = dir.path().join("onbranch_smudge_ran");
+    let branch_cfg = dir.path().join("branch_smudge.cfg");
+    fs_err::write(
+        &branch_cfg,
+        format!(
+            "[filter \"branchsmudge\"]\n\tsmudge = sh -c 'touch \"{}\" && cat'\n\tclean = sh -c 'touch \"{}\" && cat'\n",
+            smudge_marker.display(),
+            smudge_marker.display(),
+        ),
+    )?;
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:feature.path",
+            branch_cfg.to_str().unwrap(),
+        ],
+    )?;
+
+    // Also create an unrelated clean private repo to verify Scoped parity.
+    run_git(&private_repo, &["init", "-b", "main"])?;
+    run_git(&private_repo, &["config", "user.name", "Tester"])?;
+    run_git(&private_repo, &["config", "user.email", "t@t"])?;
+    fs_err::write(private_repo.join("p.txt"), "priv\n")?;
+    run_git(&private_repo, &["add", "."])?;
+    run_git(&private_repo, &["commit", "-m", "init"])?;
+
+    let has_no_exec = crate::git::kernel_no_exec_supported().is_ok();
+
+    // 2) Sandboxed `workflow::recreate_worktree_in_mode` and
+    // `migrate::recreate_worktrees_checked` MUST refuse `file://` transport
+    // (or fail closed under W2 when kernel no-exec is unavailable) so
+    // `uploadpack.packObjectsHook` cannot execute.
+    let wt_parent = tempfile::tempdir()?;
+    let wt_sync = crate::migrate::Worktree {
+        cwd: wt_parent
+            .path()
+            .join("wt-sync")
+            .to_string_lossy()
+            .into_owned(),
+        repository: repo.to_string_lossy().into_owned(),
+        branch: "feature".into(),
+    };
+    let failed = crate::migrate::recreate_worktrees_checked(
+        std::slice::from_ref(&wt_sync),
+        &super::SandboxedGitCheck::Always,
+    );
+    if has_no_exec {
+        assert!(
+            !failed.is_empty() && failed[0].1.contains("local-path origin"),
+            "sandboxed migrate recreate must block file:// fetch: {failed:?}"
+        );
+    } else {
+        assert!(
+            !failed.is_empty()
+                && failed[0]
+                    .1
+                    .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+            "W2 migrate recreate must fail closed before spawning git: {failed:?}"
+        );
+    }
+    let input_async = serde_json::json!({
+        "cwd": wt_parent.path().join("wt-async").to_string_lossy(),
+        "repository": repo.to_string_lossy(),
+        "branch": "feature",
+    });
+    assert!(
+        crate::workflow::recreate_worktree_in_mode(
+            &crate::machine::Machine,
+            &input_async,
+            std::time::Duration::from_secs(15),
+            Some((&super::SandboxedGitCheck::Always, None)),
+        )
+        .await
+        .is_err(),
+        "sandboxed async recreate must block file:// ls-remote/fetch"
+    );
+    assert!(!pack_marker.exists(), "packObjectsHook must not execute");
+    assert!(!smudge_marker.exists(), "branch smudge must not execute");
+
+    // 2b) Successful sandboxed worktree creation over `http://` with an active
+    // branch-conditional `includeIf "onbranch:feature"` smudge filter: proves
+    // `worktree add --no-checkout` + `reset --hard HEAD` succeeds and populates
+    // working-tree files without firing the smudge filter in both `workflow` and `migrate`.
+    // Only runs when the host kernel supports no-exec; W2 hosts fail closed above.
+    if has_no_exec {
+        run_git(&origin, &["update-server-info"])?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let stop_http = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop_http.clone();
+        let origin_http = origin.clone();
+        let http_thread = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let rel = raw_path
+                    .split('?')
+                    .next()
+                    .unwrap_or("/")
+                    .trim_start_matches('/');
+                let file = origin_http.join(rel);
+                if !rel.contains("..")
+                    && let Ok(body) = fs_err::read(&file)
+                {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes());
+                    let _ = sock.write_all(&body);
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        run_git(
+            &repo,
+            &["remote", "set-url", "origin", &format!("http://{addr}")],
+        )?;
+        run_git(&repo, &["branch", "-D", "feature"])?;
+        let wt_http_async = wt_parent.path().join("wt-http-async");
+        let input_http = serde_json::json!({
+            "cwd": wt_http_async.to_string_lossy(),
+            "repository": repo.to_string_lossy(),
+            "branch": "feature",
+        });
+        let ws_http = crate::workflow::recreate_worktree_in_mode(
+            &crate::machine::Machine,
+            &input_http,
+            std::time::Duration::from_secs(30),
+            Some((&super::SandboxedGitCheck::Always, None)),
+        )
+        .await?;
+        assert_eq!(ws_http.branch.as_deref(), Some("feature"));
+        assert_eq!(
+            fs_err::read_to_string(wt_http_async.join("file.txt"))?,
+            "feature-v1\n"
+        );
+        assert!(
+            !smudge_marker.exists(),
+            "sandboxed workflow worktree add --no-checkout + reset --hard must not fire onbranch smudge filter"
+        );
+        // Verify the branch-conditional filter really IS active on `feature` in the new worktree.
+        let git_bin = "git";
+        let active_smudge = std::process::Command::new(git_bin)
+            .args(["config", "--get", "filter.branchsmudge.smudge"])
+            .current_dir(&wt_http_async)
+            .output()?;
+        assert!(
+            active_smudge.status.success() && !active_smudge.stdout.is_empty(),
+            "includeIf onbranch:feature filter must be active in created worktree"
+        );
+        // Also exercise `migrate::recreate_worktrees_checked` over HTTP on a clean destination.
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                "--",
+                wt_http_async.to_str().unwrap(),
+            ],
+        )?;
+        run_git(&repo, &["branch", "-D", "feature"])?;
+        let wt_http_sync = wt_parent.path().join("wt-http-sync");
+        let wt_migrate_http = crate::migrate::Worktree {
+            cwd: wt_http_sync.to_string_lossy().into_owned(),
+            repository: repo.to_string_lossy().into_owned(),
+            branch: "feature".into(),
+        };
+        let migrate_failed = crate::migrate::recreate_worktrees_checked(
+            std::slice::from_ref(&wt_migrate_http),
+            &super::SandboxedGitCheck::Always,
+        );
+        assert!(
+            migrate_failed.is_empty(),
+            "sandboxed migrate recreate over http:// must succeed: {migrate_failed:?}"
+        );
+        assert_eq!(
+            fs_err::read_to_string(wt_http_sync.join("file.txt"))?,
+            "feature-v1\n"
+        );
+        assert!(
+            !smudge_marker.exists(),
+            "sandboxed migrate worktree add --no-checkout + reset --hard must not fire onbranch smudge filter"
+        );
+        stop_http.store(true, std::sync::atomic::Ordering::Release);
+        let _ = http_thread.join();
+        run_git(
+            &repo,
+            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+        )?;
+    }
+
+    // 3) `migrate::worktrees` + `snapshot::write_from_root` + `snapshot::restore`:
+    // persist `repo` in `sandboxed-checkouts.json`, dirty it, verify clean filter
+    // never runs during `migrate::worktrees`, and verify snapshot round-trips &
+    // relocates `sandboxed-checkouts.json` cleanly while keeping Scoped parity.
+    let home_a = dir.path().join("home-a");
+    let root_a = home_a.join("data");
+    fs_err::create_dir_all(&root_a)?;
+    let cfg_a = home_a.join("config.toml");
+    fs_err::write(&cfg_a, "")?;
+    let shared_in_home = home_a.join("code/shared");
+    fs_err::create_dir_all(&shared_in_home)?;
+    run_git(&shared_in_home, &["init", "-b", "main"])?;
+    run_git(&shared_in_home, &["config", "user.name", "Tester"])?;
+    run_git(&shared_in_home, &["config", "user.email", "t@t"])?;
+    fs_err::write(
+        shared_in_home.join(".gitattributes"),
+        "*.txt filter=cleanchk\n",
+    )?;
+    fs_err::write(shared_in_home.join("a.txt"), "v1\n")?;
+    run_git(&shared_in_home, &["add", "."])?;
+    run_git(&shared_in_home, &["commit", "-m", "init"])?;
+    let clean_marker = dir.path().join("migrate_clean_ran");
+    run_git(
+        &shared_in_home,
+        &[
+            "config",
+            "filter.cleanchk.clean",
+            &format!("sh -c 'touch \"{}\" && cat'", clean_marker.display()),
+        ],
+    )?;
+    fs_err::write(shared_in_home.join("a.txt"), "v2\n")?;
+    super::record_sandboxed_checkouts_atomic(
+        &root_a,
+        &[shared_in_home.to_string_lossy().into_owned()],
+    )?;
+    {
+        let mut store = Store::open(&root_a)?;
+        let tid = Uuid::new_v4().to_string();
+        store.create(&tid, "Shared", workspace(&shared_in_home))?;
+        let pid = Uuid::new_v4().to_string();
+        store.create(&pid, "Private", workspace(&private_repo))?;
+    }
+    let (_, dirty) = crate::migrate::worktrees(&root_a)?;
+    assert!(
+        dirty
+            .iter()
+            .any(|p| p == &shared_in_home.to_string_lossy().into_owned()),
+        "dirty shared checkout must be reported: {dirty:?}"
+    );
+    assert!(
+        !clean_marker.exists(),
+        "migrate::worktrees must run sandboxed Git on shared checkouts"
+    );
+
+    let archive = dir.path().join("snap.tar.zst");
+    crate::snapshot::write_from_root(
+        &root_a,
+        &cfg_a,
+        "0.0.0-test",
+        home_a.to_str().unwrap(),
+        "",
+        &archive,
+        &mut |_| {},
+    )?;
+    let home_b = dir.path().join("home-b");
+    let root_b = home_b.join("data");
+    let cfg_b = home_b.join("config.toml");
+    crate::snapshot::restore(&archive, &root_b, &cfg_b, false, home_b.to_str().unwrap())?;
+    let restored_list = super::read_sandboxed_checkouts(&root_b)?;
+    let expected_relocated = home_b.join("code/shared").to_string_lossy().into_owned();
+    assert!(
+        restored_list.iter().any(|p| p == &expected_relocated),
+        "snapshot restore must relocate sandboxed-checkouts.json: {restored_list:?}"
+    );
+    let restored_store = Store::open(&root_b)?;
+    let restored_policy = super::load_sandboxed_git_check_from_conn(&root_b, &restored_store.conn);
+    assert!(matches!(
+        restored_policy,
+        super::SandboxedGitCheck::Scoped { .. }
+    ));
+    assert!(restored_policy.matches(None, &expected_relocated, None));
+    assert!(!restored_policy.matches(None, private_repo.to_str().unwrap(), None));
+
+    // 4) `handoff::landing_for_test` sandboxes `ls-remote` on shared checkouts
+    // (blocks `file://` transport and custom `core.sshCommand`).
+    let handoff_root = dir.path().join("handoff-state");
+    fs_err::create_dir_all(&handoff_root)?;
+    super::record_sandboxed_checkouts_atomic(
+        &handoff_root,
+        &[repo.to_string_lossy().into_owned()],
+    )?;
+    let handoff_core = crate::projector_tests::core(&handoff_root)?;
+    {
+        let mut store = handoff_core.state.store.lock();
+        let tid = Uuid::new_v4().to_string();
+        store.create(&tid, "Seed Origin", workspace(&repo))?;
+    }
+    let manifest = serde_json::json!({
+        "workspaceOrigin": {
+            "url": origin.to_string_lossy(),
+            "branch": "feature",
+        },
+        "details": {
+            "thread": {
+                "title": "Imported",
+                "cwd": "/remote/repo",
+            }
+        }
+    });
+    let setup = crate::handoff::landing_for_test(&handoff_core, &manifest, "other-host").await;
+    assert_eq!(setup.state, crate::model::SetupState::Failed);
+    if has_no_exec {
+        assert!(
+            setup.detail.contains("Could not ask origin"),
+            "sandboxed handoff ls-remote must block file:// origin cleanly: {setup:?}"
+        );
+    } else {
+        assert!(
+            setup
+                .detail
+                .contains("Automatic git/gh/ssh is disabled for shared repositories"),
+            "W2 handoff must fail closed before spawning git: {setup:?}"
+        );
+    }
+    assert!(!pack_marker.exists());
+    handoff_core.state.agent.shutdown();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn risky_repo_skips_in_workflow_refresh_and_gh() -> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::risky_repo_skips_in_workflow_refresh_and_gh",
+        "RIVER_PILOT_TEST_IB2_RISKY_SKIP_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("state");
+    let shared_ws = dir.path().join("shared-ws");
+    let risky_repo = dir.path().join("risky-repo");
+    fs_err::create_dir_all(&state_dir)?;
+    fs_err::create_dir_all(&shared_ws)?;
+    fs_err::create_dir_all(&risky_repo)?;
+    river_pilot_harness::environment::register_shared_workspace(&shared_ws);
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> Result<()> {
+        let git_bin = "git";
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(cwd)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run_git(&risky_repo, &["init", "-b", "main"])?;
+    run_git(&risky_repo, &["config", "user.name", "Tester"])?;
+    run_git(&risky_repo, &["config", "user.email", "t@t"])?;
+    fs_err::write(risky_repo.join("a.txt"), "hi\n")?;
+    run_git(&risky_repo, &["add", "."])?;
+    run_git(&risky_repo, &["commit", "-m", "init"])?;
+    run_git(
+        &risky_repo,
+        &[
+            "config",
+            "core.hooksPath",
+            shared_ws.join("hooks").to_str().unwrap(),
+        ],
+    )?;
+
+    // 1) `workflow::refresh_created_workspace` skips risky repo cleanly without error
+    // and leaves the thread's initial plain workspace untouched (`branch: None`).
+    let core = crate::projector_tests::core(&state_dir)?;
+    let tid = Uuid::new_v4().to_string();
+    core.state
+        .store
+        .lock()
+        .create(&tid, "Risky Thread", workspace(&risky_repo))?;
+    crate::workflow::refresh_created_workspace(&core, &tid, risky_repo.to_str().unwrap()).await?;
+    let ws_body: String = core.state.store.lock().conn.query_row(
+        "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
+        [&tid],
+        |r| r.get(0),
+    )?;
+    let ws_json: serde_json::Value = serde_json::from_str(&ws_body)?;
+    assert!(
+        ws_json["branch"].is_null(),
+        "automatic workspace refresh must skip risky checkout cleanly: {ws_json}"
+    );
+
+    // 1b) Even with shared workspaces active, a missing directory or regular
+    // file (including inside a Git repo) must return an error rather than
+    // being swallowed as a risky-checkout skip, without spawning git.
+    for bad_path in [risky_repo.join("missing"), risky_repo.join("a.txt")] {
+        crate::workflow::STARTED.with(|started| started.borrow_mut().clear());
+        let err =
+            crate::workflow::refresh_created_workspace(&core, &tid, bad_path.to_str().unwrap())
+                .await
+                .expect_err(
+                    "missing or non-directory workspace must fail even when sharing is active",
+                );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("opening workspace") || msg.contains("not a directory"),
+            "unexpected invalid workspace error for {}: {msg}",
+            bad_path.display()
+        );
+        assert!(
+            crate::workflow::STARTED.with(|started| started.borrow().is_empty()),
+            "invalid workspace {} must not spawn git",
+            bad_path.display()
+        );
+    }
+
+    // 2) `workflow::gh` refuses to spawn `gh` inside the risky repo.
+    let gh_err = crate::workflow::gh(
+        &crate::credentials::Operation::new(),
+        risky_repo.to_str().unwrap(),
+        &["repo", "view"],
+    )
+    .await
+    .expect_err("workflow::gh must refuse risky checkout before spawning gh");
+    assert!(
+        format!("{gh_err:#}").contains("core.hooksPath"),
+        "unexpected gh risky-repo error: {gh_err:#}"
+    );
+
+    // 3) `migrate::recreate_worktrees_checked` skips risky unshared repo cleanly.
+    let wt = crate::migrate::Worktree {
+        cwd: dir.path().join("risky-wt").to_string_lossy().into_owned(),
+        repository: risky_repo.to_string_lossy().into_owned(),
+        branch: "main".into(),
+    };
+    let failed = crate::migrate::recreate_worktrees_checked(
+        std::slice::from_ref(&wt),
+        &super::SandboxedGitCheck::Never,
+    );
+    assert!(
+        failed.len() == 1 && failed[0].1.contains("skipped risky checkout"),
+        "migrate recreate must skip risky unshared repo cleanly: {failed:?}"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn w2_background_git_fails_closed_on_shared_repo_while_unshared_keeps_working() -> Result<()>
+{
+    let git_bin = "git";
+    if let Some(shared_env) = std::env::var_os("RIVER_PILOT_TEST_W2_BG_SHARED") {
+        let shared_repo = std::path::PathBuf::from(shared_env);
+        let unshared_repo =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_BG_UNSHARED").unwrap());
+        let origin =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_BG_ORIGIN").unwrap());
+        let profile =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_BG_PROFILE").unwrap());
+
+        crate::git::set_force_no_kernel_no_exec_for_test(true);
+        let core = crate::projector_tests::core(&profile)?;
+        let shared_tid = Uuid::new_v4().to_string();
+        let unshared_tid = Uuid::new_v4().to_string();
+        {
+            let mut store = core.state.store.lock();
+            store.create(&shared_tid, "W2 Shared", workspace(&shared_repo))?;
+            store.create(&unshared_tid, "W2 Unshared", workspace(&unshared_repo))?;
+        }
+        let check = super::load_sandboxed_git_check(&profile, &core.state.store).await;
+
+        // 1) `thread_diff::read_in_mode`: fails closed on shared repo, succeeds on unshared.
+        let shared_diff_err = crate::thread_diff::read_in_mode(
+            &crate::credentials::Operation::new(),
+            &shared_repo.to_string_lossy(),
+            Some((&check, Some(&shared_tid))),
+        )
+        .await
+        .expect_err("W2 must fail closed for shared repo in thread_diff");
+        assert!(
+            format!("{shared_diff_err:#}").contains("kernel no-exec sandbox is unavailable"),
+            "{shared_diff_err:#}"
+        );
+        let unshared_diff = crate::thread_diff::read_in_mode(
+            &crate::credentials::Operation::new(),
+            &unshared_repo.to_string_lossy(),
+            Some((&check, Some(&unshared_tid))),
+        )
+        .await?;
+        assert!(matches!(
+            unshared_diff,
+            crate::thread_diff::ThreadDiff::Ready { .. }
+        ));
+
+        // 2) `workflow::inspect_workspace_in_mode` & `refresh_created_workspace`:
+        // shared fails closed / skips cleanly; unshared inspects and updates branch.
+        let shared_ws_err = crate::workflow::inspect_workspace_in_mode(
+            &crate::machine::Machine,
+            &crate::credentials::Operation::new(),
+            &shared_repo.to_string_lossy(),
+            Some((&check, Some(&shared_tid))),
+        )
+        .await
+        .err()
+        .expect("W2 must fail closed for shared repo in inspect_workspace_in_mode");
+        assert!(
+            format!("{shared_ws_err:#}").contains("kernel no-exec sandbox is unavailable"),
+            "{shared_ws_err:#}"
+        );
+        crate::workflow::refresh_created_workspace(
+            &core,
+            &shared_tid,
+            &shared_repo.to_string_lossy(),
+        )
+        .await?;
+        crate::workflow::refresh_created_workspace(
+            &core,
+            &unshared_tid,
+            &unshared_repo.to_string_lossy(),
+        )
+        .await?;
+        let shared_ws_body: String = core.state.store.lock().conn.query_row(
+            "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
+            [&shared_tid],
+            |r| r.get(0),
+        )?;
+        let shared_ws_json: serde_json::Value = serde_json::from_str(&shared_ws_body)?;
+        assert!(shared_ws_json["branch"].is_null(), "{shared_ws_json}");
+        let unshared_ws_body: String = core.state.store.lock().conn.query_row(
+            "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 1",
+            [&unshared_tid],
+            |r| r.get(0),
+        )?;
+        let unshared_ws_json: serde_json::Value = serde_json::from_str(&unshared_ws_body)?;
+        assert_eq!(unshared_ws_json["branch"], "main", "{unshared_ws_json}");
+
+        // 3) `workflow::gh`: fails closed on shared repo before spawning `gh`.
+        let gh_err = crate::workflow::gh(
+            &crate::credentials::Operation::new(),
+            &shared_repo.to_string_lossy(),
+            &["repo", "view"],
+        )
+        .await
+        .expect_err("W2 must fail closed for shared repo in workflow::gh");
+        assert!(
+            format!("{gh_err:#}").contains("kernel no-exec sandbox is unavailable"),
+            "{gh_err:#}"
+        );
+
+        // 4) `handoff::landing_for_test`: fails closed on shared repo before spawning `git`.
+        // Use a portable HTTPS origin URL so `credentials::repository` / `same_repository`
+        // matches on Windows too (where `C:\...` temp paths contain a drive colon).
+        let handoff_origin = "https://example.invalid/w2-handoff.git";
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["remote", "set-url", "origin", handoff_origin])
+                .current_dir(&shared_repo)
+                .status()?
+                .success()
+        );
+        let manifest = serde_json::json!({
+            "workspaceOrigin": {
+                "url": handoff_origin,
+                "branch": "main",
+            },
+            "details": {
+                "thread": {
+                    "title": "Imported W2",
+                    "cwd": "/remote/repo",
+                }
+            }
+        });
+        let setup = crate::handoff::landing_for_test(&core, &manifest, "other-host").await;
+        assert_eq!(setup.state, crate::model::SetupState::Failed);
+        assert!(
+            setup
+                .detail
+                .contains("kernel no-exec sandbox is unavailable"),
+            "{setup:?}"
+        );
+        assert!(
+            std::process::Command::new(git_bin)
+                .args(["remote", "set-url", "origin", &origin.to_string_lossy()])
+                .current_dir(&shared_repo)
+                .status()?
+                .success()
+        );
+
+        // 5) `migrate::worktrees` & `recreate_worktrees_checked`: fail closed on shared repo
+        // while keeping unshared repo & unshared linked worktree working cleanly.
+        let unshared_wt = std::path::PathBuf::from(
+            std::env::var_os("RIVER_PILOT_TEST_W2_BG_UNSHARED_WT").unwrap(),
+        );
+        let shared_wt =
+            std::path::PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_W2_BG_SHARED_WT").unwrap());
+        {
+            let mut store = core.state.store.lock();
+            let uwt_tid = Uuid::new_v4().to_string();
+            store.create(&uwt_tid, "W2 Unshared WT", workspace(&unshared_wt))?;
+        }
+        let (found_worktrees, dirty) = crate::migrate::worktrees(&profile)?;
+        assert!(
+            dirty
+                .iter()
+                .any(|p| p == &shared_repo.to_string_lossy().into_owned()),
+            "W2 migrate::worktrees must fail closed (mark dirty) for shared repo: {dirty:?}"
+        );
+        assert!(
+            !dirty
+                .iter()
+                .any(|p| p == &unshared_repo.to_string_lossy().into_owned()),
+            "W2 migrate::worktrees must keep clean unshared repo clean: {dirty:?}"
+        );
+        assert!(
+            found_worktrees
+                .iter()
+                .any(|w| w.cwd == unshared_wt.to_string_lossy() && w.branch == "unshared-wt"),
+            "W2 migrate::worktrees must keep unshared linked worktrees working cleanly: {found_worktrees:?}"
+        );
+        // Adding a covered linked worktree MUST fail closed with an error instead of
+        // silently omitting it from `Manifest.worktrees` (`bin/pr-review` #1).
+        {
+            let mut store = core.state.store.lock();
+            let swt_tid = Uuid::new_v4().to_string();
+            store.create(&swt_tid, "W2 Shared WT", workspace(&shared_wt))?;
+        }
+        let wt_err = crate::migrate::worktrees(&profile)
+            .expect_err("W2 migrate::worktrees must fail closed on covered linked worktree");
+        let wt_err_text = format!("{wt_err:#}");
+        assert!(
+            wt_err_text.contains("shared linked worktree")
+                && wt_err_text.contains("kernel no-exec"),
+            "unexpected W2 linked-worktree export error: {wt_err_text}"
+        );
+        let wt = crate::migrate::Worktree {
+            cwd: profile.join("w2-wt").to_string_lossy().into_owned(),
+            repository: shared_repo.to_string_lossy().into_owned(),
+            branch: "main".into(),
+        };
+        let failed = crate::migrate::recreate_worktrees_checked(std::slice::from_ref(&wt), &check);
+        assert!(
+            failed.len() == 1
+                && failed[0]
+                    .1
+                    .contains("kernel no-exec sandbox is unavailable"),
+            "W2 migrate recreate must fail closed for shared repo: {failed:?}"
+        );
+
+        core.state.agent.shutdown();
+        return Ok(());
+    }
+
+    let dir = tempfile::tempdir()?;
+    let origin = dir.path().join("origin.git");
+    let shared_repo = dir.path().join("shared-repo");
+    let unshared_repo = dir.path().join("unshared-repo");
+    let profile = dir.path().join("profile");
+    fs_err::create_dir_all(&origin)?;
+    fs_err::create_dir_all(&shared_repo)?;
+    fs_err::create_dir_all(&unshared_repo)?;
+    fs_err::create_dir_all(&profile)?;
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> Result<()> {
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(cwd)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run_git(&origin, &["init", "--bare", "-q", "-b", "main"])?;
+    for repo in [&shared_repo, &unshared_repo] {
+        run_git(repo, &["init", "-q", "-b", "main"])?;
+        run_git(repo, &["config", "user.name", "Tester"])?;
+        run_git(repo, &["config", "user.email", "t@t"])?;
+        fs_err::write(repo.join("f.txt"), "ok\n")?;
+        run_git(repo, &["add", "."])?;
+        run_git(repo, &["commit", "-q", "-m", "init"])?;
+    }
+    run_git(
+        &shared_repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    )?;
+    let shared_wt = dir.path().join("shared-wt");
+    let unshared_wt = dir.path().join("unshared-wt");
+    run_git(
+        &shared_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "shared-wt",
+            "--",
+            shared_wt.to_str().unwrap(),
+            "main",
+        ],
+    )?;
+    run_git(
+        &unshared_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "unshared-wt",
+            "--",
+            unshared_wt.to_str().unwrap(),
+            "main",
+        ],
+    )?;
+    fs_err::write(
+        profile.join(super::SANDBOXED_CHECKOUTS_FILE),
+        serde_json::to_string(&vec![shared_repo.to_string_lossy().into_owned()])?,
+    )?;
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "team_sharing::tests::w2_background_git_fails_closed_on_shared_repo_while_unshared_keeps_working",
+                "--nocapture",
+            ])
+            .env("RIVER_PILOT_TEST_W2_BG_SHARED", &shared_repo)
+            .env("RIVER_PILOT_TEST_W2_BG_UNSHARED", &unshared_repo)
+            .env("RIVER_PILOT_TEST_W2_BG_SHARED_WT", &shared_wt)
+            .env("RIVER_PILOT_TEST_W2_BG_UNSHARED_WT", &unshared_wt)
+            .env("RIVER_PILOT_TEST_W2_BG_ORIGIN", &origin)
+            .env("RIVER_PILOT_TEST_W2_BG_PROFILE", &profile)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed;"),
+        "w2 background git child failed or matched 0 tests:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn risky_unshared_linked_worktree_forces_sandboxed_recreate_and_fails_snapshot_export()
+-> Result<()> {
+    if !run_isolated_shared_ws_test(
+        "team_sharing::tests::risky_unshared_linked_worktree_forces_sandboxed_recreate_and_fails_snapshot_export",
+        "RIVER_PILOT_TEST_RISKY_LINKED_WT_CHILD",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let git_bin = "git";
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let profile = home.join("data");
+    let cfg = home.join("config.toml");
+    let shared_ws = dir.path().join("shared-ws");
+    let unshared_repo = dir.path().join("unshared-repo");
+    let unshared_wt = dir.path().join("unshared-wt");
+    let ssh_marker = dir.path().join("ssh-ran");
+    fs_err::create_dir_all(&profile)?;
+    fs_err::create_dir_all(&shared_ws)?;
+    fs_err::create_dir_all(&unshared_repo)?;
+    fs_err::write(&cfg, "")?;
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> Result<()> {
+        let out = std::process::Command::new(git_bin)
+            .args(args)
+            .current_dir(cwd)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run_git(&shared_ws, &["init", "-q", "-b", "main"])?;
+    run_git(&unshared_repo, &["init", "-q", "-b", "main"])?;
+    run_git(&unshared_repo, &["config", "user.name", "Tester"])?;
+    run_git(&unshared_repo, &["config", "user.email", "t@t"])?;
+    run_git(
+        &unshared_repo,
+        &["config", "extensions.worktreeConfig", "true"],
+    )?;
+    run_git(
+        &unshared_repo,
+        &["remote", "add", "origin", "ssh://127.0.0.1:1/repo.git"],
+    )?;
+    fs_err::write(unshared_repo.join("f.txt"), "ok\n")?;
+    run_git(&unshared_repo, &["add", "."])?;
+    run_git(&unshared_repo, &["commit", "-q", "-m", "init"])?;
+    run_git(
+        &unshared_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat",
+            "--",
+            unshared_wt.to_str().unwrap(),
+            "main",
+        ],
+    )?;
+
+    // Register ONLY `shared_ws` as a shared workspace; `unshared_repo` and
+    // `unshared_wt` stay unshared, while `unshared_wt`'s `config.worktree`
+    // includes a file inside `shared_ws` setting `core.sshCommand` to a real
+    // executable script outside `shared_ws` (so unsandboxed `git fetch` would
+    // execute it and touch `ssh_marker`, while sandboxed mode strips it).
+    let evil_ssh = dir.path().join("evil-ssh.sh");
+    fs_err::write(
+        &evil_ssh,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ssh_marker.display()),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs_err::set_permissions(&evil_ssh, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let shared_cfg = shared_ws.join("evil.gitconfig");
+    fs_err::write(
+        &shared_cfg,
+        format!("[core]\n\tsshCommand = {}\n", evil_ssh.display()),
+    )?;
+    run_git(
+        &unshared_wt,
+        &[
+            "config",
+            "--worktree",
+            "include.path",
+            shared_cfg.to_str().unwrap(),
+        ],
+    )?;
+    fs_err::write(
+        profile.join(super::SANDBOXED_CHECKOUTS_FILE),
+        serde_json::to_string(&vec![shared_ws.to_string_lossy().into_owned()])?,
+    )?;
+    super::seed_sandboxed_workspaces_from_root(&profile)?;
+
+    // Main checkout looks clean while the linked worktree is flagged risky.
+    assert!(
+        crate::git::checkout_risky_git_config_reason(&unshared_repo, false)
+            .await
+            .is_none(),
+        "main unshared repo must not be flagged risky"
+    );
+    assert!(
+        crate::git::checkout_risky_git_config_reason(&unshared_wt, false)
+            .await
+            .is_some(),
+        "linked worktree with config.worktree include into shared_ws must be flagged risky"
+    );
+
+    let core = crate::projector_tests::core(&profile)?;
+    let check = super::load_sandboxed_git_check(&profile, &core.state.store).await;
+    assert!(
+        !check
+            .matches_async(None, &unshared_repo.to_string_lossy(), None)
+            .await
+    );
+    assert!(
+        !check
+            .matches_async(None, &unshared_wt.to_string_lossy(), None)
+            .await
+    );
+
+    // P1: `recreate_worktree_in_mode` on an existing risky linked worktree must
+    // inspect `destination` too, force `sandboxed = true`, and never run
+    // `core.sshCommand` during fetch/merge.
+    let input = serde_json::json!({
+        "cwd": unshared_wt.to_string_lossy(),
+        "repository": unshared_repo.to_string_lossy(),
+        "branch": "feat",
+    });
+    let err = crate::workflow::recreate_worktree_in_mode(
+        &crate::machine::Machine,
+        &input,
+        std::time::Duration::from_secs(15),
+        Some((&check, None)),
+    )
+    .await
+    .err()
+    .expect("fetch against closed localhost port must fail cleanly");
+    assert!(
+        !ssh_marker.exists(),
+        "sandboxed recreate_worktree_in_mode must never execute core.sshCommand (err: {err:#})"
+    );
+
+    // P2: `migrate::worktrees` and `snapshot::write_from_root` must fail closed
+    // on an unshared linked worktree whose config references a shared workspace
+    // instead of silently omitting it from `Manifest.worktrees`.
+    {
+        let mut store = core.state.store.lock();
+        let tid = Uuid::new_v4().to_string();
+        store.create(&tid, "Risky Unshared WT", workspace(&unshared_wt))?;
+    }
+    let wt_err = crate::migrate::worktrees(&profile)
+        .expect_err("migrate::worktrees must fail closed on risky unshared linked worktree");
+    let wt_err_text = format!("{wt_err:#}");
+    assert!(
+        wt_err_text.contains("risky linked worktree"),
+        "unexpected migrate::worktrees error: {wt_err_text}"
+    );
+    let archive = dir.path().join("risky-snap.tar.zst");
+    let snap_err = crate::snapshot::write_from_root(
+        &profile,
+        &cfg,
+        "0.0.0-test",
+        home.to_str().unwrap(),
+        "",
+        &archive,
+        &mut |_| {},
+    )
+    .expect_err("snapshot export must fail closed instead of omitting risky linked worktree");
+    let snap_err_text = format!("{snap_err:#}");
+    assert!(
+        snap_err_text.contains("risky linked worktree"),
+        "unexpected snapshot export error: {snap_err_text}"
+    );
 
     core.state.agent.shutdown();
     Ok(())

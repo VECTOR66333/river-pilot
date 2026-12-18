@@ -102,6 +102,8 @@ enum Command {
         expect_move_id: Option<String>,
         #[arg(long)]
         without_branch_push: bool,
+        #[arg(long)]
+        max_snapshot_version: Option<u32>,
     },
     /// Unpacks a snapshot into this host's data directory. Stop the daemon
     /// first; `--replace` moves an existing store aside.
@@ -280,6 +282,7 @@ pub fn main() -> Result<std::process::ExitCode> {
             move_id,
             expect_move_id,
             without_branch_push,
+            max_snapshot_version,
         } => {
             if !without_branch_push {
                 anyhow::bail!(
@@ -288,6 +291,19 @@ pub fn main() -> Result<std::process::ExitCode> {
             }
             let _exclusive =
                 river_pilot_core::store::Exclusive::acquire(&dirs.root, "snapshotting its store")?;
+            let required = river_pilot_core::snapshot::required_manifest_version(&dirs.root)?;
+            let max_supported = max_snapshot_version.unwrap_or(
+                if !move_id.is_empty() || expect_move_id.is_some() {
+                    river_pilot_core::snapshot::MANIFEST_VERSION
+                } else {
+                    river_pilot_core::snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+                },
+            );
+            if required > max_supported {
+                anyhow::bail!(
+                    "this store requires snapshot version {required} (sandboxed-checkouts.json), which the requesting River Pilot does not support (max version {max_supported}); update River Pilot on that machine and run `river-pilot move back` again"
+                );
+            }
             if let Some(expected) = expect_move_id {
                 let actual = river_pilot_core::migrate::moved_id(&dirs.root)?;
                 if actual.as_deref() != Some(expected.as_str()) {

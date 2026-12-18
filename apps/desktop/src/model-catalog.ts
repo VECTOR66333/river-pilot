@@ -43,17 +43,18 @@ type CatalogState = {
 const catalogs = new Map<string, ReturnType<typeof createCatalog>>();
 const MAX_AGE = 5 * 60_000;
 
-/** The catalog map key for this computer's providers or a linked host. */
+/** A local listing depends on both providers and configured model tiers.
+ * A linked host reports changes to its own settings over the link. */
 function catalogKey(config: Config, host: string | undefined) {
-  return host ? hostKey(host) : JSON.stringify(config.providers);
+  return host
+    ? hostKey(host)
+    : JSON.stringify({ providers: config.providers ?? [], models: config.models });
 }
 
-function catalogFor(key: string, host: string | undefined) {
+function catalogFor(key: string, host: string | undefined, providers: Config['providers']) {
   let entry = catalogs.get(key);
   if (!entry) {
-    entry = host
-      ? createCatalog([], host)
-      : createCatalog(key ? (JSON.parse(key) as ProviderConfig[]) : []);
+    entry = createCatalog(host ? [] : (providers ?? []), host);
     catalogs.set(key, entry);
   }
   return entry;
@@ -64,8 +65,8 @@ function catalogFor(key: string, host: string | undefined) {
  * linked host `host` names, whose providers are its own and not `config`'s.
  */
 function useCatalog(config: Config, host: string | undefined) {
-  const key = catalogKey(config, host);
-  const catalog = useMemo(() => catalogFor(key, host), [key, host]);
+  const key = useMemo(() => catalogKey(config, host), [config, host]);
+  const catalog = catalogFor(key, host, config.providers);
   useEffect(watchSignIns, []);
   return catalog;
 }
@@ -77,7 +78,7 @@ function useCatalog(config: Config, host: string | undefined) {
  * Returns `undefined` synchronously while the catalog is fresh.
  */
 export function ensureModelCatalog(config: Config, host?: string): Promise<void> | undefined {
-  const entry = catalogFor(catalogKey(config, host), host);
+  const entry = catalogFor(catalogKey(config, host), host, config.providers);
   if (entry.fresh()) return undefined;
   return entry.refresh();
 }

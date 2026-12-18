@@ -1956,13 +1956,14 @@ impl Config {
     /// A `<provider>/<model>` reference is looked up whole, then by its
     /// model id.
     pub fn model_info(&self, model: &str) -> ModelInfo {
-        by_model(&self.models, model)
-            .or_else(|| {
-                let (_, id) = crate::provider::split(&self.providers, model)?;
-                by_model(&self.models, id)
-            })
-            .cloned()
-            .unwrap_or_default()
+        self.configured_model(model).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn configured_model(&self, model: &str) -> Option<&ModelInfo> {
+        by_model(&self.models, model).or_else(|| {
+            let (_, id) = crate::provider::split(&self.providers, model)?;
+            by_model(&self.models, id)
+        })
     }
 
     /// How long a turn waits for the calls a response dispatched before it

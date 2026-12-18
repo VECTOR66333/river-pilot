@@ -359,7 +359,7 @@ pub fn repair(items: &mut Vec<Item>, pending: &HashSet<String>) -> usize {
     repaired
 }
 
-/// First layer: keep signed Gemini steps intact and drop other reasoning.
+/// First layer: keep signed steps intact and drop other reasoning.
 /// Tool outputs and unsigned call arguments over `CLEAR_ABOVE_CHARS` become
 /// placeholders, images become a note. The last `protect_recent` tool outputs
 /// stay verbatim, for the mid-turn case where the head is the turn in
@@ -380,10 +380,22 @@ fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool)
                 .map(|(index, _)| index)
         })
         .unwrap_or(head.len());
+    // A Chat signature covers the assistant's whole batch of calls, even
+    // if text intervenes. Never clear one of its arguments independently.
+    let mut signed = false;
     head.iter()
+        .map(|item| {
+            signed = match item {
+                Item::Reasoning(reasoning) => reasoning.native_step.as_ref().is_some_and(|step| step["reasoning_details"].is_array()),
+                Item::FunctionCall(_) => signed,
+                Item::Message(message) if message.role == Role::Assistant => signed,
+                _ => false,
+            };
+            (item, signed)
+        })
         .enumerate()
-        .filter_map(|(index, item)| match item {
-            Item::Reasoning(reasoning) if reasoning.source() != ReasoningSource::Gemini => None,
+        .filter_map(|(index, (item, signed))| match item {
+            Item::Reasoning(reasoning) if reasoning.source() != ReasoningSource::Gemini && !signed => None,
             Item::FunctionCallOutput(output)
                 if output.output.len() > CLEAR_ABOVE_CHARS && index < protected_from =>
             {
@@ -396,7 +408,7 @@ fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool)
                     output.is_error,
                 ))
             }
-            Item::FunctionCall(call) if call.arguments.len() > CLEAR_ABOVE_CHARS && !call.id.as_deref().is_some_and(|id| id.starts_with(crate::interactions::ITEM_PREFIX)) => {
+            Item::FunctionCall(call) if !signed && call.arguments.len() > CLEAR_ABOVE_CHARS && !call.id.as_deref().is_some_and(|id| id.starts_with(crate::interactions::ITEM_PREFIX)) => {
                 Some(Item::FunctionCall(FunctionCall {
                     kind: call.kind,
                     call_id: call.call_id.clone(),

@@ -229,6 +229,72 @@ struct RelayClientTests {
         await relay.close()
     }
 
+    private func awayHostsCalls(_ socket: ScriptedSocket) -> [JSONValue] {
+        socket.sentFrames.filter { $0["call"]?.stringValue == "away_hosts" }
+    }
+
+    @Test func everyWelcomedConnectionAsksItsComputerForAwayHosts() async throws {
+        let opener = ScriptedOpener()
+        let first = ScriptedSocket()
+        let second = ScriptedSocket()
+        for socket in [first, second] {
+            socket.welcomedBy = Fixtures.mac
+            socket.responder = FakeHost.responder()
+        }
+        opener.enqueue(first)
+        let clock = ManualClock()
+        let relay = makeRelay(opener, clock: clock)
+        await relay.start()
+        try #require(await eventually { self.awayHostsCalls(first).count == 1 })
+        let asked = awayHostsCalls(first)[0]
+        #expect(asked["type"]?.stringValue == "call")
+        #expect(asked["host"]?.stringValue == Fixtures.mac, "asked of the computer that welcomed the phone")
+        #expect(asked["args"] == [:])
+        #expect(first.sentFrames.first == asked, "before any other call")
+
+        // The answer is per connection, so the next one asks again.
+        opener.enqueue(second)
+        first.drop()
+        try #require(await eventually { clock.sleeping.contains { $0 <= fastTiming.maxBackoff } })
+        clock.advance(by: fastTiming.maxBackoff)
+        try #require(await eventually { self.awayHostsCalls(second).count == 1 })
+        #expect(awayHostsCalls(second)[0]["host"]?.stringValue == Fixtures.mac)
+        #expect(awayHostsCalls(first).count == 1)
+        await relay.close()
+
+        // A connection that carries no welcome asks nothing.
+        let plain = ScriptedOpener()
+        let socket = ScriptedSocket()
+        socket.responder = FakeHost.responder()
+        plain.enqueue(socket)
+        let other = makeRelay(plain)
+        await other.start()
+        try await other.waitUntilConnected()
+        _ = try await other.call(host: Fixtures.mac, "snapshot")
+        #expect(awayHostsCalls(socket).isEmpty)
+        await other.close()
+    }
+
+    /// A River Pilot from before the call answers "Unknown remote control call".
+    @Test func aComputerThatRefusesAwayHostsIsServedAsBefore() async throws {
+        let opener = ScriptedOpener()
+        let socket = ScriptedSocket()
+        socket.welcomedBy = Fixtures.mac
+        socket.responder = FakeHost.responder()
+        opener.enqueue(socket)
+        let relay = makeRelay(opener)
+        await relay.start()
+        var updates = relay.updates.makeAsyncIterator()
+        #expect(await updates.next() == .state(.open))
+        try #require(await eventually { self.awayHostsCalls(socket).count == 1 })
+        socket.deliver(FakeHost.hostsFrame)
+        #expect(await updates.next() == .hosts(try Fixtures.hosts()), "the refusal is no update")
+        #expect(await relay.state == .open)
+        _ = try await relay.call(host: Fixtures.mac, "snapshot")
+        #expect(awayHostsCalls(socket).count == 1, "it is not asked again on the same connection")
+        await relay.close()
+    }
+
     @Test func failedPingsDropTheConnection() async throws {
         let opener = ScriptedOpener()
         let first = ScriptedSocket()

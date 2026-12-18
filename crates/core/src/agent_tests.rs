@@ -442,6 +442,34 @@ fn context_window_selection_survives_storage_and_changes_the_turn_shape() -> Res
 }
 
 #[test]
+fn session_reuse_tracks_the_effective_default_but_keeps_a_saved_window() -> Result<()> {
+    let (_root, store, id) = store()?;
+    let mut thread = store.thread(&id)?;
+    thread.model = "work/vendor/model".into();
+    thread.window = 0;
+    thread.context_window = None;
+    let mut config = crate::config::Config::default();
+    let catalog = crate::providers::Catalog::default();
+    let shape = |thread: &crate::model::Thread, config: &crate::config::Config| {
+        crate::agent::TurnShape::of(thread, config).with_catalog(config, &catalog)
+    };
+    let before = shape(&thread, &config);
+    thread.context_window = Some(200_000);
+    let saved = shape(&thread, &config);
+    config.models.insert(
+        thread.model.clone(),
+        crate::config::ModelInfo {
+            context_windows: vec![32_768, 200_000],
+            ..Default::default()
+        },
+    );
+    assert_eq!(saved, shape(&thread, &config));
+    thread.context_window = None;
+    assert_ne!(before, shape(&thread, &config));
+    Ok(())
+}
+
+#[test]
 fn persistent_threads_compact_to_the_smaller_budget() -> Result<()> {
     let (_root, store, id) = store()?;
     let harness = crate::config::Harness::default();

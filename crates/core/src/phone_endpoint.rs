@@ -2444,7 +2444,7 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
     let quic = connection.connection().clone();
     let sender = session.sender();
     let (tx, mut rx) = mpsc::channel::<String>(crate::phone_server::QUEUE);
-    let initial_hosts = crate::remote_control::advertised_hosts(&core, &host);
+    let initial_hosts = crate::remote_control::advertised_hosts(&core, &host, false);
     let subscription = {
         let (core, feed, tx, own, initial) = (
             core.clone(),
@@ -2471,9 +2471,7 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
     subscription.watch(true);
     subscription.sync_hosts(&core);
     crate::phones::changed(&core);
-    let hosts = RelayToClient::Hosts {
-        hosts: initial_hosts,
-    };
+    let hosts = crate::remote_control::hosts_frame(&initial_hosts);
     let sent = match serde_json::to_string(&hosts) {
         Ok(text) => timeout(crate::phone_server::SEND_TIMEOUT, sender.send(&text))
             .await
@@ -2609,6 +2607,9 @@ fn call(
                 }
                 Err(error) => Err(error),
             }
+        } else if host == own && call == crate::remote_control::AWAY_HOSTS {
+            core.state.phone_feed.advertise_away_hosts(&core, &tx);
+            Ok(serde_json::Value::Object(Default::default()))
         } else {
             crate::remote_control::answer_for_host(&core, &own, &host, &device, &call, args).await
         };

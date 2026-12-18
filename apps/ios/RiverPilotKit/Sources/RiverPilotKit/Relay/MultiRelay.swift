@@ -851,13 +851,16 @@ public actor MultiRelay: RelayTransport {
                     byId[info.id] = info
                 }
             }
-            for id in self.slotOrder {
-                guard let slot = self.slots[id], slot.state == .open else { continue }
-                for info in slot.hosts where nextRoute[info.id] == nil {
-                    nextRoute[info.id] = slot
-                    nextOpen[info.id] = slot.openGeneration
-                    if byId[info.id] == nil { order.append(info.id) }
-                    byId[info.id] = info
+            // A computer that reaches a linked one comes before a computer that only holds its copy.
+            for away in [false, true] {
+                for id in self.slotOrder {
+                    guard let slot = self.slots[id], slot.state == .open else { continue }
+                    for info in slot.hosts where nextRoute[info.id] == nil && info.isAway == away {
+                        nextRoute[info.id] = slot
+                        nextOpen[info.id] = slot.openGeneration
+                        if byId[info.id] == nil { order.append(info.id) }
+                        byId[info.id] = info
+                    }
                 }
             }
 

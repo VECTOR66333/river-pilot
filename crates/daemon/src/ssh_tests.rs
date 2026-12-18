@@ -161,6 +161,11 @@ fn stand_in(dir: &Path, chunk: usize, period: Duration, report: Option<u64>) -> 
             "syswrite(STDOUT, \"{RECEIVED} \" . ($taken < {size} ? $taken : {size}) . \"\\n\");"
         )
     });
+    let pause = if period.is_zero() {
+        String::new()
+    } else {
+        format!("select(undef, undef, undef, {});", period.as_secs_f32())
+    };
     river_pilot_harness::fixture::executable(
         &path,
         format!(
@@ -191,7 +196,7 @@ if ($feeder == 0) {{
     }}
     $taken += $got;
     {report}
-    select(undef, undef, undef, {period});
+    {pause}
   }}
   POSIX::_exit(0);
 }}
@@ -205,7 +210,6 @@ exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 ' "$last"
 "#,
             settings = river_pilot_harness::fixture::SSH_SETTINGS,
-            period = period.as_secs_f32(),
         ),
     )?;
     Ok(path)
@@ -224,22 +228,25 @@ async fn an_upload_through_a_stand_in_fails_with_its_script() -> Result<()> {
         // The build the host checks is not the one named: its script fails
         // once it has it all, before it asks for the answer.
         build.hash = "0".repeat(16);
-        let ssh = if report {
-            reporting(dir.path(), build.size)?
-        } else {
-            throttled(dir.path(), 4 << 10)?
-        };
+        // No throttle sleeps and the real `upload` idle bound: this tests
+        // that both reporting and quiet stand-ins exit with their script's
+        // error while stdin stays open, not the scaled-down 500 ms idle
+        // timer against the script's three-program shell reporter loop.
+        let ssh = stand_in(
+            dir.path(),
+            4 << 10,
+            Duration::ZERO,
+            report.then_some(build.size),
+        )?;
         // The test's own bound on what it waits for, never a limit of the code.
         let error = tokio::time::timeout(
             Duration::from_secs(20),
-            upload_within(
+            upload(
                 &target(ssh, "box", Vec::new()),
                 &build,
                 &dir.path().join("remote").display().to_string(),
                 "daemon",
                 "755",
-                IDLE_HERE,
-                &|| true,
                 &|_| {},
             ),
         )

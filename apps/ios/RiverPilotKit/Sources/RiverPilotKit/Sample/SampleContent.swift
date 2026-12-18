@@ -9,15 +9,28 @@ enum SampleContent {
     static let report = "5a000000-0000-4000-8000-000000000004"
     static let loader = "5a000000-0000-4000-8000-000000000005"
     static let notes = "5a000000-0000-4000-8000-000000000006"
+    static let chief = "5a000000-0000-4000-8000-000000000007"
 
     static let restartQuestion = "restart-question"
     static let reportApproval = "report-approval"
     static let warmupTool = "warmup-3"
+    static let mergeNeed = "need-merge-128"
+    static let budgetNeed = "need-eval-budget"
+    /// example.com is reserved for examples: a tap reaches a page that says so.
+    static let mergeURL = "https://example.com/training/pull/128"
+
+    static let retiredSweep = "5a000000-0000-4000-8000-0000000000c1"
+    static let retiredTokenizer = "5a000000-0000-4000-8000-0000000000c2"
+    static let retiredBaseline = "5a000000-0000-4000-8000-0000000000c3"
 
     private static let run = "5a000000-0000-4000-8000-0000000000b1"
     private static let evals = "5a000000-0000-4000-8000-0000000000b2"
 
-    static let warps = [Warp(id: run, name: "Training run", color: 4), Warp(id: evals, name: "Evals", color: 2)]
+    private static let staff = "5a000000-0000-4000-8000-0000000000b0"
+
+    static let warps = [
+        Warp(id: staff, name: "Staff", color: 0), Warp(id: run, name: "Training run", color: 4), Warp(id: evals, name: "Evals", color: 2),
+    ]
 
     static let models = ModelList(
         models: [
@@ -31,7 +44,10 @@ enum SampleContent {
                 id: id, title: title, cwd: "~/code/training", model: models.defaultModel, effort: models.defaultEffort,
                 lastUsedAt: timestamp(now, minutesAgo: minutesAgo), status: status, unread: unread, warp: warp)
         }
+        var chiefOfStaff = thread(chief, "Chief of Staff", .idle, warp: staff, minutesAgo: 9)
+        chiefOfStaff.delegate = true
         var threads = [
+            chiefOfStaff,
             thread(restart, "Restart from the last good checkpoint", .waiting, unread: true, warp: run, minutesAgo: 4),
             thread(spike, "Find what caused the loss spike", .idle, unread: true, warp: run, minutesAgo: 12),
             thread(warmup, "Compare warmup schedules", .running, warp: run, minutesAgo: 1),
@@ -41,6 +57,22 @@ enum SampleContent {
         ]
         for index in threads.indices { threads[index].position = index }
         return threads
+    }
+
+    /// The archive at the list's foot: finished work, some of it months old.
+    /// `SampleHost` adds these to its snapshot's `threads` to show it.
+    static func retired(now: Date) -> [RiverPilotThread] {
+        let day = 24 * 60
+        func thread(_ id: String, _ title: String, warp: String?, daysAgo: Int) -> RiverPilotThread {
+            RiverPilotThread(
+                id: id, title: title, cwd: "~/code/training", model: models.defaultModel, effort: models.defaultEffort,
+                placement: .retired, position: nil, lastUsedAt: timestamp(now, minutesAgo: daysAgo * day), warp: warp)
+        }
+        return [
+            thread(retiredSweep, "Sweep the learning rate", warp: run, daysAgo: 3),
+            thread(retiredTokenizer, "Retrain the tokenizer", warp: nil, daysAgo: 40),
+            thread(retiredBaseline, "Reproduce the baseline", warp: evals, daysAgo: 75),
+        ]
     }
 
     /// Every thread's transcript, oldest first, dated back from `now`.
@@ -139,10 +171,33 @@ enum SampleContent {
                 item(loader, "loader-2", .tool, minutesAgo: 52, tool: shell("python bench/loader.py", output: "wait 1.2% (was 8.1%)")),
                 item(loader, "loader-3", .assistant, "Workers now read two batches ahead. Waiting fell from 8.1% to **1.2%** of each step.", minutesAgo: 38),
             ],
+            chief: [
+                item(chief, "chief-1", .user, "What needs me this morning?", minutesAgo: 11),
+                item(chief, "chief-2", .assistant, "Two things wait on you:\n\n- **Restart from the last good checkpoint** asks which checkpoint to use\n- **Publish the eval report** needs your approval to post\n\nThe warmup comparison is still running. Everything else is idle.", minutesAgo: 9),
+            ],
             notes: [
                 item(notes, "notes-1", .user, "Draft this week's run notes.", minutesAgo: 181),
                 item(notes, "notes-2", .assistant, "**This week**\n\n- The run passed step 48,000\n- Coding evals are up 3.1 points\n- One loss spike, traced to a repeated shard", minutesAgo: 175),
             ],
+        ]
+    }
+
+    /// What waits on the user that is neither a question nor an approval:
+    /// a pull request ready to merge, and something to do by hand.
+    static func needs(now: Date) -> [NeedRow] {
+        [
+            NeedRow(
+                id: mergeNeed, kind: "pr_approval", title: "Merge the shard counter fix", url: mergeURL, threadId: spike,
+                threadTitle: "Find what caused the loss spike", since: timestamp(now, minutesAgo: 11), version: "1",
+                declaredKind: "pr_approval", context: "Checks passed and the review is in. The run restarts from this fix.", priority: "p1",
+                pr: NeedPullRequest(
+                    url: mergeURL, number: 128, title: "Restore the shard counter on resume", state: "OPEN", isDraft: false,
+                    checks: "passed", reviewDecision: "APPROVED", readyToMerge: true)),
+            NeedRow(
+                id: budgetNeed, kind: "decision", title: "Raise the eval budget for this week", threadId: loader,
+                threadTitle: "Speed up the data loader", since: timestamp(now, minutesAgo: 36), version: "1", declaredKind: "action",
+                action: "Raise the eval budget", priority: "p3",
+                body: "The longer sweep needs about 40 more GPU hours.\n\n1. Open the team's budget page\n2. Raise this week's eval budget\n3. Mark this done"),
         ]
     }
 
@@ -224,8 +279,73 @@ enum SampleContent {
         ]
     }
 
+    static let restartBrief = "brief-restart"
+
+    /// A rich brief: a page the agent laid out, with the decision its thread waits on.
+    static let restartBriefHTML = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <style>
+          body { font: -apple-system-body; line-height: 1.45; }
+          h1 { font-size: 1.4em; margin: 0 0 4px; }
+          .lede { opacity: 0.7; margin: 0 0 18px; }
+          .pair { display: flex; gap: 10px; margin: 14px 0; }
+          .option { flex: 1; border: 1px solid rgba(128, 128, 128, 0.35); border-radius: 14px; padding: 12px; }
+          .option h2 { font-size: 1em; margin: 0 0 6px; }
+          .figure { font-size: 1.5em; font-weight: 700; }
+          .label { font-size: 0.8em; opacity: 0.65; }
+          .bar { height: 6px; border-radius: 3px; background: rgba(128, 128, 128, 0.22); margin-top: 10px; overflow: hidden; }
+          .bar span { display: block; height: 100%; background: currentColor; opacity: 0.6; }
+          table { border-collapse: collapse; width: 100%; margin: 14px 0; }
+          th, td { text-align: left; padding: 7px 4px; border-bottom: 1px solid rgba(128, 128, 128, 0.25); }
+        </style>
+        </head>
+        <body>
+          <h1>Where to restart the run</h1>
+          <p class="lede">The loader fix is in. Two checkpoints are from before the spike.</p>
+          <div class="pair">
+            <div class="option">
+              <h2>Step 48,000</h2>
+              <div class="figure">40 min</div>
+              <div class="label">to redo · loss 2.31</div>
+              <div class="bar"><span style="width: 10%"></span></div>
+            </div>
+            <div class="option">
+              <h2>Step 46,000</h2>
+              <div class="figure">7 hours</div>
+              <div class="label">to redo · loss 2.34</div>
+              <div class="bar"><span style="width: 100%"></span></div>
+            </div>
+          </div>
+          <table>
+            <tr><th>Checkpoint</th><th>Shard 0412 read</th><th>Risk</th></tr>
+            <tr><td>Step 48,000</td><td>Once</td><td>Low</td></tr>
+            <tr><td>Step 46,000</td><td>Not yet</td><td>None</td></tr>
+          </table>
+          <p>Step 48,000 was saved 200 steps before the repeated shard, so it is clean. Step 46,000 is safer still, and costs most of a day.</p>
+          <section data-rp-questions>
+            <p><strong>Which checkpoint should the run restart from?</strong></p>
+            <ul><li>Step 48,000</li><li>Step 46,000, to be safe</li></ul>
+            <script type="application/json">
+            {"id": "restart-question", "questions": [{"id": "restart-question", "question": "Which checkpoint should the run restart from?",
+              "options": ["Step 48,000", "Step 46,000, to be safe"], "recommendation": "Step 48,000"}]}
+            </script>
+          </section>
+        </body>
+        </html>
+        """
+
     static func briefs(now: Date) -> [JSONValue] {
         [
+            [
+                "id": .string(restartBrief), "kind": "brief", "title": "Where to restart the run",
+                "summary": "Two checkpoints are safe. One costs 40 minutes, the other 7 hours.",
+                "revision": 1, "threadId": .string(restart), "threadTitle": "Restart from the last good checkpoint",
+                "at": .string(timestamp(now, minutesAgo: 4)),
+                "text": "The loader fix is in. Two checkpoints are from before the spike.\n\n| Checkpoint | Loss | To redo |\n| --- | --- | --- |\n| Step 48,000 | 2.31 | 40 min |\n| Step 46,000 | 2.34 | 7 hours |\n\nStep 48,000 was saved 200 steps before the repeated shard, so it is clean. Step 46,000 is safer still, and costs most of a day.\n\n**Which checkpoint should the run restart from?**\n\n- Step 48,000\n- Step 46,000, to be safe",
+                "html": .string(restartBriefHTML),
+            ],
             [
                 "id": "brief-spike", "kind": "brief", "title": "Why the loss spiked", "summary": "One data shard was read nine times.",
                 "revision": 1, "threadId": .string(spike), "threadTitle": "Find what caused the loss spike",

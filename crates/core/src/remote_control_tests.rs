@@ -1967,7 +1967,7 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
         protocol: river_pilot_relay_protocol::PROTOCOL,
         version: hub.state.version.clone(),
     };
-    let hosts = crate::remote_control::advertised_hosts(&hub, &own);
+    let hosts = crate::remote_control::advertised_hosts(&hub, &own, false);
     let ids: Vec<&str> = hosts.iter().map(|h| h.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -2053,37 +2053,74 @@ async fn hub_proxy_advertises_and_proxies_personal_peers_but_excludes_shared_pee
     assert_eq!(snap["capabilities"]["sync"], json!(false));
     assert_eq!(snap["capabilities"]["turns"], json!(false));
     assert_eq!(snap["capabilities"]["steers"], json!(true));
-    assert_eq!(snap["capabilities"]["models"], json!(false));
-    assert_eq!(snap["capabilities"]["modelSettings"], json!(false));
+    assert_eq!(snap["capabilities"]["models"], json!(true));
+    assert_eq!(snap["capabilities"]["modelSettings"], json!(true));
     assert_eq!(snap["capabilities"]["sidebarOrder"], json!(false));
+    assert_eq!(snap["capabilities"]["dashboard"], json!(true));
+    assert_eq!(snap["capabilities"]["items"], json!(true));
+    assert_eq!(snap["capabilities"]["newThreads"], json!(true));
+    assert_eq!(snap["capabilities"]["documents"], json!(true));
     assert_eq!(snap["capabilities"]["questionDismiss"], json!(true));
     assert_eq!(snap["capabilities"]["attachments"], json!(false));
     assert!(personal_calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
 
-    // Disconnected personal peer is dropped from advertised_hosts and refused on proxy calls.
+    // Replicate personal_tid onto hub, then disconnect personal peer: still advertised with
+    // online=false, synced=false; read-only snapshot serves replica, mutating calls are refused.
+    {
+        let mut repl_row = personal_core.state.store.lock().thread(&personal_tid)?;
+        repl_row.host = personal_core.state.host.clone();
+        crate::replica::apply_snapshot(
+            &hub,
+            &personal_core.state.host,
+            &json!({"threads": [repl_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+        )?;
+    }
     personal_connected.store(false, std::sync::atomic::Ordering::Release);
     assert_eq!(
-        crate::remote_control::advertised_hosts(&hub, &own).len(),
+        crate::remote_control::advertised_hosts(&hub, &own, false).len(),
         1,
-        "disconnected personal peer must not be advertised"
+        "a phone that has not asked for away hosts is advertised only connected ones"
     );
+    let offline_hosts = crate::remote_control::advertised_hosts(&hub, &own, true);
+    assert_eq!(
+        offline_hosts.len(),
+        2,
+        "disconnected personal peer stays advertised as offline (shared peers remain excluded)"
+    );
+    assert!(offline_hosts[0].online);
+    assert!(offline_hosts[0].synced);
+    assert_eq!(offline_hosts[1].id, personal_core.state.host);
+    assert!(!offline_hosts[1].online);
+    assert!(!offline_hosts[1].synced);
+    assert!(!offline_hosts[1].direct_pair);
+    let offline_snap = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &personal_core.state.host,
+        "test-device",
+        "snapshot",
+        json!({"retired": false}),
+    )
+    .await?;
+    assert_eq!(offline_snap["threads"][0]["id"], json!(personal_tid));
     assert!(
         crate::remote_control::answer_for_host(
             &hub,
             &hub.state.host,
             &personal_core.state.host,
             "test-device",
-            "snapshot",
-            json!({}),
+            "act",
+            json!({"action": {"action": "set_unread", "id": personal_tid, "unread": true}}),
         )
         .await
-        .is_err()
+        .is_err(),
+        "mutating calls must fail when personal peer is offline"
     );
     personal_connected.store(true, std::sync::atomic::Ordering::Release);
 
     // Shared hub itself never advertises or proxies any peer.
     hub.state.peers.set_shared(true);
-    let shared_hub_hosts = crate::remote_control::advertised_hosts(&hub, &own);
+    let shared_hub_hosts = crate::remote_control::advertised_hosts(&hub, &own, true);
     assert_eq!(shared_hub_hosts.len(), 1);
     assert_eq!(shared_hub_hosts[0].id, hub.state.host);
     assert!(
@@ -2257,17 +2294,8 @@ async fn hub_proxy_enforces_central_privacy_filter_and_action_allowlist() -> Res
         "desktop-only action must be blocked on the hub before calling peer"
     );
 
-    // Non-allowlisted calls (including `models`) are refused explicitly without touching the peer.
-    for blocked in [
-        "models",
-        "unpair",
-        "dashboard",
-        "sync",
-        "turns",
-        "create_thread",
-        "plans",
-        "unknown",
-    ] {
+    // Non-allowlisted calls (`unpair`, `thread_export`, `unknown`) are refused explicitly without touching the peer.
+    for blocked in ["unpair", "thread_export", "thread_import", "unknown"] {
         assert!(
             crate::remote_control::answer_for_host(
                 &hub,
@@ -5687,5 +5715,4282 @@ async fn phone_attachment_preview_confinement_etag_and_peer_proxy() -> Result<()
     );
     assert_eq!(old_calls.load(Ordering::SeqCst), calls_before);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn transcript_page_proxies_online_with_allow_stale_and_sqlite_replica_offline_fallback()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct ReplicaPeerSession {
+        peer_core: crate::app::Core,
+        caller_host: String,
+        connected: Arc<AtomicBool>,
+        fail_transcript_with_link_err: Arc<AtomicBool>,
+        transcript_calls: Arc<AtomicUsize>,
+    }
+    impl crate::peers::Session for ReplicaPeerSession {
+        fn data_lane(&self) -> bool {
+            true
+        }
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>,
+        > {
+            let peer_core = self.peer_core.clone();
+            let caller_host = self.caller_host.clone();
+            let fail = self.fail_transcript_with_link_err.load(Ordering::Acquire);
+            let transcript_calls = self.transcript_calls.clone();
+            Box::pin(async move {
+                if matches!(request, crate::session::Request::TranscriptPage { .. }) {
+                    transcript_calls.fetch_add(1, Ordering::SeqCst);
+                    if fail {
+                        anyhow::bail!("{}simulated slow/dropped link", crate::link::LINK_ERROR);
+                    }
+                }
+                crate::session::handle_in(
+                    &peer_core,
+                    crate::action::Actor::Peer(caller_host),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            self.connected.load(Ordering::Acquire)
+        }
+        fn state(&self) -> serde_json::Value {
+            json!({
+                "state": if self.connected() { "connected" } else { "disconnected" },
+                "daemon": {
+                    "shared": false,
+                    "capabilities": crate::peers::dial_capabilities(),
+                }
+            })
+        }
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+
+    let tid = crate::projector_tests::thread(&peer_core, "Cached VM thread")?;
+    let hub_local_tid = crate::projector_tests::thread(&hub, "Hub own thread")?;
+    {
+        let mut store = peer_core.state.store.lock();
+        store.event(&json!({
+            "kind": "item",
+            "threadId": tid,
+            "item": {
+                "id": "u-1",
+                "threadId": tid,
+                "kind": "user",
+                "state": "complete",
+                "text": "Inspect logs"
+            }
+        }))?;
+        store.event(&json!({
+            "kind": "item",
+            "threadId": tid,
+            "item": {
+                "id": "q-pic",
+                "threadId": tid,
+                "kind": "question",
+                "state": "resolved",
+                "text": "Attach screenshot",
+                "request": {
+                    "id": "q-pic",
+                    "question": true,
+                    "questions": [{
+                        "id": "q1",
+                        "question": "Screenshot?",
+                        "answer": {
+                            "selected": [],
+                            "text": "",
+                            "attachments": [{"name": "screen.png", "path": "/tmp/screen.png", "mediaType": "image/png"}]
+                        }
+                    }]
+                }
+            }
+        }))?;
+    }
+    {
+        let mut repl_row = peer_core.state.store.lock().thread(&tid)?;
+        repl_row.host = peer_core.state.host.clone();
+        crate::replica::apply_snapshot(
+            &hub,
+            &peer_core.state.host,
+            &json!({"threads": [repl_row], "needsHuman": [], "repoUrls": {}, "warps": [], "dissolvedWarps": []}),
+        )?;
+        hub.state.store.lock().event(&json!({
+            "kind": "item",
+            "threadId": tid,
+            "item": {
+                "id": "sqlite-1",
+                "threadId": tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Served from SQLite replica"
+            }
+        }))?;
+    }
+
+    let connected = Arc::new(AtomicBool::new(true));
+    let fail_link = Arc::new(AtomicBool::new(false));
+    let transcript_calls = Arc::new(AtomicUsize::new(0));
+    let peer = Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(ReplicaPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            connected: connected.clone(),
+            fail_transcript_with_link_err: fail_link.clone(),
+            transcript_calls: transcript_calls.clone(),
+        }),
+    ));
+    peer.synced.store(true, Ordering::Release);
+    hub.state.peers.register(peer.clone())?;
+
+    // 1. Online proxied `transcript_page` forwards to peer and applies `phone_item_answer_fallback`.
+    let page1 = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "transcript_page",
+        json!({"threadId": tid, "allowStale": true}),
+    )
+    .await?;
+    assert_eq!(transcript_calls.load(Ordering::SeqCst), 1);
+    assert!(page1.get("stale").is_none());
+    assert_eq!(
+        page1["items"][1]["request"]["questions"][0]["answer"]["text"],
+        json!("Attached image: screen.png"),
+        "picture-only answer fallback must apply to proxied pages: {page1}"
+    );
+
+    // 2. Link error while `allowStale: true` falls back to SQLite replica with `stale.state == "fetching"`.
+    fail_link.store(true, Ordering::Release);
+    let stale_online = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "transcript_page",
+        json!({"threadId": tid, "allowStale": true}),
+    )
+    .await?;
+    assert_eq!(
+        stale_online["items"][0]["text"],
+        json!("Served from SQLite replica")
+    );
+    assert_eq!(stale_online["stale"]["host"], json!("dev-vm"));
+    assert_eq!(stale_online["stale"]["state"], json!("fetching"));
+    fail_link.store(false, Ordering::Release);
+
+    // 3. Offline peer: `answer_for_host` serves from SQLite replica with `stale.state == "offline"`,
+    //    while foreign-host threads (`hub_local_tid`) are strictly refused.
+    connected.store(false, Ordering::Release);
+    let offline_from_sqlite = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "transcript_page",
+        json!({"threadId": tid}),
+    )
+    .await?;
+    assert_eq!(
+        offline_from_sqlite["items"][0]["text"],
+        json!("Served from SQLite replica")
+    );
+    assert_eq!(offline_from_sqlite["stale"]["host"], json!("dev-vm"));
+    assert_eq!(offline_from_sqlite["stale"]["state"], json!("offline"));
+    assert!(
+        crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "transcript_page",
+            json!({"threadId": hub_local_tid}),
+        )
+        .await
+        .is_err(),
+        "offline peer transcript_page must refuse threads belonging to another host"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn online_answer_peer_proxies_sync_plans_briefs_dashboard_models_items_list_dir_and_create_options()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+    crate::projector::backfill(&peer_core)?;
+
+    let pub_tid = crate::projector_tests::thread(&peer_core, "VM Public Feature")?;
+    let priv_tid = crate::projector_tests::thread(&peer_core, "VM Isolated Secret")?;
+    let (pub_plan_id, pub_brief_id, priv_brief_id) = {
+        let mut store = peer_core.state.store.lock();
+        store.event(&json!({
+            "kind": "item",
+            "threadId": pub_tid,
+            "item": {
+                "id": "tool-1",
+                "threadId": pub_tid,
+                "kind": "tool",
+                "state": "complete",
+                "text": "cargo test\nall green",
+                "tool": {"name": "bash", "input": {"command": "cargo test"}, "output": "all green"}
+            }
+        }))?;
+        let plan = store.create_plan(
+            &pub_tid,
+            json!({"name": "Mobile Proxy Plan", "overview": "Proxy VM RPCs", "plan": "1. Ship it", "todos": []}),
+        )?;
+        let _priv_plan = store.create_plan(
+            &priv_tid,
+            json!({"name": "Secret Plan", "overview": "Top secret", "plan": "Hidden", "todos": []}),
+        )?;
+        let brief = store.create_brief(
+            &pub_tid,
+            json!({"title": "VM Architecture Brief", "summary": "How VM proxy works", "text": "# Proxy\n\nCleanly routed."}),
+        )?;
+        let priv_brief = store.create_brief(
+            &priv_tid,
+            json!({"title": "Classified Brief", "summary": "Withheld", "text": "Never leaked"}),
+        )?;
+        store.save_pr(
+            &pub_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/101",
+                "url": "https://github.com/riverai-org/river-pilot/pull/101",
+                "number": 101,
+                "title": "Add VM proxy",
+                "state": "OPEN",
+                "isDraft": false,
+                "checks": "SUCCESS",
+                "reviewDecision": "APPROVED",
+                "lastCheckedAt": "2026-12-15T01:00:00Z",
+            }),
+        )?;
+        store.save_pr(
+            &priv_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/999",
+                "url": "https://github.com/riverai-org/river-pilot/pull/999",
+                "number": 999,
+                "title": "Secret PR",
+                "state": "OPEN",
+                "isDraft": false,
+                "checks": "SUCCESS",
+                "lastCheckedAt": "2026-12-15T01:00:00Z",
+            }),
+        )?;
+        store.journal(
+            &pub_tid,
+            "milestone",
+            "Completed VM proxy",
+            json!({"title": "Completed VM proxy"}),
+        )?;
+        let mut priv_row = store.thread(&priv_tid)?;
+        priv_row.flags.insert("isolated".into());
+        store.save_thread(&priv_row)?;
+        (
+            plan["id"].as_str().context("plan id")?.to_owned(),
+            brief["id"].as_str().context("brief id")?.to_owned(),
+            priv_brief["id"]
+                .as_str()
+                .context("priv brief id")?
+                .to_owned(),
+        )
+    };
+    crate::projector::backfill(&peer_core)?;
+
+    // Configure workspaces on both hub and peer for `list_dir` and `create_thread_with_options`.
+    let browse_root = tempfile::tempdir()?;
+    let git_repo = browse_root.path().join("alpha-repo");
+    let plain_dir = browse_root.path().join("beta-folder");
+    let hidden_dir = browse_root.path().join(".secret-keys");
+    fs_err::create_dir_all(git_repo.join(".git"))?;
+    fs_err::create_dir_all(&plain_dir)?;
+    fs_err::create_dir_all(&hidden_dir)?;
+    fs_err::write(browse_root.path().join("README.txt"), "not a directory")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&hidden_dir, browse_root.path().join("sneaky-link"))?;
+    peer_core.state.config.lock().default_workspace =
+        browse_root.path().to_string_lossy().into_owned();
+    // A peer lists only inside a workspace the host's threads use.
+    bare_thread(
+        &peer_core,
+        &Uuid::new_v4().to_string(),
+        &browse_root.path().to_string_lossy(),
+    )?;
+    crate::projector::backfill(&peer_core)?;
+
+    let capped_root = tempfile::tempdir()?;
+    for idx in 0..210 {
+        fs_err::create_dir_all(capped_root.path().join(format!("dir-{idx:03}")))?;
+    }
+
+    let peer = Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ));
+    hub.state.peers.register(peer)?;
+
+    let call_peer = |name: &'static str, args: serde_json::Value| {
+        let hub = hub.clone();
+        let host = peer_core.state.host.clone();
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &host,
+                "dev-1",
+                name,
+                args,
+            )
+            .await
+        }
+    };
+
+    // 1. Proxied `sync` (`replica: true`) boots public thread and withholds isolated thread.
+    let sync_boot = call_peer("sync", json!({"replica": true, "boot": ""})).await?;
+    assert_eq!(sync_boot["boot"], json!(true));
+    let synced_threads: Vec<&str> = sync_boot["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter(|e| e["tbl"] == "thread" && !e["row"].is_null())
+        .filter_map(|e| e["key"].as_str())
+        .collect();
+    assert!(synced_threads.contains(&pub_tid.as_str()));
+    assert!(!synced_threads.contains(&priv_tid.as_str()));
+
+    // `directory` and `turns` also proxy cleanly and withhold isolated thread.
+    let dir_page = call_peer("directory", json!({})).await?;
+    let dir_keys: Vec<&str> = dir_page["entries"]
+        .as_array()
+        .context("dir entries")?
+        .iter()
+        .filter_map(|e| e["key"].as_str())
+        .collect();
+    assert!(dir_keys.contains(&pub_tid.as_str()));
+    assert!(!dir_keys.contains(&priv_tid.as_str()));
+    let turns_page = call_peer("turns", json!({"threadId": pub_tid})).await?;
+    assert!(turns_page["entries"].is_array());
+    assert!(
+        call_peer("turns", json!({"threadId": priv_tid}))
+            .await
+            .is_err()
+    );
+
+    // 2. Proxied `plans`, `plan`, and `read_brief` (list + full id + prefix) enforce privacy.
+    let plans = call_peer("plans", json!({})).await?;
+    let plan_ids: Vec<&str> = plans["plans"]
+        .as_array()
+        .context("plans")?
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(plan_ids.contains(&pub_plan_id.as_str()));
+    assert_eq!(
+        plan_ids.len(),
+        2,
+        "public plan + public brief summary only: {plans}"
+    );
+
+    let plan_detail = call_peer("plan", json!({"id": pub_plan_id})).await?;
+    assert_eq!(plan_detail["title"], json!("Mobile Proxy Plan"));
+    assert_eq!(plan_detail["host"], json!(peer_core.state.host));
+
+    let briefs_list = call_peer("read_brief", json!({})).await?;
+    let brief_ids: Vec<&str> = briefs_list["briefs"]
+        .as_array()
+        .context("briefs")?
+        .iter()
+        .filter_map(|b| b["id"].as_str())
+        .collect();
+    assert_eq!(brief_ids, vec![pub_brief_id.as_str()]);
+
+    let brief_full = call_peer("read_brief", json!({"id": pub_brief_id})).await?;
+    assert_eq!(brief_full["title"], json!("VM Architecture Brief"));
+    let brief_prefix = call_peer(
+        "read_brief",
+        json!({"id": format!("brief:{}", &pub_brief_id[..8])}),
+    )
+    .await?;
+    assert_eq!(brief_prefix["id"], json!(pub_brief_id));
+    assert!(
+        call_peer("read_brief", json!({"id": priv_brief_id}))
+            .await
+            .is_err(),
+        "isolated brief must not be readable through peer proxy"
+    );
+
+    // 3. Proxied `dashboard` returns public PR & history while withholding isolated PR.
+    let dash = call_peer("dashboard", json!({})).await?;
+    assert_eq!(dash["totalPRs"], json!(1));
+    assert_eq!(dash["prs"][0]["number"], json!(101));
+    assert!(!dash.to_string().contains("pull/999"));
+    assert!(!dash["history"].as_array().context("history")?.is_empty());
+
+    // 4. Proxied `models`, `items`, and `body`.
+    let models = call_peer("models", json!({})).await?;
+    assert!(models["models"].is_array());
+    assert!(models.get("defaultModel").is_some());
+
+    let items_hdr = call_peer(
+        "items",
+        json!({"threadId": pub_tid, "from": 1, "through": 10}),
+    )
+    .await?;
+    assert_eq!(items_hdr["items"][0]["tool"]["outputBytes"], json!(9));
+    assert!(items_hdr["items"][0]["tool"].get("output").is_none());
+
+    let body_chunk = call_peer(
+        "body",
+        json!({"threadId": pub_tid, "itemId": "tool-1", "part": "output", "offset": 0}),
+    )
+    .await?;
+    assert_eq!(body_chunk["text"], json!("all green"));
+    assert_eq!(body_chunk["bytes"], json!(9));
+
+    // 5. `list_dir` (proxied on peer AND local on hub): sorted non-hidden subdirs, isGitRepo, 200 cap, dot/.git refusal.
+    let listed_default = call_peer("list_dir", json!({})).await?;
+    let entries = listed_default["entries"].as_array().context("entries")?;
+    let names: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["alpha-repo", "beta-folder"],
+        "hidden dirs, files, and symlinks to hidden dirs must be excluded: {listed_default}"
+    );
+    assert_eq!(entries[0]["isGitRepo"], json!(true));
+    assert_eq!(entries[1]["isGitRepo"], json!(false));
+
+    let listed_capped =
+        crate::remote_control::answer(&hub, "list_dir", json!({"path": capped_root.path()}))
+            .await?;
+    assert_eq!(
+        listed_capped["entries"].as_array().map(Vec::len),
+        Some(crate::remote_control::LIST_DIR_LIMIT)
+    );
+    assert_eq!(listed_capped["entries"][0]["name"], json!("dir-000"));
+    assert_eq!(listed_capped["entries"][199]["name"], json!("dir-199"));
+
+    for bad_dir in [git_repo.join(".git"), hidden_dir.clone()] {
+        assert!(
+            call_peer("list_dir", json!({"path": bad_dir}))
+                .await
+                .is_err(),
+            "proxied list_dir must refuse {}",
+            bad_dir.display()
+        );
+        assert!(
+            crate::remote_control::answer(&hub, "list_dir", json!({"path": bad_dir}))
+                .await
+                .is_err(),
+            "local list_dir must refuse {}",
+            bad_dir.display()
+        );
+    }
+
+    // 6. `create_thread_with_options` (including `createWorktree: true`) on peer and local hub, plus `pr_check_log` routing/validation.
+    let real_repo = tempfile::tempdir()?;
+    let init_status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(real_repo.path())
+        .status()?;
+    assert!(init_status.success());
+    let created_peer = call_peer(
+        "create_thread_with_options",
+        json!({
+            "cwd": real_repo.path(),
+            "createWorktree": true,
+            "branch": "mobile/vm-wt-test",
+            "model": "gpt-5.5",
+            "effort": "high",
+            "prompt": "",
+        }),
+    )
+    .await?;
+    let created_peer_id = created_peer["id"].as_str().context("created id")?;
+    let peer_saved = peer_core.state.store.lock().thread(created_peer_id)?;
+    assert_eq!(peer_saved.model, "gpt-5.5");
+    assert!(
+        peer_saved.setup.is_some() || peer_saved.cwd != real_repo.path().to_string_lossy(),
+        "createWorktree: true must initiate worktree setup on peer"
+    );
+
+    let created_local = crate::remote_control::answer(
+        &hub,
+        "create_thread_with_options",
+        json!({
+            "cwd": real_repo.path(),
+            "createWorktree": true,
+            "branch": "mobile/hub-wt-test",
+            "prompt": "",
+        }),
+    )
+    .await?;
+    let created_local_id = created_local["id"].as_str().context("local created id")?;
+    assert!(
+        hub.state
+            .store
+            .lock()
+            .find_thread(created_local_id)?
+            .is_some()
+    );
+
+    // `pr_check_log` refuses missing/foreign thread IDs cleanly.
+    assert!(
+        call_peer("pr_check_log", json!({"threadId": "", "check": "lint"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        call_peer(
+            "pr_check_log",
+            json!({"threadId": created_local_id, "check": "lint"}),
+        )
+        .await
+        .is_err(),
+        "proxied pr_check_log must refuse hub-owned thread"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_answer_for_host_serves_cached_replica_queries_and_rejects_mutations() -> Result<()>
+{
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+
+    let hub_own_tid = crate::projector_tests::thread(&hub, "Hub Local Thread")?;
+    let vm_tid = crate::projector_tests::thread(&peer_core, "Offline VM Thread")?;
+    let peer_host = peer_core.state.host.clone();
+
+    let (vm_plan_id, vm_brief_id, hub_plan_id) = {
+        let mut hub_store = hub.state.store.lock();
+        let hub_plan = hub_store.create_plan(
+            &hub_own_tid,
+            json!({"name": "Hub Plan", "overview": "Local", "plan": "Local body", "todos": []}),
+        )?;
+        let vm_plan = hub_store.create_plan(
+            &hub_own_tid,
+            json!({"name": "Cached VM Plan", "overview": "Replicated", "plan": "VM plan body", "todos": []}),
+        )?;
+        let vm_brief = hub_store.create_brief(
+            &hub_own_tid,
+            json!({"title": "Cached VM Brief", "summary": "Offline brief", "text": "Offline brief body"}),
+        )?;
+        let warp = hub_store.create_warp("VM Warp")?;
+        let mut vm_row = peer_core.state.store.lock().thread(&vm_tid)?;
+        vm_row.host = peer_host.clone();
+        vm_row.warp = Some(warp.id.clone());
+        drop(hub_store);
+
+        crate::replica::apply_snapshot(
+            &hub,
+            &peer_host,
+            &json!({
+                "threads": [vm_row],
+                "needsHuman": [],
+                "repoUrls": {(&vm_tid): "https://github.com/riverai-org/river-pilot"},
+                "warps": [warp],
+                "dissolvedWarps": [],
+            }),
+        )?;
+
+        let mut hub_store = hub.state.store.lock();
+        // Re-associate replicated artifacts and open PR to `vm_tid` in hub's store.
+        hub_store.conn.execute(
+            "UPDATE artifacts SET thread_id=?1, body=json_set(body,'$.threadId',?1) WHERE id IN (?2, ?3)",
+            rusqlite::params![
+                vm_tid,
+                vm_plan["id"].as_str().unwrap(),
+                vm_brief["id"].as_str().unwrap()
+            ],
+        )?;
+        hub_store.event(&json!({
+            "kind": "item",
+            "threadId": vm_tid,
+            "item": {
+                "id": "vm-msg-1",
+                "threadId": vm_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Cached reply from VM"
+            }
+        }))?;
+        hub_store.save_pr(
+            &vm_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/555",
+                "url": "https://github.com/riverai-org/river-pilot/pull/555",
+                "number": 555,
+                "title": "Offline VM PR",
+                "state": "OPEN",
+                "isDraft": false,
+                "checks": "PENDING",
+                "lastCheckedAt": "2026-12-15T02:00:00Z",
+            }),
+        )?;
+        (
+            vm_plan["id"].as_str().context("vm plan id")?.to_owned(),
+            vm_brief["id"].as_str().context("vm brief id")?.to_owned(),
+            hub_plan["id"].as_str().context("hub plan id")?.to_owned(),
+        )
+    };
+
+    let peer_calls = Arc::new(AtomicUsize::new(0));
+    let peer = Arc::new(crate::peers::Peer::new(
+        peer_host.clone(),
+        "offline-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(false)),
+            calls: peer_calls.clone(),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    ));
+    *peer.needs_human.lock() = json!([
+        {
+            "id": "need-vm-1",
+            "kind": "decision",
+            "title": "Review VM deploy?",
+            "url": format!("thread:{vm_tid}"),
+            "threadId": vm_tid,
+            "threadTitle": "Offline VM Thread",
+            "since": "2026-12-15T00:00:00Z",
+            "ownerHost": peer_host,
+        },
+        {
+            "id": "need-other",
+            "kind": "decision",
+            "title": "Foreign",
+            "url": "",
+            "threadId": "other",
+            "threadTitle": "Other",
+            "since": "2026-12-15T00:00:00Z",
+            "ownerHost": "foreign-host",
+        }
+    ]);
+    *peer.repo_urls.lock() = json!({(&vm_tid): "https://github.com/riverai-org/river-pilot"});
+    hub.state.peers.register(peer)?;
+
+    let call_offline = |name: &'static str, args: serde_json::Value| {
+        let hub = hub.clone();
+        let host = peer_host.clone();
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &host,
+                "dev-1",
+                name,
+                args,
+            )
+            .await
+        }
+    };
+
+    // 1. Offline `snapshot` serves only `peer_host` threads.
+    let snap = call_offline("snapshot", json!({"retired": false})).await?;
+    let snap_tids: Vec<&str> = snap["threads"]
+        .as_array()
+        .context("threads")?
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert_eq!(snap_tids, vec![vm_tid.as_str()]);
+    assert_eq!(
+        snap["repoUrls"][&vm_tid],
+        json!("https://github.com/riverai-org/river-pilot")
+    );
+
+    // 2. Offline `sync` (`replica: true`): stale VM generation rebases, then `boot: ""` boots cached VM state!
+    let rebased = call_offline(
+        "sync",
+        json!({"replica": true, "generation": "live-vm-gen", "after": 10}),
+    )
+    .await?;
+    assert_eq!(rebased, json!({"rebase": true}));
+
+    let boot = call_offline("sync", json!({"replica": true, "boot": ""})).await?;
+    assert_eq!(boot["boot"], json!(true));
+    assert!(
+        boot["generation"]
+            .as_str()
+            .is_some_and(|g| g.starts_with("offline:"))
+    );
+    let boot_entries = boot["entries"].as_array().context("boot entries")?;
+    assert!(
+        boot_entries
+            .iter()
+            .any(|e| e["tbl"] == "thread" && e["key"] == vm_tid)
+    );
+    assert!(
+        !boot_entries
+            .iter()
+            .any(|e| e["tbl"] == "thread" && e["key"] == hub_own_tid)
+    );
+    assert!(
+        boot_entries
+            .iter()
+            .any(|e| e["tbl"] == "need" && e["row"]["id"] == "need-vm-1")
+    );
+    assert!(
+        boot_entries
+            .iter()
+            .any(|e| e["tbl"] == "repo" && e["key"] == vm_tid)
+    );
+
+    let incr = call_offline(
+        "sync",
+        json!({
+            "replica": true,
+            "generation": boot["generation"],
+            "after": boot["through"],
+        }),
+    )
+    .await?;
+    assert_eq!(incr["more"], json!(false));
+
+    // 3. Offline `transcript_page`, `items`, `body`, `needs`, `dashboard`, `plans`, `plan`, `read_brief`.
+    let page = call_offline("transcript_page", json!({"threadId": vm_tid})).await?;
+    assert_eq!(page["items"][0]["text"], json!("Cached reply from VM"));
+    assert_eq!(page["stale"]["state"], json!("offline"));
+    assert_eq!(page["stale"]["host"], json!("offline-vm"));
+
+    let items_hdr = call_offline(
+        "items",
+        json!({"threadId": vm_tid, "from": 1, "through": 10}),
+    )
+    .await?;
+    assert_eq!(items_hdr["items"].as_array().map(Vec::len), Some(1));
+
+    // A cached call's header carries the size of its output and never the output, and a
+    // page stops at its budget, as the pages of this host's own items do.
+    {
+        let mut hub_store = hub.state.store.lock();
+        hub_store.event(&json!({
+            "kind": "item",
+            "threadId": vm_tid,
+            "item": {
+                "id": "vm-tool-1",
+                "threadId": vm_tid,
+                "kind": "tool",
+                "state": "complete",
+                "text": format!("cargo test\n{}", "y".repeat(300_000)),
+                "tool": {
+                    "name": "bash",
+                    "input": {"command": "x".repeat(2_000)},
+                    "output": "y".repeat(300_000),
+                }
+            }
+        }))?;
+        hub_store.event(&json!({
+            "kind": "item",
+            "threadId": vm_tid,
+            "item": {
+                "id": "vm-msg-2",
+                "threadId": vm_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "After the call"
+            }
+        }))?;
+    }
+    let first_page = call_offline(
+        "items",
+        json!({"threadId": vm_tid, "from": 1, "through": i64::MAX, "limitBytes": 1024}),
+    )
+    .await?;
+    let first_ids: Vec<&str> = first_page["items"]
+        .as_array()
+        .context("items")?
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(first_ids, vec!["vm-msg-1", "vm-tool-1"], "{first_page}");
+    let call_header = &first_page["items"][1];
+    assert_eq!(call_header["tool"]["outputBytes"], json!(300_000));
+    assert!(call_header["tool"].get("output").is_none());
+    assert!(call_header.get("text").is_none());
+    assert!(
+        first_page.to_string().len() < 8 * 1024,
+        "a page of headers holds no output"
+    );
+    let next_from = first_page["next"].as_i64().context("a following page")?;
+    let second_page = call_offline(
+        "items",
+        json!({"threadId": vm_tid, "from": next_from, "through": i64::MAX, "limitBytes": 1024}),
+    )
+    .await?;
+    assert_eq!(second_page["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second_page["items"][0]["id"], json!("vm-msg-2"));
+    assert!(second_page["next"].is_null());
+
+    let body_res = call_offline(
+        "body",
+        json!({"threadId": vm_tid, "itemId": "vm-msg-1", "part": "text", "offset": 0}),
+    )
+    .await?;
+    assert_eq!(body_res["text"], json!("Cached reply from VM"));
+
+    let needs = call_offline("needs", json!({})).await?;
+    assert_eq!(needs["total"], json!(1));
+    assert_eq!(needs["needs"][0]["id"], json!("need-vm-1"));
+
+    let dash = call_offline("dashboard", json!({})).await?;
+    assert_eq!(dash["totalPRs"], json!(1));
+    assert_eq!(dash["prs"][0]["number"], json!(555));
+
+    let plans = call_offline("plans", json!({})).await?;
+    let plan_ids: Vec<&str> = plans["plans"]
+        .as_array()
+        .context("plans")?
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(plan_ids.contains(&vm_plan_id.as_str()));
+    assert!(!plan_ids.contains(&hub_plan_id.as_str()));
+
+    let vm_plan_detail = call_offline("plan", json!({"id": vm_plan_id})).await?;
+    assert_eq!(vm_plan_detail["title"], json!("Cached VM Plan"));
+    let foreign_plan = call_offline("plan", json!({"id": hub_plan_id})).await?;
+    assert!(
+        foreign_plan.is_null(),
+        "offline peer plan must not return hub's own plan"
+    );
+
+    let briefs = call_offline("read_brief", json!({})).await?;
+    assert_eq!(briefs["briefs"][0]["id"], json!(vm_brief_id));
+    let brief_detail = call_offline("read_brief", json!({"id": &vm_brief_id[..8]})).await?;
+    assert_eq!(brief_detail["title"], json!("Cached VM Brief"));
+
+    // 4. All mutating / live-only calls fail cleanly with an offline error and 0 session calls.
+    for (op, op_args) in [
+        (
+            "act",
+            json!({"action": {"action": "set_unread", "id": vm_tid, "unread": true}}),
+        ),
+        (
+            "command",
+            json!({
+                "command": {"id": "cmd-off-1", "at": chrono::Utc::now().timestamp_millis()},
+                "action": {"action": "stop", "id": vm_tid}
+            }),
+        ),
+        (
+            "answer_question",
+            json!({"threadId": vm_tid, "id": "q1", "answers": {}}),
+        ),
+        ("dismiss_question", json!({"threadId": vm_tid, "id": "q1"})),
+        ("direct_pair", json!({})),
+        (
+            "save_attachment",
+            json!({"name": "a.txt", "mediaType": "text/plain", "bytesBase64": ""}),
+        ),
+        (
+            "create_thread",
+            json!({"id": Uuid::new_v4().to_string(), "request": "r1", "prompt": "hi"}),
+        ),
+        ("create_thread_with_options", json!({"prompt": "hi"})),
+        ("create_worktree", json!({"threadId": vm_tid})),
+        ("list_dir", json!({})),
+        (
+            "pr_check_log",
+            json!({"threadId": vm_tid, "check": "build"}),
+        ),
+        ("build_plan", json!({"id": vm_plan_id, "revision": 1})),
+        (
+            "merge_pr",
+            json!({"threadId": vm_tid, "url": "https://github.com/riverai-org/river-pilot/pull/555"}),
+        ),
+    ] {
+        let err = call_offline(op, op_args).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("offline"),
+            "expected clear offline error for `{op}`, got: {msg}"
+        );
+    }
+    assert_eq!(
+        peer_calls.load(Ordering::SeqCst),
+        0,
+        "offline peer session must never be invoked"
+    );
+    Ok(())
+}
+
+/// Regression test for Blocker #1 (single-guard store lock on `create_thread_with_options`
+/// with a nonempty prompt) and Should #14 (atomic creation-time `stop_epochs` across
+/// intervening `Stop` and `Stop All`, locally and over personal peer proxy, including
+/// options and attachments).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_thread_with_options_nonempty_prompt_never_deadlocks_and_honors_stop_and_stop_all()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+    use tokio::time::timeout;
+
+    // 1. Local `create_thread_with_options` with options (`model`, `effort`, `cwd`, `title`)
+    //    AND a nonempty prompt + attachment completes without deadlocking `parking_lot::Mutex`
+    //    and returns phone-shaped thread metadata.
+    let local_root = tempfile::tempdir()?;
+    let (local_model, local_requests) = crate::stop_all_tests::hanging_model()?;
+    let local_core = crate::stop_all_tests::core_with_model(local_root.path(), &local_model.url)?;
+    let ws_dir = tempfile::tempdir()?;
+    let att_dir = local_root.path().join("attachments");
+    fs_err::create_dir_all(&att_dir)?;
+    let att_file = att_dir.join("spec.txt");
+    fs_err::write(&att_file, "ios spec attachment")?;
+
+    let direct_id = Uuid::new_v4().to_string();
+    let direct_req = Uuid::new_v4().to_string();
+    let created = timeout(
+        Duration::from_secs(10),
+        crate::remote_control::answer(
+            &local_core,
+            "create_thread_with_options",
+            json!({
+                "id": direct_id,
+                "request": direct_req,
+                "cwd": ws_dir.path(),
+                "model": "test/gpt-5.5",
+                "effort": "high",
+                "title": "Mobile Options Prompt",
+                "prompt": "Implement all 6 findings",
+                "attachments": [{
+                    "name": "spec.txt",
+                    "mediaType": "text/plain",
+                    "path": att_file,
+                }],
+            }),
+        ),
+    )
+    .await
+    .context("create_thread_with_options with nonempty prompt must not deadlock")??;
+    assert_eq!(created["id"], json!(direct_id));
+    assert_eq!(created["title"], json!("Mobile Options Prompt"));
+    assert_eq!(created["model"], json!("test/gpt-5.5"));
+    assert_eq!(created["effort"], json!("high"));
+    assert!(
+        created.get("scratchpad").is_none(),
+        "phone_thread trimming must strip desktop-only fields: {created}"
+    );
+
+    // Attachment-only initial message (`prompt: ""` + nonempty `attachments`) also succeeds.
+    let att_only_id = Uuid::new_v4().to_string();
+    let att_only = timeout(
+        Duration::from_secs(10),
+        crate::remote_control::answer(
+            &local_core,
+            "create_thread_with_options",
+            json!({
+                "id": att_only_id,
+                "cwd": ws_dir.path(),
+                "prompt": "",
+                "attachments": [{
+                    "name": "spec.txt",
+                    "mediaType": "text/plain",
+                    "path": att_file,
+                }],
+            }),
+        ),
+    )
+    .await
+    .context("attachment-only create_thread_with_options")??;
+    assert_eq!(att_only["id"], json!(att_only_id));
+    local_core.state.agent.shutdown();
+    let _ = local_requests;
+
+    // 2. Intervening `Stop` and `Stop All` during local `create_thread_with_options` hold the
+    //    initial message in the paused queue and never start a turn (nor on retry!).
+    for use_stop_all in [false, true] {
+        let race_root = tempfile::tempdir()?;
+        let (model, requests) = crate::stop_all_tests::hanging_model()?;
+        let core = crate::stop_all_tests::core_with_model(race_root.path(), &model.url)?;
+        let race_ws = tempfile::tempdir()?;
+        let tid = Uuid::new_v4().to_string();
+        let req = Uuid::new_v4().to_string();
+        let (reached, release) = crate::action::action_pause::install(&tid, "phone_created");
+        let args = json!({
+            "id": tid,
+            "request": req,
+            "cwd": race_ws.path(),
+            "model": "test/gpt-5.5",
+            "effort": "medium",
+            "prompt": "Start turn unless stopped",
+        });
+        let creating = {
+            let core = core.clone();
+            let args = args.clone();
+            tokio::spawn(async move {
+                crate::remote_control::answer(&core, "create_thread_with_options", args).await
+            })
+        };
+        timeout(Duration::from_secs(10), reached)
+            .await
+            .context("thread creation pause")??;
+        if use_stop_all {
+            crate::action::dispatch(
+                &core,
+                Actor::User,
+                Action::StopAll {
+                    include_acting: true,
+                },
+            )
+            .await?;
+        } else {
+            crate::action::dispatch(&core, Actor::User, Action::Stop { id: tid.clone() }).await?;
+            // Retry with identical args while stopped must also keep the message held!
+            crate::remote_control::answer(&core, "create_thread_with_options", args).await?;
+        }
+        let _ = release.send(());
+        let reply = timeout(Duration::from_secs(10), creating)
+            .await
+            .context("create_thread_with_options completion")???;
+        assert_eq!(reply["id"], json!(tid));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "intervening stop (stop_all={use_stop_all}) must prevent turn start"
+        );
+        let store = core.state.store.lock();
+        let row = store.thread(&tid)?;
+        assert!(
+            !row.status.busy(),
+            "unexpected busy status: {:?}",
+            row.status
+        );
+        assert!(row.queue_paused, "queue must stay paused");
+        if use_stop_all {
+            assert!(row.stopped_by_all, "Stop All mark must stand");
+        } else {
+            assert!(row.stopped_by_user, "Stop mark must stand");
+        }
+        assert_eq!(
+            store.queued(Some(&tid))?.len(),
+            1,
+            "initial message must remain queued behind pause"
+        );
+        drop(store);
+        core.state.agent.shutdown();
+    }
+
+    // 3. Intervening `Stop` and `Stop All` during proxied `create_thread_with_options` on a
+    //    linked personal peer ALSO hold the initial message and return full phone thread fields.
+    for use_stop_all in [false, true] {
+        let hub_root = tempfile::tempdir()?;
+        let peer_root = tempfile::tempdir()?;
+        let peer_ws = tempfile::tempdir()?;
+        let hub = crate::projector_tests::core(hub_root.path())?;
+        let (model, requests) = crate::stop_all_tests::hanging_model()?;
+        let peer_core = crate::stop_all_tests::core_with_model(peer_root.path(), &model.url)?;
+        hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "dev-vm".into(),
+            Arc::new(TestPeerSession {
+                peer_core: peer_core.clone(),
+                caller_host: hub.state.host.clone(),
+                shared: false,
+                state_shared: false,
+                capabilities: crate::peers::dial_capabilities(),
+                connected: Arc::new(AtomicBool::new(true)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }),
+        )))?;
+
+        let tid = Uuid::new_v4().to_string();
+        let req = Uuid::new_v4().to_string();
+        let (reached, release) = crate::action::action_pause::install(&tid, "phone_created");
+        let creating = {
+            let hub = hub.clone();
+            let peer_host = peer_core.state.host.clone();
+            let cwd = peer_ws.path().to_path_buf();
+            let tid = tid.clone();
+            tokio::spawn(async move {
+                crate::remote_control::answer_for_host(
+                    &hub,
+                    &hub.state.host,
+                    &peer_host,
+                    "dev-1",
+                    "create_thread_with_options",
+                    json!({
+                        "id": tid,
+                        "request": req,
+                        "cwd": cwd,
+                        "model": "test/gpt-5.5",
+                        "prompt": "Proxied prompt held on stop",
+                    }),
+                )
+                .await
+            })
+        };
+        timeout(Duration::from_secs(10), reached)
+            .await
+            .context("proxied peer thread creation pause")??;
+        if use_stop_all {
+            crate::action::dispatch(
+                &peer_core,
+                Actor::User,
+                Action::StopAll {
+                    include_acting: true,
+                },
+            )
+            .await?;
+        } else {
+            crate::action::dispatch(&peer_core, Actor::User, Action::Stop { id: tid.clone() })
+                .await?;
+        }
+        let _ = release.send(());
+        let reply = timeout(Duration::from_secs(10), creating)
+            .await
+            .context("proxied create_thread_with_options return")???;
+        assert_eq!(reply["id"], json!(tid));
+        assert_eq!(reply["model"], json!("test/gpt-5.5"));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "proxied intervening stop (stop_all={use_stop_all}) must prevent peer turn start"
+        );
+        let store = peer_core.state.store.lock();
+        let row = store.thread(&tid)?;
+        assert!(row.queue_paused);
+        assert_eq!(store.queued(Some(&tid))?.len(), 1);
+        drop(store);
+        peer_core.state.agent.shutdown();
+    }
+    Ok(())
+}
+
+/// Regression test for Blocker #4: 3-host topology where personal peer `peer_core` holds a
+/// replicated shared-host / 3rd-host thread, plan, brief, PR, and milestone history (plus an
+/// orphan unknown-owner artifact & PR) that `hub` has NO thread row or replica entry for.
+/// Proves `answer_for_host` positively verifies `peer.host` ownership and excludes/rejects
+/// every non-peer-owned plan, brief (list, prefix, and exact-ID!), and dashboard PR/history row.
+#[tokio::test]
+async fn proxied_documents_and_dashboard_fail_closed_on_third_host_rows_unknown_to_hub()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let third_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+    let third_core = crate::projector_tests::core(third_root.path())?;
+
+    let own_tid = crate::projector_tests::thread(&peer_core, "Peer Own Thread")?;
+    let third_host = "shared-third-host";
+    let third_tid = crate::projector_tests::thread(&third_core, "Third Host Secret Thread")?;
+    let mut third_row = third_core.state.store.lock().thread(&third_tid)?;
+    third_row.host = third_host.into();
+
+    // Replicate `third_tid` onto `peer_core` ONLY — `hub` has NO thread row and NO replica entry!
+    crate::replica::apply_snapshot(
+        &peer_core,
+        third_host,
+        &json!({
+            "threads": [third_row],
+            "needsHuman": [],
+            "repoUrls": {},
+            "warps": [],
+            "dissolvedWarps": [],
+        }),
+    )?;
+    assert!(hub.state.reader.lock().find_thread(&third_tid)?.is_none());
+    assert!(!hub.state.replicas.lock().contains_key(&third_tid));
+
+    let ghost_tid = crate::projector_tests::thread(&peer_core, "Unknown Host Thread")?;
+    let (own_plan_id, own_brief_id, third_plan_id, third_brief_id, ghost_plan_id, ghost_brief_id) = {
+        let mut store = peer_core.state.store.lock();
+        let own_plan = store.create_plan(
+            &own_tid,
+            json!({"name": "Peer Own Plan", "overview": "Owned", "plan": "1. Do own", "todos": []}),
+        )?;
+        let own_brief = store.create_brief(
+            &own_tid,
+            json!({"title": "Peer Own Brief", "summary": "Owned brief", "text": "Owned content"}),
+        )?;
+        let third_plan = store.create_plan(
+            &own_tid,
+            json!({"name": "Third Host Leaked Plan", "overview": "Foreign", "plan": "Secret 3rd plan", "todos": []}),
+        )?;
+        let third_brief = store.create_brief(
+            &own_tid,
+            json!({"title": "Third Host Leaked Brief", "summary": "Foreign brief", "text": "Secret 3rd brief"}),
+        )?;
+        let ghost_plan = store.create_plan(
+            &ghost_tid,
+            json!({"name": "Ghost Owner Plan", "overview": "Orphan", "plan": "Orphan plan", "todos": []}),
+        )?;
+        let ghost_brief = store.create_brief(
+            &ghost_tid,
+            json!({"title": "Ghost Owner Brief", "summary": "Orphan", "text": "Orphan brief"}),
+        )?;
+
+        store.save_pr(
+            &own_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/101",
+                "url": "https://github.com/riverai-org/river-pilot/pull/101",
+                "number": 101,
+                "title": "Peer Own PR",
+                "state": "OPEN",
+                "isDraft": false,
+                "checks": "SUCCESS",
+                "lastCheckedAt": "2026-12-15T03:00:00Z",
+            }),
+        )?;
+        store.save_pr(
+            &own_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/303",
+                "url": "https://github.com/riverai-org/river-pilot/pull/303",
+                "number": 303,
+                "title": "Third Host Secret PR",
+                "state": "OPEN",
+                "isDraft": false,
+                "checks": "SUCCESS",
+                "lastCheckedAt": "2026-12-15T03:01:00Z",
+            }),
+        )?;
+        store.save_pr(
+            &ghost_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/404",
+                "url": "https://github.com/riverai-org/river-pilot/pull/404",
+                "number": 404,
+                "title": "Orphan Ghost PR",
+                "state": "OPEN",
+                "isDraft": false,
+                "checks": "SUCCESS",
+                "lastCheckedAt": "2026-12-15T03:02:00Z",
+            }),
+        )?;
+        store.journal(
+            &own_tid,
+            "milestone",
+            "Completed Peer Own Work",
+            json!({"title": "Completed Peer Own Work"}),
+        )?;
+        store.journal(
+            &own_tid,
+            "milestone",
+            "Third Host Secret Milestone",
+            json!({"title": "Third Host Secret Milestone"}),
+        )?;
+
+        let tp_id = third_plan["id"].as_str().context("tp id")?.to_owned();
+        let tb_id = third_brief["id"].as_str().context("tb id")?.to_owned();
+        let gp_id = ghost_plan["id"].as_str().context("gp id")?.to_owned();
+        let gb_id = ghost_brief["id"].as_str().context("gb id")?.to_owned();
+
+        // Reassign 3rd-host artifacts/PRs/journal rows and strip `host` from `ghost_tid` in `peer_core`'s SQLite store.
+        store.conn.execute(
+            "UPDATE threads SET body=json_remove(body,'$.host') WHERE id=?1",
+            rusqlite::params![ghost_tid],
+        )?;
+        store.conn.execute(
+            "UPDATE artifacts SET thread_id=?1, body=json_set(body,'$.threadId',?1) WHERE id IN (?2, ?3)",
+            rusqlite::params![third_tid, tp_id, tb_id],
+        )?;
+        store.conn.execute(
+            "UPDATE prs SET thread_id=?1, body=json_set(body,'$.threadId',?1) WHERE id='https://github.com/riverai-org/river-pilot/pull/303'",
+            rusqlite::params![third_tid],
+        )?;
+        store.conn.execute(
+            "UPDATE journal SET thread_id=?1 WHERE text='Third Host Secret Milestone' OR json_extract(data,'$.url')='https://github.com/riverai-org/river-pilot/pull/303'",
+            rusqlite::params![third_tid],
+        )?;
+        store.conn.execute(
+            "UPDATE journal SET thread_id=?1 WHERE json_extract(data,'$.url')='https://github.com/riverai-org/river-pilot/pull/404'",
+            rusqlite::params![ghost_tid],
+        )?;
+        (
+            own_plan["id"].as_str().context("op id")?.to_owned(),
+            own_brief["id"].as_str().context("ob id")?.to_owned(),
+            tp_id,
+            tb_id,
+            gp_id,
+            gb_id,
+        )
+    };
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    let call_peer = |name: &'static str, args: serde_json::Value| {
+        let hub = hub.clone();
+        let host = peer_core.state.host.clone();
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &host,
+                "dev-1",
+                name,
+                args,
+            )
+            .await
+        }
+    };
+
+    // 1. `plans` returns ONLY `peer_core`'s own artifacts and thread summary.
+    let plans = call_peer("plans", json!({})).await?;
+    let plan_ids: Vec<&str> = plans["plans"]
+        .as_array()
+        .context("plans")?
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(
+        plan_ids.len(),
+        2,
+        "must include only own plan + own brief: {plans}"
+    );
+    assert!(plan_ids.contains(&own_plan_id.as_str()));
+    assert!(plan_ids.contains(&own_brief_id.as_str()));
+    assert!(!plans.to_string().contains(&third_tid));
+    assert!(!plans.to_string().contains(&ghost_tid));
+
+    // 2. Exact-ID `plan` succeeds for own plan and returns Null for 3rd-host and orphan plans!
+    let own_plan_res = call_peer("plan", json!({"id": own_plan_id})).await?;
+    assert_eq!(own_plan_res["title"], json!("Peer Own Plan"));
+    assert_eq!(own_plan_res["host"], json!(peer_core.state.host));
+    for forbidden_plan in [&third_plan_id, &ghost_plan_id] {
+        let res = call_peer("plan", json!({"id": forbidden_plan})).await?;
+        assert!(
+            res.is_null(),
+            "exact-ID plan for non-owned artifact {forbidden_plan} must fail closed to Null, got: {res}"
+        );
+    }
+
+    // 3. `read_brief` (list, 8-char prefix, AND exact 36-char ID) excludes/rejects 3rd-host and orphan briefs!
+    let brief_list = call_peer("read_brief", json!({})).await?;
+    let brief_ids: Vec<&str> = brief_list["briefs"]
+        .as_array()
+        .context("briefs")?
+        .iter()
+        .filter_map(|b| b["id"].as_str())
+        .collect();
+    assert_eq!(brief_ids, vec![own_brief_id.as_str()]);
+
+    let own_brief_res = call_peer("read_brief", json!({"id": own_brief_id})).await?;
+    assert_eq!(own_brief_res["title"], json!("Peer Own Brief"));
+    assert_eq!(own_brief_res["host"], json!(peer_core.state.host));
+
+    for forbidden_brief in [
+        third_brief_id.as_str(),
+        &third_brief_id[..8],
+        ghost_brief_id.as_str(),
+        &ghost_brief_id[..8],
+    ] {
+        assert!(
+            call_peer("read_brief", json!({"id": forbidden_brief}))
+                .await
+                .is_err(),
+            "read_brief must reject non-owned brief `{forbidden_brief}`"
+        );
+    }
+
+    // 4. `dashboard` excludes 3rd-host and orphan PRs AND 3rd-host history events!
+    let dash = call_peer("dashboard", json!({})).await?;
+    assert_eq!(dash["totalPRs"], json!(1), "dashboard: {dash}");
+    assert_eq!(dash["prs"][0]["number"], json!(101));
+    let dash_str = dash.to_string();
+    assert!(!dash_str.contains("pull/303"), "3rd-host PR leaked: {dash}");
+    assert!(!dash_str.contains("pull/404"), "orphan PR leaked: {dash}");
+    assert!(
+        !dash_str.contains("Third Host Secret"),
+        "3rd-host title or milestone leaked in dashboard: {dash}"
+    );
+    assert!(dash_str.contains("Completed Peer Own Work"));
+    Ok(())
+}
+
+/// Regression test for Blocker #7: `"build_plan"` phone RPC locally and over online peer proxy
+/// (with both explicit `threadId` and omitted `threadId`), enforcing stale `revision` refusal,
+/// wrong-thread refusal, 3rd-host/private-thread refusal, and recording `builtRevision`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_build_plan_enforces_revision_and_records_built_revision_locally_and_over_proxy()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let (hub_model, _) = crate::stop_all_tests::hanging_model()?;
+    let (peer_model, _) = crate::stop_all_tests::hanging_model()?;
+    let hub = crate::stop_all_tests::core_with_model(hub_root.path(), &hub_model.url)?;
+    let peer_core = crate::stop_all_tests::core_with_model(peer_root.path(), &peer_model.url)?;
+
+    let local_tid1 = crate::projector_tests::thread(&hub, "Local Plan Thread 1")?;
+    let local_tid2 = crate::projector_tests::thread(&hub, "Local Plan Thread 2")?;
+    let (local_plan1, local_plan2) = {
+        let mut store = hub.state.store.lock();
+        let p1 = store.create_plan(
+            &local_tid1,
+            json!({"name": "Local Plan One", "overview": "Overview 1", "plan": "Step 1", "todos": [{"id": "t1", "content": "Ship it"}]}),
+        )?;
+        let p2 = store.create_plan(
+            &local_tid2,
+            json!({"name": "Local Plan Two", "overview": "Overview 2", "plan": "Step 2", "todos": []}),
+        )?;
+        (p1, p2)
+    };
+    let lp1_id = local_plan1["id"].as_str().context("lp1 id")?;
+    let lp1_rev = local_plan1["revision"].as_u64().context("lp1 rev")?;
+    let lp2_id = local_plan2["id"].as_str().context("lp2 id")?;
+    let lp2_rev = local_plan2["revision"].as_u64().context("lp2 rev")?;
+
+    // 1. Stale revision is refused locally and leaves `builtRevision` unset.
+    let stale_err = crate::remote_control::answer(
+        &hub,
+        "build_plan",
+        json!({"id": lp1_id, "revision": lp1_rev + 1}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{stale_err:#}").contains("changed since"),
+        "expected revision mismatch refusal: {stale_err:#}"
+    );
+    assert!(
+        hub.state
+            .store
+            .lock()
+            .plan(lp1_id)?
+            .get("builtRevision")
+            .is_none()
+    );
+
+    // Wrong `threadId` is refused cleanly.
+    assert!(
+        crate::remote_control::answer(
+            &hub,
+            "build_plan",
+            json!({"threadId": local_tid2, "id": lp1_id, "revision": lp1_rev}),
+        )
+        .await
+        .is_err()
+    );
+
+    // 2. Valid local `build_plan` WITHOUT `threadId` resolves owner, records `builtRevision` & `buildRequest`!
+    let built1 = crate::remote_control::answer(
+        &hub,
+        "build_plan",
+        json!({"id": lp1_id, "revision": lp1_rev}),
+    )
+    .await?;
+    assert_eq!(built1["id"], json!(lp1_id));
+    assert_eq!(built1["threadId"], json!(local_tid1));
+    assert_eq!(built1["builtRevision"], json!(lp1_rev));
+    assert!(
+        built1["buildRequest"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let stored_lp1 = hub.state.store.lock().plan(lp1_id)?;
+    assert_eq!(stored_lp1["builtRevision"], json!(lp1_rev));
+    assert_eq!(stored_lp1["revision"], json!(lp1_rev));
+
+    // Valid local `build_plan` WITH explicit `threadId` also succeeds.
+    let built2 = crate::remote_control::answer(
+        &hub,
+        "build_plan",
+        json!({"threadId": local_tid2, "id": lp2_id, "revision": lp2_rev}),
+    )
+    .await?;
+    assert_eq!(built2["builtRevision"], json!(lp2_rev));
+    assert_eq!(
+        hub.state.store.lock().plan(lp2_id)?["builtRevision"],
+        json!(lp2_rev)
+    );
+
+    // 3. Proxied peer `build_plan` (omitted `threadId`, explicit `threadId`, stale revision, and private thread refusal).
+    let peer_tid1 = crate::projector_tests::thread(&peer_core, "Peer Plan Thread 1")?;
+    let peer_tid2 = crate::projector_tests::thread(&peer_core, "Peer Plan Thread 2")?;
+    let peer_priv_tid = crate::projector_tests::thread(&peer_core, "Peer Private Plan Thread")?;
+    let (pp1_id, pp1_rev, pp2_id, pp2_rev, ppriv_id, ppriv_rev) = {
+        let mut store = peer_core.state.store.lock();
+        let p1 = store.create_plan(
+            &peer_tid1,
+            json!({"name": "Peer Plan 1", "overview": "VM 1", "plan": "Build VM 1", "todos": []}),
+        )?;
+        let p2 = store.create_plan(
+            &peer_tid2,
+            json!({"name": "Peer Plan 2", "overview": "VM 2", "plan": "Build VM 2", "todos": []}),
+        )?;
+        let pp = store.create_plan(
+            &peer_priv_tid,
+            json!({"name": "Private Plan", "overview": "Secret", "plan": "Hidden", "todos": []}),
+        )?;
+        let mut priv_row = store.thread(&peer_priv_tid)?;
+        priv_row.flags.insert("isolated".into());
+        store.save_thread(&priv_row)?;
+        (
+            p1["id"].as_str().unwrap().to_owned(),
+            p1["revision"].as_u64().unwrap(),
+            p2["id"].as_str().unwrap().to_owned(),
+            p2["revision"].as_u64().unwrap(),
+            pp["id"].as_str().unwrap().to_owned(),
+            pp["revision"].as_u64().unwrap(),
+        )
+    };
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    let call_peer = |args: serde_json::Value| {
+        let hub = hub.clone();
+        let host = peer_core.state.host.clone();
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &host,
+                "dev-1",
+                "build_plan",
+                args,
+            )
+            .await
+        }
+    };
+
+    // Stale revision on peer refused!
+    let peer_stale = call_peer(json!({"id": pp1_id, "revision": pp1_rev + 5}))
+        .await
+        .unwrap_err();
+    assert!(format!("{peer_stale:#}").contains("changed since"));
+    assert!(
+        peer_core
+            .state
+            .store
+            .lock()
+            .plan(&pp1_id)?
+            .get("builtRevision")
+            .is_none()
+    );
+
+    // Private/isolated plan on peer refused (both with and without `threadId`)!
+    assert!(
+        call_peer(json!({"id": ppriv_id, "revision": ppriv_rev}))
+            .await
+            .is_err()
+    );
+    assert!(
+        call_peer(json!({"threadId": peer_priv_tid, "id": ppriv_id, "revision": ppriv_rev}))
+            .await
+            .is_err()
+    );
+
+    // Valid proxied `build_plan` without `threadId` AND with `threadId`!
+    let peer_built1 = call_peer(json!({"id": pp1_id, "revision": pp1_rev})).await?;
+    assert_eq!(peer_built1["threadId"], json!(peer_tid1));
+    assert_eq!(peer_built1["builtRevision"], json!(pp1_rev));
+    assert_eq!(
+        peer_core.state.store.lock().plan(&pp1_id)?["builtRevision"],
+        json!(pp1_rev)
+    );
+
+    let peer_built2 =
+        call_peer(json!({"threadId": peer_tid2, "id": pp2_id, "revision": pp2_rev})).await?;
+    assert_eq!(peer_built2["builtRevision"], json!(pp2_rev));
+    assert_eq!(
+        peer_core.state.store.lock().plan(&pp2_id)?["builtRevision"],
+        json!(pp2_rev)
+    );
+
+    hub.state.agent.shutdown();
+    peer_core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Regression test for Blocker #8: `"merge_pr"` phone RPC locally and over online peer proxy,
+/// covering `"merged"`, `"armed"`, and `"queued"` outcomes, method selection (`squash` / `rebase`
+/// / `merge`), implicit `threadId` resolution from `url`, and clean refusal propagation (draft PR,
+/// invalid method, foreign/3rd-host thread, isolated thread).
+#[tokio::test]
+async fn phone_merge_pr_executes_locally_and_over_proxy_with_real_outcomes_and_refusals()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    #[derive(Clone)]
+    struct FakePr {
+        number: u64,
+        url: String,
+        state: String,
+        is_draft: bool,
+        merge_state: String,
+        auto_merge: bool,
+        queued: bool,
+    }
+
+    fn install_fake_gh(
+        cwd: &str,
+        prs: Arc<parking_lot::Mutex<std::collections::HashMap<u64, FakePr>>>,
+        merge_calls: Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
+    ) {
+        crate::workflow::set_test_gh_for_cwd(
+            cwd,
+            Some(Arc::new(move |args: &[&str]| {
+                if args.first() == Some(&"api") && args.get(1) == Some(&"graphql") {
+                    let num = args
+                        .iter()
+                        .find_map(|a| a.strip_prefix("number="))
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .context("missing number= in graphql query")?;
+                    let map = prs.lock();
+                    let pr = map
+                        .get(&num)
+                        .with_context(|| format!("unknown fake PR #{num}"))?;
+                    let auto_merge = if pr.auto_merge {
+                        json!({"mergeMethod": "SQUASH", "enabledAt": "2026-12-15T00:00:00Z"})
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    let mq_entry = if pr.queued {
+                        json!({"state": "QUEUED", "position": 1})
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    return Ok(json!({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "id": format!("PR_{num}"),
+                                    "url": pr.url,
+                                    "number": pr.number,
+                                    "state": pr.state,
+                                    "isDraft": pr.is_draft,
+                                    "title": format!("Feature PR #{num}"),
+                                    "body": "Ship feature",
+                                    "baseRefName": "main",
+                                    "headRefName": format!("feat/{num}"),
+                                    "headRefOid": "abcdef1234567890abcdef1234567890abcdef12",
+                                    "mergeable": "MERGEABLE",
+                                    "mergeStateStatus": pr.merge_state,
+                                    "reviewDecision": "APPROVED",
+                                    "autoMergeRequest": auto_merge,
+                                    "mergeQueueEntry": mq_entry,
+                                    "isMergeQueueEnabled": pr.queued,
+                                }
+                            }
+                        }
+                    })
+                    .to_string());
+                }
+                if args.first() == Some(&"api") {
+                    let endpoint = args.get(1).copied().unwrap_or_default();
+                    if endpoint.contains("/rules/branches/") {
+                        return Ok("[]".to_owned());
+                    }
+                    return Ok("{}".to_owned());
+                }
+                if args.first() == Some(&"pr") && args.get(1) == Some(&"merge") {
+                    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+                    merge_calls.lock().push(owned_args);
+                    let url = args.get(2).copied().unwrap_or_default();
+                    let num: u64 = url
+                        .rsplit('/')
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .context("parsing PR number from merge URL")?;
+                    let mut map = prs.lock();
+                    let pr = map.get_mut(&num).context("PR in map")?;
+                    if args.contains(&"--auto") {
+                        pr.auto_merge = true;
+                    } else if num == 103 {
+                        if args.contains(&"--delete-branch") {
+                            anyhow::bail!(
+                                "Pull request cannot delete branch when merge queue is enabled"
+                            );
+                        }
+                        pr.queued = true;
+                    } else {
+                        pr.state = "MERGED".to_owned();
+                    }
+                    return Ok(String::new());
+                }
+                anyhow::bail!("unexpected fake gh call: {args:?}")
+            })),
+        );
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let third_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+    let third_core = crate::projector_tests::core(third_root.path())?;
+
+    let hub_cwd = hub.state.root.to_string_lossy().into_owned();
+    let peer_cwd = peer_core.state.root.to_string_lossy().into_owned();
+    let hub_prs = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+        (
+            101,
+            FakePr {
+                number: 101,
+                url: "https://github.com/riverai-org/river-pilot/pull/101".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                merge_state: "CLEAN".into(),
+                auto_merge: false,
+                queued: false,
+            },
+        ),
+        (
+            102,
+            FakePr {
+                number: 102,
+                url: "https://github.com/riverai-org/river-pilot/pull/102".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                merge_state: "BLOCKED".into(),
+                auto_merge: false,
+                queued: false,
+            },
+        ),
+        (
+            104,
+            FakePr {
+                number: 104,
+                url: "https://github.com/riverai-org/river-pilot/pull/104".into(),
+                state: "OPEN".into(),
+                is_draft: true,
+                merge_state: "DRAFT".into(),
+                auto_merge: false,
+                queued: false,
+            },
+        ),
+    ])));
+    let peer_prs = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+        (
+            103,
+            FakePr {
+                number: 103,
+                url: "https://github.com/riverai-org/river-pilot/pull/103".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                merge_state: "CLEAN".into(),
+                auto_merge: false,
+                queued: false,
+            },
+        ),
+        (
+            201,
+            FakePr {
+                number: 201,
+                url: "https://github.com/riverai-org/river-pilot/pull/201".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                merge_state: "CLEAN".into(),
+                auto_merge: false,
+                queued: false,
+            },
+        ),
+        (
+            301,
+            FakePr {
+                number: 301,
+                url: "https://github.com/riverai-org/river-pilot/pull/301".into(),
+                state: "OPEN".into(),
+                is_draft: false,
+                merge_state: "CLEAN".into(),
+                auto_merge: false,
+                queued: false,
+            },
+        ),
+    ])));
+    let hub_merge_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let peer_merge_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    install_fake_gh(&hub_cwd, hub_prs, hub_merge_calls.clone());
+    install_fake_gh(&peer_cwd, peer_prs, peer_merge_calls.clone());
+
+    let local_tid = crate::projector_tests::thread(&hub, "Local PR Owner")?;
+    {
+        let mut store = hub.state.store.lock();
+        store.save_pr(
+            &local_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/101",
+                "url": "https://github.com/riverai-org/river-pilot/pull/101",
+                "number": 101,
+                "title": "Feature PR #101",
+                "state": "OPEN",
+                "isDraft": false,
+            }),
+        )?;
+    }
+
+    // 1. Local `merge_pr` WITHOUT `threadId` resolves owning thread from `prs` and merges with `rebase`!
+    let merged_local = crate::remote_control::answer(
+        &hub,
+        "merge_pr",
+        json!({
+            "url": "https://github.com/riverai-org/river-pilot/pull/101",
+            "method": "rebase",
+        }),
+    )
+    .await?;
+    assert_eq!(merged_local["outcome"], json!("merged"));
+    assert!(
+        hub_merge_calls
+            .lock()
+            .iter()
+            .any(|args| args.iter().any(|a| a == "--rebase")),
+        "expected --rebase in gh pr merge args: {:?}",
+        hub_merge_calls.lock()
+    );
+
+    // 2. Local `merge_pr` on BLOCKED PR arms auto-merge (`outcome: "armed"`).
+    let armed_local = crate::remote_control::answer(
+        &hub,
+        "merge_pr",
+        json!({
+            "threadId": local_tid,
+            "url": "https://github.com/riverai-org/river-pilot/pull/102",
+        }),
+    )
+    .await?;
+    assert_eq!(armed_local["outcome"], json!("armed"));
+
+    // 3. Refusals propagate cleanly: draft PR and invalid merge method.
+    let draft_err = crate::remote_control::answer(
+        &hub,
+        "merge_pr",
+        json!({
+            "threadId": local_tid,
+            "url": "https://github.com/riverai-org/river-pilot/pull/104",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{draft_err:#}").contains("draft"),
+        "expected draft refusal: {draft_err:#}"
+    );
+    assert!(
+        crate::remote_control::answer(
+            &hub,
+            "merge_pr",
+            json!({
+                "threadId": local_tid,
+                "url": "https://github.com/riverai-org/river-pilot/pull/102",
+                "method": "fast-forward",
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. Proxied peer `merge_pr`: merge queue (`"queued"`), omitted `threadId` (`"merged"`),
+    //    and strict refusal on 3rd-host and private/isolated threads!
+    let peer_tid = crate::projector_tests::thread(&peer_core, "Peer PR Owner")?;
+    let peer_priv_tid = crate::projector_tests::thread(&peer_core, "Peer Private PR")?;
+    let third_tid = crate::projector_tests::thread(&third_core, "Third Host PR")?;
+    let mut third_row = third_core.state.store.lock().thread(&third_tid)?;
+    third_row.host = "third-host-m".into();
+    crate::replica::apply_snapshot(
+        &peer_core,
+        "third-host-m",
+        &json!({
+            "threads": [third_row],
+            "needsHuman": [],
+            "repoUrls": {},
+            "warps": [],
+            "dissolvedWarps": [],
+        }),
+    )?;
+    {
+        let mut store = peer_core.state.store.lock();
+        store.save_pr(
+            &peer_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/201",
+                "url": "https://github.com/riverai-org/river-pilot/pull/201",
+                "number": 201,
+                "title": "Feature PR #201",
+                "state": "OPEN",
+                "isDraft": false,
+            }),
+        )?;
+        store.save_pr(
+            &peer_priv_tid,
+            json!({
+                "id": "https://github.com/riverai-org/river-pilot/pull/301",
+                "url": "https://github.com/riverai-org/river-pilot/pull/301",
+                "number": 301,
+                "title": "Secret PR #301",
+                "state": "OPEN",
+                "isDraft": false,
+            }),
+        )?;
+        let mut priv_row = store.thread(&peer_priv_tid)?;
+        priv_row.flags.insert("isolated".into());
+        store.save_thread(&priv_row)?;
+    }
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    let call_peer_merge = |args: serde_json::Value| {
+        let hub = hub.clone();
+        let host = peer_core.state.host.clone();
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &host,
+                "dev-1",
+                "merge_pr",
+                args,
+            )
+            .await
+        }
+    };
+
+    // Merge queue PR on peer -> `"queued"`!
+    let queued_peer = call_peer_merge(json!({
+        "threadId": peer_tid,
+        "url": "https://github.com/riverai-org/river-pilot/pull/103",
+        "method": "squash",
+    }))
+    .await?;
+    assert_eq!(queued_peer["outcome"], json!("queued"));
+
+    // Omitted `threadId` on peer resolves `peer_tid` from PR #201 and merges!
+    let merged_peer = call_peer_merge(json!({
+        "url": "https://github.com/riverai-org/river-pilot/pull/201",
+        "method": "merge",
+    }))
+    .await?;
+    assert_eq!(merged_peer["outcome"], json!("merged"));
+
+    // 3rd-host thread replicated on peer (unknown to hub) is strictly refused before running `gh`!
+    let calls_before = peer_merge_calls.lock().len();
+    assert!(
+        call_peer_merge(json!({
+            "threadId": third_tid,
+            "url": "https://github.com/riverai-org/river-pilot/pull/301",
+        }))
+        .await
+        .is_err()
+    );
+    // Private/isolated thread PR on peer is also refused!
+    assert!(
+        call_peer_merge(json!({
+            "threadId": peer_priv_tid,
+            "url": "https://github.com/riverai-org/river-pilot/pull/301",
+        }))
+        .await
+        .is_err()
+    );
+    assert!(
+        call_peer_merge(json!({
+            "url": "https://github.com/riverai-org/river-pilot/pull/301",
+        }))
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        peer_merge_calls.lock().len(),
+        calls_before,
+        "rejected 3rd-host and private PR merges must never execute `gh pr merge`"
+    );
+
+    crate::workflow::set_test_gh_for_cwd(&hub_cwd, None);
+    crate::workflow::set_test_gh_for_cwd(&peer_cwd, None);
+    Ok(())
+}
+
+/// Regression test for Should #13: when proxied `"items"` hits `ItemsSince`'s 256 KiB byte cap
+/// on a >256 KiB tool output item before reaching `through`, `format_items_headers_from_slice`
+/// strips the tool output down to `outputBytes` (well under header `limitBytes`) and `"next"`
+/// must still advance to `last_seq + 1` so subsequent items are never truncated.
+#[tokio::test]
+async fn proxied_items_pagination_continues_past_oversized_tool_output_without_truncating()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+
+    let tid = crate::projector_tests::thread(&peer_core, "Big Tool Output Thread")?;
+    let huge_output = "x".repeat(300 * 1024);
+    {
+        let mut store = peer_core.state.store.lock();
+        store.event(&json!({
+            "kind": "item",
+            "threadId": tid,
+            "item": {
+                "id": "u-1",
+                "threadId": tid,
+                "kind": "user",
+                "state": "complete",
+                "text": "Run big command"
+            }
+        }))?;
+        store.event(&json!({
+            "kind": "item",
+            "threadId": tid,
+            "item": {
+                "id": "big-tool-2",
+                "threadId": tid,
+                "kind": "tool",
+                "state": "complete",
+                "text": format!("bash\n{huge_output}"),
+                "tool": {
+                    "name": "bash",
+                    "input": {"command": "cat big.log"},
+                    "output": huge_output,
+                }
+            }
+        }))?;
+        store.event(&json!({
+            "kind": "item",
+            "threadId": tid,
+            "item": {
+                "id": "a-3",
+                "threadId": tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Final answer after 300 KiB tool output"
+            }
+        }))?;
+    }
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "dev-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    // Paginate from seq 1 through seq 3 across the >256 KiB `ItemsSince` boundary.
+    let mut cursor = 1i64;
+    let mut collected = Vec::new();
+    let mut page_count = 0usize;
+    loop {
+        page_count += 1;
+        anyhow::ensure!(page_count <= 10, "pagination did not terminate");
+        let page = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "items",
+            json!({"threadId": tid, "from": cursor, "through": 3}),
+        )
+        .await?;
+        let items = page["items"].as_array().context("items array")?;
+        collected.extend(items.iter().cloned());
+        match page["next"].as_i64() {
+            Some(next) => {
+                assert!(
+                    next > cursor,
+                    "cursor must strictly advance: {next} <= {cursor}"
+                );
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+    assert!(
+        page_count >= 2,
+        "300 KiB tool item must split ItemsSince across >=2 pages, got {page_count}"
+    );
+    let ids: Vec<&str> = collected
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["u-1", "big-tool-2", "a-3"],
+        "every item through seq 3 must arrive without truncation or duplication"
+    );
+    assert_eq!(collected[1]["tool"]["outputBytes"], json!(300 * 1024));
+    assert!(collected[1]["tool"].get("output").is_none());
+    assert_eq!(
+        collected[2]["text"],
+        json!("Final answer after 300 KiB tool output")
+    );
+
+    // Asking only `through: 2` (ending right at the 300 KiB item) terminates cleanly with `next: null` once seq 2 is delivered.
+    let mut cursor_bounded = 1i64;
+    let mut bounded_ids = Vec::new();
+    loop {
+        let page = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "items",
+            json!({"threadId": tid, "from": cursor_bounded, "through": 2}),
+        )
+        .await?;
+        for entry in page["items"].as_array().context("items")? {
+            if let Some(id) = entry["id"].as_str() {
+                bounded_ids.push(id.to_owned());
+            }
+        }
+        match page["next"].as_i64() {
+            Some(next) => cursor_bounded = next,
+            None => break,
+        }
+    }
+    assert_eq!(bounded_ids, vec!["u-1", "big-tool-2"]);
+    Ok(())
+}
+
+/// Regression test for Should #12 & Should #7: a linked peer **without**
+/// `CREATE_FIRST_MESSAGE_ADVANCE` queues prompt-only initial messages with the exact final prompt
+/// in the creation lock hold and advances via `Delivery::Queue` (`Action::EditQueued { editing: false }`),
+/// starting turns normally when unstopped while strictly honoring intervening `Stop` and `Stop All`
+/// (both before `EditQueued` arrives and after `EditQueued` samples `epochs`, including retries),
+/// and refusing attachment-carrying new threads cleanly before creating any placeholder thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_peer_without_create_first_message_advance_honors_stop_and_stop_all() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+    use tokio::time::timeout;
+
+    let legacy_caps = || -> Vec<String> {
+        crate::peers::dial_capabilities()
+            .into_iter()
+            .filter(|cap| cap != crate::link::CREATE_FIRST_MESSAGE_ADVANCE)
+            .collect()
+    };
+
+    // 1. Normal (unstopped) prompt-only creation on a peer without `CREATE_FIRST_MESSAGE_ADVANCE`
+    //    starts the turn with the exact final prompt and empty attachments.
+    {
+        let unstopped_hub_root = tempfile::tempdir()?;
+        let unstopped_peer_root = tempfile::tempdir()?;
+        let peer_ws = tempfile::tempdir()?;
+        let hub = crate::projector_tests::core(unstopped_hub_root.path())?;
+        let (model, requests) = crate::stop_all_tests::hanging_model()?;
+        let peer_core =
+            crate::stop_all_tests::core_with_model(unstopped_peer_root.path(), &model.url)?;
+
+        hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            "legacy-vm".into(),
+            Arc::new(TestPeerSession {
+                peer_core: peer_core.clone(),
+                caller_host: hub.state.host.clone(),
+                shared: false,
+                state_shared: false,
+                capabilities: legacy_caps(),
+                connected: Arc::new(AtomicBool::new(true)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }),
+        )))?;
+
+        let tid_with_prompt = Uuid::new_v4().to_string();
+        let req_with_prompt = Uuid::new_v4().to_string();
+        let reply = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "create_thread_with_options",
+            json!({
+                "id": tid_with_prompt,
+                "request": req_with_prompt,
+                "cwd": peer_ws.path(),
+                "model": "test/gpt-5.5",
+                "effort": "high",
+                "prompt": "Start turn on legacy peer",
+            }),
+        )
+        .await?;
+        assert_eq!(reply["id"], json!(tid_with_prompt));
+        assert_eq!(reply["model"], json!("test/gpt-5.5"));
+        assert!(reply.get("scratchpad").is_none());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let delivered = peer_core
+                .state
+                .store
+                .lock()
+                .item(&tid_with_prompt, &req_with_prompt)?
+                .is_some();
+            if delivered && requests.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "legacy peer normal creation did not deliver initial message and start turn"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let store = peer_core.state.store.lock();
+            let item = store
+                .item(&tid_with_prompt, &req_with_prompt)?
+                .context("delivered legacy item")?;
+            assert_eq!(item["text"], json!("Start turn on legacy peer"));
+            assert!(
+                item.get("attachments")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            );
+        }
+        peer_core.state.agent.shutdown();
+    }
+
+    // 2. Deterministic intervening `Stop` and `Stop All` on a peer WITHOUT
+    //    `CREATE_FIRST_MESSAGE_ADVANCE` across BOTH pause windows:
+    //    - `"phone_created"` (after `"create"` returns, BEFORE `EditQueued` arrives at peer)
+    //    - `"sampled"` (inside `EditQueued`, AFTER `epochs` was sampled on peer)
+    for pause_stage in ["phone_created", "sampled"] {
+        for use_stop_all in [false, true] {
+            let stopped_hub_root = tempfile::tempdir()?;
+            let stopped_peer_root = tempfile::tempdir()?;
+            let peer_ws = tempfile::tempdir()?;
+            let hub = crate::projector_tests::core(stopped_hub_root.path())?;
+            let (model, requests) = crate::stop_all_tests::hanging_model()?;
+            let peer_core =
+                crate::stop_all_tests::core_with_model(stopped_peer_root.path(), &model.url)?;
+
+            hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+                peer_core.state.host.clone(),
+                "legacy-vm".into(),
+                Arc::new(TestPeerSession {
+                    peer_core: peer_core.clone(),
+                    caller_host: hub.state.host.clone(),
+                    shared: false,
+                    state_shared: false,
+                    capabilities: legacy_caps(),
+                    connected: Arc::new(AtomicBool::new(true)),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                }),
+            )))?;
+
+            let tid = Uuid::new_v4().to_string();
+            let req = Uuid::new_v4().to_string();
+            let (reached, release) = crate::action::action_pause::install(&tid, pause_stage);
+            let args = json!({
+                "id": tid,
+                "request": req,
+                "cwd": peer_ws.path(),
+                "model": "test/gpt-5.5",
+                "prompt": "Must remain paused on legacy peer",
+            });
+            let creating = {
+                let hub = hub.clone();
+                let peer_host = peer_core.state.host.clone();
+                let args = args.clone();
+                tokio::spawn(async move {
+                    crate::remote_control::answer_for_host(
+                        &hub,
+                        &hub.state.host,
+                        &peer_host,
+                        "dev-1",
+                        "create_thread_with_options",
+                        args,
+                    )
+                    .await
+                })
+            };
+            timeout(Duration::from_secs(10), reached)
+                .await
+                .with_context(|| {
+                    format!("legacy peer pause at {pause_stage} (stop_all={use_stop_all})")
+                })??;
+            if use_stop_all {
+                crate::action::dispatch(
+                    &peer_core,
+                    Actor::User,
+                    Action::StopAll {
+                        include_acting: true,
+                    },
+                )
+                .await?;
+            } else {
+                crate::action::dispatch(&peer_core, Actor::User, Action::Stop { id: tid.clone() })
+                    .await?;
+            }
+            release.send(()).expect("release pause");
+            let reply = timeout(Duration::from_secs(10), creating)
+                .await
+                .context("legacy peer create_thread_with_options completion")???;
+            assert_eq!(reply["id"], json!(tid));
+            assert_eq!(reply["sidebarPending"], json!(true));
+
+            // Identical retry while stopped on legacy peer must ALSO leave queue paused!
+            let retry_reply = crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &peer_core.state.host,
+                "dev-1",
+                "create_thread_with_options",
+                args,
+            )
+            .await?;
+            assert_eq!(retry_reply["id"], json!(tid));
+
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                0,
+                "legacy peer intervening stop (stage={pause_stage}, stop_all={use_stop_all}) must never start a turn"
+            );
+            let store = peer_core.state.store.lock();
+            let row = store.thread(&tid)?;
+            assert!(
+                !row.status.busy(),
+                "unexpected busy status on legacy peer: {:?}",
+                row.status
+            );
+            assert!(row.queue_paused, "legacy peer queue must remain paused");
+            if use_stop_all {
+                assert!(
+                    row.stopped_by_all,
+                    "Stop All mark must stand on legacy peer"
+                );
+            } else {
+                assert!(row.stopped_by_user, "Stop mark must stand on legacy peer");
+            }
+            let queued = store.queued(Some(&tid))?;
+            assert_eq!(queued.len(), 1, "initial message must stay queued");
+            assert_eq!(queued[0].prompt, "Must remain paused on legacy peer");
+            assert!(queued[0].attachments.is_empty());
+            drop(store);
+            peer_core.state.agent.shutdown();
+        }
+    }
+    Ok(())
+}
+
+/// Regression test for Should #13: after the initial message has been delivered into
+/// `store.item(id, request)` (and removed from `queued_messages`), `first_message_sent_with`
+/// and `create_thread_with_options` retries validate full attachment identity (`path` normalized
+/// via `current_attachment_path`, `name`, and `media_type`) AND exact prompt text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivered_first_message_retry_validates_attachment_identity_and_prompt() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let core = crate::stop_all_tests::core_with_model(root.path(), &model.url)?;
+    let ws_dir = tempfile::tempdir()?;
+    let att_dir = root.path().join("attachments");
+    fs_err::create_dir_all(&att_dir)?;
+    let att_a_path = att_dir.join("a.txt");
+    let att_b_path = att_dir.join("b.txt");
+    fs_err::write(&att_a_path, "attachment A")?;
+    fs_err::write(&att_b_path, "attachment B")?;
+
+    let att_a = crate::model::Attachment {
+        path: att_a_path.to_string_lossy().into_owned(),
+        name: "a.txt".into(),
+        media_type: "text/plain".into(),
+    };
+    let att_b = crate::model::Attachment {
+        path: att_b_path.to_string_lossy().into_owned(),
+        name: "b.txt".into(),
+        media_type: "text/plain".into(),
+    };
+
+    // Deliver a real thread's initial message with prompt + `att_a` into `items`.
+    // Supply an explicit `title` (`untitled: false`) so background auto-title generation
+    // never fires a second `/v1/responses` call against `hanging_model`.
+    let tid = Uuid::new_v4().to_string();
+    let req = Uuid::new_v4().to_string();
+    crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": tid,
+            "request": req,
+            "title": "Spec check",
+            "cwd": ws_dir.path(),
+            "prompt": "Inspect spec",
+            "attachments": [&att_a],
+        }),
+    )
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let store = core.state.store.lock();
+        if store.item(&tid, &req)?.is_some()
+            && store.queued_message(&tid, &req).is_err()
+            && requests.load(Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        drop(store);
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "initial message was not delivered from queued_messages into items"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let turns_after_first = requests.load(Ordering::SeqCst);
+    assert_eq!(turns_after_first, 1);
+
+    // (i) Identical prompt + attachment succeeds idempotently without starting another turn.
+    {
+        let store = core.state.store.lock();
+        assert!(crate::remote_control::first_message_sent_with(
+            &store,
+            &tid,
+            &req,
+            "  Inspect spec  ",
+            std::slice::from_ref(&att_a),
+        )?);
+    }
+    let idem_reply = crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": tid,
+            "request": req,
+            "title": "Spec check",
+            "cwd": ws_dir.path(),
+            "prompt": "Inspect spec",
+            "attachments": [&att_a],
+        }),
+    )
+    .await?;
+    assert_eq!(idem_reply["id"], json!(tid));
+    assert_eq!(requests.load(Ordering::SeqCst), turns_after_first);
+
+    // (ii) Replaced attachment `A -> B` (same count = 1, different path/name) is rejected!
+    let err_replaced = crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": tid,
+            "request": req,
+            "cwd": ws_dir.path(),
+            "prompt": "Inspect spec",
+            "attachments": [&att_b],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_replaced:#}").contains("different first message"),
+        "expected conflict error for replaced attachment, got: {err_replaced:#}"
+    );
+    {
+        let store = core.state.store.lock();
+        let same_name_diff_path = crate::model::Attachment {
+            path: att_b_path.to_string_lossy().into_owned(),
+            name: "a.txt".into(),
+            media_type: "text/plain".into(),
+        };
+        assert!(
+            crate::remote_control::first_message_sent_with(
+                &store,
+                &tid,
+                &req,
+                "Inspect spec",
+                &[same_name_diff_path],
+            )
+            .is_err(),
+            "replacing attachment path while keeping name/media_type must be rejected"
+        );
+    }
+
+    // (iii) Removed attachment (`[]` against delivered `[att_a]`) is rejected!
+    let err_removed = crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": tid,
+            "request": req,
+            "cwd": ws_dir.path(),
+            "prompt": "Inspect spec",
+            "attachments": [],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_removed:#}").contains("different first message"),
+        "expected conflict error for removed attachment, got: {err_removed:#}"
+    );
+
+    // (iv) Changed attachment `media_type` or `name` is rejected!
+    for mutated in [
+        crate::model::Attachment {
+            media_type: "application/pdf".into(),
+            ..att_a.clone()
+        },
+        crate::model::Attachment {
+            name: "renamed.txt".into(),
+            ..att_a.clone()
+        },
+    ] {
+        let err_mut = crate::remote_control::answer(
+            &core,
+            "create_thread_with_options",
+            json!({
+                "id": tid,
+                "request": req,
+                "cwd": ws_dir.path(),
+                "prompt": "Inspect spec",
+                "attachments": [mutated],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err_mut:#}").contains("different first message"),
+            "expected conflict error for mutated attachment metadata, got: {err_mut:#}"
+        );
+    }
+
+    // (v-a) Attachment-only retry (`prompt: ""` + `[att_a]`) against delivered non-empty prompt is rejected!
+    let err_empty_prompt_retry = crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": tid,
+            "request": req,
+            "cwd": ws_dir.path(),
+            "prompt": "",
+            "attachments": [&att_a],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_empty_prompt_retry:#}").contains("different first message"),
+        "expected conflict error when retrying empty prompt against delivered prompt, got: {err_empty_prompt_retry:#}"
+    );
+
+    // (v-b) Deliver an attachment-only initial message (`prompt: ""` + `[att_a]`):
+    //       identical attachment-only retry succeeds idempotently, while changed prompt or
+    //       changed/removed attachment is rejected!
+    let att_only_tid = Uuid::new_v4().to_string();
+    let att_only_req = Uuid::new_v4().to_string();
+    crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": att_only_tid,
+            "request": att_only_req,
+            "cwd": ws_dir.path(),
+            "prompt": "",
+            "attachments": [&att_a],
+        }),
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let store = core.state.store.lock();
+        if store.item(&att_only_tid, &att_only_req)?.is_some()
+            && store.queued_message(&att_only_tid, &att_only_req).is_err()
+        {
+            break;
+        }
+        drop(store);
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "attachment-only message was not delivered into items"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Identical attachment-only retry succeeds idempotently.
+    let att_only_idem = crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": att_only_tid,
+            "request": att_only_req,
+            "cwd": ws_dir.path(),
+            "prompt": "",
+            "attachments": [&att_a],
+        }),
+    )
+    .await?;
+    assert_eq!(att_only_idem["id"], json!(att_only_tid));
+
+    // Non-empty prompt retry against delivered attachment-only item is rejected!
+    assert!(
+        crate::remote_control::answer(
+            &core,
+            "create_thread_with_options",
+            json!({
+                "id": att_only_tid,
+                "request": att_only_req,
+                "cwd": ws_dir.path(),
+                "prompt": "Added text on retry",
+                "attachments": [&att_a],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    // Replaced attachment on attachment-only item is rejected!
+    assert!(
+        crate::remote_control::answer(
+            &core,
+            "create_thread_with_options",
+            json!({
+                "id": att_only_tid,
+                "request": att_only_req,
+                "cwd": ws_dir.path(),
+                "prompt": "",
+                "attachments": [&att_b],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // (i-b) Legacy attachment path remapping (`current_attachment_path`) succeeds idempotently
+    //       while a different legacy file `b.txt` is rejected!
+    let legacy_old_root = tempfile::tempdir()?;
+    crate::snapshot::remember_legacy_attachments(legacy_old_root.path(), root.path());
+    let old_att_a = crate::model::Attachment {
+        path: legacy_old_root
+            .path()
+            .join("attachments/a.txt")
+            .to_string_lossy()
+            .into_owned(),
+        name: "a.txt".into(),
+        media_type: "text/plain".into(),
+    };
+    let old_att_b = crate::model::Attachment {
+        path: legacy_old_root
+            .path()
+            .join("attachments/b.txt")
+            .to_string_lossy()
+            .into_owned(),
+        name: "b.txt".into(),
+        media_type: "text/plain".into(),
+    };
+    {
+        let store = core.state.store.lock();
+        assert!(crate::remote_control::first_message_sent_with(
+            &store,
+            &tid,
+            &req,
+            "Inspect spec",
+            &[old_att_a],
+        )?);
+        assert!(
+            crate::remote_control::first_message_sent_with(
+                &store,
+                &tid,
+                &req,
+                "Inspect spec",
+                &[old_att_b],
+            )
+            .is_err()
+        );
+    }
+
+    // (iii-b) Adding an attachment on retry when the delivered item had `[]` is also rejected!
+    let text_only_tid = Uuid::new_v4().to_string();
+    let text_only_req = Uuid::new_v4().to_string();
+    crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": text_only_tid,
+            "request": text_only_req,
+            "cwd": ws_dir.path(),
+            "prompt": "Text only message",
+            "attachments": [],
+        }),
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let store = core.state.store.lock();
+        if store.item(&text_only_tid, &text_only_req)?.is_some()
+            && store
+                .queued_message(&text_only_tid, &text_only_req)
+                .is_err()
+        {
+            break;
+        }
+        drop(store);
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "text-only message was not delivered into items"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        crate::remote_control::answer(
+            &core,
+            "create_thread_with_options",
+            json!({
+                "id": text_only_tid,
+                "request": text_only_req,
+                "cwd": ws_dir.path(),
+                "prompt": "Text only message",
+                "attachments": [&att_a],
+            }),
+        )
+        .await
+        .is_err(),
+        "adding an attachment onto a delivered text-only item must be rejected"
+    );
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Regression test for Should #7: on a linked peer lacking `CREATE_FIRST_MESSAGE_ADVANCE`,
+/// (a) nonempty `attachments` fails closed cleanly without creating a thread or writing any
+/// runnable placeholder prompt, and (b) prompt-only retries with a changed prompt are rejected
+/// both while queued and after delivery into `items`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_peer_without_create_first_message_advance_refuses_attachments_and_changed_prompt_retry()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+    use tokio::time::timeout;
+
+    let legacy_caps: Vec<String> = crate::peers::dial_capabilities()
+        .into_iter()
+        .filter(|cap| cap != crate::link::CREATE_FIRST_MESSAGE_ADVANCE)
+        .collect();
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let peer_ws = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let peer_core = crate::stop_all_tests::core_with_model(peer_root.path(), &model.url)?;
+    let att_dir = peer_root.path().join("attachments");
+    fs_err::create_dir_all(&att_dir)?;
+    let att_file = att_dir.join("spec.txt");
+    fs_err::write(&att_file, "attachment bytes")?;
+    let peer_calls = Arc::new(AtomicUsize::new(0));
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "legacy-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: legacy_caps,
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: peer_calls.clone(),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+
+    // (a) Nonempty `attachments` (both prompt+attachment and attachment-only) fail closed
+    //     without sending any RPC or creating a runnable placeholder thread on the peer.
+    for candidate_prompt in ["Inspect spec attachment", ""] {
+        let tid_att = Uuid::new_v4().to_string();
+        let req_att = Uuid::new_v4().to_string();
+        let err = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "create_thread_with_options",
+            json!({
+                "id": tid_att,
+                "request": req_att,
+                "cwd": peer_ws.path(),
+                "prompt": candidate_prompt,
+                "attachments": [{
+                    "name": "spec.txt",
+                    "mediaType": "text/plain",
+                    "path": att_file,
+                }],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "Linked host legacy-vm must be updated before starting a new thread with attachments from a phone"
+        );
+        let store = peer_core.state.store.lock();
+        assert!(
+            store.find_thread(&tid_att)?.is_none(),
+            "legacy peer must not create a placeholder thread when attachments are rejected"
+        );
+        assert!(
+            store.queued(None)?.is_empty(),
+            "legacy peer must not enqueue any placeholder prompt"
+        );
+    }
+    assert_eq!(
+        peer_calls.load(Ordering::SeqCst),
+        0,
+        "legacy peer attachment rejection must fail closed before peer RPCs"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // (b-1) Prompt-only retry while queued (held by `Stop`) rejects changed prompts.
+    let queued_tid = Uuid::new_v4().to_string();
+    let queued_req = Uuid::new_v4().to_string();
+    let (reached, release) = crate::action::action_pause::install(&queued_tid, "phone_created");
+    let creating = {
+        let hub = hub.clone();
+        let peer_host = peer_core.state.host.clone();
+        let cwd = peer_ws.path().to_path_buf();
+        let queued_tid = queued_tid.clone();
+        let queued_req = queued_req.clone();
+        tokio::spawn(async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &peer_host,
+                "dev-1",
+                "create_thread_with_options",
+                json!({
+                    "id": queued_tid,
+                    "request": queued_req,
+                    "cwd": cwd,
+                    "prompt": "Original queued prompt",
+                }),
+            )
+            .await
+        })
+    };
+    timeout(Duration::from_secs(10), reached)
+        .await
+        .context("pause at phone_created")??;
+    crate::action::dispatch(
+        &peer_core,
+        Actor::User,
+        Action::Stop {
+            id: queued_tid.clone(),
+        },
+    )
+    .await?;
+    release.send(()).expect("release pause");
+    timeout(Duration::from_secs(10), creating)
+        .await
+        .context("queued legacy creation")???;
+
+    for (retry_req, retry_prompt) in [
+        (queued_req.clone(), "Changed queued prompt"),
+        (Uuid::new_v4().to_string(), "Changed prompt with new req"),
+    ] {
+        let err = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "create_thread_with_options",
+            json!({
+                "id": queued_tid,
+                "request": retry_req,
+                "cwd": peer_ws.path(),
+                "prompt": retry_prompt,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("different first message"),
+            "expected changed-prompt conflict while queued, got: {err:#}"
+        );
+    }
+    assert_eq!(
+        peer_core.state.store.lock().queued(Some(&queued_tid))?[0].prompt,
+        "Original queued prompt"
+    );
+
+    // (b-2) Prompt-only retry after delivery into `items` accepts identical prompt idempotently
+    //       and rejects changed prompts.
+    let delivered_tid = Uuid::new_v4().to_string();
+    let delivered_req = Uuid::new_v4().to_string();
+    crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": delivered_tid,
+            "request": delivered_req,
+            "cwd": peer_ws.path(),
+            "title": "Legacy delivered thread",
+            "prompt": "Original delivered prompt",
+        }),
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if peer_core
+            .state
+            .store
+            .lock()
+            .item(&delivered_tid, &delivered_req)?
+            .is_some()
+            && requests.load(Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "legacy prompt-only message was not delivered into items"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let idem = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": delivered_tid,
+            "request": delivered_req,
+            "cwd": peer_ws.path(),
+            "title": "Legacy delivered thread",
+            "prompt": "  Original delivered prompt  ",
+        }),
+    )
+    .await?;
+    assert_eq!(idem["id"], json!(delivered_tid));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(
+        peer_core
+            .state
+            .store
+            .lock()
+            .queued(Some(&delivered_tid))?
+            .is_empty()
+    );
+
+    let err_changed = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": delivered_tid,
+            "request": delivered_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Mutated delivered prompt",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_changed:#}").contains("different first message"),
+        "expected changed-prompt conflict after delivery, got: {err_changed:#}"
+    );
+
+    peer_core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Regression test for Should #8: when `Act(EditQueued)` fails on the legacy-peer path,
+/// `edit_err` is retained and returned whenever post-error verification (`Snapshot` / `ItemsSince`)
+/// does not positively observe completion evidence for the exact finalized payload (`prompt` and
+/// empty `attachments`), and suppressed only when positive completion evidence is observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_peer_failed_edit_queued_requires_completion_evidence() -> Result<()> {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    #[derive(Clone, Copy)]
+    enum EditQueuedFault {
+        None,
+        /// `Act(EditQueued)` fails while `Snapshot` and `ItemsSince` succeed with the message
+        /// absent from both `queued` and `items`.
+        FailAbsentFromBoth,
+        /// `Act(EditQueued)` fails before advancing (leaving `"create"`'s unadvanced `Queued` row
+        /// on an idle, unpaused thread).
+        FailWithoutAdvancing,
+        /// `Act(EditQueued)` runs on the peer (advancing/holding the message) and then fails on
+        /// the return path, simulating a lost RPC reply after completion.
+        FailAfterApplying,
+        /// `Act(EditQueued)` runs on the peer, waits until the message is delivered into `items`,
+        /// and then fails on the return path.
+        FailAfterDelivered,
+    }
+
+    struct FaultyLegacyPeerSession {
+        peer_core: crate::app::Core,
+        caller_host: String,
+        capabilities: Vec<String>,
+        fault: Arc<parking_lot::Mutex<EditQueuedFault>>,
+        edit_failures: Arc<AtomicUsize>,
+        snapshot_calls: Arc<AtomicUsize>,
+        items_since_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::peers::Session for FaultyLegacyPeerSession {
+        fn request(
+            &self,
+            request: crate::session::Request,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>,
+        > {
+            let peer_core = self.peer_core.clone();
+            let caller_host = self.caller_host.clone();
+            let fault = *self.fault.lock();
+            let edit_failures = self.edit_failures.clone();
+            let snapshot_calls = self.snapshot_calls.clone();
+            let items_since_calls = self.items_since_calls.clone();
+            Box::pin(async move {
+                match &request {
+                    crate::session::Request::Snapshot => {
+                        snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    crate::session::Request::ItemsSince { .. } => {
+                        items_since_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    crate::session::Request::Act {
+                        action:
+                            action @ crate::action::Action::EditQueued {
+                                id,
+                                request: req_id,
+                                ..
+                            },
+                    } => match fault {
+                        EditQueuedFault::None => {}
+                        EditQueuedFault::FailAbsentFromBoth => {
+                            peer_core.state.store.lock().delete_queued(id, req_id)?;
+                            edit_failures.fetch_add(1, Ordering::SeqCst);
+                            anyhow::bail!("injected EditQueued failure (absent)");
+                        }
+                        EditQueuedFault::FailWithoutAdvancing => {
+                            edit_failures.fetch_add(1, Ordering::SeqCst);
+                            anyhow::bail!("injected EditQueued failure (unadvanced)");
+                        }
+                        EditQueuedFault::FailAfterApplying => {
+                            crate::session::handle_in(
+                                &peer_core,
+                                crate::action::Actor::Peer(caller_host),
+                                crate::session::Request::Act {
+                                    action: action.clone(),
+                                },
+                                None,
+                            )
+                            .await?;
+                            edit_failures.fetch_add(1, Ordering::SeqCst);
+                            anyhow::bail!("injected EditQueued reply drop");
+                        }
+                        EditQueuedFault::FailAfterDelivered => {
+                            let tid = id.clone();
+                            let rid = req_id.clone();
+                            crate::session::handle_in(
+                                &peer_core,
+                                crate::action::Actor::Peer(caller_host),
+                                crate::session::Request::Act {
+                                    action: action.clone(),
+                                },
+                                None,
+                            )
+                            .await?;
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                            loop {
+                                if peer_core.state.store.lock().item(&tid, &rid)?.is_some() {
+                                    break;
+                                }
+                                anyhow::ensure!(
+                                    tokio::time::Instant::now() < deadline,
+                                    "timed out waiting for delivery before injected failure"
+                                );
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            edit_failures.fetch_add(1, Ordering::SeqCst);
+                            anyhow::bail!("injected EditQueued failure after delivery");
+                        }
+                    },
+                    _ => {}
+                }
+                crate::session::handle_in(
+                    &peer_core,
+                    crate::action::Actor::Peer(caller_host),
+                    request,
+                    None,
+                )
+                .await
+            })
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn state(&self) -> serde_json::Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "shared": false,
+                    "capabilities": self.capabilities,
+                }
+            })
+        }
+
+        fn is_shared(&self) -> bool {
+            false
+        }
+    }
+
+    let legacy_caps: Vec<String> = crate::peers::dial_capabilities()
+        .into_iter()
+        .filter(|cap| cap != crate::link::CREATE_FIRST_MESSAGE_ADVANCE)
+        .collect();
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let peer_ws = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let peer_core = crate::stop_all_tests::core_with_model(peer_root.path(), &model.url)?;
+
+    let fault = Arc::new(parking_lot::Mutex::new(EditQueuedFault::FailAbsentFromBoth));
+    let edit_failures = Arc::new(AtomicUsize::new(0));
+    let snapshot_calls = Arc::new(AtomicUsize::new(0));
+    let items_since_calls = Arc::new(AtomicUsize::new(0));
+
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "legacy-vm".into(),
+        Arc::new(FaultyLegacyPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            capabilities: legacy_caps,
+            fault: fault.clone(),
+            edit_failures: edit_failures.clone(),
+            snapshot_calls: snapshot_calls.clone(),
+            items_since_calls: items_since_calls.clone(),
+        }),
+    )))?;
+
+    // 1. `Act(EditQueued)` fails while `Snapshot` and `ItemsSince` succeed WITHOUT the message
+    //    delivered or queued -> `answer_for_host` MUST return `Err(edit_err)`!
+    let absent_tid = Uuid::new_v4().to_string();
+    let absent_req = Uuid::new_v4().to_string();
+    let err_absent = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": absent_tid,
+            "request": absent_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Must not be acknowledged when absent",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_absent:#}").contains("injected EditQueued failure (absent)"),
+        "expected retained EditQueued error when absent from Snapshot & ItemsSince, got: {err_absent:#}"
+    );
+    assert_eq!(edit_failures.load(Ordering::SeqCst), 1);
+    assert!(
+        snapshot_calls.load(Ordering::SeqCst) >= 1 && items_since_calls.load(Ordering::SeqCst) >= 1,
+        "post-error verification must inspect Snapshot and ItemsSince"
+    );
+    assert!(
+        peer_core
+            .state
+            .store
+            .lock()
+            .item(&absent_tid, &absent_req)?
+            .is_none()
+            && peer_core
+                .state
+                .store
+                .lock()
+                .queued(Some(&absent_tid))?
+                .is_empty()
+    );
+
+    // Retry on that existing thread while still absent from both `queued` and `items` ALSO errors.
+    let err_absent_retry = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": absent_tid,
+            "request": absent_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Must not be acknowledged when absent",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_absent_retry:#}").contains("different first message"),
+        "retry with message absent from both queued and items must fail closed, got: {err_absent_retry:#}"
+    );
+
+    // 2. `Act(EditQueued)` fails while the message sits unadvanced (`QueueState::Queued` on an
+    //    idle, unpaused thread) -> returns `Err(edit_err)` on both initial create and retry, and
+    //    clearing the fault allows retry to advance the queued message and start the turn!
+    *fault.lock() = EditQueuedFault::FailWithoutAdvancing;
+    let unadv_tid = Uuid::new_v4().to_string();
+    let unadv_req = Uuid::new_v4().to_string();
+    let err_unadv = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": unadv_tid,
+            "request": unadv_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Advance on retry after transient EditQueued failure",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_unadv:#}").contains("injected EditQueued failure (unadvanced)"),
+        "expected retained EditQueued error when queue was never advanced, got: {err_unadv:#}"
+    );
+    let err_unadv_retry = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": unadv_tid,
+            "request": unadv_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Advance on retry after transient EditQueued failure",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err_unadv_retry:#}").contains("injected EditQueued failure (unadvanced)"),
+        "expected retained EditQueued error on retry when queue was never advanced, got: {err_unadv_retry:#}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    *fault.lock() = EditQueuedFault::None;
+    let recovered = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": unadv_tid,
+            "request": unadv_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Advance on retry after transient EditQueued failure",
+        }),
+    )
+    .await?;
+    assert_eq!(recovered["id"], json!(unadv_tid));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if peer_core
+            .state
+            .store
+            .lock()
+            .item(&unadv_tid, &unadv_req)?
+            .is_some()
+            && requests.load(Ordering::SeqCst) >= 1
+        {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "retry after clearing EditQueued fault did not deliver message"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 3a. Positive completion evidence via `Snapshot.queued` (held on `queuePaused` after `Stop`
+    //     when `EditQueued` reply drops) suppresses `edit_err`.
+    *fault.lock() = EditQueuedFault::FailAfterApplying;
+    let applied_tid = Uuid::new_v4().to_string();
+    let applied_req = Uuid::new_v4().to_string();
+    let (reached, release) = crate::action::action_pause::install(&applied_tid, "phone_created");
+    let paused_task = {
+        let hub = hub.clone();
+        let peer_host = peer_core.state.host.clone();
+        let cwd = peer_ws.path().to_path_buf();
+        let applied_tid = applied_tid.clone();
+        let applied_req = applied_req.clone();
+        tokio::spawn(async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &peer_host,
+                "dev-1",
+                "create_thread_with_options",
+                json!({
+                    "id": applied_tid,
+                    "request": applied_req,
+                    "cwd": cwd,
+                    "prompt": "Held on paused queue despite dropped EditQueued reply",
+                }),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .context("pause before EditQueued")??;
+    crate::action::dispatch(
+        &peer_core,
+        Actor::User,
+        Action::Stop {
+            id: applied_tid.clone(),
+        },
+    )
+    .await?;
+    release.send(()).expect("release pause");
+    let paused_ok = tokio::time::timeout(Duration::from_secs(10), paused_task)
+        .await
+        .context("paused EditQueued reply-drop recovery")???;
+    assert_eq!(paused_ok["id"], json!(applied_tid));
+
+    // 3b. Positive completion evidence via `ItemsSince` (delivered into `items` before `EditQueued`
+    //     reply failed) suppresses `edit_err`.
+    *fault.lock() = EditQueuedFault::FailAfterDelivered;
+    let delivered_tid = Uuid::new_v4().to_string();
+    let delivered_req = Uuid::new_v4().to_string();
+    let delivered_ok = crate::remote_control::answer_for_host(
+        &hub,
+        &hub.state.host,
+        &peer_core.state.host,
+        "dev-1",
+        "create_thread_with_options",
+        json!({
+            "id": delivered_tid,
+            "request": delivered_req,
+            "cwd": peer_ws.path(),
+            "prompt": "Delivered into items before EditQueued failed",
+        }),
+    )
+    .await?;
+    assert_eq!(delivered_ok["id"], json!(delivered_tid));
+
+    peer_core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A phone is not this computer's user: a shared daemon lists it no folders,
+/// as it lists none to a linked host.
+#[tokio::test]
+async fn a_shared_daemon_lists_a_phone_no_folders() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    let browse = tempfile::tempdir()?;
+    fs_err::create_dir_all(browse.path().join("project"))?;
+    let args = json!({"path": browse.path()});
+
+    let listed = crate::remote_control::answer(&core, "list_dir", args.clone()).await?;
+    assert_eq!(listed["entries"][0]["name"], json!("project"));
+
+    core.state.config.lock().shared_daemon.enabled = true;
+    let refused = crate::remote_control::answer(&core, "list_dir", args)
+        .await
+        .expect_err("a shared daemon lists a phone no folders");
+    assert!(
+        format!("{refused:#}").contains("shared daemon"),
+        "{refused:#}"
+    );
+    Ok(())
+}
+
+/// A retried `create_thread_with_options` for a thread that holds no trace
+/// of its first message, as one whose creation was cut short before the
+/// message was queued, queues and delivers it, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_create_sends_a_first_message_the_thread_never_recorded() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let core = crate::stop_all_tests::core_with_model(root.path(), &model.url)?;
+    let ws_dir = tempfile::tempdir()?;
+    let tid = Uuid::new_v4().to_string();
+    let req = Uuid::new_v4().to_string();
+
+    crate::workflow::execute(
+        &core,
+        &tid,
+        "create",
+        json!({"title": "Spec check", "cwd": ws_dir.path(), "humanCreated": true}),
+        false,
+    )
+    .await?;
+    assert!(!crate::remote_control::first_message_sent_with(
+        &core.state.store.lock(),
+        &tid,
+        &req,
+        "Inspect spec",
+        &[],
+    )?);
+
+    let retry = json!({
+        "id": tid,
+        "request": req,
+        "title": "Spec check",
+        "cwd": ws_dir.path(),
+        "prompt": "Inspect spec",
+    });
+    let reply =
+        crate::remote_control::answer(&core, "create_thread_with_options", retry.clone()).await?;
+    assert_eq!(reply["id"], json!(tid));
+    {
+        let store = core.state.store.lock();
+        assert!(
+            store.item(&tid, &req)?.is_some() || store.queued_message(&tid, &req).is_ok(),
+            "a create that succeeds has recorded its first message"
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let store = core.state.store.lock();
+            if store.item(&tid, &req)?.is_some()
+                && store.queued_message(&tid, &req).is_err()
+                && requests.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the recovered first message was not delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    crate::remote_control::answer(&core, "create_thread_with_options", retry).await?;
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "a later retry sends nothing again"
+    );
+    assert!(core.state.store.lock().queued_message(&tid, &req).is_err());
+    Ok(())
+}
+
+/// A thread a phone starts in a warp on a linked host works in that warp's
+/// folder there, which only that host can choose, and never in its default
+/// folder. A host that cannot choose it is asked for no thread.
+#[tokio::test]
+async fn a_thread_started_in_a_linked_hosts_warp_works_in_the_warps_folder() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let project = tempfile::tempdir()?;
+    let folder = river_pilot_installer::ipc::strip_windows_verbatim(project.path().canonicalize()?);
+    let default = tempfile::tempdir()?;
+
+    let mut warps = Vec::new();
+    for (name, capabilities) in [
+        ("dev-vm", crate::peers::dial_capabilities()),
+        (
+            "old-vm",
+            crate::peers::dial_capabilities()
+                .into_iter()
+                .filter(|cap| cap != crate::link::CREATE_WARP_PROJECT)
+                .collect(),
+        ),
+    ] {
+        let peer_root = tempfile::tempdir()?;
+        let peer_core = crate::projector_tests::core(peer_root.path())?;
+        peer_core.state.config.lock().default_workspace =
+            default.path().to_string_lossy().into_owned();
+        let warp = {
+            let mut store = peer_core.state.store.lock();
+            let warp = store.create_warp("Payments")?.id;
+            let existing = thread(&mut store, &folder, "Refunds")?;
+            store.assign_warp(&existing, Some(&warp))?;
+            warp
+        };
+        hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+            peer_core.state.host.clone(),
+            name.into(),
+            Arc::new(TestPeerSession {
+                peer_core: peer_core.clone(),
+                caller_host: hub.state.host.clone(),
+                shared: false,
+                state_shared: false,
+                capabilities,
+                connected: Arc::new(AtomicBool::new(true)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }),
+        )))?;
+        warps.push((peer_root, peer_core, warp));
+    }
+    let start = |host: String, warp: String| {
+        let hub = hub.clone();
+        async move {
+            crate::remote_control::answer_for_host(
+                &hub,
+                &hub.state.host,
+                &host,
+                "dev-1",
+                "create_thread_with_options",
+                json!({"warp": warp, "prompt": ""}),
+            )
+            .await
+        }
+    };
+
+    let (_, dev_core, dev_warp) = &warps[0];
+    let created = start(dev_core.state.host.clone(), dev_warp.clone()).await?;
+    let created_id = created["id"].as_str().context("created id")?;
+    let row = dev_core.state.store.lock().thread(created_id)?;
+    assert_eq!(row.warp.as_deref(), Some(dev_warp.as_str()));
+    assert_eq!(
+        row.cwd,
+        folder.to_string_lossy(),
+        "it works in the warp's folder, not the host's default one"
+    );
+
+    let (_, old_core, old_warp) = &warps[1];
+    let before = old_core.state.store.lock().threads()?.len();
+    let refused = start(old_core.state.host.clone(), old_warp.clone())
+        .await
+        .expect_err("a host that cannot choose the warp's folder starts no thread");
+    assert!(
+        format!("{refused:#}").contains("must be updated"),
+        "{refused:#}"
+    );
+    assert_eq!(old_core.state.store.lock().threads()?.len(), before);
+    Ok(())
+}
+
+/// A retried `create_thread_with_options` that asks for a worktree finds a
+/// thread whose creation was cut short right after the thread itself was
+/// written, before its settings or its worktree setup were recorded. The
+/// retry records them before it queues the first message, which then runs in
+/// the worktree and never in the checkout the thread was created in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_create_records_the_worktree_a_cut_short_creation_never_did() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (model, requests) = crate::stop_all_tests::hanging_model()?;
+    let core = crate::stop_all_tests::core_with_model(root.path(), &model.url)?;
+    let (_work, folder) = repository_with_origin()?;
+
+    let tid = Uuid::new_v4().to_string();
+    let req = Uuid::new_v4().to_string();
+    bare_thread(&core, &tid, &folder)?;
+    crate::remote_control::answer(
+        &core,
+        "create_thread_with_options",
+        json!({
+            "id": tid,
+            "request": req,
+            "title": "Spec check",
+            "cwd": folder,
+            "createWorktree": true,
+            "branch": "mobile/recovered",
+            "prompt": "Inspect spec",
+        }),
+    )
+    .await?;
+    {
+        let store = core.state.store.lock();
+        let row = store.thread(&tid)?;
+        assert!(
+            row.setup.is_some() || row.cwd != folder,
+            "the worktree is recorded before the first message is advanced"
+        );
+        assert!(
+            row.user_model_at.is_some(),
+            "the thread takes the settings its creation never recorded"
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (row, delivered) = {
+            let store = core.state.store.lock();
+            (store.thread(&tid)?, store.item(&tid, &req)?.is_some())
+        };
+        let started = requests.load(Ordering::SeqCst) >= 1;
+        anyhow::ensure!(
+            !(started || delivered) || row.cwd != folder,
+            "the first message ran in the checkout the thread was created in"
+        );
+        if started && delivered {
+            break;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the first message never ran in the worktree: {:?}",
+            row.setup
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// A repository with one commit and an `origin`, in a folder of its own.
+fn repository_with_origin() -> Result<(tempfile::TempDir, String)> {
+    let git = |cwd: &std::path::Path, args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(cwd)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    let work = tempfile::tempdir()?;
+    let work_root = river_pilot_installer::ipc::strip_windows_verbatim(work.path().canonicalize()?);
+    let repo = work_root.join("repo");
+    let remote = work_root.join("remote.git");
+    fs_err::create_dir(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "fixture"])?;
+    git(
+        &work_root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &repo.to_string_lossy(),
+            &remote.to_string_lossy(),
+        ],
+    )?;
+    git(
+        &repo,
+        &["remote", "add", "origin", &remote.to_string_lossy()],
+    )?;
+    Ok((work, repo.to_string_lossy().into_owned()))
+}
+
+/// Thread `id` as creation leaves it when cut short right after the thread
+/// itself is written: in `folder`, with no settings, message or setup.
+fn bare_thread(core: &crate::app::Core, id: &str, folder: &str) -> Result<()> {
+    core.state.store.lock().create(
+        id,
+        "Spec check",
+        Workspace {
+            cwd: folder.to_owned(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// A retried `create_thread_with_options` with no first message records the
+/// worktree a cut-short creation never did before it returns the thread, so
+/// a later message cannot run in the checkout the thread was created in. A
+/// thread that has been used where it is stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_create_without_a_message_records_the_worktree_and_leaves_a_used_thread_alone()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    let (_work, folder) = repository_with_origin()?;
+    let retry = |id: &str, branch: &str| {
+        let core = core.clone();
+        let args = json!({
+            "id": id,
+            "title": "Spec check",
+            "cwd": folder,
+            "createWorktree": true,
+            "branch": branch,
+            "prompt": "",
+        });
+        async move { crate::remote_control::answer(&core, "create_thread_with_options", args).await }
+    };
+
+    let tid = Uuid::new_v4().to_string();
+    bare_thread(&core, &tid, &folder)?;
+    let reply = retry(&tid, "mobile/recovered-empty").await?;
+    assert!(
+        !reply["setup"].is_null() || reply["cwd"] != json!(folder),
+        "the thread a retry returns has its worktree recorded: {reply}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let ready = loop {
+        let row = core.state.store.lock().thread(&tid)?;
+        if row.setup.is_none() && row.cwd != folder {
+            break row;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the worktree was never ready: {:?}",
+            row.setup
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    retry(&tid, "mobile/recovered-empty").await?;
+    let after = core.state.store.lock().thread(&tid)?;
+    assert_eq!(
+        (after.cwd, after.setup),
+        (ready.cwd, None),
+        "a thread in its worktree is asked for no other"
+    );
+
+    let used = Uuid::new_v4().to_string();
+    bare_thread(&core, &used, &folder)?;
+    item(
+        &mut core.state.store.lock(),
+        &used,
+        "m1",
+        "assistant",
+        "Hello",
+    )?;
+    retry(&used, "mobile/never").await?;
+    let row = core.state.store.lock().thread(&used)?;
+    assert_eq!(
+        (row.cwd, row.setup),
+        (folder.clone(), None),
+        "a thread used where it is stays there"
+    );
+    Ok(())
+}
+
+/// A linked host whose `create` does not finish a cut-short creation is asked
+/// for no thread in a new worktree, with or without a first message: a retry
+/// there could deliver a message in the checkout the worktree was to spare.
+#[tokio::test]
+async fn a_linked_host_that_cannot_finish_a_cut_short_creation_starts_no_worktree_thread()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let hub = crate::projector_tests::core(hub_root.path())?;
+    let peer_core = crate::projector_tests::core(peer_root.path())?;
+    let (_work, folder) = repository_with_origin()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        peer_core.state.host.clone(),
+        "old-vm".into(),
+        Arc::new(TestPeerSession {
+            peer_core: peer_core.clone(),
+            caller_host: hub.state.host.clone(),
+            shared: false,
+            state_shared: false,
+            capabilities: crate::peers::dial_capabilities()
+                .into_iter()
+                .filter(|cap| {
+                    cap != crate::link::CREATE_FINISHES_SETUP
+                        && cap != crate::link::CREATE_FIRST_MESSAGE_ADVANCE
+                })
+                .collect(),
+            connected: Arc::new(AtomicBool::new(true)),
+            calls: calls.clone(),
+            seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        }),
+    )))?;
+    for prompt in ["", "Inspect spec"] {
+        let refused = crate::remote_control::answer_for_host(
+            &hub,
+            &hub.state.host,
+            &peer_core.state.host,
+            "dev-1",
+            "create_thread_with_options",
+            json!({
+                "id": Uuid::new_v4().to_string(),
+                "request": Uuid::new_v4().to_string(),
+                "cwd": folder,
+                "createWorktree": true,
+                "prompt": prompt,
+            }),
+        )
+        .await
+        .expect_err("a host that cannot finish a cut-short creation starts no worktree thread");
+        assert!(
+            format!("{refused:#}").contains("must be updated"),
+            "{refused:#}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the host is asked nothing");
+    assert!(peer_core.state.store.lock().threads()?.is_empty());
+    Ok(())
+}
+
+/// A linked daemon lists folders only inside the workspaces this host's
+/// threads use: one of them and the folders in it, never the folder above or
+/// one beside it. With no path it lists the default workspace where that is
+/// such a folder, and otherwise those workspaces themselves, so a phone
+/// picking a folder through its hub has somewhere to start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_lists_folders_only_inside_the_hosts_workspaces() -> Result<()> {
+    use crate::session::{Request, handle_in};
+
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    let outside = tempfile::tempdir()?;
+    let workspace = outside.path().join("project");
+    fs_err::create_dir_all(workspace.join("crates/core"))?;
+    fs_err::create_dir_all(workspace.join(".git"))?;
+    fs_err::create_dir_all(outside.path().join("private-notes"))?;
+    bare_thread(
+        &core,
+        &Uuid::new_v4().to_string(),
+        &workspace.to_string_lossy(),
+    )?;
+    crate::projector::backfill(&core)?;
+    let list = |args: serde_json::Value| {
+        let core = core.clone();
+        async move {
+            handle_in(
+                &core,
+                Actor::Peer("hub".into()),
+                Request::Backend {
+                    method: "list_dir".into(),
+                    params: args,
+                },
+                None,
+            )
+            .await
+        }
+    };
+    let names = |listed: &serde_json::Value| -> Vec<String> {
+        listed["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let listed = list(json!({"path": workspace})).await?;
+    assert_eq!(names(&listed), ["crates"], "{listed}");
+    let deeper = list(json!({"path": workspace.join("crates")})).await?;
+    assert_eq!(names(&deeper), ["core"], "{deeper}");
+
+    for refused in [
+        outside.path().to_path_buf(),
+        outside.path().join("private-notes"),
+        workspace.join(".."),
+        root.path().to_path_buf(),
+    ] {
+        let answer = list(json!({"path": refused})).await;
+        assert!(
+            answer.is_err(),
+            "a peer must not list {}: {answer:?}",
+            refused.display()
+        );
+    }
+
+    // No path: the default workspace, where the host's threads use it.
+    core.state.config.lock().default_workspace = workspace.to_string_lossy().into_owned();
+    let by_default = list(json!({})).await?;
+    assert_eq!(by_default["path"], listed["path"]);
+    assert_eq!(names(&by_default), ["crates"], "{by_default}");
+    assert!(by_default.get("roots").is_none(), "{by_default}");
+
+    // No path and a default workspace no thread uses: the workspaces, and
+    // nothing of what the default workspace holds.
+    core.state.config.lock().default_workspace = outside.path().to_string_lossy().into_owned();
+    let roots = list(json!({})).await?;
+    assert_eq!(roots["roots"], json!(true), "{roots}");
+    assert_eq!(names(&roots), ["project"], "{roots}");
+    assert_eq!(roots["entries"][0]["path"], listed["path"], "{roots}");
+    assert_eq!(roots["entries"][0]["isGitRepo"], json!(true), "{roots}");
+    Ok(())
+}
+
+/// A shared host is told nothing of this computer's folders, not even inside
+/// a workspace a personal peer may list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_host_lists_none_of_a_peers_folders() -> Result<()> {
+    use crate::session::{Request, handle_in};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    let workspace = tempfile::tempdir()?;
+    fs_err::create_dir_all(workspace.path().join("src"))?;
+    let folder = workspace.path().to_string_lossy().into_owned();
+    bare_thread(&core, &Uuid::new_v4().to_string(), &folder)?;
+    crate::projector::backfill(&core)?;
+    core.state.config.lock().default_workspace = folder.clone();
+    for (host, shared) in [("personal-hub", false), ("shared-hub", true)] {
+        core.state.peers.register(Arc::new(crate::peers::Peer::new(
+            host.into(),
+            host.into(),
+            Arc::new(TestPeerSession {
+                peer_core: core.clone(),
+                caller_host: core.state.host.clone(),
+                shared,
+                state_shared: shared,
+                capabilities: crate::peers::dial_capabilities(),
+                connected: Arc::new(AtomicBool::new(true)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                seen_deliveries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }),
+        )))?;
+    }
+    let list = |host: &str, args: serde_json::Value| {
+        let core = core.clone();
+        let actor = Actor::Peer(host.to_owned());
+        async move {
+            handle_in(
+                &core,
+                actor,
+                Request::Backend {
+                    method: "list_dir".into(),
+                    params: args,
+                },
+                None,
+            )
+            .await
+        }
+    };
+
+    for args in [json!({}), json!({"path": folder})] {
+        let listed = list("personal-hub", args.clone()).await?;
+        assert_eq!(listed["entries"][0]["name"], json!("src"), "{listed}");
+        let refused = list("shared-hub", args).await;
+        assert!(
+            refused.is_err(),
+            "a shared host listed a folder: {refused:?}"
+        );
+    }
+    Ok(())
+}
+
+/// This computer's own user lists any folder, as before: one no thread uses,
+/// and the default workspace with no path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_local_user_lists_folders_no_thread_uses() -> Result<()> {
+    use crate::session::{Request, handle_in};
+
+    let root = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(root.path())?;
+    let unused = tempfile::tempdir()?;
+    fs_err::create_dir_all(unused.path().join("inbox"))?;
+    core.state.config.lock().default_workspace = unused.path().to_string_lossy().into_owned();
+    for args in [json!({}), json!({"path": unused.path()})] {
+        let listed = handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "list_dir".into(),
+                params: args,
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(listed["entries"][0]["name"], json!("inbox"), "{listed}");
+        assert!(listed.get("roots").is_none(), "{listed}");
+    }
+    Ok(())
+}
+
+/// A peer's listing is read through the folder as it was opened, not by its
+/// path: a workspace swapped for a link to a folder outside it once it is
+/// open, and put back afterwards, shows its own folders and Git marker, never
+/// the other folder's. A workspace that is such a link when it is opened does
+/// not open at all.
+#[cfg(unix)]
+#[test]
+fn a_workspace_swapped_for_a_link_while_it_is_listed_shows_nothing_outside_it() -> Result<()> {
+    use crate::session::OpenFolder;
+
+    let root = tempfile::tempdir()?;
+    let root = crate::session::resolve_for_confinement(root.path())?;
+    let workspace = root.join("project");
+    let moved = root.join("project-moved");
+    let outside = root.join("outside");
+    fs_err::create_dir_all(workspace.join("src"))?;
+    fs_err::create_dir_all(workspace.join("checkout"))?;
+    fs_err::create_dir_all(outside.join("secret-plans/.git"))?;
+    fs_err::create_dir_all(outside.join("checkout/.git"))?;
+    fs_err::create_dir_all(outside.join(".git"))?;
+
+    let folder = OpenFolder::open(&workspace).context("opening the workspace")?;
+    fs_err::rename(&workspace, &moved)?;
+    std::os::unix::fs::symlink(&outside, &workspace)?;
+    assert_eq!(
+        folder.folders()?,
+        [("checkout".to_owned(), false), ("src".to_owned(), false)],
+        "the listing followed the link swapped in"
+    );
+    assert!(!folder.holds_git(), "the Git marker is the other folder's");
+    assert!(
+        OpenFolder::open(&workspace).is_none(),
+        "a workspace that is a link opened"
+    );
+    assert!(
+        OpenFolder::open(&workspace.join("secret-plans")).is_none(),
+        "a folder opened through a link in its path"
+    );
+
+    // A folder in the workspace swapped for a link gives no Git marker either.
+    fs_err::remove_file(&workspace)?;
+    fs_err::rename(&moved, &workspace)?;
+    fs_err::remove_dir(workspace.join("checkout"))?;
+    std::os::unix::fs::symlink(outside.join("checkout"), workspace.join("checkout"))?;
+    assert_eq!(
+        folder.folders()?,
+        [("src".to_owned(), false)],
+        "a link to a folder was listed"
+    );
+    Ok(())
+}
+
+/// Makes the empty folder `folder` a junction to `target`, in place
+/// (`FSCTL_SET_REPARSE_POINT`), as it can be made while another holds it open.
+#[cfg(windows)]
+fn make_junction(folder: &std::path::Path, target: &std::path::Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+        System::IO::DeviceIoControl,
+    };
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let print: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let substitute: Vec<u16> = r"\??\"
+        .encode_utf16()
+        .chain(print.iter().copied())
+        .collect();
+    let substitute_bytes = (substitute.len() * 2) as u16;
+    let print_bytes = (print.len() * 2) as u16;
+    // The mount point's four name fields, then both names, each ended by a zero.
+    let mut names: Vec<u16> = vec![0, substitute_bytes, substitute_bytes + 2, print_bytes];
+    names.extend(&substitute);
+    names.push(0);
+    names.extend(&print);
+    names.push(0);
+    let mut buffer: Vec<u8> = Vec::new();
+    buffer.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer.extend(((names.len() * 2) as u16).to_le_bytes());
+    buffer.extend(0u16.to_le_bytes());
+    buffer.extend(names.iter().flat_map(|unit| unit.to_le_bytes()));
+
+    let wide = river_pilot_installer::ipc::to_wide_null(folder.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated path; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    anyhow::ensure!(
+        handle != INVALID_HANDLE_VALUE && !handle.is_null(),
+        "opening {} to make it a junction: {}",
+        folder.display(),
+        std::io::Error::last_os_error()
+    );
+    let mut returned = 0u32;
+    // SAFETY: `handle` is live, and `buffer` is a whole reparse data buffer.
+    let set = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: `handle` is the live handle opened above, closed once.
+    unsafe { CloseHandle(handle) };
+    anyhow::ensure!(set != 0, "making {} a junction: {error}", folder.display());
+    Ok(())
+}
+
+/// On Windows an empty folder can be made a junction in place while it is
+/// held open. A peer's listing is read from the handle, so a workspace made a
+/// junction to a folder outside it once it is open shows none of that
+/// folder's folders nor its Git marker; one that is a junction when it is
+/// opened does not open; and a folder in a workspace that is a junction is
+/// not listed.
+#[cfg(windows)]
+#[test]
+fn a_workspace_made_a_junction_while_it_is_listed_shows_nothing_outside_it() -> Result<()> {
+    use crate::session::OpenFolder;
+
+    let root = tempfile::tempdir()?;
+    let root = crate::session::resolve_for_confinement(root.path())?;
+    let workspace = root.join("project");
+    let outside = root.join("outside");
+    fs_err::create_dir_all(&workspace)?;
+    fs_err::create_dir_all(outside.join("secret-plans"))?;
+    fs_err::create_dir_all(outside.join(".git"))?;
+
+    let folder = OpenFolder::open(&workspace).context("opening the workspace")?;
+    assert!(folder.folders()?.is_empty());
+    make_junction(&workspace, &outside)?;
+    assert!(
+        fs_err::read_dir(&workspace)?.next().is_some(),
+        "the junction leads nowhere, so the test shows nothing"
+    );
+    assert!(
+        folder.folders()?.is_empty(),
+        "the listing followed the junction made of the workspace"
+    );
+    assert!(!folder.holds_git(), "the Git marker is the other folder's");
+    assert!(
+        OpenFolder::open(&workspace).is_none(),
+        "a workspace that is a junction opened"
+    );
+    assert!(
+        OpenFolder::open(&workspace.join("secret-plans")).is_none(),
+        "a folder opened through a junction in its path"
+    );
+
+    // A folder in a workspace that is a junction is no folder of it.
+    let other = root.join("other-project");
+    fs_err::create_dir_all(other.join("src"))?;
+    fs_err::create_dir_all(other.join("checkout"))?;
+    make_junction(&other.join("checkout"), &outside)?;
+    let folder = OpenFolder::open(&other).context("opening the other workspace")?;
+    assert_eq!(
+        folder.folders()?,
+        [("src".to_owned(), false)],
+        "a junction to a folder was listed"
+    );
     Ok(())
 }

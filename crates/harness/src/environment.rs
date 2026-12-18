@@ -46,14 +46,16 @@ static SHARED_WORKSPACE_RAW: LazyLock<Mutex<BTreeSet<PathBuf>>> =
 static SHARED_WORKSPACES_FAIL_CLOSED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, target_os = "linux"))]
 static FORCE_NO_LANDLOCK: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, target_os = "macos"))]
+static FORCE_NO_SANDBOX_EXEC: AtomicBool = AtomicBool::new(false);
 
 /// Returns `Ok(())` when this host can enforce kernel-level `no-exec`
 /// confinement on registered shared workspaces (Linux Landlock ABI >= 2 with
 /// `LANDLOCK_ACCESS_FS_REFER` so cross-directory `git mv` / `git push` still
 /// work outside shared workspaces, or macOS `/usr/bin/sandbox-exec`), or a
-/// plain status reason otherwise (Windows or Linux with Landlock ABI < 2 — W2
-/// fails closed for shared repositories while keeping automatic git working
-/// for unshared repositories).
+/// plain status reason otherwise (Windows, Linux with Landlock ABI < 2, or
+/// macOS without `/usr/bin/sandbox-exec` — W2 fails closed for shared
+/// repositories while keeping automatic git working for unshared repositories).
 pub fn kernel_no_exec_supported() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -75,6 +77,13 @@ pub fn kernel_no_exec_supported() -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
+        #[cfg(test)]
+        if FORCE_NO_SANDBOX_EXEC.load(Ordering::Acquire) {
+            return Err(
+                "Automatic git/gh/ssh is disabled for shared repositories: macOS kernel no-exec sandbox (/usr/bin/sandbox-exec) is unavailable"
+                    .to_owned(),
+            );
+        }
         if Path::new("/usr/bin/sandbox-exec").is_file() {
             Ok(())
         } else {
@@ -107,6 +116,96 @@ pub fn has_shared_workspaces() -> bool {
 
 pub fn is_shared_workspaces_fail_closed() -> bool {
     SHARED_WORKSPACES_FAIL_CLOSED.load(Ordering::Acquire)
+}
+
+/// Returns the registered shared workspace root whose canonical, unresolved,
+/// or home-relative (`~/…`, `$HOME/…`, `${HOME}/…`) path appears as a
+/// path-boundary-terminated token in `value`, if any (rejecting filename
+/// continuations like sibling `project-wt2` while still matching shell
+/// operators such as `&&`, `|`, `>`, and `*`).
+pub fn string_mentions_any_shared_workspace(value: &str) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    let norm = |s: &str| -> String {
+        let s = if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.to_owned()
+        };
+        if cfg!(any(target_os = "macos", windows)) {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let haystack = norm(value);
+    let homes: Vec<PathBuf> = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(|h| {
+            let raw = PathBuf::from(h);
+            let canon = canonicalize_clean(&raw);
+            if canon == raw {
+                vec![raw]
+            } else {
+                vec![canon, raw]
+            }
+        })
+        .unwrap_or_default();
+    let contains_path_token = |needle: &str| -> bool {
+        let needle = needle.trim_end_matches('/');
+        if needle.is_empty() {
+            return false;
+        }
+        let is_name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        let mut rest = haystack.as_str();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            if after.chars().next().is_none_or(|c| !is_name_char(c)) {
+                return true;
+            }
+            let step = rest[pos..].chars().next().map_or(1, char::len_utf8);
+            rest = &rest[pos + step..];
+        }
+        false
+    };
+    let matches_ws = |ws: &Path| -> bool {
+        let needle = norm(&ws.to_string_lossy());
+        if contains_path_token(&needle) {
+            return true;
+        }
+        for home in &homes {
+            if let Ok(rel) = ws.strip_prefix(home) {
+                let rel_s = norm(&rel.to_string_lossy());
+                if !rel_s.is_empty()
+                    && [
+                        format!("~/{rel_s}"),
+                        format!("$home/{rel_s}"),
+                        format!("$HOME/{rel_s}"),
+                        format!("${{home}}/{rel_s}"),
+                        format!("${{HOME}}/{rel_s}"),
+                    ]
+                    .iter()
+                    .any(|cand| contains_path_token(&norm(cand)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for ws in SHARED_WORKSPACES.lock().iter() {
+        if matches_ws(ws) {
+            return Some(ws.clone());
+        }
+    }
+    for ws in SHARED_WORKSPACE_RAW.lock().iter() {
+        if matches_ws(ws) {
+            return Some(ws.clone());
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -156,12 +255,6 @@ fn linux_exec_complement_paths(deny_roots: &[PathBuf]) -> Vec<PathBuf> {
     if denies.is_empty() {
         return vec![PathBuf::from("/")];
     }
-    let overlaps_deny = |p: &Path| -> bool {
-        let c = canonicalize_clean(p);
-        denies
-            .iter()
-            .any(|d| path_inside(p, d) || path_inside(&c, d) || path_inside(d, &c))
-    };
     let mut ancestors = BTreeSet::new();
     for d in &denies {
         let mut cur = d.parent();
@@ -177,14 +270,28 @@ fn linux_exec_complement_paths(deny_roots: &[PathBuf]) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if ancestors.contains(&p) || overlaps_deny(&p) {
+            if ancestors.contains(&p) {
                 continue;
             }
-            let canon = canonicalize_clean(&p);
-            if ancestors.contains(&canon) || overlaps_deny(&canon) {
+            let ft = entry.file_type().ok();
+            let is_symlink = ft.as_ref().is_none_or(std::fs::FileType::is_symlink);
+            let canon = if is_symlink {
+                canonicalize_clean(&p)
+            } else {
+                p.clone()
+            };
+            if ancestors.contains(&canon)
+                || denies
+                    .iter()
+                    .any(|d| path_inside(&p, d) || path_inside(&canon, d) || path_inside(d, &canon))
+            {
                 continue;
             }
-            if p.is_dir() || p.is_file() {
+            let is_dir_or_file = match ft {
+                Some(ft) if !ft.is_symlink() => ft.is_dir() || ft.is_file(),
+                _ => p.is_dir() || p.is_file(),
+            };
+            if is_dir_or_file {
                 allowed.insert(canon);
             }
         }
@@ -739,10 +846,12 @@ pub fn enable_login_shell() {
 }
 
 /// Builds a pinned command (`tokio::process::Command` or `Grouped`) with
-/// sanitized `PATH` and, when shared workspaces are active, kernel `no-exec`
-/// confinement (Linux Landlock via `tool_parent`'s `NO_EXEC_FLAG` `posix_spawn`
-/// helper or `pre_exec` fallback; macOS `/usr/bin/sandbox-exec` fail-closed;
-/// Windows/no-Landlock W2 minimal pinned binary + sanitized `PATH`).
+/// sanitized `PATH` and, when shared workspaces are active and
+/// `kernel_no_exec_supported()` is `Ok`, kernel `no-exec` confinement (Linux
+/// Landlock ABI >= 2 via `tool_parent`'s `NO_EXEC_FLAG` `posix_spawn` helper
+/// or `pre_exec` fallback; macOS `/usr/bin/sandbox-exec`; Windows / missing
+/// kernel sandbox W2 minimal pinned binary + sanitized `PATH`, with shared
+/// repositories failing closed at repo-aware call sites).
 fn build_pinned_launcher<T>(
     #[cfg(unix)] program: &OsStr,
     pinned: &Path,
@@ -752,14 +861,8 @@ fn build_pinned_launcher<T>(
 ) -> Result<T> {
     let clean_path = sanitized_child_path(effective_path);
     #[cfg(target_os = "macos")]
-    if has_shared_workspaces() {
+    if has_shared_workspaces() && kernel_no_exec_supported().is_ok() {
         let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
-        if !sandbox_exec.is_file() {
-            bail!(
-                "Refusing to run `{}`: macOS kernel no-exec sandbox (/usr/bin/sandbox-exec) is unavailable",
-                Path::new(program).display()
-            );
-        }
         let mut out = make(sandbox_exec);
         let cmd = as_std(&mut out);
         cmd.arg("-p")
@@ -1353,14 +1456,18 @@ pub(crate) mod tests {
                         }
                     }
 
-                    // 4) No-Landlock Linux (W2): `kernel_no_exec_supported()`
-                    //    fails closed while unshared repo `git` keeps working.
-                    #[cfg(target_os = "linux")]
+                    // 4) W2 launcher unavailability (Linux without Landlock /
+                    //    macOS without sandbox-exec): `kernel_no_exec_supported()`
+                    //    reports unavailable while unshared repo `git` keeps working.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     {
+                        #[cfg(target_os = "linux")]
                         FORCE_NO_LANDLOCK.store(true, Ordering::Release);
+                        #[cfg(target_os = "macos")]
+                        FORCE_NO_SANDBOX_EXEC.store(true, Ordering::Release);
                         assert!(
                             kernel_no_exec_supported().is_err(),
-                            "W2 must report kernel no-exec unavailable when Landlock is absent"
+                            "W2 must report kernel no-exec unavailable when host sandbox is absent"
                         );
                         let w2_git = grouped(git)
                             .await?
@@ -1371,9 +1478,12 @@ pub(crate) mod tests {
                         assert!(
                             w2_git.status.success()
                                 && String::from_utf8_lossy(&w2_git.stdout).trim() == "true",
-                            "W2 no-Landlock must keep automatic git working for unshared repos"
+                            "W2 without kernel sandbox must keep automatic git working for unshared repos"
                         );
+                        #[cfg(target_os = "linux")]
                         FORCE_NO_LANDLOCK.store(false, Ordering::Release);
+                        #[cfg(target_os = "macos")]
+                        FORCE_NO_SANDBOX_EXEC.store(false, Ordering::Release);
                     }
                 }
                 Some("relative_path_preserved_without_shared") => {

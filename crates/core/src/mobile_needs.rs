@@ -21,6 +21,28 @@ pub fn read(store: &Store) -> Result<Value> {
     Ok(format_rows(&needs))
 }
 
+/// Reads the cached Needs-you list for a personal linked `peer`, keeping only
+/// items owned by `peer.host` so third-host entries never leak.
+pub(crate) fn read_peer(peer: &crate::peers::Peer) -> Value {
+    let raw = peer.needs_human.lock().clone();
+    let needs: Vec<NeedsHuman> = raw
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("ownerHost")
+                .and_then(Value::as_str)
+                .is_none_or(|host| host == peer.host)
+                && item
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .is_none_or(|host| host == peer.host)
+        })
+        .filter_map(|item| serde_json::from_value(item.clone()).ok())
+        .collect();
+    format_rows(&needs)
+}
+
 /// Formats `needs` for a phone: open items first, then dismissed items, clipped
 /// to `ROW_LIMIT` and redacted.
 pub(crate) fn format_rows(needs: &[NeedsHuman]) -> Value {

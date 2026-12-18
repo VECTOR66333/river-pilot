@@ -364,6 +364,11 @@ struct Landing {
 /// pushed, inside the sender's wait for the import.
 const LS_REMOTE_LIMIT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+pub(crate) async fn landing_for_test(core: &Core, manifest: &Value, sender: &str) -> Setup {
+    landing(core, manifest, sender).await.setup
+}
+
 /// Finds this host's checkout of the repository `manifest`'s
 /// `workspaceOrigin` names and plans a fresh worktree of it on the
 /// sender's branch: fetched from origin when pushed there, otherwise a new
@@ -405,6 +410,14 @@ async fn landing(core: &Core, manifest: &Value, sender: &str) -> Landing {
     let title = manifest["details"]["thread"]["title"]
         .as_str()
         .unwrap_or_default();
+    let sandbox_policy =
+        crate::team_sharing::load_sandboxed_git_check(&core.state.root, &core.state.store).await;
+    let risky_reason = crate::git::checkout_risky_git_config_reason(Path::new(&root), false).await;
+    if let Err(w2_reason) = crate::git::kernel_no_exec_supported()
+        && (risky_reason.is_some() || sandbox_policy.matches_async(None, &root, None).await)
+    {
+        return failed(risky_reason.unwrap_or(w2_reason), None);
+    }
     let branch = origin["branch"].as_str();
     if let Some(branch) = branch
         && (branch.starts_with('-')
@@ -423,21 +436,39 @@ async fn landing(core: &Core, manifest: &Value, sender: &str) -> Landing {
         );
     }
     let pushed = match branch {
-        Some(branch) => Some(
-            crate::git::run_inspect_within(
-                &crate::machine::Machine,
-                &operation,
-                LS_REMOTE_LIMIT,
-                &root,
-                &[
-                    "ls-remote",
-                    "--heads",
-                    "origin",
-                    &format!("refs/heads/{branch}"),
-                ],
-            )
-            .await,
-        ),
+        Some(branch) => {
+            let refspec = format!("refs/heads/{branch}");
+            let ls_args = ["ls-remote", "--heads", "origin", &refspec];
+            let unsandboxed_guard = if risky_reason.is_some() {
+                None
+            } else {
+                sandbox_policy
+                    .enter_unsandboxed_async(None, &[&root], None)
+                    .await
+            };
+            let res = if let Some(guard) = unsandboxed_guard {
+                let out = crate::git::run_inspect_within(
+                    &crate::machine::Machine,
+                    &operation,
+                    LS_REMOTE_LIMIT,
+                    &root,
+                    &ls_args,
+                )
+                .await;
+                drop(guard);
+                out
+            } else {
+                crate::git::run_sandboxed_with_transport(
+                    &operation,
+                    LS_REMOTE_LIMIT,
+                    &root,
+                    &ls_args,
+                    true,
+                )
+                .await
+            };
+            Some(res)
+        }
         None => None,
     };
     let settings = core.state.config.lock().worktrees.clone();

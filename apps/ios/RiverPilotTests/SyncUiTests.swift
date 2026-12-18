@@ -100,6 +100,9 @@ struct SyncUiTests {
         #expect(await waitUntil { endpoints.count >= 1 })
         var dials = try #require(endpoints.client(0)).dials.makeAsyncIterator()
         let dial = try #require(await dials.next())
+        // Paired and dialling, not yet announced: the list has no line for it, so the bar's ring turns.
+        #expect(model.store.hosts.isEmpty)
+        #expect(await waitUntil { HostButton(model: model).busy })
         let session = FakeSession()
         defer { session.shutdown() }
         // Hold snapshot RPC open indefinitely to simulate a >8s initial sync.
@@ -122,6 +125,7 @@ struct SyncUiTests {
         #expect(button.available == true, "open and actively syncing must not flip to Offline after 8s")
         #expect(button.isSyncing == true)
         #expect(button.isConnected == false)
+        #expect(button.busy)
 
         var notice = ConnectionNotice()
         let t0 = Date(timeIntervalSince1970: 1_000)

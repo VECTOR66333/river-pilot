@@ -32,7 +32,7 @@ final class RiverPilotUITests: XCTestCase {
         let pairing = FakeHostPairing(control: control)
         launched = try MainActor.assumeIsolated {
             let app = XCUIApplication()
-            app.launchArguments += ["-dictation-test"]
+            app.launchArguments += ["-dictation-test", "-ui-testing"]
             app.launch()
             try pairing.pairIfAsked(app)
             Self.showThreads(in: app)
@@ -162,7 +162,8 @@ final class RiverPilotUITests: XCTestCase {
         openShip()
         _ = try waitForCall("transcript_page")
         XCTAssertTrue(app.staticTexts["Port the mobile web client to Swift."].firstMatch.waitForExistence(timeout: 5), "the transcript page renders")
-        XCTAssertTrue(app.staticTexts["Queued"].firstMatch.exists, "the queued message shows")
+        let queued = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Queued")).firstMatch
+        XCTAssertTrue(queued.waitForExistence(timeout: 5), "the queued message shows")
     }
 
     @MainActor
@@ -174,6 +175,9 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["assistant-a1"].firstMatch.exists, "the reply shows in the conversation")
         XCTAssertFalse(app.descendants(matching: .any)["work-detail-r1"].firstMatch.exists)
         work.tap()
+        let showAll = app.buttons["work-show-all"].firstMatch
+        XCTAssertTrue(showAll.waitForExistence(timeout: 5), "the work opens in place, with a way to see all of it")
+        showAll.tap()
         XCTAssertTrue(app.descendants(matching: .any)["work-details"].firstMatch.waitForExistence(timeout: 5))
         let reasoning = app.staticTexts.matching(identifier: "work-detail-r1")
             .matching(NSPredicate(format: "label CONTAINS %@", "Reading relay.ts first.")).firstMatch
@@ -627,7 +631,7 @@ final class RiverPilotUITests: XCTestCase {
     func testDictationUnavailableOrDeniedKeepsKeyboardAndStop() throws {
         for reason in ["unsupported", "denied"] {
             app.terminate()
-            app.launchArguments = ["-dictation-test", "-dictation-\(reason)"]
+            app.launchArguments = ["-dictation-test", "-ui-testing", "-dictation-\(reason)"]
             app.launch()
             openShip()
             let field = app.textFields["composer"].firstMatch
@@ -654,7 +658,7 @@ final class RiverPilotUITests: XCTestCase {
     @MainActor
     func testDictationRejectionDoesNotMoveStopUnderTheMicrophone() throws {
         app.terminate()
-        app.launchArguments = ["-dictation-test", "-dictation-rejected"]
+        app.launchArguments = ["-dictation-test", "-ui-testing", "-dictation-rejected"]
         app.launch()
         openShip()
         let mic = app.buttons["mic"].firstMatch
@@ -764,6 +768,9 @@ final class RiverPilotUITests: XCTestCase {
         mic.tap()
         XCTAssertTrue(app.staticTexts["dictation-preview"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["work-r1"].firstMatch.tap()
+        let allWork = app.buttons["work-show-all"].firstMatch
+        XCTAssertTrue(allWork.waitForExistence(timeout: 5))
+        allWork.tap()
         XCTAssertTrue(app.descendants(matching: .any)["work-details"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["Done"].firstMatch.tap()
         XCTAssertTrue(mic.waitForExistence(timeout: 5))
@@ -994,6 +1001,19 @@ final class RiverPilotUITests: XCTestCase {
         _ = try waitForCall("snapshot", timeout: 30)
     }
 
+    /// A warp's header puts its threads away and brings them back.
+    @MainActor
+    func testAWarpFoldsItsThreadsAway() throws {
+        let ship = app.buttons["thread-\(Self.ship)"].firstMatch
+        XCTAssertTrue(ship.waitForExistence(timeout: 10))
+        let fold = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'collapse-' AND label == 'River Pilot threads'")).firstMatch
+        XCTAssertTrue(fold.waitForExistence(timeout: 5))
+        fold.tap()
+        XCTAssertTrue(ship.waitForNonExistence(timeout: 5), "the warp's threads are put away")
+        fold.tap()
+        XCTAssertTrue(ship.waitForExistence(timeout: 5), "a second tap brings them back")
+    }
+
     /// A name typed while Done's save is on its way is saved too, and Done
     /// closes the sheet only once the Mac has it: closing over a save still
     /// on its way would hide a refusal of it.
@@ -1004,6 +1024,9 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertTrue(header.waitForExistence(timeout: 10), "the warp section header")
         _ = try waitForCall("snapshot")
         header.press(forDuration: 1)
+        let arrange = app.buttons["Arrange warps…"].firstMatch
+        XCTAssertTrue(arrange.waitForExistence(timeout: 5), "a long press on the header offers Arrange warps")
+        arrange.tap()
         let field = app.textFields["warp-name-\(warp)"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5), "a long press on the header opens the arrange sheet")
         field.tap()
@@ -1105,6 +1128,9 @@ final class RiverPilotUITests: XCTestCase {
         try event("river-pilot-event", ["kind": "sidebar", "threadId": "", "sidebar": [["id": row["id"]!, "thread": row]]])
         XCTAssertTrue(app.staticTexts["Infra"].firstMatch.waitForExistence(timeout: 10), "the second warp's header")
         app.staticTexts["River Pilot"].firstMatch.press(forDuration: 1)
+        let arrange = app.buttons["Arrange warps…"].firstMatch
+        XCTAssertTrue(arrange.waitForExistence(timeout: 5), "a long press on the header offers Arrange warps")
+        arrange.tap()
         let field = app.textFields["warp-name-\(riverPilot)"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5), "a long press on the header opens the arrange sheet")
         XCTAssertTrue(app.textFields["warp-name-\(infra)"].firstMatch.exists, "the sheet lists both warps")
@@ -1123,8 +1149,8 @@ final class RiverPilotUITests: XCTestCase {
         for tab in ["pullRequests", "search"] {
             XCTAssertTrue(app.buttons["tab-\(tab)"].exists, "the \(tab) tab")
         }
-        XCTAssertTrue(app.buttons["new-message"].exists, "New message beside the tab bar")
-        // The fixture host runs no Chief of Staff, so nothing is pinned above the list.
+        XCTAssertTrue(app.buttons["new-message"].exists, "New thread beside the tab bar")
+        // The fixture host runs no Chief of Staff, so its mark is not in the bar.
         XCTAssertFalse(app.buttons["chief-card"].exists)
     }
 
@@ -1168,6 +1194,28 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Lower the warmup"].firstMatch.waitForExistence(timeout: 10), "the plan opens")
     }
 
+    /// Search finds briefs and plans beside threads, and opens the one tapped.
+    @MainActor
+    func testSearchFindsThreadsBriefsAndPlans() throws {
+        let tab = app.buttons["tab-search"].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let field = app.searchFields["search-field"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("loss")
+        let brief = app.buttons["found-brief-text"].firstMatch
+        XCTAssertTrue(brief.waitForExistence(timeout: 10), "a brief by its title")
+        XCTAssertTrue(app.buttons["found-plan-steps"].firstMatch.exists, "a plan by its title")
+        add(named: "search-documents")
+        XCTAssertTrue(field.exists, "the bar stays")
+        // Only the brief's summary says "shard".
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4) + "shard")
+        XCTAssertTrue(app.buttons["found-plan-steps"].firstMatch.waitForNonExistence(timeout: 5))
+        brief.tap()
+        XCTAssertTrue(app.staticTexts["Router norms rise first"].firstMatch.waitForExistence(timeout: 10), "the brief opens")
+    }
+
     @MainActor
     private func add(named name: String) {
         let shot = XCTAttachment(screenshot: app.screenshot())
@@ -1199,15 +1247,16 @@ final class RiverPilotUITests: XCTestCase {
         let composer = app.textFields["composer"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         let modelButton = app.buttons["composer-model"].firstMatch
-        XCTAssertFalse(modelButton.exists, "unfocused empty composer stays 1-line without model row")
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "the model shows before the box has focus")
 
         // Model does not live in the top-right thread menu.
         app.buttons["thread-menu"].firstMatch.tap()
-        XCTAssertFalse(app.buttons["Model"].firstMatch.waitForExistence(timeout: 1))
-        // Dismiss the menu popover first, then tap composer to focus & expand to 2 rows.
+        let menuModel = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "Model", "composer-model")).firstMatch
+        XCTAssertFalse(menuModel.waitForExistence(timeout: 1), "the box's own model button is not the menu's")
+        // Dismiss the menu popover first, then tap composer to focus.
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
         composer.tap()
-        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "focusing expands composer and reveals Row 2 model selector")
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "the model stays while the box has focus")
 
         // Hold `act` (`set_model`) while letting `command` (`send`) go straight through.
         try post("hold/act")
@@ -1234,17 +1283,13 @@ final class RiverPilotUITests: XCTestCase {
 
         apply.tap()
 
-        // Immediately shows "Saving…" even while collapsed after dismissing the sheet.
-        let status = app.descendants(matching: .any)["model-change-status"].firstMatch
-        XCTAssertTrue(status.waitForExistence(timeout: 5), "Saving… appears while collapsed")
-        XCTAssertTrue(status.label.contains("Saving…"))
-        _ = try waitForCall("act") { (($0["args"] as? [String: Any])?["action"] as? [String: Any])?["action"] as? String == "set_model" }
-
-        // Focus composer while set_model is still held: Row 2 model button shows "Saving…", and Send steers immediately.
-        composer.tap()
-        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        // The model button says "Saving…" as soon as the sheet goes, with no focus on the box.
         let savingInRow = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Saving…"), object: modelButton)
         wait(for: [savingInRow], timeout: 5)
+        _ = try waitForCall("act") { (($0["args"] as? [String: Any])?["action"] as? [String: Any])?["action"] as? String == "set_model" }
+
+        // While set_model is still held, Send steers immediately.
+        composer.tap()
         composer.typeText("steer while saving model")
         app.buttons["send"].firstMatch.tap()
         let steerCall = try waitForCall("command") {
@@ -1256,7 +1301,6 @@ final class RiverPilotUITests: XCTestCase {
 
         // Release set_model and confirm wire format + saved selection display in Row 2.
         try post("release")
-        XCTAssertTrue(status.waitForNonExistence(timeout: 5), "Saving… clears once confirmed")
         XCTAssertTrue(stop.exists, "changing the next-turn model never stops the running turn")
 
         composer.tap()
@@ -1318,36 +1362,25 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertEqual(modelButton.label, "claude-opus-5 · high", "reconciled back to the thread's authoritative row")
     }
 
-    /// The composer starts as a 1-line bar when unfocused and empty, expands
-    /// to a full-width Row 1 strictly above Row 2 controls on focus, collapses
-    /// back to 1-line after sending, and hides the model selector while a
-    /// single question is docked.
+    /// The message box is two rows at rest and in use: the input across the
+    /// whole first row, the model and the actions under it. The model gives
+    /// way while a single question is docked.
     @MainActor
-    func testComposerExpandsFullWidthOnFocusAndCollapsesWhenEmpty() throws {
+    func testComposerKeepsItsTwoRowsAndOffersTheModel() throws {
         openShip()
         let composer = app.textFields["composer"].firstMatch
         let send = app.buttons["send"].firstMatch
         let modelButton = app.buttons["composer-model"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        XCTAssertFalse(modelButton.exists, "collapsed composer hides Row 2 model selector")
-        let collapsedWidth = composer.frame.width
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "the model shows before the box has focus")
+        XCTAssertLessThanOrEqual(composer.frame.maxY, send.frame.minY + 4, "the input stays above the controls")
+        let width = composer.frame.width
 
         composer.tap()
-        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "focused composer shows Row 2 model selector")
-        XCTAssertGreaterThan(
-            composer.frame.width,
-            collapsedWidth + 40,
-            "expanded Row 1 input uses full capsule width without side button margins"
-        )
-        XCTAssertLessThanOrEqual(
-            composer.frame.maxY,
-            send.frame.minY + 4,
-            "expanded Row 1 input stays strictly above Row 2 controls"
-        )
-
         composer.typeText("hello two-row composer")
+        XCTAssertEqual(composer.frame.width, width, accuracy: 1, "focus and text leave the input's width alone")
         send.tap()
-        XCTAssertTrue(modelButton.waitForNonExistence(timeout: 5), "sending clears draft and collapses back to 1-line")
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5), "the model stays after a send")
 
         // On a thread with a single docked question, focusing does not offer the model selector.
         app.navigationBars.buttons.element(boundBy: 0).tap()

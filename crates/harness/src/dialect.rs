@@ -43,6 +43,10 @@ pub struct Dialect {
     /// one, whose dialect refuses a key it does not know.
     #[serde(skip)]
     pub chat_cache_key: bool,
+    /// Chat with structured reasoning replay and unified reasoning effort.
+    /// Set by the preset only for requests to its own endpoint.
+    #[serde(skip)]
+    pub open_router: bool,
     /// Keep explicit `prompt_cache_breakpoint` marks on input text.
     pub cache_breakpoints: bool,
     /// Send `url_citation` annotations with text offsets back on assistant

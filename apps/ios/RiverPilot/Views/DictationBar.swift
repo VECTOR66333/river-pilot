@@ -7,7 +7,6 @@ struct DictationBar<Entry: View, Stop: View, Submit: View>: View {
     let destination: Dictation.Destination
     let generation: Int
     let requestID: String?
-    let expanded: Bool
     @ViewBuilder let entry: () -> Entry
     @ViewBuilder let stop: () -> Stop
     @ViewBuilder let submit: () -> Submit
@@ -38,9 +37,9 @@ struct DictationBar<Entry: View, Stop: View, Submit: View>: View {
                 .padding(.top, 5)
                 .padding(.trailing, 5)
             }
-            ComposerLayout(expanded: expanded) {
+            ComposerLayout {
                 entry()
-                HStack(spacing: 4) {
+                HStack(spacing: 0) {
                     stop()
                     microphone(active: active)
                     // Done never occupies the Send target, even for a double tap.
@@ -73,13 +72,12 @@ struct DictationBar<Entry: View, Stop: View, Submit: View>: View {
     @ViewBuilder
     private func microphone(active: Bool) -> some View {
         if voice.supported == true || active {
-            Image(systemName: active ? "checkmark" : "mic.fill")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(active ? Theme.Palette.page : Color.primary)
-                .frame(width: 40, height: 40)
-                .background(active ? Theme.Palette.accent : Color.clear, in: Circle())
+            ComposerCircle(fill: active ? Theme.Palette.accent : Theme.Palette.inset) {
+                Image(systemName: active ? "checkmark" : "mic.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(active ? Theme.Palette.canvas : Color.primary)
+            }
                 .opacity(active && !voice.phase.canFinish ? 0.4 : 1)
-                .contentShape(Circle())
                 .gesture(MicPress(voice: voice, destination: destination, press: $press, direction: direction))
                 .accessibilityElement()
                 .accessibilityAddTraits(.isButton)
@@ -93,7 +91,7 @@ struct DictationBar<Entry: View, Stop: View, Submit: View>: View {
                 .onAppear { showedMic = true }
         } else if voice.supported == nil || showedMic {
             // Never put Stop under a second tap if the language becomes unavailable.
-            Color.clear.frame(width: 40, height: 40).allowsHitTesting(false)
+            Color.clear.frame(width: 36, height: 40).allowsHitTesting(false)
         }
     }
 }

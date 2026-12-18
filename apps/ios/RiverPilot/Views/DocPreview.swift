@@ -11,9 +11,17 @@ struct DocCard: Identifiable, Hashable {
     var completed = false
     var at: String?
     var revision: Double?
+    /// The computer asked for the document, and the one that owns it: empty for a card drawn from nothing.
+    var host = ""
+    var owner = ""
+    /// The owner's name, when more than one computer's documents share the list.
+    var computer: String?
 
     /// The version a preview was read for: a changed document is read again.
     var version: String { "\(id)|\(revision ?? 0)|\(at ?? "")" }
+    /// The card among every computer's.
+    var key: String { "\(owner)|\(id)" }
+    var ref: DocRef { DocRef(host: host, id: id) }
 
     init(_ plan: PlanSummary) {
         self.init(id: plan.id, title: plan.title, thread: plan.threadTitle, summary: plan.summary, progress: plan.tasks,
@@ -22,6 +30,16 @@ struct DocCard: Identifiable, Hashable {
 
     init(_ brief: BriefSummary) {
         self.init(id: brief.id, title: brief.title, thread: brief.threadTitle, summary: brief.summary, at: brief.at, revision: brief.revision)
+    }
+
+    init(_ plan: Listed<PlanSummary>, computer: String? = nil) {
+        self.init(plan.doc)
+        (host, owner, self.computer) = (plan.host, plan.owner, computer)
+    }
+
+    init(_ brief: Listed<BriefSummary>, computer: String? = nil) {
+        self.init(brief.doc)
+        (host, owner, self.computer) = (brief.host, brief.owner, computer)
     }
 
     private init(
@@ -95,6 +113,8 @@ struct DocCardView: View {
     let card: DocCard
     /// `nil` until the document is read.
     let preview: DocPreview?
+    /// A brief not yet read: a dot beside its name, which is set heavier.
+    var unread = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -102,16 +122,21 @@ struct DocCardView: View {
                 .frame(height: 196)
                 .padding(.bottom, 7)
                 .accessibilityHidden(true)
-            Text(card.thread ?? card.title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
+            HStack(spacing: 5) {
+                if unread {
+                    Circle().fill(Theme.Palette.unread).frame(width: 7, height: 7)
+                }
+                Text(card.thread ?? card.title)
+                    .font(.subheadline.weight(unread ? .semibold : .medium))
+                    .lineLimit(1)
+            }
             HStack(spacing: 4) {
                 if let status {
                     Image(systemName: status.symbol).foregroundStyle(status.color)
                     Text(status.words).foregroundStyle(status.color)
                 }
-                if let changed {
-                    Text(status == nil ? changed : "· \(changed)").foregroundStyle(Theme.Palette.muted)
+                if let caption {
+                    Text(status == nil ? caption : "· \(caption)").foregroundStyle(Theme.Palette.muted)
                 }
             }
             .font(.caption)
@@ -119,7 +144,14 @@ struct DocCardView: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([card.title, card.thread, status?.words, changed].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel(
+            [card.title, card.thread, unread ? "Unread" : nil, status?.words, changed, card.computer].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    /// When it last changed, and on which computer when there are several.
+    private var caption: String? {
+        let parts = [changed, card.computer].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var changed: String? { ISODate.parse(card.at).map { Theme.shortTime($0) } }

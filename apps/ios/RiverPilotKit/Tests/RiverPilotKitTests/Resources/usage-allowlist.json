@@ -1,0 +1,78 @@
+{
+  "app_foregrounded" : {
+
+  },
+  "app_opened" : {
+
+  },
+  "approval_answered" : {
+    "allow" : "flag"
+  },
+  "computer_paired" : {
+    "automatic" : "flag"
+  },
+  "dictation_started" : {
+
+  },
+  "link_opened" : {
+    "kind" : [
+      "brief",
+      "file",
+      "plan",
+      "pr",
+      "thread",
+      "web"
+    ]
+  },
+  "message_sent" : {
+    "after_turn" : "flag",
+    "attachments" : "count up to 10"
+  },
+  "question_answered" : {
+
+  },
+  "theme_changed" : {
+    "setting" : [
+      "mode",
+      "palette",
+      "pure_black"
+    ]
+  },
+  "thread_menu_action" : {
+    "action" : [
+      "kill",
+      "move_active",
+      "move_backlog",
+      "rename",
+      "retire",
+      "stop"
+    ]
+  },
+  "thread_started" : {
+    "queued" : "flag"
+  },
+  "view_opened" : {
+    "pane" : [
+      "main",
+      "settings"
+    ],
+    "view" : [
+      "appearance",
+      "brief",
+      "docs",
+      "home",
+      "licenses",
+      "needs",
+      "new_thread",
+      "notifications",
+      "pairing",
+      "plan",
+      "pr",
+      "prs",
+      "search",
+      "storage",
+      "thread",
+      "threads"
+    ]
+  }
+}

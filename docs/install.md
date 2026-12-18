@@ -253,8 +253,8 @@ comes with a launch offer, setup asks its service whether the offer is on
 before showing it ([Privacy](privacy.md#launch-offers-at-setup)). River Pilot calls each
 provider's own API: a typed key is checked before it is saved and kept out of
 `config.toml` (on macOS it goes to Keychain). Environment variables such as
-`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` also work, for
-development and automation. River Pilot sends no telemetry ([Privacy](privacy.md)).
+`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY`
+also work for development and automation. The desktop app sends no telemetry ([Privacy](privacy.md)).
 
 On a host without a window, `river-pilot-daemon onboard` sets and checks the same
 state from a shell (`~/.local/share/river-pilot/daemon/current/river-pilot-daemon` on a

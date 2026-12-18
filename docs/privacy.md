@@ -1,7 +1,8 @@
 # Privacy
 
 River Pilot runs on your machines, keeps your threads there, and sends no
-telemetry or usage analytics. Out of the box it
+telemetry. The only usage analytics are the iPhone app's ([Usage analytics
+in the iPhone app](#usage-analytics-in-the-iphone-app)). Out of the box it
 sends nothing anywhere except what your model providers need to answer, the
 update checks described below, and, during first-run setup, one question
 about a hosted account's launch offer ([Launch offers at
@@ -11,7 +12,7 @@ off the machine, and how to delete what River Pilot keeps.
 ## What leaves your machine
 
 **Settings → Privacy** gathers every flow that takes data off the
-machine. River Pilot sends no telemetry or usage analytics. Everything else is listed with a link to its
+machine. The desktop app sends no telemetry or usage analytics. Everything else is listed with a link to its
 own settings: model providers (each thread's messages, shared files and
 tool output go to its model's provider, which River Pilot also asks for its
 model list and checks answers; a provider you sign in to may also offer data
@@ -31,6 +32,11 @@ computer by and, for each paired phone, its public key and the id made from
 it, its name and platform, the model, system and app version it reports,
 how and from what address it last connected, the public address it reports
 for itself, and when it paired and was last active.
+
+The [OpenRouter preset](providers.md#openrouter) includes River Pilot’s name,
+public repository URL and app categories on requests to OpenRouter so it can
+count them in its public app rankings. These headers identify the app, not you
+or your work. They add no separate request and don’t go to custom servers.
 
 **Enable Tab completion** is on by default on desktop (and can be turned off
 per device), while no model is chosen by default in **Settings → Agent**.
@@ -140,6 +146,56 @@ publishes which relay it is on there, never its addresses.
 The list of paired phones stays on this computer. It is never replicated to
 linked hosts or sent anywhere else. Revoking a
 phone deletes its row and everything about it.
+
+## Usage analytics in the iPhone app
+
+The iPhone app reports which of its pages you open and which actions you
+take, so the ones nobody uses can be improved or removed. This is always on
+in the published app: there is no setting for it, and the app shows nothing
+about it. A build that names no Mixpanel project
+(`RIVER_PILOT_MIXPANEL_TOKEN`, see [Build-time
+settings](releasing.md#build-time-settings)), as one you build yourself is
+unless you set it, makes no event and has no install id, and the sample
+computer never reports. The desktop app, its daemon and the Android app have
+no usage analytics at all.
+
+The app posts events straight to Mixpanel's US servers
+(`api.mixpanel.com`), to the project the build names, with no Mixpanel
+library, no cookie and no advertising identifier. Each event carries:
+
+- its name and the properties in the table below, which are names written
+  in the app's source, flags and small counts;
+- a random install id, made the first time the app runs and kept until you
+  delete the app. Installing it again makes a new one, so Mixpanel sees a
+  new install;
+- the time, `iOS`, and the app's version.
+
+No event carries a thread's title, a message, a file name or path, a
+computer's name, an id of anything of yours, or anything you typed. The
+request asks Mixpanel not to derive a location from your IP address
+(`ip=0`), though Mixpanel's servers still see the address the request comes
+from. Events wait in memory for a few seconds to go together; one that
+cannot be sent is tried again while the app runs and is gone when it quits.
+
+| Event | Sent when | Properties |
+| --- | --- | --- |
+| `app_opened` | The app is opened and reaches the screen. | none |
+| `app_foregrounded` | The app comes back to the screen. | none |
+| `view_opened` | A page is shown. | `pane`: `main` or `settings`. `view`: for `main`, `threads`, `thread`, `docs`, `plan`, `brief`, `prs`, `pr`, `search`, `needs`, `new_thread`, `pairing`; for `settings`, `home`, `appearance`, `notifications`, `storage`, `licenses`. |
+| `message_sent` | You send a message to a thread. | `attachments`: how many, up to 10. `after_turn`: whether it waits for the turn to end. |
+| `thread_started` | You start a thread. | `queued`: whether its computer was away. |
+| `question_answered` | You answer a question. | none |
+| `approval_answered` | You allow or decline an approval. | `allow`: which. |
+| `dictation_started` | You start dictating. | none |
+| `computer_paired` | A computer is paired. | `automatic`: whether the app made a direct connection by itself. |
+| `thread_menu_action` | You act on a thread. | `action`: `retire`, `move_backlog`, `move_active`, `stop`, `kill` or `rename`. |
+| `link_opened` | You open a link in a message. | `kind`: `thread`, `plan`, `brief`, `pr`, `web` or `file`. |
+| `theme_changed` | You change the app's look. | `setting`: `mode`, `palette` or `pure_black`, never what you chose. |
+
+To stop the reports, delete the app or block `api.mixpanel.com`: the app
+works the same without them. Deleting the app deletes the install id. What Mixpanel
+already received stays in the publisher's Mixpanel project under an install
+id that nothing on your phone or computer still holds.
 
 ## Host links over Iroh
 

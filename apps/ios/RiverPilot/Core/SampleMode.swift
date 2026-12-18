@@ -11,6 +11,8 @@ import RiverPilotKit
 final class SampleMode {
     /// The sample's model while the user is in it.
     private(set) var model: AppModel?
+    /// The user left the sample to pair a computer: pairing opens on its first step, not the welcome.
+    var pairing = false
     /// Taking App Store screenshots: the computer has a plain name and no page offers the way out.
     let capturing: Bool
 
@@ -41,8 +43,11 @@ final class SampleMode {
         let computer = SampleComputer(name: capturing ? "Studio Mac" : "Sample computer")
         let opener = computer.opener
         let defaults = UserDefaults(suiteName: Self.suite) ?? .standard
-        // It opens as light or dark as the app is; a change made in it stays in it.
+        // It opens as light or dark, and in the theme, the app is; a change made in it stays in it.
         if let appearance = UserDefaults.standard.string(forKey: Appearance.key) { defaults.set(appearance, forKey: Appearance.key) }
+        if let palette = UserDefaults.standard.string(forKey: PaletteID.key) { defaults.set(palette, forKey: PaletteID.key) }
+        if UserDefaults.standard.bool(forKey: Theme.pureBlackKey) { defaults.set(true, forKey: Theme.pureBlackKey) }
+        pairing = false
         let sample = AppModel(
             keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(computer.pairing),
             transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore(),
@@ -51,6 +56,12 @@ final class SampleMode {
             outboxFile: Self.folder.appendingPathComponent("outbox.json"), isSample: true, autoDirectPair: false)
         model = sample
         sample.start()
+    }
+
+    /// Leaves the sample for the steps that pair a computer, past the welcome.
+    func leaveToPair() {
+        pairing = true
+        leave()
     }
 
     func leave() {

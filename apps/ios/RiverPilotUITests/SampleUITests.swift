@@ -56,14 +56,44 @@ final class SampleUITests: XCTestCase {
         XCTAssertTrue(leave.waitForExistence(timeout: 5))
         leave.tap()
         XCTAssertTrue(app.buttons["pairing-start"].firstMatch.waitForExistence(timeout: 10), "leaving goes back to the welcome")
+    }
 
-        // A choice made in the sample goes with it.
-        app.open(try XCTUnwrap(URL(string: link)))
-        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Needs you'")).firstMatch, "Threads can show only what waits")
-        XCTAssertTrue(row("Weekly run notes", in: app).waitForNonExistence(timeout: 10), "the quiet thread is left out")
-        tap(leave, "the sample can be left")
-        app.open(try XCTUnwrap(URL(string: link)))
-        XCTAssertTrue(row("Weekly run notes", in: app).waitForExistence(timeout: 15), "Threads shows all of them again")
+    /// The thread's header: finding text in it, and what its menu does.
+    @MainActor
+    func testFindsTextAndUsesTheThreadMenu() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-app-store-screenshots"]
+        app.launch()
+        open("Weekly run notes", in: app)
+
+        tap(app.buttons["find-in-thread"].firstMatch, "the thread can be searched")
+        type("SHARD", into: "find-field", in: app)
+        let count = app.staticTexts["find-count"].firstMatch
+        XCTAssertTrue(count.waitForExistence(timeout: 10), "the matches are counted")
+        XCTAssertEqual(count.label, "1 of 1")
+        XCTAssertTrue(app.descendants(matching: .any)["find-match"].firstMatch.waitForExistence(timeout: 5), "the message found is marked")
+        tap(app.buttons["find-done"].firstMatch, "the find bar closes")
+        XCTAssertTrue(app.descendants(matching: .any)["find-field"].firstMatch.waitForNonExistence(timeout: 5))
+
+        tap(app.buttons["thread-menu"].firstMatch, "the thread has a menu")
+        for item in ["Notifications", "Mark as unread", "Retire…"] {
+            XCTAssertTrue(app.buttons[item].firstMatch.waitForExistence(timeout: 5), "the menu offers \(item)")
+        }
+        tap(app.buttons["Rename…"].firstMatch, "the thread can be renamed")
+        // An alert's field keeps no identifier of its own.
+        let title = app.alerts.textFields.firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5), "the title can be typed")
+        title.typeText(" for Friday")
+        tap(app.alerts.buttons["Save"].firstMatch, "the title can be saved")
+
+        tap(app.buttons["thread-menu"].firstMatch, "the thread has a menu")
+        tap(app.buttons["Move to Backlog…"].firstMatch, "the thread can be moved")
+        tap(app.alerts.buttons["Move to Backlog"].firstMatch, "the move asks first")
+        XCTAssertTrue(app.alerts.firstMatch.waitForNonExistence(timeout: 5))
+        back(in: app)
+        tap(app.buttons["sidebar-options"].firstMatch, "the list has a menu")
+        tap(app.buttons["Backlog"].firstMatch, "the menu shows the backlog")
+        XCTAssertTrue(row("Weekly run notes for Friday", in: app).waitForExistence(timeout: 10), "under its new title")
     }
 
     /// `scripts/ios-test.sh screenshots <folder>` runs this alone and keeps each `appstore-` picture.

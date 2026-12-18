@@ -949,6 +949,104 @@ struct OutboxTests {
         #expect(sentDeliveries(socket, call: "command").map(\.delivery) == ["queue", "steer"])
     }
 
+    /// A build from before after-turn sends reads `delivery` as steer or
+    /// queue only: an unattempted `queue_after_turn` would steer into the
+    /// running turn, and be written back as a steer. It reads the plain file
+    /// and the attachments file, so neither may hold one.
+    @Test func aSendThatWaitsForTheTurnIsKeptFromAnEarlierBuildAndComesBackAsItWas() async throws {
+        let outbox = outbox()
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        func entry(_ id: String, command: String, delivery: SendDelivery = .steer, attachments: [RiverPilotKit.Attachment]? = nil, attempted: Bool = false) -> Outbox.Entry {
+            var send = PendingSend(
+                item: Item(id: id, threadId: "t1", kind: .user, text: id, state: .complete, attachments: attachments),
+                command: SendCommand(id: command, at: at), delivery: delivery)
+            send.attempted = attempted
+            return Outbox.Entry(host: "mac", send: send)
+        }
+        let file = RiverPilotKit.Attachment(path: "/att/spec.pdf", name: "spec.pdf", mediaType: "application/pdf")
+        let saved = [
+            entry("p1", command: "c1"), entry("q1", command: "c2", delivery: .afterTurn),
+            entry("a1", command: "c3", attachments: [file]),
+            entry("q2", command: "c4", delivery: .afterTurn, attachments: [file], attempted: true), entry("p2", command: "c5"),
+        ]
+        outbox.save(saved) { _ in }
+        await outbox.flushed()
+        #expect(try outbox.load() == saved)
+
+        // What the earlier build reads holds no send that waits for a turn.
+        func ids(_ file: URL) throws -> [String] {
+            let entries = try JSONDecoder().decode([JSONValue].self, from: Data(contentsOf: file))
+            for entry in entries { #expect(entry["send"]?["delivery"]?.stringValue == "steer") }
+            return entries.compactMap { $0["send"]?["item"]?["id"]?.stringValue }
+        }
+        #expect(try ids(outbox.file) == ["p1", "p2"])
+        #expect(try ids(outbox.attachmentsFile) == ["a1"])
+
+        // The earlier build delivers what it read, keeps a send of its own, and writes its two files.
+        let rollback = Outbox.Entry(host: "mac", send: PendingSend(item: Item(id: "p3", threadId: "t1", kind: .user, text: "p3", state: .complete), command: SendCommand(id: "c6", at: at)))
+        try JSONEncoder().encode([saved[4], rollback]).write(to: outbox.file)
+        try FileManager.default.removeItem(at: outbox.attachmentsFile)
+
+        // This build again: both come back, waiting for the turn under the commands they had, ahead of what came later.
+        let restored = try outbox.load()
+        #expect(restored.map(\.send.id) == ["q1", "q2", "p2", "p3"])
+        #expect(restored.map(\.send.delivery) == [.afterTurn, .afterTurn, .steer, .steer])
+        #expect(restored.map(\.send.command?.id) == ["c2", "c4", "c5", "c6"])
+        #expect(restored[0].send == saved[1].send && restored[1].send == saved[3].send)
+        #expect(restored[1].send.attempted && restored[1].send.item.attachments == [file])
+
+        // Once none waits, its file goes.
+        outbox.save([saved[4]]) { _ in }
+        await outbox.flushed()
+        #expect(!FileManager.default.fileExists(atPath: outbox.afterTurnFile.path))
+        #expect(try outbox.load() == [saved[4]])
+    }
+
+    /// A computer that does not keep a send for the turn's end refuses it,
+    /// and it becomes a steer: it moves from the file of sends that wait
+    /// to the plain file, or the attachments file. A save cut short between
+    /// the files, or one whose write fails, loses neither kind.
+    @Test func aSendThatStopsWaitingForTheTurnIsInAFileThroughoutItsMove() async throws {
+        let outbox = outbox()
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        let file = RiverPilotKit.Attachment(path: "/att/spec.pdf", name: "spec.pdf", mediaType: "application/pdf")
+        func entry(_ id: String, _ delivery: SendDelivery, attachments: [RiverPilotKit.Attachment]? = nil, error: String? = nil) -> Outbox.Entry {
+            let item = Item(id: id, threadId: "t1", kind: .user, text: id, state: .complete, attachments: attachments)
+            return Outbox.Entry(host: "mac", send: PendingSend(item: item, error: error, command: SendCommand(id: "c-\(id)", at: at), delivery: delivery))
+        }
+        func save(_ entries: [Outbox.Entry]) async -> Bool {
+            await withCheckedContinuation { saved in outbox.save(entries) { saved.resume(returning: $0 == nil) } }
+        }
+        let waiting = [entry("p1", .steer), entry("q1", .afterTurn), entry("q2", .afterTurn, attachments: [file]), entry("q3", .afterTurn)]
+        let refused = [
+            waiting[0], entry("q1", .steer, error: SendDelivery.afterTurnRefusal),
+            entry("q2", .steer, attachments: [file], error: SendDelivery.afterTurnRefusal), waiting[3],
+        ]
+        #expect(await save(waiting))
+        let before = try Data(contentsOf: outbox.afterTurnFile)
+
+        // Cut short after the files the two now belong in, before the one they leave: each is in two files, and reads as one.
+        #expect(await save(refused))
+        try before.write(to: outbox.afterTurnFile)
+        #expect(try outbox.load() == refused, "one of each, as the newer save left it, in order")
+
+        // A write that fails for the file a send moves to leaves it in the file it was in.
+        for blocked in [outbox.file, outbox.attachmentsFile] {
+            #expect(await save(waiting))
+            try? FileManager.default.removeItem(at: blocked)
+            try FileManager.default.createDirectory(at: blocked.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+            #expect(await save(refused) == false)
+            let kept = try JSONDecoder().decode([JSONValue].self, from: Data(contentsOf: outbox.afterTurnFile))
+            #expect(kept.compactMap { $0["send"]?["item"]?["id"]?.stringValue } == ["q1", "q2", "q3"], "what waited is still kept")
+            try FileManager.default.removeItem(at: blocked)
+        }
+        // With the way clear the move ends, and each is in one file.
+        #expect(await save(refused))
+        #expect(try outbox.load() == refused)
+        let left = try JSONDecoder().decode([JSONValue].self, from: Data(contentsOf: outbox.afterTurnFile))
+        #expect(left.compactMap { $0["send"]?["item"]?["id"]?.stringValue } == ["q3"])
+    }
+
     @Test func pendingSendCodableIsBackwardsAndRollbackCompatible() throws {
         func decoded(attempted: Bool, delivery: String?) throws -> PendingSend {
             let field = delivery.map { #","delivery":""# + $0 + #"""# } ?? ""

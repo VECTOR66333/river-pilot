@@ -5,55 +5,72 @@ import SwiftUI
 /// here and never name a system colour or a literal radius themselves.
 ///
 /// Colours live in `Assets.xcassets/Theme`, each with a light and a dark
-/// value: the desktop's River Pilot theme (`src/style.css`), warm graphite and ink,
-/// under its token names so the two apps and Android can share one table.
-/// Colour means state and nothing else: amber needs you, red stopped or
-/// failed, green passed, blue unread. Buttons and links are ink.
+/// value: cool greys and ink, after the native app's `PilotTheme`.
+/// Colour means state or a warp and nothing else: amber needs you, red stopped
+/// or failed, green passed, blue unread. Buttons and links are ink.
 enum Theme {
     enum Palette {
-        /// The ground every page sits on.
-        static let page = Color(.Theme.page)
+        /// The ground every page sits on, but a conversation.
+        static let page = Theme.themed(.page, UIColor(resource: .Theme.page))
+        /// A conversation's ground.
+        static let canvas = Theme.themed(.canvas, UIColor(resource: .Theme.canvas))
+        /// What floats over a conversation or groups work in it: the message box, a run of work.
+        static let panel = Theme.themed(.panel, UIColor(resource: .Theme.panel))
         /// What the user acts on: question, approval and project cards.
-        static let card = Color(.Theme.card)
+        static let card = Theme.themed(.card, UIColor(resource: .Theme.card))
         /// A block set into a card or the page: options, code, strips.
-        static let surface = Color(.Theme.surface)
+        static let surface = Theme.themed(.surface, UIColor(resource: .Theme.surface))
         /// A block set into a surface: code inside a card, a pressed control.
-        static let inset = Color(.Theme.inset)
+        static let inset = Theme.themed(.inset, UIColor(resource: .Theme.inset))
+        /// Under a finger.
+        static let pressed = Theme.themed(.pressed, UIColor(resource: .Theme.pressed))
+        /// Behind inline code.
+        static let code = Theme.themed(.code, UIColor(resource: .Theme.code))
         /// Hairlines between rows and around cards.
-        static let border = Color(.Theme.border)
-        static let muted = Color(.Theme.muted)
-        static let subtle = Color(.Theme.subtle)
+        static let border = Theme.themed(.border, UIColor(resource: .Theme.border))
+        /// The outline of a button with no fill, which has to be seen on its own.
+        static let controlBorder = Theme.themed(.controlBorder, UIColor(resource: .Theme.controlBorder))
+        static let muted = Theme.themed(.muted, UIColor(resource: .Theme.muted))
+        static let subtle = Theme.themed(.subtle, UIColor(resource: .Theme.subtle))
         /// The ink: buttons, links, Send. `AccentColor` in the asset catalog,
         /// named so a toolbar's vibrancy or a tint cannot restyle it.
-        static let accent = Color("AccentColor")
-        static let unread = Color(.Theme.unread)
+        static let accent = Theme.themed(.accent, UIColor(named: "AccentColor") ?? .label)
+        static let unread = Theme.themed(.unread, UIColor(resource: .Theme.unread))
         /// The one amber for whatever waits on the user, the same in light and dark.
         static let needsYou = Color(.Theme.needsYou)
+        /// The same amber as a small mark or text, dark enough to read on a light page.
+        static let needsYouMark = Color(.Theme.needsYouMark)
         /// Figures and text drawn on `needsYou`.
         static let needsYouInk = Color(.Theme.needsYouInk)
-        static let error = Color(.Theme.error)
-        static let warning = Color(.Theme.warning)
-        static let success = Color(.Theme.success)
+        static let error = Theme.themed(.error, UIColor(resource: .Theme.error))
+        static let warning = Theme.themed(.warning, UIColor(resource: .Theme.warning))
+        static let success = Theme.themed(.success, UIColor(resource: .Theme.success))
         /// The bar's quiet threads.
-        static let quiet = Color(.Theme.quiet)
+        static let quiet = Theme.themed(.quiet, UIColor(resource: .Theme.quiet))
         /// The user's own message.
-        static let userBubble = Color(.Theme.bubble)
-        /// Behind a request docked above the message box.
-        static let needsYouWash = needsYou.opacity(0.16)
+        static let userBubble = Theme.themed(.bubble, UIColor(resource: .Theme.bubble))
 
-        /// A project's colour, by the index the host gives it: the desktop's
-        /// `--warp-N` hues at a calm chroma, so a tinted card stays readable.
-        static func warp(_ index: Int) -> Color {
-            let hues: [Double] = [250, 155, 65, 305, 20, 200, 350, 110, 300, 280, 325, 350, 27, 10]
-            let hue = hues[abs(index) % hues.count] / 360
-            return Color(hue: hue, saturation: 0.42, brightness: 0.62)
+        /// The desktop's `--warp-N` colours (OKLCH) as sRGB, light and dark.
+        private static let warps: [(light: UInt32, dark: UInt32)] = [
+            (0x4675A4, 0x8AB5E3), (0x42815A, 0x88C19B), (0x966634, 0xD5A77B), (0x7E649C, 0xBDA5DA), (0x9F5B5C, 0xE09D9C),
+            (0x118186, 0x6FC1C5), (0x995B79, 0xD99CB8), (0x757633, 0xB4B67A), (0x7233BB, 0xB88DFF), (0x5449D0, 0x979CFF),
+            (0x9827A0, 0xDF7BE5), (0xB8217C, 0xF780BC), (0xBE1219, 0xFF7266), (0xA90042, 0xF55A7D),
+        ]
+        private static let warpColors: [Color] = warps.map { pair in
+            Color(uiColor: UIColor { traits in
+                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
+                return UIColor(
+                    red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+            })
         }
 
-        /// A project card's ground: the card tinted with its project's colour.
-        static func tint(_ index: Int?) -> Color {
-            guard let index else { return card }
-            return card.mix(with: warp(index), by: 0.1)
-        }
+        /// A warp's colour, by the index the host gives it.
+        static func warp(_ index: Int) -> Color { warpColors[abs(index % warpColors.count)] }
+
+        /// A warp card's ground: the system's card with a trace of the warp's colour. Threads in no warp share a plain one.
+        static func warpFill(_ index: Int?) -> Color { index.map { card.mix(with: warp($0), by: 0.06) } ?? card }
+        /// The outline of that card.
+        static func warpEdge(_ index: Int?) -> Color { index.map { warp($0).opacity(0.26) } ?? border }
     }
 
     /// River Pilot's launch colours, behind the welcome and pairing pages in light
@@ -78,9 +95,13 @@ enum Theme {
         /// Options and strips set into a card.
         static let control: CGFloat = 12
         /// Message bubbles.
-        static let bubble: CGFloat = 20
+        static let bubble: CGFloat = 12
         /// Question, approval and project cards.
-        static let card: CGFloat = 22
+        static let card: CGFloat = 16
+        /// A warp's card in the thread list, and the bar above it.
+        nonisolated static let warp: CGFloat = 14
+        /// The message box.
+        static let composer: CGFloat = 22
     }
 
     /// Text styles, all Dynamic Type.
@@ -92,8 +113,15 @@ enum Theme {
         /// Text in cards, sheets and controls, and every text that sets no
         /// font: a step under the system's body.
         static let body = Font.subheadline
-        /// A transcript's messages, a step up from `body` for reading.
-        static let reading = Font.callout
+        /// A transcript's messages.
+        static let reading = Font.subheadline
+        /// A thread in the list, one line of it, and what sits at its end.
+        static let threadRow = Font.callout
+        static let threadRowUnread = Font.callout.weight(.semibold)
+        static let threadAge = Font.footnote.monospacedDigit()
+        static let badge = Font.caption.weight(.semibold).monospacedDigit()
+        /// A warp's name over its threads.
+        static let warpName = Font.callout.weight(.semibold)
         static let rowTitle = Font.callout
         static let rowTitleUnread = Font.callout.weight(.semibold)
         static let detail = Font.footnote
@@ -107,19 +135,22 @@ enum Theme {
         static let margin: CGFloat = 20
         /// Between a transcript's entries, and what a message of the user's adds above it,
         /// so each question stands with its answer.
-        static let entryGap: CGFloat = 14
-        static let turnGap: CGFloat = 14
+        static let entryGap: CGFloat = 12
+        static let turnGap: CGFloat = 10
+        /// Side margins of a conversation, and of the thread list.
+        static let reading: CGFloat = 16
+        static let list: CGFloat = 14
         /// What a root page leaves clear at its foot for the tab bar.
         static let dockClearance: CGFloat = 96
         /// The floating dock including its bottom padding.
         static let dockHeight: CGFloat = 58
         /// The Mac's mark and the round buttons at a root page's top: one size, smaller than the bar's own.
-        static let barButton: CGFloat = 34
+        static let barButton: CGFloat = 44
     }
 
     /// A message of the user's: its last corner points at the edge it was sent from.
     static let bubble = UnevenRoundedRectangle(
-        topLeadingRadius: Radius.bubble, bottomLeadingRadius: Radius.bubble, bottomTrailingRadius: 6, topTrailingRadius: Radius.bubble, style: .continuous)
+        topLeadingRadius: Radius.bubble, bottomLeadingRadius: Radius.bubble, bottomTrailingRadius: 3, topTrailingRadius: Radius.bubble, style: .continuous)
 
     static func shape(_ radius: CGFloat) -> RoundedRectangle {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -131,6 +162,23 @@ enum Theme {
         let at = Double(step) / 16
         let t = min(1, at / 0.75)
         return Gradient.Stop(color: .black.opacity(1 - 0.98 * t * t * (3 - 2 * t)), location: at)
+    }
+
+    /// How long ago, in one step: "now", "4m", "3h", "2d", then the date.
+    static func age(_ date: Date, now: Date = Date()) -> String {
+        let seconds = now.timeIntervalSince(date)
+        if seconds < 60 { return "now" }
+        if seconds < 60 * 60 { return "\(Int(seconds / 60))m" }
+        if seconds < 24 * 60 * 60 { return "\(Int(seconds / 3600))h" }
+        if seconds < 30 * 24 * 60 * 60 { return "\(Int(seconds / 86400))d" }
+        return date.formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    /// When a message was sent: the time today, else with its day.
+    static func sentTime(_ date: Date) -> String {
+        Calendar.current.isDateInToday(date)
+            ? date.formatted(date: .omitted, time: .shortened)
+            : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
     }
 
     /// A time as short as a row has room for: "now", "4m", "9:12" today,
@@ -161,6 +209,31 @@ extension View {
         }
     }
 
+    /// As `fadesTowardFoot`, and fading out behind the top bar: whole just below it, gone by the
+    /// status bar. There from the first frame, where the system's soft edge waits for a push to settle.
+    func fadesTowardHeadAndFoot(foot: CGFloat = 130) -> some View {
+        mask {
+            GeometryReader { geometry in
+                let bar = geometry.safeAreaInsets.top
+                let fade = min(bar, 56)
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: bar - fade)
+                    LinearGradient(stops: Theme.footFade, startPoint: .bottom, endPoint: .top).frame(height: fade + 6)
+                    Color.black
+                    LinearGradient(stops: Theme.footFade, startPoint: .top, endPoint: .bottom).frame(height: foot)
+                }
+                .ignoresSafeArea()
+            }
+        }
+    }
+
+    /// Turns off the system's own effect where a scroll view's content passes under the top bar, on
+    /// iOS 26 and later, for a view that draws its own.
+    @ViewBuilder
+    func noSystemTopScrollEdge() -> some View {
+        if #available(iOS 26, *) { scrollEdgeEffectHidden(true, for: .top) } else { self }
+    }
+
     /// The floating chrome's material: Liquid Glass on iOS 26 and later, a
     /// thick material with a hairline before it.
     @ViewBuilder
@@ -186,7 +259,7 @@ extension ThreadMark.Tone {
         switch self {
         case .text: .primary
         case .unread: Theme.Palette.unread
-        case .needsYou: Theme.Palette.needsYou
+        case .needsYou: Theme.Palette.needsYouMark
         case .error: Theme.Palette.error
         case .muted: Theme.Palette.muted
         case .subtle: Theme.Palette.subtle
@@ -223,16 +296,15 @@ extension FleetState {
 /// state in words to VoiceOver.
 struct StatusMark: View {
     let mark: ThreadMark
+    /// A working arc turns. Only the thread list asks for it: a still mark is the same in every picture.
+    var spins = false
     @ScaledMetric(relativeTo: .body) private var unit: CGFloat = 1
 
     var body: some View {
         ZStack {
             switch mark.shape {
             case .arc:
-                Circle().trim(from: 0, to: 0.75)
-                    .stroke(style: StrokeStyle(lineWidth: 2 * unit, lineCap: .round))
-                    .rotationEffect(.degrees(-45))
-                    .frame(width: 10 * unit, height: 10 * unit)
+                WorkingArc(unit: unit, spins: spins)
             case .diamond:
                 RoundedRectangle(cornerRadius: unit)
                     .frame(width: 7.5 * unit, height: 7.5 * unit)
@@ -258,6 +330,198 @@ struct StatusMark: View {
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// The working mark's arc. It turns on a clock of its own, so nothing around
+/// it is drawn again; it stops off screen (the list drops the row), in the
+/// background, and with Reduce Motion.
+private struct WorkingArc: View {
+    let unit: CGFloat
+    let spins: Bool
+    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.scenePhase) private var phase
+
+    /// One turn, in seconds.
+    private static let turn = 0.95
+
+    var body: some View {
+        if spins && !still {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: phase != .active)) { context in
+                let turns = context.date.timeIntervalSinceReferenceDate / Self.turn
+                arc.rotationEffect(.degrees(-45 + 360 * (turns - turns.rounded(.down))))
+            }
+        } else {
+            arc.rotationEffect(.degrees(-45))
+        }
+    }
+
+    private var arc: some View {
+        Circle().trim(from: 0, to: 0.75)
+            .stroke(style: StrokeStyle(lineWidth: 2 * unit, lineCap: .round))
+            .frame(width: 10 * unit, height: 10 * unit)
+    }
+}
+
+/// A slow pulse for a mark whose computer is syncing, on a clock of its own
+/// as the working arc's; still with Reduce Motion.
+private struct SyncPulse: ViewModifier {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.scenePhase) private var phase
+
+    private static let period = 1.2
+
+    func body(content: Content) -> some View {
+        if active && !still {
+            TimelineView(.animation(minimumInterval: 1.0 / 20, paused: phase != .active)) { context in
+                let wave = cos(context.date.timeIntervalSinceReferenceDate / Self.period * 2 * .pi)
+                content.opacity(0.65 + 0.35 * wave)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// The desktop's mark for the thread that acts for the user, the Chief of
+/// Staff: a person with a star. Genesis draws its
+/// own, as on the desktop: three blades in a ring, on a 24-unit grid.
+struct DelegateMark: View {
+    @ScaledMetric(relativeTo: .footnote) private var side: CGFloat = 13
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Group {
+            if palette == .genesis {
+                let unit = (side + 3) / 24
+                ZStack {
+                    Circle().inset(by: 1.1 * unit).stroke(lineWidth: max(unit, 0.8))
+                    Circle().inset(by: 3.8 * unit)
+                        .stroke(style: StrokeStyle(lineWidth: max(0.7 * unit, 0.5), dash: [2.4 * unit, 1.5 * unit]))
+                    Blades().fill()
+                }
+                .foregroundStyle(Theme.Palette.accent)
+                .frame(width: side + 3, height: side + 3)
+            } else {
+                // A person in outline with a star where the right shoulder would be, on a 24-unit grid.
+                PersonWithStar()
+                    .stroke(Theme.Palette.accent, style: StrokeStyle(lineWidth: (side + 4) / 12, lineCap: .round, lineJoin: .round))
+                    .frame(width: side + 4, height: side + 4)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private nonisolated struct PersonWithStar: Shape {
+        func path(in rect: CGRect) -> Path {
+            let unit = min(rect.width, rect.height) / 24
+            func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * unit, y: rect.minY + y * unit) }
+            var path = Path()
+            path.addEllipse(in: CGRect(x: rect.minX + 8 * unit, y: rect.minY + 3 * unit, width: 8 * unit, height: 8 * unit))
+            path.move(to: at(6, 21))
+            path.addLine(to: at(6, 19))
+            path.addQuadCurve(to: at(10, 15), control: at(6, 15))
+            path.addLine(to: at(10.5, 15))
+            let centre = CGPoint(x: 17.8, y: 18.3)
+            for point in 0..<10 {
+                let radius: CGFloat = point.isMultiple(of: 2) ? 4 : 1.9
+                let angle = -CGFloat.pi / 2 + CGFloat(point) * .pi / 5
+                let corner = at(centre.x + radius * cos(angle), centre.y + radius * sin(angle))
+                if point == 0 { path.move(to: corner) } else { path.addLine(to: corner) }
+            }
+            path.closeSubpath()
+            return path
+        }
+    }
+
+    /// Genesis's three blades, each the one before it turned a third of the way round.
+    private nonisolated struct Blades: Shape {
+        func path(in rect: CGRect) -> Path {
+            let unit = min(rect.width, rect.height) / 24
+            var blade = Path()
+            blade.move(to: CGPoint(x: 12.7, y: 11.3))
+            blade.addLine(to: CGPoint(x: 12.7, y: 3.1))
+            blade.addLine(to: CGPoint(x: 15.9, y: 4.95))
+            blade.addLine(to: CGPoint(x: 15.9, y: 13.15))
+            blade.closeSubpath()
+            var path = Path()
+            for turn in 0..<3 {
+                let spin = CGAffineTransform(translationX: 12, y: 12)
+                    .rotated(by: CGFloat(turn) * 2 * .pi / 3)
+                    .translatedBy(x: -12, y: -12)
+                path.addPath(blade.applying(spin))
+            }
+            return path.applying(CGAffineTransform(scaleX: unit, y: unit).concatenating(CGAffineTransform(translationX: rect.minX, y: rect.minY)))
+        }
+    }
+
+}
+
+/// The computer a thread runs on, as the desktop draws it: a laptop or a
+/// server, struck through in red while it is offline.
+struct HostGlyph: View {
+    let name: String
+    var online = true
+    /// Tells a third computer and later ones apart.
+    var tint: Color?
+    /// The phone is loading this computer's threads: the glyph pulses.
+    var syncing = false
+    @ScaledMetric(relativeTo: .caption) private var side: CGFloat = 12
+
+    static func isLaptop(_ name: String) -> Bool {
+        ["mac", "book", "studio"].contains { name.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// A computer's own muted colour, the same on every launch.
+    static func tint(_ hostId: String) -> Color {
+        let hash = hostId.utf8.reduce(UInt32(2_166_136_261)) { ($0 ^ UInt32($1)) &* 16_777_619 }
+        return Theme.Palette.warp(Int(hash % 8))
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let unit = min(size.width, size.height) / 16
+            func box(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
+                CGRect(x: x * unit, y: y * unit, width: width * unit, height: height * unit)
+            }
+            let corner = CGSize(width: unit, height: unit)
+            var lines = Path()
+            if Self.isLaptop(name) {
+                lines.addRoundedRect(in: box(2.5, 3.5, 11, 7), cornerSize: corner)
+                lines.move(to: CGPoint(x: unit, y: 12.5 * unit))
+                lines.addLine(to: CGPoint(x: 15 * unit, y: 12.5 * unit))
+            } else {
+                for y in [2.5, 9] as [CGFloat] {
+                    lines.addRoundedRect(in: box(2.5, y, 11, 4.5), cornerSize: corner)
+                    context.fill(Path(ellipseIn: box(4.1, y + 1.35, 1.8, 1.8)), with: .foreground)
+                }
+            }
+            if !online {
+                lines.move(to: CGPoint(x: 2 * unit, y: 14 * unit))
+                lines.addLine(to: CGPoint(x: 14 * unit, y: 2 * unit))
+            }
+            context.stroke(lines, with: .foreground, style: StrokeStyle(lineWidth: 1.3 * unit, lineCap: .round))
+        }
+        .foregroundStyle(online ? (tint ?? Theme.Palette.muted).opacity(tint == nil ? (syncing ? 0.9 : 0.6) : 0.85) : Theme.Palette.error)
+        .frame(width: side, height: side)
+        .modifier(SyncPulse(active: syncing && online))
+        .accessibilityHidden(true)
+    }
+}
+
+/// How many things wait on the user, in the one amber.
+struct NeedsBadge: View {
+    let count: Int
+
+    var body: some View {
+        Text("\(count)")
+            .font(Theme.Typeface.badge)
+            .foregroundStyle(Theme.Palette.needsYouInk)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 20, minHeight: 20)
+            .background(Theme.Palette.needsYou, in: Capsule())
+            .accessibilityHidden(true)
     }
 }
 

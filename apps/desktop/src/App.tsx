@@ -417,7 +417,7 @@ import { RenameDialog } from './RenameDialog';
 import { WarpDialog, type WarpDialogTarget } from './WarpDialog';
 import { workRange } from './workLog';
 import { threadStyleProperties, warpStyleProperties } from './warpStyle';
-import { modelWindow, Palette, windowChoices, windowProviders } from './Palette';
+import { modelWindow, Palette, retainedWindow, windowChoices, windowProviders } from './Palette';
 import { CommandPalette } from './CommandPalette';
 import { modelEffort, modelEfforts, threadContextWindow } from './models';
 import { ContextMenu } from './ContextMenu';
@@ -4604,17 +4604,14 @@ export function App() {
             let contextWindow = threadContextWindow(target);
             // The windows a model offers on that host, by its providers, as
             // `useLoadedModels` reads them.
-            const providers = windowProviders(
-              currentConfig,
-              host,
-              canListHost ? loadedModels(currentConfig, host) : undefined,
-            );
+            const list = canListHost ? loadedModels(currentConfig, host) : undefined;
+            const providers = windowProviders(currentConfig, host, list);
             // What the thread runs with now, as each choice takes effect.
             const effective = (model: string, effort: string, contextWindow: number | null) =>
               [
                 model,
                 modelEffort(model, effort, host),
-                contextWindow ?? modelWindow(currentConfig, model, providers),
+                contextWindow ?? modelWindow(currentConfig, model, providers, list),
               ].join('\u0000');
             const before = effective(model, effort, contextWindow);
             for (const step of actions) {
@@ -4623,19 +4620,21 @@ export function App() {
                 if (!next || next === model) continue;
                 model = next;
                 effort = modelEffort(model, effort, host);
-                if (
-                  contextWindow !== null &&
-                  !windowChoices(currentConfig, model, providers).includes(contextWindow)
-                )
-                  contextWindow = null;
+                contextWindow = retainedWindow(
+                  currentConfig,
+                  model,
+                  providers,
+                  list,
+                  contextWindow,
+                );
               } else if (step === 'cycle_effort') {
                 const efforts = modelEfforts(model, host);
                 if (efforts.length === 0) continue;
                 effort =
                   efforts[(efforts.indexOf(modelEffort(model, effort, host)) + 1) % efforts.length];
               } else {
-                const windows = windowChoices(currentConfig, model, providers);
-                const defaultWindow = modelWindow(currentConfig, model, providers);
+                const windows = windowChoices(currentConfig, model, providers, list);
+                const defaultWindow = modelWindow(currentConfig, model, providers, list);
                 const next =
                   windows[(windows.indexOf(contextWindow ?? defaultWindow) + 1) % windows.length];
                 contextWindow = next === defaultWindow ? null : next;
@@ -4646,12 +4645,9 @@ export function App() {
             if (effective(model, effort, contextWindow) === before) return;
             commit({ action: 'set_model', id: target.id, model, effort, contextWindow });
           };
-          // Ensure listed effort metadata is loaded before cycling efforts or
-          // switching to a favorite model on a cold launch without the picker.
-          const loading =
-            action !== 'cycle_context' && canListHost
-              ? ensureModelCatalog(config, host)
-              : undefined;
+          // Efforts and context windows can both come from the catalog.
+          // Only the host running this thread knows what its providers offer.
+          const loading = canListHost ? ensureModelCatalog(config, host) : undefined;
           if (!loading) {
             applyCycles(local, config, [action]);
             break;

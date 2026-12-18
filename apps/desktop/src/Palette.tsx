@@ -92,8 +92,9 @@ export function modelWindow(
   config: Config,
   model: string,
   providers: readonly string[] | null,
+  list?: ModelList,
 ): number {
-  return windowChoices(config, model, providers)[0];
+  return windowChoices(config, model, providers, list)[0];
 }
 
 export function windowLabel(tokens: number): string {
@@ -130,7 +131,11 @@ export function windowChoices(
   config: Config,
   model: string,
   providers: readonly string[] | null,
+  list?: ModelList,
 ): number[] {
+  // The serving host only supplies this if it has no configured tiers.
+  const listed = list?.models.find((entry) => entry.id === model)?.defaultContextWindow;
+  if (listed) return [listed];
   const lookup = (name: string) => {
     const exact = config.models[name];
     if (exact) return exact.contextWindows;
@@ -150,7 +155,34 @@ export function windowChoices(
     provider && (providers === null || providers.includes(provider))
       ? model.slice(slash + 1)
       : undefined;
-  return lookup(model) ?? (bare ? lookup(bare) : undefined) ?? [200_000, 1_000_000];
+  return lookup(model) ?? (bare ? lookup(bare) : undefined) ?? fallbackWindows;
+}
+
+const fallbackWindows = [200_000, 1_000_000];
+
+/** A cold menu can offer configured tiers immediately, but must not offer
+ * fallback overrides before the serving host reports its model defaults. */
+export function useWindowChoices(config: Config, model: string, host?: string): number[] {
+  const { list, error } = useModelCatalog(config, host);
+  const windows = windowChoices(config, model, windowProviders(config, host, list), list);
+  // An older hub cannot list models but still accepts its legacy tiers.
+  return !list && !error && windows === fallbackWindows ? [] : windows;
+}
+
+/** A listed default is not itself a tier the host will accept in set_model.
+ * Only keep an explicit choice when switching to a configured tier. */
+export function retainedWindow(
+  config: Config,
+  model: string,
+  providers: readonly string[] | null,
+  list: ModelList | undefined,
+  chosen: number | null,
+) {
+  return chosen !== null &&
+    !list?.models.find((entry) => entry.id === model)?.defaultContextWindow &&
+    windowChoices(config, model, providers).includes(chosen)
+    ? chosen
+    : null;
 }
 
 /**
@@ -486,11 +518,23 @@ export function Palette({
   const efforts = modelEfforts(highlighted ?? current, host);
   const selectedEffort = modelEffort(highlighted ?? current, effort, host);
   const providers = windowProviders(config, host, list);
-  const windows = windowChoices(config, highlighted ?? current, providers);
+  const option = rows[cursor]?.model;
+  const windows = windowChoices(config, highlighted ?? current, providers, list);
   /** The window the model runs with when none is chosen. */
-  const defaultWindow = modelWindow(config, highlighted ?? current, providers);
+  const defaultWindow = windows[0];
+  // Before the host learned a model's default, it accepted the fallback
+  // tiers. Keep the thread's saved tier available for effort-only edits.
+  const savedWindow =
+    highlighted === current &&
+    option?.defaultContextWindow &&
+    currentWindow &&
+    fallbackWindows.includes(currentWindow)
+      ? currentWindow
+      : null;
   const selectedWindow =
-    chosenWindow !== null && windows.includes(chosenWindow) ? chosenWindow : null;
+    savedWindow && chosenWindow === savedWindow
+      ? savedWindow
+      : retainedWindow(config, highlighted ?? current, providers, list, chosenWindow);
   if (windowModel !== (highlighted ?? current)) {
     setWindowModel(highlighted ?? current);
     setChosenWindow(selectedWindow);
@@ -721,6 +765,24 @@ export function Palette({
             {!(noModels && !highlighted) && (
               <div className="palette-footer">
                 <ModelHeading list={effectiveList} id={highlighted} />
+                {(option?.images !== undefined || option?.tools !== undefined) && (
+                  <small>
+                    {[
+                      option.images === undefined
+                        ? null
+                        : option.images
+                          ? 'Image input'
+                          : 'No image input',
+                      option.tools === undefined
+                        ? null
+                        : option.tools
+                          ? 'Tool calls'
+                          : 'No tool calls',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </small>
+                )}
                 {highlighted && (
                   <>
                     <section className="palette-setting">
@@ -756,9 +818,9 @@ export function Palette({
                         role="radiogroup"
                         aria-label="Context window"
                       >
-                        {(windows.includes(defaultWindow)
-                          ? windows
-                          : [defaultWindow, ...windows]
+                        {(savedWindow && !windows.includes(savedWindow)
+                          ? [...windows, savedWindow]
+                          : windows
                         ).map((tokens) => {
                           const isDefault = tokens === defaultWindow;
                           const checked = isDefault

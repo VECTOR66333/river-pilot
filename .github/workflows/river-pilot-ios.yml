@@ -279,6 +279,9 @@ jobs:
           # The pages Settings links to; unset, the app shows no link (apps/ios/README.md).
           RIVER_PILOT_PRIVACY_URL: ${{ vars.RIVER_PILOT_PRIVACY_URL }}
           RIVER_PILOT_SUPPORT_URL: ${{ vars.RIVER_PILOT_SUPPORT_URL }}
+          # The Mixpanel project usage analytics report to; unset, the build reports nothing
+          # (docs/privacy.md).
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
           # The TestFlight groups the build joins, by name, separated by commas; unset, none
           # (apps/ios/README.md).
           IOS_TESTFLIGHT_GROUPS: ${{ secrets.IOS_TESTFLIGHT_GROUPS }}

@@ -1,6 +1,6 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -309,6 +309,11 @@ async fn resolve(core: &Core, cwds: Vec<String>, before: HashMap<String, String>
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) async fn lookup_for_test(cwd: &str) -> Result<String> {
+    lookup(cwd).await
+}
+
 async fn lookup(cwd: &str) -> Result<String> {
     ensure!(
         tokio::fs::try_exists(cwd)
@@ -319,6 +324,10 @@ async fn lookup(cwd: &str) -> Result<String> {
     let _permit = tokio::time::timeout(Duration::from_secs(30), REFRESHES.acquire())
         .await
         .context("Waiting for a workspace repository refresh slot timed out")??;
+    if let Some(reason) = crate::git::checkout_risky_git_config_reason(Path::new(cwd), false).await
+    {
+        bail!("{reason}");
+    }
     let operation = Operation::new();
     if let Ok(output) =
         crate::workflow::gh(&operation, cwd, &["repo", "view", "--json", "url"]).await

@@ -156,6 +156,7 @@ pub(crate) async fn read_in_mode(
             reason: Unavailable::NoWorkspace,
         });
     }
+    crate::git::ensure_no_exec_for_shared_probe(cwd, check).await?;
     let probe_helpers = if check.is_some_and(|(policy, _)| policy.may_require_sandbox()) {
         crate::git::DisabledGitHelpers::baseline_envs()
     } else {
@@ -193,10 +194,18 @@ pub(crate) async fn read_in_mode(
     .await
     .ok()
     .map(|raw| raw.trim_end_matches(['\r', '\n']).to_owned());
-    let sandboxed = match check {
-        Some((policy, tid)) => policy.matches_async(tid, cwd, common_dir.as_deref()).await,
-        None => false,
+    let unsandboxed_guard = match check {
+        Some((policy, tid)) => {
+            policy
+                .enter_unsandboxed_async(tid, &[cwd], common_dir.as_deref())
+                .await
+        }
+        None => None,
     };
+    let sandboxed = (check.is_some() && unsandboxed_guard.is_none())
+        || crate::git::checkout_risky_git_config_reason(Path::new(cwd), false)
+            .await
+            .is_some();
     let helpers = if sandboxed {
         crate::git::disabled_helpers(operation, cwd).await?
     } else {
@@ -330,6 +339,7 @@ pub(crate) async fn read_in_mode(
             file.hunks.clear();
         }
     }
+    drop(unsandboxed_guard);
     Ok(ThreadDiff::Ready {
         base,
         files,

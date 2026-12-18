@@ -30,7 +30,7 @@ struct SampleModeTests {
         sample.enter()
         let model = try #require(sample.model)
         #expect(model.isSample && model.connects)
-        #expect(await eventually { model.store.host(SampleComputer.hostId)?.snapshot?.threads.count == 6 })
+        #expect(await eventually { model.store.host(SampleComputer.hostId)?.snapshot?.threads.filter { $0.placement != .retired }.count == 7 })
         #expect(model.store.connection == .open)
         #expect(NeedsYou.count(model: model) == 2)
         sample.leave()

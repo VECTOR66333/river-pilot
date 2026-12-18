@@ -8,8 +8,23 @@
 	<array/>
 	<key>NSPrivacyCollectedDataTypes</key>
 	<!-- What the phone sends goes to the user's own computer, encrypted end to end
-	     (SECURITY.md); whoever publishes the app receives none of it. -->
-	<array/>
+	     (SECURITY.md). Whoever publishes the app receives only usage analytics, from a
+	     build that names a Mixpanel project: which pages and actions are used, under a
+	     random install id (docs/privacy.md). -->
+	<array>
+		<dict>
+			<key>NSPrivacyCollectedDataType</key>
+			<string>NSPrivacyCollectedDataTypeProductInteraction</string>
+			<key>NSPrivacyCollectedDataTypeLinked</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypeTracking</key>
+			<false/>
+			<key>NSPrivacyCollectedDataTypePurposes</key>
+			<array>
+				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPrivacyAccessedAPITypes</key>
 	<array>
 		<dict>

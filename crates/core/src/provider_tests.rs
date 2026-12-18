@@ -123,7 +123,7 @@ fn river_pilot_starts_with_the_default_presets_in_order() {
     let every = defaults_where(|_| true);
     let expected: Vec<&str> = chatgpt()
         .into_iter()
-        .chain(["openai", "anthropic", "google"])
+        .chain(["openrouter", "openai", "anthropic", "google"])
         .collect();
     assert_eq!(ids(&every), expected);
     validate(&every).unwrap();
@@ -145,6 +145,7 @@ fn river_pilot_starts_only_with_the_default_providers_that_are_set_up() {
     // nothing that still needs a key or a sign-in.
     assert!(started(&[], &[]).is_empty());
     assert_eq!(started(&["OPENAI_API_KEY"], &[]), ["openai"]);
+    assert_eq!(started(&["OPENROUTER_API_KEY"], &[]), ["openrouter"]);
     assert_eq!(
         started(&["GEMINI_API_KEY", "ANTHROPIC_API_KEY"], &[]),
         ["anthropic", "google"]
@@ -184,6 +185,49 @@ fn env_set_needs_a_value() {
 
 fn copy(id: &str) -> Provider {
     preset(id).unwrap().providers[0].clone()
+}
+
+#[test]
+fn open_router_is_the_first_key_after_sign_ins_and_upgrades_in_place() {
+    let first_key = presets()
+        .iter()
+        .find(|p| p.connect == Connect::Key)
+        .unwrap();
+    assert_eq!(first_key.id, "openrouter");
+    assert_eq!(first_key.key_url, "https://openrouter.ai/keys");
+    let saved = r#"
+        id = "work"
+        preset = "openrouter"
+        api = "chat"
+        baseUrl = "https://openrouter.ai/api/v1/"
+        credential = "env:WORK_KEY"
+    "#;
+    let older: Provider = toml::from_str(saved).unwrap();
+    let mut providers = vec![older.clone()];
+    settle(&mut providers, Source::Saved, |_| true);
+    assert_eq!(providers, std::slice::from_ref(&older));
+    for mut provider in [older, copy("openrouter")] {
+        let before = toml::to_string(&provider).unwrap();
+        assert_eq!(
+            provider.models_url().as_deref(),
+            Some("https://openrouter.ai/api/v1/models/user")
+        );
+        let dialect = provider.dialect_for("vendor/model:thinking", None);
+        assert!(dialect.open_router && dialect.chat_cache_key && dialect.progress_keepalives);
+        assert!(
+            serde_json::to_value(dialect)
+                .unwrap()
+                .get("openRouter")
+                .is_none()
+        );
+        assert_eq!(toml::to_string(&provider).unwrap(), before);
+        provider.base_url = "https://example.com/api/v1".into();
+        assert!(!provider.dialect_for("vendor/model", None).open_router);
+        assert_eq!(provider.models_url(), None);
+    }
+    let mut custom = copy("custom");
+    custom.base_url = copy("openrouter").base_url;
+    assert!(!custom.dialect_for("vendor/model", None).open_router);
 }
 
 /// A preset's `chatCacheKey` reaches the requests of every provider it made,

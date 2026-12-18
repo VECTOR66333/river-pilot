@@ -11,6 +11,21 @@ struct ThreadComposerTests {
         var draft = ComposerDraft()
     }
 
+    /// The New Thread sheet clears its draft when another computer is picked, so a file still
+    /// uploading to the one left behind is not attached to the thread started on the other.
+    @Test func clearingTheDraftDropsAFileStillUploading() throws {
+        let session = ThreadStore(relay: ToldRelay()).newThreadComposer()
+        let attached = try #require(session.beginUpload())
+        session.draft.clear()
+        attached(Attachment(path: "/old-mac/notes.txt", name: "notes.txt", mediaType: "text/plain"))
+        session.endUpload()
+        #expect(session.draft.attachments.isEmpty)
+        // A file picked after the change is attached as before.
+        let next = try #require(session.beginUpload())
+        next(Attachment(path: "/new-mac/notes.txt", name: "notes.txt", mediaType: "text/plain"))
+        #expect(session.draft.attachments.map { $0.path } == ["/new-mac/notes.txt"])
+    }
+
     @Test func sessionScopedBindingDropsLateWritesAfterSendAndClear() {
         let box = DraftBox()
         let binding = Binding(get: { box.draft }, set: { box.draft = $0 })

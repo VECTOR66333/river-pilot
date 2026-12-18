@@ -282,6 +282,15 @@ from the environment, where `river-pilot-ios.yml` puts the repository variables 
 those names. Unset, the app shows no link. App Review asks for a privacy
 policy inside the app.
 
+Usage analytics need a Mixpanel project: the lane passes
+`RIVER_PILOT_MIXPANEL_TOKEN` from the environment as a build setting, which
+`RiverPilot-Info.plist` carries as `RiverPilotMixpanelToken`. Unset, as in
+every local and test build, the app sends nothing. With it, they are on, with
+no setting in the app. To try them in a simulator, build with
+`RIVER_PILOT_MIXPANEL_TOKEN=<token>` among `xcodebuild`'s settings. What is
+sent is listed in [docs/privacy.md](../../docs/privacy.md#usage-analytics-in-the-iphone-app);
+the App Store listing's privacy answers must say the same.
+
 The build then joins the TestFlight groups the `mobile-release` secret
 `IOS_TESTFLIGHT_GROUPS` names, separated by commas, and no other; unset, it
 joins none, and only a group that gets every build has it. The lane sets the

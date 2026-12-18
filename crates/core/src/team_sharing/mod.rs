@@ -13,7 +13,11 @@ mod tests;
 #[cfg(test)]
 mod turns_allowlist_tests;
 
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+};
 
 use anyhow::{Result, bail};
 use river_pilot_harness::tools::BoxFuture;
@@ -844,20 +848,695 @@ pub struct ExternalTurnInput<'a> {
 }
 
 /// Snapshot of workspace paths and Git repositories covered by an active or
-/// revoked team share or historical `external_team` request, collected off the
-/// store lock for sidecar I/O and evaluated via `spawn_blocking`.
-///
-/// Trust boundary: `EXTERNAL_TEAM_ALLOWED_TOOLS` is currently strictly
-/// read-only, so external turns cannot mutate workspace files yet. Structural
-/// entry-point persistence of mutated checkouts (recorded once at external
-/// write admission, surviving delete/purge/unwarp/reset/snapshot-restore) lands
-/// in PR 2b-3a′ alongside external write tools and Landlock/Seatbelt `.git/`
-/// write confinement.
+/// revoked team share, historical `external_team` request, or durable
+/// `sandboxed-checkouts.json` write record.
 #[derive(Debug, Clone)]
 pub(crate) enum SandboxedGitCheck {
+    #[cfg(test)]
     Never,
     Always,
-    Targets(Vec<SandboxedGitTarget>),
+    Scoped {
+        root: std::path::PathBuf,
+        generation: u64,
+        targets: Vec<SandboxedGitTarget>,
+    },
+}
+
+type BarrierInFlight = (u64, Option<std::path::PathBuf>, Vec<std::path::PathBuf>);
+type BarrierDraining = (u64, std::path::PathBuf, Vec<std::path::PathBuf>);
+
+struct UnsandboxedGitBarrierState {
+    next_id: u64,
+    draining: Vec<BarrierDraining>,
+    generations: std::collections::BTreeMap<std::path::PathBuf, u64>,
+    in_flight: Vec<BarrierInFlight>,
+}
+
+static UNSANDBOXED_GIT_BARRIER: LazyLock<(
+    parking_lot::Mutex<UnsandboxedGitBarrierState>,
+    tokio::sync::Notify,
+)> = LazyLock::new(|| {
+    (
+        parking_lot::Mutex::new(UnsandboxedGitBarrierState {
+            next_id: 1,
+            draining: Vec::new(),
+            generations: std::collections::BTreeMap::new(),
+            in_flight: Vec::new(),
+        }),
+        tokio::sync::Notify::new(),
+    )
+});
+
+/// RAII guard held across an unsandboxed background Git inspection or restore.
+pub(crate) struct UnsandboxedGitGuard {
+    id: u64,
+}
+
+impl Drop for UnsandboxedGitGuard {
+    fn drop(&mut self) {
+        let (lock, notify) = &*UNSANDBOXED_GIT_BARRIER;
+        lock.lock().in_flight.retain(|(id, _, _)| *id != self.id);
+        notify.notify_waiters();
+    }
+}
+
+/// RAII guard held from draining in-flight unsandboxed inspections until
+/// `record_sandboxed_checkouts_atomic` finishes persisting the checkout.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct UnsandboxedGitDrainGuard {
+    id: u64,
+}
+
+impl Drop for UnsandboxedGitDrainGuard {
+    fn drop(&mut self) {
+        UNSANDBOXED_GIT_BARRIER
+            .0
+            .lock()
+            .draining
+            .retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+fn canonical_root(root: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn paths_overlap(a: &[std::path::PathBuf], b: &[std::path::PathBuf]) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a.iter().any(|pa| {
+            b.iter()
+                .any(|pb| pa == pb || pa.starts_with(pb) || pb.starts_with(pa))
+        })
+}
+
+fn scope_paths_for(cwds: &[&str], live_repo: Option<&str>, require_git: bool) -> Vec<PathBuf> {
+    let mut set = BTreeSet::new();
+    for raw in cwds
+        .iter()
+        .copied()
+        .chain(live_repo)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_git_path(raw);
+        if let Some(common) = git_common_dir_on_disk(&norm) {
+            set.insert(river_pilot_installer::ipc::strip_windows_verbatim(common));
+        } else if require_git {
+            return Vec::new();
+        }
+        set.insert(norm);
+    }
+    set.into_iter().collect()
+}
+
+fn barrier_generation(canon_root: &Path) -> u64 {
+    UNSANDBOXED_GIT_BARRIER
+        .0
+        .lock()
+        .generations
+        .get(canon_root)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_barrier_generation(root: &Path) {
+    let mut state = UNSANDBOXED_GIT_BARRIER.0.lock();
+    let epoch = state.generations.entry(canonical_root(root)).or_insert(0);
+    *epoch = epoch.wrapping_add(1);
+}
+
+#[cfg(test)]
+pub(crate) fn is_root_draining(root: &Path) -> bool {
+    barrier_changed_or_draining(&canonical_root(root), 0, None).1
+}
+
+fn barrier_changed_or_draining(
+    canon_root: &Path,
+    snapshot_gen: u64,
+    scope: Option<&[std::path::PathBuf]>,
+) -> (bool, bool) {
+    let state = UNSANDBOXED_GIT_BARRIER.0.lock();
+    let changed = state.generations.get(canon_root).copied().unwrap_or(0) != snapshot_gen;
+    let draining = state
+        .draining
+        .iter()
+        .any(|(_, r, p)| r == canon_root && scope.is_none_or(|s| paths_overlap(p, s)));
+    (changed, draining)
+}
+
+/// Marks `raw_paths` (or all of `root` when empty) draining against new
+/// unsandboxed background Git inspections, invalidates pre-write snapshots,
+/// and awaits overlapping in-flight inspections without blocking unrelated repos.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn fence_unsandboxed_git_and_drain_async(
+    root: &Path,
+    raw_paths: &[String],
+) -> Result<UnsandboxedGitDrainGuard> {
+    let (root_owned, raw_owned) = (root.to_path_buf(), raw_paths.to_vec());
+    let (canon, drain_paths) = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = raw_owned.iter().map(String::as_str).collect();
+        (
+            canonical_root(&root_owned),
+            scope_paths_for(&refs, None, true),
+        )
+    })
+    .await?;
+    let (lock, notify) = &*UNSANDBOXED_GIT_BARRIER;
+    let id = {
+        let mut state = lock.lock();
+        let id = state.next_id;
+        state.next_id = id.wrapping_add(1);
+        state
+            .draining
+            .push((id, canon.clone(), drain_paths.clone()));
+        let epoch = state.generations.entry(canon.clone()).or_insert(0);
+        *epoch = epoch.wrapping_add(1);
+        id
+    };
+    let guard = UnsandboxedGitDrainGuard { id };
+    tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !lock.lock().in_flight.iter().any(|(_, r, p)| {
+                r.as_ref().is_none_or(|r| r == &canon) && paths_overlap(p, &drain_paths)
+            }) {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "timed out waiting for in-flight background Git inspections to finish before external write"
+        )
+    })?;
+    Ok(guard)
+}
+
+/// Single-profile durable list of checkout paths that have admitted
+/// external-team writes or need pinned-binary/risky-repo protection across
+/// thread deletion, rebinding, local-history clear, and restart.
+pub(crate) const SANDBOXED_CHECKOUTS_FILE: &str = "sandboxed-checkouts.json";
+
+static SANDBOXED_CHECKOUTS_LOCK: LazyLock<parking_lot::Mutex<()>> =
+    LazyLock::new(|| parking_lot::Mutex::new(()));
+static SYNCED_CHECKOUTS: LazyLock<parking_lot::Mutex<BTreeSet<(std::path::PathBuf, String)>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(BTreeSet::new()));
+
+#[cfg(test)]
+static FAIL_NEXT_SANDBOXED_DIR_SYNC: LazyLock<parking_lot::Mutex<BTreeSet<std::path::PathBuf>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(BTreeSet::new()));
+
+#[cfg(test)]
+pub(crate) fn fail_next_sandboxed_checkout_dir_sync(root: &Path) {
+    FAIL_NEXT_SANDBOXED_DIR_SYNC
+        .lock()
+        .insert(canonical_root(root));
+}
+
+fn read_checkouts_file_unlocked(path: &Path) -> Result<Vec<String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                bail!("{} is not a regular file", path.display());
+            }
+            let raw = fs_err::read_to_string(path)?;
+            Ok(serde_json::from_str(&raw)?)
+        }
+    }
+}
+
+pub(crate) fn read_sandboxed_checkouts(root: &Path) -> Result<Vec<String>> {
+    let _guard = SANDBOXED_CHECKOUTS_LOCK.lock();
+    read_checkouts_file_unlocked(&root.join(SANDBOXED_CHECKOUTS_FILE))
+}
+
+fn write_checkouts_file_durable(
+    dir: &Path,
+    dest: &Path,
+    additions: &BTreeSet<String>,
+) -> Result<bool> {
+    #[cfg(unix)]
+    let created_parents: Vec<std::path::PathBuf> = {
+        let mut missing = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            if p.exists() {
+                break;
+            }
+            if let Some(parent) = p.parent() {
+                missing.push(parent.to_path_buf());
+            }
+            cur = p.parent();
+        }
+        missing
+    };
+    crate::reset_fs::make_root(dir)?;
+    let canon_dir = canonical_root(dir);
+    let mut existing: BTreeSet<String> = read_checkouts_file_unlocked(dest)?.into_iter().collect();
+    let all_durable = {
+        let synced = SYNCED_CHECKOUTS.lock();
+        additions.iter().all(|entry| {
+            existing.contains(entry) && synced.contains(&(canon_dir.clone(), entry.clone()))
+        })
+    };
+    if all_durable {
+        return Ok(false);
+    }
+    existing.extend(additions.iter().cloned());
+    let owned = crate::reset_fs::Owned::resolve(dir, None)?;
+    let tmp = dir.join(format!(
+        "sandboxed-checkouts.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let payload = serde_json::to_vec_pretty(&existing.into_iter().collect::<Vec<_>>())?;
+    let write_res = (|| -> Result<()> {
+        use std::io::Write as _;
+        let mut file = fs_err::File::create(&tmp)?;
+        file.write_all(&payload)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        crate::reset_fs::rename_owned_write_through(&owned, &tmp, dest)?;
+        #[cfg(test)]
+        if FAIL_NEXT_SANDBOXED_DIR_SYNC.lock().remove(&canon_dir) {
+            bail!("injected parent directory sync_all failure");
+        }
+        #[cfg(unix)]
+        {
+            fs_err::File::open(dir)?.sync_all()?;
+            for parent in &created_parents {
+                if let Ok(parent_file) = fs_err::File::open(parent) {
+                    let _ = parent_file.sync_all();
+                }
+            }
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = crate::reset_fs::remove_owned(&owned, &tmp);
+        return write_res.map(|()| false);
+    }
+    let mut synced = SYNCED_CHECKOUTS.lock();
+    for entry in additions {
+        synced.insert((canon_dir.clone(), entry.clone()));
+    }
+    Ok(true)
+}
+
+fn expand_sandboxed_checkout_entries(raw_paths: &[String]) -> BTreeSet<String> {
+    let mut additions: BTreeSet<String> = BTreeSet::new();
+    for raw in raw_paths {
+        if raw.is_empty() {
+            continue;
+        }
+        additions.insert(raw.clone());
+        let norm = normalize_git_path(raw);
+        additions.insert(norm.to_string_lossy().into_owned());
+        if let Some(common) = git_common_dir_on_disk(&norm) {
+            additions.insert(common.to_string_lossy().into_owned());
+        }
+    }
+    additions
+}
+
+/// Returns `true` when every entry for `raw_paths` has already been durably
+/// recorded in `<root>/sandboxed-checkouts.json` and registered in this
+/// process, so repeat external writes do not re-drain in-flight inspections or
+/// invalidate fresh `Scoped` snapshots.
+///
+/// Invariant: `SYNCED_CHECKOUTS` implies the checkout was already drained
+/// because every in-daemon `record_sandboxed_checkouts_atomic` call runs under
+/// `fence_unsandboxed_git_and_drain_async` (and `snapshot::restore` runs
+/// offline under `store::Exclusive`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn checkouts_already_sandboxed(root: &Path, raw_paths: &[String]) -> bool {
+    let additions = expand_sandboxed_checkout_entries(raw_paths);
+    if additions.is_empty() {
+        return true;
+    }
+    let canon_dir = canonical_root(root);
+    let in_mem = {
+        let synced = SYNCED_CHECKOUTS.lock();
+        additions
+            .iter()
+            .all(|entry| synced.contains(&(canon_dir.clone(), entry.clone())))
+    };
+    if !in_mem {
+        return false;
+    }
+    let _guard = SANDBOXED_CHECKOUTS_LOCK.lock();
+    let Ok(on_disk) = read_checkouts_file_unlocked(&root.join(SANDBOXED_CHECKOUTS_FILE)) else {
+        return false;
+    };
+    additions.iter().all(|entry| on_disk.contains(entry))
+}
+
+/// Crash-atomically records `raw_paths` (plus canonical forms and Git common
+/// dirs) in `<root>/sandboxed-checkouts.json` and registers each checkout root
+/// with `harness::environment::register_shared_workspace`.
+pub(crate) fn record_sandboxed_checkouts_atomic(root: &Path, raw_paths: &[String]) -> Result<()> {
+    let additions = expand_sandboxed_checkout_entries(raw_paths);
+    for raw in raw_paths {
+        if !raw.is_empty() {
+            let expanded = std::path::PathBuf::from(crate::machine::expand_home(raw));
+            river_pilot_harness::environment::register_shared_workspace(&expanded);
+            let norm = normalize_git_path(raw);
+            river_pilot_harness::environment::register_shared_workspace(&norm);
+        }
+    }
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let _guard = SANDBOXED_CHECKOUTS_LOCK.lock();
+    let result =
+        write_checkouts_file_durable(root, &root.join(SANDBOXED_CHECKOUTS_FILE), &additions);
+    if !matches!(result, Ok(false)) {
+        bump_barrier_generation(root);
+    }
+    result.map(|_| ())
+}
+
+fn register_persisted_workspaces(root: &Path) -> Result<Vec<String>> {
+    match read_sandboxed_checkouts(root) {
+        Ok(list) => {
+            for raw in &list {
+                if !raw.is_empty() {
+                    // Register unresolved expanded path so symlink aliases stay
+                    // in `SHARED_WORKSPACE_RAW` alongside canonical roots.
+                    river_pilot_harness::environment::register_shared_workspace(
+                        std::path::PathBuf::from(crate::machine::expand_home(raw)),
+                    );
+                }
+            }
+            river_pilot_harness::environment::set_shared_workspaces_fail_closed(false);
+            Ok(list)
+        }
+        Err(err) => {
+            river_pilot_harness::environment::set_shared_workspaces_fail_closed(true);
+            Err(err)
+        }
+    }
+}
+
+fn read_sidecar_shares(root: &Path) -> Result<(Vec<TeamShare>, Vec<RevokedTarget>)> {
+    let Some(db) = TeamSharingDb::open_if_exists_read_only(root)? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    Ok((db.list_shares()?, db.list_revoked_targets()?))
+}
+
+fn register_all_known_workspaces_conservatively(conn: &rusqlite::Connection) {
+    let mut cwds = BTreeSet::new();
+    let mut ok = false;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT json_extract(body,'$.cwd') FROM workspaces WHERE json_valid(body) AND COALESCE(json_extract(body,'$.cwd'),'') != ''",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        ok = true;
+        for row in rows {
+            match row {
+                Ok(cwd) if !cwd.is_empty() => {
+                    cwds.insert(cwd);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    ok = false;
+                }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT json_extract(body,'$.cwd') FROM threads WHERE json_valid(body) AND COALESCE(json_extract(body,'$.cwd'),'') != ''",
+    ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+    {
+        for row in rows.flatten() {
+            if !row.is_empty() {
+                cwds.insert(row);
+            }
+        }
+    }
+    for cwd in cwds {
+        river_pilot_harness::environment::register_shared_workspace(std::path::PathBuf::from(
+            crate::machine::expand_home(&cwd),
+        ));
+    }
+    if !ok {
+        river_pilot_harness::environment::set_shared_workspaces_fail_closed(true);
+    }
+}
+
+fn register_workspace_paths(paths: Vec<String>) {
+    for raw in paths {
+        if !raw.is_empty() {
+            river_pilot_harness::environment::register_shared_workspace(std::path::PathBuf::from(
+                crate::machine::expand_home(&raw),
+            ));
+        }
+    }
+}
+
+/// Synchronous twin of [`load_sandboxed_git_check`] for startup seeding in
+/// `State::new` and offline `migrate` / `snapshot::restore` callers that
+/// already hold a SQLite connection.
+pub(crate) fn load_sandboxed_git_check_from_conn(
+    root: &Path,
+    conn: &rusqlite::Connection,
+) -> SandboxedGitCheck {
+    let canon_root = canonical_root(root);
+    let generation = barrier_generation(&canon_root);
+    let (persisted, persisted_err) = match register_persisted_workspaces(root) {
+        Ok(list) => (list, false),
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "reading sandboxed-checkouts.json failed; failing closed on git/gh/ssh resolution"
+            );
+            (Vec::new(), true)
+        }
+    };
+    let (shares, revoked, sidecar_err) = match read_sidecar_shares(root) {
+        Ok((s, r)) => (s, r, false),
+        Err(err) => {
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "reading team-sharing sidecar failed; failing closed to sandboxed git inspection"
+            );
+            (Vec::new(), Vec::new(), true)
+        }
+    };
+    let (check, to_register) = collect_sandboxed_git_check_conn(
+        &canon_root,
+        generation,
+        conn,
+        &shares,
+        &revoked,
+        &persisted,
+    );
+    register_workspace_paths(to_register);
+    if persisted_err || sidecar_err {
+        SandboxedGitCheck::Always
+    } else {
+        check
+    }
+}
+
+/// Registers `thread.cwd` in `harness::environment`'s shared-workspace registry
+/// off the store lock after a thread binds or switches workspace so newly bound
+/// shared checkouts (including descendant threads of shared threads or warps)
+/// take effect immediately without filesystem/sidecar I/O or full-table scans
+/// under `store.lock()`. Fails conservatively by registering `thread.cwd` if
+/// the sidecar or lineage history check cannot be read.
+pub(crate) fn refresh_sandboxed_workspaces_for_thread(
+    root: &Path,
+    store: &crate::store_lock::StoreLock,
+    thread: &crate::model::Thread,
+) {
+    if thread.cwd.is_empty() {
+        return;
+    }
+    let register = || {
+        river_pilot_harness::environment::register_shared_workspace(std::path::PathBuf::from(
+            crate::machine::expand_home(&thread.cwd),
+        ));
+    };
+    // 1) Briefly acquire `store.lock()` only for indexed primary-key ancestor
+    //    lookups and a lineage-scoped `requests` check (no filesystem I/O, no
+    //    sidecar open, no full-table scan).
+    let (lineage, lineage_warps, lineage_complete, has_external_history) = {
+        let store = store.lock();
+        let conn = &store.conn;
+        let mut lineage = BTreeSet::from([thread.id.clone()]);
+        let mut lineage_warps: BTreeSet<String> = thread.warp.iter().cloned().collect();
+        let mut cur_parent = thread.parent.clone();
+        let mut complete = true;
+        for _ in 0..32 {
+            let Some(pid) = cur_parent.take() else {
+                break;
+            };
+            if !lineage.insert(pid.clone()) {
+                break;
+            }
+            cur_parent = match conn.query_row(
+                "SELECT json_extract(body,'$.parent'), json_extract(body,'$.warp') FROM threads WHERE id=?1",
+                [&pid],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            ) {
+                Ok((parent, warp)) => {
+                    if let Some(w) = warp {
+                        lineage_warps.insert(w);
+                    }
+                    parent
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+            };
+        }
+        if cur_parent.is_some() {
+            complete = false;
+        }
+        let has_ext = if !complete {
+            true
+        } else {
+            let mut found = false;
+            for tid in &lineage {
+                let exists: rusqlite::Result<bool> = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM requests
+                        WHERE thread_id = ?1
+                          AND (
+                              json_extract(body,'$.caller.kind') = 'external_team'
+                              OR json_extract(body,'$.externalTeamCaller') IS NOT NULL
+                          )
+                    )",
+                    [tid],
+                    |r| r.get(0),
+                );
+                match exists {
+                    Ok(true) => {
+                        found = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        (lineage, lineage_warps, complete, has_ext)
+    };
+    // 2) Off `store.lock()`: read `team-sharing.sqlite` and register cwd if
+    //    covered (or on any read error).
+    if !lineage_complete || has_external_history {
+        register();
+        return;
+    }
+    let (shares, revoked) = match read_sidecar_shares(root) {
+        Ok(data) => data,
+        Err(_) => {
+            register();
+            return;
+        }
+    };
+    let covered_by_share = shares.iter().any(|share| {
+        (share.target_kind == ShareTargetKind::Thread && lineage.contains(&share.target_id))
+            || (share.target_kind == ShareTargetKind::Warp
+                && lineage_warps.contains(&share.target_id))
+    }) || revoked.iter().any(|(kind, target_id)| {
+        (*kind == ShareTargetKind::Thread && lineage.contains(target_id))
+            || (*kind == ShareTargetKind::Warp && lineage_warps.contains(target_id))
+    });
+    if covered_by_share {
+        register();
+    }
+}
+
+/// Seeds `harness::environment`'s shared-workspace registry synchronously
+/// during daemon startup (`State::new`).
+pub(crate) fn seed_sandboxed_workspaces_from_conn(root: &Path, conn: &rusqlite::Connection) {
+    let check = load_sandboxed_git_check_from_conn(root, conn);
+    if matches!(check, SandboxedGitCheck::Always) {
+        register_all_known_workspaces_conservatively(conn);
+    }
+}
+
+/// Seeds `harness::environment`'s shared-workspace registry for standalone CLI
+/// entry points such as `onboard doctor` that spawn `gh` without `State::new`.
+pub fn seed_sandboxed_workspaces_from_root(root: &Path) -> Result<()> {
+    let db_path = root.join("threads.sqlite");
+    let conn = if db_path.is_file() {
+        Some(crate::store::connect(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            None,
+        )?)
+    } else {
+        None
+    };
+    seed_sandboxed_workspaces_from_root_with_conn(root, conn.as_deref()).map(drop)
+}
+
+/// Variant of [`seed_sandboxed_workspaces_from_root`] that reuses an already
+/// opened read-only `threads.sqlite` connection (preserving its busy timeout)
+/// and returns the loaded [`SandboxedGitCheck`].
+pub(crate) fn seed_sandboxed_workspaces_from_root_with_conn(
+    root: &Path,
+    conn: Option<&rusqlite::Connection>,
+) -> Result<SandboxedGitCheck> {
+    let canon_root = canonical_root(root);
+    let generation = barrier_generation(&canon_root);
+    let persisted = register_persisted_workspaces(root)?;
+    let Some(conn) = conn else {
+        let targets = if persisted.is_empty() {
+            Vec::new()
+        } else {
+            vec![SandboxedGitTarget {
+                thread_id: String::new(),
+                cwds: persisted.clone(),
+                repositories: persisted,
+            }]
+        };
+        return Ok(SandboxedGitCheck::Scoped {
+            root: canon_root,
+            generation,
+            targets,
+        });
+    };
+    let (shares, revoked) = match read_sidecar_shares(root) {
+        Ok(data) => data,
+        Err(err) => {
+            river_pilot_harness::environment::set_shared_workspaces_fail_closed(true);
+            return Err(err);
+        }
+    };
+    let (check, to_register) = collect_sandboxed_git_check_conn(
+        &canon_root,
+        generation,
+        conn,
+        &shares,
+        &revoked,
+        &persisted,
+    );
+    register_workspace_paths(to_register);
+    if matches!(check, SandboxedGitCheck::Always) {
+        river_pilot_harness::environment::set_shared_workspaces_fail_closed(true);
+        bail!(
+            "could not verify team-sharing sandbox state for {}",
+            root.display()
+        );
+    }
+    Ok(check)
 }
 
 #[derive(Debug, Clone)]
@@ -881,28 +1560,30 @@ pub(crate) const EXTERNAL_TEAM_HISTORY_THREADS_SQL: &str = "
 
 type RevokedTarget = (ShareTargetKind, String);
 
-/// Loads [`SandboxedGitCheck`] without opening `team-sharing.sqlite` while
-/// holding `store.lock()`:
-/// 1. Reads active shares and revoked share targets from `team-sharing.sqlite`
-///    in `spawn_blocking`.
-/// 2. Briefly acquires `store.lock()` to query the disjoint covering partial
-///    indexes on `requests` and collect all historical `workspaces` bindings
-///    (`cwd` + `repository`) for every covered thread so rebinding a shared
-///    thread from repo A to repo B never un-sandboxes repo A.
+type SidecarSnapshot = (
+    std::path::PathBuf,
+    u64,
+    Vec<TeamShare>,
+    Vec<RevokedTarget>,
+    Vec<String>,
+);
+
+/// Loads [`SandboxedGitCheck`] without performing filesystem canonicalization
+/// or opening `team-sharing.sqlite` while holding `store.lock()`.
 pub(crate) async fn load_sandboxed_git_check(
     root: &Path,
     store: &crate::store_lock::StoreLock,
 ) -> SandboxedGitCheck {
     let root_owned = root.to_path_buf();
-    let sidecar =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<TeamShare>, Vec<RevokedTarget>)> {
-            let Some(db) = TeamSharingDb::open_if_exists_read_only(&root_owned)? else {
-                return Ok((Vec::new(), Vec::new()));
-            };
-            Ok((db.list_shares()?, db.list_revoked_targets()?))
-        })
-        .await;
-    let (shares, revoked) = match sidecar {
+    let sidecar = tokio::task::spawn_blocking(move || -> Result<SidecarSnapshot> {
+        let canon_root = canonical_root(&root_owned);
+        let generation = barrier_generation(&canon_root);
+        let persisted = register_persisted_workspaces(&root_owned)?;
+        let (shares, revoked) = read_sidecar_shares(&root_owned)?;
+        Ok((canon_root, generation, shares, revoked, persisted))
+    })
+    .await;
+    let (canon_root, generation, shares, revoked, persisted) = match sidecar {
         Ok(Ok(data)) => data,
         Ok(Err(err)) => {
             tracing::warn!(error = %format!("{err:#}"), "reading team-sharing sidecar failed; failing closed to sandboxed git inspection");
@@ -913,42 +1594,107 @@ pub(crate) async fn load_sandboxed_git_check(
             return SandboxedGitCheck::Always;
         }
     };
-    let store = store.lock();
-    collect_sandboxed_git_check(&store, &shares, &revoked)
+    let (check, to_register) = {
+        let store = store.lock();
+        collect_sandboxed_git_check_with(
+            &canon_root,
+            generation,
+            &store.conn,
+            &shares,
+            &revoked,
+            &persisted,
+            || store.threads().ok(),
+        )
+    };
+    // Register canonicalized shared workspaces AFTER dropping `store.lock()`
+    // so `canonicalize_clean` filesystem calls never run under the store lock.
+    if !to_register.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || register_workspace_paths(to_register)).await;
+    }
+    check
 }
 
-fn collect_sandboxed_git_check(
-    store: &crate::store::Store,
+fn collect_sandboxed_git_check_conn(
+    canon_root: &Path,
+    generation: u64,
+    conn: &rusqlite::Connection,
     shares: &[TeamShare],
     revoked: &[RevokedTarget],
-) -> SandboxedGitCheck {
-    let ext_threads: BTreeSet<String> = match store.conn.prepare(EXTERNAL_TEAM_HISTORY_THREADS_SQL)
-    {
+    persisted_checkouts: &[String],
+) -> (SandboxedGitCheck, Vec<String>) {
+    collect_sandboxed_git_check_with(
+        canon_root,
+        generation,
+        conn,
+        shares,
+        revoked,
+        persisted_checkouts,
+        || {
+            let mut stmt = conn.prepare("SELECT body FROM threads").ok()?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+            let mut out = Vec::new();
+            for row in rows {
+                let body = row.ok()?;
+                out.push(serde_json::from_str::<crate::model::Thread>(&body).ok()?);
+            }
+            Some(out)
+        },
+    )
+}
+
+fn collect_sandboxed_git_check_with(
+    canon_root: &Path,
+    generation: u64,
+    conn: &rusqlite::Connection,
+    shares: &[TeamShare],
+    revoked: &[RevokedTarget],
+    persisted_checkouts: &[String],
+    load_threads: impl FnOnce() -> Option<Vec<crate::model::Thread>>,
+) -> (SandboxedGitCheck, Vec<String>) {
+    let mut targets = Vec::new();
+    if !persisted_checkouts.is_empty() {
+        targets.push(SandboxedGitTarget {
+            thread_id: String::new(),
+            cwds: persisted_checkouts.to_vec(),
+            repositories: persisted_checkouts.to_vec(),
+        });
+    }
+    let ext_threads: BTreeSet<String> = match conn.prepare(EXTERNAL_TEAM_HISTORY_THREADS_SQL) {
         Ok(mut stmt) => match stmt.query_map([], |row| row.get::<_, String>(0)) {
             Ok(rows) => match rows.collect::<rusqlite::Result<BTreeSet<_>>>() {
                 Ok(set) => set,
-                Err(_) => return SandboxedGitCheck::Always,
+                Err(_) => return (SandboxedGitCheck::Always, Vec::new()),
             },
-            Err(_) => return SandboxedGitCheck::Always,
+            Err(_) => return (SandboxedGitCheck::Always, Vec::new()),
         },
-        Err(_) => return SandboxedGitCheck::Always,
+        Err(_) => return (SandboxedGitCheck::Always, Vec::new()),
     };
     if ext_threads.is_empty() && shares.is_empty() && revoked.is_empty() {
-        return SandboxedGitCheck::Never;
+        return (
+            SandboxedGitCheck::Scoped {
+                root: canon_root.to_path_buf(),
+                generation,
+                targets,
+            },
+            Vec::new(),
+        );
     }
-    let Ok(all_threads) = store.threads() else {
-        return SandboxedGitCheck::Always;
+    let Some(all_threads) = load_threads() else {
+        return (SandboxedGitCheck::Always, Vec::new());
     };
     let parents: std::collections::HashMap<&str, Option<&str>> = all_threads
         .iter()
         .map(|t| (t.id.as_str(), t.parent.as_deref()))
         .collect();
-    let has_ancestor = |start_id: &str, target_id: &str| {
+    let warps: std::collections::HashMap<&str, Option<&str>> = all_threads
+        .iter()
+        .map(|t| (t.id.as_str(), t.warp.as_deref()))
+        .collect();
+    let any_ancestor = |start_id: &str, pred: &dyn Fn(&str) -> bool| {
         let mut cur = parents.get(start_id).copied().flatten();
-        let mut seen = BTreeSet::new();
-        seen.insert(start_id);
+        let mut seen = BTreeSet::from([start_id]);
         while let Some(parent_id) = cur {
-            if parent_id == target_id {
+            if pred(parent_id) {
                 return true;
             }
             if !seen.insert(parent_id) {
@@ -958,28 +1704,38 @@ fn collect_sandboxed_git_check(
         }
         false
     };
+    let in_warp_or_ancestor = |start_id: &str, warp_id: &str| {
+        warps.get(start_id).copied().flatten() == Some(warp_id)
+            || any_ancestor(start_id, &|tid| {
+                warps.get(tid).copied().flatten() == Some(warp_id)
+            })
+    };
+    let ext_history = ext_threads.clone();
     let mut covered_ids: BTreeSet<String> = ext_threads;
-    let mut targets = Vec::new();
+    let mut to_register = Vec::new();
     for candidate in &all_threads {
         let covered = covered_ids.contains(&candidate.id)
+            || any_ancestor(&candidate.id, &|pid| ext_history.contains(pid))
             || shares.iter().any(|share| match share.target_kind {
                 ShareTargetKind::Thread => {
-                    candidate.id == share.target_id || has_ancestor(&candidate.id, &share.target_id)
+                    candidate.id == share.target_id
+                        || any_ancestor(&candidate.id, &|pid| pid == share.target_id)
                 }
-                ShareTargetKind::Warp => {
-                    candidate.warp.as_deref() == Some(share.target_id.as_str())
-                }
+                ShareTargetKind::Warp => in_warp_or_ancestor(&candidate.id, &share.target_id),
             })
             || revoked.iter().any(|(kind, tid)| match kind {
-                ShareTargetKind::Thread => candidate.id == *tid || has_ancestor(&candidate.id, tid),
-                ShareTargetKind::Warp => candidate.warp.as_deref() == Some(tid.as_str()),
+                ShareTargetKind::Thread => {
+                    candidate.id == *tid || any_ancestor(&candidate.id, &|pid| pid == tid)
+                }
+                ShareTargetKind::Warp => in_warp_or_ancestor(&candidate.id, tid),
             });
         if covered {
             covered_ids.remove(&candidate.id);
-            let (mut cwds, repositories) = all_thread_workspaces(store, &candidate.id);
+            let (mut cwds, repositories) = all_thread_workspaces_conn(conn, &candidate.id);
             if !candidate.cwd.is_empty() && !cwds.contains(&candidate.cwd) {
                 cwds.push(candidate.cwd.clone());
             }
+            to_register.extend(cwds.iter().cloned());
             targets.push(SandboxedGitTarget {
                 thread_id: candidate.id.clone(),
                 cwds,
@@ -988,8 +1744,9 @@ fn collect_sandboxed_git_check(
         }
     }
     for remaining_tid in covered_ids {
-        let (cwds, repositories) = all_thread_workspaces(store, &remaining_tid);
+        let (cwds, repositories) = all_thread_workspaces_conn(conn, &remaining_tid);
         if !cwds.is_empty() || !repositories.is_empty() {
+            to_register.extend(cwds.iter().cloned());
             targets.push(SandboxedGitTarget {
                 thread_id: remaining_tid,
                 cwds,
@@ -997,11 +1754,14 @@ fn collect_sandboxed_git_check(
             });
         }
     }
-    if targets.is_empty() {
-        SandboxedGitCheck::Never
-    } else {
-        SandboxedGitCheck::Targets(targets)
-    }
+    (
+        SandboxedGitCheck::Scoped {
+            root: canon_root.to_path_buf(),
+            generation,
+            targets,
+        },
+        to_register,
+    )
 }
 
 fn normalize_git_path(raw: &str) -> std::path::PathBuf {
@@ -1012,10 +1772,100 @@ fn normalize_git_path(raw: &str) -> std::path::PathBuf {
 }
 
 impl SandboxedGitCheck {
-    /// Returns `true` when this check cannot fast-path to `Never` (so initial
-    /// `rev-parse` probes should also pass `SANDBOXED_GIT_ENVS`).
+    /// Returns `true` when this check cannot fast-path to unshared `Never` or
+    /// fresh empty `Scoped` (so initial `rev-parse` probes also pass
+    /// `SANDBOXED_GIT_ENVS`).
     pub(crate) fn may_require_sandbox(&self) -> bool {
-        !matches!(self, Self::Never)
+        match self {
+            #[cfg(test)]
+            Self::Never => false,
+            Self::Always => true,
+            Self::Scoped {
+                root,
+                generation,
+                targets,
+            } => {
+                let (changed, draining) = barrier_changed_or_draining(root, *generation, None);
+                !targets.is_empty() || changed || draining
+            }
+        }
+    }
+
+    /// Acquires an unsandboxed guard for async callers iff none of `cwds`
+    /// matches this sandbox policy and the barrier is not draining/stale.
+    pub(crate) async fn enter_unsandboxed_async(
+        &self,
+        thread_id: Option<&str>,
+        cwds: &[&str],
+        live_repo: Option<&str>,
+    ) -> Option<UnsandboxedGitGuard> {
+        if matches!(self, Self::Always) {
+            return None;
+        }
+        let policy = self.clone();
+        let tid = thread_id.map(str::to_owned);
+        let cwds_owned: Vec<String> = cwds.iter().map(|s| (*s).to_owned()).collect();
+        let repo = live_repo.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = cwds_owned.iter().map(String::as_str).collect();
+            policy.enter_unsandboxed_with(tid.as_deref(), &refs, repo.as_deref())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Synchronous twin of [`Self::enter_unsandboxed_async`].
+    pub(crate) fn enter_unsandboxed(&self, cwds: &[&str]) -> Option<UnsandboxedGitGuard> {
+        self.enter_unsandboxed_with(None, cwds, None)
+    }
+
+    fn enter_unsandboxed_with(
+        &self,
+        thread_id: Option<&str>,
+        cwds: &[&str],
+        live_repo: Option<&str>,
+    ) -> Option<UnsandboxedGitGuard> {
+        if cwds
+            .iter()
+            .any(|cwd| self.matches(thread_id, cwd, live_repo))
+        {
+            return None;
+        }
+        self.try_enter_unsandboxed_scoped(scope_paths_for(cwds, live_repo, false))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_enter_unsandboxed(&self) -> Option<UnsandboxedGitGuard> {
+        self.try_enter_unsandboxed_scoped(Vec::new())
+    }
+
+    fn try_enter_unsandboxed_scoped(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Option<UnsandboxedGitGuard> {
+        let (key, expected_gen) = match self {
+            Self::Always => return None,
+            #[cfg(test)]
+            Self::Never => (None, None),
+            Self::Scoped {
+                root, generation, ..
+            } => (Some(root.clone()), Some(*generation)),
+        };
+        let mut state = UNSANDBOXED_GIT_BARRIER.0.lock();
+        if let (Some(canon), Some(snap_gen)) = (&key, expected_gen)
+            && (state.generations.get(canon).copied().unwrap_or(0) != snap_gen
+                || state
+                    .draining
+                    .iter()
+                    .any(|(_, r, p)| r == canon && paths_overlap(p, &paths)))
+        {
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id = id.wrapping_add(1);
+        state.in_flight.push((id, key, paths));
+        Some(UnsandboxedGitGuard { id })
     }
 
     /// Runs [`Self::matches`] off async worker threads (via `spawn_blocking`)
@@ -1027,13 +1877,28 @@ impl SandboxedGitCheck {
         live_repo: Option<&str>,
     ) -> bool {
         match self {
+            #[cfg(test)]
             Self::Never => false,
             Self::Always => true,
-            Self::Targets(_) => {
-                let policy = self.clone();
-                let tid = thread_id.map(str::to_owned);
-                let cwd = cwd.to_owned();
-                let repo = live_repo.map(str::to_owned);
+            Self::Scoped {
+                root,
+                generation,
+                targets,
+            } => {
+                let (gen_changed, has_draining) =
+                    barrier_changed_or_draining(root, *generation, None);
+                if gen_changed {
+                    return true;
+                }
+                if !has_draining && targets.is_empty() {
+                    return false;
+                }
+                let (policy, tid, cwd, repo) = (
+                    self.clone(),
+                    thread_id.map(str::to_owned),
+                    cwd.to_owned(),
+                    live_repo.map(str::to_owned),
+                );
                 tokio::task::spawn_blocking(move || {
                     policy.matches(tid.as_deref(), &cwd, repo.as_deref())
                 })
@@ -1045,9 +1910,6 @@ impl SandboxedGitCheck {
 
     /// Evaluates outside the store lock whether inspecting `cwd` (and optional
     /// live `git_common_dir` / `thread_id`) must disable repository Git helpers.
-    /// Expands leading `~`, canonicalizes, and strips Windows verbatim prefixes
-    /// before matching across every historical workspace binding and live or
-    /// on-disk `--git-common-dir` (walking ancestor directories).
     pub(crate) fn matches(
         &self,
         thread_id: Option<&str>,
@@ -1055,9 +1917,32 @@ impl SandboxedGitCheck {
         live_repo: Option<&str>,
     ) -> bool {
         let targets = match self {
+            #[cfg(test)]
             Self::Never => return false,
             Self::Always => return true,
-            Self::Targets(targets) => targets,
+            Self::Scoped {
+                root,
+                generation,
+                targets,
+            } => {
+                let (gen_changed, has_draining) =
+                    barrier_changed_or_draining(root, *generation, None);
+                if gen_changed
+                    || (has_draining
+                        && barrier_changed_or_draining(
+                            root,
+                            *generation,
+                            Some(&scope_paths_for(&[cwd], live_repo, false)),
+                        )
+                        .1)
+                {
+                    return true;
+                }
+                if targets.is_empty() {
+                    return false;
+                }
+                targets
+            }
         };
         let target_cwd = normalize_git_path(cwd);
         let target_repo = live_repo
@@ -1068,7 +1953,7 @@ impl SandboxedGitCheck {
                     .map(river_pilot_installer::ipc::strip_windows_verbatim)
             });
         for item in targets {
-            if thread_id.is_some_and(|tid| item.thread_id == tid) {
+            if !item.thread_id.is_empty() && thread_id.is_some_and(|tid| item.thread_id == tid) {
                 return true;
             }
             for raw_cwd in &item.cwds {
@@ -1141,13 +2026,13 @@ fn git_common_dir_on_disk(cwd: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-fn all_thread_workspaces(
-    store: &crate::store::Store,
+fn all_thread_workspaces_conn(
+    conn: &rusqlite::Connection,
     thread_id: &str,
 ) -> (Vec<String>, Vec<String>) {
     let mut cwds = BTreeSet::new();
     let mut repos = BTreeSet::new();
-    if let Ok(mut stmt) = store.conn.prepare(
+    if let Ok(mut stmt) = conn.prepare(
         "SELECT json_extract(body,'$.cwd'), json_extract(body,'$.repository')
          FROM workspaces WHERE thread_id=?1",
     ) && let Ok(rows) = stmt.query_map([thread_id], |row| {

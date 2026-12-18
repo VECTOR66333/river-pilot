@@ -1170,6 +1170,8 @@ start() {
 pub struct MoveHost {
     /// The daemon's data directory there, as an absolute path.
     pub data: String,
+    /// Highest snapshot manifest version the host's daemon supports.
+    pub max_snapshot_version: u32,
 }
 
 /// Checks in one round trip that the host can take a move: `river-pilot-daemon`
@@ -1231,7 +1233,14 @@ if [ ! -x "$b" ]; then echo "RIVER_PILOT_MISSING"; exit 0; fi
             target.name
         );
     }
-    Ok(MoveHost { data })
+    Ok(MoveHost {
+        data,
+        max_snapshot_version: if output.contains("--max-snapshot-version") {
+            river_pilot_core::snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS
+        } else {
+            river_pilot_core::snapshot::MANIFEST_VERSION
+        },
+    })
 }
 
 /// Uploads `archive` to `<data>/snapshots/<name>` on the host with rsync,
@@ -1247,6 +1256,17 @@ pub async fn upload_snapshot(
         .context("snapshot path has no file name")?
         .to_string_lossy();
     validate_snapshot_name(&name)?;
+    let manifest = river_pilot_core::snapshot::inspect(archive)?;
+    if manifest.version > host.max_snapshot_version {
+        bail!(
+            "river-pilot-daemon on {} supports up to snapshot version {}, but {} requires version {}; run `river-pilot daemon install {}` to update it first",
+            target.name,
+            host.max_snapshot_version,
+            name,
+            manifest.version,
+            target.name
+        );
+    }
     let bytes = fs_err::metadata(archive)?.len();
     crate::ssh::rsync(
         target,
@@ -1360,7 +1380,11 @@ b="$d/daemon/current/{daemon}"
 {control}
 stop
 mkdir -p "$d/snapshots"
-if "$b" snapshot --without-branch-push --move-id {move_id} --expect-move-id {expect} "$d/snapshots/"{name}; then
+extra=""
+if "$b" snapshot --help 2>/dev/null | grep -q -- --max-snapshot-version; then
+  extra="--max-snapshot-version {max_snapshot_version}"
+fi
+if "$b" snapshot --without-branch-push $extra --move-id {move_id} --expect-move-id {expect} "$d/snapshots/"{name}; then
   printf '%s' {marker} > "$d/moved-to.tmp"
   mv -f "$d/moved-to.tmp" "$d/moved-to"
   start idle
@@ -1371,6 +1395,7 @@ else
 fi
 "#,
         marker = crate::ssh::quote(&serde_json::to_string(&marker)?),
+        max_snapshot_version = river_pilot_core::snapshot::MANIFEST_VERSION_SANDBOXED_CHECKOUTS,
         move_id = crate::ssh::quote(&moved.id),
         expect = crate::ssh::quote(expect),
         name = crate::ssh::quote(name),

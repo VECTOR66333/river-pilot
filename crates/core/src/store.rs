@@ -4680,6 +4680,29 @@ impl Store {
     /// Changes each time the thread's workspace binding changes, so a long
     /// workspace operation can tell whether another one bound the thread
     /// while it ran.
+    /// Whether thread `id` holds any transcript item.
+    pub(crate) fn has_items(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The folder thread `id` was created in, as its `created` journal entry
+    /// holds it.
+    pub(crate) fn created_cwd(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(data,'$.cwd') FROM journal WHERE thread_id=?1 AND kind='created' ORDER BY id LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn workspace_generation(&self, id: &str) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(MAX(id),0) FROM workspaces WHERE thread_id=?1",

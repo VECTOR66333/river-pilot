@@ -2,13 +2,14 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { workflow } from '../src/api';
+import { backend, workflow } from '../src/api';
 import { ContextWindowMenu } from '../src/ContextWindowMenu';
 import { setHostsForTest } from '../src/hosts';
+import { DaemonCapabilities } from '../src/hooks';
 import { NewThread } from '../src/NewThread';
 import { defaultConfig, type Config, type Thread } from '../src/types';
 
-vi.mock('../src/api', () => ({ act: vi.fn(), workflow: vi.fn() }));
+vi.mock('../src/api', () => ({ act: vi.fn(), workflow: vi.fn(), backend: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 const project = { root: '/repo', name: 'repo' };
@@ -24,6 +25,7 @@ beforeEach(() => {
     setItem: vi.fn(),
     removeItem: vi.fn(),
   });
+  vi.mocked(backend).mockResolvedValue({ models: [], errors: [] });
   vi.mocked(workflow).mockImplementation(async (id, operation) => {
     if (operation === 'projects') return [project];
     if (operation === 'worktrees')
@@ -72,6 +74,48 @@ async function select(label: string, value: string) {
     select.dispatchEvent(new Event('change', { bubbles: true }));
   });
 }
+
+it.each(['new', 'menu'])(
+  'loads the serving catalog before offering fallback tiers in %s',
+  async (surface) => {
+    const model = 'openrouter/vendor/model:free';
+    const config: Config = {
+      ...defaultConfig,
+      providers: [
+        {
+          id: 'openrouter',
+          api: 'chat',
+          baseUrl: `https://${surface}.example`,
+          credential: 'none',
+        },
+      ],
+    };
+    let resolve!: (list: unknown) => void;
+    vi.mocked(backend).mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    if (surface === 'new') await renderNewThread(model, config);
+    else {
+      const thread = { model, contextWindow: null, window: 0 } as Thread;
+      await act(async () =>
+        root.render(<ContextWindowMenu config={config} thread={thread} choose={vi.fn()} />),
+      );
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!.click(),
+      );
+    }
+    expect(backend).toHaveBeenCalledWith('models', expect.anything());
+    expect(container.textContent).not.toContain('1M');
+    await act(async () =>
+      resolve({ models: [{ id: model, defaultContextWindow: 32_768 }], errors: [] }),
+    );
+    expect(container.textContent).not.toContain('1M');
+    if (surface === 'menu') expect(container.textContent).toContain('33K');
+    else expect(container.querySelector('[aria-label="Context window"]')).toBeNull();
+  },
+);
 
 it.each([null, 1_000_000])(
   'creates with canonical contextWindow=%s without changing the model',
@@ -168,6 +212,32 @@ it.each([
     expect(choose).toHaveBeenLastCalledWith(other);
   },
 );
+
+it('keeps legacy context choices when a linked host cannot list its models', async () => {
+  linkHost();
+  const thread = {
+    model: 'work/unlisted',
+    host: 'vm-host',
+    contextWindow: null,
+    window: 0,
+  } as Thread;
+  const choose = vi.fn();
+  await act(async () =>
+    root.render(
+      <DaemonCapabilities.Provider value={['model_availability']}>
+        <ContextWindowMenu config={mac} thread={thread} choose={choose} />
+      </DaemonCapabilities.Provider>,
+    ),
+  );
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-haspopup="menu"]')!.click(),
+  );
+  await act(async () =>
+    container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')[1].click(),
+  );
+  expect(choose).toHaveBeenCalledWith(1_000_000);
+  expect(backend).not.toHaveBeenCalled();
+});
 
 it('offers a new thread on a linked host that host’s tiers and creates it on its default', async () => {
   linkHost();

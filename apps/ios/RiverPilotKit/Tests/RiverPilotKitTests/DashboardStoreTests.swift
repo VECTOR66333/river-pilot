@@ -351,6 +351,25 @@ struct DashboardStoreTests {
         #expect(socket.sentFrames.count == calls)
     }
 
+    @Test func aChangeInWhatAComputerNeedsRaisesItsOwnRevisionAndNoOther() async throws {
+        let (store, socket) = try await connected(capability: true)
+        defer { store.stop() }
+        let calls = socket.sentFrames.count
+        let needs = store.needsRevision
+        let dashboard = store.dashboardRevision
+        store.apply(.event(host: Fixtures.mac, event: "river-pilot-needs-changed", payload: [:]))
+        #expect(store.needsRevision == needs + 1)
+        store.apply(.event(host: Fixtures.mac, event: "river-pilot-needs-changed", payload: [:]))
+        #expect(store.needsRevision == needs + 2)
+        #expect(store.dashboardRevision == dashboard)
+        // Another event leaves it as it was.
+        store.apply(.event(host: Fixtures.mac, event: "river-pilot-changed", payload: [:]))
+        store.apply(.event(host: Fixtures.mac, event: "river-pilot-config", payload: [:]))
+        #expect(store.needsRevision == needs + 2)
+        #expect(store.dashboardRevision == dashboard + 1)
+        #expect(socket.sentFrames.count == calls, "nothing is fetched for it")
+    }
+
     @Test func historyParsesHostTimestampsAndQueuedPRsDoNotAskForAMerge() throws {
         let entry: HistoryEntry = try JSONValue.object(["id": "j1", "threadId": "t", "threadTitle": "T", "at": "2026-11-13T17:00:00.123Z", "kind": "reply", "text": "Done"]).decode(HistoryEntry.self)
         #expect(entry.date != nil)
