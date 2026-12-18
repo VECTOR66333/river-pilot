@@ -144,7 +144,9 @@ impl Report {
         let Some(last) = holds.len().checked_sub(1) else {
             return Duration::ZERO;
         };
-        holds[((last as f64) * p).round() as usize]
+        let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+        let index = (((last as f64) * p).round() as usize).min(last);
+        holds[index]
     }
 }
 
@@ -246,15 +248,32 @@ pub fn load(conn: &Connection, segment: &Segment) -> Result<Vec<ColdEvent>> {
         )
         .with_context(what)?;
     ensure!(
-        bytes.len() as i64 == segment.stored
+        segment.rows > 0
+            && segment.bytes >= 0
+            && segment.stored >= 0
+            && bytes.len() as i64 == segment.stored
             && hex::encode(Sha256::digest(&bytes)) == segment.sha256,
         "{} are not the bytes recorded for them",
         what()
     );
-    let mut rows = Vec::with_capacity(usize::try_from(segment.rows).unwrap_or_default());
+    let expected_rows = usize::try_from(segment.rows).with_context(what)?;
+    let mut rows = Vec::with_capacity(expected_rows.min(4096));
     let decoder = zstd::stream::Decoder::new(&bytes[..])?;
-    for line in std::io::BufReader::new(decoder).lines() {
-        let row: ColdEvent = serde_json::from_str(&line?).with_context(what)?;
+    let mut reader = std::io::BufReader::new(decoder);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).with_context(what)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            rows.len() < expected_rows,
+            "{} exceed the recorded segment bounds",
+            what()
+        );
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let row: ColdEvent = serde_json::from_str(trimmed).with_context(what)?;
         rows.push(row);
     }
     ensure!(
@@ -579,9 +598,10 @@ impl Store {
                 AND NOT (json_extract(body,'$.kind')='modelItem' AND json_extract(body,'$.source') IS 'welcome')
              ORDER BY seq"
         ))?;
+        let max_rows = limits.rows.max(1);
         let mut found = statement.query(params![thread, considered, bound, anchor])?;
         while let Some(row) = found.next()? {
-            if rows.len() >= limits.rows || (!rows.is_empty() && bytes >= limits.bytes) {
+            if rows.len() >= max_rows || (!rows.is_empty() && bytes >= limits.bytes) {
                 let through = row.get(0)?;
                 return Ok(Some(Batch {
                     thread_id: thread.to_owned(),

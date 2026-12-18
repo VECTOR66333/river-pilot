@@ -30,25 +30,6 @@ pub fn webview_id(path: &Path) -> Result<Uuid> {
     }
 }
 
-/// Lets WebKit's own back-forward swipe traverse the page's history, as in
-/// Safari: it honors the system "Swipe between pages" setting and yields to
-/// a scroller that can still move. The page mirrors its navigation into that
-/// history (`navigation.ts`).
-#[cfg(target_os = "macos")]
-pub fn swipe_between_pages(window: &tauri::WebviewWindow) -> Result<()> {
-    use objc2::{msg_send, runtime::AnyObject};
-    window
-        .with_webview(|webview| {
-            // SAFETY: `inner` is the window's live WKWebView, and `with_webview`
-            // runs this closure on the main thread that owns it.
-            let view: &AnyObject = unsafe { &*webview.inner().cast::<AnyObject>() };
-            // SAFETY: `setAllowsBackForwardNavigationGestures:` is public WKWebView
-            // API taking one BOOL.
-            let () = unsafe { msg_send![view, setAllowsBackForwardNavigationGestures: true] };
-        })
-        .context("Reaching the main webview to enable swipe between pages")
-}
-
 #[cfg(target_os = "macos")]
 const NS_WRITING_TOOLS_BEHAVIOR_NONE: isize = -1;
 

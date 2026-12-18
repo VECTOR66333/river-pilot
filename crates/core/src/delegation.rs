@@ -2417,10 +2417,13 @@ impl Store {
                 })
                 .collect::<Result<Vec<_>>>()?
                 .join("; ");
+            let Some((first_thread, first_request)) = interrupted.first() else {
+                continue;
+            };
             let event = PeerEvent {
                 id: format!("completion:restart:{}", Uuid::new_v4()),
-                from: interrupted[0].0.clone(),
-                request_id: (interrupted.len() == 1).then(|| interrupted[0].1.clone()),
+                from: first_thread.clone(),
+                request_id: (interrupted.len() == 1).then(|| first_request.clone()),
                 kind: PeerKind::Failure,
                 text: format!(
                     "River Pilot restarted; {} request{} ended with status Disconnected: {listing}.",
@@ -2558,6 +2561,8 @@ impl PeerEvent {
                 pr_status: self.pr_status.clone(),
                 review: self.review,
             }),
+            awaits_read: false,
+            read_at: None,
         }
     }
 }
@@ -2585,10 +2590,7 @@ fn parts(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut remaining = text;
     while !remaining.is_empty() {
-        let mut end = remaining.len().min(MAX_EVENT_BYTES);
-        while !remaining.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = remaining.floor_char_boundary(remaining.len().min(MAX_EVENT_BYTES));
         parts.push(&remaining[..end]);
         remaining = &remaining[end..];
     }

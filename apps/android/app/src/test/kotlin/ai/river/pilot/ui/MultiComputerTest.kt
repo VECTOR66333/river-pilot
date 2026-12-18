@@ -659,7 +659,9 @@ class MultiComputerTest {
         val revokedOldSlot = AtomicInteger(0)
         val forgottenEndpoints = mutableListOf<String>()
         val replacement = pairingA.copy(iroh = epA.copy(addrs = listOf("192.0.2.88:7842")))
-        val priorOnSameEndpoint = DirectPairing(null, epA, "host-a-prior", "Old Mac", "dev-prior")
+        val priorAddr = epA.copy(addrs = listOf("192.0.2.10:7842"))
+        val priorOnSameEndpoint =
+            DirectPairing(null, priorAddr, "host-a-prior", "Old Mac", "dev-prior")
         PairingPreferences(app).saveAll(listOf(pairingA, priorOnSameEndpoint))
 
         val priorConn = FakeHostConnection("host-a-prior", "Old Mac")
@@ -706,13 +708,12 @@ class MultiComputerTest {
                 }
             }
         val newConn = FakeHostConnection("host-a", "Ada's Mac")
-        val initialAdmits = AtomicInteger(0)
 
         val model =
             track(
                 AppModel(
                     app,
-                    routes = {
+                    routes = { addr ->
                         object : DirectRoute {
                             override val hasConnectDeadline = false
 
@@ -724,12 +725,13 @@ class MultiComputerTest {
                                 if (claim != null) {
                                     confirm("654321")
                                     allowNew.await()
-                                } else if (revokedOldSlot.get() > 0) {
-                                    throw DirectRefusal(Direct.CLOSE_NOT_PAIRED, "", "revoked")
-                                } else if (initialAdmits.getAndIncrement() == 0) {
-                                    Admission(oldConn, pairingA)
-                                } else {
+                                } else if (addr == priorAddr) {
+                                    if (revokedOldSlot.get() > 0) {
+                                        throw DirectRefusal(Direct.CLOSE_NOT_PAIRED, "", "revoked")
+                                    }
                                     Admission(priorConn, priorOnSameEndpoint)
+                                } else {
+                                    Admission(oldConn, pairingA)
                                 }
                         }
                     },

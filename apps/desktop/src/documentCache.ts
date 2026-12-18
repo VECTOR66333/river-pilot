@@ -1,5 +1,6 @@
 import type { FileDocument } from './fileBuffer';
-import { previewDocumentPath } from './pageBridge';
+import { canonicalPagePath, previewDocumentPath } from './pageBridge';
+import { isWindowsAbsolutePath } from './workspace';
 
 /** Maximum number of documents retained in the in-memory stale-while-revalidate cache. */
 export const MAX_CACHED_DOCUMENTS = 64;
@@ -41,14 +42,14 @@ function utf8Bytes(text: string): number {
 }
 
 function splitRemote(cwd: string): { remote: string; dir: string } {
-  if (!cwd || cwd.startsWith('/')) return { remote: '', dir: cwd };
+  if (!cwd || cwd.startsWith('/') || isWindowsAbsolutePath(cwd)) return { remote: '', dir: cwd };
   const colon = cwd.indexOf(':');
   if (colon < 0) return { remote: '', dir: cwd };
   return { remote: cwd.slice(0, colon + 1), dir: cwd.slice(colon + 1) };
 }
 
 /**
- * Canonical cache key isolating documents by `(host, resolvedPath)`.
+ * Cache key isolating documents by `(host, path)`.
  *
  * - `host === null` (this machine) never collides with any linked peer host ID.
  * - Remote SSH workspaces (`box:/path`) stay isolated from local `/path`.
@@ -57,7 +58,10 @@ function splitRemote(cwd: string): { remote: string; dir: string } {
  */
 export function documentCacheKey(host: string | null, cwd: string, path: string): string {
   const { remote, dir } = splitRemote(cwd);
-  const resolved = previewDocumentPath(path, dir);
+  const candidate = previewDocumentPath(path, dir);
+  // Unresolved parents can traverse symlinks, so preserve their spelling.
+  const parts = candidate.split(isWindowsAbsolutePath(candidate) ? /[\\/]/ : /\//);
+  const resolved = parts.includes('..') ? candidate : canonicalPagePath(candidate);
   return JSON.stringify([host, `${remote}${resolved}`]);
 }
 

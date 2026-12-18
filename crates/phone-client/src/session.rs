@@ -277,6 +277,11 @@ impl Session {
         self.connection.closed().await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_pings(&self) -> usize {
+        self.pings.lock().len()
+    }
+
     /// Sends a relay frame, as JSON.
     pub async fn send(&self, text: String) -> Result<(), PhoneError> {
         self.write(text.into_bytes()).await
@@ -287,26 +292,34 @@ impl Session {
     /// has not taken waits for them: the session reads up to the first
     /// frame it has no place for.
     pub async fn ping(&self) -> Result<(), PhoneError> {
+        struct PingGuard<'a> {
+            pings: &'a Mutex<HashMap<u64, oneshot::Sender<()>>>,
+            id: u64,
+        }
+        impl Drop for PingGuard<'_> {
+            fn drop(&mut self) {
+                self.pings.lock().remove(&self.id);
+            }
+        }
         let id = self.next_ping.fetch_add(1, Ordering::Relaxed);
         let (answered, answer) = oneshot::channel();
         self.pings.lock().insert(id, answered);
-        if let Err(error) = self.control(&PhoneControl::Ping { id }).await {
-            self.pings.lock().remove(&id);
-            return Err(error);
-        }
+        let _guard = PingGuard {
+            pings: &self.pings,
+            id,
+        };
+        self.control(&PhoneControl::Ping { id }).await?;
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(PhoneError::Cancelled),
+            () = self.sealed.cancelled() => Err(PhoneError::Cancelled),
             answer = answer => match answer {
                 Ok(()) => Ok(()),
                 Err(_) => Err(self.ended().await),
             },
             // The reader may be waiting for the app with the answer behind
             // frames not taken: the connection's end ends the ping itself.
-            _ = self.connection.closed() => {
-                self.pings.lock().remove(&id);
-                Err(self.ended().await)
-            }
+            _ = self.connection.closed() => Err(self.ended().await),
         }
     }
 
@@ -358,12 +371,13 @@ impl Session {
     }
 
     async fn write(&self, frame: Vec<u8>) -> Result<(), PhoneError> {
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || self.sealed.is_cancelled() {
             return Err(PhoneError::Cancelled);
         }
         let written = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(PhoneError::Cancelled),
+            () = self.sealed.cancelled() => return Err(PhoneError::Cancelled),
             written = async {
                 let mut send = self.send.lock().await;
                 write_frame(&mut *send, &frame).await
@@ -471,6 +485,14 @@ impl Room {
     }
 }
 
+fn finish_sealed(
+    pings: &Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    events: &mpsc::UnboundedSender<Result<SessionEvent, PhoneError>>,
+) {
+    pings.lock().clear();
+    let _ = events.send(Err(PhoneError::Cancelled));
+}
+
 /// Reads the computer's frames until the stream ends: answers to pings at
 /// once, and changed settings and relay frames for the app, each only once
 /// the app has taken the one before (see [`Session`]).
@@ -491,16 +513,14 @@ async fn read(
 ) {
     loop {
         if sealed.is_cancelled() {
-            pings.lock().clear();
-            let _ = events.send(Err(PhoneError::Cancelled));
+            finish_sealed(&pings, &events);
             return;
         }
         let frame = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
             () = sealed.cancelled() => {
-                pings.lock().clear();
-                let _ = events.send(Err(PhoneError::Cancelled));
+                finish_sealed(&pings, &events);
                 return;
             }
             frame = read_frame(&mut recv, limit) => frame,
@@ -509,8 +529,7 @@ async fn read(
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 if sealed.is_cancelled() {
-                    pings.lock().clear();
-                    let _ = events.send(Err(PhoneError::Cancelled));
+                    finish_sealed(&pings, &events);
                     return;
                 }
                 // The computer finished its stream: it sends nothing more,
@@ -522,8 +541,7 @@ async fn read(
                     biased;
                     () = cancel.cancelled() => return,
                     () = sealed.cancelled() => {
-                        pings.lock().clear();
-                        let _ = events.send(Err(PhoneError::Cancelled));
+                        finish_sealed(&pings, &events);
                         return;
                     }
                     closed = connection.closed() => closed,
@@ -536,8 +554,7 @@ async fn read(
             }
             Err(_) => {
                 if sealed.is_cancelled() {
-                    pings.lock().clear();
-                    let _ = events.send(Err(PhoneError::Cancelled));
+                    finish_sealed(&pings, &events);
                     return;
                 }
                 let why =

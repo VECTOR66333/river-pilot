@@ -107,7 +107,7 @@ impl Store {
         &mut self,
         lookups: &[(String, Result<String>)],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.write_transaction()?;
         {
             let mut resolved = tx.prepare(
                 "UPDATE repo_urls SET body=json_remove(json_set(body,'$.url',?2,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')),'$.error','$.failures') WHERE id=?1",

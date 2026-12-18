@@ -16,14 +16,159 @@ public final class ComposerSession {
     public var uploadError: String?
     public private(set) var answers: [String: [String: Answer]] = [:]
     private var hasAnswers = false
-    public var hasUnsentWork: Bool { hasDraft || isUploading || hasAnswers }
+    /// Per-request written-answer drafts for single-question docked requests,
+    /// kept isolated from the normal message `draft` and from other pending
+    /// requests so stepping or collapsing never transfers text across targets.
+    public private(set) var questionDrafts: [String: ComposerDraft] = [:]
+    private var hasQuestionDrafts = false
+    /// Resolved/pruned request IDs whose editing sessions are retired so stale
+    /// UIKit or dictation writebacks cannot recreate a hidden draft.
+    private var retiredQuestionDrafts: Set<String> = []
+    /// Active question index within a multi-question batch, keyed by item ID.
+    public private(set) var questionSteps: [String: Int] = [:]
+    /// Per-request submission state for pending questions and approvals.
+    public private(set) var submissions: [String: RequestSubmission] = [:]
+    /// Whether the thread's docked decision/approval panel is collapsed into
+    /// its one-line pill. Kept per thread across navigation; UI state only,
+    /// not unsent user work.
+    public var isDockedCollapsed = false
+    /// Which pending request is focused in the docked panel when several wait
+    /// at once; `nil` shows the oldest pending request.
+    public var selectedDockedRequestID: String?
+    public var hasUnsentWork: Bool { hasDraft || hasQuestionDrafts || isUploading || hasAnswers }
 
     public var recoveryText: String {
         var parts = [draft.text] + draft.attachments.map(\.path)
+        for qDraft in questionDrafts.values where !qDraft.text.isEmpty {
+            parts.append(qDraft.text)
+        }
         for batch in answers.values {
             for answer in batch.values { parts += answer.selected + [answer.text] }
         }
         return parts.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    public func questionDraft(for request: String) -> ComposerDraft {
+        if retiredQuestionDrafts.contains(request) {
+            return ComposerDraft(generation: -1)
+        }
+        return questionDrafts[request] ?? ComposerDraft()
+    }
+
+    public func setQuestionDraft(_ next: ComposerDraft, for request: String) {
+        guard !retiredQuestionDrafts.contains(request) else { return }
+        if next.isEmpty && next.generation == 0 {
+            questionDrafts.removeValue(forKey: request)
+        } else {
+            questionDrafts[request] = next
+        }
+        let pending = questionDrafts.values.contains { !$0.isEmpty }
+        if hasQuestionDrafts != pending { hasQuestionDrafts = pending }
+    }
+
+    @discardableResult
+    public func clearQuestionDraftIfUnchanged(
+        for request: String,
+        session: Int,
+        matchingTrimmed submitted: String
+    ) -> Bool {
+        guard !retiredQuestionDrafts.contains(request),
+              var current = questionDrafts[request],
+              current.generation == session,
+              current.clearIfUnchanged(matchingTrimmed: submitted)
+        else { return false }
+        setQuestionDraft(current, for: request)
+        return true
+    }
+
+    public func questionStep(for request: String) -> Int {
+        questionSteps[request] ?? 0
+    }
+
+    public func setQuestionStep(_ step: Int, for request: String) {
+        if step <= 0 {
+            questionSteps.removeValue(forKey: request)
+        } else {
+            questionSteps[request] = step
+        }
+    }
+
+    public func submission(for request: String) -> RequestSubmission {
+        submissions[request] ?? RequestSubmission()
+    }
+
+    public func beginSubmission(for request: String, allow: Bool? = nil, submittedText: String? = nil) -> UUID? {
+        var current = submissions[request] ?? RequestSubmission()
+        guard let token = current.begin(allow: allow, submittedText: submittedText) else { return nil }
+        submissions[request] = current
+        return token
+    }
+
+    @discardableResult
+    public func failApprovalSubmission(for request: String, token: UUID, error: any Error) -> Bool {
+        var current = submissions[request] ?? RequestSubmission()
+        let unknown = current.failApproval(token, error: error)
+        submissions[request] = current
+        return unknown
+    }
+
+    public func failQuestionSubmission(for request: String, token: UUID) {
+        var current = submissions[request] ?? RequestSubmission()
+        current.failQuestion(token)
+        submissions[request] = current
+    }
+
+    public func reconcileSubmission(for request: String, effectConfirmed: Bool) {
+        guard var current = submissions[request] else { return }
+        current.reconcile(effectConfirmed: effectConfirmed)
+        if current.phase == .ready && current.allow == nil && current.submittedText == nil {
+            submissions.removeValue(forKey: request)
+        } else {
+            submissions[request] = current
+        }
+    }
+
+    public func resetDockedPanel() {
+        isDockedCollapsed = false
+        selectedDockedRequestID = nil
+    }
+
+    public func prunePendingRequests(keeping pendingIDs: Set<String>, reconcileUnknown: Bool = false) {
+        retiredQuestionDrafts.subtract(pendingIDs)
+        for id in Array(answers.keys) where !pendingIDs.contains(id) {
+            retiredQuestionDrafts.insert(id)
+            setAnswers([:], for: id)
+        }
+        // Preserve any newer or unsubmitted written text before removing a resolved request's draft.
+        let prunedDraftIDs = questionDrafts.keys.filter { !pendingIDs.contains($0) }.sorted()
+        for id in prunedDraftIDs {
+            retiredQuestionDrafts.insert(id)
+            guard let qDraft = questionDrafts.removeValue(forKey: id) else { continue }
+            let trimmed = qDraft.trimmedText
+            let submitted = submissions[id]?.submittedText
+            if !trimmed.isEmpty, trimmed != submitted {
+                let merged = draft.trimmedText.isEmpty ? qDraft.text : "\(draft.text)\n\n\(qDraft.text)"
+                draft.replaceText(merged)
+            }
+        }
+        let pendingDrafts = questionDrafts.values.contains { !$0.isEmpty }
+        if hasQuestionDrafts != pendingDrafts { hasQuestionDrafts = pendingDrafts }
+        for id in Array(questionSteps.keys) where !pendingIDs.contains(id) {
+            questionSteps.removeValue(forKey: id)
+        }
+        for id in Array(submissions.keys) {
+            if !pendingIDs.contains(id) {
+                retiredQuestionDrafts.insert(id)
+                reconcileSubmission(for: id, effectConfirmed: true)
+            } else if reconcileUnknown {
+                reconcileSubmission(for: id, effectConfirmed: false)
+            }
+        }
+        if pendingIDs.isEmpty {
+            resetDockedPanel()
+        } else if let selected = selectedDockedRequestID, !pendingIDs.contains(selected) {
+            selectedDockedRequestID = nil
+        }
     }
 
     public func setAnswers(_ batch: [String: Answer], for request: String) {
@@ -132,6 +277,13 @@ public struct ComposerDraft: Equatable, Hashable, Sendable {
         text = ""
         generation &+= 1
         return true
+    }
+
+    /// Replaces the draft text and advances the text-editing `generation`
+    /// without disturbing existing attachments or in-flight uploads.
+    public mutating func replaceText(_ restored: String) {
+        text = restored
+        generation &+= 1
     }
 
     /// Restores failed message text and attachments into a fresh editing session.

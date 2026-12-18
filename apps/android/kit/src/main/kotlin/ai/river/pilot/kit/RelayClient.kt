@@ -23,7 +23,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import java.net.URI
 import kotlin.math.max
 import kotlin.math.min
@@ -186,9 +188,65 @@ sealed interface RelayUpdate {
 
     data class Hosts(val hosts: List<HostInfo>) : RelayUpdate
 
-    data class Event(val host: String, val event: String, val payload: JsonElement) : RelayUpdate {
-        /** Pre-decoded payload produced off the UI thread while preserving data-class equality. */
-        internal var decoded: DecodedPayload? = null
+    class Event private constructor(
+        val host: String,
+        val event: String,
+        private val eagerPayload: JsonElement?,
+        private val rawFrame: String?,
+        /** Pre-decoded payload produced off the UI thread while preserving value equality. */
+        internal var decoded: DecodedPayload?,
+    ) : RelayUpdate {
+        constructor(host: String, event: String, payload: JsonElement) : this(
+            host = host,
+            event = event,
+            eagerPayload = payload,
+            rawFrame = null,
+            decoded = null,
+        )
+
+        private val lazyPayload: Lazy<JsonElement> =
+            if (eagerPayload != null) {
+                lazyOf(eagerPayload)
+            } else {
+                lazy(LazyThreadSafetyMode.PUBLICATION) {
+                    val frameText = rawFrame ?: return@lazy JsonNull
+                    RiverPilotJson.parseToJsonElement(frameText).jsonObject["payload"] ?: JsonNull
+                }
+            }
+
+        val payload: JsonElement get() = lazyPayload.value
+
+        internal val hasMaterializedPayload: Boolean get() = lazyPayload.isInitialized()
+
+        fun copy(
+            host: String = this.host,
+            event: String = this.event,
+            payload: JsonElement = this.payload,
+        ): Event = Event(host, event, payload)
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Event) return false
+            return host == other.host && event == other.event && payload == other.payload
+        }
+
+        override fun hashCode(): Int {
+            var result = host.hashCode()
+            result = 31 * result + event.hashCode()
+            result = 31 * result + payload.hashCode()
+            return result
+        }
+
+        override fun toString(): String = "Event(host=$host, event=$event, payload=$payload)"
+
+        internal companion object {
+            fun predecodedFromFrame(
+                host: String,
+                event: String,
+                rawFrame: String?,
+                decoded: DecodedPayload?,
+            ): Event = Event(host, event, eagerPayload = null, rawFrame = rawFrame, decoded = decoded)
+        }
     }
 }
 
@@ -520,7 +578,7 @@ class RelayClient(
         args: JsonElement,
     ): Pair<Long, CompletableDeferred<JsonElement>> {
         val id = nextId++
-        val text = ClientCall(host, id, name, args).json.toString()
+        val text = ClientCall(host, id, name, args).encodeToJsonString()
         val result = CompletableDeferred<JsonElement>()
         pending[id] = Pending(host, name, result)
         scope.launch {
@@ -846,14 +904,16 @@ class RelayClient(
         when (frame) {
             is RelayToClient.Hosts -> publishData(RelayUpdate.Hosts(frame.hosts))
             is RelayToClient.Event -> {
-                val update = RelayUpdate.Event(frame.host, frame.event, frame.payload)
-                update.decoded =
-                    when (frame.event) {
-                        "river-pilot-event" -> runCatching { DecodedPayload.Event(frame.payload.decode()) }.getOrNull()
-                        "river-pilot-warps" -> runCatching { DecodedPayload.Warps(frame.payload.decode()) }.getOrNull()
-                        "river-pilot-repo-urls" -> runCatching { DecodedPayload.RepoUrls(frame.payload.decode()) }.getOrNull()
-                        else -> null
-                    }
+                val update = frame.toUpdate()
+                if (update.decoded == null) {
+                    update.decoded =
+                        when (frame.event) {
+                            "river-pilot-event" -> runCatching { DecodedPayload.Event(frame.payload.decode()) }.getOrNull()
+                            "river-pilot-warps" -> runCatching { DecodedPayload.Warps(frame.payload.decode()) }.getOrNull()
+                            "river-pilot-repo-urls" -> runCatching { DecodedPayload.RepoUrls(frame.payload.decode()) }.getOrNull()
+                            else -> null
+                        }
+                }
                 publishData(update)
             }
             is RelayToClient.Result -> {

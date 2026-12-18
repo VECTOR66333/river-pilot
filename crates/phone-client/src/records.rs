@@ -1,6 +1,10 @@
 //! The plain values a phone app hands the client and gets back.
 
-use std::{fmt, net::SocketAddr, str::FromStr};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+};
 
 use river_pilot_net::iroh::{EndpointAddr, EndpointId, RelayUrl};
 use river_pilot_relay_protocol::direct::Platform;
@@ -92,6 +96,17 @@ pub(crate) struct Checked {
     pub(crate) addrs: Vec<SocketAddr>,
 }
 
+fn is_dialable_addr(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    !ip.is_unspecified() && !ip.is_multicast() && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+}
+
 impl DaemonAddress {
     pub(crate) fn check(&self) -> Result<Checked, PhoneError> {
         let id = EndpointId::from_str(&self.endpoint_id)
@@ -110,8 +125,15 @@ impl DaemonAddress {
             .addrs
             .iter()
             .map(|addr| {
-                addr.parse::<SocketAddr>()
-                    .map_err(|_| PhoneError::invalid(format!("{addr:?} is not ip:port")))
+                let parsed = addr
+                    .parse::<SocketAddr>()
+                    .map_err(|_| PhoneError::invalid(format!("{addr:?} is not ip:port")))?;
+                if !is_dialable_addr(parsed) {
+                    return Err(PhoneError::invalid(format!(
+                        "{addr:?} is not a dialable address"
+                    )));
+                }
+                Ok(parsed)
             })
             .collect::<Result<_, _>>()?;
         Ok(Checked {
@@ -147,6 +169,7 @@ pub(crate) fn sanitize_addrs(addrs: Vec<String>) -> Vec<String> {
     let mut seen: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
     for raw in addrs {
         if let Ok(addr) = raw.parse::<SocketAddr>()
+            && is_dialable_addr(addr)
             && !seen.contains(&addr)
         {
             seen.push(addr);

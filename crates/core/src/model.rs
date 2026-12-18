@@ -725,6 +725,14 @@ pub struct Item {
     /// How a peer item arrived: the event kind and the request it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerDelivery>,
+    /// A user message whose session marks it read (`read_at`); a message an
+    /// older daemon took has neither.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_read: bool,
+    /// When the endpoint answered the first model request carrying this user
+    /// message (`river_pilot_harness::Event::Delivered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

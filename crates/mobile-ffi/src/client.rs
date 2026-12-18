@@ -117,16 +117,17 @@ impl SyncClient {
     /// flight, as when its result was lost.
     pub fn next_call(&self) -> Result<Option<Request>, SyncError> {
         let mut state = self.state.lock();
-        let call = state.client.next_call().context("choosing the next call")?;
-        state.in_flight = call.map(|call| (call, Instant::now()));
-        let Some((call, _)) = &state.in_flight else {
+        let Some(call) = state.client.next_call().context("choosing the next call")? else {
+            state.in_flight = None;
             return Ok(None);
         };
-        Ok(Some(Request {
+        let request = Request {
             call: call.name().to_owned(),
-            args: serde_json::to_string(call)
+            args: serde_json::to_string(&call)
                 .with_context(|| format!("encoding the arguments of `{}`", call.name()))?,
-        }))
+        };
+        state.in_flight = Some((call, Instant::now()));
+        Ok(Some(request))
     }
 
     /// The host's `result`, as JSON text, of the call in flight.
@@ -137,7 +138,9 @@ impl SyncClient {
             .take()
             .context("a result arrived with no call in flight")?;
         let now = Instant::now();
-        state.client.measured(result.len(), now - asked, now);
+        state
+            .client
+            .measured(result.len(), now.saturating_duration_since(asked), now);
         state
             .client
             .reply(&call, &result)
@@ -236,8 +239,7 @@ impl SyncClient {
     pub fn clear(&self) -> Result<(), SyncError> {
         let mut state = self.state.lock();
         state.in_flight = None;
-        state.client.cache.clear().context("clearing the cache")?;
-        state.client.behind();
+        state.client.clear().context("clearing the cache")?;
         Ok(())
     }
 

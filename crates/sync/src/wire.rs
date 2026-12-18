@@ -120,6 +120,8 @@ impl Sync {
 pub struct TurnsPage {
     pub entries: Vec<Entry>,
     pub generation: String,
+    #[serde(default, rename = "asOf")]
+    pub as_of: Option<i64>,
     pub before: Option<i64>,
     /// The threads of a list-form call the page did not reach.
     #[serde(default)]

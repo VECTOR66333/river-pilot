@@ -212,7 +212,7 @@ function inSendOrder(sends: PendingSend[]): PendingSend[] {
   return sends.length < 2 ? sends : [...sends].sort((a, b) => time(a) - time(b));
 }
 let storedAnswers: StoredAnswer[] = [];
-const savingAnswers = new Map<string, Record<string, Answer>>();
+const savingAnswers = new Map<string, { id: string; answers: Record<string, Answer> }>();
 const refusedAnswers = new Set<string>();
 const answerStates = new Map<string, AnswerState | undefined>();
 let answerStateHosts: ReadonlySet<string> | undefined;
@@ -275,7 +275,8 @@ function applyStored(pending: StoredSend[], answers: StoredAnswer[] = []) {
     noteSent(entry.id, entry.createdAt);
   }
   for (const answer of answers) {
-    savingAnswers.delete(answerKey(answer.threadId, answer.question));
+    const key = answerKey(answer.threadId, answer.question);
+    if (savingAnswers.get(key)?.id === answer.id) savingAnswers.delete(key);
     if (answer.failed !== undefined) refusedAnswers.add(answer.id);
   }
   changed();
@@ -495,7 +496,7 @@ export function answerSnapshot(threadId: string, question: string): AnswerState 
   }
   const key = answerKey(threadId, question);
   if (answerStates.has(key)) return answerStates.get(key);
-  const saving = savingAnswers.get(key);
+  const saving = savingAnswers.get(key)?.answers;
   const shown = (answer: StoredAnswer | undefined) =>
     answer !== undefined && hosts !== undefined && showsComposeHost(answer.host, hosts);
   const held = storedAnswers.find(
@@ -539,20 +540,27 @@ export function useAnswerState(threadId: string, question: string) {
 /** The questions in `threadId` this Mac holds an answer for that the host has not refused. */
 export function useHeldAnswers(threadId: string): ReadonlySet<string> {
   const snapshot = () => {
-    const questions = new Set(
-      [...storedAnswers, ...deliveredAnswers.values()].map((answer) => answer.question),
-    );
-    for (const key of savingAnswers.keys()) questions.add(key.split('\u0000')[1]);
+    const questions = new Set<string>();
+    for (const answer of storedAnswers) {
+      if (answer.threadId === threadId) questions.add(answer.question);
+    }
+    for (const answer of deliveredAnswers.values()) {
+      if (answer.threadId === threadId) questions.add(answer.question);
+    }
+    for (const key of savingAnswers.keys()) {
+      const sep = key.indexOf('\u0000');
+      if (sep >= 0 && key.slice(0, sep) === threadId) questions.add(key.slice(sep + 1));
+    }
     return [...questions]
       .filter((question) => {
         const state = answerSnapshot(threadId, question);
         return state !== undefined && state.state !== 'refused';
       })
       .sort()
-      .join('\n');
+      .join('\u0000');
   };
   const held = useSyncExternalStore(subscribe, snapshot, snapshot);
-  return useMemo(() => new Set(held ? held.split('\n') : []), [held]);
+  return useMemo(() => new Set(held ? held.split('\u0000') : []), [held]);
 }
 
 /**
@@ -574,7 +582,7 @@ export function useThreadHeldAnswerValues(
     }
     for (const key of savingAnswers.keys()) {
       const sep = key.indexOf('\u0000');
-      if (sep > 0 && threadIds.includes(key.slice(0, sep))) {
+      if (sep >= 0 && threadIds.includes(key.slice(0, sep))) {
         questions.set(key.slice(sep + 1), key.slice(0, sep));
       }
     }
@@ -677,15 +685,17 @@ export async function submitAnswer(
 ) {
   const key = answerKey(threadId, question);
   const id = crypto.randomUUID();
-  savingAnswers.set(key, answers);
+  savingAnswers.set(key, { id, answers });
   changed();
   try {
     await launchCommitted();
     await hostInvoke('compose_answer', { answer: { id, threadId, question, answers } });
     return id;
   } finally {
-    savingAnswers.delete(key);
-    changed();
+    if (savingAnswers.get(key)?.id === id) {
+      savingAnswers.delete(key);
+      changed();
+    }
   }
 }
 
@@ -782,6 +792,24 @@ export function oneSendAtATime(threadId: string, send: () => Promise<void>): Pro
   const pendingEntry = pendingFlagChanges.get(threadId);
   const flagGate = pendingEntry && pendingEntry.intents.size > 0 ? flagsSettled(threadId) : null;
   flagGate?.catch(() => {});
+  const run = (gate: Promise<void> | null) => {
+    const pending = pendingFlagChanges.get(threadId);
+    const currentGate = pending && pending.intents.size > 0 ? flagsSettled(threadId) : null;
+    const ready = gate && currentGate ? Promise.all([gate, currentGate]) : (gate ?? currentGate);
+    const running = ready ? ready.then(() => send()) : send();
+    const settled = running.then(
+      () => true,
+      () => false,
+    );
+    const entry = settled.then((sent) => {
+      if (submitting.get(threadId) === entry) submitting.delete(threadId);
+      changed();
+      return sent;
+    });
+    submitting.set(threadId, entry);
+    changed();
+    return running;
+  };
   const current = submitting.get(threadId);
   if (current) {
     const waiting = followUps.get(threadId);
@@ -789,27 +817,12 @@ export function oneSendAtATime(threadId: string, send: () => Promise<void>): Pro
     const next = current.then((sent) => {
       followUps.delete(threadId);
       if (!sent) return;
-      if (!flagGate) return oneSendAtATime(threadId, send);
-      return flagGate.then(() => oneSendAtATime(threadId, send));
+      return run(flagGate);
     });
     followUps.set(threadId, next);
     return next;
   }
-  const running = flagGate ? flagGate.then(() => send()) : send();
-  const settled = running.then(
-    () => true,
-    () => false,
-  );
-  submitting.set(
-    threadId,
-    settled.then((sent) => {
-      submitting.delete(threadId);
-      changed();
-      return sent;
-    }),
-  );
-  changed();
-  return running;
+  return run(flagGate);
 }
 
 /**

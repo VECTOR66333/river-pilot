@@ -1190,14 +1190,20 @@ impl Clients {
     /// The calls of the peer daemon `client` is, made on first use. Asked
     /// for at each hello of the peer's, which counts as hearing from it.
     pub fn peer_calls(&self, client: &ClientId, name: &str) -> Arc<Calls> {
-        let calls = self
-            .peers
-            .lock()
+        let mut peers = self.peers.lock();
+        peers.retain(|existing, calls| existing == client || Arc::strong_count(calls) > 1);
+        let calls = peers
             .entry(client.clone())
             .or_insert_with(|| Arc::new(Calls::new(name.to_owned())))
             .clone();
         calls.heard();
         calls
+    }
+
+    pub(crate) fn prune_peers(&self) {
+        self.peers
+            .lock()
+            .retain(|_, calls| Arc::strong_count(calls) > 1);
     }
 }
 
@@ -1377,16 +1383,64 @@ impl Clients {
     }
 }
 
-/// The next line of a connection, which counts as hearing from a peer.
-async fn next_line<R: AsyncRead + Unpin>(
+pub(crate) async fn next_line<R: AsyncRead + Unpin>(
     lines: &mut Lines<BufReader<R>>,
+    buf: &mut Vec<u8>,
     inbound: &Inbound,
 ) -> std::io::Result<Option<String>> {
-    let line = lines.next_line().await?;
-    if line.is_some() {
-        inbound.heard();
+    next_line_with_limit(lines, buf, inbound, super::conn::max_line_bytes()).await
+}
+
+async fn next_line_with_limit<R: AsyncRead + Unpin>(
+    lines: &mut Lines<BufReader<R>>,
+    buf: &mut Vec<u8>,
+    inbound: &Inbound,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let reader = lines.get_mut();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                buf.clear();
+                reader.consume(pos + 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("link line exceeded {} bytes", max_bytes),
+                ));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if buf.len().saturating_add(available.len()) > max_bytes {
+            buf.clear();
+            let n = available.len();
+            reader.consume(n);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("link line exceeded {} bytes", max_bytes),
+            ));
+        }
+        buf.extend_from_slice(available);
+        let n = available.len();
+        reader.consume(n);
     }
-    Ok(line)
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let bytes = std::mem::take(buf);
+    let line = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    inbound.heard();
+    Ok(Some(line))
 }
 
 static CONTROL_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -1457,7 +1511,7 @@ where
             peers::control_opened(core, peer, clients.data_open(&client));
         }
     }
-    let writing = tokio::spawn(async move {
+    let mut writing = tokio::spawn(async move {
         while let Some(line) = outgoing.recv().await {
             writer.write_all(line.as_bytes()).await?;
             writer.write_all(b"\n").await?;
@@ -1467,9 +1521,10 @@ where
     let mut calls = tokio::task::JoinSet::new();
     let mut gone_check = tokio::time::interval(PEER_GONE_CHECK);
     gone_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut line_buf = Vec::new();
     let read = loop {
         tokio::select! {
-            next = next_line(&mut lines, inbound) => match next {
+            next = next_line(&mut lines, &mut line_buf, inbound) => match next {
                 Ok(Some(line)) => match serde_json::from_str::<Line<ControlMsg>>(&line) {
                     Ok(Line::Ping { seq }) => {
                         let _ = out.send(encode(&Line::<ControlMsg>::Pong { seq }).into());
@@ -1566,6 +1621,11 @@ where
                 Err(error) => break Err(error),
             },
             Some(_) = calls.join_next() => {}
+            written = &mut writing => match written {
+                Ok(Ok(())) => break Ok(()),
+                Ok(Err(error)) => break Err(error),
+                Err(error) => break Err(std::io::Error::other(error)),
+            },
             () = &mut closed => break Ok(()),
             _ = gone_check.tick(), if inbound.calls.is_some() => {
                 if let Some(peer) = &inbound.calls {
@@ -1585,6 +1645,7 @@ where
     }
     drop(out);
     writing.abort();
+    clients.prune_peers();
     read.context("reading the control connection")
 }
 
@@ -1820,9 +1881,10 @@ where
     // The call each task in `calls` answers, by the task's id, until it
     // ends: one that panics past its catch is still refused.
     let mut running: HashMap<tokio::task::Id, (CallId, &'static str)> = HashMap::new();
+    let mut line_buf = Vec::new();
     let read = loop {
         tokio::select! {
-            next = next_line(&mut lines, inbound) => match next {
+            next = next_line(&mut lines, &mut line_buf, inbound) => match next {
                 Ok(Some(line)) => match serde_json::from_str::<Line<DataMsg>>(&line) {
                     Ok(Line::Ping { seq }) => {
                         let _ = pongs.send(encode(&Line::<DataMsg>::Pong { seq }).into());
@@ -4713,5 +4775,33 @@ mod forward_tests {
             format!("{both_closed_err:#}").starts_with(LINK_ERROR),
             "expected [link] error once both lanes are closed, got: {both_closed_err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod line_limit_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn fragmented_lines_and_eof_enforce_the_receive_limit() -> Result<()> {
+        for (payload, expected) in [
+            (&b"12345678\n"[..], Some("12345678")),
+            (&b"12345678"[..], Some("12345678")),
+            (&b"123456789\n"[..], None),
+            (&b"123456789"[..], None),
+        ] {
+            let (mut writer, reader) = tokio::io::duplex(2);
+            let writing = tokio::spawn(async move { writer.write_all(payload).await });
+            let mut lines = BufReader::new(reader).lines();
+            let mut partial = Vec::new();
+            let result = next_line_with_limit(&mut lines, &mut partial, &Inbound::app(), 8).await;
+            match expected {
+                Some(expected) => assert_eq!(result?, Some(expected.to_owned())),
+                None => assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData),
+            }
+            let _ = writing.await?;
+        }
+        Ok(())
     }
 }

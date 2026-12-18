@@ -48,18 +48,38 @@ pub struct Listener {
 
 impl Listener {
     pub fn bind(what: &str) -> Result<Self> {
-        let v4 = listener(0, what)?;
-        let port = v4
-            .local_addr()
-            .with_context(|| format!("Read the {what} callback port"))?
-            .port();
-        let v6 = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port))
-            .ok()
-            .and_then(|listener| {
-                listener.set_nonblocking(true).ok()?;
-                TcpListener::from_std(listener).ok()
-            });
-        Ok(Self { v4, v6 })
+        const MAX_ATTEMPTS: usize = 16;
+        for attempt in 0..MAX_ATTEMPTS {
+            let v4 = listener(0, what)?;
+            let port = v4
+                .local_addr()
+                .with_context(|| format!("Read the {what} callback port"))?
+                .port();
+            let v6 = match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                Ok(listener) => {
+                    listener
+                        .set_nonblocking(true)
+                        .with_context(|| format!("Configure {what} IPv6 callback listener"))?;
+                    Some(
+                        TcpListener::from_std(listener)
+                            .with_context(|| format!("Start {what} IPv6 callback listener"))?,
+                    )
+                }
+                Err(error)
+                    if error.kind() == ErrorKind::AddrInUse && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                    bail!(
+                        "Could not bind both 127.0.0.1 and [::1] on a free port for the {what} callback"
+                    );
+                }
+                Err(_) => None,
+            };
+            return Ok(Self { v4, v6 });
+        }
+        unreachable!("MAX_ATTEMPTS > 0")
     }
 
     pub fn port(&self) -> Result<u16> {

@@ -102,20 +102,36 @@ pub fn made_since(
 
 /// The bytes of `path` when it is a regular file written since `since`, of at most `MAX_BYTES`.
 fn read_made(path: &Path, since: SystemTime) -> Option<Vec<u8>> {
-    let metadata = fs_err::metadata(path).ok()?;
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .ok()?
+        }
+        #[cfg(not(unix))]
+        {
+            fs_err::File::open(path).ok()?.into_file()
+        }
+    };
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_BYTES {
         return None;
     }
-    if metadata.modified().ok()? + CLOCK_SLACK < since {
+    if metadata
+        .modified()
+        .ok()?
+        .checked_add(CLOCK_SLACK)
+        .is_some_and(|latest| latest < since)
+    {
         return None;
     }
     let mut bytes = Vec::new();
     // A file still growing is read only up to the limit, and then refused.
-    fs_err::File::open(path)
-        .ok()?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
 }
 

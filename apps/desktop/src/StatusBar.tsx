@@ -18,6 +18,7 @@ import { usePresets } from './ProviderSettings';
 import { routePrivacyFor, type RoutePrivacyInfo } from './ProviderWallet';
 import { useWalletSnapshot } from './providerWallets';
 import { useSharingOffers } from './sharingOffers';
+import { readJsonArray } from './storageJson';
 import { StatusLimitsWidget } from './UsageLimits';
 import { useStatusUnreachable } from './StatusBoard';
 import { StatusUpdate } from './StatusUpdate';
@@ -128,13 +129,16 @@ export interface ModelRoute {
 /** Resolved routes, kept across launches so a model's first visit never says "Resolving route…". */
 const ROUTES_KEY = 'river-pilot-model-routes';
 const routes = new Map<string, ModelRoute>(
-  (() => {
-    try {
-      return JSON.parse(localStorage.getItem(ROUTES_KEY) ?? '[]') as [string, ModelRoute][];
-    } catch {
-      return [];
-    }
-  })(),
+  typeof localStorage === 'undefined'
+    ? []
+    : readJsonArray(localStorage, ROUTES_KEY).filter(
+        (entry): entry is [string, ModelRoute] =>
+          Array.isArray(entry) &&
+          entry.length === 2 &&
+          typeof entry[0] === 'string' &&
+          entry[1] !== null &&
+          typeof entry[1] === 'object',
+      ),
 );
 function rememberRoute(key: string, route: ModelRoute) {
   routes.set(key, route);

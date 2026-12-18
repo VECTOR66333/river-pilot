@@ -918,3 +918,40 @@ fn newest_cold_stops_at_first_matching_segment_without_decompressing_earlier() -
     );
     Ok(())
 }
+
+#[test]
+fn archive_reader_accepts_legacy_writer_metadata_larger_than_body_estimates() -> Result<()> {
+    use crate::events_archive::{Batch, ColdEvent};
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let row = ColdEvent {
+        seq: 1,
+        at: "x".repeat(80 * 1024),
+        thread_id: "legacy-thread".into(),
+        body: "{}".into(),
+    };
+    let encoded = events_archive::encode_segment(&Batch {
+        thread_id: row.thread_id.clone(),
+        rows: vec![row.clone()],
+        through: 1,
+        anchor: None,
+        done: true,
+    })?;
+    let raw = zstd::stream::decode_all(encoded.data.as_slice())?;
+    let old_rows = std::str::from_utf8(&raw)?
+        .lines()
+        .map(serde_json::from_str::<ColdEvent>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(old_rows, vec![row.clone()]);
+    store.conn.execute(
+        "INSERT INTO events_archive_segments(thread_id,first_seq,last_seq,rows,bytes,stored,sha256,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![encoded.segment.thread_id, encoded.segment.first_seq, encoded.segment.last_seq,
+            encoded.segment.rows, encoded.segment.bytes, encoded.segment.stored,
+            encoded.segment.sha256, encoded.data],
+    )?;
+    assert_eq!(
+        events_archive::load(&store.conn, &encoded.segment)?,
+        vec![row]
+    );
+    Ok(())
+}

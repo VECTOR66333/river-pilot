@@ -3,6 +3,7 @@ import type { FileLocation } from './fileReference';
 import { fileHost } from './hosts';
 import { drainEphemeralBrowserTabs, EPHEMERAL_BROWSER_SESSION_KEY } from './localHistory';
 import { hasReaderDocument } from './readerStore';
+import { parseJson } from './storageJson';
 import type { Artifact, Thread } from './types';
 
 export const OPEN_WORKSPACE_VIEW = 'river-pilot-open-workspace-view';
@@ -596,6 +597,16 @@ export function loadWorkspace(threadKey: string, saved: string | null): Workspac
   return { ...base, tabs, active };
 }
 
+function isValidSavedTab(tab: unknown): tab is WorkspaceTab {
+  if (!tab || typeof tab !== 'object' || Array.isArray(tab)) return false;
+  const candidate = tab as { id?: unknown; kind?: unknown };
+  return (
+    typeof candidate.id === 'string' &&
+    typeof candidate.kind === 'string' &&
+    restorableTab(tab as WorkspaceTab)
+  );
+}
+
 /**
  * A workspace saved by this app, with any file tab from before hosts
  * dropped: such a tab names no host, so there is no machine to open it on.
@@ -603,12 +614,14 @@ export function loadWorkspace(threadKey: string, saved: string | null): Workspac
  */
 export function savedWorkspace(saved: string | null): WorkspaceState {
   if (!saved) return emptyWorkspace;
-  const parsed = JSON.parse(saved) as WorkspaceState;
-  const tabs = normalizePinOrder(parsed.tabs.filter(restorableTab));
+  const parsed = parseJson(saved) as Partial<WorkspaceState> | undefined;
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.tabs)) return emptyWorkspace;
+  const tabs = normalizePinOrder(parsed.tabs.filter(isValidSavedTab));
+  const active = typeof parsed.active === 'string' ? parsed.active : '';
   return {
-    ...parsed,
+    ...(parsed as WorkspaceState),
     tabs,
-    active: tabs.some((tab) => tab.id === parsed.active) ? parsed.active : '',
+    active: tabs.some((tab) => tab.id === active) ? active : '',
   };
 }
 
@@ -619,17 +632,9 @@ export const RECENTLY_CLOSED_LIMIT = 20;
  * hosts or retired views and ensuring none carry stale `pinned` flags.
  */
 export function savedClosedTabs(saved: string | null): WorkspaceTab[] {
-  if (!saved) return [];
-  try {
-    const parsed = JSON.parse(saved) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as WorkspaceTab[])
-      .filter((tab) => tab && typeof tab.id === 'string' && restorableTab(tab))
-      .map(unpinnedCopy)
-      .slice(0, RECENTLY_CLOSED_LIMIT);
-  } catch {
-    return [];
-  }
+  const parsed = parseJson(saved);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(isValidSavedTab).map(unpinnedCopy).slice(0, RECENTLY_CLOSED_LIMIT);
 }
 
 /**

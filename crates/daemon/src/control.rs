@@ -56,18 +56,18 @@ pub fn call(socket: &Path, command: &str) -> Result<Value> {
 /// the connection included: a socket whose backlog is full holds a blocking
 /// connect.
 pub async fn call_within(socket: &Path, command: &str, wait: Duration) -> Result<Value> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let exchange = async {
         let mut stream = crate::dirs::connect_unix_async(socket)
             .await
             .with_context(|| format!("connecting to {}", socket.display()))?;
         stream.write_all(format!("{command}\n").as_bytes()).await?;
         stream.flush().await?;
-        let mut answer = String::new();
-        tokio::io::BufReader::new(stream)
-            .read_line(&mut answer)
+        let mut reader = tokio::io::BufReader::new(stream);
+        let answer = crate::run::read_bounded_line(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES)
             .await
-            .with_context(|| format!("reading the answer to {command}"))?;
+            .with_context(|| format!("reading the answer to {command}"))?
+            .unwrap_or_default();
         if answer.trim().is_empty() {
             bail!("the daemon closed the control socket without answering {command}");
         }
@@ -109,6 +109,44 @@ pub fn answered(result: &Result<Value>) -> bool {
     }
 }
 
+fn read_bounded_line_sync<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    what: &str,
+) -> Result<String> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .with_context(|| format!("reading the answer to {what}"))?;
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                bail!("answer to {what} exceeds {max_bytes} bytes");
+            }
+            buf.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail = chunk.len();
+        if buf.len() + avail > max_bytes {
+            bail!("answer to {what} exceeds {max_bytes} bytes");
+        }
+        buf.extend_from_slice(chunk);
+        reader.consume(avail);
+    }
+    if buf.ends_with(b"\n") {
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+    }
+    String::from_utf8(buf).with_context(|| format!("decoding UTF-8 answer to {what}"))
+}
+
 /// Writes `line` to `stream` and decodes the one JSON line answering it
 /// within `wait`; `what` names the line in errors.
 fn exchange(mut stream: LocalStream, line: &str, what: &str, wait: Duration) -> Result<Value> {
@@ -116,10 +154,8 @@ fn exchange(mut stream: LocalStream, line: &str, what: &str, wait: Duration) -> 
     stream.set_write_timeout(Some(wait))?;
     stream.write_all(format!("{line}\n").as_bytes())?;
     stream.flush()?;
-    let mut answer = String::new();
-    BufReader::new(stream)
-        .read_line(&mut answer)
-        .with_context(|| format!("reading the answer to {what}"))?;
+    let mut reader = BufReader::new(stream);
+    let answer = read_bounded_line_sync(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES, what)?;
     if answer.trim().is_empty() {
         bail!("the daemon closed the control socket without answering {what}");
     }
@@ -380,9 +416,9 @@ pub fn hold_drain(dirs: &Dirs) -> Result<()> {
     stream.set_read_timeout(Some(CALL_TIMEOUT))?;
     stream.write_all(format!("{}\n", crate::run::DRAIN).as_bytes())?;
     stream.flush()?;
-    let mut answer = String::new();
     let mut reader = std::io::BufReader::new(stream.try_clone()?);
-    std::io::BufRead::read_line(&mut reader, &mut answer).context("reading the drain's answer")?;
+    let answer =
+        read_bounded_line_sync(&mut reader, crate::run::MAX_HANDSHAKE_LINE_BYTES, "drain")?;
     let answer: Value =
         serde_json::from_str(answer.trim()).context("decoding the drain's answer")?;
     // A daemon that refuses says why on stdout too, so heal can tell one too
@@ -2194,5 +2230,23 @@ mod windows_quoting_tests {
         assert_eq!(strip_exe_suffix("river-pilot"), "river-pilot");
         assert_eq!(strip_exe_suffix("日本語ab"), "日本語ab");
         assert_eq!(strip_exe_suffix("日本語ab.exe"), "日本語ab");
+    }
+
+    #[test]
+    fn read_bounded_line_sync_rejects_oversized_and_invalid_utf8() {
+        let mut ok = std::io::BufReader::new(&b"{\"ok\":true}\r\nrest"[..]);
+        assert_eq!(
+            super::read_bounded_line_sync(&mut ok, 32, "status").unwrap(),
+            "{\"ok\":true}"
+        );
+        let mut too_big = std::io::BufReader::new(&b"123456789\n"[..]);
+        assert!(super::read_bounded_line_sync(&mut too_big, 8, "status").is_err());
+        let mut bad_utf8 = std::io::BufReader::new(&[0xffu8, 0xfe, b'\n'][..]);
+        assert!(super::read_bounded_line_sync(&mut bad_utf8, 8, "status").is_err());
+        let mut eof = std::io::BufReader::new(&b""[..]);
+        assert_eq!(
+            super::read_bounded_line_sync(&mut eof, 8, "status").unwrap(),
+            ""
+        );
     }
 }

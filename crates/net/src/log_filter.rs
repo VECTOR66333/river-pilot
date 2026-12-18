@@ -68,11 +68,9 @@ fn under(target: &str, module: &str) -> bool {
 }
 
 fn in_stack(target: &str) -> bool {
-    IROH_STACK.iter().any(|crate_name| {
-        target
-            .strip_prefix(crate_name)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    })
+    IROH_STACK
+        .iter()
+        .any(|crate_name| under(target, crate_name))
 }
 
 /// A per-layer filter: everything outside iroh's stack passes; inside it,
@@ -132,34 +130,42 @@ impl<S> Filter<S> for IrohLogFilter {
             return true;
         }
         let target = event.metadata().target();
-        let Some(text) = ROUTINE
-            .iter()
-            .find(|(module, _)| under(target, module))
-            .map(|(_, text)| *text)
-        else {
+        if !ROUTINE.iter().any(|(module, _)| under(target, module)) {
             return true;
-        };
-        let mut message = Message { text, found: false };
+        }
+        let mut message = Message::new(|text| {
+            ROUTINE
+                .iter()
+                .any(|(module, pattern)| under(target, module) && text.contains(pattern))
+        });
         event.record(&mut message);
         !message.found
     }
 }
 
-/// Whether an event's message holds `text`.
-struct Message {
-    text: &'static str,
+struct Message<F> {
+    matches: F,
     found: bool,
 }
 
-impl Visit for Message {
+impl<F: Fn(&str) -> bool> Message<F> {
+    fn new(matches: F) -> Self {
+        Self {
+            matches,
+            found: false,
+        }
+    }
+}
+
+impl<F: Fn(&str) -> bool> Visit for Message<F> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" && value.contains(self.text) {
+        if field.name() == "message" && (self.matches)(value) {
             self.found = true;
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" && format!("{value:?}").contains(self.text) {
+        if field.name() == "message" && (self.matches)(&format!("{value:?}")) {
             self.found = true;
         }
     }
@@ -252,10 +258,7 @@ impl<S: Subscriber> Layer<S> for RelayHealth {
         if !under(event.metadata().target(), RELAY_CLIENT) {
             return;
         }
-        let mut same = Message {
-            text: SAME_ID,
-            found: false,
-        };
+        let mut same = Message::new(|text| text.contains(SAME_ID));
         event.record(&mut same);
         if same.found {
             note_duplicate_key();

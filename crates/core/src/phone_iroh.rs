@@ -673,7 +673,10 @@ impl PhoneProtocol {
             fallback: reach.fallback.map(Box::new),
             transport_known,
         };
-        if sender.control(&welcome).await.is_err() {
+        if tokio::time::timeout(crate::phone_server::SEND_TIMEOUT, sender.control(&welcome))
+            .await
+            .map_or(true, |res| res.is_err())
+        {
             drop(listed);
             crate::phones::changed(&self.core);
             return;
@@ -1159,7 +1162,12 @@ impl PhoneSession {
             }
             match serde_json::from_slice::<PhoneControl>(&frame).context("a control message")? {
                 PhoneControl::Ping { id } => {
-                    self.sender.control(&DaemonControl::Pong { id }).await?;
+                    tokio::time::timeout(
+                        crate::phone_server::SEND_TIMEOUT,
+                        self.sender.control(&DaemonControl::Pong { id }),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out sending pong"))??;
                 }
                 PhoneControl::TransportKey {} => self.register_transport().await?,
                 PhoneControl::ReportedIp { ip } => self.record_reported_ip(ip).await?,

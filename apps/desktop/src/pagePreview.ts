@@ -16,6 +16,7 @@ export type PagePreviewEvent =
   | { kind: 'history'; session: string; delta: -1 | 1; pos: number }
   | { kind: 'interact'; session: string; at: number }
   | { kind: 'escape'; session: string }
+  | { kind: 'swipe'; session: string; back: boolean }
   | { kind: 'find'; session: string; id: number; count: number; current: number; more?: boolean }
   | {
       kind: 'find_text';
@@ -31,6 +32,17 @@ const sessions = new Map<string, (event: PagePreviewEvent) => void>();
 
 /** Listeners notified when a preview iframe traverses its own history (`-1` back, `1` forward). */
 const historyListeners = new Set<(delta: -1 | 1, key: string) => void>();
+
+/** Listeners told of a two-finger sideways swipe over any active preview (`swipeNavigation.ts`). */
+const swipeListeners = new Set<(back: boolean) => void>();
+
+/** Subscribes to swipes over preview frames, whose wheel events never reach the window. */
+export function onPreviewSwipe(take: (back: boolean) => void): () => void {
+  swipeListeners.add(take);
+  return () => {
+    swipeListeners.delete(take);
+  };
+}
 
 /** Registers `take` for isolated-world events belonging to preview `session`. */
 export function onPagePreview(
@@ -57,6 +69,11 @@ export function deliverPagePreview(event: PagePreviewEvent): boolean {
     if (!sessions.has(event.session)) return false;
     const key = `${event.session}:${event.pos}`;
     historyListeners.forEach((listener) => listener(event.delta, key));
+    return true;
+  }
+  // Any open preview, PDFs included, which listen for nothing else: the app checked the session.
+  if (event.kind === 'swipe') {
+    swipeListeners.forEach((listener) => listener(event.back));
     return true;
   }
   const take = sessions.get(event.session);

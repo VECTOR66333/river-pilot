@@ -936,9 +936,9 @@ it('keeps explicit off-page jumps working after dismissing a capped saved positi
     showQuestion!.click();
   });
   await vi.waitFor(() =>
-    expect(dismissedCache.get(dismissedThread.id).items.some((item) => item.id === 'item-150')).toBe(
-      true,
-    ),
+    expect(
+      dismissedCache.get(dismissedThread.id).items.some((item) => item.id === 'item-150'),
+    ).toBe(true),
   );
 });
 
@@ -1007,7 +1007,7 @@ it('updates expanded collapsed-span markdown when the thread workspace changes',
   );
 });
 
-it('recovers a delegate thread report above the composer after switching away trims a one-page history', async () => {
+it('keeps a delegate thread report above the composer across a switch away and back', async () => {
   setReportOverComposer(true);
   try {
     const thread = { ...makeThread(), delegate: true };
@@ -1076,20 +1076,17 @@ it('recovers a delegate thread report above the composer after switching away tr
       });
     });
 
-    // Switch away (unmount ThreadChat) so the idle cache trims back to 150 items.
+    // Switch away (unmount ThreadChat): the idle cache keeps everything it loaded.
     await act(async () => root.render(null));
     await act(async () => {
       await Promise.resolve();
     });
-    expect(transcripts.get(thread.id).items).toHaveLength(150);
-    expect(transcripts.get(thread.id).latestReplyId).toBe('report-1');
+    expect(transcripts.get(thread.id).items).toHaveLength(161);
 
-    // Returning reuses the trimmed cache and automatically pages back to recover the report.
+    // Returning renders the report from the cache, with no read.
     await renderChat();
-    await vi.waitFor(() =>
-      expect(container.querySelector('.report-card')?.textContent).toContain('Chief status report'),
-    );
-    expect(fetchPage).toHaveBeenCalledWith(thread.id, 12);
+    expect(container.querySelector('.report-card')?.textContent).toContain('Chief status report');
+    expect(fetchPage).toHaveBeenCalledTimes(1);
   } finally {
     setReportOverComposer(false);
   }

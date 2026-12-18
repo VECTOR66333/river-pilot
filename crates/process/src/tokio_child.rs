@@ -269,21 +269,13 @@ enum ExitWatch {
 impl ExitWatch {
     fn start(group: i32) -> Self {
         let (send, exited) = tokio::sync::oneshot::channel();
-        let watch = std::sync::Arc::new(std::sync::Mutex::new(Some(send)));
-        let watching = watch.clone();
-        let started = crate::thread("river-pilot-process-exit", move || {
-            let send = watching
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(send) = send {
-                let _ = send.send(exited_unreaped(group, true));
-            }
-        });
-        if started.is_ok() {
+        if crate::thread("river-pilot-process-exit", move || {
+            let _ = send.send(exited_unreaped(group, true));
+        })
+        .is_ok()
+        {
             return Self::Thread(exited);
         }
-        drop(watch);
         Self::Pool(tokio::task::spawn_blocking(move || {
             exited_unreaped(group, true)
         }))

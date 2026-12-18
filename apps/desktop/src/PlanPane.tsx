@@ -54,6 +54,7 @@ import {
   RICH_HTML_BRIEFS_CAPABILITY,
   supportsRichHtmlPreview,
 } from './briefHtml';
+import { downloadBrief } from './briefDownload';
 import { RichHtmlBrief } from './RichHtmlBrief';
 import { ShareTrigger } from './SharePopover';
 
@@ -336,6 +337,7 @@ function PlanSession({
     !working &&
     !completed &&
     (showEditor || renderedText === latest.text);
+  const savedBrief = latest?.kind === 'brief' ? latest : undefined;
   const notifyChanged = useEffectEvent(changed);
   useEffect(
     () => notifyChanged(dirty, editing ? draft.name : (latest?.title ?? draft.name)),
@@ -850,6 +852,16 @@ function PlanSession({
                       copyShownRichText(text, html, anchor);
                     },
                   }
+                : undefined
+            }
+            extraActions={
+              savedBrief
+                ? () => [
+                    {
+                      label: 'Download brief',
+                      run: () => void downloadBrief(savedBrief, preview.current),
+                    },
+                  ]
                 : undefined
             }
             label="Document actions"

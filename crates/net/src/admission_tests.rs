@@ -310,3 +310,144 @@ async fn rfc1918_direct_sources_follow_the_same_per_source_limits_and_strikes() 
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_strike_after_cool_off_resets_instead_of_adding_to_expired_strikes() {
+    let sources = Arc::new(Mutex::new(Sources::default()));
+    let slow = SourcePlace::take(&sources, v4(9)).expect("in-flight place");
+    for _ in 0..(STRIKES - 1) {
+        drop(SourcePlace::take(&sources, v4(9)).expect("a place"));
+    }
+    assert_eq!(sources.lock().strikes(v4(9)), STRIKES - 1);
+
+    tokio::time::advance(COOL_OFF + std::time::Duration::from_secs(1)).await;
+    drop(slow);
+    assert_eq!(
+        sources.lock().strikes(v4(9)),
+        1,
+        "expired strikes must reset instead of combining with a post-cool-off failure"
+    );
+    assert!(
+        SourcePlace::take(&sources, v4(9)).is_some(),
+        "source must not be cooled off by expired strikes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn seeded_admission_chaos_preserves_all_caps_and_zero_leak_invariants() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+    let mut rng = Rng(0xad31_5510_c4a0);
+    let sources = Arc::new(Mutex::new(Sources::default()));
+    let pools = Arc::new(Mutex::new(Pools::default()));
+    let paired_hs = Arc::new(Mutex::new(PairedHandshakes::default()));
+    let team_hs = Arc::new(Mutex::new(TeamHandshakes::default()));
+
+    let peer_ids: Vec<_> = (0..24).map(|_| SecretKey::generate().public()).collect();
+    let mut held_sources: Vec<SourcePlace> = Vec::new();
+    let mut held_pools: Vec<PoolPlace> = Vec::new();
+    let mut held_team_active: Vec<TeamConnection> = Vec::new();
+    let mut held_paired_hs: Vec<PairedHandshake> = Vec::new();
+    let mut held_team_hs: Vec<TeamHandshake> = Vec::new();
+
+    for _ in 0..2_000 {
+        match rng.below(10) {
+            0..=1 => {
+                let src = v4((rng.below(40) + 1) as u8);
+                if let Some(place) = SourcePlace::take(&sources, src) {
+                    held_sources.push(place);
+                }
+            }
+            2 => {
+                if !held_sources.is_empty() {
+                    let place = held_sources.swap_remove(rng.below(held_sources.len()));
+                    match rng.below(3) {
+                        0 => place.welcomed(),
+                        1 => place.no_room(),
+                        _ => drop(place),
+                    }
+                }
+            }
+            3..=4 => {
+                let id = peer_ids[rng.below(peer_ids.len())];
+                let pool = [Pool::Paired, Pool::Team, Pool::Stranger][rng.below(3)];
+                if let Some(place) = PoolPlace::take(&pools, pool, id) {
+                    held_pools.push(place);
+                }
+            }
+            5 => {
+                if !held_pools.is_empty() {
+                    let place = held_pools.swap_remove(rng.below(held_pools.len()));
+                    if rng.below(2) == 0 {
+                        if let Some(active) = place.welcome() {
+                            held_team_active.push(active);
+                        }
+                    } else {
+                        drop(place);
+                    }
+                }
+            }
+            6 => {
+                if !held_team_active.is_empty() {
+                    held_team_active.swap_remove(rng.below(held_team_active.len()));
+                }
+            }
+            7 => {
+                let id = peer_ids[rng.below(peer_ids.len())];
+                if rng.below(2) == 0 {
+                    if let Some(h) = PairedHandshake::take(&paired_hs, id) {
+                        held_paired_hs.push(h);
+                    }
+                } else if let Some(h) = TeamHandshake::take(&team_hs, id) {
+                    held_team_hs.push(h);
+                }
+            }
+            8 => {
+                if !held_paired_hs.is_empty() {
+                    held_paired_hs.swap_remove(rng.below(held_paired_hs.len()));
+                }
+                if !held_team_hs.is_empty() {
+                    held_team_hs.swap_remove(rng.below(held_team_hs.len()));
+                }
+            }
+            _ => {
+                tokio::time::advance(std::time::Duration::from_secs(rng.below(25) as u64)).await;
+            }
+        }
+
+        assert!(sources.lock().tracked() <= STRIKE_TABLE);
+        let (_, strangers) = pools.lock().counts();
+        assert!(strangers <= STRANGERS);
+        let (team_unwelcomed, team_active) = pools.lock().team_counts();
+        assert!(team_unwelcomed <= TEAM_UNWELCOMED);
+        assert!(team_active <= TEAM_CONNECTIONS);
+        assert!(team_hs.lock().total() <= TEAM_HANDSHAKES);
+    }
+
+    drop(held_sources);
+    drop(held_pools);
+    drop(held_team_active);
+    drop(held_paired_hs);
+    drop(held_team_hs);
+    assert_eq!(sources.lock().waiting_anywhere(), 0);
+    assert_eq!(pools.lock().counts(), (0, 0));
+    assert_eq!(pools.lock().team_counts(), (0, 0));
+    assert_eq!(team_hs.lock().total(), 0);
+    for id in &peer_ids {
+        assert_eq!(paired_hs.lock().of(id), 0);
+        assert_eq!(team_hs.lock().of(id), 0);
+        assert_eq!(pools.lock().team_active_of(id), 0);
+        assert_eq!(pools.lock().team_unwelcomed_of(id), 0);
+    }
+}

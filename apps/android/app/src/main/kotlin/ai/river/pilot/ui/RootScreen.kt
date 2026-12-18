@@ -65,6 +65,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -118,20 +119,13 @@ fun RootScreen(model: AppModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PairedShell(model: AppModel) {
-    val hosts by model.store.hosts.collectAsStateWithLifecycle()
     var placement by rememberSaveable { mutableStateOf(Placement.Active) }
     val screens = rememberSaveableStateHolder()
     val currentRoute = model.currentRoute
-    val tab = model.selectedTab
 
     var composing by rememberSaveable { mutableStateOf(false) }
     var questions by rememberSaveable { mutableStateOf(false) }
-    // Keep search index and fleet data warm across thread/settings pushes so Back has zero flash.
-    val preferred = model.unifiedOrderingHost(hosts)
-    val fleet = remember(hosts, model.orderingHost, preferred) {
-        ThreadTriage.fleet(hosts, includeBacklog = true, orderingHost = model.orderingHost, preferredOrderingHost = preferred)
-    }
-    val waitingCount = remember(fleet) { fleet.count { it.mark == ThreadMark.Waiting } }
+    // Keep search index warm across thread/settings pushes so Back has zero flash.
     var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -202,7 +196,45 @@ private fun PairedShell(model: AppModel) {
         }
         return
     }
-    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    RootTabsShell(
+        model = model,
+        placement = placement,
+        onPlacement = { placement = it },
+        screens = screens,
+        composing = composing,
+        onComposing = { composing = it },
+        onQuestions = { questions = true },
+        cachedSearchIndex = cachedSearchIndex,
+        onCachedSearchIndex = { cachedSearchIndex = it },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RootTabsShell(
+    model: AppModel,
+    placement: Placement,
+    onPlacement: (Placement) -> Unit,
+    screens: androidx.compose.runtime.saveable.SaveableStateHolder,
+    composing: Boolean,
+    onComposing: (Boolean) -> Unit,
+    onQuestions: () -> Unit,
+    cachedSearchIndex: DashboardSearch?,
+    onCachedSearchIndex: (DashboardSearch?) -> Unit,
+) {
+    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val tab = model.selectedTab
+    val preferred = model.unifiedOrderingHost(hosts)
+    val observer = LocalChatRecompositionObserver.current
+    val fleet = remember(hosts, model.orderingHost, preferred) {
+        observer?.onRootFleetComputed()
+        ThreadTriage.fleet(hosts, includeBacklog = true, orderingHost = model.orderingHost, preferredOrderingHost = preferred)
+    }
+    val waitingCount = remember(fleet) { fleet.count { it.mark == ThreadMark.Waiting } }
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val keyboard by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
+    observer?.let { SideEffect { it.onRootTabsShellComposed() } }
     val threads = tab == AppTab.Threads
     val page = if (tab == AppTab.Threads) "tab/Threads/$placement/${model.orderingHost}" else "tab/${tab.name}"
     var headerScrolled by remember(page) { mutableStateOf(false) }
@@ -254,7 +286,7 @@ private fun PairedShell(model: AppModel) {
                         )
                     }
                     if (threads) Box {
-                        SidebarOptions(model, placement, { placement = it }, { questions = true }) {
+                        SidebarOptions(model, placement, onPlacement, onQuestions) {
                             history.review()
                             expanded = true
                         }
@@ -265,6 +297,7 @@ private fun PairedShell(model: AppModel) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             val bottomClearance = if (keyboard) 8.dp else floatingDockClearance
+            observer?.let { SideEffect { it.onRootTabsContentComposed() } }
             Column(Modifier.fillMaxSize()) {
                 UpdateBanner(model.updates)
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -273,7 +306,7 @@ private fun PairedShell(model: AppModel) {
                             AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, if (showBar) 8.dp else bottomClearance, notices) { headerScrolled = it }
                             AppTab.Docs -> DocsScreen(model, bottomClearance) { headerScrolled = it }
                             AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
-                            AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
+                            AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, onCachedSearchIndex) { headerScrolled = it }
                         }
                     }
                 }
@@ -282,10 +315,10 @@ private fun PairedShell(model: AppModel) {
                     PlacementUndoBar(history, batch, expanded, { expanded = !expanded }, Modifier.padding(bottom = bottomClearance))
                 }
             }
-            if (!keyboard) FloatingDock(tab, waitingCount, model::select, { composing = true }, Modifier.align(Alignment.BottomCenter))
+            if (!keyboard) FloatingDock(tab, waitingCount, model::select, { onComposing(true) }, Modifier.align(Alignment.BottomCenter))
         }
     }
-    if (composing) NewMessageSheet(model) { composing = false }
+    if (composing) NewMessageSheet(model) { onComposing(false) }
 }
 
 /** Choose the sidebar, its placement, or the cross-computer inbox; or stop every thread of the computer shown, and bring them back. */

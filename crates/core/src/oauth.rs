@@ -2048,23 +2048,51 @@ impl Session {
             };
             credentials.epoch = saved;
             session.write(Some(&credentials))?;
+            let needs_undecline = {
+                let inner = session.0.inner.lock();
+                if !current(&inner) {
+                    let kept = inner.credentials.clone();
+                    drop(inner);
+                    session.write(kept.as_ref())?;
+                    bail!("The {} changed meanwhile", session.what());
+                }
+                accept && inner.declined
+            };
+            if needs_undecline
+                && let Err(error) = crate::private_file::remove(
+                    &session.declined_path(),
+                    &format!("{} sign-out", session.label()),
+                )
+            {
+                let kept = session.0.inner.lock().credentials.clone();
+                let _ = session.write(kept.as_ref());
+                return Err(error);
+            }
+            #[cfg(test)]
+            if needs_undecline {
+                tokio::runtime::Handle::current().block_on(session.checkpoint("save:undeclined"));
+            }
             let mut inner = session.0.inner.lock();
             if !current(&inner) {
                 let kept = inner.credentials.clone();
+                let restore_declined = needs_undecline && inner.declined;
+                let kept_epoch = inner.epoch;
                 drop(inner);
                 session.write(kept.as_ref())?;
+                if restore_declined {
+                    crate::private_file::write(
+                        &session.declined_path(),
+                        kept_epoch.to_string().as_bytes(),
+                        &format!("{} sign-out", session.label()),
+                    )?;
+                }
                 bail!("The {} changed meanwhile", session.what());
             }
             inner.epoch = saved;
             inner.credentials = Some(credentials);
             inner.error = None;
-            if accept && inner.declined {
-                drop(inner);
-                crate::private_file::remove(
-                    &session.declined_path(),
-                    &format!("{} sign-out", session.label()),
-                )?;
-                session.0.inner.lock().declined = false;
+            if needs_undecline {
+                inner.declined = false;
             }
             Ok(saved)
         })

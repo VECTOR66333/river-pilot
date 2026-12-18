@@ -663,7 +663,7 @@ impl Offers {
 /// the write that gives it to `id`: one transport key is one row's, so the
 /// index loaded from the rows after a restart names the same device the
 /// running one did.
-fn release_transport(tx: &rusqlite::Transaction<'_>, id: &str, transport: &str) -> Result<()> {
+fn release_transport(tx: &rusqlite::Connection, id: &str, transport: &str) -> Result<()> {
     tx.execute(
         "UPDATE paired_phones SET body=json_remove(body,'$.transportId') WHERE id<>?1 AND json_extract(body,'$.transportId')=?2",
         rusqlite::params![id, transport],
@@ -919,22 +919,23 @@ impl Store {
     }
 
     fn pair_phone_inner(&self, phone: &PairedPhone, clear_revocation: bool) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO paired_phones(id, body) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-            rusqlite::params![phone.id, serde_json::to_string(phone)?],
-        )?;
-        if let Some(transport) = &phone.transport_id {
-            release_transport(&tx, &phone.id, transport)?;
-        }
-        if clear_revocation {
+        let body = serde_json::to_string(phone)?;
+        crate::store::atomically_conn(&self.conn, "pair_phone", |tx| {
             tx.execute(
-                "DELETE FROM phone_direct_revocations WHERE device=?1",
-                [&phone.id],
+                "INSERT INTO paired_phones(id, body) VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                rusqlite::params![phone.id, &body],
             )?;
-        }
-        tx.commit()?;
-        Ok(())
+            if let Some(transport) = &phone.transport_id {
+                release_transport(tx, &phone.id, transport)?;
+            }
+            if clear_revocation {
+                tx.execute(
+                    "DELETE FROM phone_direct_revocations WHERE device=?1",
+                    [&phone.id],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Pairs `phone`, replacing an earlier pairing of the same key.
@@ -1055,16 +1056,16 @@ impl Store {
         generation: &str,
         transport: &str,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let set = tx.execute(
-            "UPDATE paired_phones SET body=json_set(body,'$.transportId',?3) WHERE id=?1 AND COALESCE(json_extract(body,'$.pairing'),json_extract(body,'$.pairedAt'))=?2",
-            rusqlite::params![id, generation, transport],
-        )? > 0;
-        if set {
-            release_transport(&tx, id, transport)?;
-        }
-        tx.commit()?;
-        Ok(set)
+        crate::store::atomically_conn(&self.conn, "phone_transport", |tx| {
+            let set = tx.execute(
+                "UPDATE paired_phones SET body=json_set(body,'$.transportId',?3) WHERE id=?1 AND COALESCE(json_extract(body,'$.pairing'),json_extract(body,'$.pairedAt'))=?2",
+                rusqlite::params![id, generation, transport],
+            )? > 0;
+            if set {
+                release_transport(tx, id, transport)?;
+            }
+            Ok(set)
+        })
     }
 
     /// Renames a paired phone; `name` is cleaned already. False when no
@@ -1100,17 +1101,17 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let tx = self.conn.unchecked_transaction()?;
-        let removed = tx.execute("DELETE FROM paired_phones WHERE id=?1", [id])? > 0;
-        if removed {
-            tx.execute(
-                "INSERT INTO phone_direct_revocations(device, revoked_at) VALUES(?1, ?2) \
-                 ON CONFLICT(device) DO UPDATE SET revoked_at=excluded.revoked_at",
-                rusqlite::params![id, now],
-            )?;
-        }
-        tx.commit()?;
-        Ok(removed)
+        crate::store::atomically_conn(&self.conn, "revoke_phone", |tx| {
+            let removed = tx.execute("DELETE FROM paired_phones WHERE id=?1", [id])? > 0;
+            if removed {
+                tx.execute(
+                    "INSERT INTO phone_direct_revocations(device, revoked_at) VALUES(?1, ?2) \
+                     ON CONFLICT(device) DO UPDATE SET revoked_at=excluded.revoked_at",
+                    rusqlite::params![id, now],
+                )?;
+            }
+            Ok(removed)
+        })
     }
 
     /// Deletes a paired phone's row only while it is still `generation`
@@ -1119,25 +1120,25 @@ impl Store {
     /// removing the `AFTER DELETE` trigger row in the same transaction when
     /// the device was not already revoked.
     pub(crate) fn revoke_pairing(&self, id: &str, generation: &str) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let was_revoked = match tx.query_row(
-            "SELECT 1 FROM phone_direct_revocations WHERE device=?1",
-            [id],
-            |row| row.get::<_, i64>(0),
-        ) {
-            Ok(_) => true,
-            Err(rusqlite::Error::QueryReturnedNoRows) => false,
-            Err(err) => return Err(err.into()),
-        };
-        let removed = tx.execute(
-            "DELETE FROM paired_phones WHERE id=?1 AND COALESCE(json_extract(body,'$.pairing'),json_extract(body,'$.pairedAt'))=?2",
-            rusqlite::params![id, generation],
-        )? > 0;
-        if removed && !was_revoked {
-            tx.execute("DELETE FROM phone_direct_revocations WHERE device=?1", [id])?;
-        }
-        tx.commit()?;
-        Ok(removed)
+        crate::store::atomically_conn(&self.conn, "revoke_pairing", |tx| {
+            let was_revoked = match tx.query_row(
+                "SELECT 1 FROM phone_direct_revocations WHERE device=?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(_) => true,
+                Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                Err(err) => return Err(err.into()),
+            };
+            let removed = tx.execute(
+                "DELETE FROM paired_phones WHERE id=?1 AND COALESCE(json_extract(body,'$.pairing'),json_extract(body,'$.pairedAt'))=?2",
+                rusqlite::params![id, generation],
+            )? > 0;
+            if removed && !was_revoked {
+                tx.execute("DELETE FROM phone_direct_revocations WHERE device=?1", [id])?;
+            }
+            Ok(removed)
+        })
     }
 
     /// Deletes every paired phone and records durable direct-pair revocations
@@ -1149,26 +1150,26 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let tx = self.conn.unchecked_transaction()?;
-        let ids: Vec<String> = {
-            let mut stmt = tx.prepare("DELETE FROM paired_phones RETURNING id")?;
-            let mut rows = stmt.query([])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(row.get(0)?);
+        crate::store::atomically_conn(&self.conn, "revoke_every_phone", |tx| {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare("DELETE FROM paired_phones RETURNING id")?;
+                let mut rows = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(row.get(0)?);
+                }
+                out
+            };
+            {
+                let mut ins = tx.prepare(
+                    "INSERT INTO phone_direct_revocations(device, revoked_at) VALUES(?1, ?2) \
+                     ON CONFLICT(device) DO UPDATE SET revoked_at=excluded.revoked_at",
+                )?;
+                for id in &ids {
+                    ins.execute(rusqlite::params![id, now])?;
+                }
             }
-            out
-        };
-        {
-            let mut ins = tx.prepare(
-                "INSERT INTO phone_direct_revocations(device, revoked_at) VALUES(?1, ?2) \
-                 ON CONFLICT(device) DO UPDATE SET revoked_at=excluded.revoked_at",
-            )?;
-            for id in &ids {
-                ins.execute(rusqlite::params![id, now])?;
-            }
-        }
-        tx.commit()?;
-        Ok(ids.len())
+            Ok(ids.len())
+        })
     }
 }

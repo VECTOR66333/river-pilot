@@ -1188,12 +1188,16 @@ impl Store {
 
     pub(crate) fn resolve_need_id(&self, id: &str, reason: &str) -> Result<bool> {
         let now = self.now()?;
-        let tx = self.conn.unchecked_transaction()?;
-        let Some(need) = rows(&tx, "SELECT body FROM human_decisions WHERE id=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [id])?.pop() else {
+        let outcome = crate::store::atomically_conn(&self.conn, "resolve_need_id", |tx| {
+            let Some(need) = rows(tx, "SELECT body FROM human_decisions WHERE id=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [id])?.pop() else {
+                return Ok(None);
+            };
+            let changed_question = resolve_need_row(tx, &need, reason, &now)?;
+            Ok(Some((need, changed_question)))
+        })?;
+        let Some((need, changed_question)) = outcome else {
             return Ok(false);
         };
-        let changed_question = resolve_need_row(&tx, &need, reason, &now)?;
-        tx.commit()?;
         if let Some(item) = changed_question {
             self.needs_outbox.borrow_mut().insert(
                 (
@@ -1286,34 +1290,32 @@ impl Store {
     /// dismissal the user gave it, stand. A card resolved any other way
     /// stays resolved. Whether one was reopened.
     pub fn reopen_memory_need(&self, memory: &str) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        // Two indexed branches: the cards whose declaration names the
-        // memory, and those that kept it only as `proposalOf`.
-        let Some(card) = rows(
-            &tx,
-            &format!(
-                "SELECT json_object('id', d.id, 'thread', d.thread_id) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE d.id IN (SELECT id FROM human_decisions WHERE {m}=?1 UNION SELECT id FROM human_decisions WHERE {PROPOSAL_OF}=?1) AND json_extract(d.body,'$.resolved')=1 AND json_extract(d.body,'$.resolution')=?2 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) AND json_extract(t.body,'$.deleted') IS NOT 1 ORDER BY json_extract(d.body,'$.resolvedAt') DESC, d.id LIMIT 1",
-                m = MEMORY_OF_CARD
-            ),
-            params![memory, PROPOSAL_SETTLED],
-        )?
-        .pop() else {
-            return Ok(false);
-        };
-        let (Some(id), Some(thread)) = (card["id"].as_str(), card["thread"].as_str()) else {
-            return Ok(false);
-        };
-        writable(&tx, thread)?;
-        tx.execute(
-            "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution','$.proposalOf','$.answer') WHERE id=?1",
-            [id],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_proposal_cards VALUES(?1,?2,?3) ON CONFLICT(memory) DO UPDATE SET need_id=excluded.need_id, thread_id=excluded.thread_id",
-            params![memory, id, thread],
-        )?;
-        tx.commit()?;
-        Ok(true)
+        crate::store::atomically_conn(&self.conn, "reopen_memory_need", |tx| {
+            let Some(card) = rows(
+                tx,
+                &format!(
+                    "SELECT json_object('id', d.id, 'thread', d.thread_id) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE d.id IN (SELECT id FROM human_decisions WHERE {m}=?1 UNION SELECT id FROM human_decisions WHERE {PROPOSAL_OF}=?1) AND json_extract(d.body,'$.resolved')=1 AND json_extract(d.body,'$.resolution')=?2 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) AND json_extract(t.body,'$.deleted') IS NOT 1 ORDER BY json_extract(d.body,'$.resolvedAt') DESC, d.id LIMIT 1",
+                    m = MEMORY_OF_CARD
+                ),
+                params![memory, PROPOSAL_SETTLED],
+            )?
+            .pop() else {
+                return Ok(false);
+            };
+            let (Some(id), Some(thread)) = (card["id"].as_str(), card["thread"].as_str()) else {
+                return Ok(false);
+            };
+            writable(tx, thread)?;
+            tx.execute(
+                "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution','$.proposalOf','$.answer') WHERE id=?1",
+                [id],
+            )?;
+            tx.execute(
+                "INSERT INTO memory_proposal_cards VALUES(?1,?2,?3) ON CONFLICT(memory) DO UPDATE SET need_id=excluded.need_id, thread_id=excluded.thread_id",
+                params![memory, id, thread],
+            )?;
+            Ok(true)
+        })
     }
 
     /// Resolves every open need about memory note `memory` on a thread

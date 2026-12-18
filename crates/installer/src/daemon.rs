@@ -1239,7 +1239,7 @@ fn clear(root: &Path, state: &State) -> Result<()> {
         let temporary =
             text.starts_with('.') && text.ends_with(".tmp") && entry.file_type()?.is_dir();
         if (temporary || build_of(&name).is_some()) && !keep.contains(&Some(text.to_owned())) {
-            fs_err::remove_dir_all(entry.path())?;
+            crate::bundle::remove_entry(&entry.path())?;
         }
     }
     Ok(())
@@ -1560,18 +1560,24 @@ pub fn archive_build_timestamp(archive: &[u8]) -> Option<u64> {
 /// directory; the archive must carry `river-pilot-daemon` at its root.
 fn unpack(bytes: &[u8], root: &Path, build: &BuildId) -> Result<PathBuf> {
     let directory = root.join(format!(".{build}.tmp"));
-    if directory.symlink_metadata().is_ok() {
-        fs_err::remove_dir_all(&directory)?;
-    }
+    crate::bundle::remove_entry(&directory)?;
     fs_err::create_dir_all(&directory)?;
-    tar::Archive::new(GzDecoder::new(Cursor::new(bytes)))
-        .unpack(&directory)
-        .with_context(|| format!("Extracting river-pilot-daemon {build}"))?;
-    let daemon_exe = executable();
-    ensure!(
-        directory.join(daemon_exe).is_file(),
-        "The {daemon_exe} {build} archive has no {daemon_exe} at its root"
-    );
+    let extracted = (|| -> Result<()> {
+        tar::Archive::new(GzDecoder::new(Cursor::new(bytes)))
+            .unpack(&directory)
+            .with_context(|| format!("Extracting river-pilot-daemon {build}"))?;
+        let daemon_exe = executable();
+        let exe_meta = fs_err::symlink_metadata(directory.join(daemon_exe)).ok();
+        ensure!(
+            exe_meta.is_some_and(|meta| meta.file_type().is_file()),
+            "The {daemon_exe} {build} archive has no {daemon_exe} at its root"
+        );
+        Ok(())
+    })();
+    if extracted.is_err() {
+        let _ = crate::bundle::remove_entry(&directory);
+    }
+    extracted?;
     Ok(directory)
 }
 
@@ -1657,7 +1663,7 @@ fn prune(root: &Path, keep: &[Option<&OsStr>]) -> Result<()> {
             continue;
         }
         info!(directory = %entry.path().display(), "removing an old river-pilot-daemon build");
-        fs_err::remove_dir_all(entry.path())?;
+        crate::bundle::remove_entry(&entry.path())?;
     }
     Ok(())
 }
@@ -3928,5 +3934,42 @@ mod tests {
                 .trim(),
             "1796740000"
         );
+    }
+
+    #[test]
+    fn unpack_rejects_symlink_executable_cleans_up_tmp_and_handles_stray_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let build = id("261209-12345678");
+        let tmp = root.join(format!(".{build}.tmp"));
+
+        fs_err::write(&tmp, b"stray").unwrap();
+        assert!(unpack(b"corrupt", root, &build).is_err());
+        assert!(
+            fs_err::symlink_metadata(&tmp).is_err(),
+            "failed unpack must remove temporary directory"
+        );
+
+        let mut symlink_archive = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut symlink_archive, Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, EXECUTABLE, "/bin/sh")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(unpack(&symlink_archive, root, &build).is_err());
+        assert!(fs_err::symlink_metadata(&tmp).is_err());
+
+        let stray_build = root.join("261201-aaaaaaaa");
+        fs_err::write(&stray_build, b"not-a-dir").unwrap();
+        prune(root, &[]).unwrap();
+        assert!(!stray_build.exists());
     }
 }

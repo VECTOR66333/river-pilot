@@ -48,8 +48,8 @@ pub struct Client {
     synced: u64,
     /// The notices the `sync` in flight answers.
     asked: u64,
-    /// Threads whose turns the host refused, and the notice they wait out.
-    parked: Vec<(String, u64)>,
+    parked_notice: u64,
+    parked: Vec<String>,
     /// The sidebar position the user scrolled past, and when.
     scroll: Option<((i64, String), i64)>,
     /// The thread the user opened last.
@@ -72,6 +72,7 @@ impl Client {
             notices: 1,
             synced: 0,
             asked: 0,
+            parked_notice: 0,
             parked: Vec::new(),
             scroll: None,
             focused: None,
@@ -116,6 +117,19 @@ impl Client {
     /// is a `sync`, even when one already in flight comes back complete.
     pub fn behind(&mut self) {
         self.notices += 1;
+        self.parked.clear();
+    }
+
+    /// Drops every cached row, resets in-memory sync state, and marks the
+    /// client behind so the next call pages the directory again and syncs.
+    pub fn clear(&mut self) -> Result<()> {
+        self.cache.clear()?;
+        self.scroll = None;
+        self.slow_until = None;
+        self.announced_head = None;
+        self.announced_generation = None;
+        self.behind();
+        Ok(())
     }
 
     /// The host announced its store generation and the log seq of its
@@ -147,7 +161,9 @@ impl Client {
         {
             return Ok(head.max(1));
         }
-        Ok(meta.cursor.map_or(head, |c| (head - c).max(0)))
+        Ok(meta
+            .cursor
+            .map_or_else(|| head.max(0), |c| head.saturating_sub(c).max(0)))
     }
 
     /// The user scrolled past the row at `(position, id)` at `now`: the
@@ -173,8 +189,14 @@ impl Client {
             Call::Newest { threads, .. } => threads.as_slice(),
             _ => &[],
         };
+        if self.parked_notice != self.notices {
+            self.parked.clear();
+            self.parked_notice = self.notices;
+        }
         for thread in threads {
-            self.parked.push((thread.clone(), self.notices));
+            if !self.parked.contains(thread) {
+                self.parked.push(thread.clone());
+            }
         }
         Ok(())
     }
@@ -235,7 +257,9 @@ impl Client {
             .cache
             .wanted()?
             .into_iter()
-            .filter(|thread| !self.parked.contains(&(thread.id.clone(), self.notices)))
+            .filter(|thread| {
+                self.parked_notice != self.notices || !self.parked.contains(&thread.id)
+            })
             .filter(|thread| !held_back || self.focused.as_ref() == Some(&thread.id))
             .collect();
         let unpaged: Vec<String> = wanted
@@ -290,18 +314,33 @@ impl Client {
         }
     }
 
+    fn reset(&mut self) -> Result<()> {
+        let write = self.cache.write()?;
+        write.wipe()?;
+        write.commit()?;
+        self.scroll = None;
+        self.behind();
+        Ok(())
+    }
+
     fn directory(&mut self, after: Option<&(i64, String)>, page: DirectoryPage) -> Result<()> {
         let write = self.cache.write()?;
         let meta = write.meta()?;
         match meta.generation {
             None => write.begin(&page.generation, page.through)?,
             Some(generation) if generation != page.generation => {
-                write.wipe()?;
-                write.commit()?;
-                self.behind();
-                return Ok(());
+                drop(write);
+                return self.reset();
             }
             Some(_) => {}
+        }
+        if meta.cursor.is_none()
+            && let (Some(asked), Some(next)) = (after, &page.next)
+        {
+            ensure!(
+                next > asked,
+                "a directory reply did not advance past {asked:?} (got {next:?})"
+            );
         }
         for entry in &page.entries {
             write.put(entry)?;
@@ -335,10 +374,8 @@ impl Client {
                 batch
             }
             _ => {
-                write.wipe()?;
-                write.commit()?;
-                self.behind();
-                return Ok(());
+                drop(write);
+                return self.reset();
             }
         };
         let cursor = meta.cursor.unwrap_or_default();
@@ -346,6 +383,10 @@ impl Client {
             batch.through >= cursor,
             "a sync reply would move the cursor back from {cursor} to {}",
             batch.through
+        );
+        ensure!(
+            !batch.more || batch.through > cursor,
+            "a partial sync reply did not advance past cursor {cursor}"
         );
         for entry in &batch.entries {
             write.put(entry)?;
@@ -364,10 +405,18 @@ impl Client {
 
     fn turns(&mut self, thread: &str, before: Option<i64>, page: TurnsPage) -> Result<()> {
         let write = self.cache.write()?;
-        if write.meta()?.generation.as_deref() != Some(page.generation.as_str()) {
-            write.wipe()?;
-            write.commit()?;
-            self.behind();
+        let meta = write.meta()?;
+        if meta.generation.as_deref() != Some(page.generation.as_str()) {
+            drop(write);
+            return self.reset();
+        }
+        // A stale reply must not extend coverage over rows discarded by put().
+        let Some(cursor) = meta.cursor else {
+            return Ok(());
+        };
+        if page.as_of.is_some_and(|as_of| as_of < cursor)
+            || page.entries.iter().any(|entry| entry.seq < cursor)
+        {
             return Ok(());
         }
         if write
@@ -375,6 +424,15 @@ impl Client {
             .is_none_or(|from| before.is_some() && from != before)
         {
             return Ok(());
+        }
+        if let Some(next) = page.before {
+            ensure!(next >= 0, "a turns reply returned a negative cursor {next}");
+            if let Some(asked) = before {
+                ensure!(
+                    next < asked,
+                    "a turns reply did not move before {asked} (got {next})"
+                );
+            }
         }
         write.cover(thread, page.before.unwrap_or(0))?;
         for entry in &page.entries {
@@ -385,12 +443,23 @@ impl Client {
 
     fn newest(&mut self, threads: &[String], page: TurnsPage) -> Result<()> {
         let write = self.cache.write()?;
-        if write.meta()?.generation.as_deref() != Some(page.generation.as_str()) {
-            write.wipe()?;
-            write.commit()?;
-            self.behind();
+        let meta = write.meta()?;
+        if meta.generation.as_deref() != Some(page.generation.as_str()) {
+            drop(write);
+            return self.reset();
+        }
+        let Some(cursor) = meta.cursor else {
+            return Ok(());
+        };
+        if page.as_of.is_some_and(|as_of| as_of < cursor)
+            || page.entries.iter().any(|entry| entry.seq < cursor)
+        {
             return Ok(());
         }
+        ensure!(
+            threads.is_empty() || threads.iter().any(|thread| !page.rest.contains(thread)),
+            "a newest-turns reply made no progress on any requested thread"
+        );
         let mut oldest: Vec<(&str, i64)> = Vec::new();
         for entry in &page.entries {
             if let Some(Row::Turn { thread, seq }) = entry.parse()?
@@ -408,7 +477,7 @@ impl Client {
                 .filter(|(id, _)| id == thread)
                 .map(|(_, seq)| *seq)
                 .min();
-            write.cover(thread, from.unwrap_or(0))?;
+            write.cover(thread, from.unwrap_or(0).max(0))?;
         }
         for entry in &page.entries {
             write.put(entry)?;

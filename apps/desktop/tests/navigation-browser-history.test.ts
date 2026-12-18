@@ -70,7 +70,7 @@ describe('navigation mirrored into browser history', () => {
     expect(browserIndex()).toBe(2);
   });
 
-  it('follows a browser traversal it did not start, as WebKit swipes and wry buttons do', async () => {
+  it('follows a browser traversal it did not start, as mouse buttons do', async () => {
     const navigation = open();
     navigation.navigate({ thread: 'b' });
     navigation.navigate({ thread: 'c' });

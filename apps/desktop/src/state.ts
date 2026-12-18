@@ -1,4 +1,5 @@
 import type { Command } from './api';
+import { readJsonArray } from './storageJson';
 import type { Action, Item, RuntimeEvent, Snapshot, Thread } from './types';
 
 export function isControlItem(item: Item) {
@@ -150,8 +151,10 @@ export function applyEvent(state: Snapshot, event: RuntimeEvent): Snapshot {
         Number(event.item.state !== 'resolved') -
         Number(previous?.kind === 'system' && previous.state !== 'resolved');
       if (delta) {
-        alerts = { ...alerts, [event.threadId]: (alerts[event.threadId] ?? 0) + delta };
-        if (alerts[event.threadId] === 0) delete alerts[event.threadId];
+        const count = (alerts[event.threadId] ?? 0) + delta;
+        alerts = { ...alerts };
+        if (count <= 0) delete alerts[event.threadId];
+        else alerts[event.threadId] = count;
       }
     }
     items =
@@ -270,7 +273,9 @@ export function showingHost(
     ...state,
     threads: state.threads.map((entry) => (entry.id === id ? host : entry)),
   };
-  const mine = [...pending.values()].filter((intent) => intent.threadId === id);
+  const mine = [...pending.values()]
+    .filter((intent) => intent.threadId === id)
+    .sort((a, b) => a.at - b.at);
   return mine.length ? reapplyPending(next, mine) : next;
 }
 
@@ -799,11 +804,16 @@ function storageKey(host: string | undefined): string {
 
 /** Intents that could not reach the host, kept for replay after a reconnect. */
 export function loadDeferred(storage: Storage, host: string | undefined): Intent[] {
-  try {
-    return JSON.parse(storage.getItem(storageKey(host)) ?? '[]') as Intent[];
-  } catch {
-    return [];
-  }
+  return readJsonArray(storage, storageKey(host)).filter(
+    (entry): entry is Intent =>
+      entry !== null &&
+      typeof entry === 'object' &&
+      typeof (entry as Partial<Intent>).id === 'string' &&
+      typeof (entry as Partial<Intent>).threadId === 'string' &&
+      typeof (entry as Partial<Intent>).at === 'number' &&
+      typeof (entry as Partial<Intent>).action === 'object' &&
+      (entry as Partial<Intent>).action !== null,
+  );
 }
 
 export function saveDeferred(storage: Storage, host: string | undefined, intents: Intent[]) {

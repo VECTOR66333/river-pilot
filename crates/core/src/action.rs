@@ -2836,6 +2836,8 @@ pub(crate) async fn send(
                     scheduled: false,
                     to: None,
                     peer: None,
+                    awaits_read: false,
+                    read_at: None,
                 }
                 .into(),
             },
@@ -2878,6 +2880,8 @@ pub(crate) fn user_item(message: &QueuedMessage, at: String) -> Item {
         scheduled: message.scheduled,
         to: None,
         peer: None,
+        awaits_read: false,
+        read_at: None,
     }
 }
 

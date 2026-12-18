@@ -299,6 +299,7 @@ class AppModel(
                 onPairingEvent = { slotToken, attemptId, event, _, snapshot ->
                     scope.launch { handlePairingEvent(slotToken, attemptId, event, snapshot) }
                 },
+                slotDispatcherFactory = { Dispatchers.Default.limitedParallelism(1) },
             )
         }
 
@@ -551,6 +552,7 @@ class AppModel(
                 isMetered = {
                     connectivity?.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
                 },
+                io = Dispatchers.IO,
             )
         store.onHostSynced = { scheduleAutoDirectPair() }
         drafts = QuestionDrafts(store, scope)
@@ -1207,6 +1209,7 @@ class AppModel(
         cancelDirectPair(requeueAuto = true)
         freshness.backgrounded(SystemClock.elapsedRealtime())
         updates.onBackgrounded()
+        store.flushCache()
         val relay = multiRelay ?: return
         pauseJob?.cancel()
         pauseJob =

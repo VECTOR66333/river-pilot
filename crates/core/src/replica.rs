@@ -695,98 +695,99 @@ impl Store {
         if thread.deleted {
             return Ok(0);
         }
-        let shared_owner = self.remembered_shared(&thread.host).unwrap_or(false);
-        let tx = self.conn.savepoint()?;
-        if replace && let Some(newest) = items.iter().filter_map(|item| item["seq"].as_i64()).max()
-        {
-            tx.execute(
-                "DELETE FROM items WHERE thread_id=?1 AND seq<=?2",
-                params![thread_id, newest],
-            )?;
-        }
-        let mut written = 0usize;
-        for item in items {
-            if shared_owner && !nested_thread_id_valid(item, thread_id) {
-                debug!(
-                    %thread_id,
-                    nested_is_string = item["threadId"].is_string(),
-                    "skipping a shared host's replica item that names another thread"
-                );
-                continue;
-            }
-            let id = item["id"].as_str().context("replica item missing id")?;
-            let seq = item["seq"].as_i64().context("replica item missing seq")?;
-            let mut body_to_write = None;
-            if !replace
-                && let Some((existing_state, existing_rev, existing_reply)) = tx
-                    .prepare_cached(
-                        "SELECT json_extract(body,'$.state'),
-                                json_extract(body,'$.rev'),
-                                coalesce(json_extract(body,'$.reply'),0)
-                         FROM items WHERE thread_id=?1 AND id=?2",
-                    )?
-                    .query_row(params![thread_id, id], |row| {
-                        Ok((
-                            row.get::<_, Option<String>>(0)?,
-                            row.get::<_, Option<i64>>(1)?,
-                            row.get::<_, bool>(2)?,
-                        ))
-                    })
-                    .optional()?
+        let shared_owner = self.remembered_shared(&thread.host)?;
+        crate::store::atomically_conn(&self.conn, "replica_put_items", |tx| {
+            if replace
+                && let Some(newest) = items.iter().filter_map(|item| item["seq"].as_i64()).max()
             {
-                let incoming_state = item["state"].as_str().unwrap_or_default();
-                let existing_finished =
-                    matches!(existing_state.as_deref(), Some("complete" | "resolved"));
-                let incoming_finished = matches!(incoming_state, "complete" | "resolved");
-                if (existing_finished && !incoming_finished)
-                    || (existing_state.as_deref() == Some("resolved")
-                        && incoming_state != "resolved")
-                {
-                    debug!(
-                        %thread_id,
-                        item = %id,
-                        existing_state = existing_state.as_deref().unwrap_or(""),
-                        incoming_state,
-                        "ignoring stale replica item downgrading finished/resolved state"
-                    );
-                    continue;
-                }
-                let existing_rev = existing_rev.and_then(|r| u64::try_from(r).ok());
-                let incoming_rev = item["rev"].as_u64();
-                if let (Some(held_rev), Some(new_rev)) = (existing_rev, incoming_rev)
-                    && new_rev < held_rev
-                    && !(incoming_finished && !existing_finished)
-                {
-                    debug!(
-                        %thread_id,
-                        item = %id,
-                        held_rev,
-                        new_rev,
-                        "ignoring stale replica item with older revision"
-                    );
-                    continue;
-                }
-                if existing_finished
-                    && incoming_finished
-                    && existing_reply
-                    && item["reply"] != true
-                    && (existing_rev.is_none() || incoming_rev == existing_rev)
-                {
-                    let mut preserved = item.clone();
-                    preserved["reply"] = json!(true);
-                    preserved["display"] = json!("reply");
-                    body_to_write = Some(preserved.to_string());
-                }
+                tx.execute(
+                    "DELETE FROM items WHERE thread_id=?1 AND seq<=?2",
+                    params![thread_id, newest],
+                )?;
             }
-            let body = body_to_write.unwrap_or_else(|| item.to_string());
-            tx.prepare_cached(
-                "INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq",
-            )?
-            .execute(params![thread_id, id, body, seq])?;
-            written += 1;
-        }
-        tx.commit()?;
-        Ok(written)
+            let mut written = 0usize;
+            for item in items {
+                if shared_owner && !nested_thread_id_valid(item, thread_id) {
+                    debug!(
+                        %thread_id,
+                        nested_is_string = item["threadId"].is_string(),
+                        "skipping a shared host's replica item that names another thread"
+                    );
+                    continue;
+                }
+                let id = item["id"].as_str().context("replica item missing id")?;
+                let seq = item["seq"].as_i64().context("replica item missing seq")?;
+                let mut body_to_write = None;
+                if !replace
+                    && let Some((existing_state, existing_rev, existing_reply)) = tx
+                        .prepare_cached(
+                            "SELECT json_extract(body,'$.state'),
+                                    json_extract(body,'$.rev'),
+                                    coalesce(json_extract(body,'$.reply'),0)
+                             FROM items WHERE thread_id=?1 AND id=?2",
+                        )?
+                        .query_row(params![thread_id, id], |row| {
+                            Ok((
+                                row.get::<_, Option<String>>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, bool>(2)?,
+                            ))
+                        })
+                        .optional()?
+                {
+                    let incoming_state = item["state"].as_str().unwrap_or_default();
+                    let existing_finished =
+                        matches!(existing_state.as_deref(), Some("complete" | "resolved"));
+                    let incoming_finished = matches!(incoming_state, "complete" | "resolved");
+                    if (existing_finished && !incoming_finished)
+                        || (existing_state.as_deref() == Some("resolved")
+                            && incoming_state != "resolved")
+                    {
+                        debug!(
+                            %thread_id,
+                            item = %id,
+                            existing_state = existing_state.as_deref().unwrap_or(""),
+                            incoming_state,
+                            "ignoring stale replica item downgrading finished/resolved state"
+                        );
+                        continue;
+                    }
+                    let existing_rev = existing_rev.and_then(|r| u64::try_from(r).ok());
+                    let incoming_rev = item["rev"].as_u64();
+                    if let (Some(held_rev), Some(new_rev)) = (existing_rev, incoming_rev)
+                        && new_rev < held_rev
+                        && !(incoming_finished && !existing_finished)
+                    {
+                        debug!(
+                            %thread_id,
+                            item = %id,
+                            held_rev,
+                            new_rev,
+                            "ignoring stale replica item with older revision"
+                        );
+                        continue;
+                    }
+                    if existing_finished
+                        && incoming_finished
+                        && existing_reply
+                        && item["reply"] != true
+                        && (existing_rev.is_none() || incoming_rev == existing_rev)
+                    {
+                        let mut preserved = item.clone();
+                        preserved["reply"] = json!(true);
+                        preserved["display"] = json!("reply");
+                        body_to_write = Some(preserved.to_string());
+                    }
+                }
+                let body = body_to_write.unwrap_or_else(|| item.to_string());
+                tx.prepare_cached(
+                    "INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq",
+                )?
+                .execute(params![thread_id, id, body, seq])?;
+                written += 1;
+            }
+            Ok(written)
+        })
     }
 
     /// The whole fetch of this replica that is under way and no swap claims.
@@ -932,118 +933,132 @@ impl Store {
         const BATCH: i64 = 256;
         const PAGES_BATCH: i64 = BATCH * 2;
         let thread_id = swap.thread_id.clone();
-        let tx = self.conn.savepoint()?;
-        loop {
-            match &mut swap.step {
-                SwapStep::Write(after) => {
-                    swap_owned(&tx, &thread_id, &swap.token)?;
-                    let (last, count): (Option<String>, i64) = tx
-                        .prepare_cached(
-                            "SELECT max(id), count(*) FROM (SELECT id FROM replica_pages
-                                WHERE thread_id=?1 AND id>?2 ORDER BY id LIMIT ?3)",
-                        )?
-                        .query_row(params![thread_id, after.as_str(), BATCH], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })?;
-                    if let Some(last) = last {
-                        let range = params![thread_id, after.as_str(), last];
-                        swap.replaced.extend(
-                            rows(
-                                &tx,
-                                "SELECT json_array(json(s.body), json(i.body)) FROM replica_pages s
-                                    JOIN items i ON i.thread_id=s.thread_id AND i.id=s.id
-                                    WHERE s.thread_id=?1 AND s.id>?2 AND s.id<=?3 AND i.body<>s.body",
-                                range,
-                            )?
-                            .into_iter()
-                            .filter_map(|mut pair| (pair[0] != pair[1]).then(|| pair[0].take())),
-                        );
-                        tx.prepare_cached(
-                            "INSERT INTO items(thread_id,id,body,seq)
-                                SELECT thread_id,id,body,seq FROM replica_pages WHERE thread_id=?1 AND id>?2 AND id<=?3
-                                ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq
-                                WHERE items.body<>excluded.body OR items.seq<>excluded.seq",
-                        )?
-                        .execute(range)?;
-                        swap.staged += usize::try_from(count)?;
-                        *after = last;
-                    } else {
-                        swap.step = SwapStep::Discard(String::new());
-                    }
-                }
-                SwapStep::Discard(after) => {
-                    swap_owned(&tx, &thread_id, &swap.token)?;
-                    let last: Option<String> = tx
-                        .prepare_cached(
-                            "SELECT max(id) FROM (SELECT id FROM items
-                                WHERE thread_id=?1 AND id>?2 ORDER BY id LIMIT ?3)",
-                        )?
-                        .query_row(params![thread_id, after.as_str(), BATCH], |row| row.get(0))?;
-                    if let Some(last) = last {
-                        let gone: Vec<String> = tx
+        enum ChunkOutcome {
+            Done,
+            More,
+            Replaced,
+        }
+        let outcome = crate::store::atomically_conn(&self.conn, "replica_swap_chunk", |tx| {
+            loop {
+                match &mut swap.step {
+                    SwapStep::Write(after) => {
+                        swap_owned(tx, &thread_id, &swap.token)?;
+                        let (last, count): (Option<String>, i64) = tx
                             .prepare_cached(
-                                "SELECT id FROM items WHERE thread_id=?1 AND id>?2 AND id<=?3 AND seq<=?4
-                                    AND NOT EXISTS (SELECT 1 FROM replica_pages p WHERE p.thread_id=?1 AND p.id=items.id)
-                                    ORDER BY id",
+                                "SELECT max(id), count(*) FROM (SELECT id FROM replica_pages
+                                    WHERE thread_id=?1 AND id>?2 ORDER BY id LIMIT ?3)",
                             )?
-                            .query_map(
-                                params![thread_id, after.as_str(), last.as_str(), swap.up_to],
-                                |row| row.get(0),
+                            .query_row(params![thread_id, after.as_str(), BATCH], |row| {
+                                Ok((row.get(0)?, row.get(1)?))
+                            })?;
+                        if let Some(last) = last {
+                            let range = params![thread_id, after.as_str(), last];
+                            swap.replaced.extend(
+                                rows(
+                                    tx,
+                                    "SELECT json_array(json(s.body), json(i.body)) FROM replica_pages s
+                                        JOIN items i ON i.thread_id=s.thread_id AND i.id=s.id
+                                        WHERE s.thread_id=?1 AND s.id>?2 AND s.id<=?3 AND i.body<>s.body",
+                                    range,
+                                )?
+                                .into_iter()
+                                .filter_map(|mut pair| (pair[0] != pair[1]).then(|| pair[0].take())),
+                            );
+                            tx.prepare_cached(
+                                "INSERT INTO items(thread_id,id,body,seq)
+                                    SELECT thread_id,id,body,seq FROM replica_pages WHERE thread_id=?1 AND id>?2 AND id<=?3
+                                    ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq
+                                    WHERE items.body<>excluded.body OR items.seq<>excluded.seq",
                             )?
-                            .collect::<rusqlite::Result<_>>()?;
-                        for id in gone {
-                            tx.prepare_cached("DELETE FROM items WHERE thread_id=?1 AND id=?2")?
+                            .execute(range)?;
+                            swap.staged += usize::try_from(count)?;
+                            *after = last;
+                        } else {
+                            swap.step = SwapStep::Discard(String::new());
+                        }
+                    }
+                    SwapStep::Discard(after) => {
+                        swap_owned(tx, &thread_id, &swap.token)?;
+                        let last: Option<String> = tx
+                            .prepare_cached(
+                                "SELECT max(id) FROM (SELECT id FROM items
+                                    WHERE thread_id=?1 AND id>?2 ORDER BY id LIMIT ?3)",
+                            )?
+                            .query_row(params![thread_id, after.as_str(), BATCH], |row| {
+                                row.get(0)
+                            })?;
+                        if let Some(last) = last {
+                            let gone: Vec<String> = tx
+                                .prepare_cached(
+                                    "SELECT id FROM items WHERE thread_id=?1 AND id>?2 AND id<=?3 AND seq<=?4
+                                        AND NOT EXISTS (SELECT 1 FROM replica_pages p WHERE p.thread_id=?1 AND p.id=items.id)
+                                        ORDER BY id",
+                                )?
+                                .query_map(
+                                    params![thread_id, after.as_str(), last.as_str(), swap.up_to],
+                                    |row| row.get(0),
+                                )?
+                                .collect::<rusqlite::Result<_>>()?;
+                            for id in gone {
+                                tx.prepare_cached(
+                                    "DELETE FROM items WHERE thread_id=?1 AND id=?2",
+                                )?
                                 .execute(params![thread_id, id])?;
-                            swap.discarded.push(json!(id));
+                                swap.discarded.push(json!(id));
+                            }
+                            *after = last;
+                        } else {
+                            swap.step = SwapStep::Cursor;
                         }
-                        *after = last;
-                    } else {
-                        swap.step = SwapStep::Cursor;
                     }
-                }
-                SwapStep::Cursor => {
-                    let own = tx.execute(
-                        "DELETE FROM replica_fetch WHERE thread_id=?1 AND token=?2 AND whole=2",
-                        params![thread_id, swap.token],
-                    )?;
-                    if own == 0 {
-                        bail!("another fetch of {thread_id} replaced this one");
-                    }
-                    tx.execute(
-                        "INSERT INTO replica_gone(thread_id,generation,seq) VALUES(?1,?2,?3)",
-                        params![thread_id, swap.generation, swap.through],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM replica_gone_unconfirmed WHERE thread_id=?1 AND id NOT IN (SELECT id FROM items WHERE thread_id=?1 AND seq>?2)",
-                        params![thread_id, swap.up_to],
-                    )?;
-                    swap.step = SwapStep::Pages;
-                }
-                // A fetch that began since dropped these pages itself and stages its own;
-                // this one fails, so its caller does not mark the replica complete under it.
-                SwapStep::Pages => {
-                    let dropped = tx.execute(
-                        "DELETE FROM replica_pages WHERE rowid IN (SELECT rowid FROM replica_pages WHERE thread_id=?1 LIMIT ?2)
-                            AND NOT EXISTS (SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
-                        params![thread_id, PAGES_BATCH],
-                    )?;
-                    if dropped == 0 {
-                        let newer: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
-                            [&thread_id],
-                            |row| row.get(0),
+                    SwapStep::Cursor => {
+                        let own = tx.execute(
+                            "DELETE FROM replica_fetch WHERE thread_id=?1 AND token=?2 AND whole=2",
+                            params![thread_id, swap.token],
                         )?;
-                        tx.commit()?;
-                        if newer {
-                            bail!("another fetch of {thread_id} began as this one ended");
+                        if own == 0 {
+                            bail!("another fetch of {thread_id} replaced this one");
                         }
-                        return Ok(true);
+                        tx.execute(
+                            "INSERT INTO replica_gone(thread_id,generation,seq) VALUES(?1,?2,?3)",
+                            params![thread_id, swap.generation, swap.through],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM replica_gone_unconfirmed WHERE thread_id=?1 AND id NOT IN (SELECT id FROM items WHERE thread_id=?1 AND seq>?2)",
+                            params![thread_id, swap.up_to],
+                        )?;
+                        swap.step = SwapStep::Pages;
                     }
+                    SwapStep::Pages => {
+                        let dropped = tx.execute(
+                            "DELETE FROM replica_pages WHERE rowid IN (SELECT rowid FROM replica_pages WHERE thread_id=?1 LIMIT ?2)
+                                AND NOT EXISTS (SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
+                            params![thread_id, PAGES_BATCH],
+                        )?;
+                        if dropped == 0 {
+                            let newer: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
+                                [&thread_id],
+                                |row| row.get(0),
+                            )?;
+                            return Ok(if newer {
+                                ChunkOutcome::Replaced
+                            } else {
+                                ChunkOutcome::Done
+                            });
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= until {
+                    return Ok(ChunkOutcome::More);
                 }
             }
-            if std::time::Instant::now() >= until {
-                tx.commit()?;
-                return Ok(false);
+        })?;
+        match outcome {
+            ChunkOutcome::Done => Ok(true),
+            ChunkOutcome::More => Ok(false),
+            ChunkOutcome::Replaced => {
+                bail!("another fetch of {thread_id} began as this one ended")
             }
         }
     }
@@ -1092,18 +1107,12 @@ impl Store {
             bail!("thread {thread_id} is owned here; a peer cannot delete its items");
         }
         let kept = serde_json::to_string(ids)?;
-        let gone: Vec<String> = rows(
-            &self.conn,
-            "SELECT json_quote(id) FROM items WHERE thread_id=?1 AND seq<=?2 AND id NOT IN (SELECT value FROM json_each(?3))",
-            params![thread_id, newest, kept],
-        )?
-        .into_iter()
-        .filter_map(|id| id.as_str().map(str::to_owned))
-        .collect();
-        self.conn.execute(
-            "DELETE FROM items WHERE thread_id=?1 AND seq<=?2 AND id NOT IN (SELECT value FROM json_each(?3))",
-            params![thread_id, newest, kept],
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM items WHERE thread_id=?1 AND seq<=?2 AND id NOT IN (SELECT value FROM json_each(?3)) RETURNING id",
         )?;
+        let gone: Vec<String> = stmt
+            .query_map(params![thread_id, newest, kept], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(gone)
     }
 
@@ -1114,17 +1123,16 @@ impl Store {
         if self.owns(&thread) {
             bail!("thread {thread_id} is owned here; a peer cannot delete its items");
         }
-        let mut deleted = Vec::new();
-        for id in ids {
-            if self.conn.execute(
-                "DELETE FROM items WHERE thread_id=?1 AND id=?2",
-                params![thread_id, id],
-            )? > 0
-            {
-                deleted.push((*id).to_owned());
+        crate::store::atomically_conn(&self.conn, "replica_delete_items", |tx| {
+            let mut stmt = tx.prepare_cached("DELETE FROM items WHERE thread_id=?1 AND id=?2")?;
+            let mut deleted = Vec::new();
+            for id in ids {
+                if stmt.execute(params![thread_id, id])? > 0 {
+                    deleted.push((*id).to_owned());
+                }
             }
-        }
-        Ok(deleted)
+            Ok(deleted)
+        })
     }
 
     /// Replaces a replica thread's queued messages with the owner's list.
@@ -1158,7 +1166,7 @@ impl Store {
     /// lists them: a thread here that called one of them is still waiting
     /// on it (`unresolved_work`), and the window lists it.
     pub fn replica_put_requests(&mut self, peer: &str, outstanding: &[Value]) -> Result<()> {
-        let shared = self.remembered_shared(peer).unwrap_or(false);
+        let shared = self.remembered_shared(peer)?;
         let tx = self.conn.savepoint()?;
         tx.execute(
             "DELETE FROM requests WHERE thread_id IN (SELECT id FROM threads WHERE json_extract(body,'$.host')=?1)",

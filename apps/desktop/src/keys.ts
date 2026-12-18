@@ -144,10 +144,18 @@ const UNSHIFTED = Object.fromEntries(
   Object.entries(SHIFTED).map(([key, shifted]) => [shifted, key]),
 );
 
+function shiftedCounterpart(key: string): string | undefined {
+  return Object.hasOwn(SHIFTED, key)
+    ? SHIFTED[key]
+    : Object.hasOwn(UNSHIFTED, key)
+      ? UNSHIFTED[key]
+      : undefined;
+}
+
 /** The keys `event` stands for: the reported character and, when Shift is held, the key's other character. */
 function eventKeys(event: KeyboardEvent): string[] {
   const key = eventKey(event);
-  const other = event.shiftKey ? (SHIFTED[key] ?? UNSHIFTED[key]) : undefined;
+  const other = event.shiftKey ? shiftedCounterpart(key) : undefined;
   return other ? [key, other] : [key];
 }
 
@@ -245,7 +253,7 @@ export function chords(config: Config, action: KeyAction): string[] {
 function spellings(text: string): string[] {
   const { cmd, ctrl, shift, alt, key } = parseChord(text);
   const mod = separateControl() ? `${cmd}|${ctrl}` : `${cmd || ctrl}`;
-  const other = shift ? (SHIFTED[key] ?? UNSHIFTED[key]) : undefined;
+  const other = shift ? shiftedCounterpart(key) : undefined;
   return [key, ...(other ? [other] : [])].map((each) => `${mod}|${shift}|${alt}|${each}`);
 }
 
@@ -281,12 +289,9 @@ function hit(
  */
 function exactElsewhere(config: Config, action: KeyAction, event: KeyboardEvent): boolean {
   const scope = keybindings[action].scope as KeyScope;
-  const global = (other: KeyScope) => other === 'app' || other === 'menu';
   return KEY_ACTIONS.some(
     ([other, meta]) =>
-      other !== action &&
-      (meta.scope === scope || global(scope) || global(meta.scope)) &&
-      hit(config, other, event)?.exact,
+      other !== action && scopesOverlap(scope, meta.scope) && hit(config, other, event)?.exact,
   );
 }
 

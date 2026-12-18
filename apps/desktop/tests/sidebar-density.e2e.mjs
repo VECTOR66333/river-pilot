@@ -228,7 +228,7 @@ describe('Sidebar density', () => {
       horizontalOverflow: false,
     });
     // The blocks down the list share one pair of edges in every theme, light and dark: the search
-    // field, the tabs and each warp. The themes are read from the
+    // field and each warp. The themes are read from the
     // stylesheet, so a new one is held to this too.
     const edges = await browser.execute(() => {
       const root = document.documentElement;
@@ -250,7 +250,6 @@ describe('Sidebar density', () => {
           root.dataset.theme = theme;
           seen[`${palette ?? 'river-pilot'} ${theme}`] = {
             search: edge(document.querySelector('.sidebar-top .thread-search')),
-            tabs: edge(document.querySelector('.sidebar-focus')),
             warps: [...document.querySelectorAll('.thread-list .warp')].map(edge),
           };
         }
@@ -260,9 +259,13 @@ describe('Sidebar density', () => {
       return seen;
     });
     assert.ok('clearwater light' in edges, `No Clearwater among ${Object.keys(edges)}`);
-    for (const [theme, { search, tabs, warps }] of Object.entries(edges)) {
+    for (const [theme, { search, warps }] of Object.entries(edges)) {
       assert.ok(warps.length > 0, theme);
-      assert.deepEqual({ tabs, warps }, { tabs: search, warps: warps.map(() => search) }, theme);
+      assert.deepEqual(
+        warps,
+        warps.map(() => search),
+        theme,
+      );
     }
     await invoke('act', {
       action: { action: 'set_config', patch: { keys: { select_thread: 'mod+{n}' } } },

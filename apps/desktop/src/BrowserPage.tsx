@@ -159,19 +159,26 @@ export function BrowserPage({
 
   useEffect(() => {
     let stop: (() => void) | undefined;
+    let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
     let ended = false;
     void listen<PageChange>('river-pilot-browser-page', ({ payload }) => {
       if (payload.id !== id) return;
       if (payload.loading !== undefined) setLoading(payload.loading);
       // A page that has just loaded is pictured, so a menu opened by a key has one to show.
-      if (payload.loading === false)
-        setTimeout(() => {
+      if (payload.loading === false) {
+        if (snapshotTimer !== undefined) clearTimeout(snapshotTimer);
+        snapshotTimer = setTimeout(() => {
+          snapshotTimer = undefined;
+          if (ended) return;
           browserCall<string | null>('browser_snapshot', id)
             .then((taken) => {
               if (taken && !ended) setPicture(taken);
             })
-            .catch((error: unknown) => latest.current.fail(error));
+            .catch((error: unknown) => {
+              if (!ended) latest.current.fail(error);
+            });
         }, 500);
+      }
       const url = payload.url === BLANK ? undefined : payload.url;
       if (url && window.document.activeElement !== field.current) setTyped(url);
       if (url || payload.title !== undefined) latest.current.update({ url, title: payload.title });
@@ -180,9 +187,12 @@ export function BrowserPage({
         if (ended) unlisten();
         else stop = unlisten;
       })
-      .catch((error: unknown) => latest.current.fail(error));
+      .catch((error: unknown) => {
+        if (!ended) latest.current.fail(error);
+      });
     return () => {
       ended = true;
+      if (snapshotTimer !== undefined) clearTimeout(snapshotTimer);
       stop?.();
     };
   }, [id]);

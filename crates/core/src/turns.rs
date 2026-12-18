@@ -101,10 +101,7 @@ pub fn entry(mut item: Value, seq: i64) -> Value {
 fn cut(value: &mut Value) {
     match value {
         Value::String(text) if text.len() > HEAD => {
-            let mut end = HEAD;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(HEAD);
             text.truncate(end);
         }
         Value::Array(values) => values.iter_mut().for_each(cut),

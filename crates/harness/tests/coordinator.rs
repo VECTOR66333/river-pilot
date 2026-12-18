@@ -50,6 +50,8 @@ struct Scripted {
     stream_gates: Mutex<VecDeque<Arc<Semaphore>>>,
     /// Streamed by the next request before it waits on its gate.
     streamed_before_gate: Mutex<Vec<StreamEvent>>,
+    /// Streamed by the next request once its gate opens.
+    streamed_after_gate: Mutex<Vec<StreamEvent>>,
     request_started: Notify,
     failed_attempt: Mutex<Option<Item>>,
     exhausted: Mutex<bool>,
@@ -77,6 +79,7 @@ impl Scripted {
             stream_delay: Mutex::new(Duration::ZERO),
             stream_gates: Mutex::new(VecDeque::new()),
             streamed_before_gate: Mutex::new(Vec::new()),
+            streamed_after_gate: Mutex::new(Vec::new()),
             request_started: Notify::new(),
             failed_attempt: Mutex::new(None),
             exhausted: Mutex::new(false),
@@ -203,6 +206,10 @@ impl ResponsesClient for Scripted {
             let gate = self.stream_gates.lock().pop_front();
             if let Some(gate) = gate {
                 gate.acquire().await.expect("model gate open").forget();
+            }
+            let streamed = std::mem::take(&mut *self.streamed_after_gate.lock());
+            for event in streamed {
+                sink.send(event).await.unwrap();
             }
             let delay = *self.stream_delay.lock();
             if !delay.is_zero() {
@@ -3335,6 +3342,124 @@ async fn a_steer_while_dispatched_calls_run_calls_the_model_without_waiting_out_
         |event| matches!(event, Event::Accepted(id) if id == "steer"),
     )
     .await;
+    tokio::time::timeout(Duration::from_secs(5), client.request_started.notified())
+        .await
+        .expect("the steer called the model before the grace ran out");
+    drain_until(&mut events, |event| assistant_said(event, "steered")).await;
+    let requests = client.requests.lock().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let second = serde_json::to_string(&requests[1].input).unwrap();
+    assert!(second.contains("change course"), "{second}");
+    assert!(
+        second.contains(river_pilot_harness::context::RUNNING_PLACEHOLDER),
+        "{second}"
+    );
+    handle.kill();
+}
+
+#[tokio::test]
+async fn a_steer_spliced_into_a_model_call_is_delivered_when_the_next_request_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("first")], vec![assistant("second")]]);
+    let gate = Arc::new(Semaphore::new(0));
+    client.stream_gates.lock().push_back(gate.clone());
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host(),
+        tx,
+    );
+    let send = |id: &str, text: &str| Input::User {
+        id: Some(id.into()),
+        text: text.into(),
+        attachments: vec![],
+        skills: vec![],
+        fold_if_silent: false,
+    };
+    let delivered = |event: &Event| matches!(event, Event::Delivered { .. });
+    *client.streamed_after_gate.lock() = vec![StreamEvent::Answered(Default::default())];
+    handle.send(send("ask", "run")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.request_started.notified())
+        .await
+        .expect("first model request started");
+    handle.send(send("steer", "change course")).await.unwrap();
+    let before = drain_until(
+        &mut events,
+        |event| matches!(event, Event::Accepted(id) if id == "steer"),
+    )
+    .await;
+    assert!(
+        !before.iter().any(delivered),
+        "a request the endpoint has not answered delivers nothing: {before:?}"
+    );
+    *client.streamed_before_gate.lock() = vec![StreamEvent::Answered(Default::default())];
+    gate.add_permits(1);
+    let answered = drain_until(&mut events, delivered).await;
+    assert!(
+        matches!(answered.last(), Some(Event::Delivered { input_id: Some(id) }) if id == "ask"),
+        "the call in flight, answered after the steer arrived, carried only the first message: {answered:?}"
+    );
+    let after = drain_until(&mut events, delivered).await;
+    assert!(
+        after.iter().any(|event| assistant_said(event, "first")),
+        "the call in flight answered before the steer was delivered: {after:?}"
+    );
+    assert!(
+        matches!(after.last(), Some(Event::Delivered { input_id: Some(id) }) if id == "steer"),
+        "{after:?}"
+    );
+    drain_until(&mut events, idle).await;
+    let requests = client.requests.lock().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        !serde_json::to_string(&requests[0].input)
+            .unwrap()
+            .contains("change course")
+    );
+    assert!(
+        serde_json::to_string(&requests[1].input)
+            .unwrap()
+            .contains("change course")
+    );
+    handle.kill();
+}
+
+#[tokio::test]
+async fn a_steer_while_the_model_samples_calls_it_again_without_waiting_out_the_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        vec![call("slow", "bash", json!({"command":"sleep 30"}))],
+        vec![assistant("steered")],
+    ]);
+    let gate = Arc::new(Semaphore::new(0));
+    client.stream_gates.lock().push_back(gate.clone());
+    let mut config = settings(dir.path());
+    config.grace = Duration::from_secs(60);
+    config.wake_during_grace = true;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(config, History::default(), client.clone(), host(), tx);
+    say(&handle, "run").await;
+    tokio::time::timeout(Duration::from_secs(5), client.request_started.notified())
+        .await
+        .expect("first model request started");
+    handle
+        .send(Input::User {
+            id: Some("steer".into()),
+            text: "change course".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    drain_until(
+        &mut events,
+        |event| matches!(event, Event::Accepted(id) if id == "steer"),
+    )
+    .await;
+    gate.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), client.request_started.notified())
         .await
         .expect("the steer called the model before the grace ran out");

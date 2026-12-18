@@ -1,8 +1,12 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { listen } from '@tauri-apps/api/event';
 import { backend } from './api';
-import { selfHostId } from './hosts';
 import { safeWebUrl } from './openLink';
+import {
+  createProviderStore,
+  isLocalThread,
+  parseAccountsList,
+  parseTransientMap,
+} from './providerWatch';
 import { rowsStore, type Changes } from './rows';
 import type {
   CheckoutTopupView,
@@ -173,34 +177,9 @@ export function selectPrimaryWallet(
   return entries[0];
 }
 
-let current: ProviderWallet[] | undefined;
-const listeners = new Set<() => void>();
-const byAccount = new Map<string, ProviderWallet>();
 const pendingCharges = new Map<string, PendingSavedCardCharge>();
 const pendingChargeListeners = new Set<() => void>();
-const configuredAccounts = new Set<string>();
-const seenSignIn = new Map<string, number>();
 const threadStates = new Map<string, { status: string }>();
-let loading: Promise<void> | undefined;
-let pendingAgain = false;
-let pendingForce = false;
-let generation = 0;
-let lastRefreshedAt = 0;
-let turnTimer: ReturnType<typeof setTimeout> | undefined;
-
-function publish() {
-  current = [...byAccount.values()];
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-const snapshot = () => current;
 
 function loadPersistedPendingCharges(): void {
   try {
@@ -455,155 +434,77 @@ function sanitizeWallet(raw: unknown): ProviderWallet | null {
   };
 }
 
-function asRead(answer: unknown): ProviderWalletsList {
-  const read = answer as Partial<ProviderWalletsList> | undefined;
-  const accounts = Array.isArray(read?.accounts)
-    ? read.accounts.filter((item): item is string => typeof item === 'string')
-    : [];
-  const wallets = Array.isArray(read?.wallets)
-    ? read.wallets.map(sanitizeWallet).filter((item): item is ProviderWallet => item !== null)
-    : [];
-  const transient: Record<string, number> = {};
-  if (read?.transient && typeof read.transient === 'object' && !Array.isArray(read.transient)) {
-    for (const [account, signIn] of Object.entries(read.transient)) {
-      if (typeof signIn === 'number' && Number.isFinite(signIn)) {
-        transient[account] = signIn;
+function seedThreadStates() {
+  threadStates.clear();
+  for (const [id, thread] of rowsStore.get().threads) {
+    if (isLocalThread(thread)) {
+      threadStates.set(id, { status: thread.status });
+    }
+  }
+}
+
+const store = createProviderStore<ProviderWallet>({
+  label: 'provider_wallets',
+  method: 'provider_wallets',
+  forceMethod: 'refresh_provider_wallets',
+  pollMs: POLL_MS,
+  visibilityStaleMs: VISIBILITY_STALE_MS,
+  turnDebounceMs: TURN_DEBOUNCE_MS,
+  filterUnknownSignIn: true,
+  forceOnSignIn: true,
+  clearListenersOnReset: true,
+  parseRead(answer) {
+    const read = answer as Partial<ProviderWalletsList> | undefined;
+    return {
+      accounts: parseAccountsList(read?.accounts),
+      entries: Array.isArray(read?.wallets)
+        ? read.wallets.map(sanitizeWallet).filter((item): item is ProviderWallet => item !== null)
+        : [],
+      transient: parseTransientMap(read?.transient),
+    };
+  },
+  onWatchStart: seedThreadStates,
+  onWatchStop: () => threadStates.clear(),
+  onRowsChange(changes: Changes, { invalidateAll, clearConfigured }) {
+    if (changes.everything) {
+      seedThreadStates();
+      clearConfigured();
+      invalidateAll();
+      return true;
+    }
+    for (const id of changes.deletedThreads) threadStates.delete(id);
+    let refresh = false;
+    if (changes.keys?.has('threads')) {
+      for (const thread of changes.threads) {
+        if (!isLocalThread(thread)) continue;
+        const prev = threadStates.get(thread.id);
+        if (
+          (thread.status === 'failed' && prev?.status !== 'failed') ||
+          (thread.status === 'idle' && prev !== undefined && prev.status !== 'idle')
+        ) {
+          refresh = true;
+        }
+        threadStates.set(thread.id, { status: thread.status });
       }
     }
-  }
-  return { accounts, wallets, transient };
-}
-
-function acceptRead(read: ProviderWalletsList) {
-  const configured = new Set(read.accounts);
-  configuredAccounts.clear();
-  for (const account of configured) configuredAccounts.add(account);
-  const seen = new Set<string>();
-  const transient = read.transient ?? {};
-  for (const incoming of read.wallets) {
-    if (!configured.has(incoming.account)) continue;
-    if (incoming.signIn > 0) seenSignIn.set(incoming.account, incoming.signIn);
-    byAccount.set(incoming.account, incoming);
-    seen.add(incoming.account);
-  }
-  for (const [account, signIn] of Object.entries(transient)) {
-    if (configured.has(account) && signIn > 0) seenSignIn.set(account, signIn);
-  }
-  for (const [account, held] of [...byAccount.entries()]) {
-    if (!configured.has(account)) {
-      byAccount.delete(account);
-      continue;
+    if (!refresh && changes.keys?.has('events')) {
+      const threads = rowsStore.get().threads;
+      refresh = changes.events.some(
+        ({ threadId, body }) =>
+          isLocalThread(threads.get(threadId)) && body.kind === 'usage' && body.estimated === false,
+      );
     }
-    if (seen.has(account)) continue;
-    if (transient[account] === held.signIn) continue;
-    byAccount.delete(account);
-  }
-  // Pending saved-card payment identities are keyed strictly by `(account, walletId)`
-  // and are NEVER cleared on sign-out, reauthentication, wallet 404, or epoch changes
-  // because payment deduplication on the server is keyed by `(wallet, request_id)`.
-  lastRefreshedAt = Date.now();
-  publish();
-}
-
-function invalidateWalletCache() {
-  generation++;
-  if (byAccount.size > 0) {
-    byAccount.clear();
-    publish();
-  }
-}
-
-function invalidateSignIn(account?: string) {
-  generation++;
-  if (account) {
-    if (byAccount.delete(account)) publish();
-  } else if (byAccount.size > 0) {
-    byAccount.clear();
-    publish();
-  }
-}
-
-type SignInEvent = {
-  account?: unknown;
-  signIn?: unknown;
-  ready?: unknown;
-} | null;
-
-function handleSignInEvent(payload: SignInEvent) {
-  const account = typeof payload?.account === 'string' ? payload.account : undefined;
-  const signIn = typeof payload?.signIn === 'number' ? payload.signIn : undefined;
-  const ready = typeof payload?.ready === 'boolean' ? payload.ready : undefined;
-  // Ignore sign-in notifications for non-wallet accounts once we know which
-  // accounts declare `[wallet]` (new wallet providers arrive via `river-pilot-config`).
-  if (current !== undefined && account && !configuredAccounts.has(account)) {
-    return;
-  }
-  if (account && ready === true && signIn !== undefined) {
-    const held = byAccount.get(account);
-    if (seenSignIn.get(account) === signIn || (held && held.signIn === signIn)) {
-      seenSignIn.set(account, signIn);
-      return;
-    }
-    seenSignIn.set(account, signIn);
-    invalidateSignIn(account);
-    void refreshProviderWallets(true);
-    return;
-  }
-  if (account) seenSignIn.delete(account);
-  else seenSignIn.clear();
-  invalidateSignIn(account);
-  void refreshProviderWallets(true);
-}
+    return refresh;
+  },
+  onReset: () => threadStates.clear(),
+});
 
 /**
  * Fetches current provider wallet snapshots from the host, deduplicated in flight.
  * Pass `force = true` after top-ups or user refresh clicks to use `refresh_provider_wallets`.
  */
 export function refreshProviderWallets(force = false): Promise<void> {
-  if (loading) {
-    pendingAgain = true;
-    pendingForce = pendingForce || force;
-    return loading;
-  }
-  let useForce = force;
-  loading = (async () => {
-    try {
-      do {
-        pendingAgain = false;
-        const method = useForce ? 'refresh_provider_wallets' : 'provider_wallets';
-        useForce = false;
-        const readGen = generation;
-        try {
-          const answer = await backend<unknown>(method, {});
-          if (readGen === generation) {
-            acceptRead(asRead(answer));
-          } else {
-            pendingAgain = true;
-          }
-        } catch (error) {
-          if (readGen !== generation) {
-            pendingAgain = true;
-            continue;
-          }
-          if (/Unknown backend operation/.test(String(error))) {
-            configuredAccounts.clear();
-            byAccount.clear();
-            publish();
-          } else {
-            console.debug(`${method} skipped:`, error);
-            if (!current) publish();
-          }
-        }
-        if (pendingAgain && pendingForce) {
-          useForce = true;
-          pendingForce = false;
-        }
-      } while (pendingAgain);
-    } finally {
-      loading = undefined;
-    }
-  })();
-  return loading;
+  return store.refresh(force);
 }
 
 /** Initiates a 1-click saved-card credit top-up through the host daemon. */
@@ -665,144 +566,15 @@ export async function overflowThreadToWallet(
   });
 }
 
-function scheduleTurnRefresh() {
-  if (turnTimer !== undefined) clearTimeout(turnTimer);
-  turnTimer = setTimeout(() => {
-    turnTimer = undefined;
-    if (watching) void refreshProviderWallets();
-  }, TURN_DEBOUNCE_MS);
-}
-
-function isLocalThread(thread: Pick<Thread, 'host'> | undefined): boolean {
-  const self = selfHostId();
-  return !thread?.host || !self || thread.host === self;
-}
-
-function seedThreadStates() {
-  threadStates.clear();
-  for (const [id, thread] of rowsStore.get().threads) {
-    if (isLocalThread(thread)) {
-      threadStates.set(id, { status: thread.status });
-    }
-  }
-}
-
-function shouldRefreshFromRows(changes: Changes): boolean {
-  if (changes.everything) {
-    seedThreadStates();
-    configuredAccounts.clear();
-    seenSignIn.clear();
-    // Preserve pending saved-card payment identities across reconnect / row-store
-    // resynchronization; `acceptRead` reconciles them against the real sign-in epoch.
-    invalidateWalletCache();
-    return true;
-  }
-  for (const id of changes.deletedThreads) threadStates.delete(id);
-  let refresh = false;
-  if (changes.keys?.has('threads')) {
-    for (const thread of changes.threads) {
-      if (!isLocalThread(thread)) continue;
-      const prev = threadStates.get(thread.id);
-      if (
-        (thread.status === 'failed' && prev?.status !== 'failed') ||
-        (thread.status === 'idle' && prev !== undefined && prev.status !== 'idle')
-      ) {
-        refresh = true;
-      }
-      threadStates.set(thread.id, { status: thread.status });
-    }
-  }
-  if (!refresh && changes.keys?.has('events')) {
-    const threads = rowsStore.get().threads;
-    refresh = changes.events.some(
-      ({ threadId, body }) =>
-        isLocalThread(threads.get(threadId)) && body.kind === 'usage' && body.estimated === false,
-    );
-  }
-  return refresh;
-}
-
-let watching:
-  | {
-      users: number;
-      stops: Promise<() => void>[];
-      stopRows: () => void;
-      poll: ReturnType<typeof setInterval>;
-      onVisibility?: () => void;
-    }
-  | undefined;
-
-function watchWallets() {
-  if (!watching) {
-    seedThreadStates();
-    const onSignIn = listen<SignInEvent>('river-pilot-sign-in', ({ payload }) => {
-      handleSignInEvent(payload);
-    });
-    const onConfig = listen('river-pilot-config', () => void refreshProviderWallets());
-    const stopRows = rowsStore.onChanges((changes) => {
-      if (shouldRefreshFromRows(changes)) scheduleTurnRefresh();
-    });
-    onSignIn.catch((error: unknown) =>
-      console.debug('provider_wallets sign-in listen failed:', error),
-    );
-    onConfig.catch((error: unknown) =>
-      console.debug('provider_wallets config listen failed:', error),
-    );
-    const poll = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-        void refreshProviderWallets();
-      }
-    }, POLL_MS);
-    const onVisibility =
-      typeof document !== 'undefined'
-        ? () => {
-            if (
-              document.visibilityState === 'visible' &&
-              Date.now() - lastRefreshedAt >= VISIBILITY_STALE_MS
-            ) {
-              void refreshProviderWallets();
-            }
-          }
-        : undefined;
-    if (onVisibility) document.addEventListener('visibilitychange', onVisibility);
-    watching = {
-      users: 0,
-      stops: [onSignIn, onConfig],
-      stopRows,
-      poll,
-      onVisibility,
-    };
-    void refreshProviderWallets();
-  }
-  watching.users += 1;
-  return () => {
-    if (!watching) return;
-    watching.users -= 1;
-    if (watching.users > 0) return;
-    const active = watching;
-    watching = undefined;
-    clearInterval(active.poll);
-    if (turnTimer !== undefined) {
-      clearTimeout(turnTimer);
-      turnTimer = undefined;
-    }
-    if (active.onVisibility) {
-      document.removeEventListener('visibilitychange', active.onVisibility);
-    }
-    active.stopRows();
-    for (const stop of active.stops) void stop.then((unlisten) => unlisten()).catch(() => {});
-  };
-}
-
 /** Reads the latest cached provider wallets without starting a watcher or RPC. */
 export function useWalletSnapshot(): ProviderWallet[] | undefined {
-  return useSyncExternalStore(subscribe, snapshot, snapshot);
+  return useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
 }
 
 /** Subscribes to all providers' wallets, starting background refresh while mounted. */
 export function useProviderWallets(): ProviderWallet[] | undefined {
-  const value = useSyncExternalStore(subscribe, snapshot, snapshot);
-  useEffect(watchWallets, []);
+  const value = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  useEffect(() => store.watch(), []);
   return value;
 }
 
@@ -815,73 +587,27 @@ export function useAccountWallet(account: string | undefined): ProviderWallet | 
 
 /** Snapshot of current wallets synchronously (for imperatively checking after refresh). */
 export function currentAccountWallet(account: string): ProviderWallet | undefined {
-  return byAccount.get(account);
+  return store.getAccount(account);
+}
+
+function resetWalletModuleState() {
+  store.resetForTest();
+  pendingCharges.clear();
+  pendingChargeListeners.clear();
 }
 
 /** Simulates a full window reload: resets all in-memory wallet module state and re-hydrates persisted pending charges from localStorage. */
 export function simulateReloadPendingChargesForTest() {
-  if (watching) {
-    const active = watching;
-    watching = undefined;
-    clearInterval(active.poll);
-    if (active.onVisibility) {
-      document.removeEventListener('visibilitychange', active.onVisibility);
-    }
-    active.stopRows();
-    for (const stop of active.stops) void stop.then((unlisten) => unlisten()).catch(() => {});
-  }
-  if (turnTimer !== undefined) {
-    clearTimeout(turnTimer);
-    turnTimer = undefined;
-  }
-  byAccount.clear();
-  pendingCharges.clear();
-  pendingChargeListeners.clear();
-  configuredAccounts.clear();
-  seenSignIn.clear();
-  threadStates.clear();
-  current = undefined;
-  loading = undefined;
-  pendingAgain = false;
-  pendingForce = false;
-  generation = 0;
-  lastRefreshedAt = 0;
-  listeners.clear();
+  resetWalletModuleState();
   loadPersistedPendingCharges();
 }
 
 /** Resets module state between unit tests. */
 export function resetProviderWalletsForTest() {
-  if (watching) {
-    const active = watching;
-    watching = undefined;
-    clearInterval(active.poll);
-    if (active.onVisibility) {
-      document.removeEventListener('visibilitychange', active.onVisibility);
-    }
-    active.stopRows();
-    for (const stop of active.stops) void stop.then((unlisten) => unlisten()).catch(() => {});
-  }
-  if (turnTimer !== undefined) {
-    clearTimeout(turnTimer);
-    turnTimer = undefined;
-  }
-  byAccount.clear();
-  pendingCharges.clear();
+  resetWalletModuleState();
   try {
     globalThis.localStorage?.removeItem(PENDING_CHARGES_STORAGE_KEY);
   } catch {
     // Ignore unavailable storage.
   }
-  pendingChargeListeners.clear();
-  configuredAccounts.clear();
-  seenSignIn.clear();
-  threadStates.clear();
-  current = undefined;
-  loading = undefined;
-  pendingAgain = false;
-  pendingForce = false;
-  generation = 0;
-  lastRefreshedAt = 0;
-  listeners.clear();
 }

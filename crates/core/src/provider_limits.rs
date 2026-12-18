@@ -11,21 +11,17 @@
 //! for that same sign-in without flickering while still clearing immediately
 //! on sign-out or sign-in change.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, SecondsFormat};
 use reqwest::{Method, StatusCode};
-use river_pilot_harness::{AuthScheme, Endpoint, SessionAuth};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::{
     app::Core,
-    provider::{Preset, Provider},
-    sharing::Bound,
+    provider::{Limits, Preset},
+    provider_wallet::{BoundAccount, bound_accounts, session_still_current},
 };
 
 /// Maximum number of usage limit windows accepted per pool or top-level answer.
@@ -132,23 +128,6 @@ struct AnswerWindow {
     window_seconds: Option<i64>,
 }
 
-struct Configured<'a> {
-    preset: &'a Preset,
-    account: &'a str,
-    name: &'a str,
-    url: &'a str,
-    provider: &'a Provider,
-}
-
-struct Source<'a> {
-    account: &'a str,
-    name: &'a str,
-    url: &'a str,
-    provider: &'a Provider,
-    session: Arc<Bound>,
-    sign_in: u64,
-}
-
 enum Outcome {
     /// Authoritative non-empty limits snapshot.
     Limits(ProviderLimitSnapshot),
@@ -169,12 +148,7 @@ pub async fn read_all(core: &Core) -> ProviderLimits {
 /// `read_all`, with `presets` for the presets compiled into River Pilot.
 pub(crate) async fn read_all_in(core: &Core, presets: &[Preset]) -> ProviderLimits {
     let providers = core.state.config.lock().providers.clone();
-    let configured = configured(&providers, presets);
-    let accounts: Vec<String> = configured
-        .iter()
-        .map(|entry| entry.account.to_owned())
-        .collect();
-    let sources = sources(core, configured);
+    let (accounts, sources) = bound_accounts(core, &providers, presets, |p| p.limits.as_ref());
     let results = futures_util::future::join_all(
         sources
             .iter()
@@ -199,56 +173,7 @@ pub(crate) async fn read_all_in(core: &Core, presets: &[Preset]) -> ProviderLimi
     }
 }
 
-fn configured<'a>(providers: &'a [Provider], presets: &'a [Preset]) -> Vec<Configured<'a>> {
-    let leads = crate::provider::group_leads(providers);
-    let mut seen = BTreeSet::new();
-    providers
-        .iter()
-        .filter_map(|provider| {
-            let account = provider.account()?;
-            let preset = presets.iter().find(|preset| preset.id == provider.preset)?;
-            let limits = preset.limits.as_ref()?;
-            seen.insert(account).then(|| Configured {
-                account,
-                name: leads
-                    .get(provider.id.as_str())
-                    .map_or(provider.display_name(), |lead| lead.display_name()),
-                url: &limits.url,
-                provider,
-                preset,
-            })
-        })
-        .collect()
-}
-
-fn sources<'a>(core: &Core, configured: Vec<Configured<'a>>) -> Vec<Source<'a>> {
-    configured
-        .into_iter()
-        .filter_map(|entry| {
-            let session = core.state.sign_ins.get(entry.account).ok()?;
-            if !crate::providers::Account::ready(&session) {
-                return None;
-            }
-            let sign_in = session.epoch();
-            Some(Source {
-                account: entry.account,
-                name: entry.name,
-                url: entry.url,
-                provider: entry.provider,
-                session: Arc::new(Bound::new(session, sign_in).with_advice(core, entry.preset)),
-                sign_in,
-            })
-        })
-        .collect()
-}
-
-fn session_still_current(core: &Core, account: &str, expected_epoch: u64) -> bool {
-    core.state.sign_ins.get(account).is_ok_and(|session| {
-        session.epoch() == expected_epoch && crate::providers::Account::ready(&session)
-    })
-}
-
-async fn read_one(core: &Core, source: &Source<'_>) -> Outcome {
+async fn read_one(core: &Core, source: &BoundAccount<'_, Limits>) -> Outcome {
     let scope_key = crate::providers::session_scope_key(source.account);
     if core.state.catalog.is_backoff_busy(&scope_key) {
         debug!(
@@ -260,17 +185,7 @@ async fn read_one(core: &Core, source: &Source<'_>) -> Outcome {
             sign_in: source.sign_in,
         };
     }
-    let response = river_pilot_harness::auth::json_at(
-        Endpoint {
-            auth: AuthScheme::Bearer,
-            ..source.provider.endpoint()
-        },
-        Some(source.session.clone() as Arc<dyn SessionAuth>),
-        Method::GET,
-        source.url,
-        None,
-    )
-    .await;
+    let response = source.request(Method::GET, &source.config.url, None).await;
     if !session_still_current(core, source.account, source.sign_in) {
         return Outcome::Stale;
     }
@@ -439,7 +354,7 @@ fn parse_pools(raw_pools: Option<serde_json::Value>) -> Vec<UsageLimitPool> {
     pools
 }
 
-fn parse_answer(source: &Source<'_>, text: &str) -> Option<ProviderLimitSnapshot> {
+fn parse_answer(source: &BoundAccount<'_, Limits>, text: &str) -> Option<ProviderLimitSnapshot> {
     let answer: Answer = serde_json::from_str(text).ok()?;
     let checked_at = match answer.checked_at {
         Some(raw) => Some(canonical_rfc3339(&raw)?),

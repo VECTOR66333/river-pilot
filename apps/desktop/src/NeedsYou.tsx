@@ -651,8 +651,8 @@ export function useProposedMemories(needs: NeedsHuman[]): Map<string, MemoryNote
     fetchWhenSubscribed([stop, resync], load, () => active);
     return () => {
       active = false;
-      void stop.then((unlisten) => unlisten());
-      void resync.then((unlisten) => unlisten());
+      void stop.then((unlisten) => unlisten()).catch(() => {});
+      void resync.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [actions, wanted]);
   // What was read for cards since gone is not offered: each card asks by id.

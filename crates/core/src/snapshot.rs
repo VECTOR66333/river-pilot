@@ -156,21 +156,16 @@ pub fn write(
     };
     progress("compressing");
     let partial = out.with_extension("partial");
-    #[cfg(unix)]
-    let file = {
-        let mut open = fs_err::OpenOptions::new();
-        open.write(true).create(true).truncate(true).mode(0o600);
-        open.open(&partial)?
-    };
-    #[cfg(windows)]
-    let file = {
-        let _ = fs_err::remove_file(&partial);
-        let security = river_pilot_installer::ipc::UserOnlySecurity::for_private_path()
-            .context("building private DACL for snapshot archive")?;
-        security
-            .create_new_file(&partial)
-            .with_context(|| format!("creating private snapshot {}", partial.display()))?
-    };
+    struct PartialCleanup(Option<PathBuf>);
+    impl Drop for PartialCleanup {
+        fn drop(&mut self) {
+            if let Some(path) = &self.0 {
+                let _ = fs_err::remove_file(path);
+            }
+        }
+    }
+    let mut partial_cleanup = PartialCleanup(Some(partial.clone()));
+    let file = create_private_file(&partial, true, "private snapshot")?;
     let mut encoder = zstd::Encoder::new(file, 3)?;
     {
         let mut tar = tar::Builder::new(&mut encoder);
@@ -204,6 +199,7 @@ pub fn write(
     }
     encoder.finish()?.sync_all()?;
     fs_err::rename(&partial, out)?;
+    partial_cleanup.0 = None;
     let (sha256, bytes) = hash_file(out)?;
     info!(
         path = %out.display(),
@@ -513,26 +509,25 @@ pub fn restore(
         let mut wrote_config = false;
         let mut wrote_keybindings = false;
         let result = (|| -> Result<()> {
-            if existing.exists() {
-                fs_err::create_dir_all(&aside)?;
-                for name in [
-                    DATABASE,
-                    "threads.sqlite-wal",
-                    "threads.sqlite-shm",
-                    crate::store::BOOT_STATE_FILE,
-                ] {
-                    let path = root.join(name);
-                    if path.exists() {
-                        fs_err::rename(&path, aside.join(name))?;
-                        moved_aside.push((path, aside.join(name)));
+            let mut aside_created = false;
+            for name in [
+                DATABASE,
+                "threads.sqlite-wal",
+                "threads.sqlite-shm",
+                crate::store::BOOT_STATE_FILE,
+            ]
+            .into_iter()
+            .chain(DIRECTORIES.iter().copied())
+            .chain(std::iter::once(MEMORY))
+            {
+                let path = root.join(name);
+                if path.exists() {
+                    if !aside_created {
+                        fs_err::create_dir_all(&aside)?;
+                        aside_created = true;
                     }
-                }
-                for directory in DIRECTORIES.iter().chain(std::iter::once(&MEMORY)) {
-                    let path = root.join(directory);
-                    if path.exists() {
-                        fs_err::rename(&path, aside.join(directory))?;
-                        moved_aside.push((path, aside.join(directory)));
-                    }
+                    fs_err::rename(&path, aside.join(name))?;
+                    moved_aside.push((path, aside.join(name)));
                 }
             }
             for name in std::iter::once(DATABASE)
@@ -558,35 +553,13 @@ pub fn restore(
                 security.apply_to_path(&root.join(DATABASE))?;
             }
             if let Some(text) = &write_config {
-                #[cfg(unix)]
-                let mut file = {
-                    let mut open = fs_err::OpenOptions::new();
-                    open.write(true).create_new(true).mode(0o600);
-                    open.open(config)?
-                };
-                #[cfg(windows)]
-                let mut file = {
-                    let security = river_pilot_installer::ipc::UserOnlySecurity::for_private_path()
-                        .context("building private DACL for restored config")?;
-                    security.create_new_file(config)?
-                };
+                let mut file = create_private_file(config, false, "restored config")?;
                 wrote_config = true;
                 file.write_all(text)?;
                 file.sync_all()?;
             }
             if let Some(text) = write_keybindings {
-                #[cfg(unix)]
-                let mut file = {
-                    let mut open = fs_err::OpenOptions::new();
-                    open.write(true).create_new(true).mode(0o600);
-                    open.open(&keybindings)?
-                };
-                #[cfg(windows)]
-                let mut file = {
-                    let security = river_pilot_installer::ipc::UserOnlySecurity::for_private_path()
-                        .context("building private DACL for restored keybindings")?;
-                    security.create_new_file(&keybindings)?
-                };
+                let mut file = create_private_file(&keybindings, false, "restored keybindings")?;
                 wrote_keybindings = true;
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
@@ -1868,6 +1841,7 @@ pub(crate) fn legacy_identity(old: &Path) -> Result<String> {
     let path = old.join(DATABASE);
     let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {} to record what it holds", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let (threads, items): (i64, i64) = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM threads), (SELECT COALESCE(MAX(rowid), 0) FROM items)",
         [],
@@ -1900,6 +1874,33 @@ pub fn current_attachment_path(path: &str) -> String {
     path.to_owned()
 }
 
+fn create_private_file(path: &Path, truncate: bool, label: &str) -> Result<fs_err::File> {
+    #[cfg(unix)]
+    {
+        let _ = label;
+        let mut open = fs_err::OpenOptions::new();
+        open.write(true).mode(0o600);
+        if truncate {
+            open.create(true).truncate(true);
+        } else {
+            open.create_new(true);
+        }
+        Ok(open.open(path)?)
+    }
+    #[cfg(windows)]
+    {
+        if truncate {
+            let _ = fs_err::remove_file(path);
+        }
+        let security = river_pilot_installer::ipc::UserOnlySecurity::for_private_path()
+            .with_context(|| format!("building private DACL for {label}"))?;
+        let file = security
+            .create_new_file(path)
+            .with_context(|| format!("creating {label} {}", path.display()))?;
+        Ok(fs_err::File::from_parts(file, path))
+    }
+}
+
 /// The number of conversations the store in `root` holds; 0 without one.
 fn store_threads(root: &Path) -> Result<i64> {
     let path = root.join(DATABASE);
@@ -1908,6 +1909,7 @@ fn store_threads(root: &Path) -> Result<i64> {
     }
     let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {} to count its conversations", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let has_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads')",
         [],

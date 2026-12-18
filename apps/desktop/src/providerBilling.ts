@@ -1,6 +1,6 @@
-import { listen } from '@tauri-apps/api/event';
 import { useEffect, useSyncExternalStore } from 'react';
 import { backend } from './api';
+import { createProviderStore, parseAccountsList, parseTransientMap } from './providerWatch';
 import { isSafeHttpsUrl } from './providerWallets';
 import type {
   BillingPlanView,
@@ -123,27 +123,6 @@ export function canManageBillingPortal(billing: ProviderBillingSnapshot): boolea
   );
 }
 
-let current: ProviderBillingSnapshot[] | undefined;
-const listeners = new Set<() => void>();
-const byAccount = new Map<string, ProviderBillingSnapshot>();
-const configuredAccounts = new Set<string>();
-let configuredKnown = false;
-const seenSignIn = new Map<string, number>();
-let loading: Promise<void> | undefined;
-let pendingAgain = false;
-let generation = 0;
-let lastRefreshedAt = 0;
-
-const publish = () => {
-  current = [...byAccount.values()];
-  for (const listener of listeners) listener();
-};
-const subscribe = (listener: () => void) => {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-};
-const snapshot = () => current;
-
 function sanitizePlan(raw: unknown): BillingPlanView | null {
   if (!raw || typeof raw !== 'object') return null;
   const c = raw as Partial<BillingPlanView>;
@@ -210,106 +189,29 @@ function sanitizeSnapshot(raw: unknown): ProviderBillingSnapshot | null {
   };
 }
 
-function acceptRead(raw: unknown) {
-  const read = raw as Partial<ProviderBillingList> | undefined;
-  const configured = new Set(
-    Array.isArray(read?.accounts)
-      ? read.accounts.filter((a): a is string => typeof a === 'string')
-      : [],
-  );
-  configuredAccounts.clear();
-  for (const acc of configured) configuredAccounts.add(acc);
-  configuredKnown = true;
-  const transient: Record<string, number> = {};
-  if (read?.transient && typeof read.transient === 'object' && !Array.isArray(read.transient)) {
-    for (const [acc, signIn] of Object.entries(read.transient)) {
-      if (typeof signIn === 'number' && Number.isFinite(signIn)) transient[acc] = signIn;
-    }
-  }
-  const seen = new Set<string>();
-  for (const incoming of (Array.isArray(read?.billing) ? read.billing : [])
-    .map(sanitizeSnapshot)
-    .filter((s): s is ProviderBillingSnapshot => !!s)) {
-    if (!configured.has(incoming.account)) continue;
-    if (incoming.signIn > 0) seenSignIn.set(incoming.account, incoming.signIn);
-    byAccount.set(incoming.account, incoming);
-    seen.add(incoming.account);
-  }
-  for (const [acc, signIn] of Object.entries(transient)) {
-    if (configured.has(acc) && signIn > 0) seenSignIn.set(acc, signIn);
-  }
-  for (const [acc, held] of [...byAccount.entries()]) {
-    if (!configured.has(acc) || (!seen.has(acc) && transient[acc] !== held.signIn))
-      byAccount.delete(acc);
-  }
-  lastRefreshedAt = Date.now();
-  publish();
-}
+const store = createProviderStore<ProviderBillingSnapshot>({
+  label: 'provider_billing',
+  method: 'provider_billing',
+  pollMs: POLL_MS,
+  visibilityStaleMs: VISIBILITY_STALE_MS,
+  requireWatching: true,
+  filterUnknownSignIn: true,
+  clearOnStop: true,
+  listenResync: true,
+  clearListenersOnReset: true,
+  parseRead(raw) {
+    const read = raw as Partial<ProviderBillingList> | undefined;
+    return {
+      accounts: parseAccountsList(read?.accounts),
+      entries: Array.isArray(read?.billing)
+        ? read.billing.map(sanitizeSnapshot).filter((s): s is ProviderBillingSnapshot => !!s)
+        : [],
+      transient: parseTransientMap(read?.transient),
+    };
+  },
+});
 
-type SignInEvent = { account?: unknown; signIn?: unknown; ready?: unknown } | null;
-
-function handleSignInEvent(payload: SignInEvent) {
-  const account = typeof payload?.account === 'string' ? payload.account : undefined;
-  const signIn = typeof payload?.signIn === 'number' ? payload.signIn : undefined;
-  if (configuredKnown && account && !configuredAccounts.has(account)) return;
-  if (account && payload?.ready === true && signIn !== undefined) {
-    const held = byAccount.get(account);
-    if (seenSignIn.get(account) === signIn || (held && held.signIn === signIn)) {
-      seenSignIn.set(account, signIn);
-      return;
-    }
-    seenSignIn.set(account, signIn);
-  } else if (account) seenSignIn.delete(account);
-  else seenSignIn.clear();
-  generation++;
-  if (account ? byAccount.delete(account) : byAccount.size > 0) {
-    if (!account) byAccount.clear();
-    publish();
-  }
-  void refreshProviderBilling();
-}
-
-export function refreshProviderBilling(): Promise<void> {
-  if (!watching) return Promise.resolve();
-  if (loading) {
-    pendingAgain = true;
-    return loading;
-  }
-  loading = (async () => {
-    try {
-      do {
-        if (!watching) break;
-        pendingAgain = false;
-        const readGen = generation;
-        try {
-          const answer = await backend<unknown>('provider_billing', {});
-          if (!watching) break;
-          if (readGen === generation) acceptRead(answer);
-          else pendingAgain = true;
-        } catch (error) {
-          if (!watching) break;
-          if (readGen !== generation) {
-            pendingAgain = true;
-            continue;
-          }
-          if (/Unknown backend operation/.test(String(error))) {
-            configuredAccounts.clear();
-            configuredKnown = false;
-            byAccount.clear();
-            publish();
-          } else {
-            console.debug('provider_billing skipped:', error);
-            if (!current) publish();
-          }
-        }
-      } while (pendingAgain && watching);
-    } finally {
-      loading = undefined;
-      if (!watching) pendingAgain = false;
-    }
-  })();
-  return loading;
-}
+export const refreshProviderBilling = (): Promise<void> => store.refresh(false);
 
 async function checkedRedirect(
   method: string,
@@ -347,103 +249,14 @@ export const checkoutProviderBillingTopup = (
 export const openProviderBillingPortal = (account: string, signIn: number) =>
   checkedRedirect('provider_billing_portal', { account, signIn });
 
-let watching:
-  | {
-      users: number;
-      stops: Promise<() => void>[];
-      poll: ReturnType<typeof setInterval>;
-      onVis?: () => void;
-    }
-  | undefined;
-
-function stopWatching() {
-  if (!watching) return;
-  const active = watching;
-  watching = undefined;
-  clearInterval(active.poll);
-  if (active.onVis) document.removeEventListener('visibilitychange', active.onVis);
-  for (const stop of active.stops) {
-    void stop
-      .then((unlisten) => unlisten())
-      .catch((error: unknown) => console.debug('provider_billing unlisten failed:', error));
-  }
-  byAccount.clear();
-  configuredAccounts.clear();
-  configuredKnown = false;
-  seenSignIn.clear();
-  current = undefined;
-  pendingAgain = false;
-  generation++;
-}
-
-function handleResync() {
-  configuredAccounts.clear();
-  configuredKnown = false;
-  seenSignIn.clear();
-  generation++;
-  if (byAccount.size > 0) {
-    byAccount.clear();
-    publish();
-  }
-  void refreshProviderBilling();
-}
-
-function watchBilling() {
-  if (!watching) {
-    const stops = [
-      listen<SignInEvent>('river-pilot-sign-in', ({ payload }) => handleSignInEvent(payload)),
-      listen('river-pilot-config', () => void refreshProviderBilling()),
-      listen('river-pilot-resync', handleResync),
-    ];
-    for (const s of stops) {
-      s.catch((error: unknown) => console.debug('provider_billing listen failed:', error));
-    }
-    const poll = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-        void refreshProviderBilling();
-    }, POLL_MS);
-    const onVis =
-      typeof document !== 'undefined'
-        ? () => {
-            if (
-              document.visibilityState === 'visible' &&
-              Date.now() - lastRefreshedAt >= VISIBILITY_STALE_MS
-            ) {
-              void refreshProviderBilling();
-            }
-          }
-        : undefined;
-    if (onVis) document.addEventListener('visibilitychange', onVis);
-    watching = { users: 0, stops, poll, onVis };
-    void refreshProviderBilling();
-  }
-  const active = watching;
-  active.users += 1;
-  return () => {
-    if (watching !== active) return;
-    active.users -= 1;
-    if (active.users <= 0) stopWatching();
-  };
-}
-
 export function useAccountBilling(
   account: string | undefined,
 ): ProviderBillingSnapshot | undefined {
-  const all = useSyncExternalStore(subscribe, snapshot, snapshot);
-  useEffect(watchBilling, []);
+  const all = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  useEffect(() => store.watch(), []);
   return account && all ? all.find((entry) => entry.account === account) : undefined;
 }
 
 export function resetProviderBillingForTests() {
-  stopWatching();
-  byAccount.clear();
-  configuredAccounts.clear();
-  configuredKnown = false;
-  seenSignIn.clear();
-  current = undefined;
-  loading = undefined;
-  pendingAgain = false;
-  generation = 0;
-  lastRefreshedAt = 0;
-  listeners.clear();
+  store.resetForTest();
 }

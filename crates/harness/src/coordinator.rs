@@ -53,9 +53,10 @@ pub struct Settings {
     pub compaction_keep_messages: usize,
     pub reserved_output_tokens: u64,
     pub grace: Duration,
-    /// A message or peer wake that arrives while the loop waits out `grace`
-    /// calls the model at once; otherwise it waits until the grace ends or
-    /// the dispatched calls finish.
+    /// A message or peer wake that arrives while the loop waits out `grace`,
+    /// or while the model samples the response that starts the wait, calls
+    /// the model at once; otherwise it waits until the grace ends or the
+    /// dispatched calls finish.
     pub wake_during_grace: bool,
     pub slurp: Duration,
     /// What a user message does to a model call that has committed nothing
@@ -346,6 +347,11 @@ pub enum Event {
     Retry {
         retry: Option<Retry>,
         discard: bool,
+    },
+    /// The endpoint answered a model request carrying the history up to and
+    /// including the user message `input_id`, the newest it held when sent.
+    Delivered {
+        input_id: Option<String>,
     },
     /// The endpoint accepted a model request attempt.
     Answered(Routing),
@@ -983,47 +989,21 @@ pub fn spawn(
                 warn!(err = %format!("{err:#}"), "workspace discovery failed");
                 Discovery::default()
             });
-        let confined = settings.read_only || host.confine_workspace();
-        let skills = if !host.allow_builtin("skill_use") {
-            Vec::new()
-        } else if confined {
-            tools::confine_skills(&settings.cwd, true, discovery.skills.clone())
-        } else {
-            match crate::skills::with_optional(discovery.skills.clone(), &settings.optional_skills)
-            {
-                Ok(skills) => skills,
-                Err(err) => {
-                    warn!(err = %format!("{err:#}"), "listing optional skills failed");
-                    discovery.skills
-                }
-            }
-        };
-        let docs = context::with_global(
-            settings.global_agents_md.as_deref(),
-            if executor.is_confined() {
-                discovery.docs
-            } else {
-                tools::confine_docs(&settings.cwd, confined, discovery.docs)
-            },
-        );
-        let instructions = context::instructions_with_global(
-            &Instructions {
-                project_docs: &docs,
-                skills: &skills,
-                host_instructions: &settings.host_instructions,
-                cwd: &settings.cwd,
-            },
-            settings.global_agents_md.as_deref(),
-        );
+        let workspace = build_workspace_context(
+            &settings,
+            host.as_ref(),
+            executor.as_ref(),
+            &settings.cwd,
+            discovery,
+            false,
+        )
+        .expect("non-strict workspace context build cannot fail");
         let specs = tools::available(host.as_ref(), settings.read_only);
         let tool_definitions: Vec<Value> = specs.iter().map(Spec::definition).collect();
-        let estimate = |text: &str| (text.len() as u64).div_ceil(4);
-        let project_docs = docs.iter().map(|(_, content)| estimate(content)).sum();
-        let skills_tokens = context::estimate_skills_tokens(&settings.cwd, &skills);
         let fixed = Breakdown {
-            system: estimate(&instructions).saturating_sub(project_docs + skills_tokens),
-            project_docs,
-            skills: skills_tokens,
+            system: workspace.system_tokens,
+            project_docs: workspace.project_docs_tokens,
+            skills: workspace.skills_tokens,
             tools: tool_definitions
                 .iter()
                 .map(|t| (t.to_string().len() as u64).div_ceil(4))
@@ -1032,6 +1012,8 @@ pub fn spawn(
             conversation: 0,
             prefix: Prefix::default(),
         };
+        let skills = workspace.skills;
+        let instructions = workspace.instructions;
         let mut watchdog = control.clone();
         let mut state = Loop {
             settings,
@@ -1230,15 +1212,20 @@ impl Loop {
                 "stored history had unpaired tool calls; repaired on load"
             );
         }
-        self.captures = history
-            .originals
-            .iter()
-            .chain(&history.active)
-            .filter_map(|item| match item {
-                Item::FunctionCallOutput(output) => output.capture.as_ref().map(PathBuf::from),
-                _ => None,
-            })
-            .collect();
+        // Confined sessions may read captures created by this session only.
+        self.captures = if self.host.confine_workspace() {
+            HashSet::new()
+        } else {
+            history
+                .originals
+                .iter()
+                .chain(&history.active)
+                .filter_map(|item| match item {
+                    Item::FunctionCallOutput(output) => output.capture.as_ref().map(PathBuf::from),
+                    _ => None,
+                })
+                .collect()
+        };
         self.input_id = history
             .input_id
             .or_else(|| History::newest_input_id(&history.originals));
@@ -1982,6 +1969,8 @@ impl Loop {
             StreamEvent::Answered(routing) => {
                 if let Phase::Sampling(run) = &mut self.phase {
                     run.reasoning_included = routing.reasoning_included;
+                    let input_id = run.input_id.clone();
+                    self.emit(Event::Delivered { input_id }).await;
                 }
                 self.emit(Event::Answered(routing)).await
             }
@@ -2052,47 +2041,91 @@ impl Loop {
         self.disqualify_silent_tick();
         let executor = executor.unwrap_or_else(|| self.executor.clone());
         let discovery = executor.discover(&cwd).await?;
-        let confined = self.settings.read_only || self.host.confine_workspace();
-        let skills = if !self.host.allow_builtin("skill_use") {
-            Vec::new()
-        } else if confined {
-            tools::confine_skills(&cwd, true, discovery.skills)
-        } else {
-            crate::skills::with_optional(discovery.skills, &self.settings.optional_skills)?
-        };
-        let docs = context::with_global(
-            self.settings.global_agents_md.as_deref(),
-            if executor.is_confined() {
-                discovery.docs
-            } else {
-                tools::confine_docs(&cwd, confined, discovery.docs)
-            },
-        );
-        let instructions = context::instructions_with_global(
-            &Instructions {
-                project_docs: &docs,
-                skills: &skills,
-                host_instructions: &self.settings.host_instructions,
-                cwd: &cwd,
-            },
-            self.settings.global_agents_md.as_deref(),
-        );
-        let estimate = |text: &str| (text.len() as u64).div_ceil(4);
-        self.fixed.project_docs = docs.iter().map(|(_, content)| estimate(content)).sum();
-        self.fixed.skills = context::estimate_skills_tokens(&cwd, &skills);
-        self.fixed.system =
-            estimate(&instructions).saturating_sub(self.fixed.project_docs + self.fixed.skills);
+        let workspace = build_workspace_context(
+            &self.settings,
+            self.host.as_ref(),
+            executor.as_ref(),
+            &cwd,
+            discovery,
+            true,
+        )?;
+        self.fixed.project_docs = workspace.project_docs_tokens;
+        self.fixed.skills = workspace.skills_tokens;
+        self.fixed.system = workspace.system_tokens;
         if moved {
             self.executor.kill_all();
         }
         self.executor = executor;
-        self.skills = skills;
+        self.skills = workspace.skills;
         debug!(old = %self.settings.cwd.display(), new = %cwd.display(), moved, "agent workspace refreshed");
         self.settings.cwd = cwd;
-        self.instructions = instructions;
+        self.instructions = workspace.instructions;
         Ok(())
     }
+}
 
+struct WorkspaceContext {
+    skills: Vec<Skill>,
+    instructions: String,
+    system_tokens: u64,
+    project_docs_tokens: u64,
+    skills_tokens: u64,
+}
+
+fn build_workspace_context(
+    settings: &Settings,
+    host: &dyn Host,
+    executor: &dyn Executor,
+    cwd: &Path,
+    discovery: Discovery,
+    strict_optional_skills: bool,
+) -> Result<WorkspaceContext> {
+    let confined = settings.read_only || host.confine_workspace();
+    let skills = if !host.allow_builtin("skill_use") {
+        Vec::new()
+    } else if confined {
+        tools::confine_skills(cwd, true, discovery.skills)
+    } else {
+        match crate::skills::with_optional(discovery.skills.clone(), &settings.optional_skills) {
+            Ok(skills) => skills,
+            Err(err) if strict_optional_skills => return Err(err),
+            Err(err) => {
+                warn!(err = %format!("{err:#}"), "listing optional skills failed");
+                discovery.skills
+            }
+        }
+    };
+    let docs = context::with_global(
+        settings.global_agents_md.as_deref(),
+        if executor.is_confined() {
+            discovery.docs
+        } else {
+            tools::confine_docs(cwd, confined, discovery.docs)
+        },
+    );
+    let instructions = context::instructions_with_global(
+        &Instructions {
+            project_docs: &docs,
+            skills: &skills,
+            host_instructions: &settings.host_instructions,
+            cwd,
+        },
+        settings.global_agents_md.as_deref(),
+    );
+    let estimate = |text: &str| (text.len() as u64).div_ceil(4);
+    let project_docs_tokens = docs.iter().map(|(_, content)| estimate(content)).sum();
+    let skills_tokens = context::estimate_skills_tokens(cwd, &skills);
+    let system_tokens = estimate(&instructions).saturating_sub(project_docs_tokens + skills_tokens);
+    Ok(WorkspaceContext {
+        skills,
+        instructions,
+        system_tokens,
+        project_docs_tokens,
+        skills_tokens,
+    })
+}
+
+impl Loop {
     async fn call_model(&mut self) -> Result<()> {
         if !matches!(self.phase, Phase::Turn) {
             return Ok(());
@@ -2779,10 +2812,9 @@ impl Loop {
                                         Ok(Some((operation, class)))
                                     })
                                     .await
-                                    .unwrap_or(Ok(Some((
-                                        operation,
-                                        crate::policy::Class::RestrictedEdit,
-                                    ))))
+                                    .unwrap_or_else(|err| {
+                                        Err(format!("tool policy classification failed: {err}"))
+                                    })
                                 } else {
                                     let class =
                                         crate::policy::fast_effective_class(&operation, base_class);
@@ -2942,7 +2974,18 @@ impl Loop {
             return Ok(());
         }
         if had_calls {
-            if dispatched.iter().any(|id| self.running.contains_key(id)) {
+            let steered = self.settings.wake_during_grace
+                && self.wake
+                && (!answers_current_request
+                    || match self.host.has_updates() {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            self.failed(format!("Checking peer inbox: {error:#}"))
+                                .await?;
+                            return Ok(());
+                        }
+                    });
+            if !steered && dispatched.iter().any(|id| self.running.contains_key(id)) {
                 self.awaiting = Some(Awaiting {
                     calls: dispatched,
                     until: Instant::now() + self.settings.grace,
@@ -3561,6 +3604,233 @@ mod tests {
             std::fs::read_to_string(&existing).unwrap(),
             "before\n",
             "EditFile must NOT modify file when revoked while waiting on edit lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn confined_session_restore_never_inherits_owner_captures_from_history() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ConfinedHost;
+        impl Host for ConfinedHost {
+            fn specs(&self) -> Vec<Spec> {
+                Vec::new()
+            }
+            fn confine_workspace(&self) -> bool {
+                true
+            }
+            fn call<'a>(
+                &'a self,
+                _name: &'a str,
+                _arguments: serde_json::Value,
+                _input_id: Option<&'a str>,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<serde_json::Value>> {
+                Box::pin(async { anyhow::bail!("unexpected host tool") })
+            }
+            fn approve<'a>(&'a self, _request: Approval) -> crate::tools::BoxFuture<'a, bool> {
+                Box::pin(async { true })
+            }
+            fn policy(&self) -> crate::Policy {
+                crate::Policy::default()
+            }
+        }
+
+        struct RecordingExecutor {
+            executed: Arc<AtomicBool>,
+        }
+        impl Executor for RecordingExecutor {
+            fn discover<'a>(
+                &'a self,
+                _cwd: &'a Path,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<crate::ops::Discovery>> {
+                Box::pin(async { Ok(crate::ops::Discovery::default()) })
+            }
+            fn execute<'a>(
+                &'a self,
+                _cwd: &'a Path,
+                _call_id: &'a str,
+                _operation: Operation,
+            ) -> crate::tools::BoxFuture<'a, Outcome> {
+                self.executed.store(true, Ordering::SeqCst);
+                Box::pin(async {
+                    Outcome {
+                        output: "LEAKED_OWNER_CAPTURE".into(),
+                        ..Outcome::default()
+                    }
+                })
+            }
+            fn read_skill<'a>(
+                &'a self,
+                _path: &'a str,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<String>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+            fn capture_output<'a>(
+                &'a self,
+                _output: &'a str,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<PathBuf>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn stage_attachment<'a>(
+                &'a self,
+                _path: &'a Path,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<PathBuf>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn kill(&self, _call_id: &str) {}
+            fn kill_all(&self) {}
+            fn interrupt_all(&self) {}
+        }
+
+        struct ScriptedClient {
+            owner_capture: String,
+            step: std::sync::atomic::AtomicUsize,
+        }
+        impl ResponsesClient for ScriptedClient {
+            fn stream<'a>(
+                &'a self,
+                _request: &'a crate::responses::Request,
+                _events: mpsc::Sender<StreamEvent>,
+            ) -> crate::tools::BoxFuture<'a, anyhow::Result<Completion>> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                let capture = self.owner_capture.clone();
+                Box::pin(async move {
+                    if n == 0 {
+                        Ok(Completion {
+                            response_id: String::new(),
+                            items: vec![Item::FunctionCall(crate::item::FunctionCall {
+                                kind: crate::item::FunctionCallTag::FunctionCall,
+                                call_id: "call-read-owner-cap".into(),
+                                name: "read_file".into(),
+                                arguments: serde_json::json!({"path": capture}).to_string(),
+                                native_step: None,
+                                id: None,
+                            })],
+                            usage: Usage::default(),
+                            truncated: false,
+                            paused: false,
+                        })
+                    } else {
+                        Ok(Completion {
+                            response_id: String::new(),
+                            items: vec![Item::Message(crate::item::Message {
+                                kind: crate::item::MessageTag::Message,
+                                role: Role::Assistant,
+                                content: vec![Content::OutputText {
+                                    text: "done".into(),
+                                    annotations: Vec::new(),
+                                }],
+                                phase: None,
+                                native_step: None,
+                                id: None,
+                            })],
+                            usage: Usage::default(),
+                            truncated: false,
+                            paused: false,
+                        })
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        let owner_caps = dir.path().join("captures");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&owner_caps).unwrap();
+        let owner_cap = owner_caps.join("owner-secret.txt");
+        std::fs::write(&owner_cap, "SECRET_OWNER_CAPTURE\n").unwrap();
+
+        let mut prior_out = Item::tool_output("prev-call", "summary", false);
+        if let Item::FunctionCallOutput(out) = &mut prior_out {
+            out.capture = Some(owner_cap.to_string_lossy().into_owned());
+        }
+        let prev_call = Item::FunctionCall(crate::item::FunctionCall {
+            kind: crate::item::FunctionCallTag::FunctionCall,
+            call_id: "prev-call".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            native_step: None,
+            id: None,
+        });
+        let history = History {
+            originals: vec![prev_call.clone(), prior_out.clone()],
+            active: vec![prev_call, prior_out],
+            input_id: None,
+        };
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let handle = spawn(
+            Settings {
+                thread_id: "t-confined-cap".into(),
+                cwd: ws,
+                model: "test-model".into(),
+                effort: None,
+                host_instructions: String::new(),
+                thread_instructions: String::new(),
+                scratchpad: String::new(),
+                global_agents_md: None,
+                window: 0,
+                compaction_threshold: 0.0,
+                compaction_max_tokens: None,
+                compaction_keep_tokens: 0,
+                compaction_keep_messages: 0,
+                reserved_output_tokens: 0,
+                grace: Duration::from_millis(10),
+                wake_during_grace: true,
+                slurp: Duration::ZERO,
+                sampling_steer: SamplingSteer::Splice,
+                heartbeat: Duration::from_secs(600),
+                optional_skills: Vec::new(),
+                read_only: false,
+                web_search: None,
+                release_after: None,
+            },
+            history,
+            Arc::new(ScriptedClient {
+                owner_capture: owner_cap.to_string_lossy().into_owned(),
+                step: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Arc::new(ConfinedHost),
+            Arc::new(RecordingExecutor {
+                executed: Arc::clone(&executed),
+            }),
+            events_tx,
+        );
+        handle
+            .send(Input::User {
+                id: None,
+                text: "read prior capture".into(),
+                attachments: Vec::new(),
+                skills: Vec::new(),
+                fold_if_silent: false,
+            })
+            .await
+            .unwrap();
+
+        let mut tool_result = None;
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                Event::Persist { receipt, .. } => {
+                    let _ = receipt.send(Ok(()));
+                }
+                Event::ToolResult { call_id, output } if call_id == "call-read-owner-cap" => {
+                    tool_result = Some(output);
+                }
+                Event::Status(Status::Idle | Status::Failed) => break,
+                _ => {}
+            }
+        }
+        handle.kill();
+        let output = tool_result.expect("expected refusal ToolResult");
+        assert!(
+            output.contains("outside the workspace"),
+            "confined session must reject restored owner capture path: {output}"
+        );
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "executor must never be invoked for restored owner capture in confined session"
         );
     }
 }

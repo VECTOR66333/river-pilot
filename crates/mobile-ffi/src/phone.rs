@@ -246,6 +246,15 @@ pub struct WssAddress {
     pub pin: Vec<u8>,
 }
 
+impl From<client::WssAddress> for WssAddress {
+    fn from(wss: client::WssAddress) -> Self {
+        Self {
+            url: wss.url,
+            pin: wss.pin,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Welcome {
     pub device: String,
@@ -271,14 +280,8 @@ impl From<client::Welcome> for Welcome {
             relays: welcome.relays,
             lookup: welcome.lookup.into(),
             addrs: welcome.addrs,
-            wss: welcome.wss.map(|wss| WssAddress {
-                url: wss.url,
-                pin: wss.pin,
-            }),
-            fallback: welcome.fallback.map(|fallback| WssAddress {
-                url: fallback.url,
-                pin: fallback.pin,
-            }),
+            wss: welcome.wss.map(Into::into),
+            fallback: welcome.fallback.map(Into::into),
         }
     }
 }

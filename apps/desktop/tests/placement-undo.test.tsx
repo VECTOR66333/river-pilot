@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PlacementUndoBar } from '../src/PlacementUndoBar';
 import { showToast, Toast } from '../src/Toast';
 import { contrast, rgb, TEXT_CONTRAST } from '../src/themeContrast';
-import { type PlacementResult, usePlacementUndo } from '../src/placementUndo';
+import { focusPlacement, type PlacementResult, usePlacementUndo } from '../src/placementUndo';
 import type { Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
@@ -116,6 +116,36 @@ it('keeps a row toast between the pointer and the thread under it, without takin
   await tick(2000);
   expect(toast.isConnected).toBe(false);
 });
+
+it.each([
+  { tab: 'hidden', needsYou: false, target: 'nav' },
+  { tab: 'shown', needsYou: true, target: '.sidebar-focus [aria-checked="true"]' },
+])(
+  'takes focus from an editor to the sidebar before a move, the Needs you tab $tab',
+  async ({ needsYou, target }) => {
+    await act(async () =>
+      root.render(
+        <aside className="sidebar">
+          {needsYou && (
+            <div className="sidebar-focus" role="radiogroup" aria-label="Threads shown">
+              <button role="radio" aria-checked="false">
+                All
+              </button>
+              <button role="radio" aria-checked="true">
+                Needs you
+              </button>
+            </div>
+          )}
+          <nav aria-label="Threads" tabIndex={-1} />
+          <textarea />
+        </aside>,
+      ),
+    );
+    find('textarea').focus();
+    focusPlacement();
+    expect(document.activeElement).toBe(find(target));
+  },
+);
 
 it.each(['light', 'dark'])('keeps the button ink on shortcut hints in %s', async (theme) => {
   loadStyles();

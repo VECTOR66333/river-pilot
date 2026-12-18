@@ -296,13 +296,28 @@ In each sidebar group, quiet threads unused for an hour fold behind an **idle**
 row once the group holds more than four of them alongside other threads.
 **Settings → Appearance → Layout → Fold idle threads in the thread list**
 (`foldIdle` in `sidebar.toml`, on by default) turns this folding off so every
-thread stays listed with no fold row. **Needs you** filtering is unchanged.
+thread stays listed with no fold row. The [Needs you tab](#the-needs-you-tab),
+where shown, filters as before.
 
 The setting is saved as `foldIdle` in `sidebar.toml` beside `config.toml`, with
 live reload. Older builds ignore the separate file on rollback; a desktop
 attached to a daemon without this setting hides the control and keeps folding
 idle threads. The Android and iOS apps offer the same toggle under **Settings →
 Appearance**, saved locally on each phone.
+
+## The Needs you tab
+
+The thread list shows every thread. **Settings → Appearance → Layout → Show
+the Needs you tab in the sidebar** (off by default) puts an **All** / **Needs
+you** switch above it. **Needs you** lists only the threads that wait on you
+or failed, the most pressing first, with a count of them on the tab; the open
+thread stays in view. The switch keeps its choice on this device. Turning the
+setting off shows every thread again, and the switch comes back on **All**.
+
+The setting is saved as `needsYou` in `sidebar-tabs.toml` beside `config.toml`,
+with live reload. It has its own file because older builds reject unknown keys
+in `sidebar.toml`. A desktop attached to a daemon without this setting hides the
+control and shows no switch.
 
 ## Status bar widgets
 

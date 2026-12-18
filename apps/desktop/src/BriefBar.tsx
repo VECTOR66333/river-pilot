@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
 import { briefArchived, useBriefState } from './briefState';
+import { SaveIcon } from './contentActions';
 import { ShareTrigger } from './SharePopover';
 import { Timestamp } from './Timestamp';
 import type { Artifact, PlanSummary, Thread, Warp } from './types';
@@ -121,6 +122,8 @@ export interface BriefBarProps {
   onOpenOwner?(): void;
   onOpenWarpCaptain?(): void;
   onReference?(): void;
+  /** Saves the brief to a file this computer's user chooses; `anchor` is the button. */
+  onDownload?(anchor: HTMLElement): void;
   onToggleArchive?(archived: boolean): void;
   /** Shown when reading in-place inside the Briefs tab to move the brief into its own tab. */
   onMoveToNewTab?(): void;
@@ -133,7 +136,8 @@ export interface BriefBarProps {
  * (in-place) or jumps to the main Briefs tab (standalone tab), steps through
  * neighboring briefs (main Briefs tab only), jumps chat to the generating
  * thread or warp captain without closing the brief, links the brief to chat,
- * archives/unarchives, or moves an in-place brief to its own workspace tab.
+ * downloads it, archives/unarchives, or moves an in-place brief to its own
+ * workspace tab.
  */
 export function BriefBar({
   brief,
@@ -149,6 +153,7 @@ export function BriefBar({
   onOpenOwner,
   onOpenWarpCaptain,
   onReference,
+  onDownload,
   onToggleArchive,
   onMoveToNewTab,
   viewSlot,
@@ -315,6 +320,17 @@ export function BriefBar({
                 strokeLinejoin="round"
               />
             </svg>
+          </button>
+        )}
+        {brief && onDownload && (
+          <button
+            type="button"
+            className="brief-bar-icon"
+            aria-label="Download"
+            title="Download"
+            onClick={(event) => onDownload(event.currentTarget)}
+          >
+            <SaveIcon />
           </button>
         )}
         {brief && (

@@ -1,13 +1,9 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { HtmlPreview } from './HtmlPreview';
 import type { QuoteTarget } from './QuoteSelection';
-import { prepareBriefHtml, type BriefTheme } from './briefHtml';
+import { currentDocumentTheme, prepareBriefHtml, type BriefTheme } from './briefHtml';
 import { briefPagePath } from './pageBridge';
 import type { NeedsHuman } from './types';
-
-function currentDocumentTheme(): BriefTheme {
-  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
-}
 
 function subscribeDocumentTheme(onStoreChange: () => void): () => void {
   const observer = new MutationObserver(onStoreChange);

@@ -56,11 +56,11 @@ const PATTERNS: &[Pattern] = &[
     },
     Pattern {
         kind: "bearer token",
-        regex: r"(?i)\b(?:bearer|authorization:)\s+[A-Za-z0-9._~+/=-]{16,}",
+        regex: r"(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]{16,}|authorization:\s*(?:(?:bearer|basic|token|digest|apikey)\s+[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{16,}))",
     },
     Pattern {
         kind: "url credentials",
-        regex: r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@",
+        regex: r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]*:[^\s/@]+@",
     },
     Pattern {
         kind: "assigned secret",
@@ -87,6 +87,21 @@ pub fn value(value: &mut Value) -> BTreeMap<&'static str, usize> {
     counts
 }
 
+fn sensitive_key_kind(key: &str) -> Option<&'static str> {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| *ch != '_' && *ch != '-')
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "awssecretaccesskey" => Some("aws secret key"),
+        "apikey" | "secretkey" | "secret" | "token" | "password" | "passwd" => {
+            Some("assigned secret")
+        }
+        _ => None,
+    }
+}
+
 fn walk(value: &mut Value, counts: &mut BTreeMap<&'static str, usize>) {
     match value {
         Value::String(text) => {
@@ -95,7 +110,23 @@ fn walk(value: &mut Value, counts: &mut BTreeMap<&'static str, usize>) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(|item| walk(item, counts)),
-        Value::Object(fields) => fields.values_mut().for_each(|field| walk(field, counts)),
+        Value::Object(fields) => {
+            for (key, field) in fields.iter_mut() {
+                if let Value::String(text) = field {
+                    if let Some(redacted) = text_in(text, counts) {
+                        *text = redacted;
+                    } else if let Some(kind) = sensitive_key_kind(key)
+                        && text.len() >= 8
+                        && !text.chars().any(char::is_whitespace)
+                    {
+                        *counts.entry(kind).or_default() += 1;
+                        *text = format!("[redacted:{kind}]");
+                    }
+                } else {
+                    walk(field, counts);
+                }
+            }
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }

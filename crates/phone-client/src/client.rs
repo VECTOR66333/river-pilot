@@ -324,10 +324,14 @@ impl PhoneClient {
             #[cfg(test)]
             prepare_pause: Mutex::new(None),
         });
-        let older = CLIENTS.lock().insert(
-            transport_id,
-            (Arc::downgrade(&inner), inner.closed.subscribe()),
-        );
+        let older = {
+            let mut clients = CLIENTS.lock();
+            clients.retain(|_, (weak, closed)| weak.strong_count() > 0 || !*closed.borrow());
+            clients.insert(
+                transport_id,
+                (Arc::downgrade(&inner), inner.closed.subscribe()),
+            )
+        };
         let older_closed = older.map(|(older, closed)| {
             if let Some(older) = older.upgrade() {
                 older.shutdown();
@@ -418,6 +422,10 @@ impl Inner {
     pub(crate) fn adopt(&self) -> Cancel {
         let cancel = Cancel::default();
         let mut children = self.children.lock();
+        if self.cancel.is_cancelled() {
+            cancel.cancel();
+            return cancel;
+        }
         children.retain(|child| !child.cancel.is_cancelled());
         children.push(Child {
             cancel: cancel.clone(),

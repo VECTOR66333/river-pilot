@@ -240,4 +240,45 @@ mod tests {
             .build()
             .expect("custom tls_certs_only client builds");
     }
+
+    #[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+    #[test]
+    fn build_roots_from_handles_empty_and_fuzzed_corrupt_der_without_panicking() {
+        use rustls::pki_types::CertificateDer;
+
+        let (empty_store, empty_valid) = super::build_roots_from(Vec::new());
+        assert!(empty_store.is_empty());
+        assert!(empty_valid.is_empty());
+
+        let system_raw = rustls_native_certs::load_native_certs().certs;
+        let sample_valid: Vec<_> = system_raw.iter().take(5).cloned().collect();
+
+        let mut state = 0x715_dead_beef_0001u64;
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let mut input = Vec::new();
+        for i in 0..128 {
+            if i % 16 == 0 && !sample_valid.is_empty() {
+                let valid_cert = &sample_valid[(i / 16) % sample_valid.len()];
+                input.push(valid_cert.clone());
+                let cut = (next() as usize) % valid_cert.len().max(1);
+                input.push(CertificateDer::from(valid_cert[..cut].to_vec()));
+            }
+            let len = (next() as usize) % 512;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+            input.push(CertificateDer::from(bytes));
+        }
+
+        let (store, valid) = super::build_roots_from(input);
+        assert_eq!(store.len(), valid.len());
+        assert!(!valid.is_empty());
+        super::install_default();
+        assert!(super::build_client_config(store).is_some());
+    }
 }

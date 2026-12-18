@@ -1369,6 +1369,8 @@ async fn guards_match_existing_permissions_and_protect_running_work() -> Result<
         scheduled: false,
         to: None,
         peer: None,
+        awaits_read: false,
+        read_at: None,
     };
     store.event(&json!({"threadId": approving, "kind": "item", "item": approval_item}))?;
 
@@ -1885,4 +1887,29 @@ fn placement_undos_table_stays_local_only() {
             .all(|table| table.name != "placement_undos"),
         "placement_undos must never replicate via log::TABLES"
     );
+}
+
+#[test]
+fn reversible_retirement_keeps_rebased_positions_of_already_retired_children() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let parent = create_empty(&mut store, root.path(), "Parent");
+    let retired = create_empty(&mut store, root.path(), "Retired child");
+    let moving = create_empty(&mut store, root.path(), "Moving child");
+    for id in [&retired, &moving] {
+        let mut child = store.thread(id)?;
+        child.parent = Some(parent.clone());
+        child.delegation = Some(Delegation::Finished);
+        if id == &retired {
+            child.placement = Placement::Retired;
+            child.position = i64::MAX - 1;
+        }
+        store.save_thread(&child)?;
+    }
+    store.patch_inner(json!({"id": parent, "placement": "retired"}), true)?;
+    let gap = crate::warps::RETIRED_GAP;
+    assert_eq!(store.thread(&retired)?.position, 0);
+    assert_eq!(store.thread(&parent)?.position, gap);
+    assert_eq!(store.thread(&moving)?.position, 2 * gap);
+    Ok(())
 }

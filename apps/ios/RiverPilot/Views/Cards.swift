@@ -27,20 +27,21 @@ struct QuestionCard: View {
     @Binding var written: String
     private let sharesBox: Bool
     private let onClearWritten: ((String) -> Void)?
-    @State private var sending = false
-    @State private var failed = false
+    private let chrome: DockedRequestChrome?
+    private let actionsDisabled: Bool
     @State private var typing: Set<String> = []
     @Environment(Dictation.self) private var voice: Dictation?
     @State private var reading = false
     @State private var tall = false
-    /// The question shown, when there are several.
-    @State private var step: Int
+    /// Fallback local step when rendered outside the docked panel (e.g. transcript).
+    @State private var localStep: Int
     @FocusState private var writing: String?
 
     init(
         item: Item, hostId: String, store: ThreadStore, placement: RequestPlacement = .transcript,
         answers: Binding<[String: Answer]>? = nil, written: Binding<String>? = nil,
-        onClearWritten: ((String) -> Void)? = nil, step: Int = 0
+        onClearWritten: ((String) -> Void)? = nil, step: Int = 0,
+        chrome: DockedRequestChrome? = nil, actionsDisabled: Bool = false
     ) {
         self.item = item
         self.hostId = hostId
@@ -53,7 +54,27 @@ struct QuestionCard: View {
         _written = written ?? Binding.constant("")
         sharesBox = written != nil
         self.onClearWritten = onClearWritten
-        _step = State(initialValue: step)
+        self.chrome = chrome
+        self.actionsDisabled = actionsDisabled
+        _localStep = State(initialValue: step)
+    }
+
+    private var threadKey: ThreadKey { ThreadKey(host: hostId, thread: item.threadId) }
+    private var submission: RequestSubmission { store.composers[threadKey]?.submission(for: item.id) ?? RequestSubmission() }
+    private var sending: Bool { submission.isSending }
+    private var failed: Bool { submission.isQuestionFailed }
+
+    private var step: Int {
+        get {
+            placement == .transcript ? localStep : (store.composers[threadKey]?.questionStep(for: item.id) ?? localStep)
+        }
+        nonmutating set {
+            if placement == .transcript {
+                localStep = newValue
+            } else {
+                store.editComposer(threadKey).setQuestionStep(newValue, for: item.id)
+            }
+        }
     }
 
     /// The box's text is the single question's written answer.
@@ -81,29 +102,35 @@ struct QuestionCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             if placement == .docked { dockedHeading }
             if item.state != .pending {
                 resolved
             } else if questions.indices.contains(shown) {
                 let question = questions[shown]
-                if questions.count > 1 { progress }
-                questionBody(question)
-                if failed {
-                    Text("Your answer was not sent. Check the connection and try again.")
-                        .font(.footnote).foregroundStyle(Theme.Palette.error)
+                VStack(alignment: .leading, spacing: 14) {
+                    if questions.count > 1 { progress }
+                    questionBody(question)
+                    if failed {
+                        Text("Your answer was not sent. Check the connection and try again.")
+                            .font(.footnote).foregroundStyle(Theme.Palette.error)
+                    }
+                    actions(question)
                 }
-                actions(question)
+                .disabled(actionsDisabled || sending)
             }
         }
-        .padding(placement == .sheet ? Theme.Metrics.margin : placement == .transcript ? 14 : 16)
+        .padding(.top, placement == .docked && chrome != nil ? 8 : placement == .sheet ? Theme.Metrics.margin : placement == .transcript ? 14 : 16)
+        .padding([.horizontal, .bottom], placement == .sheet ? Theme.Metrics.margin : placement == .transcript ? 14 : 16)
         .background {
             if placement != .sheet {
                 Theme.shape(Theme.Radius.card).fill(background)
                 Theme.shape(Theme.Radius.card).stroke(Theme.Palette.border, lineWidth: 0.5)
             }
         }
-        .disabled(sending)
+        .onChange(of: item.state) { _, state in
+            if state != .pending { store.composers[threadKey]?.reconcileSubmission(for: item.id, effectConfirmed: true) }
+        }
         .sheet(isPresented: $reading) {
             // The sheet edits the same answers, so progress and edits survive opening and closing it.
             LongQuestionSheet(
@@ -116,10 +143,15 @@ struct QuestionCard: View {
         placement == .docked ? Theme.Palette.card.mix(with: Theme.Palette.needsYou, by: 0.14) : Theme.Palette.card
     }
 
+    @ViewBuilder
     private var dockedHeading: some View {
-        HStack(spacing: 8) {
-            StatusMark(mark: ThreadMark(status: .waiting, unread: false))
-            Text("Waiting on you").font(.subheadline.weight(.semibold))
+        if let chrome {
+            DockedRequestHeader(title: "Waiting on you", chrome: chrome)
+        } else {
+            HStack(spacing: 8) {
+                StatusMark(mark: ThreadMark(status: .waiting, unread: false))
+                Text("Waiting on you").font(.subheadline.weight(.semibold))
+            }
         }
     }
 
@@ -341,8 +373,7 @@ struct QuestionCard: View {
     private func submit(_ answers: [String: Answer]) {
         let text = written.trimmingCharacters(in: .whitespacesAndNewlines)
         let sentBox = boxAnswers && !text.isEmpty && questions.first.map { answers[$0.id]?.text == text } == true
-        sending = true
-        failed = false
+        guard let token = store.editComposer(threadKey).beginSubmission(for: item.id, submittedText: sentBox ? text : nil) else { return }
         Task {
             do {
                 try await store.answer(host: hostId, threadId: item.threadId, id: item.id, answers: answers)
@@ -356,8 +387,7 @@ struct QuestionCard: View {
                 }
             } catch {
                 store.error = "Answering a question failed: \(error.localizedDescription)"
-                failed = true
-                sending = false
+                store.editComposer(threadKey).failQuestionSubmission(for: item.id, token: token)
             }
         }
     }
@@ -480,11 +510,13 @@ struct ApprovalCard: View {
     let hostId: String
     let store: ThreadStore
     var placement = RequestPlacement.transcript
-    @State private var submission = ActionSubmission()
-    @State private var response: Bool?
+    var chrome: DockedRequestChrome? = nil
+    var actionsDisabled = false
 
-    private var feedback: ActionFeedback { submission.feedback }
     private var key: ThreadKey { ThreadKey(host: hostId, thread: item.threadId) }
+    private var submission: RequestSubmission { store.composers[key]?.submission(for: item.id) ?? RequestSubmission() }
+    private var feedback: ActionFeedback { submission.phase }
+    private var response: Bool? { submission.allow }
     /// Allow only what shows in full: a request a cached row cut short waits for the transcript.
     private var wait: ApprovalWait? { ApprovalWait.of(item, transcript: store.transcript(key)) }
     /// Either answer needs the computer that asked: connected, with its current snapshot.
@@ -497,9 +529,13 @@ struct ApprovalCard: View {
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     if placement == .docked {
-                        HStack(spacing: 8) {
-                            StatusMark(mark: ThreadMark(status: .waiting, unread: false))
-                            Text("Needs your approval").font(.subheadline.weight(.semibold))
+                        if let chrome {
+                            DockedRequestHeader(title: "Needs your approval", chrome: chrome)
+                        } else {
+                            HStack(spacing: 8) {
+                                StatusMark(mark: ThreadMark(status: .waiting, unread: false))
+                                Text("Needs your approval").font(.subheadline.weight(.semibold))
+                            }
                         }
                     } else {
                         Text("Needs your approval").font(.subheadline).foregroundStyle(Theme.Palette.muted)
@@ -509,12 +545,7 @@ struct ApprovalCard: View {
                         .font(.footnote)
                         .foregroundStyle(Theme.Palette.muted)
                         .accessibilityIdentifier("approval-computer")
-                    Text(item.text)
-                        .font(Theme.Typeface.code)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(Theme.Palette.surface, in: Theme.shape(Theme.Radius.block))
+                    approvalCommandBlock
                     if let wait {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(Self.reason(wait)).font(.footnote).foregroundStyle(Theme.Palette.muted)
@@ -536,16 +567,17 @@ struct ApprovalCard: View {
                         }
                         .buttonStyle(OutlineButtonStyle())
                         .accessibilityIdentifier("deny")
-                        .disabled(!feedback.canSubmit || !live)
+                        .disabled(!feedback.canSubmit || !live || actionsDisabled)
                         Button { respond(true) } label: {
                             Text(response == true ? feedback.title("Allow", pending: "Sending…") : "Allow").frame(maxWidth: .infinity)
                         }
                         .buttonStyle(InkButtonStyle())
                         .accessibilityIdentifier("approve")
-                        .disabled(!ApprovalWait.allows(item, canSubmit: feedback.canSubmit && live, transcript: store.transcript(key)))
+                        .disabled(!ApprovalWait.allows(item, canSubmit: feedback.canSubmit && live && !actionsDisabled, transcript: store.transcript(key)))
                     }
                 }
-                .padding(16)
+                .padding(.top, placement == .docked && chrome != nil ? 8 : 16)
+                .padding([.horizontal, .bottom], 16)
                 .background(
                     placement == .docked ? Theme.Palette.card.mix(with: Theme.Palette.needsYou, by: 0.14) : Theme.Palette.card,
                     in: Theme.shape(Theme.Radius.card)
@@ -554,10 +586,29 @@ struct ApprovalCard: View {
             }
         }
         .onChange(of: item.state) { _, state in
-            if state != .pending { submission.reconcile(effectConfirmed: true) }
+            if state != .pending { store.composers[key]?.reconcileSubmission(for: item.id, effectConfirmed: true) }
         }
         .onChange(of: store.host(hostId)?.syncGeneration) { _, _ in
-            submission.reconcile(effectConfirmed: item.state != .pending)
+            store.composers[key]?.reconcileSubmission(for: item.id, effectConfirmed: item.state != .pending)
+        }
+    }
+
+    @ViewBuilder
+    private var approvalCommandBlock: some View {
+        let block = Text(item.text)
+            .font(Theme.Typeface.code)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+        if placement == .docked {
+            ScrollView { block }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 160)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Theme.Palette.surface, in: Theme.shape(Theme.Radius.block))
+        } else {
+            block
+                .background(Theme.Palette.surface, in: Theme.shape(Theme.Radius.block))
         }
     }
 
@@ -570,13 +621,14 @@ struct ApprovalCard: View {
     }
 
     private func respond(_ allow: Bool) {
-        guard let request = submission.begin() else { return }
-        response = allow
+        guard let token = store.editComposer(key).beginSubmission(for: item.id, allow: allow) else { return }
         Task {
             do {
                 try await store.performAction(host: hostId, .approve(threadId: item.threadId, request: item.request?.id ?? item.id, allow: allow))
             } catch {
-                if submission.fail(request, error: error) { store.resync(host: hostId) }
+                if store.editComposer(key).failApprovalSubmission(for: item.id, token: token, error: error) {
+                    store.resync(host: hostId)
+                }
             }
         }
     }

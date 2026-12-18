@@ -95,8 +95,9 @@ pub struct IrohOffer {
     pub addrs: Vec<String>,
 }
 
-/// Phone to daemon, before it is admitted.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// Phone to daemon, before it is admitted. Its `Debug` leaves the signature
+/// out, and the pairing code with it ([`PairingClaim`]).
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -112,6 +113,23 @@ pub enum PhoneFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pairing: Option<PairingClaim>,
     },
+}
+
+impl std::fmt::Debug for PhoneFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello {
+                public_key,
+                signature: _,
+                pairing,
+            } => f
+                .debug_struct("Hello")
+                .field("public_key", public_key)
+                .field("signature", &"<redacted>")
+                .field("pairing", pairing)
+                .finish(),
+        }
+    }
 }
 
 /// What a phone pairing for the first time adds to its hello. Its `Debug`
@@ -222,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_never_prints_its_code() {
+    fn a_claim_never_prints_its_code_nor_a_hello_its_signature() {
         let claim = PairingClaim {
             code: "secret-code".into(),
             name: "Ada's iPhone".into(),
@@ -232,11 +250,15 @@ mod tests {
             "{claim:?} {:?}",
             PhoneFrame::Hello {
                 public_key: "k".into(),
-                signature: "s".into(),
+                signature: "MEUCIQ-direct-signature-secret".into(),
                 pairing: Some(claim.clone()),
             }
         );
         assert!(!printed.contains("secret-code"), "{printed}");
+        assert!(
+            !printed.contains("direct-signature-secret"),
+            "PhoneFrame::Hello must redact its signature: {printed}"
+        );
         assert!(printed.contains("Ada's iPhone"), "{printed}");
     }
 

@@ -31,7 +31,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{HostInfo, direct::Platform};
+use crate::HostInfo;
+pub use crate::direct::{PairingClaim, Platform};
 
 /// The ALPN phones dial a daemon with.
 pub const ALPN: &[u8] = b"river-pilot/phone/1";
@@ -130,29 +131,6 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
-}
-
-/// What a phone pairing for the first time adds to its hello. Its `Debug`
-/// leaves the code out.
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingClaim {
-    /// The pairing link's code, base64url.
-    pub code: String,
-    /// How the computer lists the phone, such as "Ada's iPhone".
-    pub name: String,
-    #[serde(default)]
-    pub platform: Platform,
-}
-
-impl std::fmt::Debug for PairingClaim {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairingClaim")
-            .field("code", &"<redacted>")
-            .field("name", &self.name)
-            .field("platform", &self.platform)
-            .finish()
-    }
 }
 
 /// Phone to daemon. Its `Debug` leaves the hello's signature out, and the
@@ -319,9 +297,20 @@ mod tests {
     #[test]
     fn the_check_is_a_32_bit_value_modulo_a_million_with_leading_zeros() {
         assert_eq!(check_digits(&[0, 0, 0, 0]), "000000");
+        assert_eq!(check_digits(&[0, 0, 0, 7]), "000007", "kept to six digits");
+        assert_eq!(check_digits(&[0x00, 0x0F, 0x42, 0x3F]), "999999");
+        assert_eq!(
+            check_digits(&[0x00, 0x0F, 0x42, 0x40]),
+            "000000",
+            "a million"
+        );
         assert_eq!(check_digits(&1_000_123u32.to_be_bytes()), "000123");
-        assert_eq!(check_digits(&u32::MAX.to_be_bytes()), "967295");
         assert_eq!(check_digits(&418_207u32.to_be_bytes()), "418207");
+        assert_eq!(
+            check_digits(&u32::MAX.to_be_bytes()),
+            "967295",
+            "big-endian"
+        );
     }
 
     #[test]
@@ -460,23 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn six_digits_are_the_exporter_value_mod_a_million() {
-        assert_eq!(check_digits(&[0, 0, 0, 0]), "000000");
-        assert_eq!(check_digits(&[0, 0, 0, 7]), "000007", "kept to six digits");
-        assert_eq!(check_digits(&[0x00, 0x0F, 0x42, 0x3F]), "999999");
-        assert_eq!(
-            check_digits(&[0x00, 0x0F, 0x42, 0x40]),
-            "000000",
-            "a million"
-        );
-        assert_eq!(
-            check_digits(&[0xFF, 0xFF, 0xFF, 0xFF]),
-            "967295",
-            "big-endian"
-        );
-    }
-
-    #[test]
     fn a_reported_address_is_an_ip_address_or_nothing() {
         let hello = |device: serde_json::Value| {
             serde_json::from_value::<PhoneControl>(json!({
@@ -549,6 +521,146 @@ mod tests {
         for shown in [format!("{claim:?}"), format!("{hello:?}")] {
             assert!(!shown.contains("c0de-secret"), "{shown}");
             assert!(!shown.contains("signature-secret"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn seeded_fuzz_decoders_never_panic_and_valid_frames_round_trip() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+            fn text(&mut self, max: usize) -> String {
+                const ALPHABET: &[char] = &[
+                    'a', 'Z', '0', '-', '_', '/', ':', '"', '\\', '\n', 'é', '🚢', '\0',
+                ];
+                let len = self.below(max + 1);
+                (0..len)
+                    .map(|_| ALPHABET[self.below(ALPHABET.len())])
+                    .collect()
+            }
+        }
+        let mut rng = Rng(0x51a7_c0de_cafe_1234);
+
+        let mut raw = Vec::new();
+        for i in 0..400 {
+            raw.clear();
+            let len = if i == 0 {
+                0
+            } else if i == 1 {
+                raw.extend(std::iter::repeat_n(b'[', 300));
+                raw.extend(std::iter::repeat_n(b']', 300));
+                0
+            } else {
+                rng.below(256)
+            };
+            for _ in 0..len {
+                raw.push((rng.next() & 0xff) as u8);
+            }
+            let _ = frame_type(&raw);
+            let _ = serde_json::from_slice::<crate::ClientFrame>(&raw);
+            let _ = serde_json::from_slice::<crate::RelayToClient>(&raw);
+            let _ = serde_json::from_slice::<crate::direct::DaemonFrame>(&raw);
+            let _ = serde_json::from_slice::<crate::direct::PhoneFrame>(&raw);
+            let _ = serde_json::from_slice::<PhoneControl>(&raw);
+            let _ = serde_json::from_slice::<DaemonControl>(&raw);
+        }
+
+        for _ in 0..200 {
+            let platform = match rng.below(3) {
+                0 => Platform::Ios,
+                1 => Platform::Android,
+                _ => Platform::Other,
+            };
+            let secret_code = format!("code-{:016x}", rng.next());
+            let secret_sig = format!("sig-{:016x}", rng.next());
+            let reported_ip = match rng.below(3) {
+                0 => Some(ReportedIp(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                    rng.next() as u32,
+                )))),
+                1 => Some(ReportedIp(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                    u128::from(rng.next()) << 64 | u128::from(rng.next()),
+                )))),
+                _ => None,
+            };
+            let control = PhoneControl::Hello {
+                public_key: rng.text(32),
+                signature: secret_sig.clone(),
+                device: DeviceInfo {
+                    model: rng.text(24),
+                    os: rng.text(24),
+                    app_version: rng.text(12),
+                    reported_ip,
+                },
+                pairing: Some(PairingClaim {
+                    code: secret_code.clone(),
+                    name: rng.text(24),
+                    platform,
+                }),
+            };
+            let debug_out = format!("{control:?}");
+            assert!(!debug_out.contains(&secret_code));
+            assert!(!debug_out.contains(&secret_sig));
+            let bytes = serde_json::to_vec(&control).unwrap();
+            assert_eq!(frame_type(&bytes).as_deref(), Some("hello"));
+            assert_eq!(
+                serde_json::from_slice::<PhoneControl>(&bytes).unwrap(),
+                control
+            );
+
+            for _ in 0..4 {
+                let mut mutated = bytes.clone();
+                if !mutated.is_empty() {
+                    let flips = 1 + rng.below(4);
+                    for _ in 0..flips {
+                        let idx = rng.below(mutated.len());
+                        mutated[idx] ^= 1u8 << rng.below(8);
+                    }
+                    let cut = rng.below(mutated.len() + 1);
+                    mutated.truncate(cut);
+                }
+                let _ = frame_type(&mutated);
+                let _ = serde_json::from_slice::<PhoneControl>(&mutated);
+                let _ = serde_json::from_slice::<DaemonControl>(&mutated);
+            }
+
+            let welcome = DaemonControl::Welcome {
+                device: rng.text(16),
+                host: HostInfo {
+                    id: rng.text(16),
+                    name: rng.text(24),
+                    protocol: rng.next() as u32,
+                    version: rng.text(12),
+                },
+                relays: (0..rng.below(4)).map(|_| rng.text(24)).collect(),
+                lookup: rng.text(24),
+                addrs: (0..rng.below(4)).map(|_| rng.text(24)).collect(),
+                wss: (rng.below(2) == 0).then(|| WssDetails {
+                    url: rng.text(24),
+                    pin: rng.text(24),
+                }),
+                fallback: (rng.below(2) == 0).then(|| {
+                    Box::new(WssDetails {
+                        url: rng.text(24),
+                        pin: rng.text(24),
+                    })
+                }),
+                transport_known: rng.below(2) == 0,
+            };
+            let wbytes = serde_json::to_vec(&welcome).unwrap();
+            assert_eq!(frame_type(&wbytes).as_deref(), Some("welcome"));
+            assert_eq!(
+                serde_json::from_slice::<DaemonControl>(&wbytes).unwrap(),
+                welcome
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { act as appAction, backend, type ThreadPatch } from '../src/api';
 import { clearDebugErrors, debugErrors } from '../src/report';
-import { defaultConfig, type Action, type Thread } from '../src/types';
+import { defaultConfig, type Action, type Config, type Thread } from '../src/types';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -124,7 +124,7 @@ function entry(row: Thread) {
   return { tbl: 'threads', key: row.id, thread: row.id, seq, row: { id: row.id, body: row } };
 }
 
-async function start(selected: Thread) {
+async function start(selected: Thread, configPatch: Partial<Config> = {}) {
   storage.set('river-pilot-selected', selected.id);
   // Edits wait on the host forever; Mark finished, which the window does not
   // apply itself, is answered.
@@ -139,7 +139,7 @@ async function start(selected: Thread) {
       return {
         warps: [],
         welcome: { threadId: null, dismissed: true },
-        config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+        config: { ...defaultConfig, defaultWorkspace: '/tmp/project', ...configPatch },
         configPath: '/tmp/config.toml',
         home: '/tmp',
         project: null,
@@ -434,18 +434,22 @@ it.each(paths)(
   },
 );
 
-it('returns focus to the sidebar when the initiating control went away', async () => {
-  await start(standing);
-  const toggle = document.createElement('button');
-  document.body.append(toggle);
-  toggle.focus();
-  await paths[1].take(standing);
-  toggle.remove();
-  await act(async () => button(dialog()!, 'Cancel').click());
-  expect(document.activeElement).toBe(
-    container.querySelector('.sidebar-focus [aria-checked="true"]'),
-  );
-});
+it.each([
+  { tab: 'hidden', needsYou: false, target: '.sidebar nav[aria-label="Threads"]' },
+  { tab: 'shown', needsYou: true, target: '.sidebar-focus [aria-checked="true"]' },
+])(
+  'returns focus to the sidebar when the initiating control went away, the Needs you tab $tab',
+  async ({ needsYou, target }) => {
+    await start(standing, { sidebarTabs: { needsYou } });
+    const toggle = document.createElement('button');
+    document.body.append(toggle);
+    toggle.focus();
+    await paths[1].take(standing);
+    toggle.remove();
+    await act(async () => button(dialog()!, 'Cancel').click());
+    expect(document.activeElement).toBe(container.querySelector(target));
+  },
+);
 
 it('while it waits, the thread’s row keeps its buttons showing for the pointer to point at', async () => {
   await start(standing);

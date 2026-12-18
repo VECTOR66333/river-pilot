@@ -40,6 +40,7 @@ pub fn owner(value: &str) -> Result<&str> {
 
 /// `owner`'s repositories that this account can see, as `owner/name`.
 pub async fn list(cwd: &str, owner: &str) -> Result<Vec<String>> {
+    let owner = self::owner(owner)?;
     let key = owner.to_ascii_lowercase();
     if let Some((read, names)) = CACHE.lock().get(&key)
         && read.elapsed() < FRESH
@@ -66,7 +67,18 @@ pub async fn list(cwd: &str, owner: &str) -> Result<Vec<String>> {
     )
     .await?;
     let names = complete(owner, &output)?;
-    CACHE.lock().insert(key, (Instant::now(), names.clone()));
+    let mut cache = CACHE.lock();
+    cache.retain(|_, (read, _)| read.elapsed() < FRESH);
+    if cache.len() >= 256
+        && !cache.contains_key(&key)
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (read, _))| *read)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(key, (Instant::now(), names.clone()));
     Ok(names)
 }
 

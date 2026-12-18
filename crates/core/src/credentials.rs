@@ -38,7 +38,7 @@
 
 use std::{collections::TryReserveError, time::Duration};
 
-use river_pilot_harness::environment::{Grouped, Leftovers};
+use river_pilot_harness::environment::Leftovers;
 
 mod operation;
 
@@ -1822,10 +1822,108 @@ pub(crate) fn ssh_setting<'a>(printed: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+pub(crate) fn ssh_args_reference_shared_workspace(cwd: Option<&str>, args: &[String]) -> bool {
+    let check_path = |raw: &str| -> bool {
+        let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let expanded = crate::machine::expand_home(trimmed);
+        let p = std::path::Path::new(&expanded);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(cwd) = cwd {
+            std::path::Path::new(cwd).join(p)
+        } else {
+            p.to_path_buf()
+        };
+        river_pilot_harness::environment::is_path_inside_shared_workspace(&resolved).is_some()
+    };
+    let check_option = |opt: &str| -> bool {
+        let trimmed = opt.trim();
+        let Some(sep) = trimmed.find(|c: char| c == '=' || c.is_whitespace()) else {
+            return false;
+        };
+        let key = &trimmed[..sep];
+        let rest = trimmed[sep..].trim_start();
+        let val = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        if key.eq_ignore_ascii_case("IdentityFile")
+            || key.eq_ignore_ascii_case("ControlPath")
+            || key.eq_ignore_ascii_case("Include")
+            || key.eq_ignore_ascii_case("UserKnownHostsFile")
+        {
+            return check_path(val);
+        }
+        if key.eq_ignore_ascii_case("ProxyCommand") || key.eq_ignore_ascii_case("LocalCommand") {
+            return val.split_whitespace().any(check_path);
+        }
+        false
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(rest) = arg.strip_prefix('-') else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        for (idx, ch) in rest.char_indices() {
+            let tail = &rest[idx + ch.len_utf8()..];
+            match ch {
+                'F' | 'i' | 'S' | 'E' => {
+                    let val = if !tail.is_empty() {
+                        Some(tail)
+                    } else {
+                        iter.next().map(String::as_str)
+                    };
+                    if val.is_some_and(check_path) {
+                        return true;
+                    }
+                    break;
+                }
+                'o' => {
+                    let val = if !tail.is_empty() {
+                        Some(tail)
+                    } else {
+                        iter.next().map(String::as_str)
+                    };
+                    if val.is_some_and(check_option) {
+                        return true;
+                    }
+                    break;
+                }
+                // Other ssh options taking an operand consume the rest of this
+                // token (or the next argv element) so their argument isn't
+                // misread as bundled flags.
+                'B' | 'b' | 'c' | 'D' | 'I' | 'J' | 'L' | 'l' | 'm' | 'O' | 'P' | 'p' | 'Q'
+                | 'R' | 'W' | 'w' => {
+                    if tail.is_empty() {
+                        let _ = iter.next();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// What `program` `args` (an `ssh -G`) printed on stdout, run in a process
 /// group of its own as `ssh_g` runs it, for at most `SSH_LIMIT`; `None`
 /// when it could not start, failed, or ran past the limit.
 pub(crate) async fn ssh_g_printed(program: &std::ffi::OsStr, args: &[String]) -> Option<Vec<u8>> {
+    if river_pilot_harness::environment::is_path_inside_shared_workspace(std::path::Path::new(
+        program,
+    ))
+    .is_some()
+        || ssh_args_reference_shared_workspace(None, args)
+    {
+        return None;
+    }
     let mut command = river_pilot_harness::environment::grouped(program)
         .await
         .ok()?;
@@ -1845,7 +1943,15 @@ pub(crate) fn ssh_g_printed_blocking(
     program: &std::ffi::OsStr,
     args: &[String],
 ) -> Option<Vec<u8>> {
-    let mut command = Grouped::new(program);
+    if river_pilot_harness::environment::is_path_inside_shared_workspace(std::path::Path::new(
+        program,
+    ))
+    .is_some()
+        || ssh_args_reference_shared_workspace(None, args)
+    {
+        return None;
+    }
+    let mut command = river_pilot_harness::environment::grouped_blocking(program).ok()?;
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1874,13 +1980,29 @@ fn in_dir(cwd: &str, program: &str) -> std::path::PathBuf {
 /// cancelled first, the group is stopped: ssh and what its `Match exec`
 /// started.
 async fn ssh_g(cwd: &str, envs: &[(&str, &str)], program: &str, args: &[String]) -> Printed {
-    let Ok(mut command) = river_pilot_harness::environment::grouped(in_dir(cwd, program)).await
+    let resolved = in_dir(cwd, program);
+    if river_pilot_harness::environment::is_path_inside_shared_workspace(&resolved).is_some()
+        || ssh_args_reference_shared_workspace(Some(cwd), args)
+    {
+        return Printed::Failed;
+    }
+    let path_override = envs
+        .iter()
+        .rev()
+        .find(|&&(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|&(_, v)| std::ffi::OsStr::new(v));
+    let Ok(mut command) =
+        river_pilot_harness::environment::grouped_with_env_path(resolved, path_override).await
     else {
         return Printed::Failed;
     };
     command
         .args(args)
-        .envs(envs.iter().copied())
+        .envs(
+            envs.iter()
+                .copied()
+                .filter(|&(k, _)| !k.eq_ignore_ascii_case("PATH")),
+        )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1895,10 +2017,29 @@ async fn ssh_g(cwd: &str, envs: &[(&str, &str)], program: &str, args: &[String])
 /// while ssh writes them, so neither stalls it, and the limit covers its
 /// pipes closing as well as its exit.
 fn ssh_g_blocking(cwd: &str, envs: &[(&str, &str)], program: &str, args: &[String]) -> Printed {
-    let mut command = Grouped::new(in_dir(cwd, program));
+    let resolved = in_dir(cwd, program);
+    if river_pilot_harness::environment::is_path_inside_shared_workspace(&resolved).is_some()
+        || ssh_args_reference_shared_workspace(Some(cwd), args)
+    {
+        return Printed::Failed;
+    }
+    let path_override = envs
+        .iter()
+        .rev()
+        .find(|&&(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|&(_, v)| std::ffi::OsStr::new(v));
+    let Ok(mut command) =
+        river_pilot_harness::environment::grouped_blocking_with_env_path(resolved, path_override)
+    else {
+        return Printed::Failed;
+    };
     command
         .args(args)
-        .envs(envs.iter().copied())
+        .envs(
+            envs.iter()
+                .copied()
+                .filter(|&(k, _)| !k.eq_ignore_ascii_case("PATH")),
+        )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2130,12 +2271,21 @@ fn answer((status, out): Output) -> Option<Vec<String>> {
 /// loop's, and on GitHub's macOS runner a SIGTERM from this reading's git
 /// reached it, ending the loop, and later stop attempts timed out.
 async fn git_output(cwd: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<Output> {
-    let mut command = river_pilot_harness::environment::grouped("git")
+    let path_override = envs
+        .iter()
+        .rev()
+        .find(|&&(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|&(_, v)| std::ffi::OsStr::new(v));
+    let mut command = river_pilot_harness::environment::grouped_with_env_path("git", path_override)
         .await
         .ok()?;
     command
         .args(args)
-        .envs(envs.iter().copied())
+        .envs(
+            envs.iter()
+                .copied()
+                .filter(|&(k, _)| !k.eq_ignore_ascii_case("PATH")),
+        )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2150,10 +2300,21 @@ async fn git_output(cwd: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<O
 /// `git_output` for a caller that cannot await: stdout is read while git
 /// writes it, so output larger than a pipe holds never stalls it.
 fn git_output_blocking(cwd: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<Output> {
-    let mut command = Grouped::new("git");
+    let path_override = envs
+        .iter()
+        .rev()
+        .find(|&&(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|&(_, v)| std::ffi::OsStr::new(v));
+    let mut command =
+        river_pilot_harness::environment::grouped_blocking_with_env_path("git", path_override)
+            .ok()?;
     command
         .args(args)
-        .envs(envs.iter().copied())
+        .envs(
+            envs.iter()
+                .copied()
+                .filter(|&(k, _)| !k.eq_ignore_ascii_case("PATH")),
+        )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

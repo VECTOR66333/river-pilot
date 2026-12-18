@@ -179,7 +179,12 @@ object Turns {
             )
         }
         // A header leaves out the text of a call that has output, and neither reply carries the thread.
-        val whole = fields + ("threadId" to JsonPrimitive(thread)) + ("text" to (fields["text"] ?: JsonPrimitive("")))
+        val whole =
+            LinkedHashMap<String, JsonElement>(fields.size + 2).apply {
+                putAll(fields)
+                put("threadId", JsonPrimitive(thread))
+                if ("text" !in this) put("text", JsonPrimitive(""))
+            }
         val item =
             try {
                 JsonObject(whole).decode<Item>()
@@ -201,14 +206,14 @@ object Turns {
     }
 
     private fun String.nearHeaderLimit() =
-        length in HEADER_BYTES / 4..HEADER_BYTES && toByteArray(Charsets.UTF_8).size in HEADER_BYTES - 3..HEADER_BYTES
+        length in HEADER_BYTES / 4..HEADER_BYTES && utf8ByteLength() in HEADER_BYTES - 3..HEADER_BYTES
 
     /** The host keeps as many complete UTF-8 code points as fit in a header. */
     private fun matchesHeader(preview: String, full: String): Boolean {
         if (preview == full) return true
         if (!full.startsWith(preview) || !preview.nearHeaderLimit()) return false
         val throughNext = full.offsetByCodePoints(preview.length, 1)
-        return full.substring(0, throughNext).toByteArray(Charsets.UTF_8).size > HEADER_BYTES
+        return full.substring(0, throughNext).utf8ByteLength() > HEADER_BYTES
     }
 
     internal fun matchesAnswerPreview(preview: Answer, full: Answer): Boolean =

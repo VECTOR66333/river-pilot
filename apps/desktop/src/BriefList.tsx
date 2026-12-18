@@ -15,6 +15,8 @@ import {
   useBriefState,
   type BriefTarget,
 } from './briefState';
+import { downloadBrief } from './briefDownload';
+import { SaveIcon } from './contentActions';
 import { FileList, type FileColumn } from './FileList';
 import {
   cancelPrefetchSource,
@@ -34,8 +36,8 @@ const EMPTY_SELECTED_KEYS: ReadonlySet<string> = new Set();
 /**
  * Gmail-style list of briefs in `index`: clicking a row opens the brief in-place
  * inside the Briefs tab, checkboxes support bulk Archive/Unarchive and Mark
- * read/unread, and inline row icons support Archive, Link to chat, and Open in
- * new tab.
+ * read/unread, and inline row icons support Archive, Download, Link to chat,
+ * and Open in new tab.
  */
 export function BriefList({
   index,
@@ -315,7 +317,7 @@ export function BriefList({
     { id: 'all', label: 'All', count: activeCount },
     { id: 'unread', label: 'Unread', count: unreadCount },
   ];
-  const actionCount = 1 + (referenceBrief ? 1 : 0) + (openInNewTab ? 1 : 0);
+  const actionCount = 2 + (referenceBrief ? 1 : 0) + (openInNewTab ? 1 : 0);
   return (
     <section
       ref={listRef}
@@ -468,6 +470,15 @@ export function BriefList({
                     strokeLinejoin="round"
                   />
                 </svg>
+              </button>
+              <button
+                type="button"
+                className="brief-row-icon"
+                aria-label={`Download ${brief.title}`}
+                title="Download"
+                onClick={(event) => void downloadBrief(brief, event.currentTarget, fail)}
+              >
+                <SaveIcon />
               </button>
               {referenceBrief && (
                 <button

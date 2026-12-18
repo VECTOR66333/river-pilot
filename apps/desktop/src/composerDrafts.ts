@@ -6,6 +6,7 @@ import { knownHostIds, subscribeHosts } from './hosts';
 import { confirmed } from './provisional';
 import { withPictureLinks, withoutPictureLinks } from './pictureNames';
 import { focusElsewhereInPane } from './splitView';
+import { readJsonArray } from './storageJson';
 
 /**
  * A thread's unsent composer contents. They live on this machine only:
@@ -404,7 +405,9 @@ export interface LegacyFailedSend {
 }
 
 const handledIds = () =>
-  new Set<string>(JSON.parse(localStorage.getItem(HANDLED_KEY) ?? '[]') as string[]);
+  new Set<string>(
+    readJsonArray(localStorage, HANDLED_KEY).filter((id): id is string => typeof id === 'string'),
+  );
 
 /**
  * Failed sends an older build kept in web storage, shown read-only: this
@@ -417,17 +420,23 @@ export function legacyFailedSends(): LegacyFailedSend[] {
   for (const key of Object.keys(localStorage)) {
     if (!key.startsWith('river-pilot-failed-sends-')) continue;
     const threadId = key.slice('river-pilot-failed-sends-'.length);
-    const saved = JSON.parse(localStorage.getItem(key) ?? '[]') as {
-      item: { id: string; text?: string; attachments?: Attachment[] };
-    }[];
-    for (const { item } of saved)
-      if (!handled.has(item.id))
-        sends.push({
-          id: item.id,
-          threadId,
-          text: item.text ?? '',
-          attachments: item.attachments ?? [],
-        });
+    for (const entry of readJsonArray(localStorage, key)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = (entry as { item?: unknown }).item;
+      if (!item || typeof item !== 'object') continue;
+      const { id, text, attachments } = item as {
+        id?: unknown;
+        text?: unknown;
+        attachments?: unknown;
+      };
+      if (typeof id !== 'string' || !id || handled.has(id)) continue;
+      sends.push({
+        id,
+        threadId,
+        text: typeof text === 'string' ? text : '',
+        attachments: Array.isArray(attachments) ? (attachments as Attachment[]) : [],
+      });
+    }
   }
   return sends;
 }

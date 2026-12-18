@@ -9,6 +9,11 @@ import type { Artifact } from './types';
 
 export type BriefTheme = 'light' | 'dark';
 
+/** River Pilot's active light/dark mode, from `<html data-theme>`. */
+export function currentDocumentTheme(): BriefTheme {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
 /**
  * Daemon capability (`link::RICH_HTML_BRIEFS`) advertising that `create_brief`,
  * `update_brief`, and `update_note` persist HTML briefs in `html` alongside a
@@ -3314,16 +3319,18 @@ const URL_ATTRS = new Set([
   'cite',
 ]);
 
-function isDangerousUrl(value: string): boolean {
-  // Strip ASCII whitespace and C0 control characters before inspecting scheme
-  // so obfuscated `java\tscript:` or `  javascript:` URLs are caught.
+function stripAsciiControls(value: string): string {
   let normalized = '';
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (code <= 0x20 || code === 0x7f) continue;
     normalized += value[i];
   }
-  const lower = normalized.toLowerCase();
+  return normalized.toLowerCase();
+}
+
+function isDangerousUrl(value: string): boolean {
+  const lower = stripAsciiControls(value);
   return (
     lower.startsWith('javascript:') ||
     lower.startsWith('vbscript:') ||
@@ -3333,8 +3340,8 @@ function isDangerousUrl(value: string): boolean {
 }
 
 function isRemoteUrl(value: string): boolean {
-  const trimmed = value.trim().toLowerCase();
-  return trimmed.startsWith('http:') || trimmed.startsWith('https:') || trimmed.startsWith('//');
+  const lower = stripAsciiControls(value);
+  return lower.startsWith('http:') || lower.startsWith('https:') || lower.startsWith('//');
 }
 
 /**
@@ -3459,4 +3466,111 @@ export function prepareBriefHtml(
   }
 
   return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
+}
+
+/**
+ * Content-Security-Policy of a downloaded HTML brief: the reader's
+ * (`BRIEF_HTML_CSP`), except that no script may run at all.
+ */
+const BRIEF_FILE_CSP =
+  "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none';";
+
+/**
+ * DOMPurify's defaults (no script, event handler, `meta`, `link`, `base`,
+ * frame or plugin; no script URL; markup that would parse differently once
+ * serialized is dropped), over the whole document so the brief's own
+ * `<style>` blocks stay.
+ */
+const FILE_PURIFY = { WHOLE_DOCUMENT: true };
+
+/** How many sanitizing passes may still change a brief before it is refused. */
+const MAX_PURIFY_PASSES = 4;
+
+const DOCTYPE = '<!DOCTYPE html>\n';
+
+/**
+ * `html` parsed as the saved page is: a standards-mode document (its own
+ * doctype, if any, comes second and is ignored).
+ */
+function parsePage(html: string): Document {
+  return new DOMParser().parseFromString(`${DOCTYPE}${html}`, 'text/html');
+}
+
+/**
+ * An HTML brief as a static page titled `title`, in `theme`, to open
+ * outside River Pilot. Outside the reader none of its isolation holds (the
+ * opaque-origin sandbox and the native navigation rules), and a script could
+ * send the brief's contents away by navigating the page, which no CSP
+ * forbids. So the page runs nothing:
+ * - Decision cards, which a script draws, are written out as their
+ *   questions and options.
+ * - DOMPurify sanitizes the document, repeatedly until a pass changes
+ *   nothing, so markup that parses into something else once serialized
+ *   (namespace and raw-text tricks) cannot survive into the file.
+ * - The head is River Pilot's own: `<meta charset="utf-8">` first, then a
+ *   CSP that forbids scripts and every load from outside the file, the
+ *   title, and the reader's base styles, before the brief's own styles.
+ *   `<html>` keeps only `lang`, `dir`, and the theme.
+ * - The file starts with a UTF-8 byte order mark, which outranks any other
+ *   encoding a browser might be led to guess.
+ *
+ * The result is parsed once more and refused (an error) unless it parses back
+ * to exactly the page built here, with no script, event handler, other
+ * `<meta>`, or load-bearing element.
+ */
+export async function briefFileHtml(
+  rawHtml: string,
+  title: string,
+  theme: BriefTheme,
+): Promise<string> {
+  // Loaded on first download, like the diagrams that also use it, to keep it off startup.
+  const { default: DOMPurify } = await import('dompurify');
+  const source = parsePage(rawHtml.replace(/^\uFEFF/, ''));
+  for (const cards of [...source.querySelectorAll('[data-rp-questions]')]) {
+    renderQuestionsFallbackElement(source, cards);
+  }
+  let clean = source.documentElement.outerHTML;
+  for (let pass = 0; ; pass += 1) {
+    const next = DOMPurify.sanitize(`${DOCTYPE}${clean}`, FILE_PURIFY);
+    if (next === clean) break;
+    if (pass === MAX_PURIFY_PASSES) throw unsafeBriefFile();
+    clean = next;
+  }
+
+  const doc = parsePage(clean);
+  const root = doc.documentElement;
+  for (const name of root.getAttributeNames()) {
+    if (name !== 'lang' && name !== 'dir') root.removeAttribute(name);
+  }
+  root.setAttribute('data-theme', theme);
+  const charset = doc.createElement('meta');
+  charset.setAttribute('charset', 'utf-8');
+  const policy = doc.createElement('meta');
+  policy.setAttribute('http-equiv', 'Content-Security-Policy');
+  policy.setAttribute('content', BRIEF_FILE_CSP);
+  const heading = doc.createElement('title');
+  // As a parser reads it back: line breaks as `\n`, NUL as U+FFFD.
+  heading.textContent = title.replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD');
+  const base = doc.createElement('style');
+  base.textContent = BRIEF_BASE_STYLES;
+  doc.head.prepend(charset, policy, heading, base);
+  const page = `${DOCTYPE}${root.outerHTML}`;
+
+  const reparsed = new DOMParser().parseFromString(page, 'text/html');
+  const elements = [...reparsed.querySelectorAll('*')];
+  if (
+    reparsed.documentElement.outerHTML !== root.outerHTML ||
+    reparsed.querySelectorAll('meta').length !== 2 ||
+    reparsed.querySelector('script, link, base, iframe, frame, object, embed, noscript') ||
+    elements.some((element) =>
+      element.getAttributeNames().some((name) => name.toLowerCase().startsWith('on')),
+    )
+  ) {
+    throw unsafeBriefFile();
+  }
+  return `\uFEFF${page}`;
+}
+
+function unsafeBriefFile(): Error {
+  return new Error('This HTML brief cannot be saved as a page that runs nothing');
 }

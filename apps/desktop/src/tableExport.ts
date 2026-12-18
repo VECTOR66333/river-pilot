@@ -20,7 +20,7 @@ export function tableCells(table: HTMLTableElement): string[][] {
  */
 function spreadsheetText(cell: string): string {
   if (/^[-+]?\d[\d,]*(?:\.\d+)?%?$/.test(cell)) return cell;
-  return /^[=+\-@\t\r]/.test(cell) ? `'${cell}` : cell;
+  return /^(?:[\t\r\n]|[ \t\r\n]*[=+\-@])/.test(cell) ? `'${cell}` : cell;
 }
 
 /**
@@ -30,7 +30,7 @@ function spreadsheetText(cell: string): string {
  */
 function literal(text: string): string {
   // `[` alone: a link needs it unescaped, and River Pilot reads `\[ … \]` as display math.
-  return text.replace(/[\\`*_[<>&|~$]/g, '\\$&');
+  return text.replace(/\r?\n|\r/g, ' ').replace(/[\\`*_[<>&|~$]/g, '\\$&');
 }
 
 /** `rows` as a Markdown table whose first row is the header; each cell keeps its shown text. */

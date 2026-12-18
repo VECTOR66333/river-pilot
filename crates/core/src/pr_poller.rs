@@ -68,12 +68,12 @@ impl Timing {
     fn from_env() -> Self {
         let base = std::env::var("RIVER_PILOT_PR_POLL_SECS")
             .ok()
-            .and_then(|value| value.parse().ok())
-            .map(Duration::from_secs)
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.clamp(1, 3600)))
             .unwrap_or(Duration::from_secs(20));
         Self {
             base,
-            idle_max: base * 8,
+            idle_max: base.saturating_mul(8),
             error_max: Duration::from_secs(300),
             min_gap: base.min(Duration::from_secs(5)),
             read_timeout: Duration::from_secs(120),

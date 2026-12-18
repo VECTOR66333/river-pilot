@@ -1227,6 +1227,11 @@ async fn answer_peer(
         }
         "read_image" => {
             let ImageArgs { path, cwd } = serde_json::from_value(args)?;
+            anyhow::ensure!(
+                !crate::session::has_git_metadata_component(std::path::Path::new(&path))
+                    && !crate::session::has_git_metadata_component(std::path::Path::new(&cwd)),
+                "Image read refuses Git metadata path: {path}"
+            );
             peer.call(Request::ReadImage {
                 path,
                 cwd,
@@ -1485,24 +1490,18 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
         }
         "read_image" => {
             let ImageArgs { path, cwd } = serde_json::from_value(args)?;
-            let image = match crate::files::read_image(path.clone(), cwd.clone()).await {
-                Ok(image) => image,
-                Err(original_err) => {
-                    match crate::markdown_images::read_captured_image(
-                        core,
-                        &Actor::RemoteControl,
-                        &crate::session::CallPolicy::default(),
-                        &path,
-                        &cwd,
-                    )
-                    .await
-                    {
-                        Ok(Some(captured)) => captured,
-                        _ => return Err(original_err),
-                    }
-                }
-            };
-            Ok(serde_json::to_value(image)?)
+            crate::session::handle_in(
+                core,
+                Actor::RemoteControl,
+                Request::ReadImage {
+                    path,
+                    cwd,
+                    host: None,
+                    known: None,
+                },
+                None,
+            )
+            .await
         }
         "read_attachment_preview" => {
             let AttachmentPreviewArgs { path, cwd, known } = serde_json::from_value(args)?;

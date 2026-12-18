@@ -393,8 +393,12 @@ impl TeamSharingDb {
     }
 
     pub fn set_applied_version(&mut self, version: i64) -> Result<()> {
-        let next = self.applied_version()?.max(version);
-        write_meta(&self.conn, META_APPLIED_VERSION, &next.to_string())
+        self.conn.execute(
+            "INSERT INTO team_meta(key, value) VALUES(?1, CAST(?2 AS TEXT))
+             ON CONFLICT(key) DO UPDATE SET value = CAST(max(CAST(value AS INTEGER), ?2) AS TEXT)",
+            params![META_APPLIED_VERSION, version],
+        )?;
+        Ok(())
     }
 
     pub fn has_any_shares(&self) -> Result<bool> {

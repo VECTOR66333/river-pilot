@@ -864,6 +864,10 @@ export interface Item {
     /** An advisory peer review the sender sent with `kind: "review"`; `kind` stays `message`. */
     review?: boolean;
   };
+  /** A user message whose session marks it read with `readAt`; one an older daemon took has neither. */
+  awaitsRead?: boolean;
+  /** When the endpoint answered the first model request carrying this user message. */
+  readAt?: string;
 }
 
 export type PeerKind = 'message' | 'progress' | 'blocker' | 'result' | 'failure' | 'watch';
@@ -1477,6 +1481,11 @@ export interface Config {
    */
   sidebar?: { foldIdle: boolean };
   /**
+   * Optional sidebar tabs (`sidebar-tabs.toml`). Absent on older daemons: no Needs you tab, and
+   * Settings does not offer it.
+   */
+  sidebarTabs?: { needsYou: boolean };
+  /**
    * Whether a web link the user opens goes to the default browser instead of a browser tab
    * (`web-links.toml`). Absent on older daemons: links open in a browser tab, and Settings does
    * not offer the setting.
@@ -1851,6 +1860,7 @@ export const defaultConfig: Config = {
   chatTables: { fullWidth: true },
   titleBar: { warpName: true },
   sidebar: { foldIdle: true },
+  sidebarTabs: { needsYou: false },
   webLinks: { defaultBrowser: false },
   prLinks: { defaultBrowser: false },
   briefs: { richHtml: false },

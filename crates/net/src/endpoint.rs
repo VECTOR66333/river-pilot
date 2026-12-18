@@ -418,6 +418,15 @@ struct RegisteredProtocols {
     removed: HashMap<Vec<u8>, Close>,
 }
 
+impl RegisteredProtocols {
+    fn removed_close(&self, alpn: &[u8]) -> Close {
+        self.removed
+            .get(alpn)
+            .cloned()
+            .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"))
+    }
+}
+
 /// One live incoming connection past its handshake.
 #[derive(Clone)]
 struct LiveConnection {
@@ -427,24 +436,22 @@ struct LiveConnection {
 }
 
 impl LiveConnection {
-    fn close(&self, close: &Close) {
+    fn close_with(&self, close: &Close, may_strike: bool) {
         let closed_unwelcomed = self
             .waiting
             .upgrade()
-            .is_some_and(|waiting| waiting.refuse(close));
+            .is_some_and(|waiting| waiting.end_wait(close, may_strike));
         if !closed_unwelcomed {
             apply(&self.connection, &self.applied, close);
         }
     }
 
+    fn close(&self, close: &Close) {
+        self.close_with(close, close.code != CloseCode::RETRY);
+    }
+
     fn close_without_strike(&self, close: &Close) {
-        let closed_unwelcomed = self
-            .waiting
-            .upgrade()
-            .is_some_and(|waiting| waiting.refuse_without_strike(close));
-        if !closed_unwelcomed {
-            apply(&self.connection, &self.applied, close);
-        }
+        self.close_with(close, false);
     }
 }
 
@@ -469,6 +476,7 @@ struct Shared {
     live: Mutex<HashMap<usize, LiveConnection>>,
     /// Set once the endpoint closes, with why.
     closing: watch::Sender<Option<Close>>,
+    accept_done: watch::Sender<bool>,
     /// Told once iroh has closed, so connections still running are ended.
     stop: Notify,
     /// Set once iroh's endpoint stops taking connections though nothing
@@ -486,6 +494,8 @@ struct Shared {
     /// can choose the order handshakes complete in.
     #[cfg(test)]
     held: Mutex<std::collections::VecDeque<Hold>>,
+    #[cfg(test)]
+    hold_accept_exit: Mutex<Option<Hold>>,
     /// Handshakes admitted and not yet done (completed, failed, ended or
     /// past their deadline), told as each one ends, after its places are
     /// freed: for a test to wait until nothing is left behind.
@@ -700,14 +710,7 @@ impl Sorter {
             let protocols = self.0.protocols.read();
             match protocols.active.get(connection.alpn()).cloned() {
                 Some(protocol) => protocol,
-                None => {
-                    let close = protocols
-                        .removed
-                        .get(connection.alpn())
-                        .cloned()
-                        .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"));
-                    return refuse(close);
-                }
+                None => return refuse(protocols.removed_close(connection.alpn())),
             }
         };
         let pool = protocol.pool_for(&id);
@@ -830,37 +833,20 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Ends the wait with `close`, counting a failure against a direct
-    /// source unless `close.code` is [`CloseCode::RETRY`] (intentional
-    /// backpressure) or the hello already passed ([`Unwelcomed::heard`]).
-    /// Returns `true` if the wait was still open and ended here.
-    fn refuse(&self, close: &Close) -> bool {
+    fn end_wait(&self, close: &Close, may_strike: bool) -> bool {
         let Some(Places { pool, source }) = self.places.lock().take() else {
             return false;
         };
         apply(&self.connection, &self.applied, close);
-        if close.code == CloseCode::RETRY
-            && let Some(source) = source
-        {
+        if !may_strike && let Some(source) = source {
             source.no_room();
         }
         drop(pool);
         true
     }
 
-    /// Ends the wait with `close` without counting a failure against a
-    /// direct source (used when this side shuts down the protocol or
-    /// endpoint). Returns `true` if the wait was still open and ended here.
-    fn refuse_without_strike(&self, close: &Close) -> bool {
-        let Some(Places { pool, source }) = self.places.lock().take() else {
-            return false;
-        };
-        apply(&self.connection, &self.applied, close);
-        if let Some(source) = source {
-            source.no_room();
-        }
-        drop(pool);
-        true
+    fn refuse(&self, close: &Close) -> bool {
+        self.end_wait(close, close.code != CloseCode::RETRY)
     }
 
     /// Counts `bytes` more read before the welcome: false, and the
@@ -869,7 +855,10 @@ impl Waiting {
         if self.is_welcomed.load(Ordering::Acquire) {
             return true;
         }
-        let read = self.read.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        let read = self
+            .read
+            .fetch_add(bytes, Ordering::AcqRel)
+            .saturating_add(bytes);
         if read > BEFORE_WELCOME_WINDOW as usize && !self.is_welcomed.load(Ordering::Acquire) {
             self.refuse(&Close::new(
                 CloseCode::BAD_HELLO,
@@ -1261,6 +1250,7 @@ impl Endpoint {
             sorted: Mutex::default(),
             live: Mutex::default(),
             closing: watch::Sender::new(None),
+            accept_done: watch::Sender::new(false),
             stop: Notify::new(),
             lost: watch::Sender::new(false),
             step_deadline,
@@ -1269,6 +1259,8 @@ impl Endpoint {
             arrivals: AtomicU64::new(0),
             #[cfg(test)]
             held: Mutex::default(),
+            #[cfg(test)]
+            hold_accept_exit: Mutex::default(),
             #[cfg(test)]
             in_flight: watch::Sender::new(0),
             #[cfg(test)]
@@ -1584,15 +1576,15 @@ impl Endpoint {
         drop(live);
         self.inner.close().await;
         self.shared.stop.notify_one();
-        let accepting = self.accepting.lock().take();
-        if let Some(accepting) = accepting {
-            let _ = accepting.await;
-        }
+        // Retain the completion signal across cancellation of an individual close future.
+        let mut done = self.shared.accept_done.subscribe();
+        let _ = done.wait_for(|done| *done).await;
         // The connections hold iroh's endpoint, which holds the hook that
         // holds this map: emptied, nothing keeps the sockets open.
         self.shared.live.lock().clear();
         self.shared.sorted.lock().clear();
         self.identity.lock().take();
+        self.accepting.lock().take();
     }
 
     /// Closes the endpoint as [`Endpoint::close`] does, then drops it, and
@@ -1673,6 +1665,18 @@ impl Endpoint {
         let hold = Hold::default();
         self.shared.held.lock().push_back(hold.clone());
         hold
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_accept_exit(&self) -> Hold {
+        let hold = Hold::default();
+        *self.shared.hold_accept_exit.lock() = Some(hold.clone());
+        hold
+    }
+
+    #[cfg(test)]
+    pub(crate) fn identity_held(&self) -> bool {
+        self.identity.lock().is_some()
     }
 
     /// Relayed handshakes still under way.
@@ -1864,7 +1868,17 @@ fn bind_addresses(
 }
 
 /// Takes connections until the endpoint closes.
-async fn accept(endpoint: iroh::Endpoint, shared: Arc<Shared>) {
+async fn accept(inner: iroh::Endpoint, shared: Arc<Shared>) {
+    struct AcceptDone(Arc<Shared>);
+    impl Drop for AcceptDone {
+        fn drop(&mut self) {
+            self.0.accept_done.send_replace(true);
+        }
+    }
+    // Declare before connections so shutdown completion is signalled after connection tasks drop.
+    let _done = AcceptDone(shared.clone());
+    // Locals drop before arguments; release this handle before publishing completion.
+    let endpoint = inner;
     let mut closing = shared.closing.subscribe();
     let mut connections = JoinSet::new();
     loop {
@@ -1892,6 +1906,14 @@ async fn accept(endpoint: iroh::Endpoint, shared: Arc<Shared>) {
         () = shared.stop.notified() => {
             connections.abort_all();
             while connections.join_next().await.is_some() {}
+        }
+    }
+    #[cfg(test)]
+    {
+        let hold = shared.hold_accept_exit.lock().take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
         }
     }
 }
@@ -2138,11 +2160,7 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
         match protocols.active.get(connection.alpn()).cloned() {
             Some(protocol) => protocol,
             None => {
-                let close = protocols
-                    .removed
-                    .get(connection.alpn())
-                    .cloned()
-                    .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"));
+                let close = protocols.removed_close(connection.alpn());
                 drop(protocols);
                 if let Some(source) = source {
                     source.no_room();
@@ -2180,11 +2198,7 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
             .get(connection.alpn())
             .is_some_and(|current| Arc::ptr_eq(current, &protocol))
         {
-            let close = protocols
-                .removed
-                .get(connection.alpn())
-                .cloned()
-                .unwrap_or_else(|| Close::new(CloseCode::RETRY, "no such protocol"));
+            let close = protocols.removed_close(connection.alpn());
             drop(protocols);
             live_entry.close_without_strike(&close);
             return;
@@ -2193,6 +2207,8 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
     }
     if let Some(close) = shared.closing.borrow().clone() {
         live_entry.close_without_strike(&close);
+        shared.live.lock().remove(&id);
+        return;
     }
 
     // Subscribed before the first read of the path, so no change is missed.
@@ -2208,13 +2224,15 @@ async fn serve(shared: Arc<Shared>, admitting: Admitting) {
     let handling = async {
         let mut serving = protocol.serve(unwelcomed);
         tokio::select! {
+            biased;
             () = &mut serving => {}
             () = waiting.welcomed.notified() => serving.await,
             () = async {
                 tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => {}
+                    biased;
                     // Heard in time: no deadline from here.
                     () = waiting.heard.notified() => std::future::pending().await,
+                    () = tokio::time::sleep_until(deadline) => {}
                 }
             } => {
                 waiting.refuse(&Close::new(CloseCode::BAD_HELLO, "no hello in time"));

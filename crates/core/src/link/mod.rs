@@ -1,5 +1,5 @@
 mod client;
-mod conn;
+pub(crate) mod conn;
 mod delta;
 pub mod serve;
 pub mod tail;

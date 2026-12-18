@@ -623,9 +623,19 @@ impl Executor for LocalExecutor {
         };
         // The captures folder also holds each shell's raw `.out` and `.err`:
         // only the `.txt` files `capture_output` writes are saved results.
-        real.parent() == Some(captures.as_path())
+        let basic_ok = real.parent() == Some(captures.as_path())
             && real.extension().is_some_and(|extension| extension == "txt")
-            && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+            && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
+        if !basic_ok {
+            return false;
+        }
+        if self.confined.is_some() {
+            // Confined sessions must not reuse owner captures from earlier sessions.
+            return self.session_captures.lock().iter().any(|recorded| {
+                std::fs::canonicalize(recorded).is_ok_and(|canonical| canonical == real)
+            });
+        }
+        true
     }
 
     fn thread_tmpdir(&self) -> Option<PathBuf> {
@@ -1234,9 +1244,16 @@ async fn run(
                 .await
                 .context("Confined image reader task failed")??
             } else {
-                fs_err::tokio::read(&resolved)
+                use tokio::io::AsyncReadExt as _;
+                let file = fs_err::tokio::File::open(&resolved)
                     .await
-                    .with_context(|| format!("reading {}", resolved.display()))?
+                    .with_context(|| format!("reading {}", resolved.display()))?;
+                let mut buf = Vec::new();
+                file.take((MAX_IMAGE_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .await
+                    .with_context(|| format!("reading {}", resolved.display()))?;
+                buf
             };
             if bytes.len() > MAX_IMAGE_BYTES {
                 bail!("image exceeds 20 MiB");
@@ -4125,5 +4142,102 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&outside)?, "OUTSIDE_WIN_SECRET\n");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn confined_saved_capture_allows_only_this_sessions_captures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path().join("workspace");
+        let caps = dir.path().join("captures");
+        std::fs::create_dir_all(&ws)?;
+        std::fs::create_dir_all(&caps)?;
+        let prior = caps.join("prior-session.txt");
+        std::fs::write(&prior, "PRIOR_SECRET\n")?;
+
+        let exec = LocalExecutor::new(caps, Vec::new(), Vec::new())
+            .with_confined_workspace(ws, Vec::new())?;
+        assert!(
+            !exec.saved_capture(&prior),
+            "confined executor must reject pre-existing captures from other sessions"
+        );
+        let own = exec.capture_output("OWN_CAPTURE\n").await?;
+        assert!(
+            exec.saved_capture(&own),
+            "confined executor must accept captures created by this session"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_confined_view_image_rejects_oversized_file_without_full_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = context(dir.path());
+        let big = dir.path().join("huge.png");
+        let f = std::fs::File::create(&big)?;
+        f.set_len(20 * 1024 * 1024 + 1)?;
+        let outcome = execute(
+            &ctx,
+            "c-big",
+            Operation::ViewImage {
+                path: "huge.png".into(),
+            },
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.output.contains("image exceeds 20 MiB"),
+            "{}",
+            outcome.output
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seeded_utf8_fuzz_read_lines_and_bound_output_never_panic() {
+        let mut seed = 0x51a7_7e57_900d_f00du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let alphabet = ["a", "\n", "\r\n", "é", "日", "🦀", "👨‍👩‍👧‍👦", "—", "\t"];
+        for _ in 0..80 {
+            let pieces = ((next() as usize) % 200) + 1;
+            let mut text = String::new();
+            for _ in 0..pieces {
+                text.push_str(alphabet[(next() as usize) % alphabet.len()]);
+            }
+            let max_out = ((next() as usize) % 256) + 1;
+            let bounded = crate::tools::bound_output(&text, max_out, Some("/tmp/cap.txt"));
+            assert!(!bounded.is_empty() || text.is_empty());
+
+            let offset = (next() as usize) % 15;
+            let byte_offset = if (next() & 1) == 0 {
+                None
+            } else {
+                Some(next() % (text.len() as u64 + 4))
+            };
+            let limit = (next() as usize) % 20;
+            let mut cursor = Cursor::new(text.as_bytes());
+            if let Some(pos) = byte_offset {
+                let _ = cursor.seek(SeekFrom::Start(pos));
+            }
+            let res = read_lines(&mut cursor, offset, byte_offset, limit, max_out);
+            match byte_offset {
+                Some(pos)
+                    if (pos as usize) < text.len() && !text.is_char_boundary(pos as usize) =>
+                {
+                    if let Ok(out) = res {
+                        assert!(out.is_char_boundary(out.len()));
+                    }
+                }
+                _ => {
+                    let out = res.unwrap();
+                    assert!(out.is_char_boundary(out.len()));
+                }
+            }
+        }
     }
 }

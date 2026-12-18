@@ -124,10 +124,11 @@ pub fn body(conn: &Connection, args: BodyArgs) -> Result<Value> {
         whole.len(),
         args.item_id
     );
-    let mut end = whole.len().min(args.offset + bytes(args.limit_bytes));
-    while !whole.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = whole.floor_char_boundary(
+        whole
+            .len()
+            .min(args.offset.saturating_add(bytes(args.limit_bytes))),
+    );
     Ok(json!({
         "threadId": args.thread_id,
         "itemId": args.item_id,

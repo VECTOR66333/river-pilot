@@ -1,6 +1,7 @@
 import { createContext } from 'react';
 import type { Destination } from './destinations';
 import { flushAllPlanDrafts } from './planDrafts';
+import { readJsonArray, readJsonObject } from './storageJson';
 import type { ActivityEvent } from './types';
 import {
   loadWorkspace,
@@ -82,11 +83,30 @@ export function createNavigation(
   storage: Pick<Storage, 'getItem' | 'setItem'>,
   capture: () => NavigationView = () => ({}),
 ) {
-  const saved = storage.getItem(NAVIGATION_KEY);
-  let state: NavigationState = saved
-    ? (JSON.parse(saved) as NavigationState)
-    : { back: [], current: { location: initial }, forward: [] };
-  if (saved) {
+  const parsed = readJsonObject(storage, NAVIGATION_KEY);
+  const validEntry = (value: unknown): value is NavigationEntry =>
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as Partial<NavigationEntry>).location === 'object' &&
+    (value as Partial<NavigationEntry>).location !== null;
+  const restored =
+    parsed &&
+    validEntry(parsed.current) &&
+    Array.isArray(parsed.back) &&
+    Array.isArray(parsed.forward)
+      ? ({
+          ...(typeof parsed.base === 'number' ? { base: parsed.base } : {}),
+          back: parsed.back.filter(validEntry),
+          current: parsed.current,
+          forward: parsed.forward.filter(validEntry),
+        } satisfies NavigationState)
+      : undefined;
+  let state: NavigationState = restored ?? {
+    back: [],
+    current: { location: initial },
+    forward: [],
+  };
+  if (restored) {
     for (const entry of [state.current, ...state.back, ...state.forward]) {
       // A session saved before destinations marked the work log, now History, this way.
       const { activity, ...location } = entry.location as Location & { activity?: boolean };
@@ -241,7 +261,7 @@ export function createNavigation(
      * Called when an embedded preview iframe reports a `hashchange` traversal
      * (`delta` `-1` for Back, `1` for Forward). Continues an active River Pilot
      * traversal, or initiates one when the user triggered native Back/Forward
-     * (WebKit swipe, mouse button, or `window.history.back()`).
+     * (a mouse button or `window.history.back()`).
      */
     onSubframeTraversal(delta: -1 | 1, key?: string) {
       if (!browser) return;
@@ -267,7 +287,7 @@ export function createNavigation(
     /**
      * Makes the window's browser history the source of truth: each entry is
      * one browser history entry, `go` traverses it, and any traversal (the
-     * title-bar buttons, keys, wry's mouse-button fallback, WebKit's swipe)
+     * title-bar buttons, keys, swipes, wry's mouse-button fallback)
      * moves this history to match. Entries the browser cannot traverse, as
      * after a fresh webview or once its back-forward list evicts the oldest,
      * are dropped.
@@ -356,16 +376,24 @@ export function clearLeakedGlobalViews(
   host: string,
   threads: readonly { id: string; delegate?: boolean }[],
 ) {
-  const cleared = JSON.parse(localStorage.getItem(GLOBAL_VIEWS_CLEARED_KEY) ?? '[]') as string[];
+  const cleared = readJsonArray(localStorage, GLOBAL_VIEWS_CLEARED_KEY).filter(
+    (entry): entry is string => typeof entry === 'string',
+  );
   if (cleared.includes(host)) return false;
   for (const thread of threads) {
+    if (thread.delegate) continue;
     const key = `river-pilot-workspace-${thread.id}`;
-    const saved = localStorage.getItem(key);
-    if (thread.delegate || !saved) continue;
-    const workspace = JSON.parse(saved) as WorkspaceState;
-    const tabs = workspace.tabs.filter((tab) => tab.kind !== 'needs' && tab.kind !== 'daily');
+    const workspace = readJsonObject(localStorage, key) as Partial<WorkspaceState> | undefined;
+    if (!workspace || !Array.isArray(workspace.tabs)) continue;
+    const tabs = workspace.tabs.filter(
+      (tab): tab is WorkspaceTab =>
+        Boolean(tab) && typeof tab === 'object' && tab.kind !== 'needs' && tab.kind !== 'daily',
+    );
     if (tabs.length === workspace.tabs.length) continue;
-    const active = tabs.some((tab) => tab.id === workspace.active) ? workspace.active : '';
+    const active =
+      typeof workspace.active === 'string' && tabs.some((tab) => tab.id === workspace.active)
+        ? workspace.active
+        : '';
     localStorage.setItem(key, JSON.stringify({ ...workspace, tabs, active }));
   }
   localStorage.setItem(GLOBAL_VIEWS_CLEARED_KEY, JSON.stringify([...cleared, host]));

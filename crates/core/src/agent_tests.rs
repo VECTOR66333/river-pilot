@@ -2093,3 +2093,94 @@ async fn an_idle_status_settles_and_tells_watchers_in_one_commit() -> Result<()>
     assert_eq!(kinds, ["result", "watch"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_user_message_is_read_once_a_request_carrying_it_is_delivered() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = crate::stop_all_tests::core(root.path())?;
+    let id = {
+        let mut store = core.state.store.lock();
+        let id = crate::stop_all_tests::create(&mut store, "Read receipts")?;
+        crate::stop_all_tests::running(&mut store, &id)?;
+        id
+    };
+    let user = |text: &str| -> Result<String> {
+        let mut store = core.state.store.lock();
+        let (message, _) = store.enqueue_request(
+            &id,
+            text.into(),
+            Vec::new(),
+            Vec::new(),
+            crate::delegation::Caller::User,
+            None,
+        )?;
+        store.claim_queued(&id, Some(&message.id))?;
+        store.event(&json!({"kind":"modelItem","threadId":id,"item":{"type":"message","id":message.id,"role":"user","content":[{"type":"input_text","text":text}]}}))?;
+        Ok(message.id)
+    };
+    let (first, second, unmarked) = (user("first")?, user("second")?, user("unmarked")?);
+    let receipt = |message: &str| -> Result<(Value, Value)> {
+        let item = core.state.store.lock().item(&id, message)?.expect("stored");
+        Ok((item["awaitsRead"].clone(), item["readAt"].clone()))
+    };
+    assert_eq!(
+        receipt(&first)?,
+        (Value::Null, Value::Null),
+        "an untaken message"
+    );
+
+    let (send, events) = tokio::sync::mpsc::channel(8);
+    let session = tokio::spawn(crate::agent::forward(
+        core.clone(),
+        id.clone(),
+        1,
+        core.state.agent.kill_epoch(&id),
+        1_000,
+        900,
+        events,
+    ));
+    send.send(Event::Accepted(first.clone())).await?;
+    send.send(Event::Accepted(second.clone())).await?;
+    send.send(Event::Delivered {
+        input_id: Some(second.clone()),
+    })
+    .await?;
+    send.send(Event::Delivered {
+        input_id: Some(unmarked.clone()),
+    })
+    .await?;
+    drop(send);
+    tokio::time::timeout(Duration::from_secs(10), session).await??;
+    for message in [&first, &second] {
+        let (awaits, read_at) = receipt(message)?;
+        assert_eq!(awaits, json!(true), "{message}");
+        assert!(
+            read_at.is_string(),
+            "the request carried {message}: {read_at}"
+        );
+    }
+    assert!(
+        receipt(&unmarked)?.1.is_string(),
+        "the message a delivered request names is read, whatever took it"
+    );
+
+    let mut rewritten = core.state.store.lock().item(&id, &second)?.expect("stored");
+    let object = rewritten.as_object_mut().unwrap();
+    object.remove("readAt");
+    object.remove("awaitsRead");
+    core.state
+        .store
+        .lock()
+        .event(&json!({"kind":"item","threadId":id,"item":rewritten}))?;
+    let (awaits, read_at) = receipt(&second)?;
+    assert_eq!(
+        awaits,
+        json!(true),
+        "a rewrite keeps that the message awaits its read mark"
+    );
+    assert!(
+        read_at.is_string(),
+        "a rewrite keeps when the message was read"
+    );
+    Ok(())
+}

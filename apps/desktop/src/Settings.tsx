@@ -806,6 +806,31 @@ export function Settings({
                           </p>
                         </>
                       )}
+                      {config.sidebarTabs && (
+                        <>
+                          <label
+                            className="check"
+                            data-search="sidebarTabs.needsYou sidebar tab filter waiting"
+                          >
+                            <input
+                              type="checkbox"
+                              aria-describedby="sidebar-needs-you-help"
+                              checked={Boolean(
+                                edits.get('sidebarTabs.needsYou')?.value ??
+                                config.sidebarTabs.needsYou,
+                              )}
+                              onChange={(event) => {
+                                void set(['sidebarTabs', 'needsYou'], event.target.checked);
+                              }}
+                            />
+                            <span>Show the Needs you tab in the sidebar</span>
+                          </label>
+                          <p className="muted" id="sidebar-needs-you-help">
+                            An All / Needs you switch above the thread list. Needs you lists only
+                            threads that wait on you or failed.
+                          </p>
+                        </>
+                      )}
                       {config.titleBar && (
                         <>
                           {check(

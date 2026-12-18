@@ -38,6 +38,7 @@
 
 use std::{
     collections::HashMap,
+    hash::Hash,
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
     time::Duration,
@@ -174,6 +175,15 @@ impl Source {
     }
 }
 
+fn dec_map<K: Eq + Hash>(map: &mut HashMap<K, usize>, key: &K) {
+    if let Some(count) = map.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(key);
+        }
+    }
+}
+
 /// Failures, and connections not yet welcomed, by direct source.
 #[derive(Default)]
 pub(crate) struct Sources {
@@ -184,12 +194,15 @@ pub(crate) struct Sources {
 impl Sources {
     /// Whether `source` may start another connection now; counts it if so.
     fn admit(&mut self, source: Source) -> bool {
-        match self.strikes.get(&source) {
-            Some((count, at)) if *count >= STRIKES && at.elapsed() < COOL_OFF => return false,
-            Some((_, at)) if at.elapsed() >= COOL_OFF => {
+        let now = Instant::now();
+        if let Some((count, at)) = self.strikes.get(&source) {
+            if now.saturating_duration_since(*at) < COOL_OFF {
+                if *count >= STRIKES {
+                    return false;
+                }
+            } else {
                 self.strikes.remove(&source);
             }
-            _ => {}
         }
         let waiting = self.waiting.entry(source).or_default();
         if *waiting >= SOURCE_HANDSHAKES {
@@ -202,20 +215,15 @@ impl Sources {
     /// Whether `source` could start another connection now, counting
     /// nothing.
     fn has_room(&self, source: Source) -> bool {
-        let cooling = self
-            .strikes
-            .get(&source)
-            .is_some_and(|(count, at)| *count >= STRIKES && at.elapsed() < COOL_OFF);
+        let now = Instant::now();
+        let cooling = self.strikes.get(&source).is_some_and(|(count, at)| {
+            *count >= STRIKES && now.saturating_duration_since(*at) < COOL_OFF
+        });
         !cooling && self.waiting.get(&source).copied().unwrap_or(0) < SOURCE_HANDSHAKES
     }
 
     fn done(&mut self, source: Source) {
-        if let Some(count) = self.waiting.get_mut(&source) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.waiting.remove(&source);
-            }
-        }
+        dec_map(&mut self.waiting, &source);
     }
 
     fn strike(&mut self, source: Source) {
@@ -229,9 +237,17 @@ impl Sources {
                 self.strikes.remove(&oldest);
             }
         }
-        let entry = self.strikes.entry(source).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        entry.1 = Instant::now();
+        let now = Instant::now();
+        match self.strikes.get_mut(&source) {
+            Some((count, at)) if now.saturating_duration_since(*at) < COOL_OFF => {
+                *count = count.saturating_add(1);
+                *at = now;
+            }
+            Some(entry) => *entry = (1, now),
+            None => {
+                self.strikes.insert(source, (1, now));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -349,13 +365,7 @@ impl PairedHandshake {
 
 impl Drop for PairedHandshake {
     fn drop(&mut self) {
-        let mut places = self.places.lock();
-        if let Some(held) = places.by_id.get_mut(&self.id) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                places.by_id.remove(&self.id);
-            }
-        }
+        dec_map(&mut self.places.lock().by_id, &self.id);
     }
 }
 
@@ -411,12 +421,7 @@ impl Drop for TeamHandshake {
     fn drop(&mut self) {
         let mut places = self.places.lock();
         places.total = places.total.saturating_sub(1);
-        if let Some(held) = places.by_id.get_mut(&self.id) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                places.by_id.remove(&self.id);
-            }
-        }
+        dec_map(&mut places.by_id, &self.id);
     }
 }
 
@@ -448,12 +453,7 @@ pub(crate) struct Pools {
 impl Pools {
     fn release_team_active(&mut self, id: &EndpointId) {
         self.team_active = self.team_active.saturating_sub(1);
-        if let Some(count) = self.team_active_by_id.get_mut(id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.team_active_by_id.remove(id);
-            }
-        }
+        dec_map(&mut self.team_active_by_id, id);
     }
 
     #[cfg(test)]
@@ -570,22 +570,10 @@ impl Drop for PoolPlace {
     fn drop(&mut self) {
         let mut pools = self.pools.lock();
         match self.pool {
-            Pool::Paired => {
-                if let Some(count) = pools.paired.get_mut(&self.id) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        pools.paired.remove(&self.id);
-                    }
-                }
-            }
+            Pool::Paired => dec_map(&mut pools.paired, &self.id),
             Pool::Team => {
                 pools.team_unwelcomed = pools.team_unwelcomed.saturating_sub(1);
-                if let Some(count) = pools.team_unwelcomed_by_id.get_mut(&self.id) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        pools.team_unwelcomed_by_id.remove(&self.id);
-                    }
-                }
+                dec_map(&mut pools.team_unwelcomed_by_id, &self.id);
                 if self.owns_team_active {
                     pools.release_team_active(&self.id);
                 }

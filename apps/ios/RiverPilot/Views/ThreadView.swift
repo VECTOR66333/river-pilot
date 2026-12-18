@@ -24,8 +24,37 @@ struct ThreadView: View {
     @State private var selectedWork: WorkSelection?
     @State private var showingModelSheet = false
     @FocusState private var composerFocused: Bool
-    @State private var answering = false
-    @State private var answerFailed = false
+
+    private func questionDraft(for requestID: String) -> ComposerDraft {
+        store.composers[key]?.questionDraft(for: requestID) ?? ComposerDraft()
+    }
+
+    private func isRequestPending(_ requestID: String) -> Bool {
+        guard let snapshot = host?.snapshot else { return false }
+        return DockedRequests.pending(threadID: key.thread, snapshot: snapshot, shown: store.transcript(key).shown)
+            .contains { $0.id == requestID }
+    }
+
+    private var activeComposerAnswerID: String? {
+        guard let snapshot = host?.snapshot else { return nil }
+        let pending = DockedRequests.pending(threadID: key.thread, snapshot: snapshot, shown: store.transcript(key).shown)
+        let target = DockedRequests.resolve(
+            pending: pending,
+            selectedID: store.composers[key]?.selectedDockedRequestID,
+            isCollapsed: store.composers[key]?.isDockedCollapsed ?? false
+        )?.composerTarget
+        return target?.singleQuestion == nil ? nil : target?.id
+    }
+
+    private func questionDraftBinding(for requestID: String) -> Binding<ComposerDraft> {
+        Binding(
+            get: { questionDraft(for: requestID) },
+            set: {
+                guard thread != nil, isRequestPending(requestID) else { return }
+                store.editComposer(key).setQuestionDraft($0, for: requestID)
+            }
+        )
+    }
 
     private var store: ThreadStore { model.store }
     private var host: HostState? { store.host(key.host) }
@@ -239,9 +268,15 @@ struct ThreadView: View {
             if case .item(let item) = entry { return item.kind != .user || !queuedIds.contains(item.id) }
             return true
         })
-        let docked = Self.dockedRequest(threadID: key.thread, snapshot: snapshot, shown: entries)
+        let pendingRequests = DockedRequests.pending(threadID: key.thread, snapshot: snapshot, shown: entries)
+        let pendingRequestIDs = Set(pendingRequests.map(\.id))
+        let dockedSelection = DockedRequests.resolve(
+            pending: pendingRequests,
+            selectedID: store.composers[key]?.selectedDockedRequestID,
+            isCollapsed: store.composers[key]?.isDockedCollapsed ?? false
+        )
         let byId = Self.workItems(entries, in: transcript.items)
-        let working = thread.isRunning && docked == nil && !entries.contains { entry in
+        let working = thread.isRunning && dockedSelection == nil && !entries.contains { entry in
             if case .work(_, _, let running) = entry { return running }
             if case .item(let item) = entry { return item.isPendingRequest }
             return false
@@ -284,7 +319,7 @@ struct ThreadView: View {
                     ForEach(entries) { entry in
                         Group {
                         switch entry {
-                        case .item(let item) where item.id == docked?.id:
+                        case .item(let item) where pendingRequestIDs.contains(item.id):
                             Color.clear.frame(height: 0).id(item.id)
                         case .item(let item):
                             MessageView(item: item, hostId: key.host, store: store, fromTitle: item.from.flatMap { titles[$0] }, onOpenThread: { model.open(host: key.host, thread: $0) })
@@ -424,51 +459,47 @@ struct ThreadView: View {
             // The docked request and the message box float over the transcript, with no ground of their own.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
-                    if let docked {
-                        Group {
-                            if docked.kind == .question {
-                                // The card scrolls a long question itself and keeps Skip and Answer in view.
-                                QuestionCard(
-                                    item: docked, hostId: key.host, store: store, placement: .docked,
-                                    written: draftBinding.text(for: draft.generation),
-                                    onClearWritten: { clearDraftIfUnchanged(matchingTrimmed: $0) })
-                            } else {
-                                ScrollView { ApprovalCard(item: docked, hostId: key.host, store: store, placement: .docked) }
-                                    .scrollBounceBehavior(.basedOnSize)
-                                    .frame(maxHeight: 340)
-                                    .fixedSize(horizontal: false, vertical: true)
+                    if let dockedSelection {
+                        let currentID = dockedSelection.current.id
+                        let qDraft = questionDraft(for: currentID)
+                        let qSession = qDraft.generation
+                        DockedRequestPanel(
+                            selection: dockedSelection,
+                            hostId: key.host,
+                            store: store,
+                            written: questionDraftBinding(for: currentID).text(for: qSession),
+                            composerFocused: composerFocused,
+                            actionsDisabled: !transcript.loaded && !host.online,
+                            onClearWritten: { clearQuestionDraftIfUnchanged(for: currentID, session: qSession, matchingTrimmed: $0) },
+                            onCollapse: {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    store.editComposer(key).isDockedCollapsed = true
+                                }
+                            },
+                            onExpand: {
+                                composerFocused = false
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    store.editComposer(key).isDockedCollapsed = false
+                                }
+                            },
+                            onStep: { delta in
+                                let nextID = DockedRequests.steppedID(from: dockedSelection, delta: delta)
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    store.editComposer(key).selectedDockedRequestID = nextID
+                                }
                             }
-                        }
-                        .disabled(!transcript.loaded && !host.online)
-                        .id(docked.id)
-                        if answerFailed {
-                            Text("Your answer was not sent. Check the connection and try again.")
-                                .font(.footnote).foregroundStyle(Theme.Palette.error)
-                        }
+                        )
+                        .id(currentID)
                     }
-                    composer(host: host, thread: thread, docked: docked)
+                    composer(host: host, thread: thread, docked: dockedSelection?.composerTarget)
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 6)
                 .padding(.bottom, 6)
-                .onChange(of: docked?.id) { _, _ in
-                    answerFailed = false
-                }
+                .animation(.snappy(duration: 0.22), value: dockedSelection?.isCollapsed)
+                .animation(.snappy(duration: 0.22), value: composerFocused)
             }
         }
-    }
-
-    /// The oldest question or approval that waits in this thread: docked
-    /// above the message box, so it is never lost in the scroll. The
-    /// snapshot lists every request that waits; the shown entries add one
-    /// the snapshot does not carry yet.
-    private static func dockedRequest(threadID: String, snapshot: Snapshot, shown: ArraySlice<TranscriptEntry>) -> Item? {
-        let waiting = snapshot.items.filter { $0.threadId == threadID && $0.isPendingRequest }
-        let loaded = shown.compactMap { entry -> Item? in
-            if case .item(let item) = entry, item.isPendingRequest, !waiting.contains(where: { $0.id == item.id }) { return item }
-            return nil
-        }
-        return (waiting + loaded).min { ($0.at ?? "") < ($1.at ?? "") }
     }
 
     /// The items of the shown work entries, by ID, for their summaries.
@@ -620,8 +651,9 @@ struct ThreadView: View {
         )
     }
 
-    private func clearDraftIfUnchanged(matchingTrimmed text: String) {
-        if draft.clearIfUnchanged(matchingTrimmed: text) {
+    private func clearQuestionDraftIfUnchanged(for requestID: String, session: Int, matchingTrimmed text: String) {
+        guard store.composers[key]?.clearQuestionDraftIfUnchanged(for: requestID, session: session, matchingTrimmed: text) == true else { return }
+        if activeComposerAnswerID == requestID {
             composerFocused = false
         }
     }
@@ -636,18 +668,27 @@ struct ThreadView: View {
     /// Send joins a running turn or answers the single docked question.
     @ViewBuilder
     private func composer(host: HostState, thread: RiverPilotThread, docked: Item?) -> some View {
-        let text = draft.trimmedText
         let question = docked?.singleQuestion
+        // Only a single question redirects the message box. An approval can arrive mid-sentence.
+        let answerID = question == nil ? nil : docked?.id
+        let activeDraft = answerID.map { questionDraft(for: $0) } ?? draft
+        let activeBinding = answerID.map { questionDraftBinding(for: $0) } ?? draftBinding
+        let text = activeDraft.trimmedText
+        let answering = answerID.map { store.composers[key]?.submission(for: $0).isSending == true } ?? false
         let canAttach = question == nil && host.snapshot?.capabilities?.attachments == true
         let hasContent = question == nil ? draft.hasSendableContent : !text.isEmpty
         let sendable = hasContent && !answering && !uploading && (host.online || store.queuesSends(key))
-        let session = draft.generation
-        // Only a single question redirects the message box. An approval can arrive mid-sentence.
-        let answerID = question == nil ? nil : docked?.id
-        let destination = Dictation.Destination(text: draftBinding.text(for: session)) {
+        let session = activeDraft.generation
+        let fieldIdentity = "\(answerID ?? "message")-\(session)"
+        let destination = Dictation.Destination(text: activeBinding.text(for: session)) {
             [store, key, questionID = question?.id] in
             guard let snapshot = store.host(key.host)?.snapshot else { return false }
-            let live = Self.dockedRequest(threadID: key.thread, snapshot: snapshot, shown: store.transcript(key).shown)
+            let pending = DockedRequests.pending(threadID: key.thread, snapshot: snapshot, shown: store.transcript(key).shown)
+            let live = DockedRequests.resolve(
+                pending: pending,
+                selectedID: store.composers[key]?.selectedDockedRequestID,
+                isCollapsed: store.composers[key]?.isDockedCollapsed ?? false
+            )?.composerTarget
             guard let current = live?.singleQuestion else { return answerID == nil }
             return live?.id == answerID && current.id == questionID
         }
@@ -672,14 +713,14 @@ struct ThreadView: View {
             DictationBar(destination: destination, generation: session, requestID: answerID, expanded: isExpanded) {
                 TextField(
                     question == nil ? "Message…" : "Or answer in your own words…",
-                    text: draftBinding.text(for: session),
+                    text: activeBinding.text(for: session),
                     axis: .vertical
                 )
                 .lineLimit(1...5)
                 .frame(maxWidth: .infinity, minHeight: isExpanded ? 24 : 40, alignment: .leading)
                 .focused($composerFocused)
                 .accessibilityIdentifier("composer")
-                .id(session)
+                .id(fieldIdentity)
                 .layoutValue(key: ComposerSlotKey.self, value: .input)
 
                 if canAttach {
@@ -697,6 +738,7 @@ struct ThreadView: View {
                 sendButton(
                     docked: docked,
                     question: question,
+                    session: session,
                     hasContent: hasContent,
                     sendable: sendable,
                     running: thread.isRunning,
@@ -773,6 +815,7 @@ struct ThreadView: View {
     private func sendButton(
         docked: Item?,
         question: Question?,
+        session: Int,
         hasContent: Bool,
         sendable: Bool,
         running: Bool,
@@ -781,9 +824,9 @@ struct ThreadView: View {
         let size: CGFloat = expanded ? 34 : 40
         return Button {
             if let docked, let question {
-                let current = draft.trimmedText
+                let current = questionDraft(for: docked.id).trimmedText
                 guard !current.isEmpty else { return }
-                answer(docked, question: question, text: current)
+                answer(docked, question: question, session: session, text: current)
                 return
             }
             sendMessage()
@@ -892,30 +935,20 @@ struct ThreadView: View {
         }
     }
 
-    /// Answers the docked question with what the box holds, and the option chosen, if any.
-    private func answer(_ item: Item, question: Question, text: String) {
-        guard !answering else { return }
+    /// Answers the docked question with what its draft holds, and the option chosen, if any.
+    private func answer(_ item: Item, question: Question, session: Int, text: String) {
+        guard let token = store.editComposer(key).beginSubmission(for: item.id, submittedText: text) else { return }
         let answer = (store.composers[key]?.answers[item.id]?[question.id] ?? Answer()).written(text)
-        answering = true
-        answerFailed = false
         Task {
             do {
                 try await store.answer(host: key.host, threadId: item.threadId, id: item.id, answers: [question.id: answer])
-                // Only what was sent is cleared; words typed since stay.
-                clearDraftIfUnchanged(matchingTrimmed: text)
+                // Only what was sent for this request and session is cleared; newer text stays.
+                clearQuestionDraftIfUnchanged(for: item.id, session: session, matchingTrimmed: text)
             } catch {
                 store.error = "Answering a question failed: \(error.localizedDescription)"
-                answerFailed = true
+                store.editComposer(key).failQuestionSubmission(for: item.id, token: token)
             }
-            answering = false
         }
-    }
-}
-
-private extension Item {
-    var singleQuestion: Question? {
-        guard kind == .question, let questions = request?.questions, questions.count == 1 else { return nil }
-        return questions.first
     }
 }
 

@@ -505,12 +505,17 @@ impl LogHistogram {
         if self.count == 0 {
             return None;
         }
-        let p = p.clamp(0.0, 1.0);
+        let (lo, hi) = if self.min <= self.max {
+            (f64::from(self.min), f64::from(self.max))
+        } else {
+            (f64::from(self.max), f64::from(self.min))
+        };
+        let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
         if p <= 0.0 {
-            return Some(f64::from(self.min));
+            return Some(lo);
         }
         if p >= 1.0 {
-            return Some(f64::from(self.max));
+            return Some(hi);
         }
         let target = (p * self.count as f64).ceil().max(1.0) as u64;
         let mut seen = 0u64;
@@ -518,10 +523,10 @@ impl LogHistogram {
             seen = seen.saturating_add(u64::from(count));
             if seen >= target {
                 let value = Self::bin_midpoint(bin, gamma);
-                return Some(value.clamp(f64::from(self.min), f64::from(self.max)));
+                return Some(value.clamp(lo, hi));
             }
         }
-        Some(f64::from(self.max))
+        Some(hi)
     }
 
     pub fn mean(&self) -> Option<f64> {

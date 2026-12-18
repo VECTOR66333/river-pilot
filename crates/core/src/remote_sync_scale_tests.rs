@@ -95,6 +95,8 @@ fn make_item(thread_id: &str, id: &str, text: &str, state: ItemState) -> Runtime
             scheduled: false,
             to: None,
             peer: None,
+            awaits_read: false,
+            read_at: None,
         }),
     }
 }

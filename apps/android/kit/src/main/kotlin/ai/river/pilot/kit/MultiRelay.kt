@@ -13,9 +13,8 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -68,6 +67,7 @@ class MultiRelay(
         ) -> Unit =
         { _, _, _, _, _ ->
         },
+    private val slotDispatcherFactory: () -> CoroutineDispatcher = { dispatcher },
 ) : RelayTransport {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val channel = Channel<RelayUpdate>(capacity = UPDATE_CAPACITY)
@@ -101,6 +101,7 @@ class MultiRelay(
         val id: String,
         var pairing: DirectPairing,
         val link: DirectLink,
+        val dispatcher: CoroutineDispatcher,
         var client: RelayClient,
     ) {
         var state: ConnectionState = ConnectionState.Connecting
@@ -109,9 +110,23 @@ class MultiRelay(
         var suspended: Boolean = false
         var retrying: Boolean = false
         var paused: Boolean = false
+        /**
+         * True once this slot is being replaced by a newer pairing; never restarted by
+         * resume/reconnect.
+         */
+        var retiring: Boolean = false
+        /** True only while this slot's socket has been sealed and is draining accepted frames. */
+        var draining: Boolean = false
         var hosts: List<HostInfo> = emptyList()
         var reportedHosts: Boolean = false
         var collector: Job? = null
+        var queuedEvents: Int = 0
+        var capacityAvailable: CompletableDeferred<Unit>? = null
+
+        fun releaseWaiters() {
+            capacityAvailable?.complete(Unit)
+            capacityAvailable = null
+        }
     }
 
     private class PairingSlot(
@@ -119,6 +134,7 @@ class MultiRelay(
         val attemptId: Long,
         val endpointId: String?,
         val link: DirectLink,
+        val dispatcher: CoroutineDispatcher,
         val client: RelayClient,
     ) {
         @Volatile var paired: DirectPairing? = null
@@ -128,12 +144,46 @@ class MultiRelay(
         var collector: Job? = null
     }
 
+    private class ControlSegment(val baselineHostIds: Set<String>) {
+        val invalidated = HashSet<String>()
+        val states = ArrayList<RelayUpdate.State>(2)
+        var hosts: List<HostInfo>? = null
+
+        fun toUpdates(): List<RelayUpdate> {
+            val out = ArrayList<RelayUpdate>(4)
+            for (state in states) out.add(state)
+            val merged = hosts
+            if (merged != null) {
+                val needBoundary = invalidated.isNotEmpty() && merged.any { it.id in invalidated }
+                if (needBoundary) {
+                    out.add(RelayUpdate.Hosts(merged.filterNot { it.id in invalidated }))
+                }
+                out.add(RelayUpdate.Hosts(merged))
+            }
+            return out
+        }
+    }
+
+    private class QueuedUpdate(
+        val update: RelayUpdate? = null,
+        val owner: Slot? = null,
+        val control: ControlSegment? = null,
+        val barrier: CompletableDeferred<Unit>? = null,
+    )
+
     private val slots = LinkedHashMap<String, Slot>()
     private var pairingSlot: PairingSlot? = null
     private var hostRoute = LinkedHashMap<String, Slot>()
     private var hostRouteOpen = LinkedHashMap<String, RelayUpdate.State?>()
     private var advertisedHosts: List<HostInfo> = emptyList()
-    private val hostPublishMutex = Mutex()
+    private val pendingUpdates = ArrayDeque<QueuedUpdate>()
+    /**
+     * Currently editable trailing [ControlSegment]; sealed as soon as an Event/barrier follows or
+     * the forwarder pops it.
+     */
+    private var editableControl: ControlSegment? = null
+    private val outSignal = Channel<Unit>(Channel.CONFLATED)
+    private var forwarder: Job? = null
     private var aggregateState: ConnectionState = ConnectionState.Connecting
     @Volatile private var aggregateOpenUpdate: RelayUpdate.State? = null
     override val openUpdate: RelayUpdate.State?
@@ -142,6 +192,8 @@ class MultiRelay(
     private var started = false
     private var stopped = false
     private var pauseDrain: Job? = null
+    private var lifecycleGeneration = 0L
+    private var pairingGeneration = 0L
 
     init {
         for (pairing in initialPairings.distinctBy { it.hostId }) {
@@ -204,8 +256,145 @@ class MultiRelay(
                     onSlotEvent(token, hostId, event, at, snap)
                 },
             )
-        val client = RelayClient(url, link, dispatcher, timing)
-        return Slot(token, hostId, pairing, link, client)
+        val slotDispatcher = slotDispatcherFactory()
+        val client = RelayClient(url, link, slotDispatcher, timing)
+        return Slot(token, hostId, pairing, link, slotDispatcher, client)
+    }
+
+    internal suspend fun pendingControlSegmentCount(): Int =
+        withContext(dispatcher) { pendingUpdates.count { it.control != null } }
+
+    /**
+     * Appends an event to the ordered outbound queue, sealing any preceding trailing
+     * [ControlSegment] so control frames can never be reordered across events.
+     */
+    private fun enqueueEvent(update: RelayUpdate.Event, owner: Slot) {
+        if (stopped) return
+        editableControl = null
+        owner.queuedEvents++
+        pendingUpdates.addLast(QueuedUpdate(update = update, owner = owner))
+        ensureForwarder()
+        outSignal.trySend(Unit)
+    }
+
+    private fun ensureEditableControl(baselineHosts: List<HostInfo>): ControlSegment {
+        editableControl?.let {
+            return it
+        }
+        val segment = ControlSegment(baselineHosts.mapTo(HashSet()) { it.id })
+        editableControl = segment
+        pendingUpdates.addLast(QueuedUpdate(control = segment))
+        return segment
+    }
+
+    /**
+     * Records a host-list transition into the O(1)-bounded trailing [ControlSegment]. Only hosts
+     * present in [ControlSegment.baselineHostIds] are recorded in [ControlSegment.invalidated], so
+     * transient hosts added and removed within one unobserved segment cannot grow memory while any
+     * disconnect/reconnect or reroute of an observed host preserves its removal+re-add boundary.
+     */
+    private fun enqueueHostsTransition(
+        previousAdvertised: List<HostInfo>,
+        merged: List<HostInfo>,
+        rerouted: Set<String>,
+    ) {
+        if (stopped) return
+        val segment = ensureEditableControl(previousAdvertised)
+        val mergedIds = merged.mapTo(HashSet()) { it.id }
+        for (old in previousAdvertised) {
+            if (old.id !in mergedIds && old.id in segment.baselineHostIds) {
+                segment.invalidated.add(old.id)
+            }
+        }
+        for (id in rerouted) {
+            if (id in segment.baselineHostIds) segment.invalidated.add(id)
+        }
+        segment.hosts = merged
+        ensureForwarder()
+        outSignal.trySend(Unit)
+    }
+
+    /**
+     * Records an aggregate state transition into the O(1)-bounded trailing [ControlSegment]
+     * (keeping at most 2 states: a non-Open boundary when needed + the latest state).
+     */
+    private fun enqueueStateTransition(update: RelayUpdate.State) {
+        if (stopped) return
+        val segment = ensureEditableControl(advertisedHosts)
+        val states = segment.states
+        if (states.isEmpty()) {
+            states.add(update)
+        } else if (states.last().state == update.state) {
+            // Duplicate state: no-op.
+        } else if (
+            states.last().state != ConnectionState.Open && update.state != ConnectionState.Open
+        ) {
+            // Replace non-Open with newer non-Open (keeps the disconnect boundary).
+            states[states.lastIndex] = update
+        } else if (states.size == 1) {
+            states.add(update)
+        } else {
+            // Already have 2 alternating states (e.g. [Open, Offline] or [Connecting, Open]).
+            if (update.state == ConnectionState.Open) {
+                states.clear()
+                states.add(RelayUpdate.State(ConnectionState.Connecting))
+                states.add(update)
+            } else {
+                states.clear()
+                states.add(update)
+            }
+        }
+        ensureForwarder()
+        outSignal.trySend(Unit)
+    }
+
+    /** Waits until every update currently in [pendingUpdates] has been delivered into [channel]. */
+    private suspend fun awaitForwarderDrain() {
+        if (stopped) return
+        editableControl = null
+        val barrier = CompletableDeferred<Unit>()
+        pendingUpdates.addLast(QueuedUpdate(barrier = barrier))
+        ensureForwarder()
+        outSignal.trySend(Unit)
+        withTimeoutOrNull(PAUSE_DRAIN_BARRIER_MS) { barrier.await() }
+    }
+
+    private fun ensureForwarder() {
+        if (forwarder != null || stopped) return
+        forwarder =
+            scope.launch {
+                while (true) {
+                    val next = pendingUpdates.removeFirstOrNull()
+                    if (next == null) {
+                        outSignal.receiveCatching().getOrNull() ?: break
+                        continue
+                    }
+                    val barrier = next.barrier
+                    if (barrier != null) {
+                        barrier.complete(Unit)
+                        continue
+                    }
+                    val control = next.control
+                    if (control != null) {
+                        // Seal before sending so any new control transition arriving mid-send
+                        // starts
+                        // a fresh segment rather than mutating or deleting frames already popped.
+                        if (editableControl === control) editableControl = null
+                        val frames = control.toUpdates()
+                        for (frame in frames) channel.send(frame)
+                        continue
+                    }
+                    val update = next.update ?: continue
+                    try {
+                        channel.send(update)
+                    } finally {
+                        next.owner?.let { slot ->
+                            slot.queuedEvents = (slot.queuedEvents - 1).coerceAtLeast(0)
+                            if (slot.queuedEvents < MAX_SLOT_QUEUED_EVENTS) slot.releaseWaiters()
+                        }
+                    }
+                }
+            }
     }
 
     private fun attachCollector(slot: Slot) {
@@ -259,10 +448,14 @@ class MultiRelay(
                 publishSlotMaps()
             }
             is RelayUpdate.Event -> {
-                hostPublishMutex.withLock {
-                    if (hostRoute[update.host] === slot) {
-                        channel.send(update)
-                    }
+                while (!stopped && !slot.draining && slot.queuedEvents >= MAX_SLOT_QUEUED_EVENTS) {
+                    val waiter =
+                        slot.capacityAvailable
+                            ?: CompletableDeferred<Unit>().also { slot.capacityAvailable = it }
+                    waiter.await()
+                }
+                if (!stopped && hostRoute[update.host] === slot) {
+                    enqueueEvent(update, owner = slot)
                 }
             }
         }
@@ -306,56 +499,52 @@ class MultiRelay(
             }
     }
 
-    private suspend fun recomputeAndPublishHosts() =
-        hostPublishMutex.withLock {
-            val nextRoute = LinkedHashMap<String, Slot>()
-            val nextOpen = LinkedHashMap<String, RelayUpdate.State?>()
-            val byId = LinkedHashMap<String, HostInfo>()
-            // Direct pairings take priority over linked/proxied copies of the same host.
-            for (slot in slots.values) {
-                if (slot.state != ConnectionState.Open) continue
-                for (info in slot.hosts) {
-                    if (info.id == slot.id) {
-                        nextRoute[info.id] = slot
-                        nextOpen[info.id] = slot.openUpdate
-                        byId[info.id] = info
-                    }
+    private fun recomputeAndPublishHosts() {
+        val nextRoute = LinkedHashMap<String, Slot>()
+        val nextOpen = LinkedHashMap<String, RelayUpdate.State?>()
+        val byId = LinkedHashMap<String, HostInfo>()
+        // Direct pairings take priority over linked/proxied copies of the same host.
+        for (slot in slots.values) {
+            if (slot.state != ConnectionState.Open) continue
+            for (info in slot.hosts) {
+                if (info.id == slot.id) {
+                    nextRoute[info.id] = slot
+                    nextOpen[info.id] = slot.openUpdate
+                    byId[info.id] = info
                 }
-            }
-            for (slot in slots.values) {
-                if (slot.state != ConnectionState.Open) continue
-                for (info in slot.hosts) {
-                    if (info.id !in nextRoute) {
-                        nextRoute[info.id] = slot
-                        nextOpen[info.id] = slot.openUpdate
-                        byId[info.id] = info
-                    }
-                }
-            }
-            // Detect hosts that remained advertised across a direct/proxy or session switch so
-            // ThreadStore drops their old Sync and fetches a fresh snapshot on the replacement
-            // route. Serialized under hostPublishMutex so a full output buffer cannot interleave
-            // a concurrent host-list update between the removal boundary and the re-add list.
-            val rerouted =
-                nextRoute.keys.filterTo(HashSet()) { id ->
-                    val previousSlot = hostRoute[id]
-                    previousSlot != null &&
-                        (previousSlot !== nextRoute[id] || hostRouteOpen[id] !== nextOpen[id])
-                }
-            hostRoute = nextRoute
-            hostRouteOpen = nextOpen
-            val merged = byId.values.toList()
-            if (rerouted.isNotEmpty()) {
-                channel.send(RelayUpdate.Hosts(merged.filterNot { it.id in rerouted }))
-                advertisedHosts = merged
-                channel.send(RelayUpdate.Hosts(merged))
-            } else if (merged != advertisedHosts) {
-                advertisedHosts = merged
-                channel.send(RelayUpdate.Hosts(merged))
             }
         }
+        for (slot in slots.values) {
+            if (slot.state != ConnectionState.Open) continue
+            for (info in slot.hosts) {
+                if (info.id !in nextRoute) {
+                    nextRoute[info.id] = slot
+                    nextOpen[info.id] = slot.openUpdate
+                    byId[info.id] = info
+                }
+            }
+        }
+        // Detect hosts that remained advertised across a direct/proxy or session switch so
+        // ThreadStore drops their old Sync and fetches a fresh snapshot on the replacement
+        // route. Enqueueing synchronously onto pendingUpdates guarantees the removal boundary
+        // and re-add list stay strictly adjacent without blocking unrelated hosts on channel.send.
+        val rerouted =
+            nextRoute.keys.filterTo(HashSet()) { id ->
+                val previousSlot = hostRoute[id]
+                previousSlot != null &&
+                    (previousSlot !== nextRoute[id] || hostRouteOpen[id] !== nextOpen[id])
+            }
+        hostRoute = nextRoute
+        hostRouteOpen = nextOpen
+        val previousAdvertised = advertisedHosts
+        val merged = byId.values.toList()
+        if (rerouted.isNotEmpty() || merged != previousAdvertised) {
+            advertisedHosts = merged
+            enqueueHostsTransition(previousAdvertised, merged, rerouted)
+        }
+    }
 
-    private suspend fun recomputeAndPublishAggregateState() {
+    private fun recomputeAndPublishAggregateState() {
         val next =
             when {
                 slots.values.any { it.state == ConnectionState.Open } -> ConnectionState.Open
@@ -376,7 +565,7 @@ class MultiRelay(
             aggregateState = next
             val update = RelayUpdate.State(next)
             aggregateOpenUpdate = if (next == ConnectionState.Open) update else null
-            channel.send(update)
+            enqueueStateTransition(update)
         }
     }
 
@@ -384,8 +573,8 @@ class MultiRelay(
         withContext(dispatcher) {
             if (started || stopped) return@withContext
             started = true
-            for (slot in slots.values) {
-                if (slot.paused) continue
+            for (slot in slots.values.toList()) {
+                if (stopped || slots[slot.id] !== slot || slot.paused || slot.retiring) continue
                 attachCollector(slot)
                 slot.client.start()
             }
@@ -394,6 +583,8 @@ class MultiRelay(
     override suspend fun close() =
         withContext(dispatcher) {
             stopped = true
+            lifecycleGeneration++
+            pairingGeneration++
             aggregateOpenUpdate = null
             cancelPairingLocked()
             val closing = slots.values.toList()
@@ -406,9 +597,16 @@ class MultiRelay(
             advertisedHosts = emptyList()
             publishSlotMaps()
             for (slot in closing) {
+                slot.releaseWaiters()
                 slot.collector?.cancel()
                 slot.client.close()
             }
+            forwarder?.cancel()
+            forwarder = null
+            editableControl = null
+            for (queued in pendingUpdates) queued.barrier?.complete(Unit)
+            pendingUpdates.clear()
+            outSignal.close()
             channel.close()
             scope.cancel()
         }
@@ -421,14 +619,16 @@ class MultiRelay(
         withContext(dispatcher) {
             if (stopped) return@withContext false
             var retired = false
-            for (slot in slots.values) {
-                if (slot.paused) continue
+            for (slot in slots.values.toList()) {
+                if (stopped || slots[slot.id] !== slot || slot.paused || slot.retiring) continue
                 slot.link.networkChanged()
                 if (!slot.suspended && slot.client.networkSwitched()) retired = true
             }
-            pairingSlot?.let {
-                it.link.networkChanged()
-                it.client.networkSwitched()
+            if (!stopped) {
+                pairingSlot?.let {
+                    it.link.networkChanged()
+                    it.client.networkSwitched()
+                }
             }
             retired
         }
@@ -440,8 +640,18 @@ class MultiRelay(
         withContext(dispatcher) {
             pauseDrain?.join()
             if (stopped) return@withContext false
+            val gen = lifecycleGeneration
             var retired = false
-            for (slot in slots.values) {
+            for (slot in slots.values.toList()) {
+                if (
+                    stopped ||
+                        lifecycleGeneration != gen ||
+                        slots[slot.id] !== slot ||
+                        slot.retiring
+                ) {
+                    if (stopped || lifecycleGeneration != gen) return@withContext retired
+                    continue
+                }
                 slot.suspended = false
                 slot.retrying = false
                 if (slot.paused) {
@@ -451,9 +661,13 @@ class MultiRelay(
                     retired = true
                 }
             }
-            pairingSlot?.client?.reconnectNow(fresh)
-            publishSlotMaps()
-            recomputeAndPublishAggregateState()
+            if (!stopped && lifecycleGeneration == gen) {
+                pairingSlot?.client?.reconnectNow(fresh)
+                if (!stopped && lifecycleGeneration == gen) {
+                    publishSlotMaps()
+                    recomputeAndPublishAggregateState()
+                }
+            }
             retired
         }
 
@@ -462,8 +676,10 @@ class MultiRelay(
         withContext(dispatcher) {
             pauseDrain?.join()
             if (stopped) return@withContext false
+            val gen = lifecycleGeneration
             val slot = slots[hostId]
             if (slot != null) {
+                if (slot.retiring || slot.draining) return@withContext false
                 slot.suspended = false
                 slot.retrying = false
                 val result =
@@ -473,8 +689,10 @@ class MultiRelay(
                     } else {
                         slot.client.reconnectNow(fresh)
                     }
-                publishSlotMaps()
-                recomputeAndPublishAggregateState()
+                if (!stopped && lifecycleGeneration == gen) {
+                    publishSlotMaps()
+                    recomputeAndPublishAggregateState()
+                }
                 result
             } else {
                 reconnectNow(fresh)
@@ -493,17 +711,29 @@ class MultiRelay(
             withContext(dispatcher) {
                 if (stopped || pairingSlot != null) return@withContext null
                 pauseDrain?.let { existing -> if (existing.isActive) return@withContext existing }
-                val targets = slots.values.filter { !it.paused }
+                val targets = slots.values.filter { !it.paused && !it.retiring }
                 if (targets.isEmpty()) return@withContext null
-                for (slot in targets) slot.paused = true
+                // Advance lifecycleGeneration so any concurrent resume()/reconnectNow() suspended
+                // on
+                // another slot's dispatcher abandons rather than restarting a slot mid-pause.
+                lifecycleGeneration++
+                for (slot in targets) {
+                    slot.paused = true
+                }
                 scope
                     .launch {
                         try {
                             for (slot in targets) {
+                                if (stopped || slots[slot.id] !== slot) continue
                                 val collector = slot.collector
-                                // Seal and drain accepted frames before closing collector/endpoint.
+                                // Lift backpressure only for the slot being sealed so other
+                                // unsealed
+                                // slots remain bounded while this one drains accepted frames.
+                                slot.draining = true
+                                slot.releaseWaiters()
                                 slot.client.drainAndClose()
                                 collector?.join()
+                                slot.draining = false
                                 slot.collector = null
                                 slot.openUpdate = null
                                 slot.state = ConnectionState.Connecting
@@ -516,6 +746,7 @@ class MultiRelay(
                                 recomputeAndPublishHosts()
                                 publishSlotMaps()
                                 recomputeAndPublishAggregateState()
+                                awaitForwarderDrain()
                             }
                         } finally {
                             if (pauseDrain === coroutineContext[Job]) pauseDrain = null
@@ -532,8 +763,11 @@ class MultiRelay(
         withContext(dispatcher) {
             pauseDrain?.join()
             if (stopped) return@withContext
+            val gen = lifecycleGeneration
             var restartedAny = false
-            for (slot in slots.values) {
+            for (slot in slots.values.toList()) {
+                if (stopped || lifecycleGeneration != gen) return@withContext
+                if (slots[slot.id] !== slot || slot.retiring) continue
                 slot.suspended = false
                 slot.retrying = false
                 if (slot.paused) {
@@ -543,17 +777,31 @@ class MultiRelay(
                     slot.client.reconnectNow(fresh)
                 }
             }
-            if (fresh) pairingSlot?.client?.reconnectNow(fresh = true)
-            if (restartedAny || slots.isNotEmpty()) {
-                publishSlotMaps()
-                recomputeAndPublishAggregateState()
+            if (!stopped && lifecycleGeneration == gen) {
+                if (fresh) pairingSlot?.client?.reconnectNow(fresh = true)
+                if (
+                    !stopped && lifecycleGeneration == gen && (restartedAny || slots.isNotEmpty())
+                ) {
+                    publishSlotMaps()
+                    recomputeAndPublishAggregateState()
+                }
             }
         }
 
     private suspend fun restartPausedSlot(slot: Slot) {
+        if (
+            slot.retiring ||
+                slot.draining ||
+                pauseDrain?.isActive == true ||
+                stopped ||
+                slots[slot.id] !== slot
+        ) {
+            return
+        }
         slot.paused = false
+        slot.draining = false
         slot.retrying = false
-        val client = RelayClient(url, slot.link, dispatcher, timing)
+        val client = RelayClient(url, slot.link, slot.dispatcher, timing)
         slot.client = client
         slot.state = ConnectionState.Connecting
         slot.openUpdate = null
@@ -576,7 +824,9 @@ class MultiRelay(
     ) =
         withContext(dispatcher) {
             if (stopped) return@withContext
+            val myPairingGen = ++pairingGeneration
             cancelPairingLocked()
+            if (stopped || pairingGeneration != myPairingGen) return@withContext
             val token = nextToken.incrementAndGet()
             lateinit var directLink: DirectLink
             var holder: PairingSlot? = null
@@ -634,9 +884,11 @@ class MultiRelay(
                     },
                 )
             directLink.pair(link, deviceName, expectedHostId)
-            val client = RelayClient(url, directLink, dispatcher, timing)
+            val slotDispatcher = slotDispatcherFactory()
+            val client = RelayClient(url, directLink, slotDispatcher, timing)
             val endpointId = (link.address as? RiverPilotAddress.Iroh)?.endpointId
-            val attempt = PairingSlot(token, attemptId, endpointId, directLink, client)
+            val attempt =
+                PairingSlot(token, attemptId, endpointId, directLink, slotDispatcher, client)
             holder = attempt
             pairingSlot = attempt
             refreshOwnedEndpoints()
@@ -690,6 +942,7 @@ class MultiRelay(
     /** Cancels any pairing attempt in flight without affecting already-paired computers. */
     suspend fun cancelPairing() =
         withContext(dispatcher) {
+            pairingGeneration++
             cancelPairingLocked()
             if (slots.isEmpty()) recomputeAndPublishAggregateState()
         }
@@ -731,9 +984,13 @@ class MultiRelay(
 
             val previous = slots[hostId]
             if (previous != null) {
+                previous.retiring = true
+                previous.draining = true
+                previous.releaseWaiters()
                 val prevCollector = previous.collector
                 previous.client.drainAndClose()
                 prevCollector?.join()
+                previous.draining = false
                 previous.collector = null
                 if (stopped) {
                     attempt.promoted.complete(null)
@@ -743,11 +1000,19 @@ class MultiRelay(
             }
 
             val promoted =
-                Slot(attempt.token, hostId, welcomed, attempt.link, attempt.client).apply {
-                    state = attempt.state
-                    openUpdate = attempt.openUpdate
-                    collector = attempt.collector
-                }
+                Slot(
+                        attempt.token,
+                        hostId,
+                        welcomed,
+                        attempt.link,
+                        attempt.dispatcher,
+                        attempt.client,
+                    )
+                    .apply {
+                        state = attempt.state
+                        openUpdate = attempt.openUpdate
+                        collector = attempt.collector
+                    }
             slots[hostId] = promoted
             activeSlotTokens[hostId] = promoted.token
             if (promotedEndpoint != null) promotingEndpoints.remove(promotedEndpoint)
@@ -777,6 +1042,7 @@ class MultiRelay(
             slots.remove(hostId)
             activeSlotTokens.remove(hostId, current.token)
             refreshOwnedEndpoints()
+            current.releaseWaiters()
             current.collector?.cancel()
             current.link.forget()
             current.client.close()
@@ -843,6 +1109,8 @@ class MultiRelay(
     }
 
     private companion object {
-        const val UPDATE_CAPACITY = 32
+        const val UPDATE_CAPACITY = 24
+        const val MAX_SLOT_QUEUED_EVENTS = 8
+        const val PAUSE_DRAIN_BARRIER_MS = 2_000L
     }
 }

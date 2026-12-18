@@ -543,3 +543,77 @@ fn env_overrides_leave_defaults_untouched_when_unset_and_validate_values() {
             .is_err()
     );
 }
+
+#[test]
+fn urls_with_embedded_credentials_and_mapped_special_listen_ips_are_refused() {
+    for (text, says) in [
+        (
+            "relays = [\"https://user:pass@relay.example.com\"]",
+            "credentials",
+        ),
+        (
+            "relays = [\"https://user@relay.example.com\"]",
+            "credentials",
+        ),
+        (
+            "lookup = \"https://user:secret@dns.example.com/pkarr\"",
+            "credentials",
+        ),
+        ("listen = [\"::ffff:0.0.0.0\"]", "all"),
+        ("listen = [\"::ffff:224.0.0.1\"]", "multicast"),
+        ("listen = [\"255.255.255.255\"]", "broadcast"),
+        ("listen = [\"::ffff:255.255.255.255\"]", "broadcast"),
+        ("listen = [\"127.0.0.1\", \"::ffff:127.0.0.1\"]", "twice"),
+    ] {
+        let error = parse(text).unwrap_err();
+        assert!(error.contains(says), "{text}: {error}");
+    }
+}
+
+#[test]
+fn seeded_fuzz_settings_parser_and_env_resolution_never_panic() {
+    let mut state = 0x5e77_1a95_f00du64;
+    let mut next = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    const TOKENS: &[&str] = &[
+        "public",
+        "none",
+        "hosted",
+        "all",
+        "https://relay.example.com",
+        "http://relay.example.com",
+        "https://u:p@relay.example.com",
+        "0.0.0.0",
+        "::ffff:0.0.0.0",
+        "255.255.255.255",
+        "127.0.0.1",
+        "::1",
+        "not-an-ip",
+        ",",
+        " ",
+        "\"\"",
+    ];
+    for _ in 0..250 {
+        let t1 = TOKENS[(next() as usize) % TOKENS.len()];
+        let t2 = TOKENS[(next() as usize) % TOKENS.len()];
+        let raw_toml = format!("relays = \"{t1}\"\nlookup = \"{t2}\"\n");
+        if let Ok(parsed) = parse(&raw_toml) {
+            assert!(parsed.validate().is_ok());
+            let written = toml::to_string(&parsed).unwrap();
+            assert_eq!(parse(&written).unwrap(), parsed);
+        }
+        let _ = Connections::default().resolve_env_from(
+            |key| match key {
+                RELAYS_ENV => Some(format!("{t1},{t2}")),
+                PUBLISH_ALSO_ENV => Some(t2.to_owned()),
+                _ => None,
+            },
+            None,
+        );
+    }
+}

@@ -308,7 +308,7 @@ it('supports row selection checkboxes, Select all (with indeterminate state), an
       (col) => col.style.width,
     );
   const initialColWidths = colWidths();
-  expect(initialColWidths).toEqual(['32px', '104px', '116px', '', '124px', '34px']);
+  expect(initialColWidths).toEqual(['32px', '104px', '116px', '', '124px', '60px']);
 
   // Selecting one row does not open the brief, sets Select all to indeterminate, and renders
   // bulk actions in-place inside <thead> without adding a block above the table or changing colgroup widths.

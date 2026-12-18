@@ -124,6 +124,21 @@ fn no_code_is_ever_printed() {
         parse_pairing_link("river-pilot://pair?v=2&node=bad&code=s3cret-code&host=h&name=n")
             .unwrap_err();
     assert!(!refused.to_string().contains("s3cret-code"));
+    for corrupted in [
+        format!("river-pilot://pair?v=2code=s3cret-code&node={node}&host=h&name=n"),
+        format!(
+            "river-pilot://pair?v=2&node={node}&addr=127.0.0.1:8722code=s3cret-code&host=h&name=n"
+        ),
+        format!(
+            "river-pilot://pair?v=2&node={node}&relay=http://x/s3cret-code&code=s3cret-code&host=h&name=n"
+        ),
+    ] {
+        let err = parse_pairing_link(&corrupted).unwrap_err();
+        assert!(
+            !err.to_string().contains("s3cret-code"),
+            "{corrupted} leaked code in error: {err}"
+        );
+    }
 }
 
 /// The version 1 links both apps' own tests read, and the ways they read
@@ -553,3 +568,121 @@ const FROZEN_PROBES: &[&str] = &[
     "trail U+0085: ok url=wss://192.0.2.1:7842/client pin=32 code=43 host=h1 name=Desk",
     "lead NBSP: ok url=wss://192.0.2.1:7842/client pin=32 code=43 host=h1 name=Desk",
 ];
+
+#[test]
+fn a_version_2_link_refuses_duplicate_version_and_undialable_addresses() {
+    let node = SecretKey::generate().public().to_string();
+    let v2 =
+        |extra: &str| format!("river-pilot://pair?v=2&node={node}{extra}&code=c&host=h&name=n");
+    for bad in [
+        v2("&v=2"),
+        v2("&v=9"),
+        v2("&addr=0.0.0.0%3A8722"),
+        v2("&addr=%5B%3A%3A%5D%3A8722"),
+        v2("&addr=%5B%3A%3Affff%3A0.0.0.0%5D%3A8722"),
+        v2("&addr=127.0.0.1%3A0"),
+        v2("&addr=224.0.0.1%3A8722"),
+        v2("&addr=255.255.255.255%3A8722"),
+        v2("&relay=https%3A%2F%2Fuser%3Apass%40relay.example%2F"),
+    ] {
+        assert!(invalid(&bad), "must reject {bad}");
+    }
+}
+
+#[test]
+fn seeded_fuzz_pairing_link_parser_never_panics_or_leaks_codes() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+    let mut rng = Rng(0x11a4_f022_0001);
+    let node = SecretKey::generate().public().to_string();
+    let pin = URL_SAFE_NO_PAD.encode([5u8; 32]);
+    let code = URL_SAFE_NO_PAD.encode([9u8; 32]);
+    let seeds = [
+        format!(
+            "river-pilot://pair?v=1&url=wss%3A%2F%2F192.0.2.1%3A8722%2Fclient&pin={pin}&code={code}&host=h&name=n"
+        ),
+        format!(
+            "river-pilot://pair?v=2&node={node}&relay=https%3A%2F%2Frelay.example%2F&addr=192.0.2.1%3A8722&code={code}&host=h&name=n"
+        ),
+    ];
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789%&=?+/:.-_[]@#\0\n ";
+
+    for i in 0..500 {
+        let candidate = if i < 200 {
+            let len = rng.below(160);
+            let mut s = if rng.below(2) == 0 {
+                "river-pilot://pair?".to_owned()
+            } else {
+                String::new()
+            };
+            for _ in 0..len {
+                s.push(CHARS[rng.below(CHARS.len())] as char);
+            }
+            s
+        } else {
+            let mut bytes = seeds[i % seeds.len()].as_bytes().to_vec();
+            let mutations = 1 + rng.below(5);
+            for _ in 0..mutations {
+                if bytes.is_empty() {
+                    break;
+                }
+                match rng.below(3) {
+                    0 => {
+                        let idx = rng.below(bytes.len());
+                        bytes[idx] = CHARS[rng.below(CHARS.len())];
+                    }
+                    1 => {
+                        let idx = rng.below(bytes.len());
+                        bytes.remove(idx);
+                    }
+                    _ => {
+                        let idx = rng.below(bytes.len());
+                        bytes.insert(idx, CHARS[rng.below(CHARS.len())]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        match parse_pairing_link(&candidate) {
+            Ok(PairingLink::V1 {
+                url,
+                pin,
+                code: parsed_code,
+                ..
+            }) => {
+                assert!(url.starts_with("wss://"));
+                assert_eq!(pin.len(), 32);
+                assert!(
+                    !format!("{:?}", parse_pairing_link(&candidate).unwrap())
+                        .contains(&parsed_code)
+                );
+            }
+            Ok(PairingLink::V2 {
+                daemon,
+                code: parsed_code,
+                ..
+            }) => {
+                assert!(daemon.check().is_ok());
+                assert!(
+                    !format!("{:?}", parse_pairing_link(&candidate).unwrap())
+                        .contains(&parsed_code)
+                );
+            }
+            Err(err) => {
+                assert!(!err.to_string().contains(&code));
+            }
+        }
+    }
+}

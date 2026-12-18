@@ -703,7 +703,7 @@ impl Lifecycle {
         state.record.clone()
     }
 
-    fn write(&self, record: &Record) {
+    fn write(&self, record: &Record) -> bool {
         let written = if record.devices.is_empty() && record.leases.is_empty() {
             crate::private_file::remove(&self.file, LABEL)
         } else {
@@ -716,7 +716,9 @@ impl Lifecycle {
                 error = format!("{error:#}"),
                 "cannot record which simulators River Pilot booted"
             );
+            return false;
         }
+        true
     }
 
     /// Lets `change` mutate the live record and syncs the persisted subset to disk if it changed.
@@ -725,8 +727,7 @@ impl Lifecycle {
         self.ensure_loaded(&mut state);
         let out = change(&mut state.record);
         let persisted = to_persist(&state.record, &state.persisted);
-        if persisted != state.persisted {
-            self.write(&persisted);
+        if persisted != state.persisted && self.write(&persisted) {
             state.persisted = persisted;
         }
         self.owned.store(

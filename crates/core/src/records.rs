@@ -2063,8 +2063,10 @@ impl Store {
     /// thread's conversation keeps its own PRs.
     pub fn pr_owner(&self, id: &str) -> Result<String> {
         let mut thread = self.thread(id)?;
+        let mut seen = std::collections::HashSet::from([thread.id.clone()]);
         while thread.delegated()
             && let Some(parent) = thread.parent.as_deref()
+            && seen.insert(parent.to_owned())
             && let Ok(ancestor) = self.thread(parent)
         {
             thread = ancestor;

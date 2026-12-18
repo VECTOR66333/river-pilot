@@ -27,13 +27,14 @@ use crate::{api_keys::Secrets, app::Core, keybindings::Keybindings, provider::Pr
 /// it with placeholders while it would still be thinking about routine calls.
 /// A floor on `harness.graceMs` for Gemini models only: a turn waits up to
 /// this long for the calls a response dispatched before it calls the model
-/// again with "still running" placeholders for those not yet done; a result,
-/// a message, a peer event or Stop ends the wait at once.
+/// again with "still running" placeholders for those not yet done. The last
+/// of those results, Stop, or (`Config::wakes_during_grace`) a message or peer
+/// event, even one that arrived while the model was sampling, ends the wait at
+/// once.
 const GEMINI_GRACE_MS: u64 = 10_000;
 
-/// Kimi models also benefit from a 10 s grace floor so routine 2–10 s commands
-/// finish before re-prompting with "still running" placeholders; a tool result,
-/// user message, peer event, or Stop ends the wait at once.
+/// The same floor for Kimi models, so routine 2–10 s commands finish before
+/// the model is called again with placeholders.
 const KIMI_GRACE_MS: u64 = 10_000;
 
 /// Whether `model` (bare model id) is a Kimi model.
@@ -84,6 +85,11 @@ pub struct Config {
     /// rollback.
     #[serde(skip_deserializing)]
     pub sidebar: Sidebar,
+    /// Optional sidebar tabs, from `sidebar-tabs.toml`: apart from
+    /// `sidebar.toml`, whose readers reject unknown keys, so a rollback still
+    /// reads both.
+    #[serde(skip_deserializing)]
+    pub sidebar_tabs: SidebarTabs,
     /// Where a web link the user opens goes, from `web-links.toml`: its own
     /// file, so builds that reject unknown keys in `config.toml` still read
     /// the rest after a rollback.
@@ -794,7 +800,12 @@ pub struct Harness {
 
 impl Harness {
     pub fn connect_retry_window(&self) -> Duration {
-        Duration::from_secs_f64(self.connect_retry_minutes.max(0.0) * 60.0)
+        let minutes = if self.connect_retry_minutes.is_finite() {
+            self.connect_retry_minutes.clamp(0.0, 24.0 * 60.0)
+        } else {
+            0.0
+        };
+        Duration::from_secs_f64(minutes * 60.0)
     }
 }
 
@@ -881,19 +892,40 @@ pub struct Composer {
     pub enter_action: EnterAction,
 }
 
-impl Composer {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("composer.toml")
-    }
+macro_rules! impl_side_file {
+    ($ty:ty, $file:literal, $label:literal) => {
+        impl $ty {
+            fn path(config_path: &Path) -> PathBuf {
+                config_path.with_file_name($file)
+            }
 
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
+            fn load(config_path: &Path) -> Result<Self> {
+                load_side_file(&Self::path(config_path))
+            }
 
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "composer")
-    }
+            fn patch(config_path: &Path, patch: Value) -> Result<()> {
+                patch_side_file::<Self>(&Self::path(config_path), patch, $label)
+            }
+        }
+    };
+    (pub $ty:ty, $file:literal, $label:literal) => {
+        impl $ty {
+            pub fn path(config_path: &Path) -> PathBuf {
+                config_path.with_file_name($file)
+            }
+
+            fn load(config_path: &Path) -> Result<Self> {
+                load_side_file(&Self::path(config_path))
+            }
+
+            fn patch(config_path: &Path, patch: Value) -> Result<()> {
+                patch_side_file::<Self>(&Self::path(config_path), patch, $label)
+            }
+        }
+    };
 }
+
+impl_side_file!(Composer, "composer.toml", "composer");
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -913,19 +945,7 @@ pub struct SendAfterTurn {
     pub enabled: bool,
 }
 
-impl SendAfterTurn {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("send-after-turn.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "send-after-turn")
-    }
-}
+impl_side_file!(SendAfterTurn, "send-after-turn.toml", "send-after-turn");
 
 /// Opt-in overflow preferences (`provider-overflow.toml`), kept in its own
 /// file beside `config.toml` so older strict `config.toml` readers remain
@@ -1056,19 +1076,7 @@ pub enum KeepWorktrees {
     AnyLocalFiles,
 }
 
-impl WorktreeCleanup {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("worktree-cleanup.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "worktree cleanup")
-    }
-}
+impl_side_file!(WorktreeCleanup, "worktree-cleanup.toml", "worktree cleanup");
 
 /// Opt-in agent memory (`crate::memory`): while `enabled`, threads that
 /// consume memory see the user's remembered directives on every model call,
@@ -1124,33 +1132,8 @@ pub struct MemoryAgent {
     pub autonomous: bool,
 }
 
-impl MemoryAgent {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("memory-agent.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "memory agent")
-    }
-}
-
-impl Memory {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("memory.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "memory")
-    }
-}
+impl_side_file!(MemoryAgent, "memory-agent.toml", "memory agent");
+impl_side_file!(Memory, "memory.toml", "memory");
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -1165,19 +1148,7 @@ impl Default for Chat {
     }
 }
 
-impl Chat {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("chat.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "chat")
-    }
-}
+impl_side_file!(Chat, "chat.toml", "chat");
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -1193,19 +1164,7 @@ impl Default for ChatTables {
     }
 }
 
-impl ChatTables {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("chat-tables.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "chat tables")
-    }
-}
+impl_side_file!(ChatTables, "chat-tables.toml", "chat tables");
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -1221,19 +1180,7 @@ impl Default for TitleBar {
     }
 }
 
-impl TitleBar {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("title-bar.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "title bar")
-    }
-}
+impl_side_file!(TitleBar, "title-bar.toml", "title bar");
 
 /// Sidebar list preferences, from `sidebar.toml`.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1250,19 +1197,18 @@ impl Default for Sidebar {
     }
 }
 
-impl Sidebar {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("sidebar.toml")
-    }
+impl_side_file!(Sidebar, "sidebar.toml", "sidebar");
 
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "sidebar")
-    }
+/// Optional sidebar tabs, from `sidebar-tabs.toml`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct SidebarTabs {
+    /// An All / Needs you switch above the thread list, whose Needs you tab
+    /// lists only the threads that wait on the user. Off by default.
+    pub needs_you: bool,
 }
+
+impl_side_file!(SidebarTabs, "sidebar-tabs.toml", "sidebar tabs");
 
 /// Where a web link the user opens goes, from `web-links.toml`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1273,19 +1219,7 @@ pub struct WebLinks {
     pub default_browser: bool,
 }
 
-impl WebLinks {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("web-links.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "web links")
-    }
-}
+impl_side_file!(WebLinks, "web-links.toml", "web links");
 
 /// Where a pull request link the user opens goes, from `pr-links.toml`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1296,19 +1230,7 @@ pub struct PrLinks {
     pub default_browser: bool,
 }
 
-impl PrLinks {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("pr-links.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "pull request links")
-    }
-}
+impl_side_file!(PrLinks, "pr-links.toml", "pull request links");
 
 /// Brief authoring preferences, from `briefs.toml`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1320,19 +1242,7 @@ pub struct Briefs {
     pub rich_html: bool,
 }
 
-impl Briefs {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("briefs.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "briefs")
-    }
-}
+impl_side_file!(Briefs, "briefs.toml", "briefs");
 
 /// Which widgets the status bar shows on each side, from `status-bar.toml`
 /// beside `config.toml`. Missing fields keep the built-in defaults; unknown
@@ -1352,19 +1262,7 @@ pub struct StatusBar {
     pub hide: Vec<String>,
 }
 
-impl StatusBar {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("status-bar.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "status bar")
-    }
-}
+impl_side_file!(StatusBar, "status-bar.toml", "status bar");
 
 /// A setting kept in its own TOML file beside `config.toml`, so older
 /// builds, which reject unknown keys in `config.toml`, still read the rest of
@@ -1421,19 +1319,7 @@ impl Default for WebSearch {
     }
 }
 
-impl WebSearch {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("web-search.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "web search")
-    }
-}
+impl_side_file!(WebSearch, "web-search.toml", "web search");
 
 /// Which linked hosts may run commands here (`river-pilot-daemon cli exec`), by
 /// host id, from `host-access.toml`. A host not listed is off by default until
@@ -1453,19 +1339,9 @@ pub enum Access {
     Off,
 }
 
+impl_side_file!(pub HostAccess, "host-access.toml", "host-access");
+
 impl HostAccess {
-    pub fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("host-access.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "host-access")
-    }
-
     /// The access of the linked host `host` (its host id).
     pub fn of(&self, host: &str) -> Access {
         self.hosts.get(host).copied().unwrap_or_default()
@@ -1480,19 +1356,7 @@ pub struct SharedDaemon {
     pub enabled: bool,
 }
 
-impl SharedDaemon {
-    pub fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("shared-daemon.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "shared-daemon")
-    }
-}
+impl_side_file!(pub SharedDaemon, "shared-daemon.toml", "shared-daemon");
 
 /// The model that suggests the user's next message (Tab suggestions), from
 /// `next-message.toml` beside `config.toml`: a `<provider>/<model>`
@@ -1506,19 +1370,7 @@ pub struct NextMessage {
     pub model: String,
 }
 
-impl NextMessage {
-    pub fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("next-message.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "next-message")
-    }
-}
+impl_side_file!(pub NextMessage, "next-message.toml", "next-message");
 
 /// Phones that connect straight to this daemon, with no relay
 /// (`crate::phones`), from `phones.toml`. Off by default: nothing listens
@@ -1544,19 +1396,7 @@ impl Default for Phones {
     }
 }
 
-impl Phones {
-    pub fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("phones.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "phones")
-    }
-}
+impl_side_file!(pub Phones, "phones.toml", "phones");
 
 /// `connections.toml`, beside `config.toml` ([`river_pilot_net::settings`]).
 pub fn connections_path(config_path: &Path) -> PathBuf {
@@ -1886,6 +1726,7 @@ impl Default for Config {
             chat_tables: ChatTables::default(),
             title_bar: TitleBar::default(),
             sidebar: Sidebar::default(),
+            sidebar_tabs: SidebarTabs::default(),
             web_links: WebLinks::default(),
             pr_links: PrLinks::default(),
             briefs: Briefs::default(),
@@ -2232,19 +2073,7 @@ pub struct ReviewEffort {
     pub effort: String,
 }
 
-impl ReviewEffort {
-    fn path(config_path: &Path) -> PathBuf {
-        config_path.with_file_name("review-effort.toml")
-    }
-
-    fn load(config_path: &Path) -> Result<Self> {
-        load_side_file(&Self::path(config_path))
-    }
-
-    fn patch(config_path: &Path, patch: Value) -> Result<()> {
-        patch_side_file::<Self>(&Self::path(config_path), patch, "review effort")
-    }
-}
+impl_side_file!(ReviewEffort, "review-effort.toml", "review effort");
 
 /// The value keyed by `model` exactly, else by the longest `prefix*` key
 /// that matches it.
@@ -2405,15 +2234,7 @@ pub fn load(path: &Path) -> Result<Config> {
     load_locked(path)
 }
 
-/// `load` for a caller already holding `SAVES`, or none needed.
-fn load_locked(path: &Path) -> Result<Config> {
-    let file = read_file(path)?;
-    let file = config_value(
-        with_env(Figment::from(Serialized::defaults(&file))).extract()?,
-        "config",
-    )?;
-    let mut config = resolve_config(file).with_context(|| format!("loading {}", path.display()))?;
-    config.worktrees.validate()?;
+fn load_side_files(config: &mut Config, path: &Path) -> Result<()> {
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.compaction = Compaction::load(path)?;
@@ -2430,6 +2251,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.chat_tables = ChatTables::load(path)?;
     config.title_bar = TitleBar::load(path)?;
     config.sidebar = Sidebar::load(path)?;
+    config.sidebar_tabs = SidebarTabs::load(path)?;
     config.web_links = WebLinks::load(path)?;
     config.pr_links = PrLinks::load(path)?;
     config.briefs = Briefs::load(path)?;
@@ -2444,6 +2266,18 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.connections = load_connections(path)?;
     config.phones_moving = connections_pending(path)?;
     config.phones_moved = phones_moved(path);
+    Ok(())
+}
+
+fn load_locked(path: &Path) -> Result<Config> {
+    let file = read_file(path)?;
+    let file = config_value(
+        with_env(Figment::from(Serialized::defaults(&file))).extract()?,
+        "config",
+    )?;
+    let mut config = resolve_config(file).with_context(|| format!("loading {}", path.display()))?;
+    config.worktrees.validate()?;
+    load_side_files(&mut config, path)?;
     config.keybindings = crate::keybindings::load(path, &config.keys);
     config.keys = config.keybindings.legacy_keys();
     if !config.default_workspace.is_empty() {
@@ -2502,6 +2336,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("chatTables");
     root.remove("titleBar");
     root.remove("sidebar");
+    root.remove("sidebarTabs");
     root.remove("webLinks");
     root.remove("prLinks");
     root.remove("briefs");
@@ -4508,6 +4343,7 @@ impl WatchedSettings {
                 ChatTables::path(path),
                 TitleBar::path(path),
                 Sidebar::path(path),
+                SidebarTabs::path(path),
                 WebLinks::path(path),
                 PrLinks::path(path),
                 Briefs::path(path),
@@ -5329,114 +5165,91 @@ fn patch_locked(
         }
         None => None,
     };
-    if let Some(composer) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("composer"))
-    {
-        Composer::patch(path, composer)?;
+    struct SideFileRollback {
+        backups: Vec<(PathBuf, Option<String>)>,
+        armed: bool,
     }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("sendAfterTurn"))
-    {
-        SendAfterTurn::patch(path, setting)?;
+    impl SideFileRollback {
+        fn record(&mut self, target: PathBuf) -> Result<()> {
+            if self.backups.iter().any(|(existing, _)| *existing == target) {
+                return Ok(());
+            }
+            let prev = match fs_err::read_to_string(&target) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            self.backups.push((target, prev));
+            Ok(())
+        }
     }
-    if let Some(value) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("autoOverflowToWallet"))
-    {
-        ProviderOverflow::patch_auto_overflow(path, value)?;
+    impl Drop for SideFileRollback {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            for (target, prev) in self.backups.iter().rev() {
+                match prev {
+                    Some(text) => {
+                        let _ = replace_file(target, text);
+                    }
+                    None => {
+                        let _ = fs_err::remove_file(target);
+                    }
+                }
+            }
+        }
     }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("reviewEffort"))
-    {
-        ReviewEffort::patch(path, setting)?;
-    }
-    if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove("memory")) {
-        Memory::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("memoryAgent"))
-    {
-        MemoryAgent::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("worktreeCleanup"))
-    {
-        WorktreeCleanup::patch(path, setting)?;
-    }
+    let mut side_rollback = SideFileRollback {
+        backups: Vec::new(),
+        armed: true,
+    };
     // Ignore legacy telemetry patches from older windows without error.
     if let Some(root) = patch.as_object_mut() {
         root.remove("telemetry");
     }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("updates"))
-    {
-        Updates::patch(path, setting)?;
-    }
-    if let Some(chat) = patch.as_object_mut().and_then(|root| root.remove("chat")) {
-        Chat::patch(path, chat)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("chatTables"))
-    {
-        ChatTables::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("titleBar"))
-    {
-        TitleBar::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("sidebar"))
-    {
-        Sidebar::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("webLinks"))
-    {
-        WebLinks::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("prLinks"))
-    {
-        PrLinks::patch(path, setting)?;
-    }
-    if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove("briefs")) {
-        Briefs::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("statusBar"))
-    {
-        StatusBar::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("webSearch"))
-    {
-        WebSearch::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("webSearchMode"))
-    {
-        WebSearchMode::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("hostAccess"))
-    {
-        HostAccess::patch(path, setting)?;
+    type SidePatch = (
+        &'static str,
+        fn(&Path) -> PathBuf,
+        fn(&Path, Value) -> Result<()>,
+    );
+    let side_patches: &[SidePatch] = &[
+        ("composer", Composer::path, Composer::patch),
+        ("sendAfterTurn", SendAfterTurn::path, SendAfterTurn::patch),
+        (
+            "autoOverflowToWallet",
+            ProviderOverflow::path,
+            ProviderOverflow::patch_auto_overflow,
+        ),
+        ("reviewEffort", ReviewEffort::path, ReviewEffort::patch),
+        ("memory", Memory::path, Memory::patch),
+        ("memoryAgent", MemoryAgent::path, MemoryAgent::patch),
+        (
+            "worktreeCleanup",
+            WorktreeCleanup::path,
+            WorktreeCleanup::patch,
+        ),
+        ("updates", Updates::path, Updates::patch),
+        ("chat", Chat::path, Chat::patch),
+        ("chatTables", ChatTables::path, ChatTables::patch),
+        ("titleBar", TitleBar::path, TitleBar::patch),
+        ("sidebar", Sidebar::path, Sidebar::patch),
+        ("sidebarTabs", SidebarTabs::path, SidebarTabs::patch),
+        ("webLinks", WebLinks::path, WebLinks::patch),
+        ("prLinks", PrLinks::path, PrLinks::patch),
+        ("briefs", Briefs::path, Briefs::patch),
+        ("statusBar", StatusBar::path, StatusBar::patch),
+        ("webSearch", WebSearch::path, WebSearch::patch),
+        ("webSearchMode", WebSearchMode::path, WebSearchMode::patch),
+        ("hostAccess", HostAccess::path, HostAccess::patch),
+        ("sharedDaemon", SharedDaemon::path, SharedDaemon::patch),
+        ("nextMessage", NextMessage::path, NextMessage::patch),
+    ];
+    for &(key, file_path, apply) in side_patches {
+        if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove(key)) {
+            side_rollback.record(file_path(path))?;
+            apply(path, setting)?;
+        }
     }
     if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove("phones")) {
         // A window from before Iroh turns phones off in phones.toml alone:
@@ -5447,22 +5260,12 @@ fn patch_locked(
         // mutates connections.toml.
         let mirror_off = setting.get("enabled").and_then(Value::as_bool) == Some(false)
             && connections_path(path).exists();
+        side_rollback.record(Phones::path(path))?;
         Phones::patch(path, setting)?;
         if mirror_off {
+            side_rollback.record(connections_path(path))?;
             patch_connections(path, serde_json::json!({"phones": false}))?;
         }
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("sharedDaemon"))
-    {
-        SharedDaemon::patch(path, setting)?;
-    }
-    if let Some(setting) = patch
-        .as_object_mut()
-        .and_then(|root| root.remove("nextMessage"))
-    {
-        NextMessage::patch(path, setting)?;
     }
     if let Some(setting) = patch
         .as_object_mut()
@@ -5480,8 +5283,10 @@ fn patch_locked(
                 other => other.as_bool(),
             })
             .filter(|_| Phones::path(path).exists());
+        side_rollback.record(connections_path(path))?;
         patch_connections(path, setting)?;
         if let Some(on) = mirror_on {
+            side_rollback.record(Phones::path(path))?;
             Phones::patch(path, serde_json::json!({"enabled": on}))?;
         }
     }
@@ -5490,11 +5295,12 @@ fn patch_locked(
             edit.write()?;
         }
         let loaded = load_locked(path);
-        if loaded.is_err()
-            && let Some(edit) = &shortcuts
-        {
+        if loaded.is_ok() {
+            side_rollback.armed = false;
+        } else if let Some(edit) = &shortcuts {
             edit.undo();
         }
+        drop(side_rollback);
         drop(save);
         return loaded;
     }
@@ -5524,36 +5330,7 @@ fn patch_locked(
     let mut config =
         resolve_config(overridden).context("config patch rejected by environment overrides")?;
     config.worktrees.validate()?;
-    config.worktree_timeout = WorktreeTimeout::load(path)?;
-    config.steering = Steering::load(path)?;
-    config.compaction = Compaction::load(path)?;
-    config.ticks = Ticks::load(path)?;
-    config.send_after_turn = SendAfterTurn::load(path)?;
-    config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
-    config.review_effort = ReviewEffort::load(path)?;
-    config.memory = Memory::load(path)?;
-    config.memory_agent = MemoryAgent::load(path)?;
-    config.worktree_cleanup = WorktreeCleanup::load(path)?;
-    config.updates = Updates::load(path);
-    config.composer = Composer::load(path)?;
-    config.chat = Chat::load(path)?;
-    config.chat_tables = ChatTables::load(path)?;
-    config.title_bar = TitleBar::load(path)?;
-    config.sidebar = Sidebar::load(path)?;
-    config.web_links = WebLinks::load(path)?;
-    config.pr_links = PrLinks::load(path)?;
-    config.briefs = Briefs::load(path)?;
-    config.status_bar = StatusBar::load(path)?;
-    config.web_search = WebSearch::load(path)?;
-    config.web_search_mode = WebSearchMode::load(path)?;
-    config.host_access = HostAccess::load(path)?;
-    config.shared_daemon = SharedDaemon::load(path)?;
-    config.team_sharing = crate::team_sharing::TeamSharingConfig::load(path)?;
-    config.next_message = NextMessage::load(path)?;
-    config.phones = Phones::load(path)?;
-    config.connections = load_connections(path)?;
-    config.phones_moving = connections_pending(path)?;
-    config.phones_moved = phones_moved(path);
+    load_side_files(&mut config, path)?;
     if !config.default_workspace.is_empty() {
         config.default_workspace = workspace_directory(&config.default_workspace)?
             .to_string_lossy()
@@ -5585,6 +5362,7 @@ fn patch_locked(
         }
         return Err(error);
     }
+    side_rollback.armed = false;
     drop(save);
     config.keybindings = crate::keybindings::load(path, &config.keys);
     config.keys = config.keybindings.legacy_keys();

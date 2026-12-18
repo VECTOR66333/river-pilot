@@ -145,6 +145,26 @@ fn startup_migration() -> Option<serde_json::Value> {
     crate::hub::legacy_migration()
 }
 
+/// Whether a two-finger sideways scroll goes Back or Forward: the system
+/// "Swipe between pages" setting, as AppKit reads it. The window does the
+/// swipe itself (`swipeNavigation.ts`). WebKit's own back-forward gesture
+/// stays off, as WKWebView has it by default: it slides
+/// the whole page aside to a picture of the page before, which River Pilot's
+/// history, all in one page, never has, so it showed a blank sheet and could
+/// stop halfway. A swipe over a preview frame reaches the window through the
+/// preview's isolated world (`page_preview.rs`).
+#[tauri::command]
+fn swipe_between_pages() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSEvent::isSwipeTrackingFromScrollEventsEnabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[tauri::command]
 fn startup_daemon_starting() -> bool {
     crate::hub::daemon_starting()
@@ -885,8 +905,6 @@ where
             #[cfg(target_os = "macos")]
             app.manage(EditMenu::new(edit, window.ns_window()?));
             #[cfg(target_os = "macos")]
-            crate::startup::swipe_between_pages(&window)?;
-            #[cfg(target_os = "macos")]
             if let Err(error) = crate::startup::suppress_writing_tools_affordance(&window) {
                 error!(
                     error = %format!("{error:#}"),
@@ -979,6 +997,7 @@ where
             frontend_loaded,
             startup_migration,
             startup_daemon_starting,
+            swipe_between_pages,
             daemon_waiting,
             ensure_daemon,
             history_state,

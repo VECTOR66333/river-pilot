@@ -39,7 +39,7 @@ export function watchWindow<T>(
     });
   return () => {
     disposed = true;
-    for (const stop of unlisten) stop();
+    for (const stop of unlisten.splice(0)) stop();
   };
 }
 
@@ -69,7 +69,7 @@ const CORNER_CLEARANCE = 10;
  * inside a rounded display corner of `radius` points.
  */
 export function cornerInset(radius: number) {
-  if (radius <= STATUS_CONTENT_BOTTOM) return 0;
+  if (!Number.isFinite(radius) || radius <= STATUS_CONTENT_BOTTOM) return 0;
   const rise = radius - STATUS_CONTENT_BOTTOM;
   return Math.ceil(radius - Math.sqrt(radius * radius - rise * rise) + CORNER_CLEARANCE);
 }

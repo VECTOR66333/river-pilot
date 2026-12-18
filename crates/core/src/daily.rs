@@ -341,31 +341,34 @@ impl Store {
                 if let (Some(parent), Some(_)) = (&parent, actor) {
                     self.check_steps(parent, &items)?;
                 }
-                let mut position = self.last_position(&date, parent.as_deref())?;
-                let mut added = Vec::new();
-                for text in items {
-                    position += 1.0;
-                    let mut block = Block {
-                        id: Uuid::new_v4().to_string(),
-                        date: date.clone(),
-                        parent: parent.clone(),
-                        position,
-                        checked: false,
-                        text,
-                        author: author.to_owned(),
-                        page: None,
-                        carried_from: None,
-                        carried_to: None,
-                        unread: false,
-                        touched: Vec::new(),
-                        created_at: now.clone(),
-                        updated_at: now.clone(),
-                        revision: 1,
-                    };
-                    mark(&mut block.unread, &mut block.touched, actor, &now);
-                    self.save_block(&block)?;
-                    added.push(block);
-                }
+                let added = self.atomically("daily_add", |store| {
+                    let mut position = store.last_position(&date, parent.as_deref())?;
+                    let mut added = Vec::new();
+                    for text in items {
+                        position += 1.0;
+                        let mut block = Block {
+                            id: Uuid::new_v4().to_string(),
+                            date: date.clone(),
+                            parent: parent.clone(),
+                            position,
+                            checked: false,
+                            text,
+                            author: author.to_owned(),
+                            page: None,
+                            carried_from: None,
+                            carried_to: None,
+                            unread: false,
+                            touched: Vec::new(),
+                            created_at: now.clone(),
+                            updated_at: now.clone(),
+                            revision: 1,
+                        };
+                        mark(&mut block.unread, &mut block.touched, actor, &now);
+                        store.save_block(&block)?;
+                        added.push(block);
+                    }
+                    Ok(added)
+                })?;
                 Ok(json!({"added": added}))
             }
             DailyOp::Check { block, checked } => {
@@ -418,14 +421,26 @@ impl Store {
                         );
                     }
                 }
-                let mut deleted = Vec::new();
-                for removed in subtree {
-                    self.conn
-                        .execute("DELETE FROM daily_blocks WHERE id=?1", [&removed.id])?;
-                    if let Some(page) = &removed.page {
-                        self.release_page(page)?;
+                let (deleted, files_to_remove) = self.atomically("daily_delete", |store| {
+                    let mut deleted = Vec::new();
+                    let mut files_to_remove = Vec::new();
+                    for removed in subtree {
+                        store
+                            .conn
+                            .execute("DELETE FROM daily_blocks WHERE id=?1", [&removed.id])?;
+                        if let Some(page) = &removed.page {
+                            store.release_page(page, &mut files_to_remove)?;
+                        }
+                        deleted.push(removed.id.clone());
                     }
-                    deleted.push(removed.id.clone());
+                    Ok((deleted, files_to_remove))
+                })?;
+                for path in files_to_remove {
+                    if let Err(error) = fs_err::remove_file(&path)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(%path, %error, "removing released daily attachment file");
+                    }
                 }
                 Ok(json!({"deleted": deleted}))
             }
@@ -451,8 +466,11 @@ impl Store {
                 mark(&mut page.unread, &mut page.touched, actor, &now);
                 block.page = Some(page.id.clone());
                 block.updated_at = now;
-                self.save_page(&page)?;
-                self.save_block(&block)?;
+                self.atomically("daily_create_page", |store| {
+                    store.save_page(&page)?;
+                    store.save_block(&block)?;
+                    Ok(())
+                })?;
                 Ok(json!(page))
             }
             DailyOp::UpdatePage {
@@ -481,19 +499,23 @@ impl Store {
                 Ok(json!(page))
             }
             DailyOp::Result { page, text, files } => {
-                let mut page = self.daily_page(&page)?;
-                for file in &files {
-                    self.link(file, &page.id)?;
-                }
-                page.results.push(Entry {
-                    at: now.clone(),
-                    author: author.to_owned(),
-                    text: nonempty(text, "text")?,
-                    files,
-                });
-                page.updated_at = now.clone();
-                mark(&mut page.unread, &mut page.touched, actor, &now);
-                self.save_page(&page)?;
+                let text = nonempty(text, "text")?;
+                let page = self.atomically("daily_result", |store| {
+                    let mut page = store.daily_page(&page)?;
+                    for file in &files {
+                        store.link(file, &page.id)?;
+                    }
+                    page.results.push(Entry {
+                        at: now.clone(),
+                        author: author.to_owned(),
+                        text,
+                        files,
+                    });
+                    page.updated_at = now.clone();
+                    mark(&mut page.unread, &mut page.touched, actor, &now);
+                    store.save_page(&page)?;
+                    Ok(page)
+                })?;
                 Ok(json!(page))
             }
             DailyOp::Insert {
@@ -560,20 +582,23 @@ impl Store {
             }
             DailyOp::Seen { block, page } => {
                 ensure!(actor.is_none(), "seen is for the Daily view");
-                if let Some(block) = block {
-                    let mut block = self.daily_block(&block)?;
-                    if block.unread {
-                        block.unread = false;
-                        self.save_block(&block)?;
+                self.atomically("daily_seen", |store| {
+                    if let Some(block) = block {
+                        let mut block = store.daily_block(&block)?;
+                        if block.unread {
+                            block.unread = false;
+                            store.save_block(&block)?;
+                        }
                     }
-                }
-                if let Some(page) = page {
-                    let mut page = self.daily_page(&page)?;
-                    if page.unread {
-                        page.unread = false;
-                        self.save_page(&page)?;
+                    if let Some(page) = page {
+                        let mut page = store.daily_page(&page)?;
+                        if page.unread {
+                            page.unread = false;
+                            store.save_page(&page)?;
+                        }
                     }
-                }
+                    Ok(())
+                })?;
                 Ok(json!({"unread": self.daily_unread()?.0}))
             }
             DailyOp::Attach { .. } => bail!("attach stores a file; use daily::run"),
@@ -584,41 +609,42 @@ impl Store {
     /// the items under them, to the end of `today`, once per day. Each
     /// original stays on its day, marked with the day it was carried to.
     fn carry_over(&mut self, today: &str, now: &str) -> Result<()> {
-        let done: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT date FROM daily_carried WHERE date=?1",
+        self.atomically("daily_carry_over", |store| {
+            let done: Option<String> = store
+                .conn
+                .query_row(
+                    "SELECT date FROM daily_carried WHERE date=?1",
+                    [today],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if done.is_some() {
+                return Ok(());
+            }
+            let previous: Option<String> = store.conn.query_row(
+                "SELECT MAX(date) FROM daily_blocks WHERE date<?1",
                 [today],
                 |row| row.get(0),
-            )
-            .optional()?;
-        if done.is_some() {
-            return Ok(());
-        }
-        let tx = self.conn.unchecked_transaction()?;
-        let previous: Option<String> = self.conn.query_row(
-            "SELECT MAX(date) FROM daily_blocks WHERE date<?1",
-            [today],
-            |row| row.get(0),
-        )?;
-        if let Some(previous) = previous {
-            let blocks = self.daily_blocks(&previous)?;
-            let mut position = self.last_position(today, None)?;
-            for original in blocks
-                .iter()
-                .filter(|b| b.parent.is_none() && !b.checked && b.carried_to.is_none())
-            {
-                position += 1.0;
-                self.copy_tree(&blocks, original, today, None, position, now)?;
-                let mut original = original.clone();
-                original.carried_to = Some(today.to_owned());
-                self.save_block(&original)?;
+            )?;
+            if let Some(previous) = previous {
+                let blocks = store.daily_blocks(&previous)?;
+                let mut position = store.last_position(today, None)?;
+                for original in blocks
+                    .iter()
+                    .filter(|b| b.parent.is_none() && !b.checked && b.carried_to.is_none())
+                {
+                    position += 1.0;
+                    store.copy_tree(&blocks, original, today, None, position, now)?;
+                    let mut original = original.clone();
+                    original.carried_to = Some(today.to_owned());
+                    store.save_block(&original)?;
+                }
             }
-        }
-        self.conn
-            .execute("INSERT INTO daily_carried VALUES(?1)", [today])?;
-        tx.commit()?;
-        Ok(())
+            store
+                .conn
+                .execute("INSERT INTO daily_carried VALUES(?1)", [today])?;
+            Ok(())
+        })
     }
 
     /// Copies `block` and everything under it to `date`. Subpages follow the
@@ -891,7 +917,7 @@ impl Store {
                 .all(|file| file.author == thread))
     }
 
-    fn release_page(&self, page: &str) -> Result<()> {
+    fn release_page(&self, page: &str, files_to_remove: &mut Vec<String>) -> Result<()> {
         let opened: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM daily_blocks WHERE json_extract(body,'$.page')=?1",
             [page],
@@ -913,13 +939,8 @@ impl Store {
             }
             self.conn
                 .execute("DELETE FROM daily_files WHERE id=?1", [&file.id])?;
-            if let Some(path) = &file.path {
-                match fs_err::remove_file(path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(error.into());
-                    }
-                    _ => {}
-                }
+            if let Some(path) = file.path {
+                files_to_remove.push(path);
             }
         }
         Ok(())
@@ -933,13 +954,15 @@ impl Store {
         page: &str,
         actor: Option<&str>,
     ) -> Result<DailyFile> {
-        let mut page = self.daily_page(page)?;
-        file.pages = vec![page.id.clone()];
-        self.save_file(&file)?;
-        mark(&mut page.unread, &mut page.touched, actor, &file.at);
-        page.updated_at = file.at.clone();
-        self.save_page(&page)?;
-        Ok(file)
+        self.atomically("daily_add_file", |store| {
+            let mut page = store.daily_page(page)?;
+            file.pages = vec![page.id.clone()];
+            store.save_file(&file)?;
+            mark(&mut page.unread, &mut page.touched, actor, &file.at);
+            page.updated_at = file.at.clone();
+            store.save_page(&page)?;
+            Ok(file)
+        })
     }
 
     /// The position after the last child of `parent` on `date`.

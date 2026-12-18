@@ -25,9 +25,11 @@ for display. When a message is delivered is not part of the message.
 
 ## Transcript memory
 
-Rust stores full history and serves message pages from SQLite. The UI releases a
-thread's loaded pages when its last viewer closes. Returning to a thread reloads
-its recent page and any pages needed to restore the saved reading position.
+Rust stores full history and serves message pages from SQLite. The UI keeps a
+thread's loaded pages after its last viewer closes, so returning to it renders
+with no read; only the cache's budget of idle threads and bytes drops them. A
+thread on a linked host is read again on return, and a page that reaches into
+the loaded range continues it.
 Startup requests the selected thread's page before metadata. Background histories
 stay unloaded. Scrolling toward the top loads earlier messages automatically,
 one page at a time, without moving the visible messages.

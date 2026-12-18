@@ -484,6 +484,11 @@ impl Page {
 /// wanted thread with no position, such as one a write cut short left with
 /// rows of two folds, is folded first, as `turns` folds the thread it reads.
 pub(crate) fn tail_folded(core: &Core, args: TailArgs) -> Result<Value> {
+    ensure!(
+        args.want.len() <= WANT,
+        "A sync wants {} threads; the most is {WANT}",
+        args.want.len()
+    );
     for thread in &args.want {
         let unfolded = {
             let reader = core.state.reader.lock();

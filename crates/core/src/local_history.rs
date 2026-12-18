@@ -1490,7 +1490,7 @@ fn copy_kept(conn: &mut Connection, old: &Path, id: &str, scope: Scope) -> Resul
             .context("opening the old database")?;
     }
     let copied = (|| -> Result<()> {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if attached {
             for table in kept(scope) {
                 let columns = common_columns(&tx, table)?;

@@ -461,7 +461,7 @@ impl Move {
             .iter()
             .filter(|m| m.placement == self.from)
             .count()
-            - restored;
+            .saturating_sub(restored);
         if width == 0 {
             return Ok(());
         }

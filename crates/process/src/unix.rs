@@ -545,10 +545,16 @@ pub fn default_interrupts(command: &mut Command) {
 }
 
 /// A pty a test gave a command as its controlling terminal (`in_terminal`):
-/// its master end, open while the test holds it.
+/// its master and slave ends, open with close-on-exec while the test holds
+/// it. Keeping an `O_NOCTTY` slave descriptor open in the parent prevents
+/// macOS's last-close `ttyclose` from detaching the session's controlling
+/// terminal when the child closes its slave descriptor before `exec`.
 #[cfg(any(test, feature = "test-hooks"))]
 pub struct Terminal {
+    // `_master` drops before `_slave` so closing the master can still
+    // hang up the session before the last slave descriptor closes.
     _master: std::os::fd::OwnedFd,
+    _slave: std::os::fd::OwnedFd,
 }
 
 /// Makes `command`'s child the leader of a session whose controlling
@@ -560,47 +566,71 @@ pub fn in_terminal(command: &mut Command) -> io::Result<Terminal> {
     use std::os::{fd::FromRawFd, unix::process::CommandExt};
     // ptsname returns a static buffer: callers take turns.
     static PTSNAME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = PTSNAME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: calls on a pty this opens and owns; ptsname's result is
-    // copied out while this holds `PTSNAME`, before another caller can
-    // overwrite it. The master is made close-on-exec by fcntl, not by
-    // posix_openpt, which takes only O_RDWR and O_NOCTTY on macOS.
-    let (master, slave) = unsafe {
-        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+    let (master, slave_path) = {
+        let _turn = PTSNAME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: calls on a pty this opens and owns; ptsname's result is
+        // copied out while this holds `PTSNAME`, before another caller can
+        // overwrite it. The master is made close-on-exec by fcntl, not by
+        // posix_openpt, which takes only O_RDWR and O_NOCTTY on macOS.
+        unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let master = std::os::fd::OwnedFd::from_raw_fd(fd);
+            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1
+                || libc::grantpt(fd) != 0
+                || libc::unlockpt(fd) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let name = libc::ptsname(fd);
+            if name.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            (master, std::ffi::CStr::from_ptr(name).to_owned())
+        }
+    };
+    // SAFETY: `slave_path` is a NUL-terminated path returned by `ptsname` for
+    // the unlocked pty `master`. `O_NOCTTY` avoids attaching it to this
+    // process's session, and `O_CLOEXEC` keeps it out of spawned children.
+    let slave = unsafe {
+        let fd = libc::open(
+            slave_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let master = std::os::fd::OwnedFd::from_raw_fd(fd);
-        if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1
-            || libc::grantpt(fd) != 0
-            || libc::unlockpt(fd) != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let name = libc::ptsname(fd);
-        if name.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        (master, std::ffi::CStr::from_ptr(name).to_owned())
+        std::os::fd::OwnedFd::from_raw_fd(fd)
     };
     // SAFETY: the closure runs in the child between fork and exec, and calls
-    // only setsid(2), open(2) and ioctl(2), which are async-signal-safe, on
-    // a path made before the fork.
+    // only setsid(2), open(2), ioctl(2) and close(2), which are
+    // async-signal-safe, on a path made before the fork.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            let fd = libc::open(slave.as_ptr(), libc::O_RDWR);
-            if fd < 0 || libc::ioctl(fd, libc::TIOCSCTTY as _, 0) == -1 {
+            let fd = libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if libc::ioctl(fd, libc::TIOCSCTTY as _, 0) == -1 {
+                let err = io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            libc::close(fd);
             Ok(())
         });
     }
-    Ok(Terminal { _master: master })
+    Ok(Terminal {
+        _master: master,
+        _slave: slave,
+    })
 }
 
 #[cfg(test)]
@@ -1061,16 +1091,16 @@ fn output_started(
         owned.child().stdout.take().map(|pipe| Box::new(pipe) as _),
         owned.child().stderr.take().map(|pipe| Box::new(pipe) as _),
     ];
+    let mut spawned = 0usize;
     for (which, pipe) in pipes.into_iter().enumerate() {
+        let Some(mut pipe) = pipe else { continue };
         let sender = sender.clone();
         thread("river-pilot-process-pipe", move || {
             let mut bytes = Vec::new();
-            let result = match pipe {
-                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
-                None => Ok(bytes),
-            };
+            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
             let _ = sender.send((which, result));
         })?;
+        spawned += 1;
     }
     drop(sender);
     match deadline {
@@ -1092,7 +1122,7 @@ fn output_started(
     }
     let status = owned.reap()?;
     let mut printed = [Vec::new(), Vec::new()];
-    for _ in 0..printed.len() {
+    for _ in 0..spawned {
         match receive(&read, deadline) {
             Some((which, Ok(bytes))) => printed[which] = bytes,
             Some((_, Err(error))) => return Err(error),
@@ -1349,7 +1379,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
     // forwarder's thread wakes still ends by it. A lock-free atomic, safe in
     // a signal handler.
     let _ = FIRST.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
-    let fd = SIGNALLED.load(Ordering::Relaxed);
+    let fd = SIGNALLED.load(Ordering::Acquire);
     if fd < 0 {
         return;
     }
@@ -1417,29 +1447,61 @@ pub fn forward_interrupts() -> io::Result<Forwarding> {
     if *started {
         return Ok(Forwarding { _private: () });
     }
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two descriptors `pipe` writes.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    let mut to_install = [false; 3];
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    for (index, &signal) in SIGNALS.iter().enumerate() {
+        to_install[index] = !ignored(signal)?;
     }
-    for fd in fds {
-        // SAFETY: `fd` is one of the pipe's, just made.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    let (read_end, write_end) = {
+        let mut fds = [0; 2];
+        #[cfg(target_os = "linux")]
+        // SAFETY: `fds` has room for the two descriptors `pipe2` writes.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
         }
-    }
-    let [read_end, write_end] = fds;
+        // SAFETY: both descriptors were just created by pipe/pipe2 and are owned here.
+        let (read_end, write_end) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        #[cfg(not(target_os = "linux"))]
+        for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
+            // SAFETY: `fd` is one of the pipe's, just made.
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        // Signal handlers must never block when the pipe is full.
+        // SAFETY: `write_end` is owned here; F_GETFL/F_SETFL are valid on pipe descriptors.
+        unsafe {
+            let flags = libc::fcntl(write_end.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(
+                    write_end.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                );
+            }
+        }
+        (read_end, write_end)
+    };
     thread("river-pilot-process-signals", move || {
+        // Keep read_end owned for the lifetime of the thread.
+        let read_fd = read_end.as_raw_fd();
         // The first interrupt; never returns once it has one.
-        if let Some(signal) = next(read_end) {
+        if let Some(signal) = next(read_fd) {
             #[cfg(test)]
             held(Hold::AfterRead);
             let signal = match FIRST.load(Ordering::SeqCst) {
                 0 => signal,
                 first => first,
             };
-            finish(signal, read_end);
+            finish(signal, read_fd);
         }
+        drop(read_end);
         // The pipe failed, which it does not: what waits for the end ends
         // the process itself. Set and told under the lock a waiter checks
         // it under, so none misses it.
@@ -1450,9 +1512,10 @@ pub fn forward_interrupts() -> io::Result<Forwarding> {
         GONE.store(true, Ordering::SeqCst);
         ENDING.1.notify_all();
     })?;
-    SIGNALLED.store(write_end, Ordering::Relaxed);
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        if ignored(signal)? {
+    let write_fd = write_end.into_raw_fd();
+    SIGNALLED.store(write_fd, Ordering::Release);
+    for (index, &signal) in SIGNALS.iter().enumerate() {
+        if !to_install[index] {
             continue;
         }
         // SAFETY: an all-zero `sigaction` is a valid value to fill in.
@@ -1670,7 +1733,7 @@ fn end_groups(live: &mut MutexGuard<'static, Live>, read_end: libc::c_int) {
 
 /// Wakes the forwarder's thread with 0, which no signal is.
 fn wake() {
-    let fd = SIGNALLED.load(Ordering::Relaxed);
+    let fd = SIGNALLED.load(Ordering::Acquire);
     let byte = 0u8;
     // SAFETY: `fd` is the pipe's write end, which stays open, and `byte` is
     // one valid byte.

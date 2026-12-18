@@ -347,3 +347,115 @@ fn a_synced_cache_cleared_pages_the_directory_then_syncs() -> Result<()> {
     assert_eq!(held(&client, "directory")?.len(), 3);
     Ok(())
 }
+
+#[test]
+fn invalid_limits_are_rejected_and_clear_resets_lag() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bad.sqlite").to_string_lossy().into_owned();
+    assert!(
+        SyncClient::new(
+            path.clone(),
+            "vm-ada".into(),
+            Limits {
+                budget_bytes: -1,
+                window_turns: 3,
+                wanted_threads: 10,
+                first_page_bytes: 1024,
+                page_bytes: 4096,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        SyncClient::new(
+            path,
+            "vm-ada".into(),
+            Limits {
+                budget_bytes: 1024,
+                window_turns: 0,
+                wanted_threads: 10,
+                first_page_bytes: 1024,
+                page_bytes: 4096,
+            },
+        )
+        .is_err()
+    );
+
+    let client = client(&dir)?;
+    client.announced(GENERATION.into(), 900)?;
+    assert_eq!(client.lag(), 900);
+    client.clear()?;
+    assert_eq!(client.lag(), 0);
+    assert!(client.set_budget(-5).is_err());
+    Ok(())
+}
+
+#[test]
+fn seeded_ffi_fuzz_never_panics_across_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let client = client(&dir)?;
+    let mut state = 0xff1_c0de_1234u64;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let valid_fixtures = [
+        fixture("directory-next")?,
+        fixture("directory-last")?,
+        fixture("sync-more")?,
+        fixture("sync-last")?,
+        fixture("sync-rebase")?,
+        fixture("turns-newest")?,
+        fixture("turns-before")?,
+    ];
+
+    for step in 0..250 {
+        match next_u64() % 10 {
+            0..=2 => {
+                let _ = client.next_call();
+            }
+            3..=4 => {
+                let payload = if step % 3 == 0 {
+                    valid_fixtures[(next_u64() as usize) % valid_fixtures.len()].clone()
+                } else {
+                    let len = (next_u64() as usize) % 128;
+                    let bytes: Vec<u8> = (0..len).map(|_| (next_u64() & 0xff) as u8).collect();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                let _ = client.reply(payload);
+            }
+            5 => {
+                let _ = client.refused();
+            }
+            6 => {
+                let head = next_u64() as i64;
+                let _ = client.announced(GENERATION.into(), head);
+                assert!(client.lag() >= 0);
+            }
+            7 => {
+                let thread = if next_u64() % 2 == 0 { SHIP } else { REVIEW };
+                let _ = client.open_thread(thread.into(), step as i64);
+                let _ = client.turns(thread.into());
+            }
+            8 => {
+                let budget = [-10, 0, 1024, 1 << 20][(next_u64() as usize) % 4];
+                let _ = client.set_budget(budget);
+                client.link_constrained(next_u64() % 2 == 0);
+                let _ = client.slow_for_seconds();
+            }
+            _ => {
+                if next_u64() % 4 == 0 {
+                    client.clear()?;
+                } else {
+                    client.behind();
+                    let _ = client.rows("directory".into());
+                    let _ = client.rows("turns".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}

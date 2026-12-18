@@ -18,7 +18,7 @@ use river_pilot_core::{
 use river_pilot_harness::{Class, Spec, tools::BoxFuture};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
 };
 
@@ -292,12 +292,11 @@ async fn dead_writer_cancels_in_flight_gated_workflow_without_read_eof_and_drain
 
     let serve_core = core.clone();
     let serve_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(server_rx).lines();
-        let first = lines
-            .next_line()
+        let mut reader = BufReader::new(server_rx);
+        let first = crate::run::read_bounded_line(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES)
             .await?
             .context("missing first call line")?;
-        serve_json_calls(&serve_core, first, &mut lines, &out).await
+        serve_json_calls(&serve_core, first, &mut reader, &out).await
     });
 
     // Wait until call 1's reply reached the writer task AND call 2's approval
@@ -441,12 +440,11 @@ async fn already_dead_writer_skips_queued_gated_workflow_before_spawning() -> Re
 
     let serve_core = core.clone();
     let serve_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(server_rx).lines();
-        let first = lines
-            .next_line()
+        let mut reader = BufReader::new(server_rx);
+        let first = crate::run::read_bounded_line(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES)
             .await?
             .context("missing first call line")?;
-        serve_json_calls(&serve_core, first, &mut lines, &out).await
+        serve_json_calls(&serve_core, first, &mut reader, &out).await
     });
 
     // Wait for the trailing ordinary mutation to run while `client_tx` is still
@@ -472,5 +470,321 @@ async fn already_dead_writer_skips_queued_gated_workflow_before_spawning() -> Re
         "queued gated workflow must never execute when writer is already closed"
     );
     assert!(item_row(&core, &thread_id, &skipped_item).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeded_chaos_concurrent_serve_json_calls_with_malformed_and_abrupt_disconnects()
+-> Result<()> {
+    ensure_registered();
+    let dir = tempfile::tempdir()?;
+    let (core, thread_id) = make_core(dir.path()).await?;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    let mut rng = Rng(0xc0de_babe_9876_5432);
+    let mut handles = Vec::new();
+    for conn_id in 0..16u64 {
+        let mode = (rng.next() % 5) as usize;
+        let core = core.clone();
+        let thread_id = thread_id.clone();
+        handles.push(tokio::spawn(async move {
+            let (mut client_tx, server_rx) = tokio::io::duplex(4096);
+            let (out, mut rx) = mpsc::channel::<Arc<str>>(32);
+            let mut expected_ok = 0usize;
+            let mut payload = Vec::new();
+            match mode {
+                0 => {
+                    for seq in 0..4u64 {
+                        let line = wire_call(
+                            conn_id * 100 + seq,
+                            Request::Act {
+                                action: Action::SetTitle {
+                                    id: thread_id.clone(),
+                                    title: format!("chaos-{conn_id}-{seq}"),
+                                },
+                            },
+                        )?;
+                        payload.extend_from_slice(line.as_bytes());
+                        expected_ok += 1;
+                    }
+                }
+                1 => {
+                    let line = wire_call(
+                        conn_id * 100,
+                        Request::Workflow {
+                            thread_id: thread_id.clone(),
+                            operation: "ext_control_calls_echo".into(),
+                            input: None,
+                        },
+                    )?;
+                    payload.extend_from_slice(line.as_bytes());
+                    payload.extend_from_slice(b"{not-valid-json\n");
+                    payload.extend_from_slice(line.as_bytes());
+                }
+                2 => {
+                    let line = wire_call(
+                        conn_id * 100,
+                        Request::Workflow {
+                            thread_id: thread_id.clone(),
+                            operation: "ext_control_calls_echo".into(),
+                            input: None,
+                        },
+                    )?;
+                    payload.extend_from_slice(line.as_bytes());
+                    payload.extend_from_slice(&[b'{', 0xff, 0xfe, b'\n']);
+                }
+                3 => {
+                    let line = wire_call(
+                        conn_id * 100,
+                        Request::Workflow {
+                            thread_id: thread_id.clone(),
+                            operation: "ext_control_calls_echo".into(),
+                            input: None,
+                        },
+                    )?;
+                    payload.extend_from_slice(line.as_bytes());
+                    payload.extend_from_slice(line.as_bytes());
+                    drop(rx);
+                    client_tx.write_all(&payload).await?;
+                    drop(client_tx);
+                    let mut reader = BufReader::new(server_rx);
+                    let first = crate::run::read_bounded_line(
+                        &mut reader,
+                        crate::run::MAX_CONTROL_LINE_BYTES,
+                    )
+                    .await?
+                    .context("missing first line")?;
+                    let (_r, write_closed) =
+                        serve_json_calls(&core, first, &mut reader, &out).await?;
+                    ensure!(write_closed, "dropped receiver must mark write_closed");
+                    return Ok(());
+                }
+                _ => {
+                    payload.extend_from_slice(b"{\"id\":1,\"request\":\"backend\"");
+                }
+            }
+            client_tx.write_all(&payload).await?;
+            drop(client_tx);
+            let mut reader = BufReader::new(server_rx);
+            let first =
+                crate::run::read_bounded_line(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES)
+                    .await?
+                    .context("missing first line")?;
+            let (read_closed, _) = serve_json_calls(&core, first, &mut reader, &out).await?;
+            drop(out);
+            let mut replies = Vec::new();
+            while let Some(reply) = rx.recv().await {
+                let decoded: Value = serde_json::from_str(&reply)
+                    .with_context(|| format!("invalid JSON reply: {reply}"))?;
+                replies.push(decoded);
+            }
+            ensure!(read_closed, "mode {mode} must terminate with read_closed");
+            ensure!(
+                !replies.is_empty(),
+                "mode {mode} must emit at least one JSON reply"
+            );
+            if expected_ok > 0 {
+                let ok_count = replies.iter().filter(|r| r.get("ok").is_some()).count();
+                ensure!(
+                    ok_count == expected_ok,
+                    "mode {mode} expected {expected_ok} ok replies, got {replies:?}"
+                );
+            }
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+
+    for handle in handles {
+        tokio::time::timeout(WAIT, handle)
+            .await
+            .context("chaos RPC connection timed out")???;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn framing_and_pipeline_limit_errors_abort_immediately_and_drop_held_calls() -> Result<()> {
+    ensure_registered();
+
+    {
+        let dir = tempfile::tempdir()?;
+        let (core, thread_id) = make_core(dir.path()).await?;
+        let initial_title = thread_row(&core, &thread_id).await?["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let (out, _stalled_rx) = mpsc::channel::<Arc<str>>(1);
+        out.try_send(Arc::from("{\"ok\":true}"))
+            .expect("pre-fill full outgoing queue");
+
+        let gate_id = "framing-error-full-queue";
+        let gate_item = format!("{thread_id}:{gate_id}");
+        let first_call = wire_call(
+            1,
+            Request::Workflow {
+                thread_id: thread_id.clone(),
+                operation: "ext_control_calls_gated".into(),
+                input: Some(json!({"id": gate_id, "text": "Abort on framing error"})),
+            },
+        )?;
+        client_tx.write_all(first_call.as_bytes()).await?;
+        client_tx.flush().await?;
+
+        let serve_core = core.clone();
+        let serve_out = out.clone();
+        let serve_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_rx);
+            let first =
+                crate::run::read_bounded_line(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES)
+                    .await?
+                    .context("missing first call line")?;
+            serve_json_calls(&serve_core, first, &mut reader, &serve_out).await
+        });
+
+        until("gated call waiting on approval (case 1)", || async {
+            Ok(item_row(&core, &thread_id, &gate_item)
+                .await?
+                .is_some_and(|item| item["state"] == "pending"))
+        })
+        .await?;
+
+        let queued_mutation = wire_call(
+            2,
+            Request::Act {
+                action: Action::SetTitle {
+                    id: thread_id.clone(),
+                    title: "Must Never Run After Framing Error".into(),
+                },
+            },
+        )?;
+        client_tx.write_all(queued_mutation.as_bytes()).await?;
+        client_tx.write_all(&[b'{', 0xff, 0xfe, b'\n']).await?;
+        client_tx.flush().await?;
+
+        let (read_closed, write_closed) = tokio::time::timeout(WAIT, serve_task)
+            .await
+            .context("serve_json_calls blocked on full out queue instead of aborting")???;
+        assert!(read_closed);
+        assert!(!write_closed);
+        until("in-flight gated call declined on framing error", || async {
+            Ok(item_row(&core, &thread_id, &gate_item)
+                .await?
+                .is_some_and(|item| item["state"] == "resolved" && item["text"] == "Declined"))
+        })
+        .await?;
+        assert_eq!(
+            thread_row(&core, &thread_id).await?["title"].as_str(),
+            Some(initial_title.as_str()),
+            "queued ordinary call must not execute after a framing error"
+        );
+    }
+
+    {
+        let dir = tempfile::tempdir()?;
+        let (core, thread_id) = make_core(dir.path()).await?;
+        let initial_title = thread_row(&core, &thread_id).await?["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (mut client_tx, server_rx) = tokio::io::duplex(256 * 1024);
+        let (out, mut rx) = mpsc::channel::<Arc<str>>(32);
+
+        let gate_id = "pipeline-limit-overflow";
+        let gate_item = format!("{thread_id}:{gate_id}");
+        let first_call = wire_call(
+            1,
+            Request::Workflow {
+                thread_id: thread_id.clone(),
+                operation: "ext_control_calls_gated".into(),
+                input: Some(json!({"id": gate_id, "text": "Abort on pipeline overflow"})),
+            },
+        )?;
+        client_tx.write_all(first_call.as_bytes()).await?;
+        client_tx.flush().await?;
+
+        let serve_core = core.clone();
+        let serve_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_rx);
+            let first =
+                crate::run::read_bounded_line(&mut reader, crate::run::MAX_CONTROL_LINE_BYTES)
+                    .await?
+                    .context("missing first call line")?;
+            let result = serve_json_calls(&serve_core, first, &mut reader, &out).await;
+            drop(out);
+            result
+        });
+
+        until("gated call waiting on approval (case 2)", || async {
+            Ok(item_row(&core, &thread_id, &gate_item)
+                .await?
+                .is_some_and(|item| item["state"] == "pending"))
+        })
+        .await?;
+
+        let mut flood = String::new();
+        for i in 0..=crate::run::MAX_HELD_CALLS {
+            flood.push_str(&wire_call(
+                (i + 2) as u64,
+                Request::Act {
+                    action: Action::SetTitle {
+                        id: thread_id.clone(),
+                        title: format!("Overflow Mutation {i}"),
+                    },
+                },
+            )?);
+        }
+        client_tx.write_all(flood.as_bytes()).await?;
+        client_tx.flush().await?;
+
+        let (read_closed, write_closed) = tokio::time::timeout(WAIT, serve_task)
+            .await
+            .context("serve_json_calls timed out on MAX_HELD_CALLS overflow")???;
+        assert!(read_closed);
+        assert!(!write_closed);
+
+        let mut replies = Vec::new();
+        while let Some(reply) = rx.recv().await {
+            replies.push(serde_json::from_str::<Value>(&reply)?);
+        }
+        assert_eq!(
+            replies.len(),
+            1,
+            "overflow must emit only the top-level error and zero queued call replies: {replies:?}"
+        );
+        assert!(
+            replies[0]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("too many pipelined control calls")),
+            "expected pipeline limit error, got {:?}",
+            replies[0]
+        );
+        until(
+            "in-flight gated call declined on pipeline overflow",
+            || async {
+                Ok(item_row(&core, &thread_id, &gate_item)
+                    .await?
+                    .is_some_and(|item| item["state"] == "resolved" && item["text"] == "Declined"))
+            },
+        )
+        .await?;
+        assert_eq!(
+            thread_row(&core, &thread_id).await?["title"].as_str(),
+            Some(initial_title.as_str()),
+            "none of the 256 queued calls may execute after MAX_HELD_CALLS overflow"
+        );
+    }
+
     Ok(())
 }

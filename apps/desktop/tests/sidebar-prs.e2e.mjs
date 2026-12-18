@@ -144,7 +144,7 @@ describe('Sidebar PR links', () => {
     await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, 'sidebar-pr-list.png'));
     await browser.keys('Escape');
     await popup.waitForDisplayed({ reverse: true });
-    await $('.sidebar-focus').moveTo();
+    await $('.sidebar-top .thread-search').moveTo();
     const alignment = await browser.execute(
       (ids) =>
         ids.map((id) => {

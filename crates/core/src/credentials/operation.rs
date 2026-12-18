@@ -85,6 +85,7 @@ impl Operation {
         cwd: &str,
         envs: &[(&str, &str)],
     ) -> Before<'_> {
+        let mut changing = self.enter_changing(program, args);
         let found = match self.slot(program, args, cwd, envs) {
             Some(slot) => {
                 let mut took = false;
@@ -104,7 +105,7 @@ impl Operation {
             None if quotes_remotes(program) => self.take(reading_before(program, cwd, envs).await),
             None => Arc::new(reading_before(program, cwd, envs).await),
         };
-        self.started(found, program, args, envs)
+        self.started(found, changing.take(), envs)
     }
 
     /// `before` for a caller that cannot await.
@@ -115,6 +116,7 @@ impl Operation {
         cwd: &str,
         envs: &[(&str, &str)],
     ) -> Before<'_> {
+        let mut changing = self.enter_changing(program, args);
         let found = match self.slot(program, args, cwd, envs) {
             Some(slot) => match slot.get() {
                 Some(found) if !partial_clone(found) => found.clone(),
@@ -132,7 +134,20 @@ impl Operation {
             }
             None => Arc::new(reading_before_blocking(program, cwd, envs)),
         };
-        self.started(found, program, args, envs)
+        self.started(found, changing.take(), envs)
+    }
+
+    fn enter_changing(&self, program: &str, args: &[&str]) -> ChangingGuard<'_> {
+        let changes = !changes_nothing(program, args);
+        if changes {
+            let mut state = self.lock();
+            state.changing += 1;
+            state.shared.clear();
+        }
+        ChangingGuard {
+            operation: self,
+            active: changes,
+        }
     }
 
     /// Where the shared reading in `cwd` with `envs` is kept; `None` for a
@@ -172,17 +187,7 @@ impl Operation {
         Arc::new(found)
     }
 
-    fn started(
-        &self,
-        found: Arc<Found>,
-        program: &str,
-        args: &[&str],
-        envs: &[(&str, &str)],
-    ) -> Before<'_> {
-        let changes = !changes_nothing(program, args);
-        if changes {
-            self.lock().changing += 1;
-        }
+    fn started(&self, found: Arc<Found>, changes: bool, envs: &[(&str, &str)]) -> Before<'_> {
         Before {
             found,
             operation: self,
@@ -390,6 +395,27 @@ fn redact(printed: &mut Vec<u8>, secrets: &[Vec<u8>]) {
     }
     out.extend_from_slice(&printed[from..]);
     *printed = out;
+}
+
+struct ChangingGuard<'op> {
+    operation: &'op Operation,
+    active: bool,
+}
+
+impl ChangingGuard<'_> {
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.active)
+    }
+}
+
+impl Drop for ChangingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.operation.lock();
+            state.changing -= 1;
+            state.shared.clear();
+        }
+    }
 }
 
 impl Drop for Before<'_> {

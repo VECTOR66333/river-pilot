@@ -470,10 +470,16 @@ async fn a_repeated_answer_does_not_reopen_a_retired_thread() -> Result<()> {
         .store
         .lock()
         .answer_question(&owner, &question, answers()?)?;
-    core.state
+    let (taken, _) = core
+        .state
         .store
         .lock()
         .take_answers(&owner, &Default::default())?;
+    assert_eq!(
+        taken[0]["awaitsRead"],
+        json!(true),
+        "a taken answer awaits the read mark its delivery sets"
+    );
     core.state.store.lock().set_delegate(&owner, false)?;
     core.state
         .store

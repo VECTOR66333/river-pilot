@@ -49,6 +49,7 @@ import { ThreadPrsPane } from './ThreadPrsPane';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
 import { supportsRichHtmlPreview } from './briefHtml';
 import { BriefBar, findWarpCaptain, type BriefBarDocument } from './BriefBar';
+import { downloadBrief } from './briefDownload';
 import { BriefList } from './BriefList';
 import { briefArchived, briefUnread, setBriefState, useBriefState } from './briefState';
 import { PlanList } from './PlanList';
@@ -696,7 +697,13 @@ export function RecordPane({
   );
   const commandsFor = (id: string) => editors.get(id)!;
   const [names, setNames] = useState<Record<string, string>>({});
-  const [tabMenu, setTabMenu] = useState<{ tab: WorkspaceTab; x: number; y: number }>();
+  const [tabMenu, setTabMenu] = useState<{
+    tab: WorkspaceTab;
+    x: number;
+    y: number;
+    /** The tab, where a menu item's toast shows. */
+    anchor: HTMLElement;
+  }>();
   const [tabMenuRemoteEntry, setTabMenuRemoteEntry] = useState<{
     tabId: string;
     remote: RemoteFileUrl | null;
@@ -3020,6 +3027,7 @@ export function RecordPane({
             tab,
             x: event.clientX,
             y: event.clientY,
+            anchor: event.currentTarget,
           });
         }}
       >
@@ -3732,6 +3740,11 @@ export function RecordPane({
                               ? () => referenceBrief(briefMeta)
                               : undefined
                           }
+                          onDownload={
+                            briefMeta?.kind === 'brief'
+                              ? (anchor) => void downloadBrief(briefMeta, anchor, fail)
+                              : undefined
+                          }
                           onToggleArchive={
                             briefMeta?.kind === 'brief'
                               ? (archived) => archiveBrief(briefMeta, archived, tab)
@@ -3906,6 +3919,11 @@ export function RecordPane({
                         onReference={
                           referenceBrief && briefMeta?.kind === 'brief'
                             ? () => referenceBrief(briefMeta)
+                            : undefined
+                        }
+                        onDownload={
+                          briefMeta?.kind === 'brief'
+                            ? (anchor) => void downloadBrief(briefMeta, anchor, fail)
                             : undefined
                         }
                         onToggleArchive={
@@ -4188,6 +4206,14 @@ export function RecordPane({
           (() => {
             const menuTab = tabs.find((item) => item.id === tabMenu.tab.id) ?? tabMenu.tab;
             const menuShareKey = shareKeyForTab(menuTab);
+            const menuArtifactId =
+              menuTab.kind === 'briefs'
+                ? menuTab.briefId
+                : menuTab.kind === 'plan'
+                  ? menuTab.artifactId
+                  : undefined;
+            const menuArtifact = menuArtifactId ? artifactMetadata(menuArtifactId) : undefined;
+            const menuBrief = menuArtifact?.kind === 'brief' ? menuArtifact : undefined;
             const hasOtherClosableTabs = tabs.some(
               (item) => !(item.id in closingTabs) && !item.pinned && item.id !== menuTab.id,
             );
@@ -4262,6 +4288,17 @@ export function RecordPane({
                     }}
                   >
                     Share
+                  </button>
+                )}
+                {menuBrief && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setTabMenu(undefined);
+                      void downloadBrief(menuBrief, tabMenu.anchor, fail);
+                    }}
+                  >
+                    Download brief
                   </button>
                 )}
                 {tabMenuCommands && (

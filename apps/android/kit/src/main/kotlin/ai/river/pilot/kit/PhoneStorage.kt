@@ -5,11 +5,10 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
@@ -52,6 +51,9 @@ internal class PhoneStorage(root: File, relay: String) {
 
     @Serializable
     data class Conversation(val host: String, val thread: String, val before: Long?, val items: List<Item>)
+
+    @Serializable
+    private data class HostHeader(val host: String)
 
     data class Cache(val hosts: List<HostState>, val transcripts: Map<ThreadKey, TranscriptState>)
 
@@ -127,27 +129,28 @@ internal class PhoneStorage(root: File, relay: String) {
         val snapshot = host.snapshot?.copy(warps = host.warps, repoUrls = host.repoUrls) ?: return
         val row = Sidebar(host.id, host.name, host.lastSeen, snapshot)
         val file = File(File(directory, "sidebar"), fileId(host.id))
-        val bytes = encodeSidebar(row, host)
-        if (bytes != null) {
-            replace(file) { it.write(bytes) }
+        if (writeSidebar(file, row, host)) {
             trim(file.parentFile!!)
         }
         // If even the smallest tier (host metadata + capabilities + warps with zero rows) still
         // exceeds SIDEBAR_BYTES, keep any previous cached sidebar intact rather than deleting it.
     }
 
-    private fun encodeSidebar(row: Sidebar, host: HostState): ByteArray? {
-        fun fit(snapshot: Snapshot): ByteArray? =
-            boundedRecord(row.copy(snapshot = snapshot), SIDEBAR_BYTES)
+    private fun writeSidebar(file: File, row: Sidebar, host: HostState): Boolean {
+        if (writeBoundedRecord(file, row, SIDEBAR_BYTES)) return true
 
-        val full = boundedRecord(row, SIDEBAR_BYTES)
-        if (full != null) return full
+        // Fallback tiers only run for >8 MiB snapshots: check fit with a zero-disk counting sink
+        // first so failing tiers never spill 8 MiB temp files to disk.
+        fun fit(snapshot: Snapshot): Boolean {
+            val candidate = row.copy(snapshot = snapshot)
+            return fitsWithinLimit(candidate, SIDEBAR_BYTES) &&
+                writeBoundedRecord(file, candidate, SIDEBAR_BYTES)
+        }
 
         // Keep the full sidebar when stripping non-pending items and repo URLs is enough.
         val snapshot = row.snapshot
         val pendingItems = snapshot.items.filter { it.isPendingRequest }
-        val compact = fit(snapshot.copy(items = pendingItems, repoUrls = null))
-        if (compact != null) return compact
+        if (fit(snapshot.copy(items = pendingItems, repoUrls = null))) return true
 
         // Fallback for large hosts whose full Snapshot exceeds SIDEBAR_BYTES: keep sidebarThreads
         // (synthesized from non-retired threads for older daemons), warps, capabilities,
@@ -187,22 +190,18 @@ internal class PhoneStorage(root: File, relay: String) {
                 sidebarThreads = sidebarRows,
                 retiredTitles = snapshot.retiredTitles,
             )
-        val lightBytes = fit(lightweight)
-        if (lightBytes != null) return lightBytes
+        if (fit(lightweight)) return true
 
         val withoutPending = lightweight.copy(items = emptyList())
-        val withoutPendingBytes = fit(withoutPending)
-        if (withoutPendingBytes != null) return withoutPendingBytes
+        if (fit(withoutPending)) return true
 
         val sidebarIds = sidebarRows.mapTo(HashSet()) { it.id }
         val scopedAlerts = snapshot.alerts.filterKeys { it in sidebarIds }
         val withoutRetired = withoutPending.copy(retiredTitles = null, alerts = scopedAlerts)
-        val withoutRetiredBytes = fit(withoutRetired)
-        if (withoutRetiredBytes != null) return withoutRetiredBytes
+        if (fit(withoutRetired)) return true
 
         val minimal = withoutRetired.copy(alerts = emptyMap())
-        val minimalBytes = fit(minimal)
-        if (minimalBytes != null) return minimalBytes
+        if (fit(minimal)) return true
 
         val cappedRows =
             sidebarRows
@@ -221,23 +220,29 @@ internal class PhoneStorage(root: File, relay: String) {
                         entry
                     }
                 }
-        val cappedBytes = fit(minimal.copy(sidebarThreads = cappedRows))
-        if (cappedBytes != null) return cappedBytes
+        if (fit(minimal.copy(sidebarThreads = cappedRows))) return true
 
         var low = 0
         var high = cappedRows.size - 1
-        var best: ByteArray? = null
+        var bestMid = -1
         while (low <= high) {
             val mid = (low + high) ushr 1
-            val attempt = fit(minimal.copy(sidebarThreads = cappedRows.take(mid)))
-            if (attempt != null) {
-                best = attempt
+            val attempt = row.copy(snapshot = minimal.copy(sidebarThreads = cappedRows.take(mid)))
+            if (fitsWithinLimit(attempt, SIDEBAR_BYTES)) {
+                bestMid = mid
                 low = mid + 1
             } else {
                 high = mid - 1
             }
         }
-        return best
+        if (bestMid >= 0) {
+            return writeBoundedRecord(
+                file,
+                row.copy(snapshot = minimal.copy(sidebarThreads = cappedRows.take(bestMid))),
+                SIDEBAR_BYTES,
+            )
+        }
+        return false
     }
 
     private fun truncateTitle(title: String): String {
@@ -249,8 +254,7 @@ internal class PhoneStorage(root: File, relay: String) {
 
     fun saveConversation(key: ThreadKey, state: TranscriptState?) {
         val folder = File(directory, "threads")
-        val name = fileId(key.host + "\u0000" + key.thread)
-        val file = File(folder, name)
+        val file = File(folder, fileId(key.host + "\u0000" + key.thread))
         if (state == null) {
             Files.deleteIfExists(file.toPath())
             return
@@ -260,8 +264,8 @@ internal class PhoneStorage(root: File, relay: String) {
             val text = item.text.take(4096)
             item.copy(
                 text = text,
-                textBytes = if (text.length < item.text.length) item.textBytes ?: item.text.toByteArray().size.toLong() else item.textBytes,
-                tool = item.tool?.let { tool -> tool.copy(output = null, outputBytes = tool.outputBytes ?: tool.output?.toByteArray()?.size?.toLong()) },
+                textBytes = if (text.length < item.text.length) item.textBytes ?: item.text.utf8ByteLength().toLong() else item.textBytes,
+                tool = item.tool?.let { tool -> tool.copy(output = null, outputBytes = tool.outputBytes ?: tool.output?.utf8ByteLength()?.toLong()) },
             )
         }
         while (true) {
@@ -270,9 +274,7 @@ internal class PhoneStorage(root: File, relay: String) {
                 return
             }
             val before = if (items.size < state.items.size) items.firstOrNull()?.seq ?: state.before else state.before
-            val bytes = boundedRecord(Conversation(key.host, key.thread, before, items), THREAD_BYTES)
-            if (bytes != null) {
-                replace(file) { it.write(bytes) }
+            if (writeBoundedRecord(file, Conversation(key.host, key.thread, before, items), THREAD_BYTES)) {
                 trim(folder)
                 return
             }
@@ -309,7 +311,7 @@ internal class PhoneStorage(root: File, relay: String) {
             val host =
                 runCatching {
                     file.inputStream().buffered().use { input ->
-                        RiverPilotJson.decodeFromStream<Conversation>(input).host
+                        RiverPilotJson.decodeFromStream<HostHeader>(input).host
                     }
                 }.getOrNull()
             if (host == hostId) Files.deleteIfExists(file.toPath())
@@ -318,25 +320,158 @@ internal class PhoneStorage(root: File, relay: String) {
 
     private class TooLarge : IOException()
 
-    /** Stop encoding at the file budget even if the host sent megabytes of tool arguments. */
-    private inline fun <reified T> boundedRecord(value: T, limit: Int): ByteArray? {
-        val bytes = ByteArrayOutputStream()
-        val sink = object : OutputStream() {
-            override fun write(byte: Int) {
-                if (bytes.size() >= limit) throw TooLarge()
-                bytes.write(byte)
-            }
+    /** Checks whether JSON-encoding `value` fits in `limit` bytes without writing temp files. */
+    private inline fun <reified T> fitsWithinLimit(value: T, limit: Int): Boolean {
+        val counter =
+            object : OutputStream() {
+                private var written = 0
 
-            override fun write(chunk: ByteArray, offset: Int, length: Int) {
-                if (length > limit - bytes.size()) throw TooLarge()
-                bytes.write(chunk, offset, length)
+                override fun write(b: Int) {
+                    if (written >= limit) throw TooLarge()
+                    written++
+                }
+
+                override fun write(chunk: ByteArray, offset: Int, length: Int) {
+                    if (length > limit - written) throw TooLarge()
+                    written += length
+                }
+            }
+        return try {
+            RiverPilotJson.encodeToStream(value, counter)
+            true
+        } catch (_: TooLarge) {
+            false
+        }
+    }
+
+    /**
+     * Unsynchronized bounded output stream that buffers in RAM up to [SPILL_THRESHOLD_BYTES]
+     * (never exceeding [limit], and never calling `toByteArray()`) and spills directly to the
+     * `.tmp` file only if a record grows larger than [SPILL_THRESHOLD_BYTES]. Failed `TooLarge`
+     * attempts within the spill threshold avoid creating/deleting `.tmp` on disk, while multi-MB
+     * sidebars stream directly to disk without multi-MB `ByteArrayOutputStream` doubling.
+     */
+    private class BoundedSpillOutputStream(
+        private val temp: File,
+        private val limit: Int,
+    ) : OutputStream() {
+        private val maxRam = minOf(limit, SPILL_THRESHOLD_BYTES)
+        private var buffer = ByteArray(minOf(maxRam, INITIAL_BUFFER_BYTES))
+        private var buffered = 0
+        private var written = 0
+        private var fileOut: FileOutputStream? = null
+
+        override fun write(b: Int) {
+            if (written >= limit) throw TooLarge()
+            if (buffered == buffer.size) {
+                if (fileOut == null && buffer.size < maxRam) {
+                    growBuffer(1)
+                } else {
+                    spillOrFlush()
+                }
+            }
+            buffer[buffered++] = b.toByte()
+            written++
+        }
+
+        override fun write(chunk: ByteArray, offset: Int, length: Int) {
+            if (length <= 0) return
+            if (length > limit - written) throw TooLarge()
+            written += length
+            if (fileOut == null) {
+                val needed = buffered + length
+                if (needed <= maxRam) {
+                    if (needed > buffer.size) growBuffer(length)
+                    System.arraycopy(chunk, offset, buffer, buffered, length)
+                    buffered = needed
+                    return
+                }
+                spillOrFlush()
+            }
+            val space = buffer.size - buffered
+            if (length <= space) {
+                System.arraycopy(chunk, offset, buffer, buffered, length)
+                buffered += length
+                return
+            }
+            if (buffered > 0) flushToDisk()
+            if (length >= buffer.size) {
+                fileOut!!.write(chunk, offset, length)
+            } else {
+                System.arraycopy(chunk, offset, buffer, 0, length)
+                buffered = length
             }
         }
-        return try {
+
+        fun commitToDisk() {
+            val out = fileOut ?: FileOutputStream(temp).also { fileOut = it }
+            if (buffered > 0) {
+                out.write(buffer, 0, buffered)
+                buffered = 0
+            }
+            out.close()
+            fileOut = null
+        }
+
+        fun abort() {
+            val out = fileOut
+            fileOut = null
+            if (out != null) {
+                runCatching { out.close() }
+                Files.deleteIfExists(temp.toPath())
+            }
+        }
+
+        private fun growBuffer(extra: Int) {
+            val minCap = buffered + extra
+            val nextCap = minOf(maxOf(buffer.size * 2, minCap), maxRam)
+            buffer = buffer.copyOf(nextCap)
+        }
+
+        private fun spillOrFlush() {
+            if (fileOut == null) {
+                val parent = temp.parentFile!!
+                if (!parent.isDirectory) Files.createDirectories(parent.toPath())
+                fileOut = FileOutputStream(temp)
+            }
+            flushToDisk()
+            if (buffer.size > STREAM_BUFFER_BYTES) {
+                buffer = ByteArray(STREAM_BUFFER_BYTES)
+            }
+        }
+
+        private fun flushToDisk() {
+            if (buffered > 0) {
+                fileOut!!.write(buffer, 0, buffered)
+                buffered = 0
+            }
+        }
+    }
+
+    /**
+     * Streams JSON through [BoundedSpillOutputStream] and atomically replaces `file` only when the
+     * record fits within `limit` bytes.
+     */
+    private inline fun <reified T> writeBoundedRecord(file: File, value: T, limit: Int): Boolean {
+        val parent = file.parentFile!!
+        if (!parent.isDirectory) Files.createDirectories(parent.toPath())
+        val temp = File(parent, file.name + ".tmp")
+        val sink = BoundedSpillOutputStream(temp, limit)
+        var moved = false
+        try {
             RiverPilotJson.encodeToStream(value, sink)
-            bytes.toByteArray()
-        } catch (oversized: TooLarge) {
-            null
+            sink.commitToDisk()
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            moved = true
+            return true
+        } catch (_: TooLarge) {
+            sink.abort()
+            return false
+        } finally {
+            if (!moved) {
+                sink.abort()
+                Files.deleteIfExists(temp.toPath())
+            }
         }
     }
 
@@ -359,6 +494,9 @@ internal class PhoneStorage(root: File, relay: String) {
         private const val COUNT = 8
         private const val THREAD_BYTES = 512 * 1024
         private const val SIDEBAR_BYTES = 8 * 1024 * 1024
+        private const val INITIAL_BUFFER_BYTES = 32 * 1024
+        private const val STREAM_BUFFER_BYTES = 16 * 1024
+        private const val SPILL_THRESHOLD_BYTES = 512 * 1024
         private const val MAX_FALLBACK_TITLE_CHARS = 512
         const val CACHE_BUDGET_BYTES: Long = COUNT.toLong() * (SIDEBAR_BYTES + THREAD_BYTES)
         private fun fileId(value: String) = UUID.nameUUIDFromBytes(value.toByteArray()).toString()

@@ -114,7 +114,7 @@ impl PageReply {
     /// Model-facing prompt framing built at turn send time (never shown raw to
     /// the user).
     pub fn prompt_body(&self) -> Result<String> {
-        let short_hash = &self.sha256[..self.sha256.len().min(12)];
+        let short_hash = &self.sha256[..self.sha256.floor_char_boundary(12)];
         let where_from = self.host.as_deref().unwrap_or("this machine");
         let review = if self.reviewed {
             "after reviewing it"
@@ -597,7 +597,7 @@ impl Store {
             )?;
             filled.push((rowid, serde_json::to_string(&message)?));
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.write_transaction()?;
         for (rowid, message) in &filled {
             tx.execute(
                 "UPDATE items SET body=json_set(body,'$.message',json(?2)) WHERE rowid=?1",

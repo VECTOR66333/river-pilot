@@ -7,7 +7,7 @@
 //! Security invariants preserved:
 //! - Files inside protected River Pilot directories (`strict_denied` or
 //!   non-worktree `data_denied`) are never captured or served through this path.
-//! - Source files are opened with [`crate::files::open_regular_nofollow`] and
+//! - Source files are opened with [`crate::files::open_canonical_file`] and
 //!   validated with [`crate::files::image_type`] and [`crate::files::MAX_IMAGE_BYTES`].
 //! - Reads from `<root>/captures/` go through [`crate::session::open_verified_subdir`]
 //!   and [`crate::files::read_image_anchored`] (`O_NOFOLLOW` on every component).
@@ -720,9 +720,15 @@ fn capture_refs_blocking(core: &Core, thread_id: &str, refs: Vec<String>) {
 
     for ref_path in refs {
         let joined = resolve_ref_path(&ref_path, &cwd, thread_tmpdir.as_deref());
+        if crate::session::has_git_metadata_component(&joined) {
+            continue;
+        }
         let Ok(resolved) = resolve_for_confinement(&joined) else {
             continue;
         };
+        if crate::session::has_git_metadata_component(&resolved) {
+            continue;
+        }
         match classify_protected(
             &resolved,
             canon_root.as_deref(),
@@ -844,7 +850,7 @@ fn commit_capture_rows(
 /// Opens `path` without following symlinks or blocking on FIFOs and validates
 /// that its contents are a supported image within [`MAX_IMAGE_BYTES`].
 fn read_valid_image_bytes(path: &Path) -> Option<(Vec<u8>, &'static str)> {
-    let (file, metadata) = files::open_regular_nofollow(path, "Image").ok()?;
+    let (file, metadata) = files::open_canonical_file(path, "Image").ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_IMAGE_BYTES as u64 {
         return None;
     }
@@ -962,6 +968,9 @@ pub(crate) async fn read_captured_image(
     cwd: &str,
 ) -> Result<Option<ImageDocument>> {
     let joined = join_document_path(path, cwd);
+    if crate::session::has_git_metadata_component(&joined) {
+        return Ok(None);
+    }
     let root = core.state.root.clone();
     let joined_for_check = joined.clone();
     let checked = tokio::task::spawn_blocking(move || {
@@ -969,6 +978,9 @@ pub(crate) async fn read_captured_image(
         let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
         // Fail closed when the requested path cannot be resolved for confinement.
         let canonical = resolve_for_confinement(&joined_for_check).ok()?;
+        if crate::session::has_git_metadata_component(&canonical) {
+            return None;
+        }
         let allowed = !matches!(
             classify_protected(&canonical, Some(&canon_root), &strict_denied, &data_denied,),
             ProtectedClass::Denied
@@ -1038,10 +1050,70 @@ pub(crate) async fn read_captured_image(
     Ok(None)
 }
 
-/// Serves a byte slice of a previously captured Markdown video from
-/// `<root>/captures/<thread_id>/` using an `O_NOFOLLOW`-anchored handle when
-/// the original path has been moved or swept (e.g. from `$TMPDIR`), preserving
-/// thread-visibility and withheld-flag checks.
+async fn find_matching_captures(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    path: &str,
+    cwd: &str,
+    canonical_str: &str,
+    joined_str: &str,
+) -> Result<Vec<(String, String)>> {
+    let core_query = core.clone();
+    let actor_query = actor.clone();
+    let policy_query = policy.clone();
+    let path_owned = path.to_owned();
+    let cwd_owned = cwd.to_owned();
+    let canonical_owned = canonical_str.to_owned();
+    let joined_owned = joined_str.to_owned();
+
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let reader = core_query.state.reader.lock();
+        let (withheld, _) = peer_withheld_threads(&reader, &actor_query, &policy_query)?;
+        let mut stmt = reader.conn.prepare(
+            "SELECT ic.thread_id, ic.capture_name, ic.canonical_path \
+             FROM image_captures ic \
+             CROSS JOIN threads t ON t.id = ic.thread_id \
+             WHERE json_extract(t.body, '$.host') = ?1 \
+               AND coalesce(json_extract(t.body, '$.deleted'), 0) = 0 \
+               AND ((ic.ref_path = ?2 AND (ic.cwd = ?3 OR ?3 = '')) \
+                    OR ic.canonical_path IN (?4, ?5)) \
+             ORDER BY ic.captured_at DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                core_query.state.host,
+                path_owned,
+                cwd_owned,
+                canonical_owned,
+                joined_owned
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (tid, name, recorded_canonical) = row?;
+            if crate::session::has_git_metadata_component(Path::new(&recorded_canonical)) {
+                continue;
+            }
+            if !withheld.contains(&tid) {
+                out.push((tid, name));
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await?
+}
+
 pub(crate) async fn read_captured_media_slice(
     core: &Core,
     actor: &Actor,
@@ -1079,57 +1151,8 @@ pub(crate) async fn read_captured_media_slice(
     let joined_str = joined.to_string_lossy().into_owned();
     let canonical_str = canonical.to_string_lossy().into_owned();
     let flag_seq_before = crate::store::current_flag_enable_seq();
-    let core_query = core.clone();
-    let actor_query = actor.clone();
-    let policy_query = policy.clone();
-    let path_owned = path.to_owned();
-    let cwd_owned = cwd.to_owned();
-
-    let matches: Vec<(String, String)> = tokio::task::spawn_blocking(move || -> Result<_> {
-        let reader = core_query.state.reader.lock();
-        let (withheld, _) = peer_withheld_threads(&reader, &actor_query, &policy_query)?;
-        let mut stmt = reader.conn.prepare(
-            "SELECT ic.thread_id, ic.capture_name, ic.canonical_path \
-             FROM image_captures ic \
-             CROSS JOIN threads t ON t.id = ic.thread_id \
-             WHERE json_extract(t.body, '$.host') = ?1 \
-               AND coalesce(json_extract(t.body, '$.deleted'), 0) = 0 \
-               AND ((ic.ref_path = ?2 AND (ic.cwd = ?3 OR ?3 = '')) \
-                    OR ic.canonical_path IN (?4, ?5)) \
-             ORDER BY ic.captured_at DESC",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                core_query.state.host,
-                path_owned,
-                cwd_owned,
-                canonical_str,
-                joined_str
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (tid, name, recorded_canonical) = row?;
-            if crate::session::has_git_metadata_component(Path::new(&recorded_canonical)) {
-                continue;
-            }
-            if !withheld.contains(&tid) {
-                out.push((tid, name));
-                if out.len() >= 10 {
-                    break;
-                }
-            }
-        }
-        Ok(out)
-    })
-    .await??;
+    let matches =
+        find_matching_captures(core, actor, policy, path, cwd, &canonical_str, &joined_str).await?;
 
     for (cap_thread_id, capture_name) in matches {
         if !is_single_normal_component(&cap_thread_id) || !is_single_normal_component(&capture_name)
@@ -1172,50 +1195,8 @@ async fn read_from_capture_table(
     canonical_str: &str,
 ) -> Result<Option<ImageDocument>> {
     let flag_seq_before = crate::store::current_flag_enable_seq();
-    let core_query = core.clone();
-    let actor_query = actor.clone();
-    let policy_query = policy.clone();
-    let path_owned = path.to_owned();
-    let cwd_owned = cwd.to_owned();
-    let canonical_owned = canonical_str.to_owned();
-    let joined_owned = joined_str.to_owned();
-
-    let matches: Vec<(String, String)> = tokio::task::spawn_blocking(move || -> Result<_> {
-        let reader = core_query.state.reader.lock();
-        let (withheld, _) = peer_withheld_threads(&reader, &actor_query, &policy_query)?;
-        let mut stmt = reader.conn.prepare(
-            "SELECT ic.thread_id, ic.capture_name \
-             FROM image_captures ic \
-             CROSS JOIN threads t ON t.id = ic.thread_id \
-             WHERE json_extract(t.body, '$.host') = ?1 \
-               AND coalesce(json_extract(t.body, '$.deleted'), 0) = 0 \
-               AND ((ic.ref_path = ?2 AND (ic.cwd = ?3 OR ?3 = '')) \
-                    OR ic.canonical_path IN (?4, ?5)) \
-             ORDER BY ic.captured_at DESC",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                core_query.state.host,
-                path_owned,
-                cwd_owned,
-                canonical_owned,
-                joined_owned
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (tid, name) = row?;
-            if !withheld.contains(&tid) {
-                out.push((tid, name));
-                if out.len() >= 10 {
-                    break;
-                }
-            }
-        }
-        Ok(out)
-    })
-    .await??;
+    let matches =
+        find_matching_captures(core, actor, policy, path, cwd, canonical_str, joined_str).await?;
 
     for (cap_thread_id, capture_name) in matches {
         if !is_single_normal_component(&cap_thread_id) || !is_single_normal_component(&capture_name)
@@ -1308,6 +1289,9 @@ fn lazy_backfill_assistant_cited(
     canon_root: &Path,
     canonical_target: &Path,
 ) -> Result<bool> {
+    if crate::session::has_git_metadata_component(canonical_target) {
+        return Ok(false);
+    }
     let (strict_denied, data_denied) = river_pilot_protected_roots(&core.state.root);
     if !matches!(
         classify_protected(

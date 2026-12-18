@@ -525,7 +525,7 @@ fn render(row: &Record, facts: &Facts) -> Result<Value> {
         "commit" | "head" | "worktree" => {
             let label = if kind != "worktree" {
                 let oid = nonempty(&data["oid"]).context("Commit activity missing oid")?;
-                let short = &oid[..oid.len().min(10)];
+                let short = &oid[..oid.floor_char_boundary(10)];
                 let branch = nonempty(&data["branch"]).map(|branch| format!("{branch} "));
                 let subject = nonempty(&data["subject"]).map(|subject| format!(" {subject}"));
                 format!(

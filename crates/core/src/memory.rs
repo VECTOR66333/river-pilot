@@ -1769,27 +1769,16 @@ impl Memory {
     /// failed note write is reported, but the state already matches the
     /// journal, and the next open rewrites the file. Derived files are the
     /// caller's, off the lock.
-    fn commit(&self, inner: &mut Inner, mut entry: Entry) -> Result<()> {
+    fn redact_entry(entry: Entry) -> Result<(Entry, String)> {
         let mut value = serde_json::to_value(&entry)?;
         crate::redact::value(&mut value);
-        entry = serde_json::from_value(value)?;
-        let mut line = serde_json::to_string(&entry)?;
-        line.push('\n');
-        if let Err(error) =
-            private_file::append(&self.journal_path(), line.as_bytes(), "memory journal")
-        {
-            // The record may be absent, partial, or complete but unsynced.
-            // Resync from the file before anything else is appended, so a
-            // fragment never gets another record glued behind it; until a
-            // resync succeeds, no mutation runs (`ready`).
-            if let Err(repair) = self.resync(inner) {
-                inner.recovery_due = Some(format!("{repair:#}"));
-            }
-            return Err(error);
-        }
-        Self::apply(inner, &entry)?;
-        self.publish(inner);
-        if let Some(note) = inner.notes.get(&entry.note) {
+        let entry: Entry = serde_json::from_value(value)?;
+        let line = serde_json::to_string(&entry)?;
+        Ok((entry, line))
+    }
+
+    fn write_note_file(&self, inner: &Inner, note_id: &str) -> Result<()> {
+        if let Some(note) = inner.notes.get(note_id) {
             private_file::write(
                 &self.note_path(&note.id),
                 note.file_text()?.as_bytes(),
@@ -1800,6 +1789,30 @@ impl Memory {
         Ok(())
     }
 
+    fn resync_on_journal_error(&self, inner: &mut Inner) {
+        if let Err(repair) = self.resync(inner) {
+            inner.recovery_due = Some(format!("{repair:#}"));
+        }
+    }
+
+    fn commit(&self, inner: &mut Inner, entry: Entry) -> Result<()> {
+        let (entry, mut line) = Self::redact_entry(entry)?;
+        line.push('\n');
+        if let Err(error) =
+            private_file::append(&self.journal_path(), line.as_bytes(), "memory journal")
+        {
+            // The record may be absent, partial, or complete but unsynced.
+            // Resync from the file before anything else is appended, so a
+            // fragment never gets another record glued behind it; until a
+            // resync succeeds, no mutation runs (`ready`).
+            self.resync_on_journal_error(inner);
+            return Err(error);
+        }
+        Self::apply(inner, &entry)?;
+        self.publish(inner);
+        self.write_note_file(inner, &entry.note)
+    }
+
     /// Commits `entries` through one atomic journal replacement — all of
     /// them durable before any is applied, so a crash leaves the batch
     /// whole or absent — then applies each and publishes once. The note
@@ -1808,10 +1821,8 @@ impl Memory {
         let mut lines = String::new();
         let mut redacted = Vec::with_capacity(entries.len());
         for entry in entries {
-            let mut value = serde_json::to_value(&entry)?;
-            crate::redact::value(&mut value);
-            let entry: Entry = serde_json::from_value(value)?;
-            lines.push_str(&serde_json::to_string(&entry)?);
+            let (entry, line) = Self::redact_entry(entry)?;
+            lines.push_str(&line);
             lines.push('\n');
             redacted.push(entry);
         }
@@ -1824,9 +1835,7 @@ impl Memory {
             private_file::read(&self.journal_path(), "memory journal")?.unwrap_or_default();
         journal.extend_from_slice(lines.as_bytes());
         if let Err(error) = private_file::write(&self.journal_path(), &journal, "memory journal") {
-            if let Err(repair) = self.resync(inner) {
-                inner.recovery_due = Some(format!("{repair:#}"));
-            }
+            self.resync_on_journal_error(inner);
             return Err(error);
         }
         for entry in &redacted {
@@ -1834,14 +1843,7 @@ impl Memory {
         }
         self.publish(inner);
         for entry in &redacted {
-            if let Some(note) = inner.notes.get(&entry.note) {
-                private_file::write(
-                    &self.note_path(&note.id),
-                    note.file_text()?.as_bytes(),
-                    "memory note",
-                )
-                .context("the change is journaled; its note file is rewritten at the next open")?;
-            }
+            self.write_note_file(inner, &entry.note)?;
         }
         Ok(())
     }

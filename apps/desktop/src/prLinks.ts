@@ -1,6 +1,7 @@
 import type { Link, Root, RootContent, Text } from 'mdast';
 import type { Plugin } from 'unified';
 import type { PrContext } from './githubRepositories';
+import { escapeRegex } from './linkClassifier';
 
 interface Repository {
   url: string;
@@ -307,7 +308,7 @@ function namesOtherRepository(text: string, context: Context): boolean {
   }
   for (const [name, repositories] of known) {
     if (repositories.every((repository) => repository.path === workspace.path)) continue;
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escaped = escapeRegex(name);
     if (new RegExp(`(?<![\\p{L}\\p{N}_/.-])${escaped}(?![\\p{L}\\p{N}_/-])`, 'iu').test(text))
       return true;
   }

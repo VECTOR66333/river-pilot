@@ -24,7 +24,7 @@ use river_pilot_core::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{broadcast, mpsc},
 };
 
@@ -100,6 +100,83 @@ pub const LOCAL_HISTORY_RETRY: &str = "local-history-retry";
 
 /// Lines a plain control-socket command's writer holds.
 const SESSION_QUEUE: usize = 32;
+pub(crate) const MAX_CONTROL_LINE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_HANDSHAKE_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HELD_CALLS: usize = 256;
+
+struct SocketGuard {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64, i64, i64)>,
+    #[cfg(target_os = "linux")]
+    pinned_inode: Option<std::os::fd::OwnedFd>,
+    armed: bool,
+}
+
+impl SocketGuard {
+    fn capture(path: PathBuf) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            fs_err::symlink_metadata(&path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+        };
+        #[cfg(target_os = "linux")]
+        let pinned_inode = {
+            use rustix::fs::{CWD, Mode, OFlags, openat};
+            openat(
+                CWD,
+                &path,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()
+        };
+        Self {
+            path,
+            #[cfg(unix)]
+            identity,
+            #[cfg(target_os = "linux")]
+            pinned_inode,
+            armed: true,
+        }
+    }
+
+    fn unlink(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some((dev, ino, ctime, ctime_nsec)) = self.identity else {
+                return;
+            };
+            if let Ok(meta) = fs_err::symlink_metadata(&self.path)
+                && meta.dev() == dev
+                && meta.ino() == ino
+                && meta.ctime() == ctime
+                && meta.ctime_nsec() == ctime_nsec
+            {
+                let _ = fs_err::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs_err::remove_file(&self.path);
+        }
+        #[cfg(target_os = "linux")]
+        drop(self.pinned_inode.take());
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.unlink();
+    }
+}
 
 /// How a daemon's [`run_daemon`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +309,7 @@ async fn run_daemon_inner(
         return Ok(Stopped::Done);
     }
     let listener = bind(dirs)?;
+    let mut socket_guard = SocketGuard::capture(dirs.socket.clone());
     let exclusive = match take_store(dirs, executable.as_deref()).await? {
         Took::Store(exclusive) => exclusive,
         Took::StayDown(other) => {
@@ -240,8 +318,8 @@ async fn run_daemon_inner(
                 holder = %other.display(),
                 "another app holds this store; staying down until this app starts again"
             );
+            socket_guard.unlink();
             drop(listener);
-            let _ = fs_err::remove_file(&dirs.socket);
             return Ok(Stopped::Done);
         }
     };
@@ -552,6 +630,8 @@ async fn run_daemon_inner(
         core.state.agent.shutdown();
         let settled = core.state.agent.settle_external_approvals(&core);
         river_pilot_core::process::record_stop(&core);
+        // Unlink before closing the listener so a replacement daemon keeps its socket.
+        socket_guard.unlink();
         drop(sessions);
         // Drain most WAL frames before returning so final shutdown checkpoint
         // after `drop(runtime)` completes in milliseconds; do not mark `clean`
@@ -567,7 +647,6 @@ async fn run_daemon_inner(
         if let Some(slot) = shutdown_core {
             *slot = Some(core.clone());
         }
-        fs_err::remove_file(&dirs.socket).ok();
         let restart = match stopped {
             Ok(restart) => {
                 settled?;
@@ -1304,6 +1383,13 @@ impl Focus {
     }
 }
 
+async fn write_json_error<W: AsyncWriteExt + Unpin>(writer: &mut W, error: impl std::fmt::Display) {
+    let line = format!("{}\n", json!({ "error": error.to_string() }));
+    let _ = writer.write_all(line.as_bytes()).await;
+    let _ = writer.flush().await;
+    let _ = writer.shutdown().await;
+}
+
 #[expect(clippy::too_many_arguments, reason = "one connection's whole context")]
 async fn serve(
     stream: AsyncLocalStream,
@@ -1342,10 +1428,7 @@ async fn serve(
             read_bounded_line(&mut reader, 4096),
         )
         .await;
-        let line = format!("{}\n", json!({ "error": reason }));
-        let _ = writer.write_all(line.as_bytes()).await;
-        let _ = writer.flush().await;
-        let _ = writer.shutdown().await;
+        write_json_error(&mut writer, reason).await;
         return Ok(());
     }
     let (reader, mut writer) = stream.into_split();
@@ -1361,10 +1444,7 @@ async fn serve(
                 error = %format!("{error:#}"),
                 "refused oversized or invalid first line on control socket"
             );
-            let line = format!("{}\n", json!({ "error": format!("{error:#}") }));
-            let _ = writer.write_all(line.as_bytes()).await;
-            let _ = writer.flush().await;
-            let _ = writer.shutdown().await;
+            write_json_error(&mut writer, format!("{error:#}")).await;
             return Ok(());
         }
     };
@@ -1372,18 +1452,24 @@ async fn serve(
         return match parsed {
             Ok(request) => serve_iroh_proxy(core, request, reader, writer).await,
             Err(error) => {
-                let line = format!("{}\n", json!({ "error": format!("{error:#}") }));
-                let _ = writer.write_all(line.as_bytes()).await;
-                let _ = writer.flush().await;
-                let _ = writer.shutdown().await;
+                write_json_error(&mut writer, format!("{error:#}")).await;
                 Ok(())
             }
         };
     }
-    let mut lines = reader.lines();
     if first.starts_with(r#"{"hello":"#) {
         return serve_link(
-            &first, lines, heard_by, writer, core, events, focus, host, version, &clients, peer_pid,
+            &first,
+            reader.lines(),
+            heard_by,
+            writer,
+            core,
+            events,
+            focus,
+            host,
+            version,
+            &clients,
+            peer_pid,
         )
         .await;
     }
@@ -1433,7 +1519,8 @@ async fn serve(
         out.send(json!({ "draining": true }).to_string().into())
             .await
             .context("the drain's writer is gone")?;
-        while let Ok(Some(_)) = lines.next_line().await {}
+        let mut discard = [0u8; 256];
+        while matches!(reader.read(&mut discard).await, Ok(n) if n > 0) {}
         info!("the upgrade's drain ended");
         drop(out);
         return writing.await?.map_err(Into::into);
@@ -1445,7 +1532,7 @@ async fn serve(
         }
         line if line.starts_with('{') => {
             let (read_closed, write_closed) =
-                serve_json_calls(core, line.to_owned(), &mut lines, &out).await?;
+                serve_json_calls(core, line.to_owned(), &mut reader, &out).await?;
             drop(out);
             let write_result = writing.await?;
             return if read_closed || write_closed {
@@ -1495,10 +1582,12 @@ async fn serve(
 pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
     core: &Core,
     first: String,
-    lines: &mut tokio::io::Lines<BufReader<R>>,
+    reader: &mut BufReader<R>,
     out: &mpsc::Sender<Arc<str>>,
 ) -> Result<(bool, bool)> {
     let mut held = std::collections::VecDeque::<String>::new();
+    // Keep consumed bytes across cancellation inside tokio::select!.
+    let mut partial = Vec::new();
     let mut read_closed = false;
     let mut write_closed = false;
     let mut line = first;
@@ -1513,6 +1602,7 @@ pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
                 session::eval_call(&task_core, &line, Actor::User, None).await
             });
             let mut completed = false;
+            let mut protocol_error = false;
             while cancel_on_eof && !read_closed && !write_closed {
                 tokio::select! {
                     done = &mut task => {
@@ -1527,11 +1617,43 @@ pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
                         task.abort();
                         write_closed = true;
                     }
-                    next = lines.next_line() => match next {
-                        Ok(Some(next)) => held.push_back(next),
-                        Ok(None) | Err(_) => {
+                    next = read_bounded_line_into(reader, &mut partial, MAX_CONTROL_LINE_BYTES) => match next {
+                        Ok(Some(next)) if held.len() < MAX_HELD_CALLS => held.push_back(next),
+                        Ok(Some(_)) => {
+                            task.abort();
+                            held.clear();
+                            read_closed = true;
+                            protocol_error = true;
+                            if matches!(
+                                out.try_send(
+                                    json!({"error": format!("too many pipelined control calls (limit {MAX_HELD_CALLS})")})
+                                        .to_string()
+                                        .into(),
+                                ),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                write_closed = true;
+                            }
+                        }
+                        Ok(None) => {
                             task.abort();
                             read_closed = true;
+                        }
+                        Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
+                            task.abort();
+                            read_closed = true;
+                        }
+                        Err(error) => {
+                            task.abort();
+                            held.clear();
+                            read_closed = true;
+                            protocol_error = true;
+                            if matches!(
+                                out.try_send(json!({"error": format!("{error:#}")}).to_string().into()),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                write_closed = true;
+                            }
                         }
                     },
                 }
@@ -1540,7 +1662,7 @@ pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
                 match task.await {
                     Ok(answered) => {
                         let reply = answered?;
-                        if !write_closed && out.send(reply).await.is_err() {
+                        if !write_closed && !protocol_error && out.send(reply).await.is_err() {
                             write_closed = true;
                         }
                     }
@@ -1552,13 +1674,29 @@ pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
         let next = match held.pop_front() {
             Some(next) => Some(next),
             None if read_closed => None,
-            None => match lines.next_line().await {
-                Ok(Some(next)) => Some(next),
-                Ok(None) | Err(_) => {
-                    read_closed = true;
-                    None
+            None => {
+                match read_bounded_line_into(reader, &mut partial, MAX_CONTROL_LINE_BYTES).await {
+                    Ok(Some(next)) => Some(next),
+                    Ok(None) => {
+                        read_closed = true;
+                        None
+                    }
+                    Err(error) => {
+                        if !write_closed
+                            && matches!(
+                                out.try_send(
+                                    json!({"error": format!("{error:#}")}).to_string().into()
+                                ),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            )
+                        {
+                            write_closed = true;
+                        }
+                        read_closed = true;
+                        None
+                    }
                 }
-            },
+            }
         };
         match next {
             Some(next) if next.starts_with('{') => line = next,
@@ -1571,11 +1709,19 @@ pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
 /// Reads one newline-delimited line up to `max_bytes`, preserving any
 /// subsequent bytes in `reader`. Rejects lines exceeding `max_bytes` before
 /// allocating unbounded memory.
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>> {
     let mut buf = Vec::new();
+    read_bounded_line_into(reader, &mut buf, max_bytes).await
+}
+
+pub(crate) async fn read_bounded_line_into<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<String>> {
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
@@ -1587,7 +1733,8 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
         if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if buf.len() + take > max_bytes {
-                bail!("control socket first line exceeds {max_bytes} bytes");
+                buf.clear();
+                bail!("control socket line exceeds {max_bytes} bytes");
             }
             buf.extend_from_slice(&chunk[..take]);
             reader.consume(take);
@@ -1595,19 +1742,21 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
         }
         let avail = chunk.len();
         if buf.len() + avail > max_bytes {
-            bail!("control socket first line exceeds {max_bytes} bytes");
+            buf.clear();
+            bail!("control socket line exceeds {max_bytes} bytes");
         }
         buf.extend_from_slice(chunk);
         reader.consume(avail);
     }
-    if buf.ends_with(b"\n") {
-        buf.pop();
-        if buf.ends_with(b"\r") {
-            buf.pop();
+    let mut bytes = std::mem::take(buf);
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
         }
     }
-    String::from_utf8(buf)
-        .context("control socket first line is not valid UTF-8")
+    String::from_utf8(bytes)
+        .context("control socket line is not valid UTF-8")
         .map(Some)
 }
 
@@ -1717,10 +1866,7 @@ where
     let stream = match opened {
         Ok(stream) => stream,
         Err(error) => {
-            let line = format!("{}\n", json!({ "error": format!("{error:#}") }));
-            let _ = unix_write.write_all(line.as_bytes()).await;
-            let _ = unix_write.flush().await;
-            let _ = unix_write.shutdown().await;
+            write_json_error(&mut unix_write, format!("{error:#}")).await;
             return Ok(());
         }
     };
@@ -2870,5 +3016,150 @@ mod protocol_tests {
         );
         server.abort();
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_guard_never_unlinks_replacement_daemons_newer_socket_inode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sock = dir.path().join("control.sock");
+
+        let old_listener = std::os::unix::net::UnixListener::bind(&sock)?;
+        let mut old_guard = SocketGuard::capture(sock.clone());
+        drop(old_listener);
+
+        fs_err::remove_file(&sock)?;
+        let new_listener = std::os::unix::net::UnixListener::bind(&sock)?;
+        let mut new_guard = SocketGuard::capture(sock.clone());
+
+        old_guard.unlink();
+        drop(old_guard);
+        assert!(
+            sock.exists(),
+            "old daemon must never unlink replacement daemon's live socket"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&sock).is_ok(),
+            "replacement daemon's socket must remain connectable"
+        );
+
+        new_guard.unlink();
+        drop(new_listener);
+        assert!(!sock.exists(), "owner guard must unlink its own socket");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_enforces_limit_utf8_and_random_chunk_splits() -> Result<()> {
+        let exact = b"12345\n";
+        let mut reader = BufReader::new(&exact[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 6).await?,
+            Some("12345".to_owned())
+        );
+        assert_eq!(read_bounded_line(&mut reader, 6).await?, None);
+
+        let too_big = b"123456\n";
+        let mut reader = BufReader::new(&too_big[..]);
+        assert!(read_bounded_line(&mut reader, 6).await.is_err());
+
+        let bad_utf8 = [0xffu8, 0xfe, b'\n'];
+        let mut reader = BufReader::new(&bad_utf8[..]);
+        assert!(read_bounded_line(&mut reader, 32).await.is_err());
+
+        struct SplitReader<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+            seed: u64,
+        }
+        impl tokio::io::AsyncRead for SplitReader<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pos >= self.bytes.len() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let mut x = self.seed;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.seed = x;
+                let n = (((x as usize) % 7) + 1)
+                    .min(self.bytes.len() - self.pos)
+                    .min(buf.remaining());
+                buf.put_slice(&self.bytes[self.pos..self.pos + n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let wire = b"first\r\nsecond\n\xE2\x9C\x93 third";
+        for s in 1u64..=16 {
+            let mut reader = BufReader::new(SplitReader {
+                bytes: wire,
+                pos: 0,
+                seed: s.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            });
+            assert_eq!(
+                read_bounded_line(&mut reader, 64).await?,
+                Some("first".to_owned())
+            );
+            assert_eq!(
+                read_bounded_line(&mut reader, 64).await?,
+                Some("second".to_owned())
+            );
+            assert_eq!(
+                read_bounded_line(&mut reader, 64).await?,
+                Some("✓ third".to_owned())
+            );
+            assert_eq!(read_bounded_line(&mut reader, 64).await?, None);
+        }
+
+        use std::future::Future as _;
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(rx);
+        let mut partial = Vec::new();
+        tx.write_all(b"{\"id\":1,\"part\":\"he").await?;
+        tx.flush().await?;
+        {
+            let mut fut = std::pin::pin!(read_bounded_line_into(&mut reader, &mut partial, 128));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(!partial.is_empty(), "prefix must be buffered across cancel");
+        tx.write_all(b"llo\"}\n").await?;
+        tx.flush().await?;
+        drop(tx);
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut partial, 128).await?,
+            Some(r#"{"id":1,"part":"hello"}"#.to_owned())
+        );
+        assert_eq!(
+            read_bounded_line_into(&mut reader, &mut partial, 128).await?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_iroh_proxy_request_handles_edge_cases() {
+        assert!(parse_iroh_proxy_request(r#"{"request":"act","text":"\"irohProxy\""}"#).is_none());
+        let ok = parse_iroh_proxy_request(r#"{"irohProxy":"abc123","host":"box"}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.iroh_proxy, "abc123");
+        assert_eq!(ok.host.as_deref(), Some("box"));
+        assert!(
+            parse_iroh_proxy_request(r#"{"irohProxy":"abc123","relays":["https://evil"]}"#)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_iroh_proxy_request(r#"{"irohProxy":123}"#)
+                .unwrap()
+                .is_err()
+        );
     }
 }

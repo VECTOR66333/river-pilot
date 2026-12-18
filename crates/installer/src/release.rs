@@ -1521,6 +1521,7 @@ struct TopLevelStatusScanner {
     expect_key: bool,
     in_string: bool,
     escape: bool,
+    overflowed: bool,
     phase: ScanPhase,
     buf: Vec<u8>,
 }
@@ -1536,6 +1537,14 @@ enum ScanPhase {
 }
 
 impl TopLevelStatusScanner {
+    fn push_captured(&mut self, byte: u8) {
+        if self.buf.len() < 64 {
+            self.buf.push(byte);
+        } else {
+            self.overflowed = true;
+        }
+    }
+
     fn feed(&mut self, bytes: &[u8]) -> Option<String> {
         for &b in bytes {
             if self.in_string {
@@ -1544,9 +1553,16 @@ impl TopLevelStatusScanner {
                     if matches!(
                         self.phase,
                         ScanPhase::CapturingKey | ScanPhase::CapturingValue
-                    ) && self.buf.len() < 64
-                    {
-                        self.buf.push(b);
+                    ) {
+                        match b {
+                            b'"' | b'\\' | b'/' => self.push_captured(b),
+                            b'b' => self.push_captured(0x08),
+                            b'f' => self.push_captured(0x0c),
+                            b'n' => self.push_captured(b'\n'),
+                            b'r' => self.push_captured(b'\r'),
+                            b't' => self.push_captured(b'\t'),
+                            _ => self.overflowed = true,
+                        }
                     }
                     continue;
                 }
@@ -1558,18 +1574,21 @@ impl TopLevelStatusScanner {
                     self.in_string = false;
                     match self.phase {
                         ScanPhase::CapturingKey => {
-                            if self.buf == b"status" {
+                            if !self.overflowed && self.buf == b"status" {
                                 self.phase = ScanPhase::AfterStatusKey;
                             } else {
                                 self.phase = ScanPhase::Idle;
                             }
                             self.buf.clear();
+                            self.overflowed = false;
                         }
                         ScanPhase::CapturingValue => {
-                            let value = String::from_utf8(std::mem::take(&mut self.buf)).ok();
+                            let overflowed = self.overflowed;
+                            let bytes = std::mem::take(&mut self.buf);
+                            self.overflowed = false;
                             self.phase = ScanPhase::Idle;
-                            if value.is_some() {
-                                return value;
+                            if !overflowed && let Ok(value) = String::from_utf8(bytes) {
+                                return Some(value);
                             }
                         }
                         _ => {}
@@ -1579,9 +1598,8 @@ impl TopLevelStatusScanner {
                 if matches!(
                     self.phase,
                     ScanPhase::CapturingKey | ScanPhase::CapturingValue
-                ) && self.buf.len() < 64
-                {
-                    self.buf.push(b);
+                ) {
+                    self.push_captured(b);
                 }
                 continue;
             }
@@ -1600,6 +1618,7 @@ impl TopLevelStatusScanner {
                 if b == b'"' {
                     self.in_string = true;
                     self.buf.clear();
+                    self.overflowed = false;
                     self.phase = ScanPhase::CapturingValue;
                     continue;
                 }
@@ -1611,6 +1630,7 @@ impl TopLevelStatusScanner {
                     self.in_string = true;
                     if self.obj_depth == 1 && self.arr_depth == 0 && self.expect_key {
                         self.buf.clear();
+                        self.overflowed = false;
                         self.phase = ScanPhase::CapturingKey;
                     }
                 }
@@ -3404,5 +3424,59 @@ mod tests {
             compare_commits_with(&transport, REPOSITORY, "11111111", "22222222").unwrap(),
             "ahead"
         );
+    }
+
+    #[test]
+    fn top_level_status_scanner_rejects_overflow_and_handles_random_chunk_splits() {
+        let overlong = format!(r#"{{"status":"{}"}}"#, "a".repeat(70));
+        let mut scanner = TopLevelStatusScanner::default();
+        assert_eq!(scanner.feed(overlong.as_bytes()), None);
+
+        let cases: &[(&str, Option<&str>)] = &[
+            (
+                r#"{"nested":{"status":"wrong"},"arr":[{"status":"nope"}],"status":"ahead"}"#,
+                Some("ahead"),
+            ),
+            (
+                r#"{"note":"quote\"and\\","status":"behind"}"#,
+                Some("behind"),
+            ),
+            (r#"{"status":123,"other":"ok"}"#, None),
+            (r#"{"status":"a\nb"}"#, Some("a\nb")),
+            (r#"{"status":"\u0061head"}"#, None),
+            (r#"{"x":"status","status":"identical"}"#, Some("identical")),
+            (r#"{"commits":[{"status":"diverged"}]}"#, None),
+        ];
+
+        let mut seed = 0x1357_9bdf_2468_ace0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for &(payload, expected) in cases {
+            for _ in 0..16 {
+                let mut scanner = TopLevelStatusScanner::default();
+                let bytes = payload.as_bytes();
+                let mut at = 0;
+                let mut got = None;
+                while at < bytes.len() {
+                    let step = ((next() as usize) % 13) + 1;
+                    let end = (at + step).min(bytes.len());
+                    if let Some(found) = scanner.feed(&bytes[at..end]) {
+                        got = Some(found);
+                        break;
+                    }
+                    at = end;
+                }
+                assert_eq!(
+                    got.as_deref(),
+                    expected,
+                    "chunked scan mismatch for {payload:?}"
+                );
+            }
+        }
     }
 }

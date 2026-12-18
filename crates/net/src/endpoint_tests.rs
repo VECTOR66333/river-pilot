@@ -1315,7 +1315,12 @@ fn a_shut_endpoint_leaves_its_port_free_at_once() {
             let _ = released.recv();
         });
         held.recv().unwrap();
-        within(endpoint.shut(Close::restarting())).await;
+        let hold = endpoint.hold_accept_exit();
+        let shutting = tokio::spawn(endpoint.shut(Close::restarting()));
+        within(hold.reached.notified()).await;
+        assert!(!shutting.is_finished());
+        hold.release.notify_one();
+        within(shutting).await.unwrap();
         let free = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
         release.send(()).unwrap();
         blocking.await.unwrap();
@@ -3227,4 +3232,96 @@ async fn cancelled_handshake_after_sorter_releases_team_pool_slot_and_admits_fif
     drop((send, recv));
     fifth.close(0u32.into(), b"done");
     within(server.shut(Close::restarting())).await;
+}
+
+#[tokio::test]
+async fn concurrent_endpoint_close_waits_for_shutdown_before_returning() {
+    let daemon = Arc::new(daemon(Mode::Hello).await);
+    let phone = phone().await;
+    let conn = within(phone.connect(daemon.endpoint.addr(), ALPN))
+        .await
+        .expect("phone connects");
+    let (mut send, mut recv) = hello(&conn).await;
+    round_trip(&mut send, &mut recv, b"hi").await;
+
+    let hold = daemon.endpoint.hold_accept_exit();
+    let mut first = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.endpoint.close(Close::restarting()).await }
+    });
+    let mut second = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.endpoint.close(Close::restarting()).await }
+    });
+
+    within(hold.reached.notified()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err(),
+        "second close() returned before the accept loop finished"
+    );
+    assert!(
+        !first.is_finished(),
+        "first close() returned before the accept loop finished"
+    );
+    assert!(
+        daemon.endpoint.identity_held(),
+        "identity must stay claimed while shutdown is still running"
+    );
+
+    hold.release.notify_one();
+    within(&mut first).await.expect("first close task");
+    within(&mut second).await.expect("second close task");
+    assert!(
+        !daemon.endpoint.identity_held(),
+        "identity must be released once close() finishes"
+    );
+    assert_eq!(closed_with(&conn).await, Some(4006));
+    phone.close().await;
+}
+
+#[tokio::test]
+async fn dropped_close_mid_flight_never_deadlocks_subsequent_close() {
+    let daemon = Arc::new(daemon(Mode::Hello).await);
+    let phone = phone().await;
+    let conn = within(phone.connect(daemon.endpoint.addr(), ALPN))
+        .await
+        .expect("phone connects");
+    let (mut send, mut recv) = hello(&conn).await;
+    round_trip(&mut send, &mut recv, b"hi").await;
+
+    let hold = daemon.endpoint.hold_accept_exit();
+    {
+        let mut first = Box::pin(daemon.endpoint.close(Close::restarting()));
+        tokio::select! {
+            () = &mut first => panic!("close() finished while accept exit was held"),
+            () = hold.reached.notified() => {}
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut first)
+                .await
+                .is_err(),
+            "first close() must remain blocked while accept exit is held"
+        );
+    }
+
+    let mut second = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.endpoint.close(Close::restarting()).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err(),
+        "subsequent close() must still wait for the accept loop to exit"
+    );
+
+    hold.release.notify_one();
+    within(&mut second)
+        .await
+        .expect("second close() must complete without deadlock");
+    assert!(!daemon.endpoint.identity_held());
+    assert_eq!(closed_with(&conn).await, Some(4006));
+    phone.close().await;
 }

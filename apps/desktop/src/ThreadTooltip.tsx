@@ -39,6 +39,8 @@ export function SidebarTooltips({ children }: { children: ReactNode }) {
     <nav
       ref={nav}
       aria-label="Threads"
+      // Takes focus from code only, when a moved thread's controls went (`sidebarFocusTarget`).
+      tabIndex={-1}
       // Marked while scrolled, for the fade at its top edge; set directly, so scrolling renders nothing.
       onScroll={(event) => {
         event.currentTarget.toggleAttribute('data-scrolled', event.currentTarget.scrollTop > 0);

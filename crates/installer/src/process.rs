@@ -18,26 +18,17 @@ pub fn output(command: Command, timeout: Duration) -> Result<Vec<u8>> {
 
 /// [`output`], with `input` written to the command's stdin, which keeps
 /// secrets out of its arguments and so out of every error message.
-pub fn output_with_input(mut command: Command, input: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+pub fn output_with_input(command: Command, input: &[u8], timeout: Duration) -> Result<Vec<u8>> {
     let what = describe(&command);
-    command
-        .stdin(stdin_for(input))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = spawn(&mut command).with_context(|| format!("Starting {what}"))?;
-    feed(&mut child, input).with_context(|| format!("Writing to {what}"))?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let status = wait(&mut child, timeout, &what)?;
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    if !status.success() {
+    let finished = finish_with_input(command, input, timeout)?;
+    if !finished.status.success() {
         bail!(
-            "{what} failed with {status}: {}",
-            String::from_utf8_lossy(&stderr).trim()
+            "{what} failed with {}: {}",
+            finished.status,
+            String::from_utf8_lossy(&finished.stderr).trim()
         );
     }
-    Ok(stdout)
+    Ok(finished.stdout)
 }
 
 /// How a command that ran to completion exited, and what it printed.
@@ -50,20 +41,71 @@ pub struct Finished {
 /// Runs `command` to completion within `timeout`, whatever its exit
 /// status: only failing to start it or to finish in time is the error, so
 /// the caller can tell one failure from another.
-pub fn finish(mut command: Command, timeout: Duration) -> Result<Finished> {
+pub fn finish(command: Command, timeout: Duration) -> Result<Finished> {
+    finish_with_input(command, &[], timeout)
+}
+
+struct ReapOnDrop(Option<Child>);
+
+impl ReapOnDrop {
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child still owned")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn finish_with_input(mut command: Command, input: &[u8], timeout: Duration) -> Result<Finished> {
     let what = describe(&command);
     command
-        .stdin(Stdio::null())
+        .stdin(stdin_for(input))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = spawn(&mut command).with_context(|| format!("Starting {what}"))?;
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
-    let status = wait(&mut child, timeout, &what)?;
+    let mut child = ReapOnDrop(Some(
+        spawn(&mut command).with_context(|| format!("Starting {what}"))?,
+    ));
+    let stdout =
+        try_drain(child.child_mut().stdout.take()).with_context(|| format!("Reading {what}"))?;
+    let stderr =
+        try_drain(child.child_mut().stderr.take()).with_context(|| format!("Reading {what}"))?;
+    // Drain output before feeding stdin so full pipes cannot defeat the timeout.
+    let feeder = match child.child_mut().stdin.take() {
+        Some(mut stdin) if !input.is_empty() => {
+            let bytes = input.to_vec();
+            Some(
+                std::thread::Builder::new()
+                    .name("river-pilot-installer-stdin".to_owned())
+                    .spawn(move || stdin.write_all(&bytes))
+                    .with_context(|| format!("Writing to {what}"))?,
+            )
+        }
+        _ => None,
+    };
+    let status = wait(child.child_mut(), timeout, &what)?;
+    child.disarm();
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if let Some(feeder) = feeder
+        && let Ok(Err(error)) = feeder.join()
+        && (status.success() || error.kind() != ErrorKind::BrokenPipe)
+    {
+        return Err(error).with_context(|| format!("Writing to {what}"));
+    }
     Ok(Finished {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -191,9 +233,13 @@ pub fn download(
 /// Starts `command` in a process group of its own, retrying while the
 /// executable is still open for writing (`spawn`).
 fn spawn_grouped(command: &mut Grouped) -> std::io::Result<Owned> {
+    retry_busy(|| command.spawn_owned(Leftovers::Keep))
+}
+
+fn retry_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let started = Instant::now();
     loop {
-        match command.spawn_owned(Leftovers::Keep) {
+        match start() {
             Err(error)
                 if error.kind() == ErrorKind::ExecutableFileBusy
                     && started.elapsed() < BUSY_RETRY =>
@@ -229,30 +275,12 @@ fn stdin_for(input: &[u8]) -> Stdio {
     }
 }
 
-fn feed(child: &mut Child, input: &[u8]) -> std::io::Result<()> {
-    match child.stdin.take() {
-        Some(mut stdin) => stdin.write_all(input),
-        None => Ok(()),
-    }
-}
-
 /// Spawns `command`, retrying while the executable is still open for
 /// writing: a child forked by another thread of this process inherits a
 /// writer's descriptor until its own exec completes, and a file written
 /// moments ago fails to exec until that descriptor closes.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
-    let started = Instant::now();
-    loop {
-        match command.spawn() {
-            Err(error)
-                if error.kind() == ErrorKind::ExecutableFileBusy
-                    && started.elapsed() < BUSY_RETRY =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => return result,
-        }
-    }
+    retry_busy(|| command.spawn())
 }
 
 /// Waits for `child` to exit, killing it at `timeout`.
@@ -279,21 +307,6 @@ pub fn describe(command: &Command) -> String {
         .join(" ")
 }
 
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::Builder::new()
-        .name("river-pilot-installer-pipe".to_owned())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        })
-        .expect("spawning a pipe reader thread")
-}
-
-/// [`drain`], failing as an error rather than a panic when no thread can
-/// start.
 fn try_drain(
     pipe: Option<impl Read + Send + 'static>,
 ) -> std::io::Result<std::thread::JoinHandle<Vec<u8>>> {
@@ -484,5 +497,28 @@ mod tests {
         // Read, never signalled: by now `pid` may be another process's.
         // Should the run have left it, it ends by itself (`sleep 30`).
         assert!(ended, "the helper outlived the run's limit");
+    }
+
+    #[test]
+    fn output_with_input_handles_large_bidirectional_pipes_and_timeout_without_zombies() {
+        let payload = vec![b'x'; 160 * 1024];
+        let echo = Command::new("/bin/cat");
+        let echoed = output_with_input(echo, &payload, Duration::from_secs(10)).unwrap();
+        assert_eq!(echoed.len(), payload.len());
+        assert_eq!(echoed, payload);
+
+        let mut early = Command::new("/bin/sh");
+        early.args(["-c", "echo early-fail >&2; exit 7"]);
+        let err = output_with_input(early, &payload, Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("early-fail"), "{err}");
+
+        let mut stuck = Command::new("/bin/sh");
+        stuck.args(["-c", "sleep 30"]);
+        let err = output_with_input(stuck, &payload, Duration::from_millis(200))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not finish"), "{err}");
     }
 }

@@ -1443,3 +1443,27 @@ async fn shared_thread_diff_disables_textconv_and_clean_filters() -> Result<()> 
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clipped_git_stderr_never_publishes_a_partial_credential() -> Result<()> {
+    let repo = repository(&[]).await?;
+    let credential = "fixture-partial-credential-value";
+    let payload = repo.path().join("stderr-payload");
+    let mut bytes = vec![b'x'; (256 << 10) - 8];
+    bytes.extend_from_slice(credential.as_bytes());
+    fs_err::write(&payload, bytes)?;
+    let alias = format!("alias.emit=!cat '{}' >&2; exit 1", payload.display());
+    let error = crate::thread_diff::git_capped(
+        &crate::credentials::Operation::new(),
+        repo.path().to_str().unwrap(),
+        &["-c", &alias, "emit"],
+        4096,
+    )
+    .await
+    .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(!message.contains(&credential[..8]), "{message}");
+    assert!(message.contains("omitted"), "{message}");
+    Ok(())
+}

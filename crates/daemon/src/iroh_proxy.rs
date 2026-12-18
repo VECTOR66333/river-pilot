@@ -4,12 +4,14 @@
 //! `river-pilot/ssh/1` QUIC stream over the daemon's single Iroh endpoint, and then
 //! pipes raw stdin/stdout byte-for-byte with clean half-close.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 use crate::Dirs;
 
@@ -88,14 +90,21 @@ async fn proxy_async(socket: PathBuf, endpoint: String, host: Option<String>) ->
         .context("flushing irohProxy request to local daemon")?;
 
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .await
-        .context("reading irohProxy response from local daemon")?;
-    if n == 0 {
+    let line = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        crate::run::read_bounded_line(&mut reader, crate::run::MAX_HANDSHAKE_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "timed out after {}s waiting for local River Pilot daemon irohProxy response",
+            HANDSHAKE_TIMEOUT.as_secs()
+        )
+    })?
+    .context("reading irohProxy response from local daemon")?;
+    let Some(line) = line else {
         bail!("local River Pilot daemon closed control socket without answering irohProxy");
-    }
+    };
     let answer: Value = serde_json::from_str(line.trim()).with_context(|| {
         format!(
             "decoding irohProxy response from local daemon: {:?}",

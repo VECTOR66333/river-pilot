@@ -4,6 +4,7 @@ import { EDITOR_NOUNS, editorDraftKey, newPlanDraftKey } from './editorDrafts';
 import { holdsUnsent, uploading } from './outbox';
 import { isLocal } from './hosts';
 import { flushPlanDraft } from './planDrafts';
+import { readJsonObject } from './storageJson';
 import type { Thread } from './types';
 
 const editorKeys = (id: string) => EDITOR_NOUNS.map((noun) => editorDraftKey(noun, id));
@@ -21,8 +22,8 @@ function unsavedWork(id: string): boolean {
   // Plan autosaves are debounced; storage alone can miss the latest edits.
   flushPlanDraft(planKey);
   const hasEditorDraft = editorKeys(id).some((key) => {
-    const stored = localStorage.getItem(key);
-    return stored && (JSON.parse(stored) as { text: string }).text.trim();
+    const stored = readJsonObject(localStorage, key);
+    return typeof stored?.text === 'string' && stored.text.trim().length > 0;
   });
   return Boolean(
     draft?.text.trim() ||

@@ -163,16 +163,16 @@ impl<K: Eq + Hash> Tracker<K> {
         self.active.remove(&id);
         self.count(direct);
         if direct {
-            self.usage.direct_sent += sent;
-            self.usage.direct_received += received;
+            self.usage.direct_sent = self.usage.direct_sent.saturating_add(sent);
+            self.usage.direct_received = self.usage.direct_received.saturating_add(received);
         } else {
-            self.usage.relay_sent += sent;
-            self.usage.relay_received += received;
+            self.usage.relay_sent = self.usage.relay_sent.saturating_add(sent);
+            self.usage.relay_received = self.usage.relay_received.saturating_add(received);
         }
     }
 
     fn lagged(&mut self, missed: u64, live: Option<Vec<(K, bool)>>) {
-        self.usage.missed += missed;
+        self.usage.missed = self.usage.missed.saturating_add(missed);
         let Some(live) = live else {
             return;
         };
@@ -264,5 +264,22 @@ mod tests {
         assert_eq!(usage.relay_paths, 2);
         assert_eq!(usage.direct_sent, 100);
         assert_eq!(usage.direct_received, 200);
+    }
+
+    #[test]
+    fn byte_and_missed_counters_saturate_on_overflow() {
+        let mut tracker = Tracker::default();
+        tracker.closed(1u32, true, u64::MAX, u64::MAX);
+        tracker.closed(2u32, true, 10, 20);
+        tracker.closed(3u32, false, u64::MAX, u64::MAX);
+        tracker.closed(4u32, false, 10, 20);
+        tracker.lagged(u64::MAX, None);
+        tracker.lagged(5, None);
+        let usage = tracker.finish();
+        assert_eq!(usage.direct_sent, u64::MAX);
+        assert_eq!(usage.direct_received, u64::MAX);
+        assert_eq!(usage.relay_sent, u64::MAX);
+        assert_eq!(usage.relay_received, u64::MAX);
+        assert_eq!(usage.missed, u64::MAX);
     }
 }

@@ -657,6 +657,38 @@ fn owner_dialects_and_scopes() {
     assert_eq!(provider.dialect_for("m", None).reasoning_scope, "shared");
 }
 
+/// A provider saved before its preset named an owner's dialect gets that
+/// dialect from the preset; one saved with its own keeps it.
+#[test]
+fn a_saved_provider_inherits_its_preset_s_owner_dialect_unless_it_has_its_own() {
+    let (template, owner) = presets()
+        .iter()
+        .flat_map(|preset| &preset.providers)
+        .find_map(|provider| {
+            provider
+                .owner_dialects
+                .iter()
+                .find(|(_, dialect)| dialect.reasoning_text)
+                .map(|(owner, _)| (provider.clone(), owner.clone()))
+        })
+        .expect("a preset gives an owner a reasoning-text dialect");
+    let mut saved = template.clone();
+    saved.owner_dialects.clear();
+    let inherited = saved.dialect_for("m", Some(&owner));
+    assert!(inherited.reasoning_text);
+    assert_eq!(inherited.reasoning_scope, format!("{}:{owner}", saved.id));
+    assert!(saved.needs_preset_owner_lookup());
+    saved
+        .owner_dialects
+        .insert(owner.clone(), Dialect::default());
+    assert!(!saved.dialect_for("m", Some(&owner)).reasoning_text);
+    let mut custom = template;
+    custom.preset.clear();
+    custom.owner_dialects.clear();
+    assert!(!custom.dialect_for("m", Some(&owner)).reasoning_text);
+    assert!(!custom.needs_preset_owner_lookup());
+}
+
 #[test]
 fn invalid_providers_are_refused() {
     let good = Provider::new(

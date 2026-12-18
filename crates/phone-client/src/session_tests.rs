@@ -77,3 +77,52 @@ fn a_call_after_the_reader_closed_says_what_it_recorded() {
         }
     );
 }
+
+#[test]
+fn pick_race_error_preserves_authoritative_dial_and_close_errors() {
+    use crate::race::pick_race_error;
+
+    let revoked = PhoneError::Closed {
+        code: 4001,
+        reason: "revoked".into(),
+    };
+    let phones_off = PhoneError::Closed {
+        code: 4004,
+        reason: "off".into(),
+    };
+    let ping_timeout = PhoneError::Unreachable {
+        reason: "timed out".into(),
+    };
+    let dial_unreachable = PhoneError::Unreachable {
+        reason: "no path".into(),
+    };
+    let signer_err = PhoneError::Signer {
+        reason: "locked".into(),
+    };
+    let invalid = PhoneError::InvalidInput {
+        reason: "bad addr".into(),
+    };
+
+    assert_eq!(
+        pick_race_error(ping_timeout.clone(), revoked.clone()),
+        revoked,
+        "revocation on fresh dial must not be masked by stale ping timeout"
+    );
+    assert_eq!(
+        pick_race_error(ping_timeout.clone(), signer_err.clone()),
+        signer_err
+    );
+    assert_eq!(
+        pick_race_error(ping_timeout.clone(), invalid.clone()),
+        invalid
+    );
+    assert_eq!(
+        pick_race_error(phones_off.clone(), dial_unreachable.clone()),
+        phones_off,
+        "computer close on old session beats transient dial unreachable"
+    );
+    assert_eq!(
+        pick_race_error(ping_timeout, dial_unreachable.clone()),
+        dial_unreachable
+    );
+}

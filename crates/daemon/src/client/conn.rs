@@ -480,10 +480,16 @@ impl Conn {
         }
         let answer: Value = serde_json::from_str(line)
             .with_context(|| format!("{} answered {line:?}", self.target.name))?;
-        if let Some(error) = answer["error"].as_str() {
-            bail!(Refused(error.to_owned()));
+        if let Some(error) = answer.get("error").filter(|value| !value.is_null()) {
+            if let Some(message) = error.as_str() {
+                bail!(Refused(message.to_owned()));
+            }
+            bail!("{} answered {line:?}", self.target.name);
         }
-        Ok(answer["ok"].clone())
+        answer
+            .get("ok")
+            .cloned()
+            .with_context(|| format!("{} answered {line:?}", self.target.name))
     }
 
     pub fn backend(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -513,5 +519,50 @@ impl Conn {
         let hosts = self.backend("hosts", json!({}))?;
         self.own = Some(hosts.clone());
         Ok(hosts)
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    fn dummy_conn() -> Conn {
+        Conn::new(Target {
+            name: "test-host".to_owned(),
+            ssh: None,
+            socket: None,
+        })
+    }
+
+    #[test]
+    fn answer_requires_ok_or_string_error_and_rejects_malformed_envelopes() {
+        let mut conn = dummy_conn();
+        assert_eq!(conn.answer(r#"{"ok":{"a":1}}"#).unwrap(), json!({"a": 1}));
+        assert_eq!(conn.answer(r#"{"ok":null}"#).unwrap(), Value::Null);
+
+        let refused = conn.answer(r#"{"error":"denied"}"#).unwrap_err();
+        assert!(refused.is::<Refused>());
+        assert_eq!(refused.to_string(), "denied");
+
+        let missing = conn.answer("RIVER_PILOT_MISSING\n").unwrap_err();
+        assert!(missing.is::<Unavailable>());
+
+        for malformed in [
+            "{}",
+            r#"{"unexpected":1}"#,
+            r#"{"error":123}"#,
+            r#"{"error":{"msg":"bad"}}"#,
+            "[]",
+            "null",
+            "not json",
+        ] {
+            let err = conn
+                .answer(malformed)
+                .expect_err(&format!("malformed response must fail: {malformed}"));
+            assert!(
+                !err.is::<Refused>(),
+                "malformed {malformed} should not be misclassified as Refused"
+            );
+        }
     }
 }

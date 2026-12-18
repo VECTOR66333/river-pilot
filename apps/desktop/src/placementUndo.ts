@@ -48,13 +48,22 @@ function editing(target: EventTarget | null) {
   );
 }
 
+/**
+ * Where focus rests in the sidebar when a moved thread's controls went away: the checked tab of
+ * the All / Needs you switch where Settings shows it, else the thread list itself.
+ */
+export function sidebarFocusTarget() {
+  return (
+    document.querySelector<HTMLElement>('.sidebar-focus [aria-checked="true"]') ??
+    document.querySelector<HTMLElement>('.sidebar nav[aria-label="Threads"]')
+  );
+}
+
 /** WebKit can leave the editor focused after a button or menu command. */
 export function focusPlacement() {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement) || !editing(active)) return;
-  document
-    .querySelector<HTMLElement>('.sidebar-focus [aria-checked="true"]')
-    ?.focus({ preventScroll: true });
+  sidebarFocusTarget()?.focus({ preventScroll: true });
   if (document.activeElement === active) active.blur();
 }
 

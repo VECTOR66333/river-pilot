@@ -2174,3 +2174,28 @@ async fn an_oauth_session_pins_to_its_sign_in_and_fails_across_changes() {
     assert!(Arc::clone(&session).pinned().is_none());
     assert!(pinned_second.credentials(None).await.is_err());
 }
+
+#[tokio::test]
+async fn cancel_after_decline_removal_preserves_the_sign_out_after_restart() {
+    let server = server().await;
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    session.sign_out().await.unwrap();
+    let gate = session.gate("save:undeclined");
+    let url = Url::parse(&session.start(Mode::Loopback).await.unwrap()).unwrap();
+    approve(&server, &url, Some(&server.issuer)).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+        .await
+        .unwrap();
+    assert!(!root.path().join("sign-ins/test.declined").exists());
+    session.cancel();
+    gate.release.notify_one();
+    until_done("the canceled save rollback", || {
+        root.path().join("sign-ins/test.declined").exists()
+            && !root.path().join("sign-ins/test.json").exists()
+    })
+    .await;
+    let reopened = Session::open(root.path(), "test", config(&server.issuer)).unwrap();
+    assert!(reopened.is_declined());
+    assert!(!reopened.status().signed_in);
+}

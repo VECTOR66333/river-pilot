@@ -233,28 +233,44 @@ impl IrohLinks {
 
     /// Loads `iroh-links.toml` from `path`; empty when absent.
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let text = fs_err::read_to_string(path)?;
-        let mut parsed: Self =
-            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-        parsed
-            .validate_and_normalize()
-            .with_context(|| format!("validating {}", path.display()))?;
-        Ok(parsed)
+        load_toml_file(path, Self::validate_and_normalize)
     }
 
     /// Saves `self` atomically to `path`, or removes `path` when empty.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let mut normalized = self.clone();
-        normalized.validate_and_normalize()?;
-        if normalized.allow.is_empty() {
-            crate::config::write_side_file_or_remove(path, None)
-        } else {
-            let text = toml::to_string_pretty(&normalized)?;
-            crate::config::write_side_file_or_remove(path, Some(&text))
-        }
+        save_toml_file(self, path, Self::validate_and_normalize, |v| {
+            v.allow.is_empty()
+        })
+    }
+}
+
+fn load_toml_file<T: Default + serde::de::DeserializeOwned>(
+    path: &Path,
+    validate: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<T> {
+    if !path.exists() {
+        return Ok(T::default());
+    }
+    let text = fs_err::read_to_string(path)?;
+    let mut parsed: T =
+        toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    validate(&mut parsed).with_context(|| format!("validating {}", path.display()))?;
+    Ok(parsed)
+}
+
+fn save_toml_file<T: Clone + Serialize>(
+    value: &T,
+    path: &Path,
+    validate: impl FnOnce(&mut T) -> Result<()>,
+    is_empty: impl FnOnce(&T) -> bool,
+) -> Result<()> {
+    let mut normalized = value.clone();
+    validate(&mut normalized)?;
+    if is_empty(&normalized) {
+        crate::config::write_side_file_or_remove(path, None)
+    } else {
+        let text = toml::to_string_pretty(&normalized)?;
+        crate::config::write_side_file_or_remove(path, Some(&text))
     }
 }
 
@@ -460,28 +476,12 @@ impl IrohHosts {
 
     /// Loads `iroh-hosts.toml` from `path`; returns default when absent.
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let text = fs_err::read_to_string(path)?;
-        let mut parsed: Self =
-            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-        parsed
-            .validate_and_normalize()
-            .with_context(|| format!("validating {}", path.display()))?;
-        Ok(parsed)
+        load_toml_file(path, Self::validate_and_normalize)
     }
 
     /// Saves `self` atomically to `path`, or removes `path` when empty.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let mut normalized = self.clone();
-        normalized.validate_and_normalize()?;
-        if normalized.is_empty() {
-            crate::config::write_side_file_or_remove(path, None)
-        } else {
-            let text = toml::to_string_pretty(&normalized)?;
-            crate::config::write_side_file_or_remove(path, Some(&text))
-        }
+        save_toml_file(self, path, Self::validate_and_normalize, Self::is_empty)
     }
 
     /// Atomically updates `iroh-hosts.toml` at `path`, refusing any write when
@@ -539,15 +539,21 @@ impl IrohHosts {
         let (changed, result) = edit(&mut hosts, &mut links)?;
         links.keep_only(&hosts);
         let links_changed = links != before;
+        let mut hosts_saved = false;
         if changed {
             hosts.save_to(&path)?;
+            hosts_saved = true;
         }
-        if links_changed {
-            links.save_to(&links_path)?;
+        let links_save = if links_changed {
+            links.save_to(&links_path)
+        } else {
+            Ok(())
+        };
+        if hosts_saved || (links_changed && links_save.is_ok()) {
+            let effective_links = if links_save.is_ok() { &links } else { &before };
+            sync_allowed_and_revoke(&hosts, effective_links);
         }
-        if changed || links_changed {
-            sync_allowed_and_revoke(&hosts, &links);
-        }
+        links_save?;
         Ok(result)
     }
 }
@@ -1216,7 +1222,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                 .context("An endpoint is required")?;
             let id = parse_endpoint_id(raw_endpoint)?;
             let core_for_save = core.clone();
-            let removed = tokio::task::spawn_blocking(move || {
+            let update_res = tokio::task::spawn_blocking(move || {
                 IrohHosts::update_for(&core_for_save, |hosts| {
                     let canonical = id.to_string();
                     let before = hosts.allow.len();
@@ -1226,12 +1232,12 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                 })
             })
             .await
-            .context("joining host_iroh_disallow")??;
+            .context("joining host_iroh_disallow");
 
-            // Defense-in-depth: also revoke even if the peer was not on disk.
             let disallowed = Close::new(CloseCode::REVOKED, "computer disallowed");
             crate::ssh_iroh::lines().revoke(&id, &disallowed);
             crate::ssh_iroh::link_lines().revoke(&id, &disallowed);
+            let removed = update_res??;
             crate::phones::configure(core);
             crate::peers::emit_hosts(core);
             let mut endpoint = crate::phone_endpoint::host_endpoint_status();

@@ -329,31 +329,25 @@ async fn run(
                 fallback,
                 transport_known,
             } => {
-                // A pin is a SHA-256, 32 bytes, as a version 1 link's is: one
-                // of another length is no pin, so no path the app could
-                // pin against.
                 let wss = match wss {
-                    Some(wss) => Some(WssAddress {
-                        url: wss.url,
-                        pin: URL_SAFE_NO_PAD
+                    Some(wss) => {
+                        let pin = URL_SAFE_NO_PAD
                             .decode(wss.pin.trim_end_matches('='))
-                            .map_err(|_| PhoneError::protocol("the welcome's pin does not read"))?,
-                    }),
+                            .map_err(|_| PhoneError::protocol("the welcome's pin does not read"))?;
+                        crate::link::parse_wss_url(&wss.url)
+                            .filter(|_| pin.len() == crate::link::PIN_BYTES)
+                            .map(|url| WssAddress { url, pin })
+                    }
                     None => None,
-                }
-                .filter(|wss| wss.pin.len() == crate::link::PIN_BYTES);
-                // Unlike `wss`, nothing waits on it: a pin that does not
-                // read leaves no fallback, and the welcome stands.
+                };
                 let fallback = fallback.and_then(|fallback| {
                     let fallback = *fallback;
+                    let url = crate::link::parse_wss_url(&fallback.url)?;
                     let pin = URL_SAFE_NO_PAD
                         .decode(fallback.pin.trim_end_matches('='))
                         .ok()
                         .filter(|pin| pin.len() == crate::link::PIN_BYTES)?;
-                    Some(WssAddress {
-                        url: fallback.url,
-                        pin,
-                    })
+                    Some(WssAddress { url, pin })
                 });
                 let welcome = Welcome {
                     device,

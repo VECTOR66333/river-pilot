@@ -729,49 +729,77 @@ async fn git_capped_with_helpers(
         .spawn(river_pilot_harness::environment::Leftovers::Keep)
         .with_context(|| format!("starting git in {cwd}"))?;
     let mut stdout = child.take_stdout().context("git has no stdout")?;
-    let read = async {
+    let mut stderr = child.take_stderr().context("git has no stderr")?;
+    const MAX_STDERR: usize = 256 << 10;
+    let mut err_bytes = Vec::new();
+    let mut stderr_truncated = false;
+    let (out, cut, status) = tokio::time::timeout(LIMIT, async {
         let mut out = Vec::new();
-        let mut chunk = vec![0; 64 << 10];
-        loop {
-            let count = stdout.read(&mut chunk).await?;
-            if count == 0 {
-                return Ok::<_, std::io::Error>((out, false));
-            }
-            let room = max - out.len();
-            out.extend_from_slice(&chunk[..count.min(room)]);
-            if count >= room {
-                return Ok((out, true));
+        let mut out_chunk = vec![0; 64 << 10];
+        let mut err_chunk = vec![0; 16 << 10];
+        let mut out_eof = false;
+        let mut err_eof = false;
+        let mut cut = false;
+        while !out_eof || !err_eof {
+            tokio::select! {
+                res = stdout.read(&mut out_chunk), if !out_eof => {
+                    let count = res.with_context(|| format!("reading git in {cwd}"))?;
+                    if count == 0 {
+                        out_eof = true;
+                    } else {
+                        let room = max.saturating_sub(out.len());
+                        if count > room {
+                            out.extend_from_slice(&out_chunk[..room]);
+                            cut = true;
+                            break;
+                        }
+                        out.extend_from_slice(&out_chunk[..count]);
+                    }
+                }
+                res = stderr.read(&mut err_chunk), if !err_eof => {
+                    let count = res.with_context(|| format!("reading git stderr in {cwd}"))?;
+                    if count == 0 {
+                        err_eof = true;
+                    } else {
+                        let keep = count.min(MAX_STDERR - err_bytes.len());
+                        stderr_truncated |= keep < count;
+                        err_bytes.extend_from_slice(&err_chunk[..keep]);
+                    }
+                }
             }
         }
-    };
-    let run = async {
-        let (out, cut) = tokio::time::timeout(LIMIT, read)
-            .await
-            .with_context(|| format!("git {} timed out in {cwd}", args.join(" ")))?
-            .with_context(|| format!("reading git in {cwd}"))?;
         if cut {
+            drop(stdout);
+            drop(stderr);
             drop(child);
-            return Ok((out, cut, None));
+            return Ok::<_, anyhow::Error>((out, true, None));
         }
-        let output = child
-            .output()
+        let status = child
+            .wait()
             .await
             .with_context(|| format!("waiting for git in {cwd}"))?;
-        Ok::<_, anyhow::Error>((out, cut, Some(output)))
-    };
-    let (out, cut, output) = run.await?;
+        Ok((out, false, Some(status)))
+    })
+    .await
+    .with_context(|| format!("git {} timed out in {cwd}", args.join(" ")))??;
     // No credential in git's environment survives in its words
     // (`credentials::Before::scrub`); stdout is data, read as printed.
-    if let Some(mut output) = output
-        && !output.status.success()
+    if let Some(status) = status
+        && !status.success()
     {
-        before.scrub(&mut output.stderr);
+        if stderr_truncated {
+            err_bytes.clear();
+            err_bytes.extend_from_slice(
+                b"stderr exceeded 256 KiB; omitted to avoid exposing partial credentials",
+            );
+        }
+        before.scrub(&mut err_bytes);
         bail!(
-            "git {} failed in {cwd}: {}",
+            "git {} failed ({status}) in {cwd}: {}",
             crate::credentials::scrub(&args.join(" ")),
             // Git's words can quote a remote's credentials.
             before
-                .stderr("git", cwd, &String::from_utf8_lossy(&output.stderr), &envs)
+                .stderr("git", cwd, &String::from_utf8_lossy(&err_bytes), &envs)
                 .await
         );
     }

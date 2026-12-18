@@ -106,6 +106,8 @@ mod github_repositories_tests;
 pub mod handoff;
 #[cfg(test)]
 mod handoff_tests;
+#[cfg(test)]
+mod hardening_tests;
 pub mod host_exec;
 #[cfg(all(test, unix))]
 mod host_exec_tests;

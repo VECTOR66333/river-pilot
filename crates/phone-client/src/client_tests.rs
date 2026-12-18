@@ -2319,3 +2319,196 @@ async fn a_pin_of_another_length_is_no_path() {
     );
     phone.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_drops_non_wss_urls_and_undialable_addrs() {
+    let valid_pin = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    for bad_url in [
+        "http://192.168.1.5:8722/client",
+        "ws://192.168.1.5:8722/client",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "wss://192.168.1.5:8722/other",
+        "wss:///client",
+        "",
+    ] {
+        let daemon = Daemon::new(Answer::Welcome {
+            transport_known: true,
+        })
+        .await;
+        {
+            let mut extra = daemon.stand_in.welcome.lock();
+            for field in ["wss", "fallback"] {
+                extra.insert(
+                    field.into(),
+                    serde_json::json!({"url": bad_url, "pin": valid_pin}),
+                );
+            }
+            extra.insert(
+                "addrs".into(),
+                serde_json::json!([
+                    "0.0.0.0:8722",
+                    "[::]:8722",
+                    "[::ffff:0.0.0.0]:8722",
+                    "127.0.0.1:0",
+                    "224.0.0.1:8722",
+                    "255.255.255.255:8722",
+                    "10.0.0.5:8722",
+                ]),
+            );
+        }
+        let phone = client(CountingSigner::new());
+        let dial = phone.connect(daemon.address(), None);
+        let (_session, welcome) = welcomed(&dial).await;
+        assert_eq!(welcome.wss, None, "wss accepted bad url {bad_url:?}");
+        assert_eq!(
+            welcome.fallback, None,
+            "fallback accepted bad url {bad_url:?}"
+        );
+        assert_eq!(welcome.addrs, vec!["10.0.0.5:8722".to_owned()]);
+        phone.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_ping_cleans_up_pending_entry_and_sealed_writes_cancel() {
+    let (daemon, phone, session) = waiting_with_a_ping_behind().await;
+    {
+        let mut p = Box::pin(session.ping());
+        assert!(at_once(&mut p).is_none(), "ping waits behind unread frames");
+        assert!(session.pending_pings() >= 1);
+    }
+    assert_eq!(
+        session.pending_pings(),
+        0,
+        "dropping ping future must remove its pending entry immediately"
+    );
+
+    session.seal();
+    assert_eq!(
+        within(session.send("after-seal".into())).await,
+        Err(PhoneError::Cancelled)
+    );
+    assert_eq!(within(session.ping()).await, Err(PhoneError::Cancelled));
+    daemon.stand_in.hang_up.notify_one();
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn race_preserves_revoked_dial_error_when_old_session_dies_later() {
+    let (mut daemon, phone, session) = waiting_with_a_ping_behind().await;
+    *daemon.stand_in.answer.lock() = Answer::Refuse(4001, "revoked");
+    let race = phone.resume(session.clone(), daemon.address());
+    within(daemon.stand_in.pinged.notified()).await;
+    daemon.hello().await;
+    daemon.stand_in.hang_up.notify_one();
+    match within(race.outcome()).await {
+        Err(PhoneError::Closed { code: 4001, reason }) if reason == "revoked" => {}
+        Ok(_) => panic!("expected revoked error, got Ok"),
+        Err(other) => panic!("expected Closed(4001, revoked), got {other:?}"),
+    }
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn seeded_session_chaos_bursts_dropped_pings_and_disconnects_never_deadlock() {
+    let mut state = 0xc4a0_5100_0001u64;
+    let mut next = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let phone = client(CountingSigner::new());
+    for round in 0..6u64 {
+        let mut daemon = Daemon::new(Answer::Welcome {
+            transport_known: round % 2 == 0,
+        })
+        .await;
+        let dial = phone.connect(daemon.address(), None);
+        let (session, _) = welcomed(&dial).await;
+        daemon.hello().await;
+
+        let mut expected_frames = 0usize;
+        for step in 0..8 {
+            // Keep echoed frames below the two-frame receive limit so pings can progress.
+            while expected_frames >= 2 {
+                match within(session.recv()).await.unwrap() {
+                    SessionEvent::PathChanged { .. } => {}
+                    SessionEvent::Frame { .. } | SessionEvent::SettingsChanged { .. } => {
+                        expected_frames -= 1;
+                    }
+                }
+            }
+            match next() % 4 {
+                0 => {
+                    let msg = format!("{{\"type\":\"event\",\"round\":{round},\"step\":{step}}}");
+                    daemon.stand_in.push_raw(msg.as_bytes());
+                    expected_frames += 1;
+                }
+                1 => {
+                    within(session.send(format!(
+                        "{{\"type\":\"call\",\"id\":{step},\"round\":{round}}}"
+                    )))
+                    .await
+                    .unwrap();
+                    expected_frames += 1;
+                }
+                2 => {
+                    daemon.stand_in.push(&DaemonControl::Settings {
+                        relays: vec!["https://relay.example/".into(), "http://bad/".into()],
+                        lookup: "none".into(),
+                        addrs: vec!["127.0.0.1:8722".into(), "0.0.0.0:8722".into()],
+                    });
+                    expected_frames += 1;
+                }
+                _ => {
+                    while expected_frames > 0 {
+                        match within(session.recv()).await.unwrap() {
+                            SessionEvent::PathChanged { .. } => {}
+                            SessionEvent::Frame { .. } | SessionEvent::SettingsChanged { .. } => {
+                                expected_frames -= 1;
+                            }
+                        }
+                    }
+                    within(session.ping()).await.unwrap();
+                }
+            }
+        }
+        while expected_frames > 0 {
+            match within(session.recv()).await.unwrap() {
+                SessionEvent::PathChanged { .. } => {}
+                SessionEvent::Frame { .. } | SessionEvent::SettingsChanged { .. } => {
+                    expected_frames -= 1;
+                }
+            }
+        }
+        assert_eq!(session.pending_pings(), 0);
+        match round % 3 {
+            0 => {
+                daemon.endpoint.close(Close::restarting()).await;
+                let ended = loop {
+                    match within(session.recv()).await {
+                        Ok(SessionEvent::PathChanged { .. }) => {}
+                        other => break other,
+                    }
+                };
+                assert!(ended.is_err());
+            }
+            1 => {
+                session.seal();
+                assert_eq!(
+                    within(session.send("closed".into())).await,
+                    Err(PhoneError::Cancelled)
+                );
+            }
+            _ => {
+                session.shutdown();
+            }
+        }
+    }
+    phone.shutdown();
+    within(phone.closed()).await;
+}

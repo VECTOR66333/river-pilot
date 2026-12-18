@@ -3,15 +3,24 @@ import { createInterface } from 'node:readline';
 
 export async function startFixtureServer(command, args, { env, timeout = 10_000 } = {}) {
   const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'inherit'] });
-  const closed = new Promise((resolve) => child.once('close', resolve));
+  const closed = new Promise((resolve) => {
+    child.once('close', resolve);
+    child.once('error', resolve);
+  });
   const lines = createInterface({ input: child.stdout });
   const stop = async () => {
-    child.kill();
-    const deadline = setTimeout(() => child.kill('SIGKILL'), 1000);
+    const alive = child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+    let killDeadline;
+    if (alive) {
+      child.kill();
+      killDeadline = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }, 1000);
+    }
     try {
       await closed;
     } finally {
-      clearTimeout(deadline);
+      clearTimeout(killDeadline);
       lines.close();
     }
   };

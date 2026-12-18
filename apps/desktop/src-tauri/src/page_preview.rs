@@ -232,7 +232,6 @@ fn preview_world_script() -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
   if (location.protocol !== '__RIVER_PILOT_PAGE_SCHEME__:') return;
-  if (document.contentType === 'application/pdf') return;
   const session = location.host;
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.riverPilotPreview;
   if (!session || !handler) return;
@@ -246,6 +245,65 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
   const send = (payload) => {
     try { handler.postMessage(JSON.stringify(payload)); } catch {}
   };
+
+  // Two fingers swiped sideways go Back (fingers right) or Forward (fingers left) in the
+  // window, as over its own page: a frame's wheel events never reach it. The same rules
+  // as `swipeNavigation.ts`: once per swipe, a run of events with no gap over 150 ms; a
+  // run that starts mostly vertical, pinches, is taken by the page, or starts over
+  // something that can still scroll sideways is a scroll to its end. PDFs too.
+  {
+    const GAP_MS = 150;
+    const DISTANCE = 120;
+    let last = -Infinity;
+    let run = 'undecided';
+    let travel = 0;
+    const movesSideways = (element, dx) => {
+      if (element.scrollWidth <= element.clientWidth + 1) return false;
+      const left = Math.abs(element.scrollLeft);
+      return dx > 0 ? left + element.clientWidth < element.scrollWidth - 1 : left > 0;
+    };
+    const scrollsSideways = (target, dx) => {
+      for (
+        let element = target instanceof Element ? target : null;
+        element && element !== document.documentElement && element !== document.body;
+        element = element.parentElement
+      ) {
+        const field = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
+        if (!field && !/^(auto|scroll|overlay)$/.test(getComputedStyle(element).overflowX)) continue;
+        if (movesSideways(element, dx)) return true;
+      }
+      const root = document.scrollingElement;
+      return !!root && movesSideways(root, dx);
+    };
+    addListener.call(window, 'wheel', (event) => {
+      if (!event.isTrusted) return;
+      const time = performance.now();
+      if (time - last > GAP_MS) {
+        run = 'undecided';
+        travel = 0;
+      }
+      last = time;
+      if (run === 'other') return;
+      if (run === 'undecided') {
+        if (event.deltaX === 0 && event.deltaY === 0) return;
+        run =
+          !event.ctrlKey &&
+          !event.defaultPrevented &&
+          event.deltaMode === 0 &&
+          Math.abs(event.deltaX) > Math.abs(event.deltaY) &&
+          !scrollsSideways(event.target, event.deltaX)
+            ? 'swipe'
+            : 'other';
+        if (run === 'other') return;
+      }
+      const natural = event.webkitDirectionInvertedFromDevice !== false;
+      travel += natural ? -event.deltaX : event.deltaX;
+      if (Math.abs(travel) < DISTANCE) return;
+      send({ kind: 'swipe', session, back: travel > 0 });
+      run = 'other';
+    }, { passive: true });
+  }
+  if (document.contentType === 'application/pdf') return;
 
   const now = Date.now;
   // The time is the isolated world's own clock, which page scripts cannot
@@ -947,6 +1005,12 @@ pub enum PreviewBridgeEvent {
     /// A trusted unhandled Escape key pressed inside the preview frame.
     Escape {
         session: String,
+    },
+    /// A trusted two-finger sideways swipe over the frame, for the window's own
+    /// Back (`back`) or Forward.
+    Swipe {
+        session: String,
+        back: bool,
     },
     /// Match count and active index reported by in-frame find (`river-pilot.find`).
     Find {
@@ -2030,6 +2094,9 @@ fn parse_bridge_message(raw: &str, previews: &PagePreviews) -> Option<PreviewBri
         PreviewBridgeEvent::Escape { session } => previews
             .contains(&session)
             .then_some(PreviewBridgeEvent::Escape { session }),
+        PreviewBridgeEvent::Swipe { session, back } => previews
+            .contains(&session)
+            .then_some(PreviewBridgeEvent::Swipe { session, back }),
         PreviewBridgeEvent::Find {
             session,
             id,
@@ -3082,6 +3149,24 @@ mod tests {
         assert!(
             parse_bridge_message(
                 &serde_json::json!({"kind":"escape","session":"unknown"}).to_string(),
+                &previews
+            )
+            .is_none()
+        );
+        assert_eq!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"swipe","session":opened.session,"back":true})
+                    .to_string(),
+                &previews
+            ),
+            Some(PreviewBridgeEvent::Swipe {
+                session: opened.session.clone(),
+                back: true,
+            })
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"swipe","session":"unknown","back":false}).to_string(),
                 &previews
             )
             .is_none()

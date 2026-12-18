@@ -1150,7 +1150,7 @@ impl Snapshot {
             ));
         }
         if let Some(latest) = self.reviews.last() {
-            let commit = &latest.commit[..latest.commit.len().min(8)];
+            let commit = &latest.commit[..latest.commit.floor_char_boundary(8)];
             let scope = if !self.head.is_empty() && latest.commit == self.head {
                 "current head"
             } else {
@@ -1191,7 +1191,7 @@ impl Snapshot {
             self.title,
             self.state,
             draft_suffix(self.draft),
-            &self.head[..self.head.len().min(8)],
+            &self.head[..self.head.floor_char_boundary(8)],
             self.head_branch,
             self.base,
             if self.review_decision.is_empty() {
@@ -1305,7 +1305,7 @@ impl Snapshot {
                 "\nLatest review: {} {} on commit {}{}",
                 latest.author,
                 latest.state,
-                &latest.commit[..latest.commit.len().min(8)],
+                &latest.commit[..latest.commit.floor_char_boundary(8)],
                 if latest.commit == self.head {
                     " (current head)"
                 } else {

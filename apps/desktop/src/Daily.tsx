@@ -232,8 +232,8 @@ function DailyView({
     );
     return () => {
       active = false;
-      void stop.then((unlisten) => unlisten());
-      void resync.then((unlisten) => unlisten());
+      void stop.then((unlisten) => unlisten()).catch(() => {});
+      void resync.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [date, load, target]);
 
@@ -867,8 +867,8 @@ function Subpage({
     );
     return () => {
       active = false;
-      void stop.then((unlisten) => unlisten());
-      void resync.then((unlisten) => unlisten());
+      void stop.then((unlisten) => unlisten()).catch(() => {});
+      void resync.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [id, fail]);
 

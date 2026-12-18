@@ -42,6 +42,19 @@ use nix::{
 /// The argument that starts an executable as a tool parent.
 pub const FLAG: &str = "--river-pilot-tool-parent";
 
+/// Linux-only helper mode: applies Landlock `EXECUTE | REFER` rules on the
+/// filesystem complement of the shared-workspace deny roots named in
+/// `NO_EXEC_DENY_ENV` and `exec`s the target command, letting the daemon launch
+/// sandboxed `git`/`gh`/`ssh` via `posix_spawn` instead of `fork` + `pre_exec`.
+#[cfg(target_os = "linux")]
+pub const NO_EXEC_FLAG: &str = "--river-pilot-no-exec-sandbox";
+#[cfg(target_os = "linux")]
+pub(crate) const NO_EXEC_DENY_COUNT_ENV: &str = "RIVER_PILOT_NO_EXEC_DENY_COUNT";
+#[cfg(target_os = "linux")]
+pub(crate) const NO_EXEC_DENY_ENV: &str = "RIVER_PILOT_NO_EXEC_DENY_";
+#[cfg(target_os = "linux")]
+pub(crate) const NO_EXEC_ARG0_ENV: &str = "RIVER_PILOT_NO_EXEC_ARG0";
+
 /// How many arguments the command the parent runs has, and the prefix of
 /// the variable that holds each, numbered from 0: in the environment rather
 /// than on the parent's command line, each as it is, so a command the shell
@@ -82,11 +95,69 @@ static PENDING: AtomicI32 = AtomicI32::new(0);
 /// can be one, so tool commands run under it. Call it first thing in `main`,
 /// before any thread starts.
 pub fn run_or_enable() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(NO_EXEC_FLAG)) {
+        std::process::exit(run_no_exec_sandbox());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(FLAG)) {
         std::process::exit(parent());
     }
     if let Ok(executable) = std::env::current_exe() {
         let _ = PROGRAM.set(executable);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_no_exec_sandbox() -> i32 {
+    use std::os::unix::process::CommandExt as _;
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.len() < 4 || args[2] != "--" {
+        eprintln!("river-pilot no-exec sandbox: missing target command");
+        return 126;
+    }
+    let Some(count) = std::env::var(NO_EXEC_DENY_COUNT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        eprintln!("river-pilot no-exec sandbox: missing deny-list count");
+        return 126;
+    };
+    let mut denies = Vec::with_capacity(count);
+    for idx in 0..count {
+        let Some(path) = std::env::var_os(format!("{NO_EXEC_DENY_ENV}{idx}")) else {
+            eprintln!("river-pilot no-exec sandbox: missing deny-list entry {idx}");
+            return 126;
+        };
+        denies.push(PathBuf::from(path));
+    }
+    let arg0 = std::env::var_os(NO_EXEC_ARG0_ENV);
+    if let Err(err) = crate::environment::apply_linux_landlock_no_exec_denies(&denies) {
+        eprintln!("river-pilot no-exec sandbox: failed to apply Landlock rules: {err}");
+        return 126;
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tool machinery: no-exec sandbox helper execs the validated target binary"
+    )]
+    let mut cmd = std::process::Command::new(&args[3]);
+    if let Some(name) = arg0 {
+        cmd.arg0(name);
+    }
+    cmd.args(&args[4..])
+        .env_remove(NO_EXEC_DENY_COUNT_ENV)
+        .env_remove(NO_EXEC_ARG0_ENV);
+    for idx in 0..count {
+        cmd.env_remove(format!("{NO_EXEC_DENY_ENV}{idx}"));
+    }
+    let err = cmd.exec();
+    eprintln!(
+        "river-pilot no-exec sandbox: exec `{}` failed: {err}",
+        Path::new(&args[3]).display()
+    );
+    if err.raw_os_error() == Some(nix::libc::ENOENT) {
+        127
+    } else {
+        126
     }
 }
 

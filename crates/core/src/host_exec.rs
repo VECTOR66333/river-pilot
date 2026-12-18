@@ -80,24 +80,29 @@ pub struct Ran {
 #[derive(Default)]
 pub struct Runs(Mutex<Inner>);
 
+const MAX_EARLY_STOPS: usize = 4096;
+
 #[derive(Default)]
 struct Inner {
-    running: HashMap<(String, String), oneshot::Sender<()>>,
+    next_token: u64,
+    running: HashMap<(String, String), (u64, oneshot::Sender<()>)>,
     /// Stops that came before their command, and when.
     stopped: HashMap<(String, String), Instant>,
 }
 
 impl Runs {
     /// Registers a command; `None` when its stop came first.
-    fn start(&self, key: &(String, String)) -> Option<oneshot::Receiver<()>> {
+    fn start(&self, key: &(String, String)) -> Option<(u64, oneshot::Receiver<()>)> {
         let mut inner = self.0.lock();
         inner.stopped.retain(|_, at| at.elapsed() < EARLY_STOP);
         if inner.stopped.remove(key).is_some() {
             return None;
         }
+        inner.next_token = inner.next_token.wrapping_add(1);
+        let token = inner.next_token;
         let (stop, stopped) = oneshot::channel();
-        inner.running.insert(key.clone(), stop);
-        Some(stopped)
+        inner.running.insert(key.clone(), (token, stop));
+        Some((token, stopped))
     }
 
     /// Stops the command `id` the linked host `from` runs here, now or as
@@ -107,10 +112,20 @@ impl Runs {
         let mut inner = self.0.lock();
         inner.stopped.retain(|_, at| at.elapsed() < EARLY_STOP);
         match inner.running.remove(&key) {
-            Some(stop) => {
+            Some((_, stop)) => {
                 let _ = stop.send(());
             }
             None => {
+                if inner.stopped.len() >= MAX_EARLY_STOPS
+                    && !inner.stopped.contains_key(&key)
+                    && let Some(oldest) = inner
+                        .stopped
+                        .iter()
+                        .min_by_key(|(_, at)| **at)
+                        .map(|(k, _)| k.clone())
+                {
+                    inner.stopped.remove(&oldest);
+                }
                 inner.stopped.insert(key, Instant::now());
             }
         }
@@ -131,15 +146,22 @@ impl Runs {
     }
 }
 
-/// Removes a command from `Runs` however it ends.
 struct Registered<'a> {
     runs: &'a Runs,
     key: (String, String),
+    token: u64,
 }
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
-        self.runs.0.lock().running.remove(&self.key);
+        let mut inner = self.runs.0.lock();
+        if inner
+            .running
+            .get(&self.key)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            inner.running.remove(&self.key);
+        }
     }
 }
 
@@ -176,19 +198,20 @@ pub async fn run(core: &Core, from: Option<(&str, &str)>, run: Run) -> Result<Va
                 .map(|peer| peer.session.connection());
             let runs = &core.state.host_runs;
             let key = (host.to_owned(), id.to_owned());
-            let stopped = runs
+            let (token, stopped) = runs
                 .start(&key)
                 .ok_or_else(|| anyhow!("{name} stopped the command before it started"))?;
-            let _registered = Registered { runs, key };
+            let _registered = Registered { runs, key, token };
             let started = Instant::now();
             let ended = tokio::select! {
                 ended = piped => ended,
                 _ = stopped => Err(anyhow!("{name} stopped the command")),
                 () = link_down(core, host, link) => Err(anyhow!("the link to {name} dropped")),
             };
+            let logged_command = crate::redact::text(&run.command);
             info!(
                 peer = %name,
-                command = %run.command,
+                command = %logged_command.as_deref().unwrap_or(&run.command),
                 exit = ?ended.as_ref().ok().and_then(|ended| ended.exit),
                 timed_out = ended.as_ref().is_ok_and(|ended| ended.timed_out),
                 error = ended.as_ref().err().map(|error| format!("{error:#}")),

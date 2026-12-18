@@ -1,8 +1,24 @@
 import type { FileBuffer } from './fileBuffer';
+import { parseJson } from './storageJson';
 
 const drafts = new Map<string, FileBuffer>();
 const storedDirtyCache = new Map<string, { raw: string; dirty: boolean }>();
 export const unsavedDraftErrors = new Map<string, string>();
+
+function parseFileBuffer(raw: string | null): FileBuffer | undefined {
+  const parsed = parseJson(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const candidate = parsed as Partial<FileBuffer>;
+  if (
+    typeof candidate.text !== 'string' ||
+    !candidate.base ||
+    typeof candidate.base !== 'object' ||
+    typeof candidate.base.content !== 'string'
+  ) {
+    return undefined;
+  }
+  return candidate as FileBuffer;
+}
 
 /**
  * The draft kept for `path`, from memory or storage. `legacy` is the key a
@@ -17,13 +33,15 @@ export function recoverFileDraft(
   const memory = drafts.get(path);
   if (memory) return memory;
   const text = storage.getItem(`river-pilot-file-draft-${path}`);
-  if (text) return JSON.parse(text) as FileBuffer;
+  if (text) return parseFileBuffer(text);
   if (!legacy || legacy === path) return undefined;
   const moved = storage.getItem(`river-pilot-file-draft-${legacy}`);
   if (!moved) return undefined;
+  const parsed = parseFileBuffer(moved);
+  if (!parsed) return undefined;
   storage.setItem(`river-pilot-file-draft-${path}`, moved);
   storage.removeItem(`river-pilot-file-draft-${legacy}`);
-  return JSON.parse(moved) as FileBuffer;
+  return parsed;
 }
 
 function isDirtyFileBuffer(buffer: FileBuffer | undefined): boolean {
@@ -50,12 +68,7 @@ export function hasFileDraft(
     }
     const cached = storedDirtyCache.get(storageKey);
     if (cached && cached.raw === raw) return cached.dirty;
-    let dirty: boolean;
-    try {
-      dirty = isDirtyFileBuffer(JSON.parse(raw) as FileBuffer);
-    } catch {
-      dirty = false;
-    }
+    const dirty = isDirtyFileBuffer(parseFileBuffer(raw));
     storedDirtyCache.set(storageKey, { raw, dirty });
     return dirty;
   };

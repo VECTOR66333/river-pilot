@@ -633,8 +633,8 @@ pub fn build_snippet(text: &str, start: usize, end: usize) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let start = floor_char_boundary(text, start.min(text.len()));
-    let end = ceil_char_boundary(text, end.min(text.len())).max(start);
+    let start = text.floor_char_boundary(start.min(text.len()));
+    let end = text.ceil_char_boundary(end.min(text.len())).max(start);
     let half_window = SNIPPET_CHARS / 2;
 
     // Anchor on the match midpoint when short, or on `start` when the match exceeds the window.
@@ -644,9 +644,12 @@ pub fn build_snippet(text: &str, start: usize, end: usize) -> String {
         start
     };
 
-    let mut win_start = floor_char_boundary(text, anchor.saturating_sub(half_window)).min(start);
-    let mut win_end =
-        ceil_char_boundary(text, win_start.saturating_add(SNIPPET_CHARS)).min(text.len());
+    let mut win_start = text
+        .floor_char_boundary(anchor.saturating_sub(half_window))
+        .min(start);
+    let mut win_end = text
+        .ceil_char_boundary(win_start.saturating_add(SNIPPET_CHARS).min(text.len()))
+        .min(text.len());
     let clamped_end = end.min(win_end).max(start);
 
     // Snap window boundaries to whitespace when trimming mid-text, only when strictly ordered.
@@ -686,22 +689,6 @@ pub fn build_snippet(text: &str, start: usize, end: usize) -> String {
         return format!("{clipped}…");
     }
     out
-}
-
-fn floor_char_boundary(s: &str, mut index: usize) -> usize {
-    index = index.min(s.len());
-    while index > 0 && !s.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
-    index = index.min(s.len());
-    while index < s.len() && !s.is_char_boundary(index) {
-        index += 1;
-    }
-    index
 }
 
 /// Normalizes a GitHub repository URL or `owner/name` string to `owner/name` for [`Known::listed`].
@@ -949,60 +936,31 @@ fn scan_pr_urls_raw(text: &str, out: &mut Vec<String>) {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
 
-    // 1. Scan `github.com/<owner>/<repo>/pull/<number>` (with or without scheme).
-    let needle = "github.com/";
-    let mut offset = 0;
-    while let Some(pos) = lower[offset..].find(needle) {
-        let start = offset + pos + needle.len();
-        let rest = &text[start..];
-        let mut parts = rest.splitn(4, '/');
-        if let (Some(owner), Some(repo), Some(seg), Some(tail)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-            && seg.eq_ignore_ascii_case("pull")
-            && !owner.is_empty()
-            && !repo.is_empty()
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && repo
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits_len > 0 {
-                let num = &tail[..digits_len];
-                out.push(format!("https://github.com/{owner}/{repo}/pull/{num}"));
+    for (needle, segment) in [("github.com/", "pull"), ("api.github.com/repos/", "pulls")] {
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(needle) {
+            let start = offset + pos + needle.len();
+            let mut parts = text[start..].splitn(4, '/');
+            if let (Some(owner), Some(repo), Some(seg), Some(tail)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && seg.eq_ignore_ascii_case(segment)
+                && !owner.is_empty()
+                && !repo.is_empty()
+                && owner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && repo
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits_len > 0 {
+                    let num = &tail[..digits_len];
+                    out.push(format!("https://github.com/{owner}/{repo}/pull/{num}"));
+                }
             }
+            offset = start;
         }
-        offset = start;
-    }
-
-    // 1b. Scan REST API URLs `api.github.com/repos/<owner>/<repo>/pulls/<number>`.
-    let api_needle = "api.github.com/repos/";
-    let mut api_offset = 0;
-    while let Some(pos) = lower[api_offset..].find(api_needle) {
-        let start = api_offset + pos + api_needle.len();
-        let rest = &text[start..];
-        let mut parts = rest.splitn(4, '/');
-        if let (Some(owner), Some(repo), Some(seg), Some(tail)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-            && seg.eq_ignore_ascii_case("pulls")
-            && !owner.is_empty()
-            && !repo.is_empty()
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && repo
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits_len > 0 {
-                let num = &tail[..digits_len];
-                out.push(format!("https://github.com/{owner}/{repo}/pull/{num}"));
-            }
-        }
-        api_offset = start;
     }
 
     // 2. Scan raw `<owner>/<repo>#<number>` and `<owner>/<repo> #<number>` independent of Markdown.

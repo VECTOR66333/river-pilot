@@ -1029,36 +1029,16 @@ async fn open_pooled_stream(
     }
 
     // 2. Dial a fresh QUIC connection on `alpn` and cache it.
-    let dialer = active
-        .dialer
-        .lock()
-        .clone()
-        .context("Iroh endpoint is shutting down")?;
-
-    let mut addr = EndpointAddr::new(target);
-    for relay in hint_relays {
-        addr = addr.with_relay_url(relay.clone());
-    }
-    for ip in hint_addrs {
-        addr = addr.with_ip_addr(*ip);
-    }
-
-    let conn = tokio::select! {
-        biased;
-        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
-        connected = timeout(
-            river_pilot_net::endpoint::STEP_DEADLINE,
-            dialer.connect(addr, alpn),
-        ) => {
-            connected
-                .map_err(|_| anyhow!(
-                    "timed out after {}s dialing {} over {name}",
-                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
-                    target.fmt_short()
-                ))??
-        }
-    };
-    drop(dialer);
+    let conn = dial_endpoint(
+        &active,
+        &mut shutdown,
+        alpn,
+        &name,
+        target,
+        hint_relays,
+        hint_addrs,
+    )
+    .await?;
 
     if shutdown.is_triggered() {
         Close::restarting().apply(&conn);
@@ -1103,22 +1083,7 @@ async fn open_pooled_stream(
         );
     }
 
-    let (send, recv) = tokio::select! {
-        biased;
-        () = shutdown.wait() => {
-            drop(conn);
-            bail!("Iroh endpoint is shutting down");
-        }
-        opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.open_bi()) => {
-            opened
-                .map_err(|_| anyhow!(
-                    "timed out after {}s opening {name} stream to {}",
-                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
-                    target.fmt_short()
-                ))?
-                .with_context(|| format!("opening {name} stream to {}", target.fmt_short()))?
-        }
-    };
+    let (send, recv) = open_bi_stream(&conn, &mut shutdown, &name, target).await?;
     Ok(OpenedSshStream {
         send,
         recv,
@@ -1128,6 +1093,68 @@ async fn open_pooled_stream(
         _unpooled_conn: None,
         _guard: in_flight,
     })
+}
+
+async fn dial_endpoint(
+    active: &ActiveEndpoint,
+    shutdown: &mut ShutdownSignal,
+    alpn: &'static [u8],
+    name: &str,
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<river_pilot_net::iroh::endpoint::Connection> {
+    let dialer = active
+        .dialer
+        .lock()
+        .clone()
+        .context("Iroh endpoint is shutting down")?;
+    let mut addr = EndpointAddr::new(target);
+    for relay in hint_relays {
+        addr = addr.with_relay_url(relay.clone());
+    }
+    for ip in hint_addrs {
+        addr = addr.with_ip_addr(*ip);
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+        connected = timeout(
+            river_pilot_net::endpoint::STEP_DEADLINE,
+            dialer.connect(addr, alpn),
+        ) => {
+            Ok(connected
+                .map_err(|_| anyhow!(
+                    "timed out after {}s dialing {} over {name}",
+                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
+                    target.fmt_short()
+                ))??)
+        }
+    }
+}
+
+async fn open_bi_stream(
+    conn: &river_pilot_net::iroh::endpoint::Connection,
+    shutdown: &mut ShutdownSignal,
+    name: &str,
+    target: EndpointId,
+) -> Result<(
+    river_pilot_net::iroh::endpoint::SendStream,
+    river_pilot_net::iroh::endpoint::RecvStream,
+)> {
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+        opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.open_bi()) => {
+            opened
+                .map_err(|_| anyhow!(
+                    "timed out after {}s opening {name} stream to {}",
+                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
+                    target.fmt_short()
+                ))?
+                .with_context(|| format!("opening {name} stream to {}", target.fmt_short()))
+        }
+    }
 }
 
 /// Opens a one-shot unpooled `river-pilot/ssh/1` stream for `host_iroh_probe` and
@@ -1164,55 +1191,23 @@ async fn open_unpooled_stream(
     if shutdown.is_triggered() {
         bail!("Iroh endpoint is shutting down");
     }
-    let dialer = active
-        .dialer
-        .lock()
-        .clone()
-        .context("Iroh endpoint is shutting down")?;
-
-    let mut addr = EndpointAddr::new(target);
-    for relay in hint_relays {
-        addr = addr.with_relay_url(relay.clone());
-    }
-    for ip in hint_addrs {
-        addr = addr.with_ip_addr(*ip);
-    }
-
-    let conn = tokio::select! {
-        biased;
-        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
-        connected = timeout(
-            river_pilot_net::endpoint::STEP_DEADLINE,
-            dialer.connect(addr, alpn),
-        ) => {
-            connected
-                .map_err(|_| anyhow!(
-                    "timed out after {}s dialing {} over {name}",
-                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
-                    target.fmt_short()
-                ))??
-        }
-    };
-    drop(dialer);
-
-    let conn = CloseOnDrop(conn);
+    let conn = CloseOnDrop(
+        dial_endpoint(
+            &active,
+            &mut shutdown,
+            alpn,
+            &name,
+            target,
+            hint_relays,
+            hint_addrs,
+        )
+        .await?,
+    );
     if shutdown.is_triggered() {
         bail!("Iroh endpoint is shutting down");
     }
     let path = river_pilot_net::paths::current(&conn.0);
-    let (send, recv) = tokio::select! {
-        biased;
-        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
-        opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.0.open_bi()) => {
-            opened
-                .map_err(|_| anyhow!(
-                    "timed out after {}s opening {name} stream to {}",
-                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
-                    target.fmt_short()
-                ))?
-                .with_context(|| format!("opening {name} stream to {}", target.fmt_short()))?
-        }
-    };
+    let (send, recv) = open_bi_stream(&conn.0, &mut shutdown, &name, target).await?;
     Ok(OpenedSshStream {
         send,
         recv,
@@ -2480,7 +2475,10 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
         hosts: initial_hosts,
     };
     let sent = match serde_json::to_string(&hosts) {
-        Ok(text) => sender.send(&text).await,
+        Ok(text) => timeout(crate::phone_server::SEND_TIMEOUT, sender.send(&text))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out sending initial hosts"))
+            .and_then(|res| res),
         Err(error) => Err(error.into()),
     };
     if sent.is_err() {
@@ -2512,7 +2510,7 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
             }
         }
     };
-    tokio::pin!(reader);
+    let mut reader_handle = tokio::spawn(reader);
     drop(tx);
     let ended = loop {
         tokio::select! {
@@ -2521,7 +2519,7 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
             () = subscription.overflowed() => {
                 break Some(Close::new(CloseCode::RESYNC, "River Pilot fell behind; reconnect to resync"));
             }
-            outcome = &mut reader => break outcome,
+            outcome = &mut reader_handle => break outcome.ok().flatten(),
             outbound = rx.recv() => {
                 let Some(text) = outbound else { break None };
                 match timeout(crate::phone_server::SEND_TIMEOUT, sender.send(&text)).await {
@@ -2534,6 +2532,7 @@ async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session:
             }
         }
     };
+    reader_handle.abort();
     drop(subscription);
     if let Some(close) = ended {
         connection.close(&close);

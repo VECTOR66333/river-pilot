@@ -880,6 +880,8 @@ impl Store {
                 scheduled: false,
                 to: None,
                 peer: None,
+                awaits_read: false,
+                read_at: None,
             };
             let event = json!({"kind":"item","threadId":thread.id,"item":item});
             tx.execute(

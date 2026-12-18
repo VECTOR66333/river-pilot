@@ -506,14 +506,31 @@ async fn pump(
     ended
 }
 
-/// Reads `stdout` in chunks until it ends: every chunk counts as heard,
+pub(crate) fn max_line_bytes() -> usize {
+    // Allow a full supported manifest plus its enclosing link message.
+    crate::machine_memory::share()
+        .saturating_mul(2)
+        .max(128 * 1024 * 1024)
+}
+
+/// Reads lines from `stdout`, calling `arriving` as bytes come in,
 /// even mid-line, and each complete line goes to `line`. Stops early when
 /// either returns `false`.
 pub async fn read_lines(
+    stdout: impl AsyncRead + Unpin,
+    current: impl FnMut() -> bool,
+    arriving: impl FnMut(bool),
+    line: impl FnMut(&str) -> bool,
+) -> Result<()> {
+    read_lines_with_limit(stdout, current, arriving, line, max_line_bytes()).await
+}
+
+async fn read_lines_with_limit(
     mut stdout: impl AsyncRead + Unpin,
     mut current: impl FnMut() -> bool,
     mut arriving: impl FnMut(bool),
     mut line: impl FnMut(&str) -> bool,
+    max_bytes: usize,
 ) -> Result<()> {
     let mut buffer = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -528,6 +545,10 @@ pub async fn read_lines(
         let mut from = start;
         while let Some(end) = buffer[from..].iter().position(|&b| b == b'\n') {
             let end = from + end;
+            anyhow::ensure!(
+                end - consumed <= max_bytes,
+                "link line exceeded {max_bytes} bytes"
+            );
             if !line(&String::from_utf8_lossy(&buffer[consumed..end])) {
                 return Ok(());
             }
@@ -535,6 +556,10 @@ pub async fn read_lines(
             from = consumed;
         }
         buffer.drain(..consumed);
+        anyhow::ensure!(
+            buffer.len() <= max_bytes,
+            "link line exceeded {max_bytes} bytes"
+        );
         arriving(!buffer.is_empty());
     }
 }
@@ -598,9 +623,7 @@ pub struct Liveness {
     deadline: Option<Instant>,
     /// The silence limit of the last ping.
     limit: Duration,
-    /// When the last bytes of a line still arriving came in: a pong waits
-    /// behind that line, so its progress excuses the silence.
-    arriving: Option<Instant>,
+    arriving: Option<tokio::time::Instant>,
 }
 
 impl Liveness {
@@ -631,12 +654,13 @@ impl Liveness {
 
     /// Bytes came in; `partial` while they end inside a line.
     pub fn arriving(&mut self, partial: bool) {
-        self.arriving = partial.then(Instant::now);
+        self.arriving = partial.then(tokio::time::Instant::now);
     }
 
     /// Bytes of a line came in within the last ping's silence limit.
     pub fn receiving(&self) -> bool {
-        self.arriving.is_some_and(|at| at.elapsed() < self.limit)
+        self.arriving
+            .is_some_and(|last| last.elapsed() < self.limit)
     }
 
     pub fn is_ping(&self, seq: u64) -> bool {
@@ -690,6 +714,31 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::Liveness;
+
+    #[tokio::test(start_paused = true)]
+    async fn large_response_progress_keeps_the_link_alive_until_bytes_stop() {
+        let mut live = Liveness::default();
+        let limit = Duration::from_secs(25);
+        live.ping(1, limit);
+        let pending_since = Instant::now() - Duration::from_secs(300);
+        live.silent_since = Some(pending_since);
+        live.deadline = Some(pending_since + limit);
+        live.arriving(true);
+
+        for _ in 0..200 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            live.arriving(true);
+            assert!(live.receiving());
+            assert!(live.silent_past_deadline(pending_since).is_none());
+        }
+        tokio::time::advance(limit).await;
+        assert!(!live.receiving());
+        assert!(live.silent_past_deadline(pending_since).is_some());
+        live.arriving(true);
+        assert!(live.receiving());
+        live.arriving(false);
+        assert!(!live.receiving());
+    }
 
     fn answer(live: &mut Liveness, seq: u64, millis: u64) {
         live.pings
@@ -958,5 +1007,73 @@ mod tests {
             "six slow round trips in a row are the link's latency: {:?}",
             live.shown()
         );
+    }
+}
+
+#[cfg(test)]
+mod line_limit_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn fragmented_lines_enforce_the_limit_before_newline_or_eof() -> Result<()> {
+        for (payload, valid) in [
+            (&b"12345678\n"[..], true),
+            (&b"123456789\n"[..], false),
+            (&b"123456789"[..], false),
+        ] {
+            let (mut writer, reader) = tokio::io::duplex(2);
+            let writing = tokio::spawn(async move { writer.write_all(payload).await });
+            let mut seen = Vec::new();
+            let result = read_lines_with_limit(
+                reader,
+                || true,
+                |_| {},
+                |line| {
+                    seen.push(line.to_owned());
+                    true
+                },
+                8,
+            )
+            .await;
+            assert_eq!(result.is_ok(), valid);
+            if valid {
+                assert_eq!(seen, ["12345678"]);
+            }
+            let _ = writing.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn both_link_readers_accept_legacy_frames_larger_than_128_mib() -> Result<()> {
+        let length = 150 * 1024 * 1024;
+        let stream = || {
+            tokio::io::repeat(b'x')
+                .take(length as u64)
+                .chain(&b"\n"[..])
+        };
+        let mut seen = 0;
+        read_lines(
+            stream(),
+            || true,
+            |_| {},
+            |line| {
+                assert_eq!(line.len(), length);
+                seen += 1;
+                true
+            },
+        )
+        .await?;
+        assert_eq!(seen, 1);
+        let mut lines = tokio::io::BufReader::new(stream()).lines();
+        let mut partial = Vec::new();
+        let inbound = super::super::serve::Inbound::app();
+        let line = super::super::serve::next_line(&mut lines, &mut partial, &inbound)
+            .await?
+            .unwrap();
+        assert_eq!(line.len(), length);
+        assert!(partial.is_empty());
+        Ok(())
     }
 }

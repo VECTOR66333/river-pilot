@@ -1,4 +1,5 @@
 import { getUrlScheme } from './extensions';
+import { escapeRegex } from './linkClassifier';
 import type { TranscriptCache } from './transcripts';
 import type { Item, NeedsHuman, Thread } from './types';
 
@@ -16,10 +17,6 @@ export interface RiverPilotLink {
 
 /** Why a link could not be followed as given, worded for the user. */
 export class LinkProblem extends Error {}
-
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 /** Parses `raw`, or throws a `LinkProblem` that says what is wrong with it. */
 export function parseRiverPilotLink(raw: string, scheme: string = getUrlScheme()): RiverPilotLink {
@@ -48,6 +45,7 @@ export function parseRiverPilotLink(raw: string, scheme: string = getUrlScheme()
         : `Not a thread link: expected ${format}.`,
     );
   const threadId = decoded(segments[0]);
+  if (!threadId.trim()) throw new LinkProblem(`Not a thread link: expected ${format}.`);
   const params = new URLSearchParams(query);
   const one = (name: string, what: string) => {
     const values = params.getAll(name);

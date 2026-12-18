@@ -890,12 +890,15 @@ fn find_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-fn extract_attr(attrs: &str, target: &str) -> Option<String> {
+fn find_attr<'a>(attrs: &'a str, target: &str) -> Option<Option<&'a str>> {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
+        }
+        if i >= bytes.len() {
+            break;
         }
         let name_start = i;
         while i < bytes.len()
@@ -927,7 +930,7 @@ fn extract_attr(attrs: &str, target: &str) -> Option<String> {
                 while i < bytes.len() && bytes[i] != q {
                     i += 1;
                 }
-                value = Some(attrs[val_start..i].to_owned());
+                value = Some(&attrs[val_start..i]);
                 if i < bytes.len() {
                     i += 1;
                 }
@@ -936,14 +939,18 @@ fn extract_attr(attrs: &str, target: &str) -> Option<String> {
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                value = Some(attrs[val_start..i].to_owned());
+                value = Some(&attrs[val_start..i]);
             }
         }
         if name.eq_ignore_ascii_case(target) {
-            return value;
+            return Some(value);
         }
     }
     None
+}
+
+fn extract_attr(attrs: &str, target: &str) -> Option<String> {
+    find_attr(attrs, target).flatten().map(str::to_owned)
 }
 
 fn is_safe_markdown_href(href: &str) -> bool {
@@ -1195,56 +1202,7 @@ fn strip_open_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 fn has_attr(attrs: &str, target: &str) -> bool {
-    let bytes = attrs.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if i == name_start {
-            i += 1;
-            continue;
-        }
-        let name = &attrs[name_start..i];
-        if name.eq_ignore_ascii_case(target) {
-            return true;
-        }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-        }
-    }
-    false
+    find_attr(attrs, target).is_some()
 }
 
 fn append_collapsed_text(dst: &mut String, pending_space: &mut bool, raw: &str) {
@@ -1989,7 +1947,7 @@ impl Store {
             return Ok(outcome);
         }
         let own_host = self.host.clone();
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.write_transaction()?;
         let mut updated_by_id: BTreeMap<String, Value> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
         let mut changed_threads: BTreeSet<String> = BTreeSet::new();

@@ -1005,11 +1005,15 @@ impl Shares {
         self.live_sync_paused.lock().remove(share_id);
     }
 
-    pub fn stop_watchers_for_thread(&self, thread_id: &str) {
+    fn stop_watchers_matching(
+        &self,
+        match_watcher: impl Fn(&ActiveWatcher) -> bool,
+        match_retry: impl Fn(&LiveSyncRetryEntry) -> bool,
+    ) {
         let mut watchers = self.watchers.lock();
         let removed: Vec<String> = watchers
             .iter()
-            .filter(|(_, w)| w.thread_id.as_deref() == Some(thread_id))
+            .filter(|(_, w)| match_watcher(w))
             .map(|(id, _)| id.clone())
             .collect();
         for id in &removed {
@@ -1020,7 +1024,7 @@ impl Shares {
         let mut retries = self.live_sync_retries.lock();
         let cancelled: Vec<String> = retries
             .iter()
-            .filter(|(_, entry)| entry.thread_id.as_deref() == Some(thread_id))
+            .filter(|(_, entry)| match_retry(entry))
             .map(|(id, _)| id.clone())
             .collect();
         for id in &cancelled {
@@ -1036,35 +1040,18 @@ impl Shares {
         }
     }
 
+    pub fn stop_watchers_for_thread(&self, thread_id: &str) {
+        self.stop_watchers_matching(
+            |w| w.thread_id.as_deref() == Some(thread_id),
+            |entry| entry.thread_id.as_deref() == Some(thread_id),
+        );
+    }
+
     pub fn stop_watchers_for_target(&self, kind: ShareTargetKind, target_ref: &str) {
-        let mut watchers = self.watchers.lock();
-        let removed: Vec<String> = watchers
-            .iter()
-            .filter(|(_, w)| w.target_kind == kind && w.target_ref == target_ref)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &removed {
-            watchers.remove(id);
-        }
-        drop(watchers);
-
-        let mut retries = self.live_sync_retries.lock();
-        let cancelled: Vec<String> = retries
-            .iter()
-            .filter(|(_, entry)| entry.target_kind == kind && entry.target_ref == target_ref)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &cancelled {
-            if let Some(entry) = retries.remove(id) {
-                entry.cancel.store(true, Ordering::Release);
-            }
-        }
-        drop(retries);
-
-        let mut paused = self.live_sync_paused.lock();
-        for id in removed.iter().chain(cancelled.iter()) {
-            paused.remove(id);
-        }
+        self.stop_watchers_matching(
+            |w| w.target_kind == kind && w.target_ref == target_ref,
+            |entry| entry.target_kind == kind && entry.target_ref == target_ref,
+        );
     }
 
     pub fn stop_all_watchers(&self) {
@@ -2545,9 +2532,9 @@ fn read_verified_file(
             "Refusing to share file inside a protected or restricted directory"
         )));
     }
-    let core_root = std::fs::canonicalize(&core.state.root)
-        .ok()
-        .map(river_pilot_installer::ipc::strip_windows_verbatim);
+    let core_root = Some(river_pilot_installer::ipc::strip_windows_verbatim(
+        std::fs::canonicalize(&core.state.root).unwrap_or_else(|_| core.state.root.clone()),
+    ));
     if let Some(ref root) = core_root
         && canonical.starts_with(root)
     {

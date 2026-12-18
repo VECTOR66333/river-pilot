@@ -498,8 +498,10 @@ pub(crate) fn due(
     last_turn: Option<DateTime<Utc>>,
     after_hours: u32,
 ) -> DateTime<Utc> {
-    last_turn.map_or(merged_at, |turn| turn.max(merged_at))
-        + chrono::Duration::hours(i64::from(after_hours))
+    let base = last_turn.map_or(merged_at, |turn| turn.max(merged_at));
+    chrono::TimeDelta::try_hours(i64::from(after_hours))
+        .and_then(|delta| base.checked_add_signed(delta))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Whether an ignored path from `git ls-files --others --ignored
@@ -1309,18 +1311,17 @@ fn wake(core: &Core, id: &str) {
 
 /// The ids of the threads this host owns bound to a folder in `path`.
 fn bound_to(store: &Store, path: &str) -> Result<Vec<String>> {
-    let rows = crate::store::rows(
-        &store.conn,
-        "SELECT body FROM threads WHERE json_extract(body,'$.cwd')=?1 OR substr(json_extract(body,'$.cwd'),1,length(?1)+1)=?1||'/'",
-        [path],
-    )?;
-    let mut ids = Vec::new();
-    for row in rows {
-        let thread: Thread = serde_json::from_value(row)?;
-        if !thread.deleted && thread.remote.is_none() && store.owns(&thread) {
-            ids.push(thread.id);
-        }
-    }
+    let mut ids: Vec<String> = store
+        .threads()?
+        .into_iter()
+        .filter(|thread| {
+            !thread.deleted
+                && thread.remote.is_none()
+                && store.owns(thread)
+                && inside(&thread.cwd, path)
+        })
+        .map(|thread| thread.id)
+        .collect();
     ids.sort_unstable();
     Ok(ids)
 }

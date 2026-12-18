@@ -105,10 +105,12 @@ export function PdfViewer({
       if (event.payload?.host === host) {
         setReloadNonce((n) => n + 1);
       }
-    }).then((stop) => {
-      if (activeListener) unlisten = stop;
-      else stop();
-    });
+    })
+      .then((stop) => {
+        if (activeListener) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
     return () => {
       activeListener = false;
       unlisten?.();

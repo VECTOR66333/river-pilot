@@ -243,14 +243,14 @@ pub(crate) static RELEASE_AFTER_FOR: LazyLock<Mutex<HashMap<String, Duration>>> 
 /// replacement's map entry or persisted approval item.
 static APPROVAL_GENS: AtomicU64 = AtomicU64::new(1);
 
-/// Per-thread, per-epoch lifetime across overlapping in-turn (`SESSION`)
-/// `Agent::approval` waiters that hold `Status::Waiting` and restore
-/// `Status::Running` when the last waiter exits.
+/// Per-thread, per-epoch, per-session lifetime across overlapping in-turn
+/// (`SESSION`) `Agent::approval` waiters that hold `Status::Waiting` and
+/// restore `Status::Running` when the last waiter exits.
 #[derive(Default)]
 struct ApprovalLifetime {
-    /// Registered in-turn waiters in this epoch whose exit/cleanup has not completed.
+    /// Registered in-turn waiters in this session whose exit/cleanup has not completed.
     waiters: usize,
-    /// True once at least one in-turn waiter in this epoch committed `Status::Waiting`.
+    /// True once at least one in-turn waiter in this session committed `Status::Waiting`.
     persisted: bool,
 }
 
@@ -258,17 +258,17 @@ struct ApprovalRelease {
     /// Whether this waiter still owns the persisted DB item for its item ID.
     is_persisted_owner: bool,
     /// Whether this waiter was the last active waiter of a persisted in-turn
-    /// lifetime in its epoch and must restore `Status::Running`.
+    /// lifetime in its session and must restore `Status::Running`.
     restore_running: bool,
 }
 
-/// Process-local pending approvals and per-epoch in-turn wait lifetimes.
-/// Lock order: `store -> handles -> approvals -> (kills | stop_epochs)`.
+/// Process-local pending approvals and per-session in-turn wait lifetimes.
+/// Lock order: `store -> handles -> approvals -> (kills | stop_epochs | fenced_through)`.
 /// Never acquire `store` or `handles` while holding `approvals`.
 #[derive(Default)]
 struct ApprovalState {
     pending: HashMap<String, PendingApproval>,
-    lifetimes: HashMap<(String, Epochs), ApprovalLifetime>,
+    lifetimes: HashMap<(String, Epochs, Option<u64>), ApprovalLifetime>,
     /// Generation that most recently persisted the approval DB item for
     /// `(thread_id, item_id)`. Updated only when a pending item commits to
     /// SQLite so an unrecorded same-ID waiter can never orphan a persisted item.
@@ -283,9 +283,10 @@ impl ApprovalState {
         epochs: Epochs,
         answer: oneshot::Sender<bool>,
         reason: Option<ApprovalRule>,
-        in_turn: bool,
+        turn_session: Option<Option<u64>>,
     ) -> u64 {
         let generation = APPROVAL_GENS.fetch_add(1, Ordering::Relaxed);
+        let session = turn_session.flatten();
         self.pending.insert(
             item_id.to_owned(),
             PendingApproval {
@@ -294,12 +295,13 @@ impl ApprovalState {
                 reason,
                 claim: None,
                 generation,
-                external: !in_turn,
+                external: turn_session.is_none(),
+                session,
             },
         );
-        if in_turn {
+        if let Some(session) = turn_session {
             self.lifetimes
-                .entry((thread_id.to_owned(), epochs))
+                .entry((thread_id.to_owned(), epochs, session))
                 .or_default()
                 .waiters += 1;
         }
@@ -322,7 +324,11 @@ impl ApprovalState {
         }
         let mut restore_running = false;
         if wait.turn_epoch.is_some() {
-            let key = (wait.thread_id.clone(), wait.initial_epochs);
+            let key = (
+                wait.thread_id.clone(),
+                wait.initial_epochs,
+                wait.turn_session,
+            );
             if let Some(lifetime) = self.lifetimes.get_mut(&key) {
                 lifetime.waiters = lifetime.waiters.saturating_sub(1);
                 if lifetime.waiters == 0 {
@@ -350,6 +356,7 @@ struct PendingApproval {
     claim: Option<u64>,
     generation: u64,
     external: bool,
+    session: Option<u64>,
 }
 
 /// Numbers each claim `Agent::approve_for_thread` makes, so it settles only
@@ -498,10 +505,14 @@ pub struct Agent {
     /// session starts or the thread is deleted, so it holds only threads
     /// whose last wake failed.
     wake_failures: Mutex<HashMap<String, String>>,
-    /// Session IDs of replaced handles whose delayed/buffered events must be
-    /// dropped without moving `kills` (so `start_admitted` and `queue::deliver`
-    /// never mistake a routine session replacement for a user Kill).
-    fenced_sessions: Mutex<HashSet<u64>>,
+    /// Highest session ID replaced by a newer session for each thread (or
+    /// removed by `RefusedExternal`): any delayed or buffered event from a
+    /// session at or below this watermark is dropped without moving `kills`
+    /// (so `start_admitted` and `queue::deliver` never mistake a routine
+    /// session replacement for a user Kill). Session IDs are strictly
+    /// increasing per thread (`start_gate` + `handles` lock), so the watermark
+    /// is monotonic and permanent — a finished forwarder never clears it.
+    fenced_through: Mutex<HashMap<String, u64>>,
     /// Threads a failed peer wake left to the holder of their delivery lock
     /// (`FailedWake::Yielded`), each with one task waiting for the lock to
     /// wake the thread again.
@@ -621,7 +632,7 @@ impl Agent {
             drains_ended: tokio::sync::Notify::new(),
             admitted: Mutex::default(),
             wake_failures: Mutex::default(),
-            fenced_sessions: Mutex::default(),
+            fenced_through: Mutex::default(),
             yielded: Mutex::default(),
             admissions_ended: tokio::sync::Notify::new(),
         }
@@ -754,9 +765,10 @@ impl Agent {
             }
             if let Some((previous, previous_shape)) = handles.remove(&thread.id) {
                 // Fence delayed/buffered events from the replaced session by
-                // session ID (WITHOUT bumping `kill_epoch`, so routine model/
-                // workspace replacements never drop peer wakes or steers).
-                self.fenced_sessions.lock().insert(previous.session());
+                // monotonic per-thread session watermark (WITHOUT bumping
+                // `kill_epoch`, so routine model/workspace replacements never
+                // drop peer wakes or steers).
+                self.fence_session(&thread.id, previous.session());
                 previous.kill();
                 previous_shape.external_team && !shape.external_team
             } else {
@@ -1173,7 +1185,7 @@ impl Agent {
                             .is_some_and(|(_, shape)| shape.external_team)
                         {
                             if let Some((handle, _)) = handles.remove(id) {
-                                self.fenced_sessions.lock().insert(handle.session());
+                                self.fence_session(id, handle.session());
                                 Some(handle)
                             } else {
                                 None
@@ -1730,6 +1742,7 @@ impl Agent {
             agent: Arc::downgrade(self),
             thread_id: thread.id.clone(),
             epoch,
+            session: std::sync::OnceLock::new(),
             published,
             external_team,
             external_cwd,
@@ -1747,8 +1760,15 @@ impl Agent {
         let trigger = settings.compaction_budget().trigger();
         let runtime = core.runtime();
         let entered = runtime.enter();
-        let handle =
-            river_pilot_harness::spawn(settings, history, client, host, executor, events_tx);
+        let handle = river_pilot_harness::spawn(
+            settings,
+            history,
+            client,
+            host.clone(),
+            executor,
+            events_tx,
+        );
+        let _ = host.session.set(handle.session());
         drop(entered);
         runtime.spawn(forward_with(
             core.clone(),
@@ -2096,8 +2116,19 @@ impl Agent {
         self.kills.lock().get(thread_id).copied().unwrap_or(0)
     }
 
-    pub(crate) fn is_session_fenced(&self, session: u64) -> bool {
-        self.fenced_sessions.lock().contains(&session)
+    fn fence_session(&self, thread_id: &str, session: u64) {
+        let mut fenced = self.fenced_through.lock();
+        let through = fenced.entry(thread_id.to_owned()).or_insert(0);
+        if session > *through {
+            *through = session;
+        }
+    }
+
+    pub(crate) fn is_session_fenced(&self, thread_id: &str, session: u64) -> bool {
+        self.fenced_through
+            .lock()
+            .get(thread_id)
+            .is_some_and(|&through| session <= through)
     }
 
     /// Moves the thread's kill epoch: from here on no session it had starts,
@@ -2380,23 +2411,33 @@ impl Agent {
             .any(|pending| pending.thread == thread_id && !pending.answer.is_closed())
     }
 
-    /// Whether `thread_id` waits on an in-turn (`SESSION`) approval.
+    /// Whether `thread_id` waits on an unfenced in-turn (`SESSION`) approval.
     fn awaits_turn_approval(&self, thread_id: &str) -> bool {
         self.approvals.lock().pending.values().any(|pending| {
-            pending.thread == thread_id && !pending.external && !pending.answer.is_closed()
+            pending.thread == thread_id
+                && !pending.external
+                && !pending.answer.is_closed()
+                && !pending
+                    .session
+                    .is_some_and(|s| self.is_session_fenced(thread_id, s))
         })
     }
 
-    /// Whether an in-turn approval lifetime in the current Stop/Kill epoch
-    /// still owns `thread_id`'s `Status::Waiting` state (including after sender
-    /// removal while DB cleanup is in flight).
+    /// Whether an unfenced in-turn approval lifetime in the current Stop/Kill
+    /// epoch still owns `thread_id`'s `Status::Waiting` state (including after
+    /// sender removal while DB cleanup is in flight).
     fn holds_turn_approval(&self, thread_id: &str) -> bool {
         let epochs = self.epochs(thread_id);
         self.approvals
             .lock()
             .lifetimes
-            .get(&(thread_id.to_owned(), epochs))
-            .is_some_and(|lifetime| lifetime.persisted)
+            .iter()
+            .any(|((tid, ep, session), lifetime)| {
+                tid == thread_id
+                    && *ep == epochs
+                    && lifetime.persisted
+                    && !session.is_some_and(|s| self.is_session_fenced(thread_id, s))
+            })
     }
 
     /// Whether `thread_id` has any live registered outside-turn approval waiter.
@@ -2413,26 +2454,36 @@ impl Agent {
             || self.has_external_approval(thread_id)
     }
 
-    /// Allows what `thread_id` already waits on under `rule`, once the
-    /// thread holds a standing approval for it. A claimed approval is
-    /// answered by its claim.
-    pub fn allow_pending(&self, thread_id: &str, rule: ApprovalRule) {
+    fn resolve_pending(
+        &self,
+        allow: bool,
+        mut matches: impl FnMut(&PendingApproval) -> bool,
+        on_locked: impl FnOnce(&mut ApprovalState),
+    ) {
         let mut approvals = self.approvals.lock();
         let ids: Vec<String> = approvals
             .pending
             .iter()
-            .filter(|(_, pending)| {
-                pending.thread == thread_id
-                    && pending.reason == Some(rule)
-                    && pending.claim.is_none()
-            })
+            .filter(|(_, pending)| pending.claim.is_none() && matches(pending))
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
             if let Some(pending) = approvals.pending.remove(&id) {
-                let _ = pending.answer.send(true);
+                let _ = pending.answer.send(allow);
             }
         }
+        on_locked(&mut approvals);
+    }
+
+    /// Allows what `thread_id` already waits on under `rule`, once the
+    /// thread holds a standing approval for it. A claimed approval is
+    /// answered by its claim.
+    pub fn allow_pending(&self, thread_id: &str, rule: ApprovalRule) {
+        self.resolve_pending(
+            true,
+            |pending| pending.thread == thread_id && pending.reason == Some(rule),
+            |_| {},
+        );
     }
 
     /// Asks the user to allow a tool call the policy holds, unless they
@@ -2469,59 +2520,33 @@ impl Agent {
     /// outside-turn) and disarms in-turn status restoration when a non-busy
     /// status commits and sweeps pending approval items in SQLite.
     fn cancel_all_approvals_on_thread(&self, thread_id: &str) {
-        let mut approvals = self.approvals.lock();
-        let ids: Vec<String> = approvals
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.thread == thread_id && pending.claim.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(pending) = approvals.pending.remove(&id) {
-                let _ = pending.answer.send(false);
-            }
-        }
-        for ((tid, _), lifetime) in &mut approvals.lifetimes {
-            if tid == thread_id {
-                lifetime.persisted = false;
-            }
-        }
+        self.resolve_pending(
+            false,
+            |pending| pending.thread == thread_id,
+            |approvals| {
+                for ((tid, _, _), lifetime) in &mut approvals.lifetimes {
+                    if tid == thread_id {
+                        lifetime.persisted = false;
+                    }
+                }
+            },
+        );
     }
 
     /// Cancels all live outside-turn approval waiters on `thread_id` (e.g.
     /// when a real agent turn starts on an `Idle` thread).
     fn cancel_external_approvals(&self, thread_id: &str) {
-        let mut approvals = self.approvals.lock();
-        let ids: Vec<String> = approvals
-            .pending
-            .iter()
-            .filter(|(_, pending)| {
-                pending.thread == thread_id && pending.external && pending.claim.is_none()
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(pending) = approvals.pending.remove(&id) {
-                let _ = pending.answer.send(false);
-            }
-        }
+        self.resolve_pending(
+            false,
+            |pending| pending.thread == thread_id && pending.external,
+            |_| {},
+        );
     }
 
     /// Cancels all live outside-turn approval senders across every thread
     /// during shutdown without acquiring `store.lock()`.
     fn cancel_all_external_approvals(&self) {
-        let mut approvals = self.approvals.lock();
-        let ids: Vec<String> = approvals
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.external && pending.claim.is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some(pending) = approvals.pending.remove(&id) {
-                let _ = pending.answer.send(false);
-            }
-        }
+        self.resolve_pending(false, |pending| pending.external, |_| {});
     }
 
     /// Cleanly resolves any persisted outside-turn pending approval items on
@@ -2560,9 +2585,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Atomically fences against shutdown, Stop/Kill epochs, and session kill
-    /// fence while holding `self.approvals.lock()` so a stale waiter can never
-    /// replace or cancel a newer epoch's pending approval.
+    /// Atomically fences against shutdown, Stop/Kill epochs, and session kill/
+    /// replacement fences while holding `self.approvals.lock()` so a stale
+    /// waiter can never replace or cancel a newer epoch's or session's pending
+    /// approval.
     fn try_register_approval(
         &self,
         thread_id: &str,
@@ -2570,12 +2596,14 @@ impl Agent {
         initial_epochs: Epochs,
         answer: oneshot::Sender<bool>,
         reason: Option<ApprovalRule>,
-        turn_epoch: Option<u64>,
+        turn: Option<(u64, Option<u64>)>,
     ) -> Option<u64> {
+        let turn_epoch = turn.map(|(epoch, _)| epoch);
+        let turn_session = turn.and_then(|(_, session)| session);
         let mut approvals = self.approvals.lock();
         if self.shutting_down()
             || self.epochs(thread_id) != initial_epochs
-            || session_fenced(self, thread_id, turn_epoch)
+            || session_fenced(self, thread_id, turn_epoch, turn_session)
         {
             return None;
         }
@@ -2585,7 +2613,7 @@ impl Agent {
             initial_epochs,
             answer,
             reason,
-            turn_epoch.is_some(),
+            turn_epoch.map(|_| turn_session),
         ))
     }
 
@@ -2612,16 +2640,18 @@ impl Agent {
         let item_id = format!("{thread_id}:{id}");
         let initial_epochs = self.epochs(thread_id);
         let external_workflow = EXTERNAL_WORKFLOW.try_with(|v| *v).unwrap_or(false);
-        let turn_epoch = (!external_workflow)
+        let turn = (!external_workflow)
             .then(|| {
                 SESSION
-                    .try_with(|(session_thread, epoch, _)| {
-                        (session_thread == thread_id).then_some(*epoch)
+                    .try_with(|(session_thread, epoch, session)| {
+                        (session_thread == thread_id).then_some((*epoch, *session))
                     })
                     .ok()
                     .flatten()
             })
             .flatten();
+        let turn_epoch = turn.map(|(epoch, _)| epoch);
+        let turn_session = turn.and_then(|(_, session)| session);
         #[cfg(test)]
         {
             let hold = APPROVAL_BEFORE_REGISTER_HOLDS.lock().remove(thread_id);
@@ -2631,14 +2661,9 @@ impl Agent {
             }
         }
         let (answer, receive) = oneshot::channel();
-        let Some(generation) = self.try_register_approval(
-            thread_id,
-            &item_id,
-            initial_epochs,
-            answer,
-            reason,
-            turn_epoch,
-        ) else {
+        let Some(generation) =
+            self.try_register_approval(thread_id, &item_id, initial_epochs, answer, reason, turn)
+        else {
             return false;
         };
         let mut guard = ApprovalGuard {
@@ -2649,6 +2674,7 @@ impl Agent {
                 generation,
                 initial_epochs,
                 turn_epoch,
+                turn_session,
             }),
             recorded: false,
         };
@@ -2729,7 +2755,7 @@ impl Agent {
             let mut store = core.state.store.lock();
             if self.shutting_down()
                 || self.epochs(thread_id) != wait.initial_epochs
-                || session_fenced(self, thread_id, wait.turn_epoch)
+                || session_fenced(self, thread_id, wait.turn_epoch, wait.turn_session)
             {
                 return Ok(TxOutcome::Unavailable);
             }
@@ -2805,7 +2831,7 @@ impl Agent {
                 if wait.turn_epoch.is_some() {
                     approvals
                         .lifetimes
-                        .entry((thread_id.clone(), wait.initial_epochs))
+                        .entry((thread_id.clone(), wait.initial_epochs, wait.turn_session))
                         .or_default()
                         .persisted = true;
                 }
@@ -3286,6 +3312,13 @@ pub(crate) struct RiverPilotHost {
     thread_id: String,
     /// The kill epoch this session started at; its calls run in `SESSION`.
     epoch: u64,
+    /// The session ID assigned by `river_pilot_harness::spawn`, initialized
+    /// immediately after `spawn` while `Agent::session_for` still holds
+    /// `start_gate` and `handles` — before the handle is inserted into
+    /// `handles` or returned to any caller. Because a session cannot be fenced
+    /// or receive an `Input` until after insertion, `call`/`approve`/`updates`
+    /// always observe `Some(id)` for real sessions.
+    session: std::sync::OnceLock<u64>,
     /// Legacy teammate conversation with a published thread (`Thread::published`):
     /// read-only and offered no host tools.
     published: bool,
@@ -3318,6 +3351,19 @@ pub(crate) struct RiverPilotHost {
     serper: bool,
 }
 
+impl RiverPilotHost {
+    fn session_id(&self) -> Option<u64> {
+        self.session.get().copied()
+    }
+
+    fn is_fenced(&self) -> bool {
+        self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch
+            || self
+                .session_id()
+                .is_some_and(|s| self.core.state.agent.is_session_fenced(&self.thread_id, s))
+    }
+}
+
 #[cfg(test)]
 impl RiverPilotHost {
     pub(crate) fn new_for_external_team_test(core: Core, thread_id: String, cwd: PathBuf) -> Self {
@@ -3326,6 +3372,7 @@ impl RiverPilotHost {
             core,
             thread_id,
             epoch: 0,
+            session: std::sync::OnceLock::new(),
             published: false,
             external_team: true,
             external_cwd: Some(cwd),
@@ -3384,7 +3431,7 @@ impl Host for RiverPilotHost {
         if self.external_team {
             return Ok(Vec::new());
         }
-        session_updates(&self.core, &self.thread_id, self.epoch)
+        session_updates_for(&self.core, &self.thread_id, self.epoch, self.session_id())
     }
 
     fn has_updates(&self) -> Result<bool> {
@@ -3392,7 +3439,7 @@ impl Host for RiverPilotHost {
             return Ok(false);
         }
         let store = self.core.state.store.lock();
-        if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
+        if self.is_fenced() {
             return Ok(false);
         }
         Ok(store.has_pending_peers(&self.thread_id)?
@@ -3509,7 +3556,7 @@ impl Host for RiverPilotHost {
         }
         let memory = &self.core.state.memory;
         let mut store = self.core.state.store.lock();
-        if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
+        if self.is_fenced() {
             return Ok(None);
         }
         if store.is_running_external_team_turn(&self.thread_id)? {
@@ -3648,10 +3695,11 @@ impl Host for RiverPilotHost {
                 .cloned()
             {
                 let owner = crate::workflow::ToolOwner::of(&self.core, &self.thread_id);
+                let session = self.session_id();
                 return Box::pin(crate::workflow::TOOL_OWNER.scope(
                     owner,
-                    SESSION.scope((self.thread_id.clone(), self.epoch, None), async move {
-                        if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
+                    SESSION.scope((self.thread_id.clone(), self.epoch, session), async move {
+                        if self.is_fenced() {
                             bail!("This session was killed; the tool call did not run");
                         }
                         plugin
@@ -3691,10 +3739,11 @@ impl Host for RiverPilotHost {
             .as_ref()
             .is_some_and(|profile| profile.allowed_builtin_tools.is_some());
         let owner = crate::workflow::ToolOwner::of(&self.core, &self.thread_id);
+        let session = self.session_id();
         Box::pin(crate::workflow::TOOL_OWNER.scope(
             owner,
-            SESSION.scope((self.thread_id.clone(), self.epoch, None), async move {
-                if self.core.state.agent.kill_epoch(&self.thread_id) != self.epoch {
+            SESSION.scope((self.thread_id.clone(), self.epoch, session), async move {
+                if self.is_fenced() {
                     bail!("This session was killed; the tool call did not run");
                 }
                 if !self.memory_agent
@@ -3739,12 +3788,13 @@ impl Host for RiverPilotHost {
     }
 
     fn approve<'a>(&'a self, request: Approval) -> BoxFuture<'a, bool> {
+        let session = self.session_id();
         Box::pin(
-            SESSION.scope((self.thread_id.clone(), self.epoch, None), async move {
+            SESSION.scope((self.thread_id.clone(), self.epoch, session), async move {
                 let Some(agent) = self.agent.upgrade() else {
                     return false;
                 };
-                if agent.kill_epoch(&self.thread_id) != self.epoch {
+                if self.is_fenced() {
                     return false;
                 }
                 agent
@@ -3850,6 +3900,8 @@ struct Live {
     /// When each recorded tool call without recorded output started: a
     /// picture its command names counts as made by it only if written since.
     started: HashMap<String, SystemTime>,
+    /// The user message the last `Event::Delivered` marked read.
+    read_input: Option<String>,
 }
 
 #[derive(PartialEq)]
@@ -3982,7 +4034,6 @@ pub(crate) async fn forward_with(
         )
         .await;
     finish_session(&core, &thread_id, session, epoch, &mut live).await;
-    core.state.agent.fenced_sessions.lock().remove(&session);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4014,6 +4065,7 @@ async fn forward_events(
         outage: None,
         cut_off: false,
         started: HashMap::new(),
+        read_input: None,
     };
     loop {
         if live.publish_at.is_some_and(|at| at <= Instant::now()) {
@@ -4094,7 +4146,7 @@ async fn forward_events(
                 let persisted = {
                     let mut store = core.state.store.lock();
                     if core.state.agent.kill_epoch(&thread_id) != epoch
-                        || core.state.agent.is_session_fenced(session)
+                        || core.state.agent.is_session_fenced(&thread_id, session)
                     {
                         None
                     } else {
@@ -4278,7 +4330,7 @@ async fn forward_events(
             Event::Held { items, receipt } => {
                 let mut store = core.state.store.lock();
                 let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch
-                    || core.state.agent.is_session_fenced(session)
+                    || core.state.agent.is_session_fenced(&thread_id, session)
                 {
                     Ok(())
                 } else {
@@ -4297,7 +4349,7 @@ async fn forward_events(
             } => {
                 let mut store = core.state.store.lock();
                 let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch
-                    || core.state.agent.is_session_fenced(session)
+                    || core.state.agent.is_session_fenced(&thread_id, session)
                 {
                     Ok(())
                 } else {
@@ -4364,7 +4416,10 @@ async fn forward_events(
             Event::WaitingOnTools(waiting) => {
                 live.waiting_on_tools = waiting;
                 emit_tools(&core, &thread_id, &live);
-                if waiting && core.state.agent.kill_epoch(&thread_id) == epoch {
+                if waiting
+                    && core.state.agent.kill_epoch(&thread_id) == epoch
+                    && !core.state.agent.is_session_fenced(&thread_id, session)
+                {
                     drop(crate::next_message::prefetch(&core, &thread_id));
                 }
             }
@@ -4391,7 +4446,7 @@ async fn forward_events(
                 let deferred = {
                     let mut store = core.state.store.lock();
                     if core.state.agent.kill_epoch(&thread_id) != epoch
-                        || core.state.agent.is_session_fenced(session)
+                        || core.state.agent.is_session_fenced(&thread_id, session)
                     {
                         continue;
                     }
@@ -4419,9 +4474,17 @@ async fn forward_events(
                 if let Err(error) = crate::queue::emit(&core, &thread_id) {
                     error!(%error, %id, "publishing accepted queue message");
                 }
+                if let Err(error) = await_read(&core, &thread_id, &id) {
+                    crate::errors::internal(
+                        &core,
+                        Some(&thread_id),
+                        &format!("Marking message {id} unread"),
+                        &error,
+                    );
+                }
             }
             Event::Status(status) => {
-                if core.state.agent.is_session_fenced(session) {
+                if core.state.agent.is_session_fenced(&thread_id, session) {
                     continue;
                 }
                 // The counts as the turn ended, before this applies it: a
@@ -4445,7 +4508,7 @@ async fn forward_events(
                 let paused = pause.then(|| {
                     let mut store = core.state.store.lock();
                     if core.state.agent.kill_epoch(&thread_id) != epoch
-                        || core.state.agent.is_session_fenced(session)
+                        || core.state.agent.is_session_fenced(&thread_id, session)
                     {
                         return Ok(());
                     }
@@ -4460,7 +4523,9 @@ async fn forward_events(
                     HarnessStatus::Failed => Status::Failed,
                 };
                 let failed_on = live.outage.take().filter(|_| mapped == Status::Failed);
-                if mapped == Status::Idle && !core.state.agent.is_session_fenced(session) {
+                if mapped == Status::Idle
+                    && !core.state.agent.is_session_fenced(&thread_id, session)
+                {
                     crate::pr_report::prefetch_reply(&core, &thread_id).await;
                 }
                 emit(
@@ -4472,7 +4537,7 @@ async fn forward_events(
                         failed_on: failed_on.clone(),
                     },
                 );
-                if core.state.agent.is_session_fenced(session) {
+                if core.state.agent.is_session_fenced(&thread_id, session) {
                     continue;
                 }
                 if let Some(FailedOn::Gateway { base_url, .. }) = failed_on {
@@ -4483,7 +4548,7 @@ async fn forward_events(
                 }
                 if status == HarnessStatus::Idle
                     && core.state.agent.kill_epoch(&thread_id) == epoch
-                    && !core.state.agent.is_session_fenced(session)
+                    && !core.state.agent.is_session_fenced(&thread_id, session)
                 {
                     crate::queue::advance(
                         &core,
@@ -4507,6 +4572,21 @@ async fn forward_events(
                     message,
                     ItemState::Complete,
                 );
+            }
+            Event::Delivered { input_id } => {
+                if let Some(id) = input_id
+                    && live.read_input.as_ref() != Some(&id)
+                {
+                    if let Err(error) = mark_read(&core, &thread_id, &id) {
+                        crate::errors::internal(
+                            &core,
+                            Some(&thread_id),
+                            &format!("Marking message {id} read"),
+                            &error,
+                        );
+                    }
+                    live.read_input = Some(id);
+                }
             }
             Event::Answered(_) => {
                 if std::mem::take(&mut live.cut_off) {
@@ -4699,6 +4779,53 @@ pub(crate) fn record_call(
     None
 }
 
+/// Marks user message `id`, which the session just took, as one this daemon
+/// will mark read (`Item::awaits_read`).
+fn await_read(core: &Core, thread_id: &str, id: &str) -> Result<()> {
+    let Some(stored) = core.state.store.lock().item(thread_id, id)? else {
+        return Ok(());
+    };
+    let mut item: Item = serde_json::from_value(stored).context("decoding the message")?;
+    if item.kind != ItemKind::User || item.awaits_read || item.read_at.is_some() {
+        return Ok(());
+    }
+    item.awaits_read = true;
+    try_emit(
+        core,
+        thread_id,
+        RuntimeEvent::Item {
+            item: Box::new(item),
+        },
+    )
+}
+
+/// Records when the endpoint answered the first model request carrying user
+/// message `id` (`Item::read_at`) on it and on every earlier message awaiting
+/// it, since that request carried them too.
+fn mark_read(core: &Core, thread_id: &str, id: &str) -> Result<()> {
+    let unread: Vec<Value> = {
+        let store = core.state.store.lock();
+        crate::store::rows(
+            &store.conn,
+            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='user' AND (json_extract(body,'$.awaitsRead') OR id=?2) AND json_extract(body,'$.readAt') IS NULL AND seq<=(SELECT seq FROM items WHERE thread_id=?1 AND id=?2)",
+            rusqlite::params![thread_id, id],
+        )?
+    };
+    let now = crate::store::utc_now();
+    for stored in unread {
+        let mut item: Item = serde_json::from_value(stored).context("decoding a message")?;
+        item.read_at = Some(now.clone());
+        try_emit(
+            core,
+            thread_id,
+            RuntimeEvent::Item {
+                item: Box::new(item),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn emit_tools(core: &Core, thread_id: &str, live: &Live) {
     emit(
         core,
@@ -4779,6 +4906,7 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
     if replaced {
         return;
     }
+    let fenced = state.agent.is_session_fenced(thread_id, session);
     #[cfg(test)]
     gate_hook::run(thread_id, "finish-decided");
     end_streaming_calls(core, thread_id, live);
@@ -4816,6 +4944,8 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
             scheduled: false,
             to: None,
             peer: None,
+            awaits_read: false,
+            read_at: None,
         };
         item.tool = Some(tool_info(
             &name,
@@ -4829,6 +4959,9 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
                 item: Box::new(item),
             },
         );
+    }
+    if fenced {
+        return;
     }
     if let Err(error) = state.store.lock().release_sending(thread_id) {
         error!(%thread_id, %error, "releasing undelivered queued messages");
@@ -4851,7 +4984,9 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
             state
                 .agent
                 .unless_turn_live(store, &_delivery, thread_id, LiveSession::Any, |store| {
-                    if state.agent.kill_epoch(thread_id) != epoch {
+                    if state.agent.kill_epoch(thread_id) != epoch
+                        || state.agent.is_session_fenced(thread_id, session)
+                    {
                         return Ok(None);
                     }
                     if store.thread(thread_id)?.status.busy() {
@@ -5071,6 +5206,8 @@ fn transcript_items(
         scheduled: false,
         to: None,
         peer: None,
+        awaits_read: false,
+        read_at: None,
     };
     match item {
         river_pilot_harness::Item::Message(message) => {
@@ -5217,6 +5354,8 @@ fn plain_item(thread_id: &str, id: String, kind: ItemKind, text: String, state: 
         scheduled: false,
         to: None,
         peer: None,
+        awaits_read: false,
+        read_at: None,
     }
 }
 
@@ -5348,10 +5487,20 @@ pub(crate) fn persist_item(
 /// session that started at kill epoch `epoch`: none once a kill moved the
 /// epoch, checked under the store lock that takes them, so they stay for
 /// the next session.
+#[cfg(test)]
 pub(crate) fn session_updates(
     core: &Core,
     thread_id: &str,
     epoch: u64,
+) -> Result<Vec<river_pilot_harness::Item>> {
+    session_updates_for(core, thread_id, epoch, None)
+}
+
+fn session_updates_for(
+    core: &Core,
+    thread_id: &str,
+    epoch: u64,
+    session: Option<u64>,
 ) -> Result<Vec<river_pilot_harness::Item>> {
     // An answer's pictures are read from disk with the store unlocked, then
     // the answers are taken; one that arrived meanwhile is read the same way.
@@ -5359,7 +5508,9 @@ pub(crate) fn session_updates(
     let ((replies, mut items), (events, peers)) = loop {
         let unread = {
             let mut store = core.state.store.lock();
-            if core.state.agent.kill_epoch(thread_id) != epoch {
+            if core.state.agent.kill_epoch(thread_id) != epoch
+                || session.is_some_and(|s| core.state.agent.is_session_fenced(thread_id, s))
+            {
                 return Ok(Vec::new());
             }
             let unread = store.answer_pictures(thread_id, &images)?;
@@ -6016,7 +6167,7 @@ fn record_locked(
             .try_with(|(thread, epoch, session)| {
                 thread == thread_id
                     && (state.agent.kill_epoch(thread_id) != *epoch
-                        || session.is_some_and(|s| state.agent.is_session_fenced(s)))
+                        || session.is_some_and(|s| state.agent.is_session_fenced(thread_id, s)))
             })
             .unwrap_or(false)
     {
@@ -6392,6 +6543,7 @@ struct ApprovalWait {
     generation: u64,
     initial_epochs: Epochs,
     turn_epoch: Option<u64>,
+    turn_session: Option<u64>,
 }
 
 struct ApprovalGuard {
@@ -6426,7 +6578,11 @@ impl Drop for ApprovalGuard {
             let last_of_persisted = wait.turn_epoch.is_some()
                 && approvals
                     .lifetimes
-                    .get(&(wait.thread_id.clone(), wait.initial_epochs))
+                    .get(&(
+                        wait.thread_id.clone(),
+                        wait.initial_epochs,
+                        wait.turn_session,
+                    ))
                     .is_some_and(|lifetime| lifetime.persisted && lifetime.waiters <= 1);
             if recorded || last_of_persisted {
                 true
@@ -6468,8 +6624,14 @@ impl Drop for ApprovalGuard {
     }
 }
 
-fn session_fenced(agent: &Agent, thread_id: &str, turn_epoch: Option<u64>) -> bool {
+fn session_fenced(
+    agent: &Agent,
+    thread_id: &str,
+    turn_epoch: Option<u64>,
+    turn_session: Option<u64>,
+) -> bool {
     turn_epoch.is_some_and(|epoch| agent.kill_epoch(thread_id) != epoch)
+        || turn_session.is_some_and(|session| agent.is_session_fenced(thread_id, session))
 }
 
 fn approval_item(
@@ -6511,6 +6673,8 @@ fn approval_item(
         scheduled: false,
         to: None,
         peer: None,
+        awaits_read: false,
+        read_at: None,
     }
 }
 
@@ -6525,7 +6689,11 @@ fn finish_approval(wait: ApprovalWait, allow: bool, recorded_item: bool) {
         let needs_store = wait.turn_epoch.is_some()
             && approvals
                 .lifetimes
-                .get(&(wait.thread_id.clone(), wait.initial_epochs))
+                .get(&(
+                    wait.thread_id.clone(),
+                    wait.initial_epochs,
+                    wait.turn_session,
+                ))
                 .is_some_and(|lifetime| lifetime.persisted && lifetime.waiters <= 1);
         if !needs_store {
             approvals.release_waiter(&wait, false);
@@ -6553,10 +6721,11 @@ fn finish_approval(wait: ApprovalWait, allow: bool, recorded_item: bool) {
     {
         let mut store = core.state.store.lock();
         let release = agent.approvals.lock().release_waiter(&wait, recorded_item);
-        if !agent.shutting_down() && !session_fenced(agent, thread_id, wait.turn_epoch) {
+        if !agent.shutting_down() && !session_fenced(agent, thread_id, wait.turn_epoch, None) {
             let write_item = release.is_persisted_owner;
-            let restore_running =
-                release.restore_running && agent.epochs(thread_id) == wait.initial_epochs;
+            let restore_running = release.restore_running
+                && agent.epochs(thread_id) == wait.initial_epochs
+                && !session_fenced(agent, thread_id, wait.turn_epoch, wait.turn_session);
             if write_item || restore_running {
                 let settled = (|| -> Result<()> {
                     let before = store.thread(thread_id)?;
@@ -6781,6 +6950,7 @@ pub(crate) fn test_river_pilot_host(core: &Core, thread: &Thread) -> Arc<dyn Hos
         agent: Arc::downgrade(&core.state.agent),
         thread_id: thread.id.clone(),
         epoch: core.state.agent.kill_epoch(&thread.id),
+        session: std::sync::OnceLock::new(),
         published,
         external_team: false,
         external_cwd: None,
@@ -7011,6 +7181,7 @@ mod external_team_isolation_tests {
             agent: Arc::downgrade(&core.state.agent),
             thread_id: tid.clone(),
             epoch: core.state.agent.kill_epoch(&tid),
+            session: std::sync::OnceLock::new(),
             published: false,
             external_team: true,
             external_cwd: Some(validated_repo_dir.clone()),
@@ -7222,7 +7393,9 @@ mod external_team_isolation_tests {
             "session replacement must NOT move kill_epoch"
         );
         assert!(
-            core.state.agent.is_session_fenced(ext_handle.session()),
+            core.state
+                .agent
+                .is_session_fenced(&steer_tid, ext_handle.session()),
             "session replacement must fence the old session ID"
         );
         {
@@ -7582,7 +7755,11 @@ mod external_team_isolation_tests {
             "peer wake after idle session replacement should complete cleanly"
         );
         assert_eq!(core.state.agent.kill_epoch(&wake_tid), wake_epoch);
-        assert!(core.state.agent.is_session_fenced(first_handle.session()));
+        assert!(
+            core.state
+                .agent
+                .is_session_fenced(&wake_tid, first_handle.session())
+        );
         assert_eq!(
             core.state.store.lock().thread(&wake_tid)?.status,
             crate::model::Status::Running,
@@ -7701,7 +7878,9 @@ mod external_team_isolation_tests {
             .session_for(&core, &pt_thread, Some(pt_epoch), Some(&pause_owner_id))?
             .expect("owner replacement handle");
         assert!(
-            core.state.agent.is_session_fenced(pt_ext_handle.session()),
+            core.state
+                .agent
+                .is_session_fenced(&pause_tid, pt_ext_handle.session()),
             "replaced external handle must be fenced after owner takeover"
         );
         assert!(
@@ -7712,7 +7891,7 @@ mod external_team_isolation_tests {
             !core
                 .state
                 .agent
-                .is_session_fenced(pt_owner_handle.session()),
+                .is_session_fenced(&pause_tid, pt_owner_handle.session()),
             "replacement owner handle must remain active and unfenced"
         );
 
@@ -7802,7 +7981,9 @@ mod external_team_isolation_tests {
             .expect("running external handle before RefusedExternal");
         let _ = core.state.agent.start_admitted(&core, &ref_tid)?;
         assert!(
-            core.state.agent.is_session_fenced(ref_ext_handle.session()),
+            core.state
+                .agent
+                .is_session_fenced(&ref_tid, ref_ext_handle.session()),
             "RefusedExternal must fence the killed external handle"
         );
         // `queue::advance` scheduled automatically by `RefusedExternal` MUST
@@ -7904,7 +8085,7 @@ mod external_team_isolation_tests {
             !core
                 .state
                 .agent
-                .is_session_fenced(os_owner_handle.session()),
+                .is_session_fenced(&owner_safe_tid, os_owner_handle.session()),
             "RefusedExternal must NEVER fence or kill an owner handle"
         );
         assert!(
@@ -8046,6 +8227,820 @@ mod external_team_isolation_tests {
             assert!(
                 !ans_history_json.contains(leak),
                 "sanitized external history leaked `{leak}`: {ans_history_json}"
+            );
+        }
+
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_session_stays_fenced_after_its_forwarder_exits() -> Result<()> {
+        let (_root, core) = crate::session_tests::core()?;
+        let repo_tmp = tempfile::tempdir()?;
+        let repo_dir = repo_tmp.path().join("owner-repo");
+        fs_err::create_dir_all(&repo_dir)?;
+
+        let tid = uuid::Uuid::new_v4().to_string();
+        let other_tid = uuid::Uuid::new_v4().to_string();
+        let (ext_id, owner_id) = {
+            let mut store = core.state.store.lock();
+            for (id, title) in [
+                (&tid, "Permanent Session Fence"),
+                (&other_tid, "Other Thread"),
+            ] {
+                store.create(
+                    id,
+                    title,
+                    crate::model::Workspace {
+                        cwd: repo_dir.to_string_lossy().into_owned(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        remote: None,
+                        observed_at: "2026-12-16T00:00:00Z".into(),
+                    },
+                )?;
+            }
+            let (ext_msg, _) = store.enqueue_request(
+                &tid,
+                "External prompt".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: "share-fence-perm".into(),
+                    request_id: "ext-fence-perm".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&tid, Some(&ext_msg.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {"type": "message", "id": ext_msg.id, "role": "user", "content": [{"type": "input_text", "text": ext_msg.prompt}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let (owner_msg, _) = store.enqueue_request(
+                &tid,
+                "Owner takeover".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            let _ = store.post_peer(
+                &tid,
+                "peer-owner",
+                None,
+                crate::delegation::PeerKind::Message,
+                "pending owner peer update",
+            )?;
+            (ext_msg.id, owner_msg.id)
+        };
+
+        let thread = core.state.store.lock().thread(&tid)?;
+        let epoch = core.state.agent.kill_epoch(&tid);
+        let (ext_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &thread, Some(epoch), Some(&ext_id))?
+            .expect("external session started");
+        let (owner_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &thread, Some(epoch), Some(&owner_id))?
+            .expect("owner replacement session started");
+        assert_eq!(core.state.agent.kill_epoch(&tid), epoch);
+        assert!(owner_handle.session() > ext_handle.session());
+        assert!(
+            !core
+                .state
+                .agent
+                .is_session_fenced(&other_tid, ext_handle.session()),
+            "session fence must be scoped to its own thread"
+        );
+
+        // Deterministically run a forwarder for `ext_handle.session()` through
+        // `finish_session` to completion; exiting must NOT un-fence the replaced
+        // session ID.
+        let (done_tx, done_rx) = mpsc::channel(1);
+        drop(done_tx);
+        forward_with(
+            core.clone(),
+            tid.clone(),
+            ext_handle.session(),
+            epoch,
+            200_000,
+            150_000,
+            done_rx,
+            true,
+        )
+        .await;
+        assert!(
+            core.state
+                .agent
+                .is_session_fenced(&tid, ext_handle.session()),
+            "replaced session ID must remain fenced after forward_with finishes"
+        );
+        assert!(
+            !core
+                .state
+                .agent
+                .is_session_fenced(&tid, owner_handle.session()),
+            "replacement session ID must remain unfenced"
+        );
+
+        {
+            let mut store = core.state.store.lock();
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": tid,
+                "status": "running",
+                "turn": true
+            }))?;
+        }
+
+        // Delayed old-session events arriving after the replaced forwarder has
+        // already exited must still be dropped without touching the replacement
+        // owner turn.
+        let (late_tx, late_rx) = mpsc::channel(8);
+        let late_fwd = tokio::spawn(forward_with(
+            core.clone(),
+            tid.clone(),
+            ext_handle.session(),
+            epoch,
+            200_000,
+            150_000,
+            late_rx,
+            true,
+        ));
+        let _ = late_tx
+            .send(Event::ItemDone(river_pilot_harness::Item::Message(
+                river_pilot_harness::item::Message {
+                    kind: river_pilot_harness::item::MessageTag::Message,
+                    role: river_pilot_harness::item::Role::Assistant,
+                    content: vec![river_pilot_harness::item::Content::OutputText {
+                        text: "DELAYED_AFTER_EXIT_OUTPUT".into(),
+                        annotations: Vec::new(),
+                    }],
+                    phase: None,
+                    native_step: None,
+                    id: Some("late-ext-asst".into()),
+                },
+            )))
+            .await;
+        let _ = late_tx
+            .send(Event::Status(river_pilot_harness::Status::Failed))
+            .await;
+        let _ = late_tx
+            .send(Event::Status(river_pilot_harness::Status::Stopped))
+            .await;
+        let _ = late_tx
+            .send(Event::Status(river_pilot_harness::Status::Idle))
+            .await;
+        drop(late_tx);
+        let _ = late_fwd.await;
+
+        {
+            let store = core.state.store.lock();
+            let after = store.thread(&tid)?;
+            assert_eq!(
+                after.status,
+                crate::model::Status::Running,
+                "delayed old-session status after forwarder exit must NOT flip replacement turn"
+            );
+            assert!(!after.queue_paused);
+            let page = store.transcript_page(&tid, None)?;
+            assert!(!serde_json::to_string(&page)?.contains("DELAYED_AFTER_EXIT_OUTPUT"));
+        }
+
+        // Host callbacks bound to the replaced session ID must also be fenced
+        // even though `kill_epoch` did not move.
+        let make_host = |session_id: u64| {
+            let session = std::sync::OnceLock::new();
+            let _ = session.set(session_id);
+            RiverPilotHost {
+                core: core.clone(),
+                agent: Arc::downgrade(&core.state.agent),
+                thread_id: tid.clone(),
+                epoch,
+                session,
+                published: false,
+                external_team: false,
+                external_cwd: None,
+                session_profile: None,
+                warp_styling: false,
+                memory_agent: false,
+                memory_autonomy: false,
+                daily: false,
+                rich_html_briefs: false,
+                memory: crate::memory::Participation::NONE,
+                delegate: false,
+                serper: false,
+            }
+        };
+        let old_host = make_host(ext_handle.session());
+        let new_host = make_host(owner_handle.session());
+        assert!(
+            new_host
+                .call("read_thread", serde_json::json!({}), None)
+                .await
+                .is_ok(),
+            "control: unfenced replacement session host must be allowed to call read_thread"
+        );
+        assert!(
+            old_host
+                .call("read_thread", serde_json::json!({}), None)
+                .await
+                .is_err(),
+            "fenced session host must refuse tool calls even at unchanged kill_epoch"
+        );
+        assert!(
+            !tokio::time::timeout(
+                Duration::from_secs(5),
+                old_host.approve(river_pilot_harness::Approval {
+                    id: "ap-old".into(),
+                    call_id: "call-old".into(),
+                    tool: "bash".into(),
+                    arguments: serde_json::json!({"command": "echo hi"}),
+                    class: river_pilot_harness::Class::Shell,
+                }),
+            )
+            .await
+            .expect("fenced session approval must decline immediately rather than hang"),
+            "fenced session host must refuse approvals even at unchanged kill_epoch"
+        );
+        assert!(!old_host.has_updates()?);
+        assert!(old_host.updates()?.is_empty());
+        assert!(
+            new_host.has_updates()?,
+            "fenced session host must not consume pending peer updates meant for the replacement session"
+        );
+
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mid_approve_session_replacement_never_records_waiting_or_pending_approval()
+    -> Result<()> {
+        let (_root, core) = crate::session_tests::core()?;
+        let repo_tmp = tempfile::tempdir()?;
+        let repo_dir = repo_tmp.path().join("owner-repo");
+        fs_err::create_dir_all(&repo_dir)?;
+
+        for (phase, holds) in [
+            ("before_register", &APPROVAL_BEFORE_REGISTER_HOLDS),
+            ("before_record", &APPROVAL_BEFORE_RECORD_HOLDS),
+        ] {
+            let tid = uuid::Uuid::new_v4().to_string();
+            let (ext_id, owner_id) = {
+                let mut store = core.state.store.lock();
+                store.create(
+                    &tid,
+                    &format!("Mid-Approve Replacement ({phase})"),
+                    crate::model::Workspace {
+                        cwd: repo_dir.to_string_lossy().into_owned(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        remote: None,
+                        observed_at: "2026-12-16T00:00:00Z".into(),
+                    },
+                )?;
+                let (ext_msg, _) = store.enqueue_request(
+                    &tid,
+                    "External prompt".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    crate::delegation::Caller::ExternalTeam {
+                        peer_id: "peer-1".into(),
+                        share_id: format!("share-ap-{phase}"),
+                        request_id: format!("ext-ap-{phase}"),
+                        email: None,
+                        company_domain: None,
+                        verified_org: true,
+                    },
+                    None,
+                )?;
+                store.claim_queued(&tid, Some(&ext_msg.id))?;
+                store.event(&serde_json::json!({
+                    "kind": "modelItem",
+                    "threadId": tid,
+                    "item": {"type": "message", "id": ext_msg.id, "role": "user", "content": [{"type": "input_text", "text": ext_msg.prompt}]}
+                }))?;
+                store.event(&serde_json::json!({
+                    "kind": "status",
+                    "threadId": tid,
+                    "status": "running",
+                    "turn": true
+                }))?;
+                let (owner_msg, _) = store.enqueue_request(
+                    &tid,
+                    "Owner takeover".into(),
+                    Vec::new(),
+                    Vec::new(),
+                    crate::delegation::Caller::User,
+                    None,
+                )?;
+                (ext_msg.id, owner_msg.id)
+            };
+
+            let thread = core.state.store.lock().thread(&tid)?;
+            let epoch = core.state.agent.kill_epoch(&tid);
+            let (ext_handle, _) = core
+                .state
+                .agent
+                .session_for(&core, &thread, Some(epoch), Some(&ext_id))?
+                .expect("external session started");
+
+            let session = std::sync::OnceLock::new();
+            let _ = session.set(ext_handle.session());
+            let old_host = RiverPilotHost {
+                core: core.clone(),
+                agent: Arc::downgrade(&core.state.agent),
+                thread_id: tid.clone(),
+                epoch,
+                session,
+                published: false,
+                external_team: false,
+                external_cwd: None,
+                session_profile: None,
+                warp_styling: false,
+                memory_agent: false,
+                memory_autonomy: false,
+                daily: false,
+                rich_html_briefs: false,
+                memory: crate::memory::Participation::NONE,
+                delegate: false,
+                serper: false,
+            };
+
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            holds.lock().insert(tid.clone(), (entered_tx, release_rx));
+
+            let approve_task = tokio::spawn(async move {
+                old_host
+                    .approve(river_pilot_harness::Approval {
+                        id: format!("ap-{phase}"),
+                        call_id: format!("call-{phase}"),
+                        tool: "bash".into(),
+                        arguments: serde_json::json!({"command": "echo hi"}),
+                        class: river_pilot_harness::Class::Shell,
+                    })
+                    .await
+            });
+
+            // Wait until the old session's approval is paused past its initial
+            // entry check, then replace the session without moving `kill_epoch`.
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("approval reached hold")
+                .expect("hold signaled");
+
+            let (owner_handle, _) = core
+                .state
+                .agent
+                .session_for(&core, &thread, Some(epoch), Some(&owner_id))?
+                .expect("owner replacement session started");
+            assert_eq!(core.state.agent.kill_epoch(&tid), epoch);
+            assert!(owner_handle.session() > ext_handle.session());
+
+            let _ = release_tx.send(());
+            let allowed = tokio::time::timeout(Duration::from_secs(5), approve_task)
+                .await
+                .expect("fenced approval must finish immediately")
+                .expect("approval task did not panic");
+            assert!(
+                !allowed,
+                "mid-approve ({phase}) replaced session must decline without waiting"
+            );
+
+            let store = core.state.store.lock();
+            let after = store.thread(&tid)?;
+            assert_eq!(
+                after.status,
+                crate::model::Status::Running,
+                "mid-approve ({phase}) replaced session must NOT flip replacement turn to Waiting"
+            );
+            let page = store.transcript_page(&tid, None)?;
+            assert!(
+                !serde_json::to_string(&page)?.contains(&format!("ap-{phase}")),
+                "mid-approve ({phase}) replaced session must NOT persist a pending approval item"
+            );
+        }
+
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fenced_finish_session_completes_open_tool_card_without_releasing_owner_message()
+    -> Result<()> {
+        let (_root, core) = crate::session_tests::core()?;
+        let repo_tmp = tempfile::tempdir()?;
+        let repo_dir = repo_tmp.path().join("owner-repo");
+        fs_err::create_dir_all(&repo_dir)?;
+
+        let tid = uuid::Uuid::new_v4().to_string();
+        let (ext_id, owner_id) = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &tid,
+                "Fenced Finish Open Tool",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let (ext_msg, _) = store.enqueue_request(
+                &tid,
+                "External tool turn".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: "share-open-tool".into(),
+                    request_id: "ext-open-tool".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&tid, Some(&ext_msg.id))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let (owner_msg, _) = store.enqueue_request(
+                &tid,
+                "Owner follow-up".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            (ext_msg.id, owner_msg.id)
+        };
+
+        let epoch = core.state.agent.kill_epoch(&tid);
+        let session = 4242;
+        let (tx, rx) = mpsc::channel(8);
+        let fwd = tokio::spawn(forward_with(
+            core.clone(),
+            tid.clone(),
+            session,
+            epoch,
+            200_000,
+            150_000,
+            rx,
+            true,
+        ));
+
+        // Start a tool call before the session is fenced (so it is persisted
+        // as running and tracked in `live.open_calls`).
+        let call_item =
+            river_pilot_harness::Item::FunctionCall(river_pilot_harness::item::FunctionCall {
+                kind: river_pilot_harness::item::FunctionCallTag::FunctionCall,
+                call_id: "call-ext-open".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"AGENTS.md"}"#.into(),
+                native_step: None,
+                id: Some("item-ext-open".into()),
+            });
+        let (receipt_tx, receipt_rx) = oneshot::channel();
+        let _ = tx
+            .send(Event::Persist {
+                item: call_item,
+                replace_tool_output: false,
+                receipt: receipt_tx,
+            })
+            .await;
+        receipt_rx.await.expect("receipt sent")?;
+
+        // Simulate `RefusedExternal`: fence the session (no replacement handle
+        // yet), settle thread to Idle, and claim the queued owner message as
+        // `sending`.
+        core.state.agent.fence_session(&tid, session);
+        {
+            let mut store = core.state.store.lock();
+            let _ = store.cancel_external_team_request_by_id(&tid, &ext_id)?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": tid,
+                "status": "idle"
+            }))?;
+            store.claim_queued(&tid, Some(&owner_id))?;
+        }
+
+        // Now close the fenced session's channel so `finish_session` runs with
+        // `replaced == false` and `fenced == true`.
+        drop(tx);
+        let _ = fwd.await;
+
+        let store = core.state.store.lock();
+        let after = store.thread(&tid)?;
+        assert_eq!(
+            after.status,
+            crate::model::Status::Idle,
+            "fenced finish_session must NOT overwrite settled Idle with Disconnected"
+        );
+        assert!(
+            after.running_tools.is_empty(),
+            "fenced finish_session must clear running_tools"
+        );
+        let page = store.transcript_page(&tid, None)?;
+        let tool_card = page["items"]
+            .as_array()
+            .expect("transcript page items array")
+            .iter()
+            .find(|item| item["id"] == "call-ext-open")
+            .expect("open tool card persisted");
+        assert_eq!(
+            tool_card["state"], "complete",
+            "fenced finish_session must complete the killed session's open tool card"
+        );
+        let queued = store.queued(Some(&tid))?;
+        let owner_queued = queued
+            .iter()
+            .find(|msg| msg.id == owner_id)
+            .expect("owner message remains queued");
+        assert_eq!(
+            owner_queued.state,
+            crate::queue::QueueState::Sending,
+            "fenced finish_session must NOT release the replacement owner message from sending"
+        );
+
+        core.state.agent.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_approval_restores_running_while_old_session_cleanup_is_in_flight()
+    -> Result<()> {
+        struct ApprovalEventSink {
+            tx: tokio::sync::mpsc::UnboundedSender<String>,
+        }
+        impl crate::app::Events for ApprovalEventSink {
+            fn emit(&self, name: &str, payload: serde_json::Value) -> Result<()> {
+                if name == "river-pilot-event"
+                    && payload["kind"] == "item"
+                    && payload["item"]["kind"] == "approval"
+                    && payload["item"]["state"] == "pending"
+                    && let Some(id) = payload["item"]["id"].as_str()
+                {
+                    let _ = self.tx.send(id.to_owned());
+                }
+                Ok(())
+            }
+        }
+
+        let (recorded_tx, mut recorded_rx) = tokio::sync::mpsc::unbounded_channel();
+        let root = tempfile::tempdir()?;
+        let core = crate::session_tests::core_with(
+            root.path(),
+            Arc::new(ApprovalEventSink { tx: recorded_tx }),
+        )?;
+        let repo_tmp = tempfile::tempdir()?;
+        let repo_dir = repo_tmp.path().join("owner-repo");
+        fs_err::create_dir_all(&repo_dir)?;
+
+        let tid = uuid::Uuid::new_v4().to_string();
+        let (ext_id, owner_id) = {
+            let mut store = core.state.store.lock();
+            store.create(
+                &tid,
+                "Separate Approval Lifetimes By Session",
+                crate::model::Workspace {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    remote: None,
+                    observed_at: "2026-12-16T00:00:00Z".into(),
+                },
+            )?;
+            let (ext_msg, _) = store.enqueue_request(
+                &tid,
+                "External prompt".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::ExternalTeam {
+                    peer_id: "peer-1".into(),
+                    share_id: "share-life".into(),
+                    request_id: "ext-life".into(),
+                    email: None,
+                    company_domain: None,
+                    verified_org: true,
+                },
+                None,
+            )?;
+            store.claim_queued(&tid, Some(&ext_msg.id))?;
+            store.event(&serde_json::json!({
+                "kind": "modelItem",
+                "threadId": tid,
+                "item": {"type": "message", "id": ext_msg.id, "role": "user", "content": [{"type": "input_text", "text": ext_msg.prompt}]}
+            }))?;
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": tid,
+                "status": "running",
+                "turn": true
+            }))?;
+            let (owner_msg, _) = store.enqueue_request(
+                &tid,
+                "Owner takeover".into(),
+                Vec::new(),
+                Vec::new(),
+                crate::delegation::Caller::User,
+                None,
+            )?;
+            (ext_msg.id, owner_msg.id)
+        };
+
+        let thread = core.state.store.lock().thread(&tid)?;
+        let epoch = core.state.agent.kill_epoch(&tid);
+        let (ext_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &thread, Some(epoch), Some(&ext_id))?
+            .expect("external session started");
+
+        let make_host = |session_id: u64| {
+            let session = std::sync::OnceLock::new();
+            let _ = session.set(session_id);
+            RiverPilotHost {
+                core: core.clone(),
+                agent: Arc::downgrade(&core.state.agent),
+                thread_id: tid.clone(),
+                epoch,
+                session,
+                published: false,
+                external_team: false,
+                external_cwd: None,
+                session_profile: None,
+                warp_styling: false,
+                memory_agent: false,
+                memory_autonomy: false,
+                daily: false,
+                rich_html_briefs: false,
+                memory: crate::memory::Participation::NONE,
+                delegate: false,
+                serper: false,
+            }
+        };
+
+        // 1. Old session records a pending approval (thread transitions to Waiting).
+        let old_host = make_host(ext_handle.session());
+        let old_item_id = format!("{tid}:ap-old-life");
+        let old_approve = tokio::spawn(async move {
+            old_host
+                .approve(river_pilot_harness::Approval {
+                    id: "ap-old-life".into(),
+                    call_id: "call-old-life".into(),
+                    tool: "bash".into(),
+                    arguments: serde_json::json!({"command": "echo old"}),
+                    class: river_pilot_harness::Class::Shell,
+                })
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), recorded_rx.recv())
+                .await
+                .expect("old approval persisted")
+                .expect("event sink open"),
+            old_item_id
+        );
+        assert_eq!(
+            core.state.store.lock().thread(&tid)?.status,
+            crate::model::Status::Waiting
+        );
+
+        // 2. Replace the session without moving `kill_epoch` or `stop_epoch`.
+        let (owner_handle, _) = core
+            .state
+            .agent
+            .session_for(&core, &thread, Some(epoch), Some(&owner_id))?
+            .expect("owner replacement session started");
+        assert_eq!(core.state.agent.kill_epoch(&tid), epoch);
+        assert!(owner_handle.session() > ext_handle.session());
+
+        // 3. Hold the old session's `finish_approval` before `release_waiter`,
+        //    then decline the old approval so its cleanup is parked in flight.
+        let (old_entered_tx, old_entered_rx) = oneshot::channel();
+        let (release_old_tx, release_old_rx) = std::sync::mpsc::channel();
+        gate_hook::install(
+            &tid,
+            "approval-before-finish",
+            Box::new(move || {
+                let _ = old_entered_tx.send(());
+                let _ = release_old_rx.recv();
+            }),
+        );
+        core.state.agent.approve(&old_item_id, false)?;
+        tokio::time::timeout(Duration::from_secs(5), old_entered_rx)
+            .await
+            .expect("old approval entered finish_approval")
+            .expect("hook signaled");
+
+        // 4. Replacement session starts a turn (Running) and asks for its own
+        //    approval while the old cleanup is still parked. Because lifetimes
+        //    are separated by session, answering the replacement approval MUST
+        //    immediately restore Running even before the old cleanup finishes.
+        {
+            let mut store = core.state.store.lock();
+            store.event(&serde_json::json!({
+                "kind": "status",
+                "threadId": tid,
+                "status": "running",
+                "turn": true
+            }))?;
+        }
+        let new_host = make_host(owner_handle.session());
+        let new_item_id = format!("{tid}:ap-new-life");
+        let new_approve = tokio::spawn(async move {
+            new_host
+                .approve(river_pilot_harness::Approval {
+                    id: "ap-new-life".into(),
+                    call_id: "call-new-life".into(),
+                    tool: "bash".into(),
+                    arguments: serde_json::json!({"command": "echo new"}),
+                    class: river_pilot_harness::Class::Shell,
+                })
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), recorded_rx.recv())
+                .await
+                .expect("replacement approval persisted")
+                .expect("event sink open"),
+            new_item_id
+        );
+        assert_eq!(
+            core.state.store.lock().thread(&tid)?.status,
+            crate::model::Status::Waiting
+        );
+
+        core.state.agent.approve(&new_item_id, true)?;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), new_approve)
+                .await
+                .expect("replacement approval finished")
+                .expect("replacement approval task did not panic"),
+            "replacement approval must return true"
+        );
+        assert_eq!(
+            core.state.store.lock().thread(&tid)?.status,
+            crate::model::Status::Running,
+            "replacement approval completion must immediately restore Running while old cleanup is still in flight"
+        );
+
+        // 5. Release the old session's cleanup; it must resolve its old card
+        //    and leave the replacement turn Running.
+        let _ = release_old_tx.send(());
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(5), old_approve)
+                .await
+                .expect("old approval finished")
+                .expect("old approval task did not panic")
+        );
+        let store = core.state.store.lock();
+        assert_eq!(
+            store.thread(&tid)?.status,
+            crate::model::Status::Running,
+            "old cleanup finishing after replacement must leave replacement turn Running"
+        );
+        let page = store.transcript_page(&tid, None)?;
+        let items = page["items"].as_array().expect("transcript items");
+        for id in [&old_item_id, &new_item_id] {
+            let item = items
+                .iter()
+                .find(|entry| entry["id"] == id.as_str())
+                .unwrap_or_else(|| panic!("expected approval item {id} in transcript"));
+            assert_eq!(
+                item["state"], "resolved",
+                "approval item {id} must be resolved"
             );
         }
 

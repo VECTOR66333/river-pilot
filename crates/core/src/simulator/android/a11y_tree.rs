@@ -1097,8 +1097,10 @@ fn collect_elements_from(
     // wrappers are still traversed so any nested interactive controls inside them remain visible.
     let mut child_list: Vec<usize> = children_of[idx].clone();
     child_list.sort_by(|&a, &b| {
-        let ay = ((f64::from(nodes[a].b[1] + nodes[a].b[3]) * 0.5) / scale / 8.0).floor() as i64;
-        let by = ((f64::from(nodes[b].b[1] + nodes[b].b[3]) * 0.5) / scale / 8.0).floor() as i64;
+        let ay = (((f64::from(nodes[a].b[1]) + f64::from(nodes[a].b[3])) * 0.5) / scale / 8.0)
+            .floor() as i64;
+        let by = (((f64::from(nodes[b].b[1]) + f64::from(nodes[b].b[3])) * 0.5) / scale / 8.0)
+            .floor() as i64;
         ay.cmp(&by).then_with(|| nodes[a].b[0].cmp(&nodes[b].b[0]))
     });
 

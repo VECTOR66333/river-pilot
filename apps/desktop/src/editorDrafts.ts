@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { currentComposeHosts } from './composerDrafts';
+import { readJsonObject } from './storageJson';
 
 /**
  * The thread documents edited in the workspace pane whose unsaved text this
@@ -31,7 +32,8 @@ function draftAt(key: string): OrphanEditorDraft | undefined {
   const editor = EDITOR_DRAFT.exec(key);
   const plan = editor ? null : NEW_PLAN_DRAFT.exec(key);
   if (!editor && !plan) return undefined;
-  const stored = JSON.parse(localStorage.getItem(key) ?? '{}') as Record<string, unknown>;
+  const stored = readJsonObject(localStorage, key);
+  if (!stored) return undefined;
   const field = (name: string) => (typeof stored[name] === 'string' ? stored[name] : '');
   if (editor) {
     const text = field('text');

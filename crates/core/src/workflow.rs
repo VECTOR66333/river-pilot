@@ -689,6 +689,13 @@ pub(crate) async fn execute_for_peer(
     .await
 }
 
+fn read_snapshot(conn: &rusqlite::Connection) -> Result<Option<rusqlite::Transaction<'_>>> {
+    Ok(conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?)
+}
+
 fn details_for_workflow(
     reader: &crate::store_lock::Readers,
     id: &str,
@@ -696,11 +703,7 @@ fn details_for_workflow(
     snapshot_withheld: Option<&mut Option<std::collections::HashSet<String>>>,
 ) -> Result<Value> {
     let reader = reader.lock();
-    let _snapshot = reader
-        .conn
-        .is_autocommit()
-        .then(|| reader.conn.unchecked_transaction())
-        .transpose()?;
+    let _snapshot = read_snapshot(&reader.conn)?;
     let captured = match peer_policy {
         Some((pa, pp)) => {
             let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
@@ -1288,11 +1291,7 @@ async fn execute_inner(
                     tokio::task::spawn_blocking(move || {
                         crate::needs_human::reconcile(&reconcile_core)?;
                         let reader = reconcile_core.state.reader.lock();
-                        let _snapshot = reader
-                            .conn
-                            .is_autocommit()
-                            .then(|| reader.conn.unchecked_transaction())
-                            .transpose()?;
+                        let _snapshot = read_snapshot(&reader.conn)?;
                         reader.read_thread(&caller, request)
                     })
                     .await
@@ -1319,11 +1318,7 @@ async fn execute_inner(
                 let (reply, captured) = tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
                     let reader = run_core.state.reader.lock();
-                    let _snapshot = reader
-                        .conn
-                        .is_autocommit()
-                        .then(|| reader.conn.unchecked_transaction())
-                        .transpose()?;
+                    let _snapshot = read_snapshot(&reader.conn)?;
                     if require_owned {
                         let thread = reader.thread(&check_target)?;
                         if !reader.owns(&thread) {
@@ -1559,11 +1554,7 @@ async fn execute_inner(
                 let (sidebar, captured) = tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
                     let reader = run_core.state.reader.lock();
-                    let _snapshot = reader
-                        .conn
-                        .is_autocommit()
-                        .then(|| reader.conn.unchecked_transaction())
-                        .transpose()?;
+                    let _snapshot = read_snapshot(&reader.conn)?;
                     let captured = match &peer_ctx {
                         Some((pa, pp)) => {
                             Some(crate::session::peer_withheld_threads(&reader, pa, pp)?.0)
@@ -1629,11 +1620,7 @@ async fn execute_inner(
             let local_state = state.clone();
             let local_task = tokio::task::spawn_blocking(move || {
                 let reader = local_state.reader.lock();
-                let _snapshot = reader
-                    .conn
-                    .is_autocommit()
-                    .then(|| reader.conn.unchecked_transaction())
-                    .transpose()?;
+                let _snapshot = read_snapshot(&reader.conn)?;
                 let crate::state::ScopedSidebar {
                     sidebar,
                     scoped_ids,
@@ -2257,11 +2244,7 @@ async fn execute_inner(
         "resolved_decisions" => {
             crate::needs_human::reconcile(core)?;
             let reader = state.reader.lock();
-            let _snapshot = reader
-                .conn
-                .is_autocommit()
-                .then(|| reader.conn.unchecked_transaction())
-                .transpose()?;
+            let _snapshot = read_snapshot(&reader.conn)?;
             let captured = match peer_policy {
                 Some((pa, pp)) => {
                     let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
@@ -2404,11 +2387,7 @@ async fn execute_inner(
             let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
             let (reply, captured) = tokio::task::spawn_blocking(move || {
                 let reader = run_core.state.reader.lock();
-                let _snapshot = reader
-                    .conn
-                    .is_autocommit()
-                    .then(|| reader.conn.unchecked_transaction())
-                    .transpose()?;
+                let _snapshot = read_snapshot(&reader.conn)?;
                 let captured = match &peer_ctx {
                     Some((pa, pp)) => {
                         let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
@@ -2503,11 +2482,7 @@ async fn execute_inner(
         }
         "plan" if input["local"] == true => {
             let reader = state.reader.lock();
-            let _snapshot = reader
-                .conn
-                .is_autocommit()
-                .then(|| reader.conn.unchecked_transaction())
-                .transpose()?;
+            let _snapshot = read_snapshot(&reader.conn)?;
             let plan = reader.plan(required(&input, "id")?)?;
             if input["restrictedRead"] == true && !plan.is_null() {
                 let Some(thread_id) = plan["threadId"].as_str() else {
@@ -2531,11 +2506,7 @@ async fn execute_inner(
         }
         "plans" if input["local"] == true && input["summaries"] == true => {
             let reader = state.reader.lock();
-            let _snapshot = reader
-                .conn
-                .is_autocommit()
-                .then(|| reader.conn.unchecked_transaction())
-                .transpose()?;
+            let _snapshot = read_snapshot(&reader.conn)?;
             let mut index = reader.plan_summaries()?;
             if input["restrictedRead"] == true {
                 filter_restricted_plan_index(&reader, &mut index)?;
@@ -2544,11 +2515,7 @@ async fn execute_inner(
         }
         "plans" if input["local"] == true => {
             let reader = state.reader.lock();
-            let _snapshot = reader
-                .conn
-                .is_autocommit()
-                .then(|| reader.conn.unchecked_transaction())
-                .transpose()?;
+            let _snapshot = read_snapshot(&reader.conn)?;
             let mut index = reader.plans()?;
             if input["restrictedRead"] == true {
                 filter_restricted_plan_index(&reader, &mut index)?;
@@ -2783,11 +2750,7 @@ async fn execute_inner(
                 let reader_state = state.clone();
                 return tokio::task::spawn_blocking(move || {
                     let store = reader_state.reader.lock();
-                    let _snapshot = store
-                        .conn
-                        .is_autocommit()
-                        .then(|| store.conn.unchecked_transaction())
-                        .transpose()?;
+                    let _snapshot = read_snapshot(&store.conn)?;
                     let mut report = store.activity_scoped(&from, &to, true)?;
                     let ids: Vec<&str> = report["threads"]
                         .as_array()
@@ -2837,11 +2800,7 @@ async fn execute_inner(
             let to_local = to.clone();
             let local_task = tokio::task::spawn_blocking(move || {
                 let store = local_state.reader.lock();
-                let _snapshot = store
-                    .conn
-                    .is_autocommit()
-                    .then(|| store.conn.unchecked_transaction())
-                    .transpose()?;
+                let _snapshot = read_snapshot(&store.conn)?;
                 let report = store.activity(&from_local, &to_local)?;
                 let mut last_seq = std::collections::HashMap::new();
                 let mut complete = std::collections::HashSet::new();
@@ -5849,11 +5808,7 @@ async fn resolve_pr(
     // `detach_pr` cannot bypass peer authorization.
     if let Some((pa, pp)) = peer_policy {
         let reader = state.reader.lock();
-        let snapshot = reader
-            .conn
-            .is_autocommit()
-            .then(|| reader.conn.unchecked_transaction())
-            .transpose()?;
+        let snapshot = read_snapshot(&reader.conn)?;
         let (withheld, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
         if let Some(url) = reader.attached_pr(id)? {
             if reader.pr_url_is_withheld(&url, &withheld)? {

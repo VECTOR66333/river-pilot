@@ -29,6 +29,38 @@ test('a message is read once the agent thinks, calls a tool or replies after it'
   expect(readMessages([item('ask', 'user'), item('note', 'system')])).toEqual(new Set());
 });
 
+test('a message steered into a model call is read only once a request carrying it is answered', () => {
+  const taken = (id: string): Item => ({ ...item(id, 'user'), awaitsRead: true });
+  const read = (id: string): Item => ({ ...taken(id), readAt: '2026-12-18T00:00:00Z' });
+  // The call in flight when the steer arrived answers after it without having seen it, and a
+  // Stop before the steer's own request was answered leaves it so.
+  const steered = [
+    read('ask'),
+    item('think', 'reasoning'),
+    taken('steer'),
+    item('reply', 'assistant'),
+  ];
+  expect(readMessages(steered)).toEqual(new Set(['ask']));
+  expect(
+    readMessages([
+      read('ask'),
+      item('think', 'reasoning'),
+      read('steer'),
+      item('reply', 'assistant'),
+    ]),
+  ).toEqual(new Set(['ask', 'steer']));
+  // Each message says for itself, whatever else the loaded page holds.
+  expect(readMessages([taken('steer'), item('reply', 'assistant')])).toEqual(new Set());
+  // A message an older daemon took goes by what follows it.
+  expect(readMessages([read('ask'), item('older', 'user'), item('reply', 'assistant')])).toEqual(
+    new Set(['ask', 'older']),
+  );
+  // After a rollback, a later message read by an older daemon's request carried the steer too.
+  expect(
+    readMessages([...steered, item('next', 'user'), item('answer', 'assistant'), taken('now')]),
+  ).toEqual(new Set(['ask', 'steer', 'next']));
+});
+
 let container: HTMLElement;
 let root: Root;
 beforeEach(() => {

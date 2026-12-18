@@ -14,8 +14,16 @@ export type ClassifiedLink =
   | { kind: 'anchor'; hash: string }
   | { kind: 'unsupported'; href: string };
 
-function escapeRegex(text: string): string {
+export function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f)) return true;
+  }
+  return false;
 }
 
 const DEFAULT_SCHEME = getUrlScheme();
@@ -54,14 +62,15 @@ export function classifyLink(
   if (warp) return { kind: 'warp', id: warp[1] };
 
   if (/^https?:\/\//i.test(href)) {
-    if (!URL.canParse(href)) return { kind: 'unsupported', href };
+    if (hasControlChars(href) || !URL.canParse(href)) return { kind: 'unsupported', href };
     const parsed = new URL(href);
     const protocol = parsed.protocol === 'http:' ? 'http:' : 'https:';
     return { kind: 'web', url: parsed.href, protocol };
   }
 
   if (/^(?:mailto|tel):/i.test(href)) {
-    if (!URL.canParse(href)) return { kind: 'unsupported', href };
+    const body = href.slice(href.indexOf(':') + 1).trim();
+    if (!body || hasControlChars(href) || !URL.canParse(href)) return { kind: 'unsupported', href };
     const parsed = new URL(href);
     const protocol = parsed.protocol === 'tel:' ? 'tel:' : 'mailto:';
     return { kind: 'contact', url: parsed.href, protocol };

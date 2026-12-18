@@ -129,7 +129,7 @@ fn ensure_emulator_serial(serial: &str) -> Result<()> {
     Ok(())
 }
 
-async fn wait_canceled(cancel: &Cancel) {
+pub(crate) async fn wait_canceled(cancel: &Cancel) {
     loop {
         if cancel.check().is_err() {
             return;
@@ -639,6 +639,8 @@ impl ShellStream {
         let deadline = Instant::now() + timeout;
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
+        let mut line_buf = Vec::new();
+        let mut line_overflowed = false;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -650,8 +652,24 @@ impl ShellStream {
             match self.read_packet(remaining, cancel).await {
                 Ok(Some(ShellPacket::Stdout(chunk))) => {
                     append_bounded(&mut stdout_buf, &chunk, READY_DIAGNOSTIC_CAP);
-                    let text = String::from_utf8_lossy(&stdout_buf);
-                    if text.lines().any(|line| line.trim() == expected_line) {
+                    for &byte in &chunk {
+                        if byte == b'\n' {
+                            if !line_overflowed
+                                && String::from_utf8_lossy(&line_buf).trim() == expected_line
+                            {
+                                return Ok(());
+                            }
+                            line_buf.clear();
+                            line_overflowed = false;
+                        } else if line_buf.len() < READY_DIAGNOSTIC_CAP {
+                            line_buf.push(byte);
+                        } else {
+                            line_overflowed = true;
+                        }
+                    }
+                    if !line_overflowed
+                        && String::from_utf8_lossy(&line_buf).trim() == expected_line
+                    {
                         return Ok(());
                     }
                 }

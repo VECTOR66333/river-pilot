@@ -63,10 +63,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Confirmed by the maintainer, Nov 30, 2026.
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 
-/// How often a call that waits on the emulator looks at its [`Cancel`].
-/// Confirmed by the maintainer, Nov 30, 2026.
-const CANCEL_POLL: Duration = Duration::from_millis(25);
-
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct Empty {}
 
@@ -286,15 +282,6 @@ impl Auth {
     }
 }
 
-async fn wait_canceled(cancel: &Cancel) {
-    loop {
-        if cancel.check().is_err() {
-            return;
-        }
-        tokio::time::sleep(CANCEL_POLL).await;
-    }
-}
-
 async fn race_cancel<T>(
     cancel: &Cancel,
     fut: impl std::future::Future<Output = Result<T>>,
@@ -302,7 +289,7 @@ async fn race_cancel<T>(
     cancel.check()?;
     tokio::select! {
         biased;
-        () = wait_canceled(cancel) => Err(Error::Canceled),
+        () = super::adb_client::wait_canceled(cancel) => Err(Error::Canceled),
         result = fut => result,
     }
 }

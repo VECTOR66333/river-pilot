@@ -86,6 +86,8 @@ impl NotifyUser {
             scheduled: false,
             to: None,
             peer: None,
+            awaits_read: false,
+            read_at: None,
         })
     }
 }

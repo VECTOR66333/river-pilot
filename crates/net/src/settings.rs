@@ -438,6 +438,11 @@ fn https(text: &str, what: &str) -> Result<Url, Invalid> {
     if url.scheme() != "https" || url.host().is_none() {
         return Err(Invalid(format!("{what} {text:?} must be an https URL")));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Invalid(format!(
+            "{what} URL must not include embedded credentials"
+        )));
+    }
     Ok(url)
 }
 
@@ -512,24 +517,35 @@ impl Listen {
             ));
         }
         let mut parsed: Vec<IpAddr> = Vec::with_capacity(addresses.len());
+        let mut canonical_seen: Vec<IpAddr> = Vec::with_capacity(addresses.len());
         for text in addresses {
             let text = text.as_ref();
             let address: IpAddr = text
                 .parse()
                 .map_err(|_| Invalid(format!("listen address {text:?} is not an IP address")))?;
-            if address.is_unspecified() {
+            let canonical = match address {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+                v4 => v4,
+            };
+            if canonical.is_unspecified() {
                 return Err(Invalid(format!(
                     "listen address {text:?} means every interface; use \"all\""
                 )));
             }
-            if address.is_multicast() {
+            if canonical.is_multicast() {
                 return Err(Invalid(format!(
                     "listen address {text:?} is a multicast address"
                 )));
             }
-            if parsed.contains(&address) {
+            if matches!(canonical, IpAddr::V4(v4) if v4.is_broadcast()) {
+                return Err(Invalid(format!(
+                    "listen address {text:?} is a broadcast address"
+                )));
+            }
+            if canonical_seen.contains(&canonical) {
                 return Err(Invalid(format!("listen address {text:?} is listed twice")));
             }
+            canonical_seen.push(canonical);
             parsed.push(address);
         }
         Ok(Self::Addresses(parsed))

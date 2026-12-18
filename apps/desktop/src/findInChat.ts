@@ -970,19 +970,26 @@ export function textMatcher() {
           stop(new Error(`Find in conversation failed: ${event.message}`));
         active.onmessageerror = () =>
           stop(new Error('Find in conversation failed: the worker sent an unreadable result'));
-        active.postMessage({
-          id,
-          source: pattern.source,
-          flags: pattern.flags,
-          keys: rows.map((row) => row.key),
-          texts: rows.filter((row) => !held.has(row.key)).map((row) => [row.key, row.index.text]),
-          known: rows.map((row): [number, boolean] | null => {
-            const found = row.found;
-            return found?.pattern === pattern ? [found.offsets.length / 2, found.more] : null;
-          }),
-        } satisfies FindRequest);
-        held = new Set(rows.map((row) => row.key));
+        try {
+          active.postMessage({
+            id,
+            source: pattern.source,
+            flags: pattern.flags,
+            keys: rows.map((row) => row.key),
+            texts: rows.filter((row) => !held.has(row.key)).map((row) => [row.key, row.index.text]),
+            known: rows.map((row): [number, boolean] | null => {
+              const found = row.found;
+              return found?.pattern === pattern ? [found.offsets.length / 2, found.more] : null;
+            }),
+          } satisfies FindRequest);
+          held = new Set(rows.map((row) => row.key));
+        } catch (error) {
+          stop(error instanceof Error ? error : new Error(String(error)));
+        }
       });
+    },
+    cancel() {
+      if (running) stop(null);
     },
     dispose() {
       stop(null);
@@ -1064,6 +1071,7 @@ export function findSession() {
       places = [];
       searched = undefined;
       generation++;
+      matcher.cancel();
       focus(-1);
     },
     /** Marks `pattern` in `root`; `null` when a newer search or `clear` replaced it. */
@@ -1237,7 +1245,7 @@ export function findSession() {
     /** Moves `delta` matches on, wrapping around, and scrolls to it; the match's position. */
     step(delta: number, view: FindView): number | undefined {
       if (!ranges.length) return undefined;
-      focus((current + delta + ranges.length) % ranges.length, view, true);
+      focus((((current + delta) % ranges.length) + ranges.length) % ranges.length, view, true);
       return current;
     },
     /** Moves the marks with the chat's own scrolling. */

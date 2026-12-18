@@ -305,6 +305,7 @@ it('finds controls by the config keys they save', async () => {
     ['worktrees.branchPrefix', 'Branch prefix for new worktrees'],
     ['sidebar.foldIdle', 'Fold idle threads in the thread list'],
     ['collapse idle', 'Fold idle threads in the thread list'],
+    ['sidebarTabs.needsYou', 'Show the Needs you tab in the sidebar'],
   ]) {
     await search(query);
     expect(shown()).toEqual([label]);

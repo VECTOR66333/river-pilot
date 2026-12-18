@@ -271,37 +271,49 @@ pub fn forget_team(root: &Path) -> Result<Vec<String>> {
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             if !ext_ids.is_empty() || !resumable_pairs.is_empty() {
-                let tx = conn.unchecked_transaction()?;
-                let mut canceled_by_thread: std::collections::BTreeMap<String, Vec<String>> =
-                    std::collections::BTreeMap::new();
-                for (tid, rid) in &ext_ids {
-                    tx.execute(
-                        "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
-                        rusqlite::params![tid, rid],
+                let invalidated = crate::store::atomically_conn(
+                    &conn,
+                    "migrate_external_team",
+                    |tx| {
+                        let mut canceled_by_thread: std::collections::BTreeMap<
+                            String,
+                            Vec<String>,
+                        > = std::collections::BTreeMap::new();
+                        for (tid, rid) in &ext_ids {
+                            tx.execute(
+                                "DELETE FROM queued_messages WHERE thread_id=?1 AND id=?2",
+                                rusqlite::params![tid, rid],
+                            )?;
+                            crate::delegation::settle_external_team_row_conn(
+                                tx, rid, "canceled", None, None,
+                            )?;
+                            canceled_by_thread
+                                .entry(tid.clone())
+                                .or_default()
+                                .push(rid.clone());
+                        }
+                        let invalidated = tx.execute(
+                        "UPDATE requests \
+                         SET body = json_set(body, '$.outcome', 'canceled') \
+                         WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL \
+                           AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired','canceled')",
+                        [],
                     )?;
-                    crate::delegation::settle_external_team_row_conn(
-                        &tx, rid, "canceled", None, None,
-                    )?;
-                    canceled_by_thread
-                        .entry(tid.clone())
-                        .or_default()
-                        .push(rid.clone());
-                }
-                let invalidated = tx.execute(
-                    "UPDATE requests \
-                     SET body = json_set(body, '$.outcome', 'canceled') \
-                     WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL \
-                       AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired','canceled')",
-                    [],
+                        for (tid, rid) in &resumable_pairs {
+                            canceled_by_thread
+                                .entry(tid.clone())
+                                .or_default()
+                                .push(rid.clone());
+                        }
+                        for (tid, rids) in &canceled_by_thread {
+                            crate::delegation::clear_interrupted_thread_resumability_conn(
+                                tx, tid, rids,
+                            )?;
+                        }
+                        crate::store::sync_flag_schema_version_conn(tx)?;
+                        Ok(invalidated)
+                    },
                 )?;
-                for (tid, rid) in resumable_pairs {
-                    canceled_by_thread.entry(tid).or_default().push(rid);
-                }
-                for (tid, rids) in &canceled_by_thread {
-                    crate::delegation::clear_interrupted_thread_resumability_conn(&tx, tid, rids)?;
-                }
-                crate::store::sync_flag_schema_version_conn(&tx)?;
-                tx.commit()?;
                 let total = ext_ids.len() + invalidated;
                 if total > 0 {
                     cleared.push(format!(

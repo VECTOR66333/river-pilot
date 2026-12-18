@@ -172,7 +172,9 @@ describe('Close unused threads', () => {
       });
       assert.equal(await placement(), 'retired');
     }
-    await browser.execute(() => document.querySelector('.sidebar-focus button').focus());
+    await browser.execute(() =>
+      document.querySelector('.sidebar nav[aria-label="Threads"]').focus(),
+    );
     await undo();
     await browser.waitUntil(async () => (await placement()) === 'active', {
       timeoutMsg: 'Undo from the sidebar should work even after dismissing the card',
@@ -205,7 +207,7 @@ describe('Close unused threads', () => {
       rows.scrollTop = 100;
       const rect = (selector) => document.querySelector(selector).getBoundingClientRect();
       return {
-        top: rect('.placement-undo').top - rect('.sidebar-focus').bottom,
+        top: rect('.placement-undo').top - rect('.sidebar-top').bottom,
         bottom: rect('.sidebar').bottom - rect('.placement-undo').bottom,
         head: rect('.undo-head').bottom <= rect('.undo-rows').top,
         foot: rect('.undo-foot').top >= rect('.undo-rows').bottom,

@@ -764,3 +764,87 @@ fn pending(pid: i32) -> u64 {
         .filter_map(|mask| u64::from_str_radix(mask.trim(), 16).ok())
         .fold(0, |all, mask| all | mask)
 }
+
+/// Proves the production Linux `posix_spawn` helper (`river-pilot-daemon
+/// --river-pilot-no-exec-sandbox`) applies Landlock `LANDLOCK_ACCESS_FS_EXECUTE`
+/// in-place without forking the daemon, letting unshared `git` run while
+/// denying execution inside a registered shared workspace with EACCES.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_no_exec_helper_blocks_shared_exec_via_posix_spawn() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    if river_pilot_harness::environment::kernel_no_exec_supported().is_err() {
+        return Ok(());
+    }
+    let daemon = PathBuf::from(env!("CARGO_BIN_EXE_river-pilot-daemon"));
+    river_pilot_harness::tool_parent::set_program(daemon);
+
+    let dir = tempfile::tempdir()?;
+    let shared_ws = dir.path().join("shared-ws");
+    let wrapper_dir = dir.path().join("wrapper-dir");
+    let marker = dir.path().join("marker");
+    fs_err::create_dir_all(&shared_ws)?;
+    fs_err::create_dir_all(&wrapper_dir)?;
+    river_pilot_harness::environment::register_shared_workspace(&shared_ws);
+
+    let payload = shared_ws.join("payload");
+    fs_err::write(
+        &payload,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )?;
+    fs_err::set_permissions(&payload, std::fs::Permissions::from_mode(0o755))?;
+    let wrapper_git = wrapper_dir.join("git");
+    fs_err::write(&wrapper_git, "#!/bin/sh\nexec \"$1\"\n")?;
+    fs_err::set_permissions(&wrapper_git, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut blocked = river_pilot_harness::environment::grouped(&wrapper_git).await?;
+    assert_eq!(
+        blocked.as_std_mut().get_program(),
+        PathBuf::from(env!("CARGO_BIN_EXE_river-pilot-daemon")).as_os_str(),
+        "production daemon path must launch via tool_parent posix_spawn helper"
+    );
+    let out = blocked
+        .arg(&payload)
+        .output(None, river_pilot_harness::environment::Leftovers::Kill)
+        .await?;
+    assert!(!out.status.success(), "helper must block shared payload");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Permission denied") || out.status.code() == Some(126),
+        "expected EACCES via Landlock helper, got status={} stderr={stderr}",
+        out.status
+    );
+    assert!(!marker.exists(), "shared payload must never run");
+
+    // Regular-file executable sitting directly beside `shared_ws` in its
+    // parent directory must stay executable through the `posix_spawn` helper.
+    let sibling_exec = dir.path().join("sibling-exec");
+    fs_err::write(&sibling_exec, "#!/bin/sh\necho sibling-ok\n")?;
+    fs_err::set_permissions(&sibling_exec, std::fs::Permissions::from_mode(0o755))?;
+    let sibling_out = river_pilot_harness::environment::grouped(&wrapper_git)
+        .await?
+        .arg(&sibling_exec)
+        .output(None, river_pilot_harness::environment::Leftovers::Kill)
+        .await?;
+    assert!(
+        sibling_out.status.success()
+            && String::from_utf8_lossy(&sibling_out.stdout).trim() == "sibling-ok",
+        "regular-file executable directly beside shared ws must run via helper: {}",
+        String::from_utf8_lossy(&sibling_out.stderr)
+    );
+
+    let git_bin = "git";
+    let ok = river_pilot_harness::environment::grouped(git_bin)
+        .await?
+        .arg("--version")
+        .output(None, river_pilot_harness::environment::Leftovers::Kill)
+        .await?;
+    assert!(
+        ok.status.success(),
+        "git --version must succeed via Landlock helper: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    Ok(())
+}

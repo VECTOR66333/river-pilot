@@ -724,31 +724,37 @@ pub fn mark(conn: &Connection, now: i64) -> Result<()> {
 /// still reads. A wrong clock drops entries early or late; a reader whose
 /// cursor they were after is told so (`kept_after`), never passed over.
 pub fn prune(conn: &Connection, now: i64, batch: i64) -> Result<usize> {
-    let floor: Option<i64> = conn.query_row(
-        "SELECT max(seq) FROM log_marks WHERE at<=?1",
-        [now - KEEP],
-        |row| row.get(0),
-    )?;
-    let oldest: Option<i64> = conn.query_row("SELECT min(seq) FROM log", [], |row| row.get(0))?;
-    let (Some(floor), Some(oldest)) = (floor, oldest) else {
+    if batch <= 0 {
         return Ok(0);
-    };
-    let through = floor.min(oldest.saturating_add(batch - 1));
-    let unfolded: Option<i64> = conn.query_row(
-        "SELECT min(log.seq) FROM log JOIN turns_through ON turns_through.thread_id=log.thread_id
-            WHERE log.seq<=?1 AND log.tbl='items' AND log.seq>turns_through.through
-                AND turns_through.generation=(SELECT generation FROM log_self)",
-        [through],
-        |row| row.get(0),
-    )?;
-    let through = unfolded.map_or(through, |seq| through.min(seq - 1));
-    let dropped = conn.execute("DELETE FROM log WHERE seq<=?1", [through])?;
-    if dropped > 0 {
-        conn.execute("DELETE FROM log_threads_latest WHERE seq<=?1", [through])?;
-        conn.execute("DELETE FROM log_items_latest WHERE seq<=?1", [through])?;
     }
-    conn.execute("DELETE FROM log_marks WHERE seq<?1", [floor])?;
-    Ok(dropped)
+    crate::store::atomically_conn(conn, "log_prune", |conn| {
+        let floor: Option<i64> = conn.query_row(
+            "SELECT max(seq) FROM log_marks WHERE at<=?1",
+            [now.saturating_sub(KEEP)],
+            |row| row.get(0),
+        )?;
+        let oldest: Option<i64> =
+            conn.query_row("SELECT min(seq) FROM log", [], |row| row.get(0))?;
+        let (Some(floor), Some(oldest)) = (floor, oldest) else {
+            return Ok(0);
+        };
+        let through = floor.min(oldest.saturating_add(batch - 1));
+        let unfolded: Option<i64> = conn.query_row(
+            "SELECT min(log.seq) FROM log JOIN turns_through ON turns_through.thread_id=log.thread_id
+                WHERE log.seq<=?1 AND log.tbl='items' AND log.seq>turns_through.through
+                    AND turns_through.generation=(SELECT generation FROM log_self)",
+            [through],
+            |row| row.get(0),
+        )?;
+        let through = unfolded.map_or(through, |seq| through.min(seq.saturating_sub(1)));
+        let dropped = conn.execute("DELETE FROM log WHERE seq<=?1", [through])?;
+        if dropped > 0 {
+            conn.execute("DELETE FROM log_threads_latest WHERE seq<=?1", [through])?;
+            conn.execute("DELETE FROM log_items_latest WHERE seq<=?1", [through])?;
+        }
+        conn.execute("DELETE FROM log_marks WHERE seq<?1", [floor])?;
+        Ok(dropped)
+    })
 }
 
 /// Seeds `maintenance(LOG_LATEST_BACKFILL)` once on open via an O(1) seek on

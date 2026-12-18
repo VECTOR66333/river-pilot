@@ -158,6 +158,11 @@ impl FolderWatch {
         if let Some((key, old)) = folders.claims.release(folder) {
             self.shared.forget(key, old);
         }
+        #[cfg(target_os = "linux")]
+        let (key, watched, id) = self
+            .shared
+            .watch(folder, |k| folders.claims.watches.contains_key(&k))?;
+        #[cfg(not(target_os = "linux"))]
         let (key, watched, id) = self.shared.watch(folder)?;
         folders.claims.claim(folder, key, watched);
         Ok(id)
@@ -440,20 +445,25 @@ mod backend {
             // BSDs). Its `udata` is a token the kernel hands back, never
             // followed. No event is read back (no list, and a count of 0),
             // and `at_once` outlives the call.
-            let made = unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    &raw const change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    &raw const at_once,
-                )
-            };
-            if made == -1 {
-                return Err(std::io::Error::last_os_error());
+            loop {
+                let made = unsafe {
+                    libc::kevent(
+                        self.queue.as_raw_fd(),
+                        &raw const change,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        &raw const at_once,
+                    )
+                };
+                if made != -1 {
+                    return Ok(());
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
-            Ok(())
         }
 
         /// Reads up to `READ_AT_ONCE` of the queue's events into `events`,
@@ -680,7 +690,11 @@ mod backend {
         }
 
         /// Opens `folder` and watches the folder that descriptor holds.
-        pub(super) fn watch(&self, folder: &Path) -> std::io::Result<(Key, Watched, FolderId)> {
+        pub(super) fn watch(
+            &self,
+            folder: &Path,
+            is_claimed: impl Fn(Key) -> bool,
+        ) -> std::io::Result<(Key, Watched, FolderId)> {
             use rustix::fs::{Mode, OFlags};
             let opened = rustix::fs::open(
                 folder,
@@ -708,7 +722,9 @@ mod backend {
                     let key = inotify::add_watch(&self.inotify, folder, FOLDER_EVENTS)?;
                     let after = rustix::fs::stat(folder).map(|stat| (stat.st_dev, stat.st_ino));
                     if after != Ok(id) {
-                        inotify::remove_watch(&self.inotify, key).ok();
+                        if !is_claimed(key) {
+                            inotify::remove_watch(&self.inotify, key).ok();
+                        }
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::NotFound,
                             "the folder there changed while it was watched",

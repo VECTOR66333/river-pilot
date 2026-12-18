@@ -2026,3 +2026,64 @@ async fn pdf_preview_and_bounded_slices_handle_large_pdfs_and_confinement() -> R
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_image_fifo_is_rejected_without_stranding_a_blocking_worker() -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let root = tempfile::tempdir()?;
+    let fifo = root.path().join("image.png");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes())?;
+    // SAFETY: c_path is a valid NUL-terminated path in the temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        read_image(
+            fifo.to_string_lossy().into_owned(),
+            root.path().to_string_lossy().into_owned(),
+        ),
+    )
+    .await;
+    if result.is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+    }
+    assert!(
+        result.is_ok(),
+        "opening a FIFO must not block waiting for a writer"
+    );
+    assert!(result?.is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn confined_save_and_rename_work_below_search_only_ancestors() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir()?;
+    let search = root.path().join("search-only");
+    let workspace = search.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let path = workspace.join("document.md");
+    let destination = workspace.join("renamed.md");
+    std::fs::write(&path, "original")?;
+    let path = std::fs::canonicalize(path)?;
+    let destination = path.with_file_name(destination.file_name().unwrap());
+    std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o111))?;
+    let result = (|| -> Result<_> {
+        let files = Files::default();
+        let current = files.read_resolved(&path)?;
+        let saved = files.write_resolved(&path, "changed".to_owned(), &current.hash)?;
+        let renamed = files.rename_resolved(&path, &destination)?;
+        Ok((saved, renamed))
+    })();
+    std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o700))?;
+    let (saved, renamed) = result?;
+    assert!(matches!(saved, Save::Saved { .. }));
+    assert_eq!(renamed.path, destination.to_string_lossy());
+    assert_eq!(std::fs::read_to_string(&destination)?, "changed");
+    assert!(!path.exists());
+    Ok(())
+}

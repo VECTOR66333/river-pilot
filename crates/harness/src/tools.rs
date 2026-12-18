@@ -783,17 +783,15 @@ fn check_confined_write(root: &Path, cwd: &Path, raw: &str) -> Result<(), String
         return check_confined_existing(root, cwd, raw);
     }
     let mut cur = candidate.as_path();
-    let mut suffix = Vec::new();
     while !cur.exists() {
-        let Some(name) = cur.file_name() else {
+        if cur.file_name().is_none() {
             return Err(format!("{raw} is outside the workspace"));
-        };
+        }
         if let Ok(meta) = std::fs::symlink_metadata(cur)
             && meta.file_type().is_symlink()
         {
             return Err(format!("{raw} traverses a dangling symlink"));
         }
-        suffix.push(name);
         let Some(parent) = cur.parent() else {
             return Err(format!("{raw} is outside the workspace"));
         };
@@ -1485,5 +1483,52 @@ mod tests {
         let mut described = json!({"description": "d", "anyOf": [{"type": "object", "description": "inner"}, {"type": "null"}]});
         drop_option_null(&mut described);
         assert_eq!(described, json!({"type": "object", "description": "d"}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_workspace_blocks_traversals_dangling_symlinks_and_tmpdir() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("ws");
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("sub/ok.txt"), "ok").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        symlink(outside.join("missing"), ws.join("dangling")).unwrap();
+        symlink(&outside, ws.join("link_dir")).unwrap();
+
+        for bad_write in [
+            "../outside/new.txt",
+            "sub/../../outside/new.txt",
+            "nonexistent/../../outside/new.txt",
+            "dangling/new.txt",
+            "dangling",
+            "link_dir/new.txt",
+            "$TMPDIR/new.txt",
+            "${TMPDIR}/new.txt",
+        ] {
+            let op = Operation::WriteFile {
+                path: bad_write.into(),
+                content: "x".into(),
+            };
+            assert!(
+                confine_workspace(&ws, &op).is_err(),
+                "must reject escaping write path: {bad_write}"
+            );
+        }
+
+        for ok_write in ["sub/new.txt", "fresh/nested/file.txt"] {
+            let op = Operation::WriteFile {
+                path: ok_write.into(),
+                content: "x".into(),
+            };
+            assert!(
+                confine_workspace(&ws, &op).is_ok(),
+                "must allow in-workspace write path: {ok_write}"
+            );
+        }
     }
 }

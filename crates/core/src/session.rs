@@ -2822,6 +2822,7 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "chatTables",
     "titleBar",
     "sidebar",
+    "sidebarTabs",
     "webLinks",
     "prLinks",
     "statusBar",
@@ -4242,7 +4243,7 @@ pub(crate) async fn handle_in_with_session_policy(
         Request::ReadImage {
             path, cwd, known, ..
         } => {
-            if !matches!(actor, Actor::User | Actor::Peer(_)) {
+            if !matches!(actor, Actor::User | Actor::Peer(_) | Actor::RemoteControl) {
                 bail!(
                     "{} may not access workspace documents on this host",
                     actor.describe()
@@ -7690,15 +7691,29 @@ async fn confine_peer_image_path(
     path: &str,
     cwd: &str,
 ) -> Result<Option<ConfinedImageTarget>> {
+    let target = join_document_path(path, cwd);
+    ensure!(
+        !has_git_metadata_component(&target),
+        "Image read refuses Git metadata path: {}",
+        target.display()
+    );
     match actor {
-        Actor::User if !shared_client => return Ok(None),
-        Actor::User | Actor::Peer(_) => {}
+        Actor::User if !shared_client => {
+            if let Ok(resolved) = resolve_for_confinement(&target) {
+                ensure!(
+                    !has_git_metadata_component(&resolved),
+                    "Image read refuses Git metadata path: {}",
+                    resolved.display()
+                );
+            }
+            return Ok(None);
+        }
+        Actor::User | Actor::Peer(_) | Actor::RemoteControl => {}
         other => bail!(
             "{} may not access workspace documents on this host",
             other.describe()
         ),
     }
-    let target = join_document_path(path, cwd);
     let raw_workspaces = owned_raw_workspaces(core)?;
     let root = core.state.root.clone();
     let tmpdir_parent = crate::agent::tmpdir_parent(core);
@@ -7708,13 +7723,23 @@ async fn confine_peer_image_path(
         let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
         let allowed_image_roots =
             river_pilot_verified_image_roots(&root, &tmpdir_parent, &tmpdir_record);
-        check_peer_image_path_confinement(
+        let target = check_peer_image_path_confinement(
             &target,
             &workspaces,
             &strict_denied,
             &data_denied,
             allowed_image_roots,
-        )
+        )?;
+        let resolved = match &target {
+            ConfinedImageTarget::Anchored { resolved, .. }
+            | ConfinedImageTarget::Workspace(resolved) => resolved,
+        };
+        ensure!(
+            !has_git_metadata_component(resolved),
+            "Image read refuses Git metadata path: {}",
+            resolved.display()
+        );
+        Ok(target)
     })
     .await
     .context("Joining peer image confinement check")??;

@@ -261,6 +261,13 @@ export function branchContains(branch: ThreadBranch, id: string): boolean {
   return branch.thread.id === id || branch.children.some((child) => branchContains(child, id));
 }
 
+/** The children a family draws: a finished delegation only while it holds `selected`. */
+export function shownChildren(branch: ThreadBranch, selected: string): ThreadBranch[] {
+  return branch.children.filter(
+    (child) => child.thread.delegation !== 'finished' || branchContains(child, selected),
+  );
+}
+
 export function delegatedCounts(branch: ThreadBranch): {
   working: number;
   ready: number;

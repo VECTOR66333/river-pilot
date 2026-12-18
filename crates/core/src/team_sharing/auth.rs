@@ -106,7 +106,8 @@ impl ExternalCallerIdentity {
             .filter(|d| !d.is_empty());
         let domain_consistent = match (&email, &company_domain) {
             (Some(e), Some(d)) => e.rsplit_once('@').is_some_and(|(_, ed)| ed == d),
-            _ => true,
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
         };
         Self {
             peer_id: stored.peer_id.clone(),
@@ -740,11 +741,6 @@ impl ExternalTeamAuthContext {
         };
         let reader = core.state.reader.lock();
         let (pre_ver, candidates) = {
-            let _snap = reader
-                .conn
-                .is_autocommit()
-                .then(|| reader.conn.unchecked_transaction())
-                .transpose()?;
             let ver = db.share_set_version()?.max(db.applied_version()?);
             let mut ids = Vec::new();
             for share in db.list_shares()? {

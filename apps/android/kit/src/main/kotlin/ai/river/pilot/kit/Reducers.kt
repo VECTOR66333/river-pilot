@@ -1,6 +1,36 @@
 package ai.river.pilot.kit
 
 /**
+ * Exact UTF-8 encoded byte length of this string, matching `toByteArray(Charsets.UTF_8).size`
+ * (including 1-byte replacement for unpaired UTF-16 surrogates) without allocating a `ByteArray`.
+ */
+internal fun String.utf8ByteLength(): Int {
+    var bytes = 0
+    var i = 0
+    val len = length
+    while (i < len) {
+        val c = this[i].code
+        when {
+            c < 0x80 -> bytes += 1
+            c < 0x800 -> bytes += 2
+            c in 0xD800..0xDBFF -> {
+                if (i + 1 < len && this[i + 1].code in 0xDC00..0xDFFF) {
+                    bytes += 4
+                    i++
+                } else {
+                    // Java UTF-8 encoder replaces an unpaired surrogate with '?' (1 byte).
+                    bytes += 1
+                }
+            }
+            c in 0xDC00..0xDFFF -> bytes += 1
+            else -> bytes += 3
+        }
+        i++
+    }
+    return bytes
+}
+
+/**
  * Applies `river-pilot-event` payloads to a `Snapshot`, as `src/state.ts` does on
  * the desktop and `SnapshotReducer` does on iOS. The snapshot keeps only
  * control items and in-flight tools; transcript items live in
@@ -14,8 +44,10 @@ object SnapshotReducer {
         val item = event.item
         if ((event.kind == "item" || event.kind == "notification") && item != null && !item.isMetadata) {
             if (item.kind != ItemKind.Tool) return state
+            val index = state.items.indexOfFirst { it.threadId == event.threadId && it.id == item.id }
+            if (index < 0) return state
             val items = state.items.filterNot { it.threadId == event.threadId && it.id == item.id }
-            return if (items.size == state.items.size) state else state.copy(items = items)
+            return state.copy(items = items)
         }
         return apply(state, event.copy(items = event.items?.filter { it.isMetadata }))
     }
@@ -62,26 +94,27 @@ object SnapshotReducer {
                         .sortedWith(compareBy({ it.position ?: Int.MAX_VALUE }, { it.id })),
             )
         }
-        state =
-            state.copy(
-                threads =
-                    state.threads.map { thread ->
-                        if (thread.id != event.threadId) return@map thread
-                        var updated = thread
-                        if (event.kind == "compacting") updated = updated.copy(compacting = event.compacting)
-                        if (event.kind == "tools") {
-                            updated = updated.copy(runningTools = event.running, waitingOnTools = event.waiting)
-                        }
-                        val status = event.status
-                        if (status != null) {
-                            updated = updated.copy(status = status)
-                            if (!(status == ThreadStatus.Running || status == ThreadStatus.Waiting || status == ThreadStatus.Delegating)) {
-                                updated = updated.copy(compacting = false, runningTools = emptyList(), waitingOnTools = false)
-                            }
-                        }
-                        updated
-                    },
-            )
+        if (event.kind == "compacting" || event.kind == "tools" || event.status != null) {
+            val threadIndex = state.threads.indexOfFirst { it.id == event.threadId }
+            if (threadIndex >= 0) {
+                val thread = state.threads[threadIndex]
+                var updated = thread
+                if (event.kind == "compacting") updated = updated.copy(compacting = event.compacting)
+                if (event.kind == "tools") {
+                    updated = updated.copy(runningTools = event.running, waitingOnTools = event.waiting)
+                }
+                val status = event.status
+                if (status != null) {
+                    updated = updated.copy(status = status)
+                    if (!(status == ThreadStatus.Running || status == ThreadStatus.Waiting || status == ThreadStatus.Delegating)) {
+                        updated = updated.copy(compacting = false, runningTools = emptyList(), waitingOnTools = false)
+                    }
+                }
+                if (updated != thread) {
+                    state = state.copy(threads = state.threads.toMutableList().also { it[threadIndex] = updated })
+                }
+            }
+        }
         event.item?.let { item ->
             val index = state.items.indexOfFirst { it.id == item.id && it.threadId == event.threadId }
             val previous = state.items.getOrNull(index)
@@ -200,35 +233,81 @@ object TranscriptReducer {
         val bytes = item.textBytes ?: return item
         if (previous == null || previous.textBytes != null || item.rev == null || previous.rev != item.rev) return item
         if (item.state != ItemState.Complete || !previous.text.startsWith(item.text)) return item
-        if (previous.text.toByteArray(Charsets.UTF_8).size.toLong() != bytes) return item
+        if (previous.text.utf8ByteLength().toLong() != bytes) return item
         return item.copy(text = previous.text, textBytes = null)
+    }
+
+    internal sealed interface ApplyResult {
+        data object Unchanged : ApplyResult
+
+        data class Replaced(val items: List<Item>, val index: Int, val oldItem: Item, val newItem: Item) : ApplyResult
+
+        data class Appended(val items: List<Item>, val newItem: Item) : ApplyResult
+
+        data class Full(val items: List<Item>) : ApplyResult
     }
 
     fun apply(
         items: List<Item>,
         event: RuntimeEvent,
-    ): List<Item> {
-        if (event.kind == "threadDeleted") return emptyList()
+    ): List<Item> =
+        when (val result = applyDetailed(items, event)) {
+            ApplyResult.Unchanged -> items
+            is ApplyResult.Replaced -> result.items
+            is ApplyResult.Appended -> result.items
+            is ApplyResult.Full -> result.items
+        }
+
+    internal fun applyDetailed(
+        items: List<Item>,
+        event: RuntimeEvent,
+    ): ApplyResult {
+        if (event.kind == "threadDeleted") {
+            return if (items.isEmpty()) ApplyResult.Unchanged else ApplyResult.Full(emptyList())
+        }
         val discarded = event.discarded
         if (event.kind == "retry" && !discarded.isNullOrEmpty()) {
             val gone = discarded.toSet()
-            return items.filterNot { it.id in gone }
+            val kept = items.filterNot { it.id in gone }
+            return if (kept.size == items.size) ApplyResult.Unchanged else ApplyResult.Full(kept)
         }
         val incoming = event.item
         if ((event.kind == "item" || event.kind == "notification") && incoming != null) {
-            val index = items.indexOfFirst { it.id == incoming.id }
+            // Live streaming updates almost always target the newest item at the tail.
+            val index = items.indexOfLast { it.id == incoming.id }
             if (index >= 0) {
-                val merged = mergeItem(items[index], incoming)
-                if (merged == items[index]) return items
-                if (merged.seq == items[index].seq) return items.toMutableList().also { it[index] = merged }
+                val previous = items[index]
+                val merged = mergeItem(previous, incoming)
+                if (merged == previous) return ApplyResult.Unchanged
+                if (merged.seq == previous.seq && previous.work == null && merged.work == null) {
+                    val next = ArrayList(items).also { it[index] = merged }
+                    return ApplyResult.Replaced(next, index, previous, merged)
+                }
+                val mergedAll = merge(items, listOf(incoming))
+                return if (mergedAll == items) ApplyResult.Unchanged else ApplyResult.Full(mergedAll)
             }
-            return merge(items, listOf(incoming))
+            // Fast path for a newly streamed live item (seq == null, not a work summary):
+            // merge() places seq == null at the tail with sort key Long.MAX_VALUE and uncovered()
+            // always retains items with seq == null.
+            if (incoming.seq == null && incoming.work == null) {
+                val merged = mergeItem(null, incoming)
+                val next = ArrayList<Item>(items.size + 1).apply {
+                    addAll(items)
+                    add(merged)
+                }
+                return ApplyResult.Appended(next, merged)
+            }
+            val mergedAll = merge(items, listOf(incoming))
+            return if (mergedAll == items) ApplyResult.Unchanged else ApplyResult.Full(mergedAll)
         }
         if (event.kind == "reply" && event.human == true && event.itemId != null) {
             // The host marks the final answer when the turn ends, as `src/transcripts.ts` applies it.
-            val index = items.indexOfFirst { it.id == event.itemId }
-            if (index < 0 || items[index].reply == true) return items
-            return items.toMutableList().also { it[index] = items[index].copy(reply = true) }
+            val index = items.indexOfLast { it.id == event.itemId }
+            if (index < 0 || items[index].reply == true) return ApplyResult.Unchanged
+            val previous = items[index]
+            val updated = previous.copy(reply = true)
+            val next = ArrayList(items).also { it[index] = updated }
+            return ApplyResult.Replaced(next, index, previous, updated)
         }
         val fresh = event.items
         // A thread event carries its items again, and a status event the ones the change settled:
@@ -236,12 +315,28 @@ object TranscriptReducer {
         val settled =
             if (fresh != null && (event.kind == "thread" || event.status != null)) {
                 val loaded = items.mapTo(HashSet()) { it.id }
-                merge(items, fresh.filter { it.id in loaded })
+                val matching = fresh.filter { it.id in loaded }
+                if (matching.isEmpty()) items else merge(items, matching)
             } else {
                 items
             }
-        if (event.kind != "thread" && event.status?.endsTurn == true) return settled.map(::endTurn)
-        return settled
+        val finalItems =
+            if (event.kind != "thread" && event.status?.endsTurn == true) {
+                var copy: ArrayList<Item>? = null
+                for (i in settled.indices) {
+                    val current = settled[i]
+                    val ended = endTurn(current)
+                    if (ended !== current) {
+                        val list = copy ?: ArrayList(settled).also { copy = it }
+                        list[i] = ended
+                    }
+                }
+                copy ?: settled
+            } else {
+                settled
+            }
+        if (finalItems === items || finalItems == items) return ApplyResult.Unchanged
+        return ApplyResult.Full(finalItems)
     }
 }
 

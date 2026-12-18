@@ -1869,7 +1869,7 @@ impl Store {
     }
 
     pub(crate) fn migrate_startup_indexes(&mut self) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.write_transaction()?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => {}
@@ -1925,18 +1925,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
-    }
-
-    fn rebase_retired_from_zero(&self, rows: &[Thread]) -> Result<()> {
-        let gap = crate::warps::RETIRED_GAP;
-        atomically_conn(&self.conn, "rebase_retired", |conn| {
-            let mut stmt =
-                conn.prepare("UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1")?;
-            for (i, t) in rows.iter().enumerate() {
-                stmt.execute(params![t.id, (i as i64).saturating_mul(gap)])?;
-            }
-            Ok(())
-        })
     }
 
     pub(crate) fn sync_flag_schema_version(&self) -> Result<()> {
@@ -2841,7 +2829,7 @@ impl Store {
         let has_shares =
             crate::artifact_shares::thread_has_active_or_in_flight_shares_conn(&self.conn, id)?;
         let discard_tx = |store: &mut Self| -> Result<usize> {
-            let tx = store.conn.transaction()?;
+            let tx = store.conn.write_transaction()?;
             let flags = row_flags_for_delete(&tx, id)?;
             let was_flagged = !flags.is_empty();
             for table in ["items", "events", "journal", "workspaces"] {
@@ -2886,8 +2874,13 @@ impl Store {
     }
 
     pub(crate) fn thread_lineage(&self, id: &str) -> Result<Vec<Thread>> {
-        let mut lineage = vec![self.thread(id)?];
+        let root = self.thread(id)?;
+        let mut seen = std::collections::HashSet::from([root.id.clone()]);
+        let mut lineage = vec![root];
         while let Some(parent) = lineage.last().and_then(|thread| thread.parent.as_deref()) {
+            if !seen.insert(parent.to_owned()) {
+                break;
+            }
             let body: Option<String> = self
                 .conn
                 .query_row("SELECT body FROM threads WHERE id=?1", [parent], |row| {
@@ -3733,8 +3726,9 @@ impl Store {
         let queued = self.watch_outbox.len();
         let settled = self.settled_outbox.as_ref().map_or(0, Vec::len);
         let share_revokes_len = self.pending_share_revokes.borrow().len();
+        let needs_snapshot = self.needs_outbox.borrow().clone();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(self)));
-        let rollback = |this: &mut Self| {
+        let rollback = move |this: &mut Self| {
             this.threads.writes.fetch_add(1, Ordering::Relaxed);
             this.watch_outbox.truncate(queued);
             if let Some(outbox) = &mut this.settled_outbox {
@@ -3743,6 +3737,7 @@ impl Store {
             this.pending_share_revokes
                 .borrow_mut()
                 .truncate(share_revokes_len);
+            *this.needs_outbox.borrow_mut() = needs_snapshot;
             let res = if this.conn.is_autocommit() {
                 Ok(())
             } else if outer {
@@ -4175,57 +4170,69 @@ impl Store {
             }
             self.arm_tick(&mut thread)?;
         }
+        let all_threads = if thread.placement != old.placement {
+            self.threads()?
+        } else {
+            Vec::new()
+        };
+        let mut children: Vec<Thread> = all_threads
+            .iter()
+            .filter(|child| child.id != id && family.contains(&child.id))
+            .cloned()
+            .collect();
+        let child_moves: Vec<bool> = children
+            .iter()
+            .map(|child| {
+                child.placement != Placement::Retired
+                    || (!reversible && thread.placement == Placement::Retired)
+            })
+            .collect();
+        for (child, &moves) in children.iter().zip(&child_moves) {
+            if moves {
+                crate::delegation::keeps_pin(child, thread.placement, child.warp.as_deref())?;
+            }
+        }
+        let mut rebase_retired: Vec<String> = Vec::new();
         if thread.placement != old.placement {
             if thread.placement == Placement::Retired {
                 thread.last_used_at = self.now()?;
-            }
-            let step = if thread.placement == Placement::Retired {
-                crate::warps::RETIRED_GAP
-            } else {
-                1
-            };
-            let children_count = family.len();
-            thread.position = {
-                let all_retired: Vec<_> = self
-                    .threads()?
-                    .into_iter()
-                    .filter(|t| t.id != id && t.placement == Placement::Retired)
+                let moving_ids: std::collections::HashSet<&str> = children
+                    .iter()
+                    .zip(&child_moves)
+                    .filter_map(|(child, &moves)| moves.then_some(child.id.as_str()))
                     .collect();
-                let max_retired = all_retired.iter().map(|t| t.position).max();
-                if thread.placement == Placement::Retired {
-                    match max_retired {
-                        None => 0,
-                        Some(last) => {
-                            let needed = (children_count as i64 + 2)
-                                .saturating_mul(crate::warps::RETIRED_GAP);
-                            if last > i64::MAX - needed {
-                                self.rebase_retired_from_zero(&all_retired)?;
-                                (all_retired.len() as i64).saturating_mul(crate::warps::RETIRED_GAP)
-                            } else {
-                                last.saturating_add(step)
-                            }
-                        }
+                let other_retired: Vec<&Thread> = all_threads
+                    .iter()
+                    .filter(|t| {
+                        t.id != id
+                            && t.placement == Placement::Retired
+                            && !moving_ids.contains(t.id.as_str())
+                    })
+                    .collect();
+                let max_retired = other_retired.iter().map(|t| t.position).max();
+                let gap = crate::warps::RETIRED_GAP;
+                let needed = (moving_ids.len() as i64 + 2).saturating_mul(gap);
+                thread.position = match max_retired {
+                    None => 0,
+                    Some(last) if last > i64::MAX - needed => {
+                        rebase_retired = other_retired.iter().map(|t| t.id.clone()).collect();
+                        (other_retired.len() as i64).saturating_mul(gap)
                     }
-                } else {
-                    self.threads()?
-                        .iter()
-                        .filter(|t| t.id != id && t.placement == thread.placement)
-                        .map(|t| t.position)
-                        .max()
-                        .map_or(0, |last| last.saturating_add(step))
-                }
-            };
+                    Some(last) => last.saturating_add(gap),
+                };
+            } else {
+                thread.position = all_threads
+                    .iter()
+                    .filter(|t| t.id != id && t.placement == thread.placement)
+                    .map(|t| t.position)
+                    .max()
+                    .map_or(0, |last| last.saturating_add(1));
+            }
         }
-        let mut children = self
-            .threads()?
-            .into_iter()
-            .filter(|child| child.id != id && family.contains(&child.id))
-            .collect::<Vec<_>>();
-        for (index, child) in children.iter_mut().enumerate() {
-            if child.placement != Placement::Retired
-                || (!reversible && thread.placement == Placement::Retired)
-            {
-                crate::delegation::keeps_pin(child, thread.placement, child.warp.as_deref())?;
+        let mut moving_idx = 0_i64;
+        for (child, &moves) in children.iter_mut().zip(&child_moves) {
+            if moves {
+                moving_idx += 1;
                 if child.placement != Placement::Retired && thread.placement == Placement::Retired {
                     child.last_used_at = thread.last_used_at.clone();
                 }
@@ -4244,79 +4251,70 @@ impl Store {
                     }
                 }
                 child.position = if thread.placement == Placement::Retired {
-                    let offset = (index as i64 + 1)
-                        .checked_mul(crate::warps::RETIRED_GAP)
-                        .and_then(|o| thread.position.checked_add(o));
-                    match offset {
-                        Some(pos) if pos < i64::MAX - crate::warps::RETIRED_GAP => pos,
-                        _ => {
-                            self.rebase_retired_from_zero(
-                                &self
-                                    .threads()?
-                                    .into_iter()
-                                    .filter(|t| t.placement == Placement::Retired && t.id != id)
-                                    .collect::<Vec<_>>(),
-                            )?;
-                            let new_base = self
-                                .threads()?
-                                .iter()
-                                .filter(|t| {
-                                    t.placement == Placement::Retired
-                                        && t.id != id
-                                        && !family.contains(&t.id)
-                                })
-                                .map(|t| t.position)
-                                .max()
-                                .map_or(0, |m| m + crate::warps::RETIRED_GAP);
-                            thread.position = new_base;
-                            new_base + (index as i64 + 1) * crate::warps::RETIRED_GAP
-                        }
-                    }
+                    thread
+                        .position
+                        .saturating_add(moving_idx.saturating_mul(crate::warps::RETIRED_GAP))
                 } else {
-                    thread.position.saturating_add(index as i64 + 1)
+                    thread.position.saturating_add(moving_idx)
                 };
             }
         }
         if self.owns(&old) {
             thread.rev = old.rev + 1;
         }
-        let tx = self.conn.savepoint()?;
-        tx.execute(
-            "UPDATE threads SET body=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&thread)?],
-        )?;
-        for child in &children {
+        atomically_conn(&self.conn, "patch_thread", |tx| {
+            if !rebase_retired.is_empty() {
+                let gap = crate::warps::RETIRED_GAP;
+                let mut stmt = tx.prepare(
+                    "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
+                )?;
+                for (i, retired_id) in rebase_retired.iter().enumerate() {
+                    stmt.execute(params![retired_id, (i as i64).saturating_mul(gap)])?;
+                }
+            }
             tx.execute(
                 "UPDATE threads SET body=?2 WHERE id=?1",
-                params![child.id, serde_json::to_string(&child)?],
+                params![id, serde_json::to_string(&thread)?],
             )?;
-        }
-        if !reversible && thread.placement != old.placement {
-            crate::placement_undo::invalidate_conn(&tx, id)?;
-            for child in children
-                .iter()
-                .filter(|child| child.placement == thread.placement)
-            {
-                crate::placement_undo::invalidate_conn(&tx, &child.id)?;
-            }
-        }
-        for key in ["title", "hold", "model", "instructions", "instructionsFile"] {
-            if let Some(new) = patch.get(key) {
-                let before = serde_json::to_value(&old)?;
-                if before[key] != *new {
+            for (child, &moves) in children.iter().zip(&child_moves) {
+                if moves {
                     tx.execute(
-                        "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'settings',?2,?3)",
-                        params![
-                            id,
-                            format!("{key}: {new}"),
-                            json!({"id":id, key:new}).to_string()
-                        ],
+                        "UPDATE threads SET body=?2 WHERE id=?1",
+                        params![child.id, serde_json::to_string(&child)?],
                     )?;
                 }
             }
-        }
-        sync_flag_schema_version_for_change(&tx, !old.flags.is_empty(), !thread.flags.is_empty())?;
-        tx.commit()?;
+            if !reversible && thread.placement != old.placement {
+                crate::placement_undo::invalidate_conn(tx, id)?;
+                for child in children
+                    .iter()
+                    .filter(|child| child.placement == thread.placement)
+                {
+                    crate::placement_undo::invalidate_conn(tx, &child.id)?;
+                }
+            }
+            for key in ["title", "hold", "model", "instructions", "instructionsFile"] {
+                if let Some(new) = patch.get(key) {
+                    let before = serde_json::to_value(&old)?;
+                    if before[key] != *new {
+                        tx.execute(
+                            "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'settings',?2,?3)",
+                            params![
+                                id,
+                                format!("{key}: {new}"),
+                                json!({"id":id, key:new}).to_string()
+                            ],
+                        )?;
+                    }
+                }
+            }
+            sync_flag_schema_version_for_change(
+                tx,
+                !old.flags.is_empty(),
+                !thread.flags.is_empty(),
+            )?;
+            Ok(())
+        })?;
         record_flagged_thread(&self.host, &thread.id, &thread.flags);
         if !reversible
             && thread.placement == Placement::Retired
@@ -4566,7 +4564,7 @@ impl Store {
                 [],
                 |row| row.get::<_, Option<i64>>(0),
             )?
-            .map_or(0, |last| last + 1))
+            .map_or(0, |last| last.saturating_add(1)))
     }
 
     /// Moves a thread to `position` among the other threads of its placement
@@ -4725,22 +4723,30 @@ impl Store {
             thread.cwd = workspace.cwd.clone();
         }
         thread.remote = None;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.write_transaction()?;
         tx.execute(
             "UPDATE threads SET body=?2 WHERE id=?1",
             params![id, serde_json::to_string(&thread)?],
         )?;
+        let workspace_body = serde_json::to_string(&workspace)?;
         if changed {
             tx.execute(
                 "INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)",
-                params![id, serde_json::to_string(&workspace)?],
+                params![id, &workspace_body],
             )?;
             tx.execute(
                 "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'workspace',?2,?3)",
-                params![id, workspace.cwd, serde_json::to_string(&workspace)?],
+                params![id, workspace.cwd, &workspace_body],
             )?;
-        } else {
-            tx.execute("UPDATE workspaces SET body=?2 WHERE id=(SELECT MAX(id) FROM workspaces WHERE thread_id=?1)",params![id,serde_json::to_string(&workspace)?])?;
+        } else if tx.execute(
+            "UPDATE workspaces SET body=?2 WHERE id=(SELECT MAX(id) FROM workspaces WHERE thread_id=?1)",
+            params![id, &workspace_body],
+        )? == 0
+        {
+            tx.execute(
+                "INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)",
+                params![id, &workspace_body],
+            )?;
         }
         tx.commit()?;
         Ok(thread)
@@ -5402,7 +5408,7 @@ impl Store {
                     params![id, item_id, json!({"item":item_id}).to_string()],
                 )?;
             }
-            conn.execute("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(json_set(excluded.body,'$.at',coalesce(json_extract(items.body,'$.at'),json_extract(excluded.body,'$.at')),'$.doneAt',coalesce(json_extract(items.body,'$.doneAt'),json_extract(excluded.body,'$.doneAt'))),json_object('completedSeq',coalesce(json_extract(items.body,'$.completedSeq'),json_extract(excluded.body,'$.completedSeq'))))",params![id,item_id,item.to_string(),seq])?;
+            conn.execute("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(json_set(excluded.body,'$.at',coalesce(json_extract(items.body,'$.at'),json_extract(excluded.body,'$.at')),'$.doneAt',coalesce(json_extract(items.body,'$.doneAt'),json_extract(excluded.body,'$.doneAt'))),json_object('completedSeq',coalesce(json_extract(items.body,'$.completedSeq'),json_extract(excluded.body,'$.completedSeq')),'readAt',coalesce(json_extract(items.body,'$.readAt'),json_extract(excluded.body,'$.readAt')),'awaitsRead',json(coalesce(items.body->'$.awaitsRead',excluded.body->'$.awaitsRead'))))",params![id,item_id,item.to_string(),seq])?;
         }
         if event.get("status").is_some() && !thread.status.busy() {
             conn.execute("UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",[id])?;
@@ -6160,20 +6166,25 @@ fn space_retired_positions_conn(conn: &rusqlite::Connection) -> Result<()> {
         return Ok(());
     }
     let gap = crate::warps::RETIRED_GAP;
-    let rows: Vec<(String, i64)> = conn
+    let rows: Vec<(String, Option<i64>)> = conn
         .prepare(
             "SELECT id, json_extract(body,'$.position') FROM threads \
              WHERE json_extract(body,'$.placement')='retired' \
-             ORDER BY json_extract(body,'$.position'), id",
+             ORDER BY coalesce(json_extract(body,'$.position'),0), id",
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let needs_spacing = rows
-        .windows(2)
-        .any(|pair| pair[1].1.saturating_sub(pair[0].1) < 2);
+    let has_null = rows.iter().any(|(_, p)| p.is_none());
+    let needs_spacing = rows.windows(2).any(|pair| {
+        pair[1]
+            .1
+            .unwrap_or(0)
+            .saturating_sub(pair[0].1.unwrap_or(0))
+            < 2
+    });
     let max_safe = i64::MAX - (rows.len() as i64 + 2).saturating_mul(gap);
-    let rebase = rows.iter().any(|(_, p)| *p > max_safe);
-    if !needs_spacing && !rebase {
+    let rebase = rows.iter().any(|(_, p)| p.unwrap_or(0) > max_safe);
+    if !needs_spacing && !rebase && !has_null {
         conn.execute(
             "INSERT OR REPLACE INTO maintenance(task, through, done) VALUES('retired_spacing', 0, 1)",
             [],
@@ -6185,15 +6196,22 @@ fn space_retired_positions_conn(conn: &rusqlite::Connection) -> Result<()> {
         for (i, (id, _)) in rows.iter().enumerate() {
             updates.push((id, (i as i64).saturating_mul(gap)));
         }
-    } else {
-        let mut prev = rows[0].1;
+    } else if let Some((first_id, first_pos)) = rows.first() {
+        let mut prev = first_pos.unwrap_or(0);
+        if first_pos.is_none() {
+            updates.push((first_id, prev));
+        }
         for (id, old_pos) in rows.iter().skip(1) {
-            if old_pos.saturating_sub(prev) < 2 {
+            let cur = old_pos.unwrap_or(0);
+            if cur.saturating_sub(prev) < 2 {
                 let new_pos = prev.saturating_add(gap);
                 updates.push((id, new_pos));
                 prev = new_pos;
             } else {
-                prev = *old_pos;
+                if old_pos.is_none() {
+                    updates.push((id, cur));
+                }
+                prev = cur;
             }
         }
     }

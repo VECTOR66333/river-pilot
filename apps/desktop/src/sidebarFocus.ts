@@ -106,17 +106,19 @@ export interface Arranged {
 }
 
 /**
- * One group's families in the order and number the list draws them. The open
- * thread's family is always drawn, so selecting a thread never hides it.
+ * One group's families in the order and number the list draws them. The
+ * families of the `held` threads (the open one, or every one on screen) are
+ * always drawn, so selecting a thread never hides it.
  */
 export function arrange(
   branches: ThreadBranch[],
   context: AttentionContext,
   focus: SidebarFocus,
   unfolded: boolean,
-  selected: string | null | undefined,
+  held: string | null | undefined | readonly (string | null | undefined)[],
   foldIdle = true,
 ): Arranged {
+  const keep = [held].flat();
   const ranked = branches.map((branch) => ({ branch, rank: familyAttention(branch, context) }));
   // All keeps the user's own order, so a row stays where they drag it.
   if (focus !== 'all') ranked.sort((a, b) => a.rank - b.rank);
@@ -130,7 +132,7 @@ export function arrange(
     focus === 'needs' ? entry.rank <= Attention.Failed : !(folded && folds(entry));
   return {
     shown: ranked
-      .filter((entry) => drawn(entry) || holds(entry.branch, selected))
+      .filter((entry) => drawn(entry) || keep.some((id) => holds(entry.branch, id)))
       .map(({ branch }) => branch),
     quiet,
     folded: focus !== 'needs' && folded,

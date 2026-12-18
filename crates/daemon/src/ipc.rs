@@ -391,11 +391,11 @@ where
     let mut total: u64 = 0;
     loop {
         let mut header = [0u8; 4];
-        match src.read_exact(&mut header).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(total),
-            Err(err) => return Err(err),
+        let first = src.read(&mut header[..1]).await?;
+        if first == 0 {
+            return Ok(total);
         }
+        src.read_exact(&mut header[1..]).await?;
         let len = u32::from_be_bytes(header) as usize;
         if len == 0 {
             dst.flush().await?;
@@ -500,5 +500,101 @@ mod framed_proxy_tests {
         .unwrap();
         assert_eq!(n, 0);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_framed_copy_rejects_truncated_headers_mid_payload_eof_and_oversized_frames() {
+        for truncated in [&[0x00u8][..], &[0x00, 0x00][..], &[0x00, 0x00, 0x01][..]] {
+            let mut out = Vec::new();
+            let err = read_framed_copy(truncated, &mut out)
+                .await
+                .expect_err("truncated header must fail with UnexpectedEof");
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+
+        let mut out = Vec::new();
+        assert_eq!(read_framed_copy(&[][..], &mut out).await.unwrap(), 0);
+
+        let mut short = Vec::new();
+        short.extend_from_slice(&10u32.to_be_bytes());
+        short.extend_from_slice(b"abcd");
+        let err = read_framed_copy(short.as_slice(), &mut out)
+            .await
+            .expect_err("mid-payload EOF must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        for bad_len in [64 * 1024 + 1u32, u32::MAX] {
+            let header = bad_len.to_be_bytes();
+            let err = read_framed_copy(header.as_slice(), &mut out)
+                .await
+                .expect_err("oversized frame must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn seeded_fuzz_framed_copy_roundtrips_across_arbitrary_chunk_boundaries() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            seed: u64,
+        }
+        impl tokio::io::AsyncRead for ChunkedReader<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pos >= self.data.len() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let mut x = self.seed;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.seed = x;
+                let max_step = ((x as usize) % 53) + 1;
+                let n = max_step
+                    .min(self.data.len() - self.pos)
+                    .min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut seed = 0xfeed_face_c0de_1337u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for round in 0..32usize {
+            let len = (next() as usize) % 100_000;
+            let mut payload = Vec::with_capacity(len);
+            for _ in 0..len {
+                payload.push((next() & 0xff) as u8);
+            }
+            let src = ChunkedReader {
+                data: &payload,
+                pos: 0,
+                seed: next() | 1,
+            };
+            let mut wire = Vec::new();
+            let written = write_framed_copy(src, &mut wire).await.unwrap();
+            assert_eq!(written, payload.len() as u64, "round {round}");
+
+            let framed = ChunkedReader {
+                data: &wire,
+                pos: 0,
+                seed: next() | 1,
+            };
+            let mut decoded = Vec::new();
+            let read = read_framed_copy(framed, &mut decoded).await.unwrap();
+            assert_eq!(read, payload.len() as u64, "round {round}");
+            assert_eq!(decoded, payload, "round {round}: payload mismatch");
+        }
     }
 }

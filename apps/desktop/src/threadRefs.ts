@@ -109,10 +109,13 @@ export const THREAD_REFERENCES: Readonly<Record<string, ThreadReferences>> = {
 
 /** The paths of `command`'s arguments `args` that name threads, per `THREAD_REFERENCES`. */
 export function threadReferences(command: string, args: unknown): readonly string[] {
+  if (!Object.hasOwn(THREAD_REFERENCES, command)) return [];
   const entry = THREAD_REFERENCES[command];
-  if (!entry) return [];
   const key = entry.by === undefined ? '' : valuesAt(args, entry.by, true)[0];
-  return (key !== undefined && entry.paths[key]) || entry.paths['*'] || [];
+  return (
+    (typeof key === 'string' && Object.hasOwn(entry.paths, key) && entry.paths[key]) ||
+    (Object.hasOwn(entry.paths, '*') ? entry.paths['*'] : [])
+  );
 }
 
 /**
@@ -126,6 +129,7 @@ export function valuesAt(value: unknown, path: string, any = false): string[] {
     const name = list ? field.slice(0, -2) : field;
     current = current.flatMap((each) => {
       if (typeof each !== 'object' || each === null) return [];
+      if (!Object.hasOwn(each, name)) return [];
       const next = (each as Record<string, unknown>)[name];
       return list ? (Array.isArray(next) ? next : []) : [next];
     });

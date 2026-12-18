@@ -1102,13 +1102,17 @@ pub fn read(paths: &Paths) -> Result<State> {
     match serde_json::from_str(&text) {
         Ok(state) => Ok(state),
         Err(parse) => {
-            let aside = path.with_extension(format!("corrupt-{}", now()));
+            let aside = path.with_extension(format!("corrupt-{}-{}", now(), next_temp_seq()));
             error!(
                 error = %parse,
                 aside = %aside.display(),
                 "River Pilot installer state is unreadable; starting over"
             );
-            fs_err::rename(&path, &aside)?;
+            match fs_err::rename(&path, &aside) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
             Ok(State::default())
         }
     }
@@ -1148,6 +1152,8 @@ pub fn record_launch(paths: &Paths, build: &BuildId, pid: u32) -> Result<()> {
 /// back, and an installer from before store copies, which knows only this
 /// clock, waits too.
 pub fn touch_launch(paths: &Paths, build: &BuildId, pid: u32) -> Result<()> {
+    // Hold HealthLock across read and write to preserve concurrent healthy updates.
+    let _held = HealthLock::hold(paths)?;
     let Some(mut health) = read_health(paths)? else {
         return Ok(());
     };
@@ -1252,24 +1258,34 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_atomic(path, &bytes)
 }
 
+fn next_temp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
     fs_err::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .with_context(|| format!("{} has no file name", path.display()))?;
-    let temporary = parent.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let mut file = fs_err::File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs_err::rename(&temporary, path)?;
+    let mut temporary = tempfile::Builder::new()
+        .suffix(".tmp")
+        .make_in(parent, |temporary| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(temporary)
+        })
+        .with_context(|| format!("creating a temporary file in {}", parent.display()))?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    let mut temporary = temporary.into_temp_path();
+    fs_err::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
+    temporary.disable_cleanup(true);
     Ok(())
 }
 
@@ -1577,6 +1593,165 @@ mod tests {
             read_health(&paths)?.unwrap().launched_at,
             healthy.launched_at
         );
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_replaces_files_while_readers_keep_old_handles() -> anyhow::Result<()> {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("state.json");
+        super::write_atomic(&target, b"original state")?;
+        let mut reader = std::fs::File::open(&target)?;
+        super::write_atomic(&target, b"intermediate state")?;
+        super::write_atomic(&target, b"final state")?;
+        assert_eq!(std::fs::read(&target)?, b"final state");
+        let mut original = String::new();
+        reader.read_to_string(&mut original)?;
+        assert_eq!(original, "original state");
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_concurrent_threads_never_collide_or_leak_tmp_files() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("state.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for worker in 0..8usize {
+            let target = target.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || -> anyhow::Result<()> {
+                barrier.wait();
+                for iter in 0..25usize {
+                    let payload = format!("{{\"worker\":{worker},\"iter\":{iter}}}\n");
+                    super::write_atomic(&target, payload.as_bytes())?;
+                    let observed = fs_err::read_to_string(&target)?;
+                    let parsed: serde_json::Value = serde_json::from_str(&observed)?;
+                    assert!(parsed["worker"].is_u64(), "corrupt json: {observed:?}");
+                }
+                Ok(())
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap()?;
+        }
+        let leftovers: Vec<_> = fs_err::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_file_on_rename_failure() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("is-a-dir");
+        fs_err::create_dir(&target)?;
+        assert!(super::write_atomic(&target, b"hello").is_err());
+        let leftovers: Vec<_> = fs_err::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leaked .tmp file: {leftovers:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_corrupt_state_readers_all_recover_without_not_found() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().to_path_buf());
+        fs_err::create_dir_all(&paths.root)?;
+        for _ in 0..10 {
+            fs_err::write(paths.state(), "{not valid json")?;
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let paths = paths.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    super::read(&paths)
+                }));
+            }
+            for handle in handles {
+                let state = handle.join().unwrap()?;
+                assert!(state.staged.is_none());
+                assert!(state.pending.is_none());
+                assert!(state.channel.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn touch_launch_serialized_with_health_lock_never_clobbers_healthy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths::new(dir.path().to_path_buf());
+        let build = BuildId::parse("261106-bbbbbbbb")?;
+        for _ in 0..20 {
+            record_launch(&paths, &build, 99)?;
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let p1 = paths.clone();
+            let b1 = build.clone();
+            let bar1 = std::sync::Arc::clone(&barrier);
+            let toucher = std::thread::spawn(move || -> anyhow::Result<()> {
+                bar1.wait();
+                for _ in 0..10 {
+                    touch_launch(&p1, &b1, 99)?;
+                }
+                Ok(())
+            });
+            let p2 = paths.clone();
+            let b2 = build.clone();
+            let bar2 = std::sync::Arc::clone(&barrier);
+            let marker = std::thread::spawn(move || -> anyhow::Result<()> {
+                bar2.wait();
+                let _lock = super::HealthLock::hold(&p2)?;
+                mark_healthy(&p2, &b2, 99)?;
+                Ok(())
+            });
+            toucher.join().unwrap()?;
+            marker.join().unwrap()?;
+            assert!(
+                read_health(&paths)?.is_some_and(|h| h.healthy),
+                "touch_launch must never overwrite healthy=true back to false"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn write_atomic_ignores_crash_leftovers_after_pid_reuse() -> anyhow::Result<()> {
+        const CHILD: &str = "RIVER_PILOT_TEST_ATOMIC_WRITE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = concat!(
+                module_path!(),
+                "::write_atomic_ignores_crash_leftovers_after_pid_reuse"
+            );
+            let test = test.split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("state.json");
+        let leftover = dir
+            .path()
+            .join(format!(".state.json.{}.0.tmp", std::process::id()));
+        std::fs::write(&leftover, b"crash leftover")?;
+        super::write_atomic(&target, b"new state")?;
+        assert_eq!(std::fs::read(&target)?, b"new state");
+        assert_eq!(std::fs::read(&leftover)?, b"crash leftover");
         Ok(())
     }
 }

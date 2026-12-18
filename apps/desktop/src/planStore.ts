@@ -5,6 +5,7 @@ import { cachedBriefSearchBody } from './briefHtml';
 import { hostsSnapshot } from './hosts';
 import { LinkError } from './linkError';
 import { rowsStore } from './rows';
+import { readJsonObject } from './storageJson';
 import type { Artifact, PlanSummary, Thread, Warp } from './types';
 
 export interface PlanIndex {
@@ -227,13 +228,20 @@ const searchSnapshot = () => searchVersion;
 // One cache per daemon this window is a client of: a store that moved to
 // another machine is another daemon, with plans of its own.
 const cacheKey = () => `river-pilot-plans:${hostsSnapshot().self.id}`;
+let loadedCacheKey: string | undefined;
 
 function cached() {
-  cache ??= new Map(
-    Object.entries(
-      JSON.parse(localStorage.getItem(cacheKey()) ?? '{}') as Record<string, Artifact>,
-    ),
-  );
+  const key = cacheKey();
+  if (!cache || loadedCacheKey !== key) {
+    loadedCacheKey = key;
+    const raw = readJsonObject(localStorage, key) ?? {};
+    cache = new Map(
+      Object.entries(raw).filter(
+        (entry): entry is [string, Artifact] =>
+          entry[1] !== null && typeof entry[1] === 'object' && !Array.isArray(entry[1]),
+      ),
+    );
+  }
   return cache;
 }
 
@@ -916,6 +924,40 @@ export function usePlans(ids: readonly string[], threadHints?: ReadonlyMap<strin
   };
 }
 
+/**
+ * The body of the plan or brief `summary` describes, when this window already
+ * holds it at that revision or newer: in memory, or in the stored cache.
+ */
+export function loadedPlan(summary: Pick<PlanSummary, 'id' | 'revision'>): Artifact | undefined {
+  const open = plans.get(summary.id);
+  // `null` is the owner saying no plan had the id; an older copy in the cache must not stand in.
+  const known = open && open.value !== undefined ? open.value : cached().get(summary.id);
+  return known && known.revision >= summary.revision ? known : undefined;
+}
+
+/**
+ * One plan or brief with its body, for a one-off read such as a download: the
+ * loaded copy when it is current (`loadedPlan`), otherwise the owner's `plan`
+ * read, as an open tab fetches it (a full `plans` list from a daemon without
+ * that read). `null` once the owner says no plan has the id.
+ */
+export async function readPlan(
+  summary: Pick<PlanSummary, 'id' | 'threadId' | 'revision'>,
+): Promise<Artifact | null> {
+  const known = loadedPlan(summary);
+  if (known) return known;
+  const { id, threadId } = summary;
+  if (legacyPlanOwners.has(ownerKeyOf(id, threadId)) || legacyPlanOwners.has(`id:${id}`)) {
+    return planFromIndex(id);
+  }
+  try {
+    return await workflow<Artifact | null>('', 'plan', { id, threadId });
+  } catch (error) {
+    if (!message(error).includes(UNKNOWN_OPERATION)) throw error;
+    return planFromIndex(id);
+  }
+}
+
 function findPlanIn(
   list: readonly PlanSummary[] | undefined,
   reference: string,
@@ -1220,6 +1262,7 @@ export function resetPlanStoreForTest(): void {
   index.stale = true;
   index.watchers = 0;
   cache = undefined;
+  loadedCacheKey = undefined;
   indexFetch = undefined;
   indexLoop = undefined;
   planLoads.clear();

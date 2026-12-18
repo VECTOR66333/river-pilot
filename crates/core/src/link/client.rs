@@ -1354,7 +1354,8 @@ impl Link {
                 self.send_focus();
             }
         }
-        if legacy || request.lane() == Lane::Control {
+        let is_control = legacy || request.lane() == Lane::Control;
+        if is_control {
             let line = self.call_line(id, &request, false);
             let mut calls = self.calls.lock();
             if self.is_stopped() {
@@ -1431,18 +1432,41 @@ impl Link {
             bulk.insert(id, reply);
             let _ = writer.normal.send(line);
         }
+        struct CallCleanup<'a> {
+            link: &'a Link,
+            id: CallId,
+            is_control: bool,
+            armed: bool,
+        }
+        impl Drop for CallCleanup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if self.is_control {
+                        self.link.calls.lock().remove(&self.id);
+                    } else {
+                        self.link.bulk.lock().remove(&self.id);
+                    }
+                }
+            }
+        }
+        let mut cleanup = CallCleanup {
+            link: self,
+            id,
+            is_control,
+            armed: true,
+        };
         let replied = match dropped {
             Some(told) => {
                 tokio::select! {
                     replied = replied => replied,
                     Ok(()) = told => {
-                        self.calls.lock().remove(&id);
                         return Err(anyhow::Error::new(Unsent));
                     }
                 }
             }
             None => replied.await,
         };
+        cleanup.armed = false;
         let answer = replied
             .map_err(|_| anyhow!(link_error(&format!("The link to {} closed", self.label))))??;
         Ok((answer, written))
@@ -2659,7 +2683,14 @@ impl Link {
                 self.side.events.on_remote_shared(None);
                 return Err(HandshakeError::RetryAsSharedClient);
             }
-            Ok(Err(error)) => {
+            Ok(Err(_)) | Err(_) => {
+                let error = match answered {
+                    Ok(Err(error)) => error,
+                    Err(_) => HandshakeError::Failed(anyhow!(
+                        "the connection closed before the daemon answered"
+                    )),
+                    Ok(Ok(_)) => unreachable!(),
+                };
                 if !self.is_stopped() {
                     if use_iroh
                         && !reached_ready.load(Ordering::Acquire)
@@ -2712,49 +2743,6 @@ impl Link {
                     half.abort_stderr();
                 }
                 return Err(error);
-            }
-            Err(_) => {
-                let message = "the connection closed before the daemon answered";
-                if !self.is_stopped() {
-                    if use_iroh && !reached_ready.load(Ordering::Acquire) {
-                        if tokio::time::timeout(STDERR_DRAIN, child.wait())
-                            .await
-                            .is_err()
-                        {
-                            let _ = child.start_kill();
-                            let _ = tokio::time::timeout(
-                                river_pilot_net::endpoint::STEP_DEADLINE,
-                                child.wait(),
-                            )
-                            .await;
-                        }
-                        half.drain_stderr_within(river_pilot_net::endpoint::STEP_DEADLINE)
-                            .await;
-                        if let Some(retry) = self.not_linked(&child) {
-                            return Err(retry);
-                        }
-                        // This end closed it: dial natively again, as the
-                        // far end may well be there.
-                        if child.closed_here() {
-                            return Err(HandshakeError::Failed(anyhow!(
-                                "this daemon closed the native link's connection before {} answered",
-                                self.label
-                            )));
-                        }
-                        return Err(HandshakeError::IrohFailedBeforeReady(message.to_owned()));
-                    }
-                    if tokio::time::timeout(STDERR_DRAIN, child.wait())
-                        .await
-                        .is_err()
-                    {
-                        let _ = child.start_kill();
-                        let _ = tokio::time::timeout(STDERR_DRAIN, child.wait()).await;
-                    }
-                    half.drain_stderr().await;
-                } else {
-                    half.abort_stderr();
-                }
-                return Err(HandshakeError::Failed(anyhow!(message)));
             }
         };
         // A link stopped while this connection was set up publishes nothing.
@@ -3069,6 +3057,7 @@ impl Link {
                 let _ = pending.reply.send(Err(error));
             }
         }
+        calls.retain(|_, pending| !pending.reply.is_closed());
         let now = std::time::Instant::now();
         let mut uncertain = Vec::new();
         for (id, pending) in calls.iter_mut() {
@@ -3197,7 +3186,7 @@ impl Link {
         let _ = self.events.emit(RESYNC, Value::Null);
     }
 
-    fn migrating(&self, role: Role, migration: MigrationProgress, attempts: u64) {
+    fn teardown_half(&self, role: Role) {
         let half = self.half(role);
         *half.writer.lock() = None;
         half.end();
@@ -3205,6 +3194,35 @@ impl Link {
         if role == Role::Control || self.legacy.load(Ordering::Relaxed) {
             Self::unsend(&mut self.calls.lock());
         }
+    }
+
+    fn fail_stopped_control_calls(&self) {
+        if self.is_stopped() {
+            let pending = std::mem::take(&mut *self.calls.lock());
+            for (_, pending) in pending {
+                let _ = pending.reply.send(Err(anyhow!(link_error(&format!(
+                    "The link to {} stopped",
+                    self.label
+                )))));
+            }
+        }
+    }
+
+    fn teardown_data_half(&self, message: &str) {
+        self.platform.keep_awake(false, false);
+        self.data_shared.store(false, Ordering::Release);
+        let waiting: Vec<_> = {
+            let mut bulk = self.bulk.lock();
+            self.data.capabilities.lock().clear();
+            bulk.drain().collect()
+        };
+        for (_, reply) in waiting {
+            let _ = reply.send(Err(anyhow!(link_error(message))));
+        }
+    }
+
+    fn migrating(&self, role: Role, migration: MigrationProgress, attempts: u64) {
+        self.teardown_half(role);
         debug!(
             host = %self.label,
             ?role,
@@ -3214,15 +3232,7 @@ impl Link {
         );
         match role {
             Role::Control => {
-                if self.is_stopped() {
-                    let pending = std::mem::take(&mut *self.calls.lock());
-                    for (_, pending) in pending {
-                        let _ = pending.reply.send(Err(anyhow!(link_error(&format!(
-                            "The link to {} stopped",
-                            self.label
-                        )))));
-                    }
-                }
+                self.fail_stopped_control_calls();
                 let pct = migration
                     .percent
                     .map(|p| format!(" ({p}%)"))
@@ -3249,31 +3259,13 @@ impl Link {
                 });
             }
             Role::Data => {
-                self.platform.keep_awake(false, false);
-                self.data_shared.store(false, Ordering::Release);
-                let waiting: Vec<_> = {
-                    let mut bulk = self.bulk.lock();
-                    self.data.capabilities.lock().clear();
-                    bulk.drain().collect()
-                };
-                for (_, reply) in waiting {
-                    let _ = reply.send(Err(anyhow!(link_error(&format!(
-                        "{} is migrating to River Pilot",
-                        self.label
-                    )))));
-                }
+                self.teardown_data_half(&format!("{} is migrating to River Pilot", self.label));
             }
         }
     }
 
     fn missing(&self, role: Role) {
-        let half = self.half(role);
-        *half.writer.lock() = None;
-        half.end();
-        let _ = std::mem::take(&mut *half.stderr.lock());
-        if role == Role::Control || self.legacy.load(Ordering::Relaxed) {
-            Self::unsend(&mut self.calls.lock());
-        }
+        self.teardown_half(role);
         debug!(
             host = %self.label,
             ?role,
@@ -3281,15 +3273,7 @@ impl Link {
         );
         match role {
             Role::Control => {
-                if self.is_stopped() {
-                    let pending = std::mem::take(&mut *self.calls.lock());
-                    for (_, pending) in pending {
-                        let _ = pending.reply.send(Err(anyhow!(link_error(&format!(
-                            "The link to {} stopped",
-                            self.label
-                        )))));
-                    }
-                }
+                self.fail_stopped_control_calls();
                 self.set_state(State::Incompatible {
                     host: self.label.clone(),
                     error: format!(
@@ -3300,19 +3284,10 @@ impl Link {
                 });
             }
             Role::Data => {
-                self.platform.keep_awake(false, false);
-                self.data_shared.store(false, Ordering::Release);
-                let waiting: Vec<_> = {
-                    let mut bulk = self.bulk.lock();
-                    self.data.capabilities.lock().clear();
-                    bulk.drain().collect()
-                };
-                for (_, reply) in waiting {
-                    let _ = reply.send(Err(anyhow!(link_error(&format!(
-                        "River Pilot is not installed on {} yet",
-                        self.label
-                    )))));
-                }
+                self.teardown_data_half(&format!(
+                    "River Pilot is not installed on {} yet",
+                    self.label
+                ));
             }
         }
     }

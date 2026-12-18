@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useDismiss } from './hooks';
 import { placeBeside } from './placement';
+import { sidebarFocusTarget } from './placementUndo';
 import type { Thread } from './types';
 
 /** Mark finished also retires a delegated thread. */
@@ -146,9 +147,7 @@ export function PlacementConfirm({
         if (document.activeElement === returnFocus) return;
       }
       // The initiating menu may have closed or the move removed its row.
-      document
-        .querySelector<HTMLElement>('.sidebar-focus [aria-checked="true"]')
-        ?.focus({ preventScroll: true });
+      sidebarFocusTarget()?.focus({ preventScroll: true });
     };
   }, [returnFocus]);
   // Tab stays on the popover's two buttons while it is open, and on the

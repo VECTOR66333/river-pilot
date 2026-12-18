@@ -31,11 +31,17 @@ import {
   type NavigateOptions,
 } from './navigation';
 import { attachNavigationInputs, type NavigationDirection } from './navigationInputs';
+import { attachSwipeNavigation } from './swipeNavigation';
 import { attachUiZoom } from './uiZoom';
 import { replayTouchpadPinches } from './touchpadPinch';
 import { replayLinuxFileDrops } from './linuxFileDrop';
 import { attachFrameKeys } from './frameKeys';
-import { attachPagePreviews, onPreviewHistory, WORKSPACE_FRAME_INTERACT } from './pagePreview';
+import {
+  attachPagePreviews,
+  onPreviewHistory,
+  onPreviewSwipe,
+  WORKSPACE_FRAME_INTERACT,
+} from './pagePreview';
 import { deleteThreadNonceAcks } from './HtmlPreview';
 import { revokeThreadPageGrants } from './pageBridge';
 
@@ -219,6 +225,7 @@ import {
   orderedWhileClosing,
   keepCreated,
   retiredThreadGroups,
+  shownChildren,
   threadSegments,
   threadTree,
   type ThreadBranch,
@@ -658,7 +665,6 @@ export function App() {
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   const [warps, setWarps] = useState<Warp[]>([]);
   const [closable, setClosable] = useState<ReadonlySet<string>>(() => new Set());
-  const [focus, setFocus] = useState<SidebarFocus>(savedFocus);
   /** Groups whose quiet threads the user unfolded, by warp ID, or '' for threads outside any warp. */
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const [collapsedWarps, setCollapsedWarps] = useState(
@@ -753,6 +759,19 @@ export function App() {
       clearInterval(timer);
     };
   }, [foldIdle]);
+  // The All / Needs you switch shows only where Settings turns it on; without it the list shows
+  // All. Turned off, it comes back on All, whatever was chosen before.
+  const needsTab = config.sidebarTabs?.needsYou ?? false;
+  const [chosenFocus, setFocus] = useState<SidebarFocus>(savedFocus);
+  const focus: SidebarFocus = needsTab ? chosenFocus : 'all';
+  const needsTabWas = useRef(needsTab);
+  useEffect(() => {
+    const turnedOff = needsTabWas.current && !needsTab;
+    needsTabWas.current = needsTab;
+    if (!turnedOff) return;
+    setFocus('all');
+    saveFocus('all');
+  }, [needsTab]);
   const [extensionMetadata, setExtensionMetadata] = useState<ExtensionMetadata | null>(null);
   const pigeons = useRef(false);
   useEffect(() => {
@@ -821,6 +840,30 @@ export function App() {
     [navigation],
   );
   useEffect(() => attachNavigationInputs(window, goHistory, config), [goHistory, config]);
+  // A two-finger sideways swipe goes Back or Forward where the system "Swipe between pages"
+  // setting allows it, read again whenever the window comes forward.
+  const swipes = useRef(false);
+  useEffect(() => {
+    const read = () =>
+      void Promise.resolve()
+        .then(() => invoke<boolean>('swipe_between_pages'))
+        .then(
+          (allowed) => (swipes.current = allowed),
+          (error: unknown) => console.debug('Reading the swipe between pages setting', error),
+        );
+    read();
+    window.addEventListener('focus', read);
+    const detach = attachSwipeNavigation(window, goHistory, () => swipes.current);
+    // A preview frame's wheel events never reach the window: its isolated world reports the swipe.
+    const stopPreviews = onPreviewSwipe((back) => {
+      if (swipes.current) goHistory(back ? 'back' : 'forward');
+    });
+    return () => {
+      window.removeEventListener('focus', read);
+      detach();
+      stopPreviews();
+    };
+  }, [goHistory]);
   useEffect(() => {
     window.addEventListener('pagehide', navigation.save);
     return () => window.removeEventListener('pagehide', navigation.save);
@@ -5122,6 +5165,8 @@ export function App() {
       ? pairShown.left
       : pairShown.right
     : undefined;
+  /** The split's other thread, whose own row has no height (`split-away`). */
+  const pairAway = pairShown && (pairHost === pairShown.left ? pairShown.right : pairShown.left);
   function pairRow(pair: SplitView, compact: boolean) {
     const sides = [
       ['left', state.threads.find((t) => t.id === pair.left)],
@@ -5285,6 +5330,7 @@ export function App() {
           )
         : [];
     const sorting = placement === 'active';
+    const needsOnly = focus === 'needs';
     const context = {
       alerts: state.alerts,
       needs: threadBadgeNeeds,
@@ -5295,19 +5341,36 @@ export function App() {
       <div
         className="thread-list"
         data-placement={placement}
-        data-focus={sorting ? focus : undefined}
+        data-focus={sorting && needsTab ? focus : undefined}
       >
         {[
-          ...(focus === 'needs' ? [] : empty).map((warp) => ({ warp, branches: [] })),
+          ...(needsOnly ? [] : empty).map((warp) => ({ warp, branches: [] })),
           ...(sorting ? joinLoose(segments) : segments),
         ].map((segment) => {
           const group = segment.warp?.id ?? '';
+          // Needs you keeps what is on screen in the list: the open thread, a split's row, and a
+          // pill being pulled out of one. A split's other thread draws no row there, so a group it
+          // alone would fill is left out.
           const arranged = sorting
-            ? arrange(segment.branches, context, focus, unfolded.has(group), selected, foldIdle)
+            ? arrange(
+                segment.branches,
+                context,
+                focus,
+                unfolded.has(group),
+                needsOnly ? [selected, pairHost, draggedOut] : selected,
+                foldIdle,
+              )
             : undefined;
-          if (arranged && focus === 'needs' && !arranged.shown.length) return null;
+          const shown =
+            arranged && needsOnly
+              ? arranged.shown.filter(
+                  (branch) =>
+                    branch.thread.id !== pairAway || shownChildren(branch, selected).length > 0,
+                )
+              : arranged?.shown;
+          if (arranged && needsOnly && !shown?.length) return null;
           const fold = arranged &&
-            focus !== 'needs' &&
+            !needsOnly &&
             (arranged.folded || (unfolded.has(group) && arranged.quiet > 0)) && (
               <button
                 key="fold"
@@ -5324,7 +5387,7 @@ export function App() {
                 {arranged.folded ? `${arranged.quiet} idle` : 'Hide idle'}
               </button>
             );
-          const branches = arranged?.shown ?? segment.branches;
+          const branches = shown ?? segment.branches;
           const warp = compact ? undefined : segment.warp;
           const populated = branches.length > 0;
           const collapsed = !!warp && populated && collapsedWarps.has(warp.id);
@@ -5449,14 +5512,16 @@ export function App() {
       </div>
     );
   }
-  const waitingFamilies = needsCount(
-    roots.filter((branch) => branch.thread.placement === 'active'),
-    {
-      alerts: state.alerts,
-      needs: threadBadgeNeeds,
-      unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
-    },
-  );
+  const waitingFamilies = needsTab
+    ? needsCount(
+        roots.filter((branch) => branch.thread.placement === 'active'),
+        {
+          alerts: state.alerts,
+          needs: threadBadgeNeeds,
+          unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
+        },
+      )
+    : 0;
   const menuThread =
     menu && !menu.warp && !menu.pair ? state.threads.find((t) => t.id === menu.id) : undefined;
   const menuWarp = menu?.warp ? warps.find((w) => w.id === menu.id) : undefined;
@@ -5878,26 +5943,28 @@ export function App() {
                   openLinkedThread(id, { document: { id: 'simulator', kind: 'simulator' } })
                 }
               >
-                <div className="sidebar-focus" role="radiogroup" aria-label="Threads shown">
-                  {FOCUSES.map((each) => (
-                    <button
-                      key={each.focus}
-                      role="radio"
-                      aria-checked={focus === each.focus}
-                      onClick={() => {
-                        setFocus(each.focus);
-                        saveFocus(each.focus);
-                      }}
-                    >
-                      {each.label}
-                      {each.focus === 'needs' && waitingFamilies > 0 && (
-                        <span className="focus-count" data-focus={each.focus}>
-                          {waitingFamilies}
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
+                {needsTab && (
+                  <div className="sidebar-focus" role="radiogroup" aria-label="Threads shown">
+                    {FOCUSES.map((each) => (
+                      <button
+                        key={each.focus}
+                        role="radio"
+                        aria-checked={focus === each.focus}
+                        onClick={() => {
+                          setFocus(each.focus);
+                          saveFocus(each.focus);
+                        }}
+                      >
+                        {each.label}
+                        {each.focus === 'needs' && waitingFamilies > 0 && (
+                          <span className="focus-count" data-focus={each.focus}>
+                            {waitingFamilies}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <SidebarTooltips>
                   <OfflineHosts threads={state.threads} />
                   {list('active')}
@@ -6903,9 +6970,7 @@ function branchNeeds(
   let total = 0;
   for (const branch of branches) {
     total += counts.get(branch.thread.id) ?? 0;
-    const children = branch.children.filter(
-      (child) => child.thread.delegation !== 'finished' || branchContains(child, selected),
-    );
+    const children = shownChildren(branch, selected);
     if (children.length) total += branchNeeds(children, counts, selected);
   }
   return total;

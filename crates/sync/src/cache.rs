@@ -16,7 +16,7 @@
 
 use std::{io::ErrorKind, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 use sha2::{Digest, Sha256};
 
@@ -110,6 +110,11 @@ impl Cache {
     /// endpoint or version, with `budget` bytes of rows and `window`
     /// turns per wanted thread.
     pub fn open(path: &Path, endpoint: &str, budget: i64, window: i64) -> Result<Cache> {
+        ensure!(
+            budget >= 0,
+            "cache budget must be non-negative (got {budget})"
+        );
+        ensure!(window >= 1, "turn window must be at least 1 (got {window})");
         let mut conn = connect(path)?;
         if conn.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))? != 2 {
             drop(conn);
@@ -125,13 +130,16 @@ impl Cache {
         }
         let partition = format!("{endpoint} v{VERSION}");
         let tx = conn.transaction()?;
-        let tables: Vec<String> = tx
+        let objects: Vec<(String, String)> = tx
             .prepare(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'",
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite%'",
             )?
-            .query_map([], |row| row.get(0))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let held: Option<String> = if tables.iter().any(|table| table == "meta") {
+        let held: Option<String> = if objects
+            .iter()
+            .any(|(kind, name)| kind == "table" && name == "meta")
+        {
             tx.query_row(
                 "SELECT value FROM meta WHERE key = ?1",
                 [PARTITION],
@@ -142,8 +150,10 @@ impl Cache {
             None
         };
         if held.as_deref() != Some(&partition) {
-            for table in tables {
-                tx.execute(&format!("DROP TABLE \"{table}\""), [])?;
+            for (kind, name) in objects {
+                let keyword = if kind == "view" { "VIEW" } else { "TABLE" };
+                let escaped = name.replace('"', "\"\"");
+                tx.execute(&format!("DROP {keyword} \"{escaped}\""), [])?;
             }
         }
         tx.execute_batch(SCHEMA)
@@ -175,6 +185,10 @@ impl Cache {
     /// Sets the budget and evicts down to it at once. The turn window
     /// returns to its setting.
     pub fn set_budget(&mut self, budget: i64) -> Result<()> {
+        ensure!(
+            budget >= 0,
+            "cache budget must be non-negative (got {budget})"
+        );
         self.budget = budget;
         self.conn
             .execute("DELETE FROM meta WHERE key = ?1", [WINDOW])?;
@@ -556,7 +570,7 @@ impl Write<'_> {
             .prepare_cached(
                 "SELECT id FROM threads WHERE wanted ORDER BY viewed DESC, id LIMIT -1 OFFSET ?1",
             )?
-            .query_map([most], |row| row.get(0))?
+            .query_map([most.max(0)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for thread in past {
             self.unwant(&thread)?;
@@ -575,7 +589,7 @@ impl Write<'_> {
                     AND key NOT IN (SELECT id FROM threads)
                 ORDER BY pos, key
                 LIMIT max(0, ?1 - (SELECT count(*) FROM threads WHERE wanted))",
-            [most],
+            [most.max(0)],
         )?;
         Ok(())
     }
@@ -751,6 +765,24 @@ impl Write<'_> {
             return self.restart(&key);
         }
         let added = i64::try_from(chunk.text.len())?;
+        ensure!(
+            chunk.bytes >= 0,
+            "a body chunk declared negative total bytes ({})",
+            chunk.bytes
+        );
+        let end = pos
+            .checked_add(added)
+            .context("a body chunk offset overflowed")?;
+        ensure!(
+            end <= chunk.bytes,
+            "a body chunk ended at byte {end} past declared total {}",
+            chunk.bytes
+        );
+        ensure!(
+            added > 0 || end == chunk.bytes,
+            "a body chunk made no progress at offset {pos} of {}",
+            chunk.bytes
+        );
         self.tx.execute(
             "UPDATE rows SET pos = pos + ?2, seq = ?3, body = body || ?4, bytes = bytes + ?2,
                     hash = ?5
@@ -764,7 +796,7 @@ impl Write<'_> {
             ],
         )?;
         if let Some(hash) = &chunk.hash {
-            if pos + added < chunk.bytes {
+            if end < chunk.bytes {
                 return Ok(());
             }
             let joined: String = self.tx.query_row(
@@ -841,7 +873,34 @@ impl Write<'_> {
     }
 
     fn over(&self) -> Result<i64> {
-        Ok(held(&self.tx)? - self.budget)
+        Ok(held(&self.tx)?.saturating_sub(self.budget))
+    }
+
+    fn evict_batch(&self, query: &str, params: &[&dyn ToSql], tbl: &str) -> Result<bool> {
+        let mut evicted = false;
+        while self.over()? > 0 {
+            let victims: Vec<(String, i64)> = self
+                .tx
+                .prepare_cached(query)?
+                .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if victims.is_empty() {
+                break;
+            }
+            let mut over = self.over()?;
+            for (key, bytes) in victims {
+                if over <= 0 {
+                    break;
+                }
+                self.tx.execute(
+                    "DELETE FROM rows WHERE tbl = ?1 AND key = ?2",
+                    params![tbl, key],
+                )?;
+                over -= bytes;
+                evicted = true;
+            }
+        }
+        Ok(evicted)
     }
 
     /// Drops rows until the rows fit the budget: bodies, tool output first,
@@ -858,29 +917,7 @@ impl Write<'_> {
         }
         for level in [Level::Body, Level::Full] {
             for tbl in ["body", "fetch"] {
-                while self.over()? > 0 {
-                    let victims: Vec<(String, i64)> = self
-                        .tx
-                        .prepare_cached(BODIES)?
-                        .query_map(params![tbl, level as i64], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })?
-                        .collect::<rusqlite::Result<_>>()?;
-                    if victims.is_empty() {
-                        break;
-                    }
-                    let mut over = self.over()?;
-                    for (key, bytes) in victims {
-                        if over <= 0 {
-                            break;
-                        }
-                        self.tx.execute(
-                            "DELETE FROM rows WHERE tbl = ?1 AND key = ?2",
-                            params![tbl, key],
-                        )?;
-                        over -= bytes;
-                    }
-                }
+                self.evict_batch(BODIES, params![tbl, level as i64], tbl)?;
             }
         }
         let window = self.meta()?.window;
@@ -902,27 +939,8 @@ impl Write<'_> {
             };
             self.unwant(&thread)?;
         }
-        for level in [0, 1] {
-            while self.over()? > 0 {
-                let victims: Vec<(String, i64)> = self
-                    .tx
-                    .prepare_cached(UNSEEN)?
-                    .query_map([level], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                if victims.is_empty() {
-                    break;
-                }
-                let mut over = self.over()?;
-                for (key, bytes) in victims {
-                    if over <= 0 {
-                        break;
-                    }
-                    self.tx.execute(
-                        "DELETE FROM rows WHERE tbl = 'directory' AND key = ?1",
-                        [key],
-                    )?;
-                    over -= bytes;
-                }
+        for level in [0i64, 1] {
+            if self.evict_batch(UNSEEN, params![level], "directory")? {
                 self.set(PAGED, true)?;
             }
         }
@@ -1002,8 +1020,8 @@ impl Write<'_> {
                 params![thread, last],
             )?;
             self.tx.execute(
-                "UPDATE threads SET held_from = ?2 WHERE id = ?1",
-                params![thread, last + 1],
+                "UPDATE threads SET held_from = ?2 WHERE id = ?1 AND (held_from IS NULL OR held_from < ?2)",
+                params![thread, last.saturating_add(1)],
             )?;
             dropped = true;
         }

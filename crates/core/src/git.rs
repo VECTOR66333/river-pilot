@@ -390,7 +390,7 @@ pub async fn observe_head(core: &Core, thread_id: &str) {
             hook();
         }
     });
-    let short = &oid[..oid.len().min(10)];
+    let short = &oid[..oid.floor_char_boundary(10)];
     let name = branch.as_deref().unwrap_or("detached HEAD");
     match core.state.store.lock().journal(
         thread_id,
@@ -448,7 +448,7 @@ pub async fn commit(core: &Core, thread_id: &str, input: &Value) -> Result<Value
     core.state.store.lock().journal(
         thread_id,
         "commit",
-        &format!("Commit {}: {subject}", &oid[..oid.len().min(10)]),
+        &format!("Commit {}: {subject}", &oid[..oid.floor_char_boundary(10)]),
         json!({"oid":oid,"subject":subject}),
     )?;
     Ok(json!({"oid":oid,"subject":subject}))

@@ -622,7 +622,7 @@ impl Server {
                             // A file-descriptor limit or a reset before
                             // accept: the next accept may succeed.
                             debug!(%error, "accepting a phone's connection");
-                            tokio::task::yield_now().await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         }
                     };

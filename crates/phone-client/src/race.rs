@@ -170,28 +170,35 @@ impl Drop for Race {
     }
 }
 
+pub(crate) fn pick_race_error(ping_err: PhoneError, dial_err: PhoneError) -> PhoneError {
+    if !matches!(dial_err, PhoneError::Unreachable { .. }) {
+        return dial_err;
+    }
+    if matches!(ping_err, PhoneError::Closed { .. }) {
+        return ping_err;
+    }
+    dial_err
+}
+
 /// The race: a ping on the old session against a key-only dial on the same
 /// endpoint. Bounded only by QUIC's idle timeout and `cancel`.
 async fn run(old: Arc<Session>, fresh: &Dial, cancel: &Cancel) -> Result<Raced, PhoneError> {
     let ping = old.ping();
     let dialled = fresh.next();
     tokio::pin!(ping, dialled);
-    let (mut ping_done, mut dial_done) = (false, false);
-    let mut last_error;
+    let (mut ping_err, mut dial_err): (Option<PhoneError>, Option<PhoneError>) = (None, None);
     loop {
         tokio::select! {
             () = cancel.cancelled() => return Err(PhoneError::Cancelled),
-            pinged = &mut ping, if !ping_done => {
-                ping_done = true;
+            pinged = &mut ping, if ping_err.is_none() => {
                 match pinged {
                     // The old session is alive: the fresh dial is ended,
                     // and a session it produced late is closed with it.
                     Ok(()) => return Ok(Raced::Kept),
-                    Err(error) => last_error = error,
+                    Err(error) => ping_err = Some(error),
                 }
             }
-            event = &mut dialled, if !dial_done => {
-                dial_done = true;
+            event = &mut dialled, if dial_err.is_none() => {
                 match event {
                     Ok(DialEvent::Welcomed { session, welcome }) => {
                         return Ok(Raced::Replaced {
@@ -201,15 +208,16 @@ async fn run(old: Arc<Session>, fresh: &Dial, cancel: &Cancel) -> Result<Raced, 
                         });
                     }
                     Ok(DialEvent::AwaitingApproval { .. }) => {
-                        last_error =
-                            PhoneError::protocol("a key-only dial was asked to wait for Allow");
+                        dial_err = Some(PhoneError::protocol(
+                            "a key-only dial was asked to wait for Allow",
+                        ));
                     }
-                    Err(error) => last_error = error,
+                    Err(error) => dial_err = Some(error),
                 }
             }
         }
-        if ping_done && dial_done {
-            return Err(last_error);
+        if let (Some(ping_err), Some(dial_err)) = (ping_err.as_ref(), dial_err.as_ref()) {
+            return Err(pick_race_error(ping_err.clone(), dial_err.clone()));
         }
     }
 }

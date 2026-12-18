@@ -506,7 +506,10 @@ fn names_a_river_pilot_program(comm: &str) -> bool {
     RIVER_PILOT_PROGRAMS
         .iter()
         .chain(extra.iter())
-        .any(|program| comm.eq_ignore_ascii_case(&program[..program.len().min(COMM_LEN)]))
+        .any(|program| {
+            let truncated = &program.as_bytes()[..program.len().min(COMM_LEN)];
+            comm.as_bytes().eq_ignore_ascii_case(truncated)
+        })
 }
 
 /// Whether the tests that run tool scopes in a real user manager may run,
@@ -2427,5 +2430,12 @@ echo "shared:$shared""#;
         );
         assert_eq!(owner_unit("0::/system.slice/docker-1.scope\n"), None);
         assert_eq!(owner_unit("0::/\n"), None);
+    }
+
+    #[test]
+    fn names_a_river_pilot_program_handles_multibyte_utf8_at_comm_len_without_panicking() {
+        register_flavor_programs(&["river-pilot-ab日"], &[]);
+        assert!(!names_a_river_pilot_program("unrelated"));
+        assert!(names_a_river_pilot_program("river-pilot-dev"));
     }
 }

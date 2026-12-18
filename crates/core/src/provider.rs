@@ -160,7 +160,7 @@ impl Provider {
 
     /// The dialect for `model`, which the listing names with `owned_by`,
     /// with an unset reasoning scope filled in: the provider's id, or the id
-    /// and the owner for an owner's own dialect. The preset that made the
+    /// and the owner for an owner's own dialect (`owner_dialect`). The preset that made the
     /// provider adds what it keeps out of saved dialects
     /// (`Preset::chat_cache_key`, `Preset::progress_keepalive_owners`,
     /// `Preset::preserve_tool_choice_on_compaction_owners`,
@@ -168,11 +168,9 @@ impl Provider {
     /// it names its own efforts (`Preset::model_efforts`) where the provider
     /// takes any.
     pub fn dialect_for(&self, model: &str, owned_by: Option<&str>) -> Dialect {
-        let (mut dialect, scope) = match owned_by.and_then(|owner| {
-            self.owner_dialects
-                .get(owner)
-                .map(|dialect| (dialect, owner))
-        }) {
+        let (mut dialect, scope) = match owned_by
+            .and_then(|owner| self.owner_dialect(owner).map(|dialect| (dialect, owner)))
+        {
             Some((dialect, owner)) => (dialect.clone(), format!("{}:{owner}", self.id)),
             None => (self.dialect.clone(), self.id.clone()),
         };
@@ -202,6 +200,30 @@ impl Provider {
         dialect
     }
 
+    /// `owner`'s own dialect: the one saved with this provider, else the one
+    /// its preset's provider of the same id gives, so a provider saved before
+    /// the preset named that owner gets it too.
+    pub fn owner_dialect(&self, owner: &str) -> Option<&Dialect> {
+        self.owner_dialects
+            .get(owner)
+            .or_else(|| self.preset_provider()?.owner_dialects.get(owner))
+    }
+
+    /// Whether any owner has a dialect of its own here (`owner_dialect`).
+    fn has_owner_dialects(&self) -> bool {
+        !self.owner_dialects.is_empty()
+            || self
+                .preset_provider()
+                .is_some_and(|provider| !provider.owner_dialects.is_empty())
+    }
+
+    fn preset_provider(&self) -> Option<&'static Provider> {
+        preset(&self.preset)?
+            .providers
+            .iter()
+            .find(|provider| provider.id == self.id)
+    }
+
     fn owner_matches(&self, owners: &[String], owned_by: Option<&str>) -> bool {
         if owners.is_empty() {
             return false;
@@ -217,10 +239,11 @@ impl Provider {
     }
 
     /// Whether resolving preset-level owner-scoped flags (`progress_keepalives`,
-    /// `preserve_tool_choice_on_compaction`, `inline_developer_as_user`) needs
-    /// the listing's `owned_by` for a model on this provider. Providers restricted
-    /// solely to listed or non-listed owners (`models.owned_by`) or non-Responses/Chat
-    /// wire APIs already settle those flags without a listing lookup.
+    /// `preserve_tool_choice_on_compaction`, `inline_developer_as_user`) or an
+    /// owner dialect inherited from the preset (`owner_dialect`) needs the
+    /// listing's `owned_by` for a model on this provider. Otherwise providers
+    /// restricted solely to listed or non-listed owners (`models.owned_by`) or
+    /// non-Responses/Chat wire APIs settle those flags without a listing lookup.
     pub fn needs_preset_owner_lookup(&self) -> bool {
         if !matches!(self.api, Api::Responses | Api::Chat) {
             return false;
@@ -228,6 +251,9 @@ impl Provider {
         let Some(preset) = preset(&self.preset) else {
             return false;
         };
+        if self.has_owner_dialects() {
+            return true;
+        }
         let lists = [
             preset.progress_keepalive_owners.as_slice(),
             preset.preserve_tool_choice_on_compaction_owners.as_slice(),

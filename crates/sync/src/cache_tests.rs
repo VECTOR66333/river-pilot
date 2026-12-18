@@ -849,3 +849,95 @@ fn a_cache_is_partial_while_a_syncs_pages_are_under_way() -> Result<()> {
     assert!(!cache.meta()?.partial);
     Ok(())
 }
+
+#[test]
+fn negative_budget_and_non_positive_window_are_rejected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cache.sqlite");
+    assert!(Cache::open(&path, "host", -1, 3).is_err());
+    assert!(Cache::open(&path, "host", i64::MIN, 3).is_err());
+    assert!(Cache::open(&path, "host", 1024, 0).is_err());
+    assert!(Cache::open(&path, "host", 1024, -5).is_err());
+    let mut cache = Cache::open(&path, "host", 1024, 1)?;
+    assert!(cache.set_budget(-1).is_err());
+    assert!(cache.set_budget(i64::MIN).is_err());
+    assert_eq!(cache.budget(), 1024);
+    Ok(())
+}
+
+#[test]
+fn a_file_with_quoted_table_names_and_views_is_cleanly_recreated() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cache.sqlite");
+    let old = rusqlite::Connection::open(&path)?;
+    old.execute_batch(
+        "PRAGMA auto_vacuum = INCREMENTAL;
+         CREATE TABLE meta(key TEXT PRIMARY KEY, value);
+         INSERT INTO meta VALUES('partition', 'other-host v0');
+         CREATE TABLE \"odd\"\"table\"(x INTEGER);
+         CREATE VIEW \"odd\"\"view\" AS SELECT 1;",
+    )?;
+    drop(old);
+    let cache = Cache::open(&path, "host", 1 << 20, 3)?;
+    assert_eq!(cache.held()?, 0);
+    let conn = rusqlite::Connection::open(&path)?;
+    let stray: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name LIKE 'odd%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stray, 0);
+    Ok(())
+}
+
+#[test]
+fn invalid_and_zero_progress_body_chunks_are_rejected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut cache = filled(&dir)?;
+    let output = body("a", 40, "i", "output");
+    let write = cache.write()?;
+    write.want_body(&output, Level::Body)?;
+    write.commit()?;
+
+    let zero_progress = Chunk {
+        text: String::new(),
+        ..piece(DIGITS, 0, 5)
+    };
+    assert!(cache.write()?.body(&output, &zero_progress).is_err());
+
+    let negative = Chunk {
+        bytes: -5,
+        ..piece(DIGITS, 0, 5)
+    };
+    assert!(cache.write()?.body(&output, &negative).is_err());
+
+    let past_end = Chunk {
+        bytes: 3,
+        ..piece(DIGITS, 0, 5)
+    };
+    assert!(cache.write()?.body(&output, &past_end).is_err());
+
+    let empty = piece("", 0, 0);
+    let write = cache.write()?;
+    write.body(&output, &empty)?;
+    write.commit()?;
+    assert_eq!(bodies(&cache)?[0].1, "");
+    assert!(cache.pending_body()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn trimming_i64_max_turn_seq_does_not_overflow() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut cache = Cache::open(&dir.path().join("cache.sqlite"), "host", 1 << 20, 1)?;
+    let write = cache.write()?;
+    write.view("a", 1, 10)?;
+    write.cover("a", 0)?;
+    write.put(&turn(1, "a", i64::MAX - 1, 500)?)?;
+    write.put(&turn(2, "a", i64::MAX, 500)?)?;
+    write.commit()?;
+    cache.set_budget(cache.held()? - 1)?;
+    assert_eq!(cache.rows("turns")?.len(), 1);
+    assert_eq!(cache.wanted()?[0].held_from, Some(i64::MAX));
+    Ok(())
+}

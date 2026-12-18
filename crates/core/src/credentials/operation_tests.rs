@@ -130,8 +130,8 @@ async fn a_change_inside_an_operation_is_read_by_its_next_command() -> Result<()
     let words = before.stderr("git", &cwd, SAID, &HERMETIC).await;
     assert!(words.starts_with(WITHHELD), "{words}");
     assert!(!words.contains("OperationCanary9"), "{words}");
-    // One reading for the first command and the change, one after it.
-    assert_eq!(operation.readings(), 2);
+    // The mutation reads independently, and the next command refreshes the cached reading.
+    assert_eq!(operation.readings(), 3);
     Ok(())
 }
 
@@ -147,10 +147,10 @@ async fn a_command_running_alongside_a_change_reads_for_itself() -> Result<()> {
     let changing = operation
         .before("git", &["config", "core.x", "1"], &cwd, &HERMETIC)
         .await;
-    assert_eq!(operation.readings(), 1);
+    assert_eq!(operation.readings(), 2);
     drop(operation.before("git", &["status"], &cwd, &HERMETIC).await);
     drop(operation.before("git", &["log"], &cwd, &HERMETIC).await);
-    assert_eq!(operation.readings(), 3);
+    assert_eq!(operation.readings(), 4);
     drop(changing);
     drop(operation.before("git", &["status"], &cwd, &HERMETIC).await);
     drop(
@@ -158,7 +158,7 @@ async fn a_command_running_alongside_a_change_reads_for_itself() -> Result<()> {
             .before("gh", &["pr", "view"], &cwd, &HERMETIC)
             .await,
     );
-    assert_eq!(operation.readings(), 4);
+    assert_eq!(operation.readings(), 5);
     Ok(())
 }
 

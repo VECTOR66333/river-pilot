@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { act } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
+import { asciiJson } from '../src/attachments';
 import { findWarpCaptain } from '../src/BriefBar';
+import { briefFileName } from '../src/briefDownload';
 import { resetBriefStateForTest } from '../src/briefState';
 import { parseMarkdownTree } from '../src/markdownTree';
 import { createNavigation, NavigationContext } from '../src/navigation';
@@ -1455,4 +1458,74 @@ it('soft-wraps long code lines, the summary, and table cells in an opened brief,
   } finally {
     style.remove();
   }
+});
+
+it('downloads a brief from the toolbar and from the menu of its tab while another tab is showing', async () => {
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plans') return Promise.resolve({ plans: [brief1].map(briefSummaryOf) });
+    if (operation === 'plan' && id === brief1.id) return Promise.resolve({ ...brief1 });
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValue('/saved');
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [
+        {
+          id: `plan:${brief1.id}`,
+          kind: 'plan',
+          artifactId: brief1.id,
+          threadId: brief1.threadId,
+          artifactKind: 'brief',
+        },
+        { id: 'work', kind: 'work' },
+      ],
+      active: `plan:${brief1.id}`,
+      document: '',
+    }),
+  );
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+  const name = asciiJson(briefFileName(brief1.title, brief1.at, 'md'));
+  const savedNames = () =>
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === 'save_file')
+      .map((call) => (call[2] as { headers: Record<string, string> }).headers['x-file-name']);
+
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Download"]')!.click(),
+  );
+  await vi.waitFor(() => expect(savedNames()).toEqual([name]));
+
+  const tabs = [...container.querySelectorAll<HTMLElement>('.editor-tab')];
+  await act(async () => tabs[1].querySelector<HTMLButtonElement>('[role="tab"]')!.click());
+  await act(async () => {
+    tabs[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  const download = [
+    ...document.querySelectorAll<HTMLButtonElement>('.editor-tab-menu [role="menuitem"]'),
+  ].find((button) => button.textContent?.trim() === 'Download brief')!;
+  await act(async () => download.click());
+  await vi.waitFor(() => expect(savedNames()).toEqual([name, name]));
 });

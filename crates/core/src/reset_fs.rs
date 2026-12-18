@@ -157,6 +157,9 @@ pub(crate) fn read_dir_owned(root: &Owned, dir: &Path) -> Result<Vec<std::fs::Di
 /// already must be a directory itself, not a link.
 pub(crate) fn create_dir_owned(root: &Owned, dir: &Path) -> Result<()> {
     if real_dir(dir)?.is_some() {
+        if fs_err::canonicalize(dir).ok().as_deref() == Some(root.path()) {
+            return Ok(());
+        }
         return within(root, dir);
     }
     let parent = dir.parent().context("a directory with no parent")?;

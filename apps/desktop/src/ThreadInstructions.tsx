@@ -5,6 +5,7 @@ import { draftChanged, saveNow, savesRunning, useDocumentSaves } from './documen
 import { Markdown } from './Markdown';
 import { copyRichSelection } from './richCopy';
 import { useSession } from './session';
+import { readJsonObject } from './storageJson';
 import type { Thread } from './types';
 import { workspacePath } from './workspace';
 
@@ -34,8 +35,11 @@ function pending(draft: Draft | null) {
 }
 
 function storedDraft(key: string): Draft | null {
-  const stored = localStorage.getItem(key);
-  return stored ? (JSON.parse(stored) as Draft) : null;
+  const stored = readJsonObject(localStorage, key);
+  if (!stored || typeof stored.text !== 'string' || typeof stored.previous !== 'string') {
+    return null;
+  }
+  return stored as unknown as Draft;
 }
 
 function storeDraft(key: string, draft: Draft | null) {

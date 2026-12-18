@@ -5,25 +5,30 @@ import type { Item } from './types';
 /**
  * How far one of the user's messages has got. `sending`: the host has not
  * accepted it yet; `received`: the host's daemon accepted it and stored it;
- * `read`: the agent has worked or replied since, so the message was in what
- * it read.
+ * `read`: the endpoint answered a model request carrying it.
  */
 export type Receipt = 'sending' | 'received' | 'read';
 
 /**
- * The messages the agent has read: every one of the user's with reasoning, a
- * tool call or a reply after it in the transcript.
+ * The messages the agent has read. One with `readAt` is; one with
+ * `awaitsRead` waits for it. One with neither, as an older daemon takes,
+ * is read once reasoning, a tool call or a reply follows it. A request
+ * carries every message before the one it was sent for, so every message
+ * before a read one is read too.
  */
 export function readMessages(items: readonly Item[]): ReadonlySet<string> {
-  const last = items.findLastIndex(
+  const lastOutput = items.findLastIndex(
     (item) => item.kind === 'assistant' || item.kind === 'reasoning' || item.kind === 'tool',
   );
-  return new Set(
-    items
-      .slice(0, Math.max(last, 0))
-      .filter((item) => item.kind === 'user')
-      .map((item) => item.id),
-  );
+  const read = new Set<string>();
+  let laterRead = false;
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item.kind !== 'user') continue;
+    laterRead ||= Boolean(item.readAt) || (!item.awaitsRead && index < lastOutput);
+    if (laterRead) read.add(item.id);
+  }
+  return read;
 }
 
 /** How long a message may wait for the host before the mark shows it is still sending. */

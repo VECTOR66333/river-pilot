@@ -298,17 +298,20 @@ impl Store {
     }
 
     pub(crate) fn save_warp(&self, warp: &Warp) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO warps VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-            params![warp.id, serde_json::to_string(warp)?],
-        )?;
-        if let Some(host) = &warp.shared_host {
-            self.conn.execute(
-                "INSERT INTO shared_warps(warp_id, host_id) VALUES(?1,?2) ON CONFLICT(warp_id) DO UPDATE SET host_id=excluded.host_id",
-                params![warp.id, host],
+        let body = serde_json::to_string(warp)?;
+        crate::store::atomically_conn(&self.conn, "save_warp", |conn| {
+            conn.execute(
+                "INSERT INTO warps VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                params![warp.id, &body],
             )?;
-        }
-        Ok(())
+            if let Some(host) = &warp.shared_host {
+                conn.execute(
+                    "INSERT INTO shared_warps(warp_id, host_id) VALUES(?1,?2) ON CONFLICT(warp_id) DO UPDATE SET host_id=excluded.host_id",
+                    params![warp.id, host],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn new_warp(&self, name: &str) -> Result<Warp> {
@@ -450,33 +453,38 @@ impl Store {
     /// user removed it and added it back as a personal host. The warps it
     /// dissolved while shared are dissolved here like any other.
     pub(crate) fn clear_shared_warps_for_peer(&self, peer: &str) -> Result<()> {
-        let ids: Vec<String> = self
-            .conn
-            .prepare("SELECT warp_id FROM shared_warps WHERE host_id=?1")?
-            .query_map([peer], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for id in &ids {
-            if let Ok(mut warp) = self.warp(id)
-                && warp.shared_host.as_deref() == Some(peer)
-            {
-                warp.shared_host = None;
-                self.conn.execute(
-                    "UPDATE warps SET body=?2 WHERE id=?1",
-                    params![warp.id, serde_json::to_string(&warp)?],
-                )?;
+        crate::store::atomically_conn(&self.conn, "clear_shared_warps", |conn| {
+            let ids: Vec<String> = conn
+                .prepare("SELECT warp_id FROM shared_warps WHERE host_id=?1")?
+                .query_map([peer], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in &ids {
+                if let Some(body) = conn
+                    .query_row("SELECT body FROM warps WHERE id=?1", [id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?
+                    && let Ok(mut warp) = serde_json::from_str::<Warp>(&body)
+                    && warp.shared_host.as_deref() == Some(peer)
+                {
+                    warp.shared_host = None;
+                    conn.execute(
+                        "UPDATE warps SET body=?2 WHERE id=?1",
+                        params![warp.id, serde_json::to_string(&warp)?],
+                    )?;
+                }
             }
-        }
-        self.conn.execute(
-            "INSERT OR IGNORE INTO dissolved_warps(id) SELECT warp_id FROM shared_dissolved_warps WHERE host_id=?1",
-            [peer],
-        )?;
-        self.conn.execute(
-            "DELETE FROM shared_dissolved_warps WHERE host_id=?1",
-            [peer],
-        )?;
-        self.conn
-            .execute("DELETE FROM shared_warps WHERE host_id=?1", [peer])?;
-        Ok(())
+            conn.execute(
+                "INSERT OR IGNORE INTO dissolved_warps(id) SELECT warp_id FROM shared_dissolved_warps WHERE host_id=?1",
+                [peer],
+            )?;
+            conn.execute(
+                "DELETE FROM shared_dissolved_warps WHERE host_id=?1",
+                [peer],
+            )?;
+            conn.execute("DELETE FROM shared_warps WHERE host_id=?1", [peer])?;
+            Ok(())
+        })
     }
 
     /// Gives `peer`, a personal host that is now a shared daemon, the warps
@@ -1232,22 +1240,8 @@ fn foreign_target(
         }
         | WarpOp::Finish { thread }
         | WarpOp::Acknowledge { thread, .. }
-        | WarpOp::Act { thread, .. } => match crate::peers::owner(core, thread) {
-            crate::peers::Owner::Peer(host) => {
-                let required = {
-                    let store = core.state.store.lock();
-                    union_local_flags(&store, &[caller, thread.as_str()])?
-                };
-                if !required.is_empty() {
-                    let peer = linked_host(core, &host)?;
-                    crate::handoff::require_peer_supports_flags(&peer, &required)?;
-                    input["requiredFlags"] = json!(required);
-                }
-                Some((host, input))
-            }
-            _ => None,
-        },
-        WarpOp::Assign {
+        | WarpOp::Act { thread, .. }
+        | WarpOp::Assign {
             thread: Some(thread),
             ..
         } => match crate::peers::owner(core, thread) {

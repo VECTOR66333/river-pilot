@@ -62,6 +62,16 @@ export function keepToast(id: number): boolean {
   return true;
 }
 
+/** Hides the toast `id` at once, while no other toast has been shown since; `keepToast` cannot bring it back. */
+export function hideToast(id: number) {
+  if (id === 0 || id !== shown) return;
+  last = undefined;
+  if (!message) return;
+  clearTimeout(timer);
+  message = undefined;
+  listeners.forEach((notify) => notify());
+}
+
 function display(toast: { text: string; anchor: HTMLElement }) {
   clearTimeout(timer);
   message = toast;

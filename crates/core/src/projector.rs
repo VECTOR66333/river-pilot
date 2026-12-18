@@ -146,8 +146,8 @@ impl Folds {
 
     /// `thread`'s fold ran from `began` to `ended`: it rests from there.
     pub(crate) fn folded(&mut self, thread: String, began: Instant, ended: Instant) {
-        self.0
-            .insert(thread, (ended + (ended - began) * REST, false));
+        let rest = ended.saturating_duration_since(began).saturating_mul(REST);
+        self.0.insert(thread, (ended + rest, false));
     }
 
     /// When the next waiting thread may be folded.
@@ -360,10 +360,7 @@ pub(crate) fn row(thread: &Value, host: &str) -> Option<Value> {
     if let Some(Value::String(title)) = row.get_mut("title")
         && title.len() > TITLE
     {
-        let mut end = TITLE;
-        while !title.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = title.floor_char_boundary(TITLE);
         title.truncate(end);
     }
     Some(Value::Object(row))

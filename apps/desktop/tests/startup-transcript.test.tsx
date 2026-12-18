@@ -405,21 +405,37 @@ it('hides empty sidebar sections only on the folder step and restores them when 
   localStorage.removeItem('river-pilot-selected');
   const pending = startup();
   await act(async () => root.render(<App />));
-  await act(async () => pending.complete({ threadId: null, dismissed: false }, '/tmp/project', []));
+  // With the Needs you tab shown, its switch hides and returns with the list.
+  await act(async () =>
+    pending.complete(
+      { threadId: null, dismissed: false },
+      '/tmp/project',
+      [],
+      [],
+      CLOSABLE_TABLES,
+      {
+        sidebarTabs: { needsYou: true },
+      },
+    ),
+  );
   const back = () =>
     container.querySelector<HTMLButtonElement>('.title-bar [aria-label="Back"]')!.click();
   const visibility = (selector: string) =>
     getComputedStyle(container.querySelector(selector)!).visibility;
-  expect(visibility('.sidebar-focus')).toBe('visible');
+  const shown = (state: string) => {
+    expect(visibility('nav[aria-label="Threads"]')).toBe(state);
+    expect(visibility('.sidebar-focus')).toBe(state);
+  };
+  shown('visible');
   await act(back);
-  expect(visibility('.sidebar-focus')).toBe('visible');
+  shown('visible');
   await act(back);
   expect(container.querySelector('[aria-label="Workspace setup"]')).not.toBeNull();
   expect(visibility('.sidebar-top')).toBe('visible');
-  expect(visibility('.sidebar-focus')).toBe('hidden');
+  shown('hidden');
   const arrived = thread('real-thread');
   await act(async () => emit({ kind: 'thread', threadId: arrived.id, thread: arrived }));
-  expect(visibility('.sidebar-focus')).toBe('visible');
+  shown('visible');
   expect(visibility('[data-thread="real-thread"]')).toBe('visible');
 });
 
@@ -2022,10 +2038,11 @@ it('shows all idle threads without any fold button when sidebar.foldIdle is off,
   );
   expect(container.querySelector('[data-thread="idle-0"]')).not.toBeNull();
 
-  // Turning sidebar.foldIdle off hides even the "Hide idle" button while keeping every idle thread shown.
+  // Turning sidebar.foldIdle off hides even the "Hide idle" button while keeping every idle thread
+  // shown. The Needs you tab is turned on too, for the check below.
   await act(async () =>
     native.listeners.get('river-pilot-config')!({
-      payload: { ...defaultConfig, sidebar: { foldIdle: false } },
+      payload: { ...defaultConfig, sidebar: { foldIdle: false }, sidebarTabs: { needsYou: true } },
     }),
   );
   expect(container.querySelectorAll('.thread-fold')).toHaveLength(0);
@@ -2072,6 +2089,112 @@ it('shows all idle threads without any fold button when sidebar.foldIdle is off,
   );
   expect(container.querySelector('[data-warp="infra"] .thread-fold')?.textContent).toBe('6 idle');
   expect(container.querySelector('[data-thread="idle-0"]')).toBeNull();
+});
+
+it('shows the Needs you tab only where Settings turns it on, and falls back to All when turned off', async () => {
+  const threads = [
+    { ...thread('selected'), title: 'Selected' },
+    { ...thread('quiet'), title: 'Quiet' },
+    { ...thread('running'), title: 'Running', status: 'running' as const },
+    { ...thread('waiting'), title: 'Waiting', status: 'waiting' as const },
+    { ...thread('failed'), title: 'Failed', status: 'failed' as const },
+  ];
+  const everything = threads.map((each) => each.id).sort();
+  const listed = () =>
+    [...container.querySelectorAll<HTMLElement>('nav .thread-row[data-thread]')].map(
+      (row) => row.dataset.thread,
+    );
+  const switcher = () => container.querySelector('[role="radiogroup"][aria-label="Threads shown"]');
+  const tab = (name: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>('.sidebar-focus [role="radio"]')].find(
+      (each) => each.textContent?.startsWith(name),
+    )!;
+  const configure = (sidebarTabs: Config['sidebarTabs']) =>
+    act(async () =>
+      native.listeners.get('river-pilot-config')!({ payload: { ...defaultConfig, sidebarTabs } }),
+    );
+  // A choice of Needs you that an earlier build saved.
+  localStorage.setItem('river-pilot-sidebar-focus', 'needs');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete(undefined, undefined, threads));
+
+  // Off by default: no switch, and every thread listed.
+  expect(switcher()).toBeNull();
+  expect(listed().sort()).toEqual(everything);
+
+  // On: the switch is back on the choice it kept. Needs you lists what waits on the user, the most
+  // pressing first, keeps the open thread in view, and counts the families that wait.
+  await configure({ needsYou: true });
+  expect(switcher()).not.toBeNull();
+  expect(tab('Needs you').getAttribute('aria-checked')).toBe('true');
+  expect(tab('Needs you').querySelector('.focus-count')?.textContent).toBe('2');
+  expect(listed()).toEqual(['waiting', 'failed', 'selected']);
+  await act(async () => tab('All').click());
+  expect(tab('All').getAttribute('aria-checked')).toBe('true');
+  expect(listed().sort()).toEqual(everything);
+  await act(async () => tab('Needs you').click());
+  expect(listed()).toEqual(['waiting', 'failed', 'selected']);
+  expect(localStorage.getItem('river-pilot-sidebar-focus')).toBe('needs');
+
+  // Turned off while Needs you is chosen: the switch goes, the list falls back to All, and the
+  // switch comes back on All.
+  await configure({ needsYou: false });
+  expect(switcher()).toBeNull();
+  expect(listed().sort()).toEqual(everything);
+  expect(localStorage.getItem('river-pilot-sidebar-focus')).toBe('all');
+  await configure({ needsYou: true });
+  expect(tab('All').getAttribute('aria-checked')).toBe('true');
+  expect(listed().sort()).toEqual(everything);
+
+  // A host from before the setting shows no switch.
+  await configure(undefined);
+  expect(switcher()).toBeNull();
+  expect(listed().sort()).toEqual(everything);
+});
+
+it('keeps an open split in the list under Needs you, and no group of only its hidden half', async () => {
+  const threads = [
+    { ...thread('lead'), title: 'Lead' },
+    { ...thread('asking'), title: 'Asking', status: 'waiting' as const, warp: 'side' },
+    // A finished delegation draws no row under its parent.
+    {
+      ...thread('done'),
+      title: 'Done',
+      parent: 'asking',
+      delegation: 'finished' as const,
+      warp: 'side',
+    },
+    { ...thread('idle'), title: 'Idle', warp: 'side' },
+  ];
+  localStorage.setItem('river-pilot-selected', 'asking');
+  localStorage.setItem(
+    'river-pilot-split',
+    JSON.stringify({ left: 'lead', right: 'asking', ratio: 0.5, focus: 'right' }),
+  );
+  localStorage.setItem('river-pilot-sidebar-focus', 'needs');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(
+      undefined,
+      undefined,
+      threads,
+      [{ id: 'side', name: 'Side', color: 2 }],
+      CLOSABLE_TABLES,
+      { sidebarTabs: { needsYou: true } },
+    ),
+  );
+  expect(container.querySelector('.sidebar-focus [aria-checked="true"]')?.textContent).toMatch(
+    /^Needs you/,
+  );
+  // The split's row stands where its quiet left thread's row is, with both pills.
+  const pair = container.querySelector('nav .split-pair')!;
+  expect(pair.querySelector('[data-pill-thread="lead"]')).not.toBeNull();
+  expect(pair.querySelector('[data-pill-thread="asking"]')).not.toBeNull();
+  // The waiting right thread's own row has no height, and nothing else in its warp waits, so the
+  // warp is left out rather than drawn empty.
+  expect(container.querySelector('nav [data-warp="side"]')).toBeNull();
 });
 
 it('docks a decision a peer sync lists in the open thread before Needs you lists it, without leaving the thread', async () => {
@@ -2423,7 +2546,14 @@ it('lists a Chief of Staff as a standard row, which the first icon opens', async
   const pending = startup();
   await act(async () => root.render(<App />));
   await act(async () =>
-    pending.complete(undefined, undefined, undefined, [{ id: 'staff', name: 'Staff', color: 5 }]),
+    pending.complete(
+      undefined,
+      undefined,
+      undefined,
+      [{ id: 'staff', name: 'Staff', color: 5 }],
+      CLOSABLE_TABLES,
+      { sidebarTabs: { needsYou: true } },
+    ),
   );
   // One row, in its warp, with the threads it runs; the icon is no row.
   const warp = container.querySelector('nav .warp[data-warp="staff"]')!;
@@ -2838,6 +2968,7 @@ it('defaults missing providers from an older daemon without fabricating optional
   delete olderConfig.chat;
   delete olderConfig.chatTables;
   delete olderConfig.titleBar;
+  delete olderConfig.sidebarTabs;
   delete olderConfig.signIns;
 
   const pending = startup();
@@ -2879,6 +3010,7 @@ it('defaults missing providers from an older daemon without fabricating optional
   expect('chat' in ingested).toBe(false);
   expect('chatTables' in ingested).toBe(false);
   expect('titleBar' in ingested).toBe(false);
+  expect('sidebarTabs' in ingested).toBe(false);
   expect('signIns' in ingested).toBe(false);
   expect(backendFor(ingested, 'openai/gpt-5').host).toBe(
     new URL(defaultConfig.providers[0].baseUrl).host,

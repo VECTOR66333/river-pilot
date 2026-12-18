@@ -325,6 +325,51 @@ pub async fn create_top_up_checkout(
     create_top_up_checkout_in(core, crate::provider::presets(), account, amount_cents).await
 }
 
+struct WalletCall<'a> {
+    account: &'a str,
+    method: Method,
+    body: Option<&'a serde_json::Value>,
+    switched_msg: &'a str,
+    failed_action: &'a str,
+}
+
+async fn call_wallet_action<T>(
+    core: &Core,
+    presets: &[Preset],
+    call: WalletCall<'_>,
+    build_url: impl FnOnce(&Wallet, &str) -> Result<String>,
+    parse: impl FnOnce(&str, &str) -> Result<T>,
+) -> Result<T> {
+    let providers = core.state.config.lock().providers.clone();
+    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
+    let source = sources
+        .iter()
+        .find(|source| source.account == call.account)
+        .with_context(|| {
+            format!(
+                "{} is not signed in, or does not expose a wallet",
+                call.account
+            )
+        })?;
+    let url = build_url(source.config, source.name)?;
+    let (status, text) = source.request(call.method, &url, call.body).await?;
+    ensure!(
+        session_still_current(core, source.account, source.sign_in),
+        "{} {}",
+        source.name,
+        call.switched_msg
+    );
+    if !status.is_success() {
+        bail!(
+            "{} {}: HTTP {status}: {}",
+            source.name,
+            call.failed_action,
+            river_pilot_harness::auth::refusal_text(&text)
+        );
+    }
+    parse(source.name, &text)
+}
+
 pub(crate) async fn create_top_up_checkout_in(
     core: &Core,
     presets: &[Preset],
@@ -332,34 +377,27 @@ pub(crate) async fn create_top_up_checkout_in(
     amount_cents: u64,
 ) -> Result<CheckoutTopupView> {
     validate_amount_cents(amount_cents)?;
-    let providers = core.state.config.lock().providers.clone();
-    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
-    let source = sources
-        .iter()
-        .find(|source| source.account == account)
-        .with_context(|| format!("{account} is not signed in, or does not expose a wallet"))?;
-    ensure!(
-        !source.config.checkout_url.is_empty(),
-        "{} does not support checkout top-ups",
-        source.name
-    );
     let body = json!({ "amount_cents": amount_cents });
-    let (status, text) = source
-        .request(Method::POST, &source.config.checkout_url, Some(&body))
-        .await?;
-    ensure!(
-        session_still_current(core, source.account, source.sign_in),
-        "{} was signed out or switched while starting checkout; try again",
-        source.name
-    );
-    if !status.is_success() {
-        bail!(
-            "{} could not start checkout: HTTP {status}: {}",
-            source.name,
-            river_pilot_harness::auth::refusal_text(&text)
-        );
-    }
-    parse_checkout_answer(source.name, &text)
+    call_wallet_action(
+        core,
+        presets,
+        WalletCall {
+            account,
+            method: Method::POST,
+            body: Some(&body),
+            switched_msg: "was signed out or switched while starting checkout; try again",
+            failed_action: "could not start checkout",
+        },
+        |wallet, name| {
+            ensure!(
+                !wallet.checkout_url.is_empty(),
+                "{name} does not support checkout top-ups"
+            );
+            Ok(wallet.checkout_url.clone())
+        },
+        parse_checkout_answer,
+    )
+    .await
 }
 
 /// Charges `account`'s saved payment card for `amount_cents` with idempotency
@@ -389,37 +427,30 @@ pub(crate) async fn top_up_saved_card_in(
 ) -> Result<SavedCardTopupView> {
     validate_amount_cents(amount_cents)?;
     let request_id = validate_token_id(request_id, "requestId")?;
-    let providers = core.state.config.lock().providers.clone();
-    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
-    let source = sources
-        .iter()
-        .find(|source| source.account == account)
-        .with_context(|| format!("{account} is not signed in, or does not expose a wallet"))?;
-    ensure!(
-        !source.config.saved_card_url.is_empty(),
-        "{} does not support saved-card top-ups",
-        source.name
-    );
     let body = json!({
         "amount_cents": amount_cents,
         "request_id": request_id,
     });
-    let (status, text) = source
-        .request(Method::POST, &source.config.saved_card_url, Some(&body))
-        .await?;
-    ensure!(
-        session_still_current(core, source.account, source.sign_in),
-        "{} was signed out or switched while charging the saved card; check your balance before retrying",
-        source.name
-    );
-    if !status.is_success() {
-        bail!(
-            "{} could not charge the saved card: HTTP {status}: {}",
-            source.name,
-            river_pilot_harness::auth::refusal_text(&text)
-        );
-    }
-    parse_saved_card_answer(source.name, &text)
+    call_wallet_action(
+        core,
+        presets,
+        WalletCall {
+            account,
+            method: Method::POST,
+            body: Some(&body),
+            switched_msg: "was signed out or switched while charging the saved card; check your balance before retrying",
+            failed_action: "could not charge the saved card",
+        },
+        |wallet, name| {
+            ensure!(
+                !wallet.saved_card_url.is_empty(),
+                "{name} does not support saved-card top-ups"
+            );
+            Ok(wallet.saved_card_url.clone())
+        },
+        parse_saved_card_answer,
+    )
+    .await
 }
 
 /// Polls the status of a saved-card top-up payment (`payment_id`).
@@ -438,36 +469,30 @@ pub(crate) async fn poll_saved_card_topup_in(
     payment_id: &str,
 ) -> Result<SavedCardTopupView> {
     let payment_id = validate_token_id(payment_id, "paymentId")?;
-    let providers = core.state.config.lock().providers.clone();
-    let (_, sources) = bound_accounts(core, &providers, presets, |p| p.wallet.as_ref());
-    let source = sources
-        .iter()
-        .find(|source| source.account == account)
-        .with_context(|| format!("{account} is not signed in, or does not expose a wallet"))?;
-    ensure!(
-        !source.config.saved_card_url.is_empty(),
-        "{} does not support saved-card top-ups",
-        source.name
-    );
-    let url = format!(
-        "{}/{}",
-        source.config.saved_card_url.trim_end_matches('/'),
-        payment_id
-    );
-    let (status, text) = source.request(Method::GET, &url, None).await?;
-    ensure!(
-        session_still_current(core, source.account, source.sign_in),
-        "{} was signed out or switched while checking top-up status",
-        source.name
-    );
-    if !status.is_success() {
-        bail!(
-            "{} could not read top-up status: HTTP {status}: {}",
-            source.name,
-            river_pilot_harness::auth::refusal_text(&text)
-        );
-    }
-    parse_saved_card_answer(source.name, &text)
+    call_wallet_action(
+        core,
+        presets,
+        WalletCall {
+            account,
+            method: Method::GET,
+            body: None,
+            switched_msg: "was signed out or switched while checking top-up status",
+            failed_action: "could not read top-up status",
+        },
+        |wallet, name| {
+            ensure!(
+                !wallet.saved_card_url.is_empty(),
+                "{name} does not support saved-card top-ups"
+            );
+            Ok(format!(
+                "{}/{}",
+                wallet.saved_card_url.trim_end_matches('/'),
+                payment_id
+            ))
+        },
+        parse_saved_card_answer,
+    )
+    .await
 }
 
 pub(crate) fn validate_amount_cents(amount_cents: u64) -> Result<()> {

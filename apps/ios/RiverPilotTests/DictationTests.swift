@@ -169,4 +169,92 @@ struct DictationTests {
         await flush()
         #expect(box.draft.text == "another answer")
     }
+
+    @Test func collapseExpandAndSteppingDuringTranscriptionRejectStaleWords() async throws {
+        let q1JSON: JSONValue = [
+            "id": "q1", "threadId": "t", "kind": "question", "text": "First?", "state": "pending",
+            "at": "2026-12-16T10:00:00Z",
+            "request": ["id": "q1", "question": true, "questions": [["id": "q1", "question": "First?", "options": ["A"]]]],
+        ]
+        let q2JSON: JSONValue = [
+            "id": "q2", "threadId": "t", "kind": "question", "text": "Second?", "state": "pending",
+            "at": "2026-12-16T10:01:00Z",
+            "request": ["id": "q2", "question": true, "questions": [["id": "q2", "question": "Second?", "options": ["B"]]]],
+        ]
+        let q1: Item = try q1JSON.decode()
+        let q2: Item = try q2JSON.decode()
+        let pending = [q1, q2]
+        let model = AppModel(
+            keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(),
+            transportKeys: InMemoryTransportKeyStore(), removals: InMemoryPendingRemovalStore())
+        let session = model.store.editComposer(ThreadKey(host: "h", thread: "t"))
+
+        func destination() -> Dictation.Destination {
+            let resolved = DockedRequests.resolve(
+                pending: pending,
+                selectedID: session.selectedDockedRequestID,
+                isCollapsed: session.isDockedCollapsed
+            )
+            let target = resolved?.composerTarget
+            let answerID: String? = target?.singleQuestion == nil ? nil : target?.id
+            let questionID = target?.singleQuestion?.id
+            let binding: Binding<ComposerDraft> = if let answerID {
+                Binding(
+                    get: { session.questionDraft(for: answerID) },
+                    set: { session.setQuestionDraft($0, for: answerID) }
+                )
+            } else {
+                Binding(get: { session.draft }, set: { session.draft = $0 })
+            }
+            let gen = binding.wrappedValue.generation
+            return Dictation.Destination(text: binding.text(for: gen)) {
+                let live = DockedRequests.resolve(
+                    pending: pending,
+                    selectedID: session.selectedDockedRequestID,
+                    isCollapsed: session.isDockedCollapsed
+                )?.composerTarget
+                guard let current = live?.singleQuestion else { return answerID == nil }
+                return live?.id == answerID && current.id == questionID
+            }
+        }
+
+        let voice = Dictation(input: input)
+        await voice.checkSupport()
+
+        // 1. Collapsing during transcription rejects words meant for q1.
+        voice.start(destination())
+        let emit1 = try #require(await input.starts.stream.first { @Sendable _ in true })
+        emit1(.recording)
+        await flush()
+        voice.finish()
+        session.isDockedCollapsed = true
+        emit1(.final("meant for q1"))
+        await flush()
+        #expect(session.questionDraft(for: "q1").text.isEmpty && session.draft.text.isEmpty)
+        #expect(voice.problem != nil)
+
+        // 2. Expanding during normal-message transcription rejects words meant for chat.
+        voice.start(destination())
+        let emit2 = try #require(await input.starts.stream.first { @Sendable _ in true })
+        emit2(.recording)
+        await flush()
+        voice.finish()
+        session.isDockedCollapsed = false
+        emit2(.final("meant for chat"))
+        await flush()
+        #expect(session.draft.text.isEmpty && session.questionDraft(for: "q1").text.isEmpty)
+        #expect(voice.problem != nil)
+
+        // 3. Stepping q1 -> q2 during transcription rejects words meant for q1.
+        voice.start(destination())
+        let emit3 = try #require(await input.starts.stream.first { @Sendable _ in true })
+        emit3(.recording)
+        await flush()
+        voice.finish()
+        session.selectedDockedRequestID = "q2"
+        emit3(.final("still for q1"))
+        await flush()
+        #expect(session.questionDraft(for: "q1").text.isEmpty && session.questionDraft(for: "q2").text.isEmpty)
+        #expect(voice.problem != nil)
+    }
 }

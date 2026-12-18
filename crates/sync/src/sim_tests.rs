@@ -875,6 +875,34 @@ fn a_constrained_link_pages_the_focused_threads_turns_alone_and_keeps_held_rows_
 }
 
 #[test]
+fn clearing_a_constrained_cache_refills_the_focused_thread() -> Result<()> {
+    let mut host = FakeHost::new(23, 20, 5);
+    let listed = host.listed();
+    let (earlier, focused) = (listed[2].clone(), listed[5].clone());
+    let dir = tempfile::tempdir()?;
+    let mut client = client(&dir, GB, 3)?;
+    let (mut link, mut seen) = (Link::slow(23, 0.0), Seen::default());
+    client.open(&earlier, 1)?;
+    client.open(&focused, 2)?;
+    client.link_constrained(true);
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    ensure!(rows(&client, &focused)? == 3);
+    client.clear()?;
+    ensure!(rows(&client, &focused)? == 0);
+    host.append(&focused);
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    ensure!(
+        rows(&client, &focused)? == 3,
+        "clearing lost the focused thread"
+    );
+    ensure!(
+        rows(&client, &earlier)? == 0,
+        "clearing must retain the link constraint"
+    );
+    holds_opened(&client, &host, &[focused], 30, 3)
+}
+
+#[test]
 fn a_slow_reply_holds_back_other_threads_for_a_minute_and_a_fast_one_releases_them() -> Result<()> {
     let mut host = FakeHost::new(22, 20, 5);
     let listed = host.listed();
@@ -920,4 +948,292 @@ fn a_slow_reply_holds_back_other_threads_for_a_minute_and_a_fast_one_releases_th
     settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
     converged(&client, &host)?;
     holds_opened(&client, &host, &[earlier, focused], 30, 3)
+}
+
+#[test]
+fn non_progressing_replies_are_rejected_and_never_loop() -> Result<()> {
+    let mut host = FakeHost::new(30, 20, 5);
+    let dir = tempfile::tempdir()?;
+    let mut client = client(&dir, GB, 3)?;
+    let (mut link, mut seen) = (Link::slow(30, 0.0), Seen::default());
+
+    let first = client.next_call()?.context("first directory page")?;
+    client.reply(&first, &link.carry(&mut host, &first)?.reply()?)?;
+    let second = client.next_call()?.context("second directory page")?;
+    let Call::Directory {
+        after: Some((pos, ref id)),
+        ..
+    } = second
+    else {
+        bail!("expected second directory page, got {second:?}");
+    };
+    let stalled_dir = serde_json::json!({
+        "entries": [],
+        "through": host.head,
+        "generation": host.generation,
+        "next": [pos, id],
+    })
+    .to_string();
+    assert!(client.reply(&second, &stalled_dir).is_err());
+
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    let cursor = client.cache.meta()?.cursor.context("cursor")?;
+
+    client.behind();
+    let sync_call = client.next_call()?.context("sync call")?;
+    let stalled_sync = serde_json::json!({
+        "entries": [],
+        "through": cursor,
+        "generation": host.generation,
+        "more": true,
+    })
+    .to_string();
+    assert!(client.reply(&sync_call, &stalled_sync).is_err());
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+
+    let thread = host.listed()[0].clone();
+    client.open(&thread, 1)?;
+    let newest_call = client.next_call()?.context("newest call")?;
+    let stalled_newest = serde_json::json!({
+        "entries": [],
+        "generation": host.generation,
+        "before": null,
+        "rest": [thread],
+    })
+    .to_string();
+    assert!(client.reply(&newest_call, &stalled_newest).is_err());
+
+    client.reply(&newest_call, &link.carry(&mut host, &newest_call)?.reply()?)?;
+    let turns_call = client.next_call()?.context("turns backfill call")?;
+    let Call::Turns {
+        before: Some(asked),
+        ..
+    } = turns_call
+    else {
+        bail!("expected turns backfill call, got {turns_call:?}");
+    };
+    for bad_before in [asked, asked + 5, -1] {
+        let stalled_turns = serde_json::json!({
+            "entries": [],
+            "generation": host.generation,
+            "before": bad_before,
+            "rest": [],
+        })
+        .to_string();
+        assert!(
+            client.reply(&turns_call, &stalled_turns).is_err(),
+            "accepted non-progressing before={bad_before} for asked={asked}"
+        );
+    }
+
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    converged(&client, &host)
+}
+
+#[test]
+fn lag_clamps_negative_and_extreme_announced_heads_and_clear_resets_state() -> Result<()> {
+    let mut host = FakeHost::new(31, 10, 4);
+    let dir = tempfile::tempdir()?;
+    let mut client = client(&dir, GB, 3)?;
+    let (mut link, mut seen) = (Link::slow(31, 0.0), Seen::default());
+
+    client.announced(&host.generation, -10)?;
+    assert!(client.lag()? >= 0);
+
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    client.announced(&host.generation, i64::MAX)?;
+    assert!(client.lag()? > 0);
+    client.announced(&host.generation, i64::MIN)?;
+    assert_eq!(client.lag()?, 0);
+
+    let thread = host.listed()[0].clone();
+    client.open(&thread, 1)?;
+    client.scroll((0, thread.clone()), 2);
+    client.measured(16 * 1024, Duration::from_secs(5), Instant::now());
+    assert!(client.slow_for(Instant::now()).is_some());
+
+    client.clear()?;
+    assert_eq!(client.lag()?, 0);
+    assert!(client.slow_for(Instant::now()).is_none());
+    assert!(matches!(
+        client.next_call()?,
+        Some(Call::Directory { after: None, .. })
+    ));
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    converged(&client, &host)
+}
+
+#[test]
+fn seeded_wire_fuzz_decoders_never_panic() -> Result<()> {
+    let mut rng = Rng::new(0x51a7_7e57_f00d);
+    let calls = [
+        Call::Directory {
+            after: None,
+            limit: 1024,
+        },
+        Call::Sync {
+            generation: "g".into(),
+            after: 0,
+            want: Vec::new(),
+            limit: 1024,
+        },
+        Call::Turns {
+            thread: "t".into(),
+            before: Some(10),
+            rows: 3,
+            limit: 1024,
+        },
+        Call::Body {
+            body: Body {
+                thread: "t".into(),
+                row: 1,
+                item: "i".into(),
+                part: "output".into(),
+            },
+            offset: 0,
+            limit: 1024,
+        },
+    ];
+    let dir = tempfile::tempdir()?;
+    let mut client = client(&dir, 64 * 1024, 3)?;
+    for i in 0..400 {
+        let len = if i == 0 { 0 } else { rng.below(256) };
+        let bytes: Vec<u8> = (0..len).map(|_| (rng.next() & 0xff) as u8).collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let call = &calls[i % calls.len()];
+        let _ = crate::wire::parse::<crate::wire::DirectoryPage>(call, &text);
+        let _ = crate::wire::Sync::parse(call, &text);
+        let _ = crate::wire::parse::<crate::wire::TurnsPage>(call, &text);
+        let _ = crate::wire::parse::<crate::wire::Chunk>(call, &text);
+        if let Ok(entry) = serde_json::from_str::<crate::wire::Entry>(&text) {
+            let _ = entry.parse();
+        }
+        let _ = client.reply(call, &text);
+    }
+    Ok(())
+}
+
+#[test]
+fn adversarial_chaos_drops_duplicates_reorders_partitions_and_budget_swings_converge() -> Result<()>
+{
+    for seed in 0..8u64 {
+        let mut host = FakeHost::new(1000 + seed, 50, 12);
+        let dir = tempfile::tempdir()?;
+        let mut client = client(&dir, 256 * 1024, 3)?;
+        let mut link = Link::slow(2000 + seed, 0.25);
+        let mut seen = Seen::default();
+        let mut rng = Rng::new(3000 + seed);
+        let mut delayed: Vec<(Call, String)> = Vec::new();
+
+        for round in 0..45 {
+            let listed = host.listed();
+            if !listed.is_empty() {
+                let thread = listed[rng.below(listed.len())].clone();
+                client.open(&thread, round)?;
+                if rng.chance(0.2) {
+                    client.read(&newest(&host, &thread), Level::Body)?;
+                }
+                if rng.chance(0.15) {
+                    host.rewrite(&thread);
+                }
+            }
+            if rng.chance(0.1) {
+                for _ in 0..4 {
+                    host.churn(&mut rng);
+                }
+                client.announced(&host.generation, host.head)?;
+            }
+            if rng.chance(0.08) {
+                host.restore(rng.chance(0.5));
+                client.behind();
+            }
+            if rng.chance(0.15) {
+                let budget = [64 * 1024, 128 * 1024, 512 * 1024, GB][rng.below(4)];
+                client.cache.set_budget(budget)?;
+            }
+            if rng.chance(0.15) {
+                client.link_constrained(rng.chance(0.5));
+            }
+            if rng.chance(0.1) {
+                let budget = client.cache.budget();
+                client = crate::sim::client(&dir, budget, 3)?;
+            }
+
+            for _ in 0..15 {
+                if rng.chance(0.2) {
+                    host.churn(&mut rng);
+                }
+                if !delayed.is_empty() && rng.chance(0.2) {
+                    let idx = rng.below(delayed.len());
+                    let (stale_call, stale_reply) = delayed.swap_remove(idx);
+                    let _ = client.reply(&stale_call, &stale_reply);
+                    seen.check(&client)?;
+                }
+                let Some(call) = client.next_call()? else {
+                    break;
+                };
+                match link.carry(&mut host, &call)? {
+                    Delivery::Reply(reply) => {
+                        if delayed.len() < 8 && rng.chance(0.25) {
+                            delayed.push((call.clone(), reply.clone()));
+                        }
+                        client.reply(&call, &reply)?;
+                        if rng.chance(0.15) {
+                            let _ = client.reply(&call, &reply);
+                        }
+                    }
+                    Delivery::Cut(start) => {
+                        ensure!(client.reply(&call, &start).is_err(), "cut reply accepted");
+                        client.behind();
+                    }
+                    Delivery::Refused => client.refused(&call)?,
+                }
+                seen.check(&client)?;
+            }
+            client.behind();
+        }
+
+        client.link_constrained(false);
+        client.cache.set_budget(GB)?;
+        link.drop = 0.0;
+        client.behind();
+        settle(&mut client, &mut host, &mut link, &mut seen, 0.0)
+            .with_context(|| format!("chaos seed {seed}"))?;
+        converged(&client, &host).with_context(|| format!("chaos seed {seed}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_turns_reply_predating_cursor_never_corrupts_held_from_coverage() -> Result<()> {
+    let mut host = FakeHost::new(32, 6, 4);
+    let dir = tempfile::tempdir()?;
+    let mut client = client(&dir, GB, 3)?;
+    let (mut link, mut seen) = (Link::slow(32, 0.0), Seen::default());
+
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    let thread = host.listed()[0].clone();
+    client.open(&thread, 1)?;
+    let newest_call = client.next_call()?.context("newest call")?;
+    let stale_reply = link.carry(&mut host, &newest_call)?.reply()?;
+
+    host.rename(&thread);
+    client.behind();
+    let sync_call = client.next_call()?.context("sync call")?;
+    client.reply(&sync_call, &link.carry(&mut host, &sync_call)?.reply()?)?;
+
+    client.reply(&newest_call, &stale_reply)?;
+    let wanted = client
+        .cache
+        .wanted()?
+        .into_iter()
+        .find(|w| w.id == thread)
+        .context("wanted thread")?;
+    assert_eq!(
+        wanted.held_from, None,
+        "stale turns reply must not advance held_from without storing rows"
+    );
+
+    settle(&mut client, &mut host, &mut link, &mut seen, 0.0)?;
+    converged(&client, &host)
 }

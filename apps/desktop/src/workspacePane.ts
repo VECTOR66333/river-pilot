@@ -1,4 +1,5 @@
 import type { Location } from './navigation';
+import { readJsonObject } from './storageJson';
 import { storedPreference } from './storedPreference';
 
 /**
@@ -56,8 +57,8 @@ export function startsOpen(screenWidth: number, wide: boolean, placement: PanePl
 
 /** Whether `thread` has a tab saved in its workspace pane. */
 function hasTabs(storage: Pick<Storage, 'getItem'>, thread: string): boolean {
-  const saved = storage.getItem(`river-pilot-workspace-${thread || 'empty'}`);
-  return !!saved && (JSON.parse(saved) as { tabs: unknown[] }).tabs.length > 0;
+  const saved = readJsonObject(storage, `river-pilot-workspace-${thread || 'empty'}`);
+  return Array.isArray(saved?.tabs) && saved.tabs.length > 0;
 }
 
 /**

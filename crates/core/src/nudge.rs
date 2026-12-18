@@ -246,10 +246,15 @@ impl Store {
         }
         nudge.task = task;
         nudge.failures = 0;
-        nudge.due = (self.nudge_after_secs > 0 && nudge.count < MAX_NUDGES).then(|| {
-            (Utc::now() + chrono::Duration::seconds(self.nudge_after_secs as i64))
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-        });
+        nudge.due = (self.nudge_after_secs > 0 && nudge.count < MAX_NUDGES)
+            .then(|| {
+                i64::try_from(self.nudge_after_secs)
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_seconds)
+                    .and_then(|delta| Utc::now().checked_add_signed(delta))
+                    .map(|due| due.to_rfc3339_opts(SecondsFormat::Millis, true))
+            })
+            .flatten();
         thread.nudge = Some(nudge);
     }
 

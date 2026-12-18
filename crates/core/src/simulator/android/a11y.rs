@@ -892,14 +892,7 @@ pub(crate) fn release_device(udid: &str, cancel: &Cancel) -> Result<bool> {
         let was_in_process = if let Some(slot) = existing_slot {
             let mut guard = tokio::select! {
                 biased;
-                () = async {
-                    loop {
-                        if cancel.check().is_err() {
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                } => return Err(Error::Canceled),
+                () = super::adb_client::wait_canceled(cancel) => return Err(Error::Canceled),
                 locked = slot.state.lock() => locked,
             };
             if let Some(abort) = guard.idle_abort.take() {
@@ -935,14 +928,7 @@ async fn with_slot_client<T>(
     cancel.check()?;
     let mut guard = tokio::select! {
         biased;
-        () = async {
-            loop {
-                if cancel.check().is_err() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        } => return Err(Error::Canceled),
+        () = super::adb_client::wait_canceled(cancel) => return Err(Error::Canceled),
         locked = slot.state.lock() => locked,
     };
 

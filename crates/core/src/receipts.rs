@@ -271,10 +271,7 @@ impl Open<'_> {
             Ok(_) => ("done", None),
             Err(error) => {
                 let mut text = format!("{error:#}");
-                let mut end = text.len().min(ERROR);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
+                let end = text.floor_char_boundary(text.len().min(ERROR));
                 text.truncate(end);
                 ("failed", Some(text))
             }

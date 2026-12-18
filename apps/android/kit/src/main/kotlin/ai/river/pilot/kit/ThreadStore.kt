@@ -107,28 +107,62 @@ fun List<HostState>.threadTitle(id: String): String? =
 /**
  * One thread's loaded transcript, and the window of its entries the conversation renders (`shown`):
  * newest [WINDOW] entries widened to hold `scrollAnchor`, `revealEarlier()`, or `showFrom()`.
+ *
+ * [entries] is computed lazily on demand so closed/prefetched background threads never pay for
+ * `TranscriptEntry.blocks()` until opened, while open threads with computed entries can update
+ * single-item streaming deltas incrementally via [withReplacedItem] and [withAppendedItem].
  */
-data class TranscriptState(
-    val items: List<Item> = emptyList(),
-    val entries: List<TranscriptEntry> = emptyList(),
-    val loaded: Boolean = false,
-    val loading: Boolean = false,
-    val before: Long? = null,
-    val error: String? = null,
-    val generation: Int = -1,
-    val scrollAnchor: TranscriptAnchor? = null,
+class TranscriptState private constructor(
+    val items: List<Item>,
+    private val entriesLazy: Lazy<List<TranscriptEntry>>,
+    val loaded: Boolean,
+    val loading: Boolean,
+    val before: Long?,
+    val error: String?,
+    val generation: Int,
+    val scrollAnchor: TranscriptAnchor?,
     /**
      * The last "Load earlier" reached its limit having found only tool calls and reasoning: they
      * joined the "Working" row, no row was added, and older history remains.
      */
-    val earlierWorkOnly: Boolean = false,
+    val earlierWorkOnly: Boolean,
     /** Oldest sequenced entry seq pinned by explicit reveal/loadEarlier/seek; null means dynamically follow the newest [WINDOW] entries. */
-    val floor: Long? = null,
+    val floor: Long?,
 ) {
+    constructor(
+        items: List<Item> = emptyList(),
+        loaded: Boolean = false,
+        loading: Boolean = false,
+        before: Long? = null,
+        error: String? = null,
+        generation: Int = -1,
+        scrollAnchor: TranscriptAnchor? = null,
+        earlierWorkOnly: Boolean = false,
+        floor: Long? = null,
+    ) : this(
+        items = items,
+        entriesLazy =
+            if (items.isEmpty()) EMPTY_ENTRIES
+            else lazy(LazyThreadSafetyMode.PUBLICATION) { TranscriptEntry.blocks(items) },
+        loaded = loaded,
+        loading = loading,
+        before = before,
+        error = error,
+        generation = generation,
+        scrollAnchor = scrollAnchor,
+        earlierWorkOnly = earlierWorkOnly,
+        floor = floor,
+    )
+
+    val entries: List<TranscriptEntry> get() = entriesLazy.value
+
+    internal val hasComputedEntries: Boolean get() = entriesLazy.isInitialized()
+
     private val entrySeqs: LongArray by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        val byId = if (entries.isEmpty()) emptyMap() else items.associateBy { it.id }
-        LongArray(entries.size) { index ->
-            when (val entry = entries[index]) {
+        val currentEntries = entries
+        val byId = if (currentEntries.isEmpty()) emptyMap() else items.associateBy { it.id }
+        LongArray(currentEntries.size) { index ->
+            when (val entry = currentEntries[index]) {
                 is TranscriptEntry.Message -> entry.item.seq ?: Long.MAX_VALUE
                 is TranscriptEntry.Work ->
                     entry.itemIds.asReversed().firstNotNullOfOrNull { byId[it]?.seq } ?: Long.MAX_VALUE
@@ -137,19 +171,20 @@ data class TranscriptState(
     }
 
     private val shownStart: Int by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        if (entries.isEmpty()) return@lazy 0
+        val currentEntries = entries
+        if (currentEntries.isEmpty()) return@lazy 0
         var start =
             if (floor == null) {
-                (entries.size - WINDOW).coerceAtLeast(0)
+                (currentEntries.size - WINDOW).coerceAtLeast(0)
             } else {
-                var i = entries.size
+                var i = currentEntries.size
                 while (i > 0 && entrySeqs[i - 1] >= floor) i--
                 i
             }
         val anchorId = scrollAnchor?.entryId
         if (anchorId != null && start > 0) {
             for (i in start - 1 downTo 0) {
-                if (entries[i].id == anchorId) {
+                if (currentEntries[i].id == anchorId) {
                     start = i
                     break
                 }
@@ -160,14 +195,155 @@ data class TranscriptState(
 
     /** The newest slice of [entries] the conversation renders. */
     val shown: List<TranscriptEntry> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        if (shownStart == 0) entries else entries.subList(shownStart, entries.size)
+        val currentEntries = entries
+        if (shownStart == 0) currentEntries else currentEntries.subList(shownStart, currentEntries.size)
     }
 
     /** Whether loaded entries lie above [shown]. */
     val hidesEarlier: Boolean get() = shownStart > 0
 
-    fun withItems(next: List<Item>): TranscriptState =
-        copy(items = next, entries = TranscriptEntry.blocks(next))
+    fun copy(
+        items: List<Item> = this.items,
+        loaded: Boolean = this.loaded,
+        loading: Boolean = this.loading,
+        before: Long? = this.before,
+        error: String? = this.error,
+        generation: Int = this.generation,
+        scrollAnchor: TranscriptAnchor? = this.scrollAnchor,
+        earlierWorkOnly: Boolean = this.earlierWorkOnly,
+        floor: Long? = this.floor,
+    ): TranscriptState {
+        val nextLazy =
+            when {
+                items === this.items -> this.entriesLazy
+                items.isEmpty() -> EMPTY_ENTRIES
+                else -> lazy(LazyThreadSafetyMode.PUBLICATION) { TranscriptEntry.blocks(items) }
+            }
+        return TranscriptState(
+            items = items,
+            entriesLazy = nextLazy,
+            loaded = loaded,
+            loading = loading,
+            before = before,
+            error = error,
+            generation = generation,
+            scrollAnchor = scrollAnchor,
+            earlierWorkOnly = earlierWorkOnly,
+            floor = floor,
+        )
+    }
+
+    private fun withEntriesLazy(nextItems: List<Item>, nextEntries: Lazy<List<TranscriptEntry>>): TranscriptState =
+        TranscriptState(
+            items = nextItems,
+            entriesLazy = nextEntries,
+            loaded = loaded,
+            loading = loading,
+            before = before,
+            error = error,
+            generation = generation,
+            scrollAnchor = scrollAnchor,
+            earlierWorkOnly = earlierWorkOnly,
+            floor = floor,
+        )
+
+    fun withItems(next: List<Item>): TranscriptState {
+        if (next === items) return this
+        val nextLazy =
+            if (next.isEmpty()) EMPTY_ENTRIES
+            else lazy(LazyThreadSafetyMode.PUBLICATION) { TranscriptEntry.blocks(next) }
+        return withEntriesLazy(next, nextLazy)
+    }
+
+    /**
+     * Replaces a single item in place without rebuilding all `TranscriptEntry` blocks when possible.
+     * Closed/prefetched threads whose [entries] have not been computed stay lazy.
+     */
+    internal fun withReplacedItem(
+        index: Int,
+        oldItem: Item,
+        newItem: Item,
+        nextItems: List<Item>,
+    ): TranscriptState {
+        if (!hasComputedEntries) return withItems(nextItems)
+        if (!canIncrementallyReplace(oldItem, newItem)) return withItems(nextItems)
+        val currentEntries = entries
+        if (newItem.isOpenAlert) return withEntriesLazy(nextItems, entriesLazy)
+        if (newItem.showsInConversation) {
+            for (e in currentEntries.lastIndex downTo 0) {
+                val entry = currentEntries[e]
+                if (entry is TranscriptEntry.Message && entry.item.id == newItem.id) {
+                    val nextEntries = ArrayList(currentEntries)
+                    nextEntries[e] = TranscriptEntry.Message(newItem)
+                    return withEntriesLazy(nextItems, lazyOf(nextEntries))
+                }
+            }
+            // The item was suppressed by an answered question card and suppression inputs did not change.
+            return withEntriesLazy(nextItems, entriesLazy)
+        }
+        val oldRunning = oldItem.state == ItemState.Running || oldItem.state == ItemState.Pending
+        val newRunning = newItem.state == ItemState.Running || newItem.state == ItemState.Pending
+        if (oldRunning == newRunning) return withEntriesLazy(nextItems, entriesLazy)
+        for (e in currentEntries.lastIndex downTo 0) {
+            val entry = currentEntries[e]
+            if (entry is TranscriptEntry.Work && newItem.id in entry.itemIds) {
+                val nextRunning =
+                    if (newRunning) {
+                        true
+                    } else if (!entry.running) {
+                        false
+                    } else {
+                        isWorkStillRunning(entry.itemIds, nextItems, index)
+                    }
+                if (nextRunning == entry.running) return withEntriesLazy(nextItems, entriesLazy)
+                val nextEntries = ArrayList(currentEntries)
+                nextEntries[e] = entry.copy(running = nextRunning)
+                return withEntriesLazy(nextItems, lazyOf(nextEntries))
+            }
+        }
+        return withItems(nextItems)
+    }
+
+    /**
+     * Appends one new tail item without rebuilding prior `TranscriptEntry` blocks when possible.
+     * Closed/prefetched threads whose [entries] have not been computed stay lazy.
+     */
+    internal fun withAppendedItem(
+        newItem: Item,
+        nextItems: List<Item>,
+    ): TranscriptState {
+        if (!hasComputedEntries) return withItems(nextItems)
+        if (newItem.showsRecordedAnswers || newItem.kind == ItemKind.User || newItem.kind == ItemKind.Peer) {
+            return withItems(nextItems)
+        }
+        if (newItem.isOpenAlert) return withEntriesLazy(nextItems, entriesLazy)
+        val currentEntries = entries
+        if (newItem.showsInConversation) {
+            val nextEntries = ArrayList<TranscriptEntry>(currentEntries.size + 1).apply {
+                addAll(currentEntries)
+                add(TranscriptEntry.Message(newItem))
+            }
+            return withEntriesLazy(nextItems, lazyOf(nextEntries))
+        }
+        val newRunning = newItem.state == ItemState.Running || newItem.state == ItemState.Pending
+        val last = currentEntries.lastOrNull()
+        val nextEntries =
+            if (last is TranscriptEntry.Work) {
+                val nextIds = ArrayList<String>(last.itemIds.size + 1).apply {
+                    addAll(last.itemIds)
+                    add(newItem.id)
+                }
+                ArrayList(currentEntries).also {
+                    it[it.lastIndex] = TranscriptEntry.Work(last.first, nextIds, last.running || newRunning)
+                }
+            } else {
+                ArrayList<TranscriptEntry>(currentEntries.size + 1).apply {
+                    addAll(currentEntries)
+                    add(TranscriptEntry.Work(newItem.id, listOf(newItem.id), newRunning))
+                }
+            }
+        return withEntriesLazy(nextItems, lazyOf(nextEntries))
+    }
 
     /** Widens [shown] to reveal up to [WINDOW] earlier already-loaded entries. */
     fun revealEarlier(): TranscriptState {
@@ -208,13 +384,11 @@ data class TranscriptState(
         ) {
             return false
         }
-        return (items === other.items || items == other.items) &&
-            (entries === other.entries || entries == other.entries)
+        return items === other.items || items == other.items
     }
 
     override fun hashCode(): Int {
         var result = items.hashCode()
-        result = 31 * result + entries.hashCode()
         result = 31 * result + loaded.hashCode()
         result = 31 * result + loading.hashCode()
         result = 31 * result + (before?.hashCode() ?: 0)
@@ -226,11 +400,68 @@ data class TranscriptState(
         return result
     }
 
+    override fun toString(): String =
+        "TranscriptState(items=${items.size}, loaded=$loaded, loading=$loading, before=$before, error=$error, generation=$generation, scrollAnchor=$scrollAnchor, earlierWorkOnly=$earlierWorkOnly, floor=$floor)"
+
     companion object {
         /** Entries shown when pinned to the newest, and added per reveal. */
         const val WINDOW = 100
 
+        private val EMPTY_ENTRIES: Lazy<List<TranscriptEntry>> = lazyOf(emptyList())
+
         internal val Empty = TranscriptState()
+
+        private fun canIncrementallyReplace(oldItem: Item, newItem: Item): Boolean {
+            if (oldItem.id != newItem.id) return false
+            if (oldItem.showsRecordedAnswers || newItem.showsRecordedAnswers) return false
+            if (oldItem.isOpenAlert != newItem.isOpenAlert) return false
+            if (oldItem.showsInConversation != newItem.showsInConversation) return false
+            val touchesReplySuppression =
+                oldItem.kind == ItemKind.User ||
+                    oldItem.kind == ItemKind.Peer ||
+                    newItem.kind == ItemKind.User ||
+                    newItem.kind == ItemKind.Peer
+            if (touchesReplySuppression) {
+                if (oldItem.kind != newItem.kind) return false
+                if (oldItem.isQuestionReply || newItem.isQuestionReply) return false
+                if (oldItem.message != newItem.message ||
+                    oldItem.recordedPreview != newItem.recordedPreview ||
+                    oldItem.request != newItem.request
+                ) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        private fun isWorkStillRunning(
+            itemIds: List<String>,
+            items: List<Item>,
+            replacedIndex: Int,
+        ): Boolean {
+            if (itemIds.size <= 1) return false
+            val idSet = itemIds.toHashSet()
+            var remaining = itemIds.size - 1
+            var i = replacedIndex - 1
+            while (i >= 0 && remaining > 0) {
+                val candidate = items[i]
+                if (candidate.id in idSet) {
+                    remaining--
+                    if (candidate.state == ItemState.Running || candidate.state == ItemState.Pending) return true
+                }
+                i--
+            }
+            var j = replacedIndex + 1
+            while (j < items.size && remaining > 0) {
+                val candidate = items[j]
+                if (candidate.id in idSet) {
+                    remaining--
+                    if (candidate.state == ItemState.Running || candidate.state == ItemState.Pending) return true
+                }
+                j++
+            }
+            return false
+        }
 
         private fun sequencedFloorAtOrBefore(seqs: LongArray, index: Int): Long? {
             var i = index.coerceAtMost(seqs.lastIndex)
@@ -309,6 +540,7 @@ class ThreadStore(
     private val prefetchLimit: Int = PREFETCH_LIMIT,
     storageDirectory: File? = null,
     private val isMetered: () -> Boolean = { false },
+    private val io: CoroutineDispatcher = work,
 ) {
     private val connectionFlow = MutableStateFlow<ConnectionState>(ConnectionState.Connecting)
     // A queued Hosts update belongs to its preceding Open, even after the connection is replaced.
@@ -366,8 +598,16 @@ class ThreadStore(
     private val cachedOrder = ArrayList<ThreadKey>()
     private val workDetailAnchors = HashMap<Pair<ThreadKey, String>, String>()
     private val cachedBytes = HashMap<ThreadKey, Int>()
+    private val cachedItemBytes = HashMap<ThreadKey, Int>()
+    private val bufferedEventBytes = HashMap<ThreadKey, Int>()
     private val deferredReloads = HashSet<ThreadKey>()
     private val bufferedTranscriptEvents = HashMap<ThreadKey, MutableList<RuntimeEvent>>()
+    private var inBatch = false
+    private var batchTranscripts: HashMap<ThreadKey, TranscriptState>? = null
+    private var batchTranscriptsDirty = false
+    private val batchReleasedDirty = HashSet<ThreadKey>()
+    private val batchConversations = LinkedHashMap<ThreadKey, TranscriptState?>()
+    private var batchConversationsStreaming = true
     private val confirmedQueuesFlow = MutableStateFlow(ConfirmedQueues())
     val confirmedQueues: StateFlow<ConfirmedQueues> = confirmedQueuesFlow
     private val deletedThreads get() = confirmedQueuesFlow.value.deletedThreads
@@ -389,51 +629,107 @@ class ThreadStore(
     private val changedSidebars = mutableMapOf<String, HostState>()
     private val changedConversations = mutableMapOf<ThreadKey, TranscriptState?>()
     private var cacheWriter: Job? = null
+    private var cacheWriterSleeping = false
+    private var cacheWriterDelayMs = IDLE_CACHE_DEBOUNCE_MS
+    private var pendingCacheDelayMs = Long.MAX_VALUE
+    private var cacheFlushRequested = false
     private val cacheAccess = Mutex()
     private var cacheGeneration = 0L
     private val outbox: SendOutbox? = storage?.let {
         SendOutbox(it, pendingFlow, { key, sends -> setPending(key, sends) }, ::host,
             { id -> connectionFlow.value == ConnectionState.Open && host(id)?.online == true && syncs[id]?.ready == true },
-            relay, scope, work, now, { error.value = it })
+            relay, scope, io, now, { error.value = it })
     }
 
-    /** Coalesce streaming changes; encoding and filesystem work run on the worker dispatcher. */
-    private fun scheduleCache() {
+    /**
+     * Coalesces disk cache writes onto [io]. Active streaming changes debounce for
+     * [STREAMING_CACHE_DEBOUNCE_MS], while initial snapshots, idle metadata updates, and deletions
+     * use [IDLE_CACHE_DEBOUNCE_MS]; [flushCache] persists immediately on turn end or backgrounding.
+     * Retains the shortest requested delay across updates that arrive while a disk write is active.
+     */
+    private fun scheduleCache(streaming: Boolean = false, immediate: Boolean = false) {
         val disk = storage ?: return
-        if (cacheWriter?.isActive == true) return
+        val desiredDelay =
+            when {
+                immediate -> 0L
+                streaming -> STREAMING_CACHE_DEBOUNCE_MS
+                else -> IDLE_CACHE_DEBOUNCE_MS
+            }
+        if (desiredDelay < pendingCacheDelayMs) pendingCacheDelayMs = desiredDelay
+        if (immediate) cacheFlushRequested = true
+        if (cacheWriter?.isActive == true) {
+            // Upgrade a sleeping writer to a shorter idle/immediate delay when requested.
+            if (cacheWriterSleeping && desiredDelay < cacheWriterDelayMs) {
+                cacheWriter?.cancel()
+                cacheWriter = null
+                cacheWriterSleeping = false
+            } else {
+                return
+            }
+        }
         cacheWriter = scope.launch {
-            while (changedSidebars.isNotEmpty() || changedConversations.isNotEmpty()) {
-                delay(500)
-                val generation = cacheGeneration
-                val sidebars = changedSidebars.values.toList()
-                changedSidebars.clear()
-                val conversations = changedConversations.toMap()
-                changedConversations.clear()
-                try {
-                    cacheAccess.withLock {
-                        if (generation == cacheGeneration) withContext(work) {
-                            sidebars.forEach(disk::saveSidebar)
-                            conversations.forEach { (key, state) -> disk.saveConversation(key, state) }
+            try {
+                while (changedSidebars.isNotEmpty() || changedConversations.isNotEmpty()) {
+                    val waitMs =
+                        if (cacheFlushRequested) 0L
+                        else pendingCacheDelayMs.coerceAtMost(STREAMING_CACHE_DEBOUNCE_MS)
+                    cacheFlushRequested = false
+                    pendingCacheDelayMs = Long.MAX_VALUE
+                    if (waitMs > 0L) {
+                        cacheWriterDelayMs = waitMs
+                        cacheWriterSleeping = true
+                        try {
+                            delay(waitMs)
+                        } finally {
+                            cacheWriterSleeping = false
                         }
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    error.value = "Could not update the saved cache: ${failure.message}"
+                    val generation = cacheGeneration
+                    val sidebars = changedSidebars.values.toList()
+                    changedSidebars.clear()
+                    val conversations = changedConversations.toMap()
+                    changedConversations.clear()
+                    pendingCacheDelayMs = Long.MAX_VALUE
+                    cacheFlushRequested = false
+                    try {
+                        cacheAccess.withLock {
+                            if (generation == cacheGeneration) withContext(io) {
+                                sidebars.forEach(disk::saveSidebar)
+                                conversations.forEach { (key, state) -> disk.saveConversation(key, state) }
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        error.value = "Could not update the saved cache: ${failure.message}"
+                    }
                 }
+            } finally {
+                cacheWriterSleeping = false
             }
         }
     }
 
+    /** Persists any queued sidebar/conversation cache writes promptly on [io] (e.g. on backgrounding or turn end). */
+    fun flushCache(): Job? {
+        if (storage == null) return null
+        if (changedSidebars.isEmpty() && changedConversations.isEmpty()) return cacheWriter
+        cacheFlushRequested = true
+        scheduleCache(streaming = false, immediate = true)
+        return cacheWriter
+    }
+
     suspend fun savedCacheBytes(): Long {
         val disk = storage ?: return 0
-        return cacheAccess.withLock { withContext(work) { disk.cacheBytes() } }
+        return cacheAccess.withLock { withContext(io) { disk.cacheBytes() } }
     }
 
     /** Keep live data and unsent commands; discard previews loaded from disk and queued old writes. */
     suspend fun clearSavedCache() {
         val disk = storage ?: return
         cacheGeneration++
+        cacheFlushRequested = false
+        pendingCacheDelayMs = Long.MAX_VALUE
         changedSidebars.clear()
         changedConversations.clear()
         hostsFlow.value = hostsFlow.value.map { host ->
@@ -441,7 +737,7 @@ class ThreadStore(
             else host
         }
         for ((key, transcript) in transcriptsFlow.value) if (transcript.generation < 0 && !transcript.loading) dropCached(key)
-        cacheAccess.withLock { withContext(work) { disk.clearCache() } }
+        cacheAccess.withLock { withContext(io) { disk.clearCache() } }
     }
 
     /**
@@ -469,13 +765,14 @@ class ThreadStore(
                 changedConversations.remove(key)
                 deferredReloads.remove(key)
                 bufferedTranscriptEvents.remove(key)
+                bufferedEventBytes.remove(key)
                 dropCached(key)
             }
         }
         val disk = storage ?: return
         scope.launch {
             cacheAccess.withLock {
-                withContext(work) {
+                withContext(io) {
                     for (id in ids) disk.deleteHostCache(id)
                 }
             }
@@ -519,7 +816,7 @@ class ThreadStore(
                     outbox?.restore()
                     try {
                         val generation = cacheGeneration
-                        val cache = cacheAccess.withLock { withContext(work) { disk.readCache() } }
+                        val cache = cacheAccess.withLock { withContext(io) { disk.readCache() } }
                         if (generation == cacheGeneration) {
                             hostsFlow.value = cache.hosts
                             transcriptsFlow.value = cache.transcripts
@@ -534,8 +831,137 @@ class ThreadStore(
                     }
                 }
                 cacheRestoredFlow.value = true
-                for (update in relay.updates) apply(update)
+                val batch = ArrayList<RelayUpdate>(UPDATE_BATCH_LIMIT)
+                while (true) {
+                    val first = relay.updates.receiveCatching().getOrNull() ?: break
+                    batch.add(first)
+                    while (batch.size < UPDATE_BATCH_LIMIT) {
+                        val next = relay.updates.tryReceive().getOrNull() ?: break
+                        batch.add(next)
+                    }
+                    if (batch.size == 1) {
+                        apply(batch[0])
+                    } else {
+                        applyBatch(batch)
+                    }
+                    batch.clear()
+                }
             }
+    }
+
+    /**
+     * Applies a burst of already-buffered updates in exact causal order, coalescing consecutive
+     * streaming deltas for the same item and publishing [transcriptsFlow] once per batch.
+     */
+    private fun applyBatch(batch: List<RelayUpdate>) {
+        inBatch = true
+        try {
+            var index = 0
+            while (index < batch.size) {
+                val update = batch[index]
+                if (update !is RelayUpdate.Event) {
+                    flushTranscriptBatch()
+                    apply(update)
+                    index++
+                    continue
+                }
+                var effective: RelayUpdate.Event = update
+                // Fold consecutive non-metadata running deltas for the same (host, thread, item).
+                while (index + 1 < batch.size) {
+                    val merged = tryCoalesceStreamingEvent(effective, batch[index + 1]) ?: break
+                    effective = merged
+                    index++
+                }
+                apply(effective)
+                index++
+            }
+        } finally {
+            inBatch = false
+            flushTranscriptBatch()
+        }
+    }
+
+    private fun tryCoalesceStreamingEvent(
+        first: RelayUpdate.Event,
+        candidate: RelayUpdate,
+    ): RelayUpdate.Event? {
+        if (candidate !is RelayUpdate.Event) return null
+        if (first.host != candidate.host || first.event != "river-pilot-event" || candidate.event != "river-pilot-event") {
+            return null
+        }
+        val firstRuntime = (first.decoded as? DecodedPayload.Event)?.event ?: return null
+        val nextRuntime = (candidate.decoded as? DecodedPayload.Event)?.event ?: return null
+        if (firstRuntime.kind != "item" || nextRuntime.kind != "item") return null
+        if (firstRuntime.threadId != nextRuntime.threadId || firstRuntime.threadId in deletedThreads) return null
+        if (firstRuntime.hasNonItemPayload() || nextRuntime.hasNonItemPayload()) return null
+        val firstItem = firstRuntime.item ?: return null
+        val nextItem = nextRuntime.item ?: return null
+        if (firstItem.id != nextItem.id) return null
+        if (firstItem.state != ItemState.Running || nextItem.state != ItemState.Running) return null
+        if (firstItem.isMetadata || nextItem.isMetadata || firstItem.kind == ItemKind.Tool || nextItem.kind == ItemKind.Tool) {
+            return null
+        }
+        if (firstItem.work != null || nextItem.work != null || firstItem.textBytes != null || nextItem.textBytes != null) {
+            return null
+        }
+        if (firstItem.isQuestionReply || nextItem.isQuestionReply) return null
+        val sync = syncs[first.host] ?: return null
+        if (!sync.ready) return null
+        if (loads[ThreadKey(first.host, firstRuntime.threadId)] != null) return null
+        val combinedItem =
+            nextItem.copy(
+                notification = nextItem.notification ?: firstItem.notification,
+                reply = nextItem.reply ?: firstItem.reply,
+                answers = nextItem.answers ?: firstItem.answers,
+                seq = firstItem.seq ?: nextItem.seq,
+                at = firstItem.at ?: nextItem.at,
+            )
+        return RelayUpdate.Event.predecodedFromFrame(
+            host = candidate.host,
+            event = candidate.event,
+            rawFrame = null,
+            decoded = DecodedPayload.Event(nextRuntime.copy(item = combinedItem)),
+        )
+    }
+
+    private fun RuntimeEvent.hasNonItemPayload(): Boolean =
+        queued != null ||
+            thread != null ||
+            items != null ||
+            status != null ||
+            sidebar != null ||
+            outstandingRequests != null ||
+            discarded != null
+
+    private fun currentTranscript(key: ThreadKey): TranscriptState? =
+        (batchTranscripts ?: transcriptsFlow.value)[key]
+
+    private fun flushTranscriptBatch() {
+        val staged = batchTranscripts
+        val dirty = batchTranscriptsDirty
+        batchTranscripts = null
+        batchTranscriptsDirty = false
+        val wasInBatch = inBatch
+        inBatch = false
+        try {
+            if (staged != null && dirty) {
+                transcriptsFlow.value = staged
+            }
+            if (batchReleasedDirty.isNotEmpty()) {
+                val released = batchReleasedDirty.toList()
+                batchReleasedDirty.clear()
+                for (key in released) cacheReleasedTranscript(key)
+            }
+            if (batchConversations.isNotEmpty()) {
+                val streaming = batchConversationsStreaming
+                changedConversations.putAll(batchConversations)
+                batchConversations.clear()
+                batchConversationsStreaming = true
+                scheduleCache(streaming = streaming)
+            }
+        } finally {
+            inBatch = wasInBatch
+        }
     }
 
     fun reconnectNow(fresh: Boolean = false) {
@@ -631,16 +1057,14 @@ class ThreadStore(
                 }
                 for (info in update.hosts) if (syncs[info.id] == null) sync(info.id)
             }
-            is RelayUpdate.Event -> receive(update.host, update.event, update.payload, update.decoded)
+            is RelayUpdate.Event -> receive(update)
         }
     }
 
-    private fun receive(
-        id: String,
-        event: String,
-        payload: JsonElement,
-        decoded: DecodedPayload? = null,
-    ) {
+    private fun receive(update: RelayUpdate.Event) {
+        val id = update.host
+        val event = update.event
+        val decoded = update.decoded
         if (event == "river-pilot-changed") {
             revisionFlow.value += 1
             return
@@ -650,12 +1074,12 @@ class ThreadStore(
             if (sync == null) return
             when (event) {
                 "river-pilot-warps" -> {
-                    val warps = (decoded as? DecodedPayload.Warps)?.warps ?: runCatching { payload.decode<List<Warp>>() }.getOrNull() ?: return
+                    val warps = (decoded as? DecodedPayload.Warps)?.warps ?: runCatching { update.payload.decode<List<Warp>>() }.getOrNull() ?: return
                     if (sync.ready) update(id) { it.copy(warps = warps) } else sync.warps = warps
                 }
                 "river-pilot-needs-changed" -> loadNeeds(id)
                 "river-pilot-repo-urls" -> {
-                    val urls = (decoded as? DecodedPayload.RepoUrls)?.urls ?: runCatching { payload.decode<Map<String, String>>() }.getOrNull() ?: return
+                    val urls = (decoded as? DecodedPayload.RepoUrls)?.urls ?: runCatching { update.payload.decode<Map<String, String>>() }.getOrNull() ?: return
                     if (sync.ready) update(id) { it.copy(repoUrls = urls) } else sync.repoUrls = urls
                 }
             }
@@ -663,7 +1087,7 @@ class ThreadStore(
         }
         // A reconnect can reject a listed host's snapshot before we consume its final deletions.
         if (sync == null && host(id)?.online != true) return
-        var runtime = (decoded as? DecodedPayload.Event)?.event ?: runCatching { payload.decode<RuntimeEvent>() }.getOrNull() ?: return
+        var runtime = (decoded as? DecodedPayload.Event)?.event ?: runCatching { update.payload.decode<RuntimeEvent>() }.getOrNull() ?: return
         if (runtime.kind == "threadDeleted" && runtime.deleted == true) deleteThread(runtime.threadId)
         for (row in runtime.sidebar.orEmpty()) if (row.deleted == true) deleteThread(row.id)
         if (sync == null) return
@@ -686,26 +1110,45 @@ class ThreadStore(
         applyTranscript(id, runtime)
         if (!sync.ready) {
             sync.buffered.add(runtime)
+            if (runtime.status?.endsTurn == true) {
+                flushTranscriptBatch()
+                flushCache()
+            }
             return
         }
         val setupCleared = runtime.thread?.let { it.setup == null && host(id)?.thread(it.id)?.setup != null } ?: false
         val before = host(id)
-        update(id) { host -> host.copy(snapshot = host.snapshot?.let { SnapshotReducer.applyMetadata(it, runtime) }) }
+        val streamingCache = isStreamingCacheEvent(runtime)
+        update(id, streamingCache = streamingCache) { host ->
+            host.copy(snapshot = host.snapshot?.let { SnapshotReducer.applyMetadata(it, runtime) })
+        }
         if (runtime.queued != null || runtime.thread != null || runtime.kind == "threadDeleted") {
             confirmedQueuesFlow.value = confirmedQueuesFlow.value.event(id, runtime, host(id)?.snapshot)
         }
         val key = ThreadKey(id, runtime.threadId)
-        if (setupCleared) reloadTranscript(key)
-        prunePending(key)
+        if (setupCleared) {
+            flushTranscriptBatch()
+            reloadTranscript(key)
+        }
+        if (key in pendingFlow.value) {
+            flushTranscriptBatch()
+            prunePending(key)
+        }
         if (runtime.thread != null && key in pendingFlow.value) outbox?.drain(key)
         val after = host(id)
         if (after != null && wantsPrefetch(after, key.thread) && (before == null || !wantsPrefetch(before, key.thread))) {
+            flushTranscriptBatch()
             prefetch(after, key)
+        }
+        if (runtime.status?.endsTurn == true) {
+            flushTranscriptBatch()
+            flushCache()
         }
     }
 
     private fun deleteThread(id: String) {
         if (id in deletedThreads) return
+        flushTranscriptBatch()
         confirmedQueuesFlow.value = confirmedQueuesFlow.value.deleted(id)
         val deletion = tombstone(id)
         for (host in hostsFlow.value) update(host.id) { current ->
@@ -730,6 +1173,7 @@ class ThreadStore(
 
     private fun update(
         id: String,
+        streamingCache: Boolean = false,
         change: (HostState) -> HostState,
     ) {
         val current = hostsFlow.value
@@ -743,7 +1187,7 @@ class ThreadStore(
                 (next.snapshot !== current[index].snapshot || next.warps !== current[index].warps || next.repoUrls !== current[index].repoUrls)
             ) {
                 changedSidebars[id] = next
-                scheduleCache()
+                scheduleCache(streaming = streamingCache)
             }
         }
     }
@@ -751,9 +1195,23 @@ class ThreadStore(
     private fun setTranscript(
         key: ThreadKey,
         state: TranscriptState?,
+        streamingCache: Boolean = false,
     ) {
         if (state == null) {
             textReads.remove(key)?.values?.toList()?.forEach { it.cancel() }
+        }
+        if (inBatch) {
+            val staged = batchTranscripts ?: HashMap(transcriptsFlow.value).also { batchTranscripts = it }
+            val previous = staged[key]
+            if (state == null) staged.remove(key) else staged[key] = state
+            batchTranscriptsDirty = true
+            if (storage != null && key in activeTranscripts && state?.loaded == true &&
+                (previous?.loaded != true || previous.items !== state.items)
+            ) {
+                batchConversations[key] = state
+                if (!streamingCache) batchConversationsStreaming = false
+            }
+            return
         }
         val previous = transcriptsFlow.value[key]
         transcriptsFlow.value = if (state == null) transcriptsFlow.value - key else transcriptsFlow.value + (key to state)
@@ -761,7 +1219,7 @@ class ThreadStore(
             (previous?.loaded != true || previous.items !== state.items)
         ) {
             changedConversations[key] = state
-            scheduleCache()
+            scheduleCache(streaming = streamingCache)
         }
     }
 
@@ -1384,7 +1842,7 @@ class ThreadStore(
         cacheRoot: java.io.File,
     ): java.io.File {
         val dir = java.io.File(cacheRoot, "river-pilot-media")
-        withContext(work) { dir.mkdirs() }
+        withContext(io) { dir.mkdirs() }
         val digest =
             java.security.MessageDigest.getInstance("SHA-256")
                 .digest("$host\u0000$cwd\u0000$path".encodeToByteArray())
@@ -1392,7 +1850,7 @@ class ThreadStore(
         val ext = path.substringAfterLast('.', "").lowercase()
         val safeExt = if (ext in setOf("mp4", "m4v", "mov", "webm")) ext else "mp4"
         val dest = java.io.File(dir, "$digest.$safeExt")
-        if (withContext(work) { dest.exists() && dest.length() > 0L }) return dest
+        if (withContext(io) { dest.exists() && dest.length() > 0L }) return dest
 
         val part = java.io.File(dir, ".${java.util.UUID.randomUUID()}.part")
         var offset = 0L
@@ -1400,7 +1858,7 @@ class ThreadStore(
         val outHolder = java.util.concurrent.atomic.AtomicReference<java.io.FileOutputStream?>(null)
         try {
             val stream =
-                withContext(work) {
+                withContext(io) {
                     val opened = java.io.FileOutputStream(part)
                     outHolder.set(opened)
                     opened
@@ -1412,11 +1870,11 @@ class ThreadStore(
                 offset += chunk.size
                 if (offset > maxBytes) throw StoreError.AttachmentTooLarge(path)
                 if (chunk.isNotEmpty()) {
-                    withContext(work) { stream.write(chunk) }
+                    withContext(io) { stream.write(chunk) }
                 }
                 if (slice.eof || chunk.isEmpty()) break
             }
-            withContext(kotlinx.coroutines.NonCancellable + work) {
+            withContext(kotlinx.coroutines.NonCancellable + io) {
                 runCatching { outHolder.getAndSet(null)?.close() }
                 if (dest.exists()) dest.delete()
                 if (!part.renameTo(dest)) {
@@ -1426,7 +1884,7 @@ class ThreadStore(
             }
             return dest
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable + work) {
+            withContext(kotlinx.coroutines.NonCancellable + io) {
                 runCatching { outHolder.getAndSet(null)?.close() }
                 if (part.exists()) part.delete()
             }
@@ -1751,6 +2209,7 @@ class ThreadStore(
         }
         cachedOrder.remove(key)
         cachedBytes.remove(key)
+        cachedItemBytes.remove(key)
         val host = host(key.host) ?: return
         if (loads[key] != null || !host.online || syncs[key.host]?.ready != true || host.thread(key.thread) == null) return
         var current = transcriptsFlow.value[key] ?: TranscriptState.Empty
@@ -1854,6 +2313,7 @@ class ThreadStore(
     ) {
         setTranscript(key, state.copy(loading = true, error = null))
         bufferedTranscriptEvents[key] = ArrayList()
+        bufferedEventBytes.remove(key)
         val load = TranscriptLoad()
         loads[key] = load
         val job = scope.launch(start = CoroutineStart.LAZY) { runLoad(key, load, before, generation) }
@@ -1941,6 +2401,7 @@ class ThreadStore(
                     earlierWorkOnly = workOnly,
                 ),
             )
+            cachedItemBytes.remove(key)
             prunePending(key)
             if (key in activeTranscripts) readCutTexts(key)
         } catch (cancelled: CancellationException) {
@@ -1966,6 +2427,7 @@ class ThreadStore(
             if (loads[key] === load) {
                 loads.remove(key)
                 bufferedTranscriptEvents.remove(key)
+                bufferedEventBytes.remove(key)
                 transcriptsFlow.value[key]?.let { if (it.loading) setTranscript(key, it.copy(loading = false)) }
                 val host = host(key.host)
                 if (deferredReloads.remove(key) && transcriptsFlow.value[key]?.loaded == true) {
@@ -1996,6 +2458,7 @@ class ThreadStore(
         require(full.recordedQuestions.any { it.answer != null })
         val state = transcriptsFlow.value[key]
         if (state != null && state.items.any { it.id == full.id }) {
+            cachedItemBytes.remove(key)
             setTranscript(key, state.withItems(TranscriptReducer.merge(state.items, listOf(full))))
         }
         return full
@@ -2092,8 +2555,20 @@ class ThreadStore(
             // What the host holds now, which is the row's text or a later write of it. A reply being
             // written that is already too long to read unasked keeps its beginning and its length.
             val whole = current.copy(text = read.text, textBytes = read.cutAt)
-            val next = state.withItems(state.items.toMutableList().also { it[index] = whole })
-            setTranscript(key, next.copy(scrollAnchor = next.scrollAnchor?.restored(next.items, next.entries)))
+            val nextItems = ArrayList(state.items).also { it[index] = whole }
+            val next = state.withReplacedItem(index, current, whole, nextItems)
+            val anchored =
+                if (next.scrollAnchor != null) {
+                    next.copy(scrollAnchor = next.scrollAnchor.restored(next.items, next.entries))
+                } else {
+                    next
+                }
+            if (key !in activeTranscripts) {
+                cachedItemBytes[key]?.let { existing ->
+                    cachedItemBytes[key] = existing - cacheCost(current) + cacheCost(whole)
+                }
+            }
+            setTranscript(key, anchored)
             cacheReleasedTranscript(key)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -2129,6 +2604,7 @@ class ThreadStore(
     ) {
         val key = ThreadKey(host, event.threadId)
         if (event.kind == "threadDeleted") {
+            flushTranscriptBatch()
             cancelTranscriptLoad(key)
             setTranscript(key, null)
             if (event.deleted == true) setPending(key, emptyList()) else setPending(key, pendingFlow.value[key].orEmpty().filter { it.commandId != null })
@@ -2139,18 +2615,79 @@ class ThreadStore(
             activeTranscripts.remove(key)
             cachedOrder.remove(key)
             cachedBytes.remove(key)
+            cachedItemBytes.remove(key)
             return
         }
-        val state = transcriptsFlow.value[key] ?: return
-        if (loads[key] != null) bufferedTranscriptEvents.getOrPut(key) { ArrayList() }.add(event)
-        val items = TranscriptReducer.apply(state.items, event)
-        if (items != state.items) {
-            val next = state.withItems(items)
-            setTranscript(key, next.copy(scrollAnchor = next.scrollAnchor?.restored(next.items, next.entries)))
+        val state = currentTranscript(key) ?: return
+        var bufferedChanged = false
+        if (loads[key] != null) {
+            bufferedTranscriptEvents.getOrPut(key) { ArrayList() }.add(event)
+            bufferedEventBytes[key] = (bufferedEventBytes[key] ?: 0) + eventCacheCost(event)
+            bufferedChanged = true
         }
-        cacheReleasedTranscript(key)
+        val isClosed = key !in activeTranscripts
+        val applied = TranscriptReducer.applyDetailed(state.items, event)
+        val streamingCache = isStreamingCacheEvent(event)
+        var itemsChanged = false
+        when (applied) {
+            TranscriptReducer.ApplyResult.Unchanged -> Unit
+            is TranscriptReducer.ApplyResult.Replaced -> {
+                itemsChanged = true
+                if (isClosed) {
+                    cachedItemBytes[key]?.let { existing ->
+                        cachedItemBytes[key] = existing - cacheCost(applied.oldItem) + cacheCost(applied.newItem)
+                    }
+                }
+                val next = state.withReplacedItem(applied.index, applied.oldItem, applied.newItem, applied.items)
+                val anchored =
+                    if (next.scrollAnchor != null) {
+                        next.copy(scrollAnchor = next.scrollAnchor.restored(next.items, next.entries))
+                    } else {
+                        next
+                    }
+                setTranscript(key, anchored, streamingCache = streamingCache)
+            }
+            is TranscriptReducer.ApplyResult.Appended -> {
+                itemsChanged = true
+                if (isClosed) {
+                    cachedItemBytes[key]?.let { existing ->
+                        cachedItemBytes[key] = existing + cacheCost(applied.newItem)
+                    }
+                }
+                val next = state.withAppendedItem(applied.newItem, applied.items)
+                val anchored =
+                    if (next.scrollAnchor != null) {
+                        next.copy(scrollAnchor = next.scrollAnchor.restored(next.items, next.entries))
+                    } else {
+                        next
+                    }
+                setTranscript(key, anchored, streamingCache = streamingCache)
+            }
+            is TranscriptReducer.ApplyResult.Full -> {
+                itemsChanged = true
+                cachedItemBytes.remove(key)
+                val next = state.withItems(applied.items)
+                val anchored =
+                    if (next.scrollAnchor != null) {
+                        next.copy(scrollAnchor = next.scrollAnchor.restored(next.items, next.entries))
+                    } else {
+                        next
+                    }
+                setTranscript(key, anchored, streamingCache = streamingCache)
+            }
+        }
+        if (isClosed && (itemsChanged || bufferedChanged || key !in cachedBytes)) {
+            if (inBatch) {
+                batchReleasedDirty.add(key)
+            } else {
+                cacheReleasedTranscript(key)
+            }
+        }
         // A run of work counts its items, and the ones a retry discarded cannot be taken out of the count.
-        if (event.kind == "retry" && !event.discarded.isNullOrEmpty() && state.items.any { it.work != null }) reloadTranscript(key)
+        if (event.kind == "retry" && !event.discarded.isNullOrEmpty() && state.items.any { it.work != null }) {
+            flushTranscriptBatch()
+            reloadTranscript(key)
+        }
     }
 
     /** Keeps recently viewed transcripts ready when the reader returns. */
@@ -2159,6 +2696,7 @@ class ThreadStore(
         workDetailAnchors.keys.removeAll { it.first == key }
         activeTranscripts.remove(key)
         cachedOrder.remove(key)
+        cachedItemBytes.remove(key)
         cacheReleasedTranscript(key)
     }
 
@@ -2166,38 +2704,50 @@ class ThreadStore(
         setTranscript(key, null)
         cachedOrder.remove(key)
         cachedBytes.remove(key)
+        cachedItemBytes.remove(key)
     }
 
-    private fun cancelTranscriptLoad(key: ThreadKey) {
+    private fun cancelTranscriptLoad(key: ThreadKey, recache: Boolean = true) {
         val load = loads.remove(key)
         load?.stagedItems = emptyList()
         load?.stagedBytes = 0
         bufferedTranscriptEvents.remove(key)
+        bufferedEventBytes.remove(key)
         deferredReloads.remove(key)
-        transcriptsFlow.value[key]?.let { if (it.loading) setTranscript(key, it.copy(loading = false)) }
-        cacheReleasedTranscript(key)
+        currentTranscript(key)?.let { if (it.loading) setTranscript(key, it.copy(loading = false)) }
+        if (recache) cacheReleasedTranscript(key)
         load?.job?.cancel()
         settle(key.host)
     }
 
+    internal fun cachedBytesFor(key: ThreadKey): Int? = cachedBytes[key]
+
     private fun cacheReleasedTranscript(key: ThreadKey) {
-        val state = transcriptsFlow.value[key]
+        val state = currentTranscript(key)
         if (key in activeTranscripts || state == null) return
         if (key !in cachedOrder) cachedOrder.add(key)
-        val buffered =
-            bufferedTranscriptEvents[key].orEmpty().sumOf { event ->
-                128 + (event.item?.let(::cacheCost) ?: 0) + event.items.orEmpty().sumOf(::cacheCost) +
-                    event.discarded.orEmpty().sumOf { it.utf8Size() }
-            }
-        cachedBytes[key] = buffered + (loads[key]?.stagedBytes ?: 0) + state.items.sumOf(::cacheCost)
+        val itemBytes = cachedItemBytes.getOrPut(key) { state.items.sumOf(::cacheCost) }
+        val buffered = bufferedEventBytes[key] ?: 0
+        cachedBytes[key] = buffered + (loads[key]?.stagedBytes ?: 0) + itemBytes
         var bytes = cachedBytes.values.sum()
         while (cachedOrder.size > CACHE_COUNT_LIMIT || (bytes > CACHE_BYTE_LIMIT && cachedOrder.isNotEmpty())) {
             val oldest = cachedOrder.removeAt(0)
             bytes -= cachedBytes.remove(oldest) ?: 0
+            cachedItemBytes.remove(oldest)
             setTranscript(oldest, null)
-            cancelTranscriptLoad(oldest)
+            cancelTranscriptLoad(oldest, recache = false)
         }
     }
+
+    private fun isStreamingCacheEvent(event: RuntimeEvent): Boolean =
+        event.status?.endsTurn != true &&
+            event.kind != "threadDeleted" &&
+            event.kind != "thread" &&
+            event.queued == null &&
+            (event.kind == "item" ||
+                event.kind == "tools" ||
+                event.kind == "compacting" ||
+                (event.kind == "status" && event.status?.turnUnfinished == true))
 
     companion object {
         fun hostFailureReason(e: Throwable): String = when (e) {
@@ -2226,6 +2776,9 @@ class ThreadStore(
         private const val PREFETCH_LIMIT = 4
         private const val CACHE_BYTE_LIMIT = 8 * 1024 * 1024
         private const val ANCHOR_PAGE_LIMIT = 20
+        private const val UPDATE_BATCH_LIMIT = 32
+        internal const val IDLE_CACHE_DEBOUNCE_MS = 500L
+        internal const val STREAMING_CACHE_DEBOUNCE_MS = 2_500L
 
         /** The texts read at once. */
         private const val BODY_CALLS = 4
@@ -2233,43 +2786,29 @@ class ThreadStore(
         /** Pages one "Load earlier" reads while they show nothing: 1,000 items of a host that sends 100 a page. */
         private const val EARLIER_PAGE_LIMIT = 10
 
-        private fun String.utf8Size(): Int {
-            var bytes = 0
-            var i = 0
-            val len = length
-            while (i < len) {
-                val c = this[i].code
-                when {
-                    c < 0x80 -> bytes += 1
-                    c < 0x800 -> bytes += 2
-                    c in 0xD800..0xDBFF && i + 1 < len && this[i + 1].code in 0xDC00..0xDFFF -> {
-                        bytes += 4
-                        i++
-                    }
-                    else -> bytes += 3
-                }
-                i++
-            }
-            return bytes
-        }
+        internal fun itemCacheCost(items: List<Item>): Int = items.sumOf(::cacheCost)
+
+        private fun eventCacheCost(event: RuntimeEvent): Int =
+            128 + (event.item?.let(::cacheCost) ?: 0) + event.items.orEmpty().sumOf(::cacheCost) +
+                event.discarded.orEmpty().sumOf { it.utf8ByteLength() }
 
         private fun cacheCost(item: Item): Int {
-            var bytes = 512 + item.text.utf8Size()
-            item.tool?.let { bytes += it.name.utf8Size() + (it.output?.utf8Size() ?: 0) + cacheCost(it.arguments) }
+            var bytes = 512 + item.text.utf8ByteLength()
+            item.tool?.let { bytes += it.name.utf8ByteLength() + (it.output?.utf8ByteLength() ?: 0) + cacheCost(it.arguments) }
             bytes += item.request?.questions.orEmpty().sumOf(::cacheCost)
             bytes += item.message?.questions.orEmpty().sumOf(::cacheCost)
             return bytes
         }
 
         private fun cacheCost(question: Question): Int =
-            question.question.utf8Size() + question.options.orEmpty().sumOf { it.utf8Size() } +
-                (question.answer?.text?.utf8Size() ?: 0) + question.answer?.selected.orEmpty().sumOf { it.utf8Size() }
+            question.question.utf8ByteLength() + question.options.orEmpty().sumOf { it.utf8ByteLength() } +
+                (question.answer?.text?.utf8ByteLength() ?: 0) + question.answer?.selected.orEmpty().sumOf { it.utf8ByteLength() }
 
         private fun cacheCost(value: JsonElement): Int =
             when (value) {
                 is JsonArray -> 32 + value.sumOf(::cacheCost)
-                is JsonObject -> 32 + value.entries.sumOf { 32 + it.key.utf8Size() + cacheCost(it.value) }
-                is JsonPrimitive -> if (value.isString) 32 + value.content.utf8Size() else 32
+                is JsonObject -> 32 + value.entries.sumOf { 32 + it.key.utf8ByteLength() + cacheCost(it.value) }
+                is JsonPrimitive -> if (value.isString) 32 + value.content.utf8ByteLength() else 32
             }
     }
 }

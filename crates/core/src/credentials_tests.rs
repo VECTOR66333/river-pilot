@@ -2682,6 +2682,12 @@ fn git_and_gh_start_only_where_their_output_is_redacted() -> anyhow::Result<()> 
         "command(\"gh\")",
         "grouped(\"git\")",
         "grouped(\"gh\")",
+        "grouped_with_env_path(\"git\"",
+        "grouped_with_env_path(\"gh\"",
+        "grouped_blocking(\"git\")",
+        "grouped_blocking(\"gh\")",
+        "grouped_blocking_with_env_path(\"git\"",
+        "grouped_blocking_with_env_path(\"gh\"",
         "Grouped::new(\"git\")",
         "Grouped::new(\"gh\")",
     ];
@@ -3178,5 +3184,78 @@ async fn a_configuration_reading_ends_what_its_git_left_and_reaps_git() -> anyho
             "the {reading} reading left git unreaped: {unreaped:?} of {leaders:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn ssh_arg_guard_catches_bundled_flags_and_o_options_pointing_into_shared_workspace()
+-> anyhow::Result<()> {
+    if let Some(shared_env) = std::env::var_os("RIVER_PILOT_TEST_SSH_ARG_SHARED_WS") {
+        let shared_ws = std::path::PathBuf::from(shared_env);
+        river_pilot_harness::environment::register_shared_workspace(&shared_ws);
+        let shared_cfg = shared_ws.join("ssh.conf");
+        let shared_cfg_str = shared_cfg.to_string_lossy().into_owned();
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+        assert!(crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&["-qF", &shared_cfg_str, "example.com"])
+        ));
+        assert!(crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&[&format!("-qF{shared_cfg_str}"), "example.com"])
+        ));
+        assert!(crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&[
+                "-o",
+                &format!("IdentityFile = {shared_cfg_str}"),
+                "example.com"
+            ])
+        ));
+        assert!(crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&[&format!("-oInclude {shared_cfg_str}"), "example.com"])
+        ));
+        let eq_cfg = shared_ws.join("a=b.conf").to_string_lossy().into_owned();
+        assert!(crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&["-o", &format!("Include {eq_cfg}"), "example.com"])
+        ));
+        assert!(crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&[
+                "-o",
+                &format!("ProxyCommand {shared_cfg_str} --x=1 %h"),
+                "example.com"
+            ])
+        ));
+        assert!(!crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&["-l", "-F", "--", "-F", &shared_cfg_str])
+        ));
+        assert!(!crate::credentials::ssh_args_reference_shared_workspace(
+            None,
+            &s(&["-q", "-o", "BatchMode=yes", "example.com"])
+        ));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let shared_ws = dir.path().join("shared-ws");
+    fs_err::create_dir_all(&shared_ws)?;
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "credentials_tests::ssh_arg_guard_catches_bundled_flags_and_o_options_pointing_into_shared_workspace",
+            "--nocapture",
+        ])
+        .env("RIVER_PILOT_TEST_SSH_ARG_SHARED_WS", &shared_ws)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "ssh arg guard child failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }

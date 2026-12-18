@@ -4767,6 +4767,25 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
     );
     assert!(!core.state.config.lock().sidebar.fold_idle);
 
+    let sidebar_tabs_ok = crate::session::handle_in_with_session_policy(
+        &core,
+        Actor::User,
+        Request::Act {
+            action: crate::action::Action::SetConfig {
+                patch: json!({"sidebarTabs": {"needsYou": true}}),
+            },
+        },
+        None,
+        shared_policy.clone(),
+        true,
+    )
+    .await;
+    assert!(
+        sidebar_tabs_ok.is_ok(),
+        "shared_client should permit SetConfig sidebarTabs.needsYou: {sidebar_tabs_ok:?}"
+    );
+    assert!(core.state.config.lock().sidebar_tabs.needs_you);
+
     let pr_links_ok = crate::session::handle_in_with_session_policy(
         &core,
         Actor::User,

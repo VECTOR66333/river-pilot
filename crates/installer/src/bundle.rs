@@ -588,6 +588,15 @@ fn plist_string(bundle: &Path, key: &str) -> Result<Option<String>> {
     ))
 }
 
+pub(crate) fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match fs_err::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs_err::remove_dir_all(path),
+        Ok(_) => fs_err::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Creates (or replaces) the staging parent directory for `staging` (and
 /// ensures `staging_root`, when given, is an owner-only `0700` real directory)
 /// with owner-only permissions (`0700` on Unix) and verifies it is a real
@@ -604,41 +613,16 @@ pub(crate) fn prepare_staging_dir(staging: &Path, staging_root: Option<&Path>) -
     {
         fs_err::create_dir_all(parent)?;
     }
-    match directory.symlink_metadata() {
-        Ok(meta) if meta.file_type().is_dir() => {
-            fs_err::remove_dir_all(directory).context("Removing previous update staging files")?;
-        }
-        Ok(_) => {
-            fs_err::remove_file(directory).context("Removing previous update staging entry")?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("Inspecting staging directory {}", directory.display()));
-        }
-    }
+    remove_entry(directory).context("Removing previous update staging files")?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::DirBuilderExt;
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
         builder
             .create(directory)
             .with_context(|| format!("Creating staging directory {}", directory.display()))?;
-        fs_err::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-        let meta = fs_err::symlink_metadata(directory)?;
-        ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-            "Staging path {} is not a real directory",
-            directory.display()
-        );
-        let euid = rustix::process::geteuid().as_raw();
-        ensure!(
-            meta.uid() == euid,
-            "Staging directory {} is owned by uid {}, expected {euid}",
-            directory.display(),
-            meta.uid()
-        );
+        verify_private_unix_dir(directory)?;
     }
     #[cfg(windows)]
     {
@@ -656,6 +640,26 @@ pub(crate) fn prepare_staging_dir(staging: &Path, staging_root: Option<&Path>) -
         fs_err::create_dir(directory)?;
     }
     Ok(directory.to_owned())
+}
+
+#[cfg(unix)]
+fn verify_private_unix_dir(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = fs_err::symlink_metadata(directory)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.file_type().is_dir(),
+        "Staging path {} is not a real directory",
+        directory.display()
+    );
+    let euid = rustix::process::geteuid().as_raw();
+    ensure!(
+        meta.uid() == euid,
+        "Staging directory {} is owned by uid {}, expected {euid}",
+        directory.display(),
+        meta.uid()
+    );
+    fs_err::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 fn ensure_private_dir(directory: &Path) -> Result<()> {
@@ -680,14 +684,7 @@ fn ensure_private_dir(directory: &Path) -> Result<()> {
                 builder.mode(0o700);
                 match builder.create(directory) {
                     Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let meta = fs_err::symlink_metadata(directory)?;
-                        ensure!(
-                            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-                            "Staging path {} is not a real directory",
-                            directory.display()
-                        );
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(error) => {
                         return Err(error).with_context(|| {
                             format!("Creating staging directory {}", directory.display())
@@ -717,23 +714,7 @@ fn ensure_private_dir(directory: &Path) -> Result<()> {
         .and_then(|sec| sec.create_dir_all(directory))
         .with_context(|| format!("Protecting staging directory {}", directory.display()))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = fs_err::symlink_metadata(directory)?;
-        ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-            "Staging path {} is not a real directory",
-            directory.display()
-        );
-        let euid = rustix::process::geteuid().as_raw();
-        ensure!(
-            meta.uid() == euid,
-            "Staging directory {} is owned by uid {}, expected {euid}",
-            directory.display(),
-            meta.uid()
-        );
-        fs_err::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
-    }
+    verify_private_unix_dir(directory)?;
     Ok(())
 }
 
@@ -741,21 +722,33 @@ fn ensure_private_dir(directory: &Path) -> Result<()> {
 /// anything there. The running app is never touched.
 pub fn extract(bytes: &[u8], staging: &Path, staging_root: Option<&Path>) -> Result<()> {
     let directory = prepare_staging_dir(staging, staging_root)?;
-    tar::Archive::new(GzDecoder::new(Cursor::new(bytes)))
-        .unpack(&directory)
-        .context("Extracting the verified River Pilot update")?;
-    let mut entries = fs_err::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.retain(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"._"));
-    ensure!(
-        entries.len() == 1 && entries[0].path() == staging,
-        "The River Pilot update must contain exactly one {}",
-        staging.file_name().unwrap_or_default().to_string_lossy()
-    );
-    ensure!(
-        executable(staging).is_file(),
-        "The River Pilot update does not contain a valid app bundle"
-    );
-    Ok(())
+    let extracted = (|| -> Result<()> {
+        tar::Archive::new(GzDecoder::new(Cursor::new(bytes)))
+            .unpack(&directory)
+            .context("Extracting the verified River Pilot update")?;
+        let mut entries = fs_err::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.retain(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"._"));
+        ensure!(
+            entries.len() == 1 && entries[0].path() == staging,
+            "The River Pilot update must contain exactly one {}",
+            staging.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let staging_meta = fs_err::symlink_metadata(staging)?;
+        ensure!(
+            !staging_meta.file_type().is_symlink() && staging_meta.file_type().is_dir(),
+            "The River Pilot update does not contain a real app bundle directory"
+        );
+        let exe_meta = fs_err::symlink_metadata(executable(staging)).ok();
+        ensure!(
+            exe_meta.is_some_and(|meta| meta.file_type().is_file()),
+            "The River Pilot update does not contain a valid app bundle"
+        );
+        Ok(())
+    })();
+    if extracted.is_err() {
+        let _ = remove_entry(&directory);
+    }
+    extracted
 }
 
 #[cfg(target_os = "windows")]
@@ -1785,6 +1778,118 @@ mod tests {
             )
             .unwrap();
             assert_eq!(package_manager(&bundle).as_deref(), Some("rpm"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_rejects_corrupt_truncated_and_symlinked_archives_without_leaving_staging() {
+        use flate2::{Compression, write::GzEncoder};
+
+        let root = tempfile::tempdir().unwrap();
+        let staging_root = root.path().join("staging-root");
+        let slot = staging_root.join("slot");
+        let bundle_dir_name = if cfg!(target_os = "macos") {
+            "River Pilot.app"
+        } else {
+            "River Pilot"
+        };
+        let staging = slot.join(bundle_dir_name);
+
+        for bad in [&b""[..], &b"not-gzip"[..], &[0x1f, 0x8b, 0x08, 0x00, 0x00]] {
+            assert!(extract(bad, &staging, Some(&staging_root)).is_err());
+            assert!(
+                fs_err::symlink_metadata(&slot).is_err(),
+                "failed extract must remove half-extracted staging dir"
+            );
+        }
+
+        let mut tar_buf = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut tar_buf, Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            let exe_rel = executable(Path::new(bundle_dir_name));
+            builder
+                .append_link(&mut header, exe_rel, "/bin/sh")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(extract(&tar_buf, &staging, Some(&staging_root)).is_err());
+        assert!(fs_err::symlink_metadata(&slot).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seeded_chaos_swap_failure_injection_preserves_recovery_invariants() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+        }
+
+        let write_ver = |dir: &Path, id: &str| {
+            fs_err::create_dir_all(dir).unwrap();
+            if cfg!(target_os = "macos") {
+                fs_err::create_dir_all(dir.join("Contents")).unwrap();
+                fs_err::write(
+                    dir.join("Contents/Info.plist"),
+                    format!(
+                        "<dict><key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string><key>RiverPilotBuildID</key><string>{id}</string></dict>"
+                    ),
+                )
+                .unwrap();
+            } else {
+                fs_err::write(
+                    dir.join(LINUX_INFO),
+                    format!(r#"{{"CFBundleIdentifier":"{BUNDLE_ID}","RiverPilotBuildID":"{id}"}}"#),
+                )
+                .unwrap();
+            }
+        };
+
+        let mut rng = Rng(0xbadc_0ffe_e123_4567);
+        let old_id = BuildId::parse("261120-aaaaaaaa").unwrap();
+        let new_id = BuildId::parse("261121-bbbbbbbb").unwrap();
+        for round in 0..30usize {
+            let root = tempfile::tempdir().unwrap();
+            let app = root.path().join("river-pilot");
+            let staged = root.path().join("staging").join("river-pilot");
+            write_ver(&app, old_id.as_str());
+            write_ver(&staged, new_id.as_str());
+
+            let fail_at = ((rng.next() as usize) % 4) + 1;
+            let calls = std::cell::Cell::new(0usize);
+            let swapped = swap_three_step_with(&staged, &app, |from, to| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n == fail_at {
+                    return Err(std::io::Error::other(format!("injected fail {round}/{n}")));
+                }
+                fs_err::rename(from, to)
+            });
+
+            if swapped.is_ok() {
+                assert_eq!(installed(&app).as_ref(), Some(&new_id));
+            } else {
+                recover_interrupted_swap(&app, &staged, Some(&old_id)).unwrap();
+                let current = installed(&app);
+                assert!(
+                    current.as_ref() == Some(&old_id) || current.as_ref() == Some(&new_id),
+                    "round {round} (fail_at={fail_at}): unexpected app build {current:?}"
+                );
+                assert!(!has_pending_swap_recovery(&app));
+            }
         }
     }
 }

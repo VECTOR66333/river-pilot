@@ -295,6 +295,8 @@ impl Store {
             scheduled: false,
             to: None,
             peer: None,
+            awaits_read: false,
+            read_at: None,
         };
         Ok(item)
     }
@@ -597,6 +599,7 @@ impl Store {
                 at.clone(),
             );
             reply.request = message.answered_request();
+            reply.awaits_read = true;
             let mut reply = json!(reply);
             tx.execute(
                 "INSERT INTO events(at,thread_id,body) VALUES(?1,?2,?3)",

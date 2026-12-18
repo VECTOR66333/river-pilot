@@ -402,10 +402,7 @@ pub(crate) fn summary(conn: &Connection, thread: &str) -> Result<(Option<Value>,
         .rfind(|entry| entry["kind"] != "work")
         .map(|entry| {
             let text = entry["text"].as_str().unwrap_or_default();
-            let mut end = text.len().min(PREVIEW);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = text.floor_char_boundary(text.len().min(PREVIEW));
             json!({"seq": entry["seq"], "kind": entry["kind"], "at": entry["at"], "text": text[..end]})
         });
     Ok((last, working))

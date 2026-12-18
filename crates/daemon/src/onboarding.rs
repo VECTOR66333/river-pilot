@@ -111,7 +111,15 @@ fn profile(dirs: &Dirs) -> Value {
 
 fn github_status() -> Value {
     const GH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-    let status = river_pilot_harness::environment::Grouped::new("gh")
+    let Ok(mut status_cmd) = river_pilot_harness::environment::grouped_blocking("gh") else {
+        return json!({
+            "ok": false,
+            "optional": true,
+            "installed": false,
+            "next": "Optional: could not run GitHub CLI (`gh`) right now. Install `gh` or check your PATH if you use GitHub PR tools."
+        });
+    };
+    let status = status_cmd
         .args(["auth", "status", "--active", "--json", "hosts"])
         .output_blocking(
             Some(GH_CHECK_TIMEOUT),
@@ -144,7 +152,15 @@ fn github_status() -> Value {
             "next": "Optional: skip for now, or run `gh auth login` later for GitHub PR tools."
         });
     }
-    let repo = river_pilot_harness::environment::Grouped::new("gh")
+    let Ok(mut repo_cmd) = river_pilot_harness::environment::grouped_blocking("gh") else {
+        return json!({
+            "ok": false,
+            "optional": true,
+            "installed": false,
+            "next": "Optional: could not run GitHub CLI (`gh`) right now. Install `gh` or check your PATH if you use GitHub PR tools."
+        });
+    };
+    let repo = repo_cmd
         .args(["repo", "view", "cli/cli", "--json", "nameWithOwner"])
         .output_blocking(
             Some(GH_CHECK_TIMEOUT),
@@ -255,4 +271,62 @@ fn set_workspace(dirs: &Dirs, path: &Path, as_json: bool) -> Result<()> {
         println!("Default working folder: {}", config.default_workspace);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn github_status_refuses_shared_gh_wrapper() -> Result<()> {
+        if let Some(shared_ws) = std::env::var_os("RIVER_PILOT_TEST_ONBOARD_SHARED_WS") {
+            let marker =
+                PathBuf::from(std::env::var_os("RIVER_PILOT_TEST_ONBOARD_MARKER").unwrap());
+            river_pilot_harness::environment::register_shared_workspace(PathBuf::from(shared_ws));
+            let status = github_status();
+            assert_eq!(status["installed"], json!(false), "{status}");
+            assert_eq!(status["ok"], json!(false), "{status}");
+            assert!(
+                !marker.exists(),
+                "standalone onboarding must not execute a `gh` symlinked into a shared checkout"
+            );
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let shared_ws = dir.path().join("shared-ws");
+        let evil_bin = dir.path().join("evil-bin");
+        let marker = dir.path().join("gh-wrapper-ran");
+        fs_err::create_dir_all(&shared_ws)?;
+        fs_err::create_dir_all(&evil_bin)?;
+        let wrapper = shared_ws.join("gh-wrapper");
+        fs_err::write(
+            &wrapper,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )?;
+        fs_err::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink(&wrapper, evil_bin.join("gh"))?;
+        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let evil_path = format!("{}:{base_path}", evil_bin.display());
+
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "onboarding::tests::github_status_refuses_shared_gh_wrapper",
+                "--nocapture",
+            ])
+            .env("PATH", &evil_path)
+            .env("RIVER_PILOT_TEST_ONBOARD_SHARED_WS", &shared_ws)
+            .env("RIVER_PILOT_TEST_ONBOARD_MARKER", &marker)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "onboarding child failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!marker.exists());
+        Ok(())
+    }
 }

@@ -995,13 +995,24 @@ fn read_dir<T: for<'de> Deserialize<'de>>(dir: &Path, suffix: &str) -> Result<Ve
         if !name.ends_with(suffix) {
             continue;
         }
-        let decoded = fs_err::read(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| serde_json::from_slice::<T>(&bytes).map_err(Into::into));
-        match decoded {
+        let bytes = match fs_err::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(
+                    path = %path.display(),
+                    error = %format!("{error:#}"),
+                    "could not read compose file; leaving in place"
+                );
+                continue;
+            }
+        };
+        match serde_json::from_slice::<T>(&bytes) {
             Ok(value) => values.push(value),
             Err(error) => {
-                let aside = path.with_extension("unreadable");
+                let mut aside = path.with_extension("unreadable");
+                if aside.exists() {
+                    aside = path.with_extension(format!("unreadable-{}", uuid::Uuid::new_v4()));
+                }
                 warn!(
                     path = %path.display(),
                     aside = %aside.display(),
@@ -1021,12 +1032,29 @@ fn read_dir<T: for<'de> Deserialize<'de>>(dir: &Path, suffix: &str) -> Result<Ve
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let mut file = fs_err::File::create(&temporary)?;
+    struct Cleanup(Option<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(tmp) = &self.0 {
+                let _ = fs_err::remove_file(tmp);
+            }
+        }
+    }
+    let mut cleanup = Cleanup(Some(temporary.clone()));
+    let mut open = fs_err::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let mut file = open.open(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()
         .with_context(|| format!("syncing {}", temporary.display()))?;
     drop(file);
     fs_err::rename(&temporary, path)?;
+    cleanup.0 = None;
     sync_dir(path)
 }
 

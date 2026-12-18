@@ -29,23 +29,22 @@ export function threadReference(href: string | undefined): string | undefined {
   return match ? match[1] : undefined;
 }
 
+function sanitizeMentionLabel(title: string, fallback: string, collapseSpaces = false): string {
+  const cleaned = title.replace(/[[\]\\\r\n]/g, ' ');
+  return (collapseSpaces ? cleaned.replace(/\s+/g, ' ') : cleaned).trim() || fallback;
+}
+
 /** The one written form of a thread reference: the link the composer inserts
  * for a chosen thread and the text "Copy thread reference" puts on the
  * clipboard. Pasted anywhere in a message it renders as the same chip. */
 export function mentionToken(thread: Pick<MentionCandidate, 'id' | 'title'>): string {
-  const label = thread.title.replace(/[[\]]/g, ' ').trim() || thread.id;
-  return `[@${label}](thread:${thread.id})`;
+  return `[@${sanitizeMentionLabel(thread.title, thread.id)}](thread:${thread.id})`;
 }
 
 /** The written form of a brief reference inserted into the composer or copied
  * from a brief. Renders as a brief chip in the composer and in sent messages. */
 export function briefMentionToken(brief: Pick<PlanSummary, 'id' | 'title'>): string {
-  const label =
-    brief.title
-      .replace(/[[\]\\\r\n]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim() || brief.id;
-  return `[${label}](brief:${brief.id})`;
+  return `[${sanitizeMentionLabel(brief.title, brief.id, true)}](brief:${brief.id})`;
 }
 
 /** The `@query` under the caret, as the span it occupies in `text`. */

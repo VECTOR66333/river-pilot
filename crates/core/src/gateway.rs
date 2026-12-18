@@ -278,7 +278,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let at = self.now()?;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.write_transaction()?;
         let mut digests = Vec::with_capacity(per_subscriber.len());
         for (subscriber, watched) in per_subscriber {
             let listing = watched

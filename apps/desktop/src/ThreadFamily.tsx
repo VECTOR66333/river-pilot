@@ -1,5 +1,5 @@
 import { type CSSProperties, type ReactNode } from 'react';
-import { branchContains, delegatedCounts, type ThreadBranch } from './threadTree';
+import { delegatedCounts, shownChildren, type ThreadBranch } from './threadTree';
 
 interface Props {
   branch: ThreadBranch;
@@ -22,9 +22,7 @@ export function ThreadFamily({
   style,
   renderRow,
 }: Props) {
-  const children = branch.children.filter(
-    (child) => child.thread.delegation !== 'finished' || branchContains(child, selected),
-  );
+  const children = shownChildren(branch, selected);
   return (
     <div className={`thread-family ${className}`} data-depth={depth} style={style}>
       {renderRow(branch, depth, delegatedCounts(branch))}

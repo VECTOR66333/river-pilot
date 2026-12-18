@@ -14,7 +14,10 @@
 use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use jni::{
@@ -22,6 +25,7 @@ use jni::{
     objects::{GlobalRef, JClass, JObject},
     sys::{JNI_ERR, JNI_VERSION_1_6, jint},
 };
+use parking_lot::Mutex;
 use tracing::warn;
 
 /// The class whose method is bound, by its JNI name.
@@ -30,6 +34,8 @@ const CLASS: &str = "ai/river/pilot/kit/MobileCore";
 /// The application context, held for the process's life and never freed:
 /// iroh's resolver reads it whenever it looks up the system's DNS servers.
 static CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
 ///
@@ -104,39 +110,65 @@ fn report(text: &str) {
 }
 
 /// `MobileCore.installAndroidContext(context)`: keeps the application context
-/// and, on Android, hands iroh the JVM and that context. A second call does
-/// nothing; nothing panics across the boundary.
+/// and, on Android, hands iroh the JVM and that context. A second call waits
+/// until the first has finished and otherwise does nothing; nothing panics
+/// across the boundary.
 extern "system" fn install(env: JNIEnv, _class: JClass, context: JObject) {
     let installed = catch_unwind(AssertUnwindSafe(|| -> jni::errors::Result<()> {
         if context.is_null() {
             warn!("ignoring null Android context");
             return Ok(());
         }
-        if CONTEXT.get().is_some() {
+        if INSTALLED.load(Ordering::Acquire) {
             return Ok(());
         }
-        let global = env.new_global_ref(context)?;
-        let vm = env.get_java_vm()?;
-        let raw_context = global.as_obj().as_raw();
-        if CONTEXT.set(global).is_err() {
+        let _guard = INSTALL_LOCK.lock();
+        if INSTALLED.load(Ordering::Acquire) {
             return Ok(());
         }
-        #[cfg(target_os = "android")]
-        // SAFETY: both pointers stay valid for the process's life: the JVM's
-        // own, and a global reference that is never freed.
-        unsafe {
-            river_pilot_net::iroh::dns::install_android_jni_context(
-                vm.get_java_vm_pointer().cast(),
-                raw_context.cast(),
-            );
+        let result = (|| -> jni::errors::Result<()> {
+            let vm = env.get_java_vm()?;
+            let raw_context = if let Some(existing) = CONTEXT.get() {
+                existing.as_obj().as_raw()
+            } else {
+                let global = env.new_global_ref(context)?;
+                CONTEXT.get_or_init(|| global).as_obj().as_raw()
+            };
+            #[cfg(target_os = "android")]
+            // SAFETY: both pointers stay valid for the process's life: the JVM's
+            // own, and a global reference that is never freed.
+            unsafe {
+                river_pilot_net::iroh::dns::install_android_jni_context(
+                    vm.get_java_vm_pointer().cast(),
+                    raw_context.cast(),
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = (vm, raw_context);
+            INSTALLED.store(true, Ordering::Release);
+            Ok(())
+        })();
+        if result.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = (vm, raw_context);
-        Ok(())
+        result
     }));
     match installed {
         Ok(Ok(())) => {}
         Ok(Err(error)) => report(&format!("installing the Android context failed: {error}")),
         Err(_) => report("installing the Android context panicked"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jni_on_load_rejects_null_vm_without_panicking() {
+        // SAFETY: passing null explicitly exercises the null-pointer error path.
+        let version = unsafe { JNI_OnLoad(std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(version, JNI_ERR);
     }
 }

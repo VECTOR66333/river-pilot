@@ -8,7 +8,7 @@ import {
 } from '../src/transcripts';
 import { applyMetadataEvent } from '../src/state';
 import type { Changes } from '../src/rows';
-import type { Item, Snapshot, Thread } from '../src/types';
+import type { Item, RuntimeEvent, Snapshot, Thread } from '../src/types';
 
 function item(seq: number, patch: Partial<Item> = {}): Item {
   return {
@@ -1308,56 +1308,559 @@ describe('transcript cache', () => {
     expect(cache.get('a').items).toHaveLength(1);
   });
 
-  it('trims an idle thread that grew past its latest page back to the newest 150 items while keeping open controls', async () => {
+  it('keeps every page of a thread the user leaves, so a return renders it with no read', async () => {
     const fetch = vi.fn(async (_threadId: string, before?: number) => {
-      if (before === undefined) {
-        return page(
-          Array.from({ length: 100 }, (_, i) =>
-            i === 0 ? item(201, { kind: 'approval', state: 'pending' }) : item(201 + i),
-          ),
-          201,
-        );
-      }
+      const top = before ?? 501;
+      const from = Math.max(1, top - 100);
       return page(
-        Array.from({ length: 100 }, (_, i) => item(before - 100 + i)),
-        before - 100 > 0 ? before - 100 : null,
+        Array.from({ length: top - from }, (_, i) => item(from + i)),
+        from > 1 ? from : null,
       );
     });
     const cache = createTranscriptCache(fetch);
     const stop = cache.subscribe('a', vi.fn());
     await cache.ensure('a');
-    // Append 120 newer items while subscribed so the cache holds 220 items.
-    for (let seq = 301; seq <= 420; seq++) cache.applyRows(changes([item(seq)]));
-    expect(cache.get('a').items).toHaveLength(220);
+    await cache.earlier('a');
+    await cache.earlier('a');
+    for (let seq = 501; seq <= 620; seq++) cache.applyRows(changes([item(seq)]));
+    const held = cache.get('a');
+    expect(held.items).toHaveLength(420);
+    expect(held.before).toBe(201);
 
-    // Once all subscribers leave, the cache trims to the newest 150 items plus the open approval.
     stop();
     await Promise.resolve();
-    const trimmed = cache.get('a');
-    expect(trimmed.loaded).toBe(true);
-    expect(trimmed.items[0]).toMatchObject({ id: 'item-201', kind: 'approval', state: 'pending' });
-    expect(trimmed.items).toHaveLength(151);
-    expect(trimmed.items[1].seq).toBe(271);
-    expect(trimmed.items.at(-1)?.seq).toBe(420);
-    expect(trimmed.before).toBe(271);
+    await Promise.resolve();
+    expect(cache.get('a')).toBe(held);
 
-    // Scrolling up resumes cleanly from the trimmed cursor.
-    await cache.earlier('a');
-    expect(fetch).toHaveBeenLastCalledWith('a', 271);
+    const back = cache.subscribe('a', vi.fn());
+    await cache.ensure('a');
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(cache.get('a')).toBe(held);
+    back();
   });
 
-  it('retains a resolved question whose answer has not been persisted as a user row yet', async () => {
-    const queuedQuestion = item(50, {
-      id: 'q-queued',
+  it('continues the loaded range when a warm peer thread refreshes on return', async () => {
+    const fetch = vi.fn(async (threadId: string, before?: number) => {
+      if (before === 201)
+        return page(
+          Array.from({ length: 100 }, (_, i) => item(101 + i, { threadId })),
+          101,
+          threadId,
+        );
+      const fresh = fetch.mock.calls.filter(([, cursor]) => cursor === undefined).length > 1;
+      const from = fresh ? 211 : 201;
+      return page(
+        Array.from({ length: 100 }, (_, i) =>
+          item(from + i, { threadId, text: fresh ? `fresh ${from + i}` : `Message ${from + i}` }),
+        ),
+        from,
+        threadId,
+      );
+    });
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    await cache.earlier('peer');
+    expect(cache.get('peer').items).toHaveLength(200);
+    leave();
+    await Promise.resolve();
+
+    const back = cache.subscribe('peer', vi.fn());
+    await vi.waitFor(() => expect(cache.get('peer').items.at(-1)?.seq).toBe(310));
+    const state = cache.get('peer');
+    expect(state.before).toBe(101);
+    expect(state.items.map((entry) => entry.seq)).toEqual(
+      Array.from({ length: 210 }, (_, i) => 101 + i),
+    );
+    expect(state.items.find((entry) => entry.seq === 250)?.text).toBe('fresh 250');
+    expect(state.items.find((entry) => entry.seq === 150)?.text).toBe('Message 150');
+    back();
+  });
+
+  /** The loaded seqs from the cursor up hold no gap, so `earlier()` can reach every missing item. */
+  function contiguous(cache: ReturnType<typeof createTranscriptCache>, threadId: string) {
+    const { items, before } = cache.get(threadId);
+    const seqs = items.map((entry) => entry.seq!).filter((seq) => before === null || seq >= before);
+    return seqs.every((seq, i) => i === 0 || seq === seqs[i - 1] + 1);
+  }
+
+  const peerPages = (pages: Record<string, [number, number, number | null]>) =>
+    vi.fn(async (threadId: string, before?: number) => {
+      const key = String(before ?? 'latest');
+      const queue = pages[key];
+      const [from, to, cursor] = queue;
+      return page(
+        Array.from({ length: to - from + 1 }, (_, i) => item(from + i, { threadId })),
+        cursor,
+        threadId,
+      );
+    });
+
+  it('rebuilds a returning peer thread whose latest page starts past the end of its last read', async () => {
+    const latest = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(i + 1, { threadId: 'peer' })),
+          null,
+          'peer',
+        ),
+      )
+      .mockReturnValueOnce(latest.promise);
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    leave();
+    await Promise.resolve();
+    cache.applyLive('peer', item(150, { threadId: 'peer' }));
+
+    const back = cache.subscribe('peer', vi.fn());
+    cache.applyLive('peer', item(301, { threadId: 'peer' }));
+    latest.resolve(
+      page(
+        Array.from({ length: 100 }, (_, i) => item(i + 202, { threadId: 'peer' })),
+        202,
+        'peer',
+      ),
+    );
+    await vi.waitFor(() => expect(cache.get('peer').before).toBe(202));
+    expect(contiguous(cache, 'peer')).toBe(true);
+    back();
+  });
+
+  it('keeps a peer range through the reread that confirms a selection', async () => {
+    const fetch = peerPages({
+      latest: [211, 310, 211],
+      '211': [111, 210, 111],
+    });
+    fetch
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(201 + i, { threadId: 'peer' })),
+          201,
+          'peer',
+        ),
+      )
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(101 + i, { threadId: 'peer' })),
+          101,
+          'peer',
+        ),
+      );
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    await cache.earlier('peer');
+    leave();
+    await Promise.resolve();
+
+    const back = cache.subscribe('peer', vi.fn());
+    await vi.waitFor(() => expect(cache.get('peer').items.at(-1)?.seq).toBe(310));
+    // The owner confirms the Focus and the window reads the thread again.
+    cache.reread(['peer'], true);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(cache.get('peer').loading).toBe(false));
+    expect(cache.get('peer').before).toBe(101);
+    expect(cache.get('peer').items).toHaveLength(210);
+    expect(contiguous(cache, 'peer')).toBe(true);
+    back();
+  });
+
+  it('reads back to a control the snapshot settled before continuing a peer range', async () => {
+    const tool = item(1, { id: 'tool-1', threadId: 'peer', kind: 'tool', state: 'running' });
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(
+        page(
+          [tool, ...Array.from({ length: 99 }, (_, i) => item(i + 2, { threadId: 'peer' }))],
+          null,
+          'peer',
+        ),
+      )
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(i + 11, { threadId: 'peer' })),
+          11,
+          'peer',
+        ),
+      );
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    leave();
+    await Promise.resolve();
+    cache.reread(['peer'], true);
+    cache.reconcileControls(['peer'], []);
+
+    const back = cache.subscribe('peer', vi.fn());
+    await vi.waitFor(() => expect(cache.get('peer').before).toBe(11));
+    back();
+  });
+
+  it('reads back to a control the snapshot settled while a peer refresh was in flight', async () => {
+    const tool = item(1, { id: 'tool-1', threadId: 'peer', kind: 'tool', state: 'running' });
+    const latest = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(
+        page(
+          [tool, ...Array.from({ length: 99 }, (_, i) => item(i + 2, { threadId: 'peer' }))],
+          null,
+          'peer',
+        ),
+      )
+      .mockReturnValueOnce(latest.promise);
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    leave();
+    await Promise.resolve();
+
+    const back = cache.subscribe('peer', vi.fn());
+    cache.reconcileControls(['peer'], []);
+    latest.resolve(
+      page(
+        Array.from({ length: 100 }, (_, i) => item(i + 11, { threadId: 'peer' })),
+        11,
+        'peer',
+      ),
+    );
+    await vi.waitFor(() => expect(cache.get('peer').before).toBe(11));
+    back();
+  });
+
+  it('keeps a control the snapshot settled during a read out of the range that read certifies', async () => {
+    const tool = item(1, { id: 'tool-1', threadId: 'peer', kind: 'tool', state: 'running' });
+    const first = Array.from({ length: 99 }, (_, i) => item(i + 2, { threadId: 'peer' }));
+    const refresh = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([tool, ...first], null, 'peer'))
+      .mockReturnValueOnce(refresh.promise)
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(i + 11, { threadId: 'peer' })),
+          11,
+          'peer',
+        ),
+      );
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    leave();
+    await Promise.resolve();
+
+    const back = cache.subscribe('peer', vi.fn());
+    cache.reconcileControls(['peer'], []);
+    cache.reread(['peer'], true);
+    refresh.resolve(page([tool, ...first], null, 'peer'));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(cache.get('peer').before).toBe(11));
+    fetch.mockResolvedValueOnce(
+      page(
+        [{ ...tool, state: 'complete', text: 'final output' }, ...first.slice(0, 9)],
+        null,
+        'peer',
+      ),
+    );
+    await cache.earlier('peer');
+    expect(cache.get('peer').items.find((entry) => entry.id === 'tool-1')).toMatchObject({
+      state: 'complete',
+      text: 'final output',
+    });
+    back();
+  });
+
+  it('reads a control the snapshot settled after a continuing refresh back in on scroll', async () => {
+    const tool = item(150, { id: 'tool-150', threadId: 'peer', kind: 'tool', state: 'running' });
+    const loaded = Array.from({ length: 200 }, (_, i) =>
+      i === 49 ? tool : item(101 + i, { threadId: 'peer' }),
+    );
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page(loaded.slice(100), 201, 'peer'))
+      .mockResolvedValueOnce(page(loaded.slice(0, 100), 101, 'peer'))
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(211 + i, { threadId: 'peer' })),
+          211,
+          'peer',
+        ),
+      );
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    await cache.earlier('peer');
+    leave();
+    await Promise.resolve();
+
+    const back = cache.subscribe('peer', vi.fn());
+    await vi.waitFor(() => expect(cache.get('peer').items.at(-1)?.seq).toBe(310));
+    expect(cache.get('peer').before).toBe(101);
+    cache.reconcileControls(['peer'], []);
+    expect(cache.get('peer').before).toBe(151);
+    fetch.mockResolvedValueOnce(
+      page(
+        Array.from({ length: 100 }, (_, i) =>
+          i === 99
+            ? { ...tool, state: 'complete' as const, text: 'final output' }
+            : item(51 + i, { threadId: 'peer' }),
+        ),
+        51,
+        'peer',
+      ),
+    );
+    await cache.earlier('peer');
+    expect(fetch).toHaveBeenLastCalledWith('peer', 151);
+    expect(cache.get('peer').items.find((entry) => entry.id === 'tool-150')).toMatchObject({
+      state: 'complete',
+      text: 'final output',
+    });
+    back();
+  });
+
+  it('reads an older page again from the cursor a settled control moved while it was read', async () => {
+    const tool = item(250, { id: 'tool-250', kind: 'tool', state: 'running' });
+    const older = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => (i === 49 ? tool : item(201 + i))),
+          201,
+        ),
+      )
+      .mockReturnValueOnce(older.promise);
+    const cache = createTranscriptCache(fetch);
+    const stop = cache.subscribe('a', vi.fn());
+    await cache.ensure('a');
+    const reading = cache.earlier('a');
+    cache.reconcileControls(['a'], []);
+    expect(cache.get('a').before).toBe(251);
+    fetch.mockResolvedValueOnce(
+      page(
+        Array.from({ length: 50 }, (_, i) =>
+          i === 49 ? { ...tool, state: 'complete' as const, text: 'final output' } : item(201 + i),
+        ),
+        201,
+      ),
+    );
+    older.resolve(
+      page(
+        Array.from({ length: 100 }, (_, i) => item(101 + i)),
+        101,
+      ),
+    );
+    await reading;
+    await vi.waitFor(() => expect(cache.get('a').before).toBe(201));
+    expect(fetch).toHaveBeenLastCalledWith('a', 251);
+    expect(cache.get('a').items.map((entry) => entry.seq)).toEqual(
+      Array.from({ length: 100 }, (_, i) => 201 + i),
+    );
+    expect(cache.get('a').items.find((entry) => entry.id === 'tool-250')?.state).toBe('complete');
+    stop();
+  });
+
+  it('reads back an alert a linked host settled by discarding it before a peer refresh', async () => {
+    const alert = item(150, {
+      id: 'alert-150',
+      threadId: 'peer',
+      kind: 'system',
+      state: 'pending',
+    });
+    const loaded = Array.from({ length: 200 }, (_, i) =>
+      i === 49 ? alert : item(101 + i, { threadId: 'peer' }),
+    );
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page(loaded.slice(100), 201, 'peer'))
+      .mockResolvedValueOnce(page(loaded.slice(0, 100), 101, 'peer'))
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(211 + i, { threadId: 'peer' })),
+          211,
+          'peer',
+        ),
+      );
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    await cache.earlier('peer');
+    leave();
+    await Promise.resolve();
+    cache.apply({ kind: 'retry', threadId: 'peer', discarded: ['alert-150'] } as RuntimeEvent);
+    expect(cache.get('peer').before).toBe(151);
+
+    const back = cache.subscribe('peer', vi.fn());
+    await vi.waitFor(() => expect(cache.get('peer').before).toBe(211));
+    fetch.mockResolvedValueOnce(
+      page(
+        Array.from({ length: 100 }, (_, i) =>
+          i === 39 ? { ...alert, state: 'resolved' as const } : item(111 + i, { threadId: 'peer' }),
+        ),
+        111,
+        'peer',
+      ),
+    );
+    await cache.earlier('peer');
+    expect(fetch).toHaveBeenLastCalledWith('peer', 211);
+    expect(cache.get('peer').items.find((entry) => entry.id === 'alert-150')?.state).toBe(
+      'resolved',
+    );
+    back();
+  });
+
+  it('reads back an alert a linked host discarded while a refresh read its settled copy', async () => {
+    const alert = item(50, { id: 'alert-50', threadId: 'peer', kind: 'system', state: 'pending' });
+    const refresh = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) =>
+            i === 49 ? alert : item(i + 1, { threadId: 'peer' }),
+          ),
+          null,
+          'peer',
+        ),
+      )
+      .mockReturnValueOnce(refresh.promise);
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const stop = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    cache.reread(['peer'], true);
+    cache.apply({ kind: 'retry', threadId: 'peer', discarded: ['alert-50'] } as RuntimeEvent);
+    const settled = Array.from({ length: 110 }, (_, i) =>
+      i === 49 ? { ...alert, state: 'resolved' as const } : item(i + 1, { threadId: 'peer' }),
+    );
+    refresh.resolve(page(settled, null, 'peer'));
+    await vi.waitFor(() => expect(cache.get('peer').items.at(-1)?.seq).toBe(110));
+    expect(cache.get('peer').before).toBe(51);
+    fetch.mockResolvedValueOnce(page(settled.slice(0, 50), null, 'peer'));
+    await cache.earlier('peer');
+    expect(fetch).toHaveBeenLastCalledWith('peer', 51);
+    expect(cache.get('peer').items.find((entry) => entry.id === 'alert-50')?.state).toBe(
+      'resolved',
+    );
+    stop();
+  });
+
+  it('reads back an alert a linked host discarded during the first read of its thread', async () => {
+    const alert = item(50, { id: 'alert-50', threadId: 'peer', kind: 'system', state: 'resolved' });
+    const first = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockReturnValueOnce(first.promise);
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const stop = cache.subscribe('peer', vi.fn());
+    const loading = cache.ensure('peer');
+    cache.apply({ kind: 'retry', threadId: 'peer', discarded: ['alert-50'] } as RuntimeEvent);
+    const all = Array.from({ length: 100 }, (_, i) =>
+      i === 49 ? alert : item(i + 1, { threadId: 'peer' }),
+    );
+    first.resolve(page(all, null, 'peer'));
+    await loading;
+    expect(cache.get('peer').before).toBe(51);
+    fetch.mockResolvedValueOnce(page(all.slice(0, 50), null, 'peer'));
+    await cache.earlier('peer');
+    expect(cache.get('peer').items.find((entry) => entry.id === 'alert-50')?.state).toBe(
+      'resolved',
+    );
+    stop();
+  });
+
+  it('reads back a settled alert a linked host discarded from the cache before a refresh', async () => {
+    const alert = item(150, {
+      id: 'alert-150',
+      threadId: 'peer',
+      kind: 'system',
+      state: 'resolved',
+    });
+    const loaded = Array.from({ length: 200 }, (_, i) =>
+      i === 49 ? alert : item(101 + i, { threadId: 'peer' }),
+    );
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page(loaded.slice(100), 201, 'peer'))
+      .mockResolvedValueOnce(page(loaded.slice(0, 100), 101, 'peer'))
+      .mockResolvedValueOnce(
+        page(
+          Array.from({ length: 100 }, (_, i) => item(211 + i, { threadId: 'peer' })),
+          211,
+          'peer',
+        ),
+      )
+      .mockResolvedValueOnce(page(loaded.slice(10, 110), 111, 'peer'));
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const stop = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    await cache.earlier('peer');
+    cache.apply({ kind: 'retry', threadId: 'peer', discarded: ['alert-150'] } as RuntimeEvent);
+    expect(cache.get('peer').before).toBe(151);
+    cache.reread(['peer']);
+    await vi.waitFor(() => expect(cache.get('peer').items.at(-1)?.seq).toBe(310));
+    expect(cache.get('peer').before).toBe(211);
+    await cache.earlier('peer');
+    expect(cache.get('peer').items.find((entry) => entry.id === 'alert-150')?.state).toBe(
+      'resolved',
+    );
+    stop();
+  });
+
+  it('reopens above an alert a linked host raised and discarded while a refresh was read', async () => {
+    const refresh = deferred<TranscriptPage>();
+    const first = Array.from({ length: 100 }, (_, i) => item(i + 1, { threadId: 'peer' }));
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page(first, null, 'peer'))
+      .mockReturnValueOnce(refresh.promise);
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+    const stop = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    cache.reread(['peer']);
+    const alert = item(101, {
+      id: 'alert-101',
+      threadId: 'peer',
+      kind: 'system',
+      state: 'pending',
+    });
+    cache.applyLive('peer', alert);
+    cache.applyLive('peer', item(102, { threadId: 'peer' }));
+    cache.apply({ kind: 'retry', threadId: 'peer', discarded: ['alert-101'] } as RuntimeEvent);
+    expect(cache.get('peer').before).toBe(102);
+    refresh.resolve(page(first, null, 'peer'));
+    await vi.waitFor(() => expect(cache.get('peer').loading).toBe(false));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(cache.get('peer').before).toBe(102);
+    fetch.mockResolvedValueOnce(
+      page([...first, { ...alert, state: 'resolved' as const }], null, 'peer'),
+    );
+    await cache.earlier('peer');
+    expect(fetch).toHaveBeenLastCalledWith('peer', 102);
+    expect(cache.get('peer').items.map((entry) => entry.seq)).toEqual(
+      Array.from({ length: 102 }, (_, i) => i + 1),
+    );
+    expect(cache.get('peer').items.find((entry) => entry.id === 'alert-101')?.state).toBe(
+      'resolved',
+    );
+    stop();
+  });
+
+  it('keeps an answered question and its answer when a settled control reopens the range', async () => {
+    const question = item(50, {
+      id: 'q-50',
       kind: 'question',
       state: 'resolved',
       request: {
-        id: 'req-1',
+        id: 'req-50',
         question: true,
         questions: [
           {
             id: 'q1',
-            question: 'Proceed?',
+            question: 'Ship?',
             options: [],
             multiple: false,
             answer: { selected: [], text: 'Yes' },
@@ -1365,106 +1868,20 @@ describe('transcript cache', () => {
         ],
       },
     });
-    const fetch = vi.fn(async () => ({
+    const tool = item(150, { id: 'tool-150', kind: 'tool', state: 'running' });
+    const cache = createTranscriptCache(async () => ({
       threadId: 'a',
-      items: Array.from({ length: 100 }, (_, i) => item(201 + i)),
-      related: [queuedQuestion],
-      before: 201,
+      items: Array.from({ length: 200 }, (_, i) => (i === 49 ? tool : item(101 + i))),
+      related: [question],
+      before: 101,
     }));
-    const cache = createTranscriptCache(fetch);
     const stop = cache.subscribe('a', vi.fn());
     await cache.ensure('a');
-    for (let seq = 301; seq <= 360; seq++) cache.applyRows(changes([item(seq)]));
-    expect(cache.get('a').items.some((entry) => entry.id === 'q-queued')).toBe(true);
-
-    // Switch away and back: the queued answer's question is still retained.
+    cache.reconcileControls(['a'], []);
+    expect(cache.get('a').before).toBe(151);
+    expect(cache.get('a').items.some((entry) => entry.id === 'q-50')).toBe(true);
+    expect(cache.get('a').items.some((entry) => entry.seq === 120)).toBe(true);
     stop();
-    await Promise.resolve();
-    expect(cache.get('a').items.some((entry) => entry.id === 'q-queued')).toBe(true);
-
-    // Once the persisted user-answer row ages out past the tail, the old question trims away.
-    const rejoin = cache.subscribe('a', vi.fn());
-    cache.applyRows(changes([item(361, { kind: 'user', answerTo: 'q-queued', text: 'Yes' })]));
-    for (let seq = 362; seq <= 520; seq++) cache.applyRows(changes([item(seq)]));
-    rejoin();
-    await Promise.resolve();
-    expect(cache.get('a').items.some((entry) => entry.id === 'q-queued')).toBe(false);
-  });
-
-  it('populates latestReplyId when trimming a one-page thread whose report aged out of the tail', async () => {
-    // Initial transcript fits on one page (`before: null`, server omits `latestReplyId`).
-    const report = item(1, {
-      id: 'report-1',
-      kind: 'assistant',
-      reply: true,
-      text: 'Latest report for user',
-    });
-    const fetch = vi.fn(async () => ({
-      threadId: 'a',
-      items: [report, item(2)],
-      before: null,
-    }));
-    const cache = createTranscriptCache(fetch);
-    const stop = cache.subscribe('a', vi.fn());
-    await cache.ensure('a');
-    expect(cache.get('a').latestReplyId).toBeUndefined();
-
-    // 160 work items arrive after the report while the thread is open.
-    for (let seq = 3; seq <= 162; seq++) cache.applyRows(changes([item(seq)]));
-    // Switch away: report-1 is trimmed, `before` becomes 13, and `latestReplyId` records report-1.
-    stop();
-    await Promise.resolve();
-    const trimmed = cache.get('a');
-    expect(trimmed.items).toHaveLength(150);
-    expect(trimmed.items.some((entry) => entry.id === 'report-1')).toBe(false);
-    expect(trimmed.before).toBe(13);
-    expect(trimmed.latestReplyId).toBe('report-1');
-
-    // A newer notification arriving later updates `latestReplyId` when it trims too.
-    const rejoin = cache.subscribe('a', vi.fn());
-    cache.applyRows(
-      changes([
-        item(163, {
-          id: 'notice-2',
-          kind: 'assistant',
-          notification: true,
-          text: 'Updated notice',
-        }),
-      ]),
-    );
-    for (let seq = 164; seq <= 330; seq++) cache.applyRows(changes([item(seq)]));
-    rejoin();
-    await Promise.resolve();
-    expect(cache.get('a').latestReplyId).toBe('notice-2');
-    expect(cache.get('a').before).toBe(181);
-  });
-
-  it('never moves before backward to an off-page item seq when trimming', async () => {
-    // 55 off-page items (seq 1..55, below `before = 501`) plus a 100-item latest page (seq 501..600):
-    // seq 1 is a completed tool (droppable), seq 2..55 are pending approvals (retained).
-    const offPage = [
-      item(1, { kind: 'tool', state: 'complete' }),
-      ...Array.from({ length: 54 }, (_, i) => item(i + 2, { kind: 'approval', state: 'pending' })),
-    ];
-    const latestPage = Array.from({ length: 100 }, (_, i) => item(501 + i));
-    const fetch = vi.fn(async () => ({
-      threadId: 'a',
-      items: latestPage,
-      related: offPage,
-      before: 501,
-    }));
-    const cache = createTranscriptCache(fetch);
-    const stop = cache.subscribe('a', vi.fn());
-    await cache.ensure('a');
-    expect(cache.get('a').items).toHaveLength(155);
-
-    stop();
-    await Promise.resolve();
-    const trimmed = cache.get('a');
-    // seq 1 dropped; `before` must stay at 501 (not move backward to off-page seq 6).
-    expect(trimmed.before).toBe(501);
-    expect(trimmed.items.some((entry) => entry.id === 'item-1')).toBe(false);
-    expect(trimmed.items.some((entry) => entry.id === 'item-2')).toBe(true);
   });
 
   it('does not count an empty peer page as current while checking for work done elsewhere', async () => {

@@ -138,6 +138,19 @@ describe('sidebar focus', () => {
     expect(ids(arrange(many, context(), 'needs', false, 'q3').shown)).toEqual(['q3']);
   });
 
+  it('keeps every held thread in view, such as both of a split, under Needs you', () => {
+    const branches = [
+      branch('quiet'),
+      branch('parent', {}, [branch('child')]),
+      branch('asking', { status: 'waiting' }),
+      branch('working', { status: 'running' }),
+    ];
+    expect(
+      ids(arrange(branches, context(), 'needs', false, ['child', undefined, 'quiet']).shown),
+    ).toEqual(['asking', 'quiet', 'parent']);
+    expect(ids(arrange(branches, context(), 'needs', false, []).shown)).toEqual(['asking']);
+  });
+
   it('shows only what waits on the user under Needs you', () => {
     const branches = [
       branch('quiet'),

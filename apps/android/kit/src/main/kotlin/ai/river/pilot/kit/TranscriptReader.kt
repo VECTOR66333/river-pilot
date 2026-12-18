@@ -171,13 +171,21 @@ internal class TranscriptReader(
     )
 
     suspend fun wholeText(key: ThreadKey, item: String, limit: Long?): ReadText {
-        var read = PartText()
+        val builder = StringBuilder()
+        var next: Long? = 0
+        var hash: String? = null
         while (true) {
-            val chunk = body(key, item, BodyPart.Text, read.next ?: 0)
-            read = read.add(chunk)
-            if (read.restarted) throw StoreError.BodyChanged(item)
-            if (read.next == null) return ReadText(read.text, cutAt = null)
-            if (limit != null && chunk.bytes > limit) return ReadText(read.text, chunk.bytes)
+            val expected = next ?: return ReadText(builder.toString(), cutAt = null)
+            val chunk = body(key, item, BodyPart.Text, expected)
+            val follows = chunk.offset == expected && (hash == null || chunk.hash == hash)
+            val advances = chunk.next == null || chunk.next > chunk.offset
+            if (!follows || !advances) throw StoreError.BodyChanged(item)
+            builder.append(chunk.text)
+            next = chunk.next
+            hash = chunk.hash
+            if (next == null) return ReadText(builder.toString(), cutAt = null)
+            if (limit != null && chunk.bytes > limit)
+                return ReadText(builder.toString(), chunk.bytes)
         }
     }
 

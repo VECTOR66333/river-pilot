@@ -2262,20 +2262,30 @@ impl Store {
     }
 
     pub fn release_queued(&mut self, id: &str, request: &str) -> Result<()> {
-        self.writable(id)?;
-        self.conn.execute("UPDATE queued_messages SET body=json_set(body,'$.state','queued') WHERE thread_id=?1 AND id=?2", params![id, request])?;
-        self.pause_queue(id)
+        self.atomically("release_queued", |store| {
+            store.writable(id)?;
+            store.conn.execute(
+                "UPDATE queued_messages SET body=json_set(body,'$.state','queued') WHERE thread_id=?1 AND id=?2",
+                params![id, request],
+            )?;
+            store.pause_queue(id)
+        })
     }
 
     /// Returns every message handed to an agent session that never recorded
     /// it to the queue, paused, so nothing is lost or delivered twice.
     pub fn release_sending(&mut self, id: &str) -> Result<()> {
-        self.writable(id)?;
-        let released = self.conn.execute("UPDATE queued_messages SET body=json_set(body,'$.state','queued') WHERE thread_id=?1 AND json_extract(body,'$.state')='sending'", [id])?;
-        if released > 0 {
-            self.pause_queue(id)?;
-        }
-        Ok(())
+        self.atomically("release_sending", |store| {
+            store.writable(id)?;
+            let released = store.conn.execute(
+                "UPDATE queued_messages SET body=json_set(body,'$.state','queued') WHERE thread_id=?1 AND json_extract(body,'$.state')='sending'",
+                [id],
+            )?;
+            if released > 0 {
+                store.pause_queue(id)?;
+            }
+            Ok(())
+        })
     }
 
     /// Pauses thread `id`'s queue: nothing new starts until a release lifts

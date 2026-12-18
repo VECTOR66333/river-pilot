@@ -856,6 +856,87 @@ final class RiverPilotUITests: XCTestCase {
     }
 
     @MainActor
+    func testCollapseDecisionPanelFreesComposerAndStepsMultiple() throws {
+        let row = app.buttons["thread-\(Self.review)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+
+        let option = app.buttons["option-Roots"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 5), "question starts expanded")
+
+        // Type a draft answer for request 1, then collapse: normal composer starts clean without leaking it.
+        let composer = app.textFields["composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.typeText("answer draft for q1")
+        XCTAssertTrue(
+            app.descendants(matching: .any)["docked-compact-answer"].firstMatch.waitForExistence(timeout: 5),
+            "focusing composer on a single question compacts the card into the answering bar"
+        )
+
+        let collapse = app.buttons["collapse-docked-request"].firstMatch
+        XCTAssertTrue(collapse.waitForExistence(timeout: 5))
+        collapse.tap()
+
+        let pill = app.buttons["docked-request-pill"].firstMatch
+        XCTAssertTrue(pill.waitForExistence(timeout: 5), "collapsing shows the one-line pill")
+        XCTAssertTrue(option.waitForNonExistence(timeout: 5), "options fold away when collapsed")
+
+        // Collapsed panel frees the composer for normal messages (restoring attach and model selector)
+        // and isolates the normal draft from the question's draft.
+        let attach = app.buttons["attach"].firstMatch
+        XCTAssertTrue(attach.waitForExistence(timeout: 5), "attach button returns while collapsed")
+        let normalValue = composer.value as? String ?? ""
+        XCTAssertTrue(
+            normalValue.isEmpty || normalValue == "Message…",
+            "collapsing does not leak the question draft into normal composer, got \(normalValue)"
+        )
+        composer.tap()
+        XCTAssertTrue(
+            app.buttons["composer-model"].firstMatch.waitForExistence(timeout: 5),
+            "model selector returns while collapsed"
+        )
+        composer.typeText("steer while collapsed")
+        app.buttons["send"].firstMatch.tap()
+        let steerCall = try waitForCall("command") {
+            ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "send"
+        }
+        let sentAction = try XCTUnwrap((steerCall["args"] as? [String: Any])?["action"] as? [String: Any])
+        XCTAssertEqual(sentAction["prompt"] as? String, "steer while collapsed")
+
+        // Collapse state persists per thread across navigating back and returning.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(pill.waitForExistence(timeout: 5), "collapsed state persists per thread")
+        XCTAssertFalse(option.exists)
+
+        // A second pending request increments the pill count and reveals the 1/2 stepper once expanded.
+        let approval: [String: Any] = [
+            "id": "ap-second", "threadId": Self.review, "kind": "approval", "state": "pending",
+            "seq": 1090, "text": "python tools/publish.py", "at": "2029-01-01T00:00:00Z",
+            "request": ["id": "req-second", "question": false],
+        ]
+        let payload: [String: Any] = ["kind": "item", "threadId": Self.review, "item": approval]
+        try post("event", body: JSONSerialization.data(withJSONObject: ["event": "river-pilot-event", "payload": payload]))
+
+        let twoWaiting = NSPredicate(format: "value CONTAINS '2 waiting'")
+        let badgeExpectation = XCTNSPredicateExpectation(predicate: twoWaiting, object: pill)
+        XCTAssertEqual(XCTWaiter().wait(for: [badgeExpectation], timeout: 5), .completed)
+
+        pill.tap()
+        XCTAssertTrue(option.waitForExistence(timeout: 5), "tapping the pill expands back to the card")
+        XCTAssertEqual(composer.value as? String, "answer draft for q1", "question draft is preserved after collapsing and expanding")
+        let position = app.staticTexts["docked-request-position"].firstMatch
+        XCTAssertTrue(position.waitForExistence(timeout: 5))
+        XCTAssertEqual(position.label, "1/2")
+
+        app.buttons["docked-request-next"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["approve"].firstMatch.waitForExistence(timeout: 5), "stepping forward opens the second request")
+        XCTAssertEqual(position.label, "2/2")
+    }
+
+    @MainActor
     func testApprove() throws {
         let row = app.buttons["thread-\(Self.janitor)"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))

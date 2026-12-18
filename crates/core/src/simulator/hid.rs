@@ -67,10 +67,16 @@ pub enum Button {
     VolumeDown,
 }
 
+const MAX_SWIPE_STEPS: usize = 1000;
+
 /// The intermediate points of a swipe, one per `SWIPE_STEP_POINTS` of travel, ending at `to`.
 pub(crate) fn swipe_points(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
     let distance = (to.0 - from.0).hypot(to.1 - from.1);
-    let steps = ((distance / SWIPE_STEP_POINTS) as usize).max(2);
+    let steps = if distance.is_finite() {
+        ((distance / SWIPE_STEP_POINTS).clamp(2.0, MAX_SWIPE_STEPS as f64)) as usize
+    } else {
+        2
+    };
     (1..=steps)
         .map(|step| {
             let t = step as f64 / steps as f64;
@@ -393,19 +399,33 @@ mod wire {
         if jpeg.get(..2)? != [0xFF, 0xD8] {
             return None;
         }
-        while at + 4 <= jpeg.len() {
+        while at < jpeg.len() {
             if jpeg[at] != 0xFF {
                 return None;
             }
-            let marker = jpeg[at + 1];
-            let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+            while at < jpeg.len() && jpeg[at] == 0xFF {
+                at += 1;
+            }
+            let marker = *jpeg.get(at)?;
+            at += 1;
+            if matches!(marker, 0xD9 | 0xDA) {
+                return None;
+            }
+            if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+                continue;
+            }
+            let len_bytes = jpeg.get(at..at + 2)?;
+            let length = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+            if length < 2 {
+                return None;
+            }
             if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
-                let segment = jpeg.get(at + 4..at + 9)?;
+                let segment = jpeg.get(at + 2..at + 7)?;
                 let height = u16::from_be_bytes([segment[1], segment[2]]);
                 let width = u16::from_be_bytes([segment[3], segment[4]]);
                 return Some((u32::from(width), u32::from(height)));
             }
-            at += 2 + length;
+            at = at.checked_add(length)?;
         }
         None
     }
@@ -416,11 +436,12 @@ mod wire {
             Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
             None => (0, elapsed),
         };
-        let mut secs = 0;
+        let mut secs = 0_u64;
         for part in clock.split(':') {
-            secs = secs * 60 + part.parse::<u64>().ok()?;
+            let value = part.parse::<u64>().ok()?;
+            secs = secs.checked_mul(60)?.checked_add(value)?;
         }
-        Some(days * 86_400 + secs)
+        days.checked_mul(86_400)?.checked_add(secs)
     }
 }
 // SPDX-SnippetEnd

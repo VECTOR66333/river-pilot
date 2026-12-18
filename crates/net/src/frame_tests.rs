@@ -117,3 +117,79 @@ async fn a_stream_that_ends_inside_a_frame_is_truncated() {
         Err(FrameError::Truncated)
     ));
 }
+
+#[tokio::test]
+async fn seeded_fuzz_varint_and_frame_streams_never_panic_or_oom() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+    let mut rng = Rng(0xf4a3_e500_0001);
+
+    for _ in 0..300 {
+        let shift = [6, 14, 30, 62][rng.below(4)];
+        let mask = (1u64 << shift) - 1;
+        let value = rng.next() & mask;
+        let mut encoded = Vec::new();
+        encode_varint(value, &mut encoded);
+        let mut reader = encoded.as_slice();
+        assert_eq!(read_varint(&mut reader).await.unwrap(), Some(value));
+        assert!(reader.is_empty());
+
+        for cut in 1..encoded.len() {
+            let mut truncated = &encoded[..cut];
+            assert!(matches!(
+                read_varint(&mut truncated).await,
+                Err(FrameError::Truncated)
+            ));
+        }
+    }
+
+    for _ in 0..400 {
+        let len = rng.below(128);
+        let bytes: Vec<u8> = (0..len).map(|_| (rng.next() & 0xff) as u8).collect();
+        let limit = [0, 1, 16, 1024, 65_536][rng.below(5)];
+        let mut reader = bytes.as_slice();
+        while let Ok(Some(frame)) = read_frame(&mut reader, limit).await {
+            assert!(frame.len() <= limit);
+        }
+    }
+
+    let mut header = Vec::new();
+    encode_varint(16 * 1024 * 1024, &mut header);
+    header.extend_from_slice(&[0xab; 10]);
+    let mut reader = header.as_slice();
+    assert!(matches!(
+        read_frame(&mut reader, 64 * 1024 * 1024).await,
+        Err(FrameError::Truncated)
+    ));
+
+    for size in [0usize, 1, 63, 64, 65_535, 65_536, 65_537, 131_072] {
+        let payload: Vec<u8> = (0..size).map(|i| (i & 0xff) as u8).collect();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &payload).await.unwrap();
+        let mut reader = wire.as_slice();
+        assert_eq!(
+            read_frame(&mut reader, size).await.unwrap().unwrap(),
+            payload
+        );
+        assert!(read_frame(&mut reader, size).await.unwrap().is_none());
+        if size > 0 {
+            let mut reader = wire.as_slice();
+            assert!(matches!(
+                read_frame(&mut reader, size - 1).await,
+                Err(FrameError::TooLarge { announced, limit })
+                    if announced == size as u64 && limit == size - 1
+            ));
+        }
+    }
+}

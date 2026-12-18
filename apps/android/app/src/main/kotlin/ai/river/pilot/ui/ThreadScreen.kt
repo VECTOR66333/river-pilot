@@ -5,6 +5,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.MessageDraft
 import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.Answer
+import ai.river.pilot.kit.AnswerLinks
 import ai.river.pilot.kit.Delivery
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.ThreadTriage
@@ -12,12 +13,14 @@ import ai.river.pilot.kit.ActionFeedback
 import ai.river.pilot.kit.ActionSubmission
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.PendingSend
 import ai.river.pilot.kit.PullUpRefresh
 import ai.river.pilot.kit.QueuedChange
 import ai.river.pilot.kit.QueuedMessage
 import ai.river.pilot.kit.SendReceipt
+import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.Sought
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
@@ -78,13 +81,16 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -209,12 +215,16 @@ fun ThreadScreen(
     val fallbackTitle = fallbackInfo?.fallbackTitle
     val thread = host?.thread(key.thread)
     var stop by remember(key) { mutableStateOf(ActionSubmission()) }
-    var work by rememberSaveable(key.host, key.thread, stateSaver = workSelection) { mutableStateOf<TranscriptEntry.Work?>(null) }
+    val workState = rememberSaveable(key.host, key.thread, stateSaver = workSelection) { mutableStateOf<TranscriptEntry.Work?>(null) }
+    var work by workState
     var changingReadState by remember(key) { mutableStateOf(false) }
     var showTimes by rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
     val list = rememberLazyListState()
     val draft = rememberMessageDraft(model, key, key)
-    var choosingModel by rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
+    val choosingModelState = rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
+    var choosingModel by choosingModelState
+    val onWork = remember(workState) { { opened: TranscriptEntry.Work -> workState.value = opened } }
+    val onChooseModel = remember(choosingModelState) { { choosingModelState.value = true } }
     var forceStopping by remember(key) { mutableStateOf(false) }
     val followState = rememberSaveable(key.host, key.thread) { mutableStateOf(true) }
     val pendingCountState = rememberSaveable(key.host, key.thread) { mutableIntStateOf(0) }
@@ -336,7 +346,7 @@ fun ThreadScreen(
         Column(Modifier.padding(padding).fillMaxSize()) {
             if (host?.snapshot != null && thread != null) {
                 ThreadLinks(model, key) {
-                    Conversation(model, key, host, thread, list, draft, scroll, stop.feedback, changingReadState, showTimes, readingWork = work != null, choosingModel = choosingModel, onWork = { work = it }, onChooseModel = { choosingModel = true }, onStop = stopTurn@{
+                    Conversation(model, key, host, thread, list, draft, scroll, stop.feedback, changingReadState, showTimes, readingWork = work != null, choosingModel = choosingModel, onWork = onWork, onChooseModel = onChooseModel, onStop = stopTurn@{
                         val begun = stop.begin() ?: return@stopTurn
                         val request = begun.request ?: return@stopTurn
                         stop = begun
@@ -479,6 +489,211 @@ private fun SyncStrip(
 /** How far a finger drags up past the newest message before the thread is refreshed. */
 private val PULL_UP_DISTANCE = 72.dp
 
+/**
+ * Caches [TurnReading.WorkActivity] per [TranscriptEntry.Work] so streaming deltas on later
+ * messages never rebuild a full item map or re-parse timestamps/JSON tool arguments for unchanged
+ * work groups.
+ */
+internal class WorkActivityCache {
+    private data class CachedWork(
+        val itemIds: List<String>,
+        val items: List<Item>,
+        val indices: IntArray,
+        val activity: TurnReading.WorkActivity,
+    )
+
+    private val cached = HashMap<String, CachedWork>()
+    private var lastResult: Map<String, TurnReading.WorkActivity> = emptyMap()
+
+    fun resolve(
+        entries: List<TranscriptEntry>,
+        allItems: List<Item>,
+    ): Map<String, TurnReading.WorkActivity> {
+        val workEntries = entries.filterIsInstance<TranscriptEntry.Work>()
+        if (workEntries.isEmpty()) {
+            cached.clear()
+            lastResult = emptyMap()
+            return lastResult
+        }
+        var allFastHits = workEntries.size == cached.size
+        if (allFastHits) {
+            for (work in workEntries) {
+                val prev = cached[work.id]
+                if (prev == null || !matchesAtIndices(prev, work.itemIds, allItems)) {
+                    allFastHits = false
+                    break
+                }
+            }
+        }
+        if (allFastHits) return lastResult
+
+        var indexById: HashMap<String, Int>? = null
+        val activeIds = HashSet<String>(workEntries.size)
+        val result = HashMap<String, TurnReading.WorkActivity>(workEntries.size)
+        for (work in workEntries) {
+            activeIds.add(work.id)
+            val prev = cached[work.id]
+            if (prev != null && matchesAtIndices(prev, work.itemIds, allItems)) {
+                result[work.id] = prev.activity
+                continue
+            }
+            val lookup =
+                indexById
+                    ?: HashMap<String, Int>(allItems.size).also { map ->
+                        allItems.forEachIndexed { idx, item -> map[item.id] = idx }
+                        indexById = map
+                    }
+            val resolvedItems = ArrayList<Item>(work.itemIds.size)
+            val resolvedIndices = IntArray(work.itemIds.size)
+            var count = 0
+            for (itemId in work.itemIds) {
+                val idx = lookup[itemId] ?: continue
+                resolvedItems.add(allItems[idx])
+                resolvedIndices[count++] = idx
+            }
+            val trimmedIndices =
+                if (count == resolvedIndices.size) resolvedIndices else resolvedIndices.copyOf(count)
+            val activity =
+                if (prev != null && prev.items == resolvedItems) {
+                    prev.activity
+                } else {
+                    TurnReading.WorkActivity(resolvedItems)
+                }
+            cached[work.id] = CachedWork(work.itemIds, resolvedItems, trimmedIndices, activity)
+            result[work.id] = activity
+        }
+        cached.keys.retainAll(activeIds)
+        lastResult = result
+        return result
+    }
+
+    private fun matchesAtIndices(
+        prev: CachedWork,
+        itemIds: List<String>,
+        allItems: List<Item>,
+    ): Boolean {
+        if (prev.itemIds != itemIds || prev.items.size != itemIds.size) return false
+        for (i in prev.items.indices) {
+            val idx = prev.indices[i]
+            if (idx >= allItems.size || allItems[idx] !== prev.items[i]) return false
+        }
+        return true
+    }
+}
+
+private fun isTailAssistantTextOnlyUpdate(prev: List<Item>, next: List<Item>): Boolean {
+    if (prev.size != next.size || prev.isEmpty()) return false
+    val last = next.lastIndex
+    val prevTail = prev[last]
+    val nextTail = next[last]
+    if (prevTail === nextTail) return false
+    // Restrict strictly to visible conversation assistant messages so background assistant items
+    // folded into TranscriptEntry.Work never bypass work duration/activity recomputation.
+    if (prevTail.id != nextTail.id ||
+        !prevTail.isUpdate ||
+        !nextTail.isUpdate ||
+        !prevTail.showsInConversation ||
+        !nextTail.showsInConversation ||
+        prevTail.state != nextTail.state ||
+        prevTail.display != nextTail.display ||
+        prevTail.answers != nextTail.answers ||
+        prevTail.work != nextTail.work ||
+        prevTail.notice != nextTail.notice ||
+        prevTail.from != nextTail.from
+    ) {
+        return false
+    }
+    for (i in 0 until last) {
+        if (prev[i] !== next[i]) return false
+    }
+    return true
+}
+
+/**
+ * Retains structurally invariant transcript derivations across in-place streaming text deltas of
+ * the tail assistant message.
+ */
+internal class TranscriptDerivedCache {
+    private var initialized = false
+    private var lastItems: List<Item> = emptyList()
+    private var lastSnapshotItems: List<Item> = emptyList()
+    private var lastTranscriptEntries: List<TranscriptEntry> = emptyList()
+    private var lastEntries: List<TranscriptEntry> = emptyList()
+    private var lastDockedId: String? = null
+    private var lastQueuedIds: Set<String> = emptySet()
+    private var lastTurnUnfinished: Boolean = false
+
+    var docked: Item? = null
+        private set
+    var conclusions: Set<String> = emptySet()
+        private set
+    var links: AnswerLinks = AnswerLinks(emptyMap(), emptyMap())
+        private set
+    var latestError: Item? = null
+        private set
+    var workActivities: Map<String, TurnReading.WorkActivity> = emptyMap()
+        private set
+
+    private val workCache = WorkActivityCache()
+
+    fun updateDocked(
+        threadId: String,
+        snapshotItems: List<Item>,
+        transcriptItems: List<Item>,
+        transcriptEntries: List<TranscriptEntry>,
+    ): Item? {
+        val sameItems = initialized && transcriptItems === lastItems
+        val tailOnly = initialized && isTailAssistantTextOnlyUpdate(lastItems, transcriptItems)
+        if (!initialized ||
+            snapshotItems !== lastSnapshotItems ||
+            (!sameItems && !tailOnly && transcriptEntries !== lastTranscriptEntries)
+        ) {
+            docked = ThreadTriage.docked(threadId, snapshotItems, transcriptEntries)
+        }
+        lastSnapshotItems = snapshotItems
+        lastTranscriptEntries = transcriptEntries
+        return docked
+    }
+
+    fun updateDerived(
+        transcriptItems: List<Item>,
+        entries: List<TranscriptEntry>,
+        dockedId: String?,
+        queuedIds: Set<String>,
+        turnUnfinished: Boolean,
+    ) {
+        val sameItems = initialized && transcriptItems === lastItems
+        val tailOnly = initialized && isTailAssistantTextOnlyUpdate(lastItems, transcriptItems)
+        val sameWindow =
+            initialized &&
+                entries.size == lastEntries.size &&
+                dockedId == lastDockedId &&
+                queuedIds == lastQueuedIds &&
+                (entries.isEmpty() || entries[0].id == lastEntries[0].id)
+        if (!initialized || (!sameItems && !tailOnly) || turnUnfinished != lastTurnUnfinished) {
+            conclusions = TurnReading.conclusions(transcriptItems, turnUnfinished)
+        }
+        if (!initialized || (!sameItems && !tailOnly)) {
+            latestError = transcriptItems.lastOrNull { it.kind == ItemKind.Error }
+        }
+        val tailAnswersQuestion = tailOnly && transcriptItems.last().answers != null
+        val linksInvariant = tailOnly && sameWindow && !tailAnswersQuestion
+        if (!initialized || (!linksInvariant && entries !== lastEntries)) {
+            links = TurnReading.answerLinks(entries)
+        }
+        val workInvariant = (sameItems || tailOnly) && sameWindow
+        if (!initialized || (!workInvariant && (entries !== lastEntries || !sameItems))) {
+            workActivities = workCache.resolve(entries, transcriptItems)
+        }
+        lastItems = transcriptItems
+        lastEntries = entries
+        lastDockedId = dockedId
+        lastQueuedIds = queuedIds
+        lastTurnUnfinished = turnUnfinished
+        initialized = true
+    }
+}
+
 @Composable
 private fun ColumnScope.Conversation(
     model: AppModel,
@@ -509,12 +724,13 @@ private fun ColumnScope.Conversation(
     val pendingQueued = remember(pending) { pending.filterNot { it.delivery == Delivery.Steer && it.commandId == null } }
     val titles = remember(snapshot.threads, snapshot.retiredTitles) { snapshot.titles }
     val queuedIds = remember(queued) { queued.mapTo(HashSet()) { it.id } }
+    val derived = remember(key) { TranscriptDerivedCache() }
     // Reconcile docked requests against full loaded entries so older resolutions still suppress stale snapshot copies.
-    val docked = remember(snapshot.items, transcript.entries, key) { ThreadTriage.docked(key.thread, snapshot.items, transcript.entries) }
+    val docked = derived.updateDocked(key.thread, snapshot.items, transcript.items, transcript.entries)
     val entries = remember(transcript.shown, docked?.id, queuedIds) {
         transcript.shown.filter { it.id != docked?.id && (it !is TranscriptEntry.Message || it.item.kind != ItemKind.User || it.item.id !in queuedIds) }
     }
-    val entryIds = remember(entries) { entries.mapTo(HashSet()) { it.id } }
+    derived.updateDerived(transcript.items, entries, docked?.id, queuedIds, thread.status.turnUnfinished)
     val remoteFromIds = remember(entries, titles) {
         entries.mapNotNullTo(HashSet()) { entry ->
             val from = (entry as? TranscriptEntry.Message)?.item?.from ?: return@mapNotNullTo null
@@ -525,7 +741,6 @@ private fun ColumnScope.Conversation(
         .collectAsStateWithLifecycle(emptyMap())
     val connection by store.connection.collectAsStateWithLifecycle()
     val online = host.online && connection == ConnectionState.Open && !host.syncing && host.error == null
-    val single = docked?.takeIf { it.kind == ItemKind.Question }?.request?.questions?.singleOrNull()
     val working =
         thread.isRunning && docked == null &&
             entries.none { (it is TranscriptEntry.Work && it.running) || (it is TranscriptEntry.Message && it.item.isPendingRequest) }
@@ -538,9 +753,7 @@ private fun ColumnScope.Conversation(
     // What the host raised on this thread and nobody has dismissed yet.
     val alerts = remember(snapshot.items, key) { snapshot.items.filter { it.threadId == key.thread && it.isOpenAlert } }
     // Dismissing a failure names the error it clears, and the host takes only the newest.
-    val latestError = remember(transcript.items) { transcript.items.lastOrNull { it.kind == ItemKind.Error } }
-    val draft = draftState.text
-    val attached = draftState.attachments
+    val latestError = derived.latestError
 
     // Follow the newest message unless the user scrolled away from it. A drag toward earlier
     // messages stops following at once (`pullUp` below): a reply being written moves the list to
@@ -614,9 +827,9 @@ private fun ColumnScope.Conversation(
         }
 
     // How each message stands in its turn: the reply that concludes it, and what answers what.
-    val conclusions = remember(transcript.items, thread.status) { TurnReading.conclusions(transcript.items, thread.status.turnUnfinished) }
-    val links = remember(entries) { TurnReading.answerLinks(entries) }
-    val byId = remember(transcript.items) { transcript.items.associateBy { it.id } }
+    val conclusions = derived.conclusions
+    val links = derived.links
+    val workActivities = derived.workActivities
     val scope = rememberCoroutineScope()
     // The rows the list shows before the conversation's own, in the order it adds them below.
     val hasEarlier = transcript.hidesEarlier || transcript.before != null
@@ -629,7 +842,8 @@ private fun ColumnScope.Conversation(
         ).count { it }
     // Keep the reading row stationary when "Load earlier" prepends entries above it,
     // and cancel restoration if the user scrolls elsewhere before the page arrives.
-    var prependAnchors by remember(key) { mutableStateOf<List<Triple<String, Int, Int>>?>(null) }
+    val prependAnchorsState = remember(key) { mutableStateOf<List<Triple<String, Int, Int>>?>(null) }
+    var prependAnchors by prependAnchorsState
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
             if (scrolling) prependAnchors = null
@@ -650,19 +864,27 @@ private fun ColumnScope.Conversation(
             prependAnchors = null
         }
     }
-    val jump: (String) -> Unit = { id ->
-        val index = entries.indexOfFirst { it.contains(id) }
-        if (index >= 0) {
-            // The reader asked to be elsewhere than the newest message.
-            follow = false
-            scope.launch { list.animateScrollToItem(lead + index) }
+    val latestEntries = rememberUpdatedState(entries)
+    val latestLead = rememberUpdatedState(lead)
+    val jump: (String) -> Unit =
+        remember(list, scope, scroll) {
+            { id ->
+                val index = latestEntries.value.indexOfFirst { it.contains(id) }
+                if (index >= 0) {
+                    // The reader asked to be elsewhere than the newest message.
+                    scroll.follow.value = false
+                    scope.launch { list.animateScrollToItem(latestLead.value + index) }
+                }
+            }
         }
-    }
     // "Show question" on an answer whose question is not loaded: the store reads earlier messages
     // until the question is among them, and then it is shown. `shown` waits for the rows that hold it.
-    var seeking by remember(key) { mutableStateOf<String?>(null) }
-    var unfound by remember(key) { mutableStateOf(emptySet<String>()) }
-    var shown by remember(key) { mutableStateOf<String?>(null) }
+    val seekingState = remember(key) { mutableStateOf<String?>(null) }
+    val seeking by seekingState
+    val unfoundState = remember(key) { mutableStateOf(emptySet<String>()) }
+    val unfound by unfoundState
+    val shownState = remember(key) { mutableStateOf<String?>(null) }
+    var shown by shownState
     LaunchedEffect(shown, entries) {
         val wanted = shown ?: return@LaunchedEffect
         if (entries.any { it.contains(wanted) }) {
@@ -670,38 +892,33 @@ private fun ColumnScope.Conversation(
             jump(wanted)
         }
     }
-    val seek: (String) -> Unit = { id ->
-        // The reader asked for an earlier message: the newest one is no longer followed.
-        follow = false
-        prependAnchors = null
-        seeking = id
-        scope.launch {
-            val ended = store.seekEarlier(key, id)
-            if (seeking == id) seeking = null
-            when (ended) {
-                Sought.Found -> shown = id
-                Sought.Unfound -> unfound = unfound + id
-                // The card is "Show question" again: a tap searches again.
-                Sought.Stopped -> Unit
+    val seek: (String) -> Unit =
+        remember(key, store, scope, scroll, prependAnchorsState, seekingState, unfoundState, shownState) {
+            { id ->
+                // The reader asked for an earlier message: the newest one is no longer followed.
+                scroll.follow.value = false
+                prependAnchorsState.value = null
+                seekingState.value = id
+                scope.launch {
+                    val ended = store.seekEarlier(key, id)
+                    if (seekingState.value == id) seekingState.value = null
+                    when (ended) {
+                        Sought.Found -> shownState.value = id
+                        Sought.Unfound -> unfoundState.value = unfoundState.value + id
+                        // The card is "Show question" again: a tap searches again.
+                        Sought.Stopped -> Unit
+                    }
+                }
             }
         }
-    }
-    val drafts by model.drafts.drafts.collectAsStateWithLifecycle()
-    val questionDraft = docked?.let { drafts[model.drafts.key(key.host, it)] }
-    val answer = questionDraft?.answers?.get(single?.id) ?: Answer()
-    // An answer belongs to its request. A message draft is still there after the request is over.
-    val composing = if (single != null) answer.text else draft
-    var queueFailed by remember(draftState) { mutableStateOf(false) }
-    fun change(text: String) {
-        if (single != null) model.drafts.set(key.host, docked, single.id, answer.copy(text = text, skipped = null)) else {
-            draftState.text = text
-            queueFailed = false
+    val onOpenThread: (String) -> Unit =
+        remember(model, store, key.host) {
+            { threadId -> model.open(ThreadKey(store.hosts.value.owner(threadId, key.host), threadId)) }
         }
-    }
-    val dictation = rememberDictation(model.dictationSupport) { words ->
-        val current = if (single == null) draftState.text else answer.text
-        change(current + (if (current.isEmpty() || current.last().isWhitespace()) "" else " ") + words)
-    }
+    val singleQuestion = docked?.takeIf { it.kind == ItemKind.Question }?.request?.questions?.singleOrNull() != null
+    val dictationCallback = remember(key) { DictationCallbackHolder() }
+    val dictation = rememberDictation(model.dictationSupport) { words -> dictationCallback.onWords(words) }
+    val onFollow: () -> Unit = remember(scroll) { { scroll.follow.value = true } }
 
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
     Column(Modifier.weight(1f).fillMaxWidth()) {
@@ -713,12 +930,12 @@ private fun ColumnScope.Conversation(
                 item(key = "load-earlier") {
                     TextButton(
                         onClick = {
+                            val indexById = entries.withIndex().associate { it.value.id to it.index }
                             val visible =
                                 list.layoutInfo.visibleItemsInfo.mapNotNull { item ->
                                     val id = item.key as? String ?: return@mapNotNull null
-                                    if (id !in entryIds) return@mapNotNull null
-                                    val index = entries.indexOfFirst { it.id == id }
-                                    if (index < 0) null else Triple(id, index, item.offset)
+                                    val index = indexById[id] ?: return@mapNotNull null
+                                    Triple(id, index, item.offset)
                                 }
                             if (transcript.hidesEarlier) {
                                 prependAnchors = visible.takeIf { it.isNotEmpty() }
@@ -768,18 +985,18 @@ private fun ColumnScope.Conversation(
                                 unfound = entry.item.answers in unfound,
                             )
                         val fromTitle = entry.item.from?.let { id -> titles[id] ?: remoteFromTitles[id] }
-                        MessageView(entry.item, key.host, store, model.drafts, fromTitle, place, showTimes = showTimes) {
-                            model.open(ThreadKey(store.hosts.value.owner(it, key.host), it))
-                        }
+                        TranscriptMessageRow(entry.item, key.host, store, model.drafts, fromTitle, place, showTimes = showTimes, onOpenThread = onOpenThread)
                     }
                     is TranscriptEntry.Work -> {
-                        val activity = remember(byId, entry.itemIds) {
-                            TurnReading.WorkActivity(entry.itemIds.mapNotNull(byId::get))
-                        }
-                        WorkLine(entry.id, activity, entry.running && thread.isRunning) {
-                            store.setTranscriptAnchor(key, entry.id)
-                            onWork(entry)
-                        }
+                        val activity = workActivities[entry.id] ?: remember(entry.id) { TurnReading.WorkActivity(emptyList()) }
+                        val openWork =
+                            remember(store, key, entry, onWork) {
+                                {
+                                    store.setTranscriptAnchor(key, entry.id)
+                                    onWork(entry)
+                                }
+                            }
+                        TranscriptWorkRow(entry.id, activity, entry.running && thread.isRunning, openWork)
                     }
                 }
             }
@@ -803,7 +1020,7 @@ private fun ColumnScope.Conversation(
                 }
             }
             items(pendingSteers, key = { "pending-${it.id}" }) { send ->
-                PendingSendRow(send, key, online, draftState, draft, attached, store)
+                PendingSendRow(send, key, online, draftState, store)
             }
             items(afterTurn, key = { "queued-${it.id}" }) { message ->
                 QueuedBubble(
@@ -820,7 +1037,7 @@ private fun ColumnScope.Conversation(
             }
             item(key = "recovered-queue") { DraftRecovery(model, key, queuedIds) }
             items(pendingQueued, key = { "pending-${it.id}" }) { send ->
-                PendingSendRow(send, key, online, draftState, draft, attached, store)
+                PendingSendRow(send, key, online, draftState, store)
             }
             items(alerts, key = { "alert-${it.id}" }) { alert ->
                 AlertCard(alert, enabled = online) { store.act(key.host, Action.DismissAlert(key.thread, alert.id)) }
@@ -882,9 +1099,8 @@ private fun ColumnScope.Conversation(
                             // Keep the actions below the scrolling options. In a shorter window the whole card can scroll too.
                             val minCardHeight = with(LocalDensity.current) { 200.sp.toDp() }
                             Box(Modifier.heightIn(max = maxOf(dockHeight, minCardHeight))) {
-                                QuestionCard(
-                                    docked, key.host, store, model.drafts, docked = true,
-                                    dictatingAnswer = single != null && dictation?.session != null,
+                                DockedQuestionCard(
+                                    docked, key.host, store, model.drafts, singleQuestion, dictation,
                                 )
                             }
                         } else ApprovalCard(docked, key.host, store, docked = true)
@@ -900,6 +1116,85 @@ private fun ColumnScope.Conversation(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+    ConversationComposerBar(
+        model = model,
+        key = key,
+        host = host,
+        thread = thread,
+        snapshot = snapshot,
+        draftState = draftState,
+        docked = docked,
+        online = online,
+        stop = stop,
+        readingWork = readingWork,
+        choosingModel = choosingModel,
+        dictation = dictation,
+        dictationCallback = dictationCallback,
+        onFollow = onFollow,
+        onChooseModel = onChooseModel,
+        onStop = onStop,
+    )
+}
+
+@Stable
+private class DictationCallbackHolder {
+    var onWords: (String) -> Unit = {}
+}
+
+@Composable
+private fun DockedQuestionCard(
+    item: Item,
+    hostId: String,
+    store: ai.river.pilot.kit.ThreadStore,
+    drafts: ai.river.pilot.kit.QuestionDrafts,
+    singleQuestion: Boolean,
+    dictation: Dictation?,
+) {
+    QuestionCard(
+        item, hostId, store, drafts, docked = true,
+        dictatingAnswer = singleQuestion && dictation?.session != null,
+    )
+}
+
+@Composable
+private fun ConversationComposerBar(
+    model: AppModel,
+    key: ThreadKey,
+    host: HostState,
+    thread: RiverPilotThread,
+    snapshot: Snapshot,
+    draftState: MessageDraft,
+    docked: Item?,
+    online: Boolean,
+    stop: ActionFeedback,
+    readingWork: Boolean,
+    choosingModel: Boolean,
+    dictation: Dictation?,
+    dictationCallback: DictationCallbackHolder,
+    onFollow: () -> Unit,
+    onChooseModel: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val store = model.store
+    val single = docked?.takeIf { it.kind == ItemKind.Question }?.request?.questions?.singleOrNull()
+    val draft = draftState.text
+    val attached = draftState.attachments
+    val drafts by model.drafts.drafts.collectAsStateWithLifecycle()
+    val questionDraft = docked?.let { drafts[model.drafts.key(key.host, it)] }
+    val answer = questionDraft?.answers?.get(single?.id) ?: Answer()
+    // An answer belongs to its request. A message draft is still there after the request is over.
+    val composing = if (single != null) answer.text else draft
+    var queueFailed by remember(draftState) { mutableStateOf(false) }
+    fun change(text: String) {
+        if (single != null) model.drafts.set(key.host, docked, single.id, answer.copy(text = text, skipped = null)) else {
+            draftState.text = text
+            queueFailed = false
+        }
+    }
+    dictationCallback.onWords = { words ->
+        val current = if (single == null) draftState.text else answer.text
+        change(current + (if (current.isEmpty() || current.last().isWhitespace()) "" else " ") + words)
     }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -917,7 +1212,7 @@ private fun ColumnScope.Conversation(
             queueFailed = !accepted && retained
             retained
         }
-        follow = true
+        onFollow()
         // The message is on its way: the keyboard gives the screen back to the conversation.
         focus.clearFocus()
         keyboard?.hide()
@@ -956,7 +1251,7 @@ private fun ColumnScope.Conversation(
         onSend = {
             if (single != null) {
                 model.drafts.answer(key.host, docked)
-                follow = true
+                onFollow()
                 focus.clearFocus()
                 keyboard?.hide()
             } else {
@@ -976,13 +1271,41 @@ private fun ColumnScope.Conversation(
 }
 
 @Composable
+private fun TranscriptMessageRow(
+    item: ai.river.pilot.kit.Item,
+    hostId: String,
+    store: ai.river.pilot.kit.ThreadStore,
+    drafts: ai.river.pilot.kit.QuestionDrafts,
+    fromTitle: String?,
+    place: TurnPlace,
+    showTimes: Boolean,
+    onOpenThread: (String) -> Unit,
+) {
+    LocalChatRecompositionObserver.current?.let { observer ->
+        SideEffect { observer.onMessageComposed(item.id) }
+    }
+    MessageView(item, hostId, store, drafts, fromTitle, place, showTimes = showTimes, onOpenThread = onOpenThread)
+}
+
+@Composable
+private fun TranscriptWorkRow(
+    id: String,
+    activity: TurnReading.WorkActivity,
+    running: Boolean,
+    open: () -> Unit,
+) {
+    LocalChatRecompositionObserver.current?.let { observer ->
+        SideEffect { observer.onWorkComposed(id) }
+    }
+    WorkLine(id, activity, running, open)
+}
+
+@Composable
 private fun PendingSendRow(
     send: PendingSend,
     key: ThreadKey,
     online: Boolean,
     draftState: MessageDraft,
-    draft: String,
-    attached: List<ai.river.pilot.kit.Attachment>,
     store: ai.river.pilot.kit.ThreadStore,
 ) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1008,8 +1331,14 @@ private fun PendingSendRow(
                     ) { Text(stringResource(R.string.inbox_retry)) }
                 }
                 if (send.commandId == null) {
+                    val canRestore by
+                        remember(draftState) {
+                            derivedStateOf {
+                                draftState.ready && draftState.text.isEmpty() && draftState.attachments.isEmpty()
+                            }
+                        }
                     TextButton(
-                        enabled = draftState.ready && draft.isEmpty() && attached.isEmpty(),
+                        enabled = canRestore,
                         onClick = {
                             draftState.replace(send.item.text, send.item.attachments.orEmpty())
                             store.discardPending(key, send.id)

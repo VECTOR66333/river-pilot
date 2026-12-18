@@ -1,14 +1,16 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { listen } from '@tauri-apps/api/event';
-import { backend } from './api';
-import { selfHostId } from './hosts';
+import {
+  createProviderStore,
+  isLocalThread,
+  parseAccountsList,
+  parseTransientMap,
+} from './providerWatch';
 import { rowsStore, type Changes } from './rows';
 import type {
   ProviderLimitPool,
   ProviderLimitWindow,
   ProviderLimits,
   ProviderLimitsList,
-  Thread,
 } from './types';
 
 /** Visual severity of a limit window based on how much allowance remains. */
@@ -174,50 +176,29 @@ function minRemaining(entry: ProviderLimits): number {
   );
 }
 
-/**
- * Signed-in providers' usage limits (`provider_limits`,
- * crates/core/src/provider_limits.rs), kept across views: undefined until the
- * host answers once, then the latest non-empty limit snapshots per account.
- */
-let current: ProviderLimits[] | undefined;
-const listeners = new Set<() => void>();
-const byAccount = new Map<string, ProviderLimits>();
-/** Last ready `signIn` epoch seen per account (even when unmetered or transiently failing). */
-const seenSignIn = new Map<string, number>();
 /** Last seen local thread status and retry state so idle metadata edits never trigger refreshes. */
 const threadStates = new Map<
   string,
   { status: string; retryAttempt?: number; rateLimited?: boolean }
 >();
-let loading: Promise<void> | undefined;
-let pendingAgain = false;
-let generation = 0;
-let lastRefreshedAt = 0;
-let turnTimer: ReturnType<typeof setTimeout> | undefined;
 let resetTimer: ReturnType<typeof setTimeout> | undefined;
 
-function publish() {
-  current = [...byAccount.values()].filter(
-    (entry) => entry.windows.length > 0 || (entry.pools?.length ?? 0) > 0,
-  );
-  scheduleResetRefresh(current);
-  for (const listener of listeners) listener();
+function clearResetTimer() {
+  if (resetTimer !== undefined) {
+    clearTimeout(resetTimer);
+    resetTimer = undefined;
+  }
 }
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-const snapshot = () => current;
 
 function sanitizeWindow(raw: unknown): ProviderLimitWindow | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Partial<ProviderLimitWindow>;
   if (typeof candidate.id !== 'string' || !candidate.id.trim()) return null;
-  if (typeof candidate.label !== 'string' || !candidate.label.trim() || candidate.label.includes('$'))
+  if (
+    typeof candidate.label !== 'string' ||
+    !candidate.label.trim() ||
+    candidate.label.includes('$')
+  )
     return null;
   const remaining =
     typeof candidate.remainingPercent === 'number'
@@ -227,13 +208,16 @@ function sanitizeWindow(raw: unknown): ProviderLimitWindow | null {
         : null;
   if (remaining === null) return null;
   const used =
-    typeof candidate.usedPercent === 'number' ? clampPercent(candidate.usedPercent) : 100 - remaining;
+    typeof candidate.usedPercent === 'number'
+      ? clampPercent(candidate.usedPercent)
+      : 100 - remaining;
   return {
     id: candidate.id.trim(),
     label: candidate.label.trim(),
     usedPercent: used,
     remainingPercent: remaining,
-    resetsAt: typeof candidate.resetsAt === 'string' && candidate.resetsAt ? candidate.resetsAt : null,
+    resetsAt:
+      typeof candidate.resetsAt === 'string' && candidate.resetsAt ? candidate.resetsAt : null,
     windowSeconds:
       typeof candidate.windowSeconds === 'number' && Number.isFinite(candidate.windowSeconds)
         ? candidate.windowSeconds
@@ -283,13 +267,11 @@ function sanitizeEntry(raw: unknown): ProviderLimits | null {
     : [];
   const seenPoolKeys = new Set<string>();
   const pools = Array.isArray(candidate.pools)
-    ? candidate.pools
-        .map(sanitizePool)
-        .filter((pool): pool is ProviderLimitPool => {
-          if (pool === null || seenPoolKeys.has(pool.poolKey)) return false;
-          seenPoolKeys.add(pool.poolKey);
-          return true;
-        })
+    ? candidate.pools.map(sanitizePool).filter((pool): pool is ProviderLimitPool => {
+        if (pool === null || seenPoolKeys.has(pool.poolKey)) return false;
+        seenPoolKeys.add(pool.poolKey);
+        return true;
+      })
     : [];
   if (windows.length === 0 && pools.length === 0) return null;
   const primaryPoolKey =
@@ -309,65 +291,8 @@ function sanitizeEntry(raw: unknown): ProviderLimits | null {
   };
 }
 
-function asRead(answer: unknown): ProviderLimitsList {
-  const read = answer as Partial<ProviderLimitsList> | undefined;
-  const accounts = Array.isArray(read?.accounts)
-    ? read.accounts.filter((item): item is string => typeof item === 'string')
-    : [];
-  const limits = Array.isArray(read?.limits)
-    ? read.limits
-        .map(sanitizeEntry)
-        .filter((item): item is ProviderLimits => item !== null)
-    : [];
-  const transient: Record<string, number> = {};
-  if (read?.transient && typeof read.transient === 'object' && !Array.isArray(read.transient)) {
-    for (const [account, signIn] of Object.entries(read.transient)) {
-      if (typeof signIn === 'number' && Number.isFinite(signIn)) {
-        transient[account] = signIn;
-      }
-    }
-  }
-  return { accounts, limits, transient };
-}
-
-function acceptRead(read: ProviderLimitsList) {
-  const configured = new Set(read.accounts);
-  const seen = new Set<string>();
-  const transient = read.transient ?? {};
-  for (const incoming of read.limits) {
-    if (!configured.has(incoming.account)) continue;
-    if (incoming.signIn > 0) {
-      seenSignIn.set(incoming.account, incoming.signIn);
-    }
-    byAccount.set(incoming.account, incoming);
-    seen.add(incoming.account);
-  }
-  for (const [account, signIn] of Object.entries(transient)) {
-    if (configured.has(account) && signIn > 0) {
-      seenSignIn.set(account, signIn);
-    }
-  }
-  for (const [account, held] of [...byAccount.entries()]) {
-    if (!configured.has(account)) {
-      byAccount.delete(account);
-      continue;
-    }
-    if (seen.has(account)) continue;
-    // Preserve the last reading across a transient network blip only while the
-    // exact same sign-in epoch remains active; clear immediately on sign-out,
-    // sign-in change, unmetered/paused empty responses, or 404.
-    if (transient[account] === held.signIn) continue;
-    byAccount.delete(account);
-  }
-  lastRefreshedAt = Date.now();
-  publish();
-}
-
-function scheduleResetRefresh(entries: readonly ProviderLimits[]) {
-  if (resetTimer !== undefined) {
-    clearTimeout(resetTimer);
-    resetTimer = undefined;
-  }
+function scheduleResetRefresh(entries: readonly ProviderLimits[], watching: boolean) {
+  clearResetTimer();
   if (!watching || entries.length === 0) return;
   const now = Date.now();
   let earliest = Number.POSITIVE_INFINITY;
@@ -382,119 +307,8 @@ function scheduleResetRefresh(entries: readonly ProviderLimits[]) {
   const delay = Math.min(MAX_TIMER_MS, Math.max(RESET_BUFFER_MS, earliest - now + RESET_BUFFER_MS));
   resetTimer = setTimeout(() => {
     resetTimer = undefined;
-    if (watching) void refreshProviderLimits();
+    if (store.isWatching()) void refreshProviderLimits();
   }, delay);
-}
-
-/**
- * Immediately clears cached limits for an account whose sign-in changed and
- * advances `generation` so any in-flight read started before the change cannot
- * restore the previous user's percentages.
- */
-function invalidateSignIn(account?: string) {
-  generation++;
-  if (account) {
-    if (byAccount.delete(account)) publish();
-  } else if (byAccount.size > 0) {
-    byAccount.clear();
-    publish();
-  }
-}
-
-type SignInEvent = {
-  account?: unknown;
-  signIn?: unknown;
-  ready?: unknown;
-} | null;
-
-/**
- * Handles `river-pilot-sign-in` notifications without disrupting ordinary
- * same-epoch OAuth token renewals (`ready === true` and matching `signIn`):
- * - Same-epoch ready renewals are a no-op so cached meters and any open
- *   popover stay intact, and repeated `401` rejections from a misconfigured
- *   server cannot spin renewal-triggered refresh loops without backoff.
- * - New sign-ins (`signIn` changed), sign-out/reauth (`ready === false`), and
- *   older daemons omitting `signIn`/`ready` immediately invalidate and refresh.
- */
-function handleSignInEvent(payload: SignInEvent) {
-  const account = typeof payload?.account === 'string' ? payload.account : undefined;
-  const signIn = typeof payload?.signIn === 'number' ? payload.signIn : undefined;
-  const ready = typeof payload?.ready === 'boolean' ? payload.ready : undefined;
-  if (account && ready === true && signIn !== undefined) {
-    const held = byAccount.get(account);
-    if (seenSignIn.get(account) === signIn || (held && held.signIn === signIn)) {
-      seenSignIn.set(account, signIn);
-      return;
-    }
-    seenSignIn.set(account, signIn);
-    invalidateSignIn(account);
-    void refreshProviderLimits();
-    return;
-  }
-  if (account) {
-    seenSignIn.delete(account);
-  } else {
-    seenSignIn.clear();
-  }
-  invalidateSignIn(account);
-  void refreshProviderLimits();
-}
-
-/**
- * Fetches current usage limits from the host, deduplicated in flight.
- * Silent on older daemons (`Unknown backend operation`) and transient failures.
- */
-export function refreshProviderLimits(): Promise<void> {
-  if (loading) {
-    pendingAgain = true;
-    return loading;
-  }
-  loading = (async () => {
-    try {
-      do {
-        pendingAgain = false;
-        const readGen = generation;
-        try {
-          const answer = await backend<unknown>('provider_limits', {});
-          if (readGen === generation) {
-            acceptRead(asRead(answer));
-          } else {
-            pendingAgain = true;
-          }
-        } catch (error) {
-          if (readGen !== generation) {
-            pendingAgain = true;
-            continue;
-          }
-          if (/Unknown backend operation/.test(String(error))) {
-            // An older or rolled-back daemon does not support `provider_limits`:
-            // treat as authoritative absence and clear any previously cached meters.
-            byAccount.clear();
-            publish();
-          } else {
-            console.debug('provider_limits refresh skipped:', error);
-            if (!current) publish();
-          }
-        }
-      } while (pendingAgain);
-    } finally {
-      loading = undefined;
-    }
-  })();
-  return loading;
-}
-
-function scheduleTurnRefresh() {
-  if (turnTimer !== undefined) clearTimeout(turnTimer);
-  turnTimer = setTimeout(() => {
-    turnTimer = undefined;
-    if (watching) void refreshProviderLimits();
-  }, TURN_DEBOUNCE_MS);
-}
-
-function isLocalThread(thread: Pick<Thread, 'host'> | undefined): boolean {
-  const self = selfHostId();
-  return !thread?.host || !self || thread.host === self;
 }
 
 function seedThreadStates() {
@@ -510,131 +324,90 @@ function seedThreadStates() {
   }
 }
 
-function shouldRefreshFromRows(changes: Changes): boolean {
-  if (changes.everything) {
-    seedThreadStates();
-    // A daemon reconnect/restart may restore a lower persisted sign-in epoch
-    // than an in-memory retire/revive increment; drop cached meters and
-    // advance `generation` so pre-restart in-flight reads cannot stick.
-    seenSignIn.clear();
-    invalidateSignIn();
-    return true;
-  }
-  for (const id of changes.deletedThreads) {
-    threadStates.delete(id);
-  }
-  let refresh = false;
-  // Real local daemon batches from `river-pilot-rows` always populate `changes.keys`,
-  // whereas remote peer events arriving via `rowsStore.peer(...)` leave `changes.keys`
-  // undefined and `changes.threads` empty.
-  if (changes.keys?.has('threads')) {
-    for (const thread of changes.threads) {
-      if (!isLocalThread(thread)) continue;
-      const prev = threadStates.get(thread.id);
-      const retryAttempt = thread.retry?.attempt;
-      const rateLimitedRetry = !!thread.retry?.rateLimitedSince;
-      if (
-        (thread.status === 'failed' && prev?.status !== 'failed') ||
-        (thread.status === 'idle' && prev !== undefined && prev.status !== 'idle') ||
-        (retryAttempt !== undefined && retryAttempt !== prev?.retryAttempt && !rateLimitedRetry) ||
-        (prev?.rateLimited && !rateLimitedRetry && thread.status === 'running')
-      ) {
-        refresh = true;
-      }
-      threadStates.set(thread.id, {
-        status: thread.status,
-        retryAttempt,
-        rateLimited: rateLimitedRetry,
-      });
+const store = createProviderStore<ProviderLimits>({
+  label: 'provider_limits',
+  method: 'provider_limits',
+  pollMs: POLL_MS,
+  visibilityStaleMs: VISIBILITY_STALE_MS,
+  turnDebounceMs: TURN_DEBOUNCE_MS,
+  parseRead(answer) {
+    const read = answer as Partial<ProviderLimitsList> | undefined;
+    return {
+      accounts: parseAccountsList(read?.accounts),
+      entries: Array.isArray(read?.limits)
+        ? read.limits.map(sanitizeEntry).filter((item): item is ProviderLimits => item !== null)
+        : [],
+      transient: parseTransientMap(read?.transient),
+    };
+  },
+  filterSnapshot: (entry) => entry.windows.length > 0 || (entry.pools?.length ?? 0) > 0,
+  onPublish: scheduleResetRefresh,
+  onWatchStart: seedThreadStates,
+  onWatchStop() {
+    threadStates.clear();
+    clearResetTimer();
+  },
+  onRowsChange(changes: Changes, { invalidateAll, clearConfigured }) {
+    if (changes.everything) {
+      seedThreadStates();
+      clearConfigured();
+      invalidateAll();
+      return true;
     }
-  }
-  if (!refresh && changes.keys?.has('events')) {
-    const threads = rowsStore.get().threads;
-    refresh = changes.events.some(
-      ({ threadId, body }) =>
-        isLocalThread(threads.get(threadId)) &&
-        body.kind === 'usage' &&
-        body.estimated === false,
-    );
-  }
-  return refresh;
-}
+    for (const id of changes.deletedThreads) {
+      threadStates.delete(id);
+    }
+    let refresh = false;
+    if (changes.keys?.has('threads')) {
+      for (const thread of changes.threads) {
+        if (!isLocalThread(thread)) continue;
+        const prev = threadStates.get(thread.id);
+        const retryAttempt = thread.retry?.attempt;
+        const rateLimitedRetry = !!thread.retry?.rateLimitedSince;
+        if (
+          (thread.status === 'failed' && prev?.status !== 'failed') ||
+          (thread.status === 'idle' && prev !== undefined && prev.status !== 'idle') ||
+          (retryAttempt !== undefined &&
+            retryAttempt !== prev?.retryAttempt &&
+            !rateLimitedRetry) ||
+          (prev?.rateLimited && !rateLimitedRetry && thread.status === 'running')
+        ) {
+          refresh = true;
+        }
+        threadStates.set(thread.id, {
+          status: thread.status,
+          retryAttempt,
+          rateLimited: rateLimitedRetry,
+        });
+      }
+    }
+    if (!refresh && changes.keys?.has('events')) {
+      const threads = rowsStore.get().threads;
+      refresh = changes.events.some(
+        ({ threadId, body }) =>
+          isLocalThread(threads.get(threadId)) && body.kind === 'usage' && body.estimated === false,
+      );
+    }
+    return refresh;
+  },
+  onReset() {
+    threadStates.clear();
+    clearResetTimer();
+  },
+});
 
-let watching:
-  | {
-      users: number;
-      stops: Promise<() => void>[];
-      stopRows: () => void;
-      poll: ReturnType<typeof setInterval>;
-      onVisibility?: () => void;
-    }
-  | undefined;
-
-function watchLimits() {
-  if (!watching) {
-    seedThreadStates();
-    const onSignIn = listen<SignInEvent>('river-pilot-sign-in', ({ payload }) => {
-      handleSignInEvent(payload);
-    });
-    const onConfig = listen('river-pilot-config', () => void refreshProviderLimits());
-    // Local runtime usage and status transitions arrive through `river-pilot-rows`
-    // (`rowsStore`), since `link/tail.rs` suppresses local `river-pilot-event` frames.
-    const stopRows = rowsStore.onChanges((changes) => {
-      if (shouldRefreshFromRows(changes)) scheduleTurnRefresh();
-    });
-    onSignIn.catch((error: unknown) => console.debug('provider_limits sign-in listen failed:', error));
-    onConfig.catch((error: unknown) => console.debug('provider_limits config listen failed:', error));
-    const poll = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-        void refreshProviderLimits();
-      }
-    }, POLL_MS);
-    const onVisibility =
-      typeof document !== 'undefined'
-        ? () => {
-            if (
-              document.visibilityState === 'visible' &&
-              Date.now() - lastRefreshedAt >= VISIBILITY_STALE_MS
-            ) {
-              void refreshProviderLimits();
-            }
-          }
-        : undefined;
-    if (onVisibility) {
-      document.addEventListener('visibilitychange', onVisibility);
-    }
-    watching = { users: 0, stops: [onSignIn, onConfig], stopRows, poll, onVisibility };
-    void refreshProviderLimits();
-  }
-  const active = watching;
-  active.users++;
-  return () => {
-    if (--active.users > 0) return;
-    if (watching === active) {
-      watching = undefined;
-      active.stopRows();
-      threadStates.clear();
-      clearInterval(active.poll);
-      if (active.onVisibility && typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', active.onVisibility);
-      }
-      if (turnTimer !== undefined) {
-        clearTimeout(turnTimer);
-        turnTimer = undefined;
-      }
-      if (resetTimer !== undefined) {
-        clearTimeout(resetTimer);
-        resetTimer = undefined;
-      }
-    }
-    for (const stop of active.stops) void stop.then((unlisten) => unlisten()).catch(() => {});
-  };
+/**
+ * Fetches current usage limits from the host, deduplicated in flight.
+ * Silent on older daemons (`Unknown backend operation`) and transient failures.
+ */
+export function refreshProviderLimits(): Promise<void> {
+  return store.refresh(false);
 }
 
 /** Subscribes to all providers' usage limits, starting background refresh while mounted. */
 export function useProviderLimits(): ProviderLimits[] | undefined {
-  const value = useSyncExternalStore(subscribe, snapshot, snapshot);
-  useEffect(watchLimits, []);
+  const value = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  useEffect(() => store.watch(), []);
   return value;
 }
 
@@ -647,29 +420,5 @@ export function useAccountLimits(account: string | undefined): ProviderLimits | 
 
 /** Clears module state between unit tests. */
 export function resetProviderLimitsForTest() {
-  current = undefined;
-  byAccount.clear();
-  seenSignIn.clear();
-  threadStates.clear();
-  loading = undefined;
-  pendingAgain = false;
-  generation = 0;
-  lastRefreshedAt = 0;
-  if (turnTimer !== undefined) {
-    clearTimeout(turnTimer);
-    turnTimer = undefined;
-  }
-  if (resetTimer !== undefined) {
-    clearTimeout(resetTimer);
-    resetTimer = undefined;
-  }
-  if (watching) {
-    watching.stopRows();
-    clearInterval(watching.poll);
-    if (watching.onVisibility && typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', watching.onVisibility);
-    }
-    for (const stop of watching.stops) void stop.then((unlisten) => unlisten()).catch(() => {});
-    watching = undefined;
-  }
+  store.resetForTest();
 }

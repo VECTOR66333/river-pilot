@@ -466,9 +466,19 @@ pub fn check_control_peer(peer_pid: Option<i32>) -> Result<(), String> {
             let scopes = BTreeSet::<String>::new();
             (state.root_pids.clone(), state.sessions.clone(), scopes)
         };
+        #[cfg(target_os = "linux")]
+        let mut scopes = scopes;
         let expired_roots = collect_expired_roots(&mut root_pids);
         let expired_sessions = collect_expired_sessions(&mut sessions);
-        if (!expired_roots.is_empty() || !expired_sessions.is_empty())
+        #[cfg(target_os = "linux")]
+        let expired_scopes = if active == 0 && !scopes.is_empty() {
+            collect_expired_scopes(&mut scopes)
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let expired_scopes = Vec::<String>::new();
+        if (!expired_roots.is_empty() || !expired_sessions.is_empty() || !expired_scopes.is_empty())
             && let Ok(mut state) = registry().state.lock()
         {
             state
@@ -477,6 +487,12 @@ pub fn check_control_peer(peer_pid: Option<i32>) -> Result<(), String> {
             state
                 .sessions
                 .retain(|entry| !expired_sessions.contains(entry));
+            #[cfg(target_os = "linux")]
+            if !expired_scopes.is_empty() && registry().active_count.load(Ordering::SeqCst) == 0 {
+                for scope in &expired_scopes {
+                    state.scopes.remove(scope);
+                }
+            }
         }
         let fail_closed =
             active > 0 || !root_pids.is_empty() || !sessions.is_empty() || !scopes.is_empty();
@@ -714,6 +730,86 @@ fn scan_live_sessions(
         }
     }
     live
+}
+
+#[cfg(target_os = "linux")]
+enum CgroupScanEntry {
+    Live(String),
+    Exited,
+    Unreadable,
+}
+
+#[cfg(target_os = "linux")]
+fn scan_live_scopes(
+    targets: &BTreeSet<String>,
+    pids: impl IntoIterator<Item = i32>,
+    mut read_cgroup: impl FnMut(i32) -> CgroupScanEntry,
+) -> BTreeSet<String> {
+    let mut live = BTreeSet::new();
+    for pid in pids {
+        match read_cgroup(pid) {
+            CgroupScanEntry::Live(content) => {
+                for scope in targets {
+                    if !live.contains(scope) && content.contains(scope.as_str()) {
+                        live.insert(scope.clone());
+                    }
+                }
+                if live.len() == targets.len() {
+                    break;
+                }
+            }
+            CgroupScanEntry::Exited => {}
+            CgroupScanEntry::Unreadable => {
+                // Unreadable cgroup membership cannot prove a scope is empty.
+                return targets.clone();
+            }
+        }
+    }
+    live
+}
+
+#[cfg(target_os = "linux")]
+fn live_scopes_on_host(targets: &BTreeSet<String>) -> BTreeSet<String> {
+    if proc_hides_processes() {
+        return targets.clone();
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return targets.clone();
+    };
+    scan_live_scopes(
+        targets,
+        entries.flatten().filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<i32>().ok())
+        }),
+        |pid| match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+            Ok(content) => CgroupScanEntry::Live(content),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(nix::libc::ESRCH) =>
+            {
+                CgroupScanEntry::Exited
+            }
+            Err(_) => CgroupScanEntry::Unreadable,
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn collect_expired_scopes(scopes: &mut BTreeSet<String>) -> Vec<String> {
+    let live = live_scopes_on_host(scopes);
+    let mut expired = Vec::new();
+    scopes.retain(|scope| {
+        if live.contains(scope) {
+            true
+        } else {
+            expired.push(scope.clone());
+            false
+        }
+    });
+    expired
 }
 
 #[cfg(target_os = "macos")]
@@ -1182,23 +1278,130 @@ mod tests {
         assert!(expired.is_empty());
     }
 
+    // Serialize global REGISTRY mutations and reap helper children even on panic.
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct KillChildOnDrop(std::process::Child);
+
+    impl Drop for KillChildOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn dead_external_session_expires_and_does_not_lock_out_owner() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn sleep");
-        let pid = child.id();
+        let _guard = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut child = KillChildOnDrop(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let pid = child.0.id();
         super::record_external_session(pid);
         assert!(
             super::check_control_peer(None).is_err(),
             "active session must fail closed for unknown peer"
         );
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.0.kill();
+        let _ = child.0.wait();
         assert!(
             super::check_control_peer(None).is_ok(),
             "expired session with zero live members must not leave fail_closed stuck forever"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_external_scope_expires_while_live_and_unreadable_scopes_stay_fail_closed() {
+        let _guard = REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut targets = std::collections::BTreeSet::new();
+        targets.insert("river-pilot-tool-live-1.scope".to_owned());
+        targets.insert("river-pilot-tool-dead-2.scope".to_owned());
+
+        let retained = super::scan_live_scopes(&targets, [10, 20], |pid| match pid {
+            10 => super::CgroupScanEntry::Live(
+                "0::/user.slice/river-pilot-tool-live-1.scope\n".to_owned(),
+            ),
+            _ => super::CgroupScanEntry::Exited,
+        });
+        assert!(retained.contains("river-pilot-tool-live-1.scope"));
+        assert!(!retained.contains("river-pilot-tool-dead-2.scope"));
+
+        let unreadable = super::scan_live_scopes(&targets, [10, 20], |pid| match pid {
+            10 => super::CgroupScanEntry::Live("0::/user.slice/other.scope\n".to_owned()),
+            _ => super::CgroupScanEntry::Unreadable,
+        });
+        assert_eq!(unreadable, targets);
+
+        super::record_external_scope("river-pilot-tool-nonexistent-dead-scope-999.scope");
+        assert!(
+            super::check_control_peer(None).is_ok(),
+            "dead recorded scope must expire instead of permanently wedging fail_closed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seeded_fuzz_parse_linux_stat_and_walk_ancestry_never_panic() {
+        let mut seed = 0xdead_beef_cafe_babeu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for _ in 0..250 {
+            let len = (next() as usize) % 160;
+            let mut raw = Vec::with_capacity(len);
+            for _ in 0..len {
+                let b = match next() % 12 {
+                    0 => b')',
+                    1 => b'(',
+                    2 => b' ',
+                    3 => b'0' + (next() % 10) as u8,
+                    4 => b'-',
+                    5 => 0xff,
+                    _ => (next() & 0xff) as u8,
+                };
+                raw.push(b);
+            }
+            let _ = super::parse_linux_stat(&raw);
+        }
+
+        for _ in 0..200 {
+            let n = ((next() as usize) % 24) + 2;
+            let mut parents = Vec::with_capacity(n);
+            for _ in 0..n {
+                let roll = next() % 10;
+                if roll == 0 {
+                    parents.push(None);
+                } else if roll == 1 {
+                    parents.push(Some(1));
+                } else {
+                    parents.push(Some(((next() as usize) % n) as i32 + 2));
+                }
+            }
+            let start = ((next() as usize) % n) as i32 + 2;
+            let ext_pid = ((next() as usize) % n) as i32 + 2;
+            let fail_closed = (next() & 1) == 1;
+            let has_external = (next() & 2) != 0;
+            let _ = walk_ancestry(start, 16, 3, fail_closed, |pid| {
+                if has_external && pid == ext_pid {
+                    return AncestryStep::External;
+                }
+                match parents.get((pid - 2) as usize).copied().flatten() {
+                    Some(ppid) => AncestryStep::Parent(ppid),
+                    None => AncestryStep::Disappeared,
+                }
+            });
+        }
     }
 }

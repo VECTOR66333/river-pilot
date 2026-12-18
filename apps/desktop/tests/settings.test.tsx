@@ -375,6 +375,34 @@ it('saves sidebar idle folding, on by default, and hides the toggle for a host t
   expect(toggle()).toBeUndefined();
 });
 
+it('saves the sidebar’s Needs you tab, off by default, and hides the toggle for a host that cannot store it', async () => {
+  await go('Appearance');
+  const toggle = () =>
+    [...container.querySelectorAll('label')]
+      .find((label) => label.textContent === 'Show the Needs you tab in the sidebar')
+      ?.querySelector('input');
+  expect(toggle()!.checked).toBe(false);
+  await act(async () => toggle()!.click());
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { sidebarTabs: { needsYou: true } },
+  });
+  await act(async () =>
+    root.render(
+      <Settings
+        config={{ ...defaultConfig, sidebarTabs: undefined }}
+        configPath="/fixture/config.toml"
+        updates={updates}
+        chatgpt={{ status: null, phase: null, error: '', act: vi.fn() }}
+        section="general"
+        close={close}
+        fail={fail}
+      />,
+    ),
+  );
+  expect(toggle()).toBeUndefined();
+});
+
 it('does not offer unsupported chat patches to an older daemon', async () => {
   await act(async () =>
     root.render(

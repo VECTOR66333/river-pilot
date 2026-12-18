@@ -671,16 +671,18 @@ public final class ThreadStore {
         }
         let key = ThreadKey(host: id, thread: runtime.threadId)
         if setupCleared { reloadTranscript(key) }
-        if runtime.item?.kind == .question || runtime.items != nil || runtime.discarded != nil,
+        if runtime.item?.kind == .question || runtime.item?.kind == .approval
+            || runtime.items != nil || runtime.discarded != nil || runtime.status?.endsTurn == true,
            let snapshot = host(id)?.snapshot { pruneAnswers(key, snapshot) }
         prunePending(key)
     }
 
-    private func pruneAnswers(_ key: ThreadKey, _ snapshot: Snapshot) {
+    private func pruneAnswers(_ key: ThreadKey, _ snapshot: Snapshot, reconcileUnknown: Bool = false) {
         guard let composer = composers[key], !needsDraftRecovery(key) else { return }
-        for id in composer.answers.keys where !snapshot.items.contains(where: { $0.threadId == key.thread && $0.id == id && $0.isPendingRequest }) {
-            composer.setAnswers([:], for: id)
-        }
+        let pendingIDs = Set(
+            snapshot.items.filter { $0.threadId == key.thread && $0.isPendingRequest }.map(\.id)
+        )
+        composer.prunePendingRequests(keeping: pendingIDs, reconcileUnknown: reconcileUnknown)
     }
 
     /// Applies a batch of deletions, then saves each host's list they
@@ -760,7 +762,9 @@ public final class ThreadStore {
                 reconcileUnconfirmedModelChanges(host: id, snapshot: snapshot)
                 if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: now()) }
                 onHostSynced?(id)
-                for key in composers.keys where key.host == id { pruneAnswers(key, snapshot) }
+                for key in composers.keys where key.host == id {
+                    pruneAnswers(key, snapshot, reconcileUnknown: true)
+                }
                 for key in pending.keys where key.host == id {
                     prunePending(key)
                 }

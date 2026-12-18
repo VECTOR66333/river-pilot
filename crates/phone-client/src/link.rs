@@ -95,9 +95,16 @@ pub fn parse_pairing_link(text: &str) -> Result<PairingLink, PhoneError> {
         None => Err(PhoneError::invalid("the link has no version")),
         Some("1") => version_1(&first),
         Some("2") => version_2(&pairs),
-        Some(version) => Err(PhoneError::invalid(format!(
-            "this pairing link is version {version}; update the River Pilot app"
-        ))),
+        Some(version)
+            if !version.is_empty()
+                && version.len() <= 4
+                && version.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Err(PhoneError::invalid(format!(
+                "this pairing link is version {version}; update the River Pilot app"
+            )))
+        }
+        Some(_) => Err(PhoneError::invalid("the link has an invalid version")),
     }
 }
 
@@ -161,6 +168,16 @@ const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::
         .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
 );
 
+pub(crate) fn parse_wss_url(url: &str) -> Option<String> {
+    url.starts_with("wss://")
+        .then(|| Url::parse(url).ok())
+        .flatten()
+        .filter(|parsed| {
+            parsed.host_str().is_some_and(|host| !host.is_empty()) && parsed.path() == "/client"
+        })
+        .map(String::from)
+}
+
 fn version_1<'a>(first: &impl Fn(&str) -> Option<&'a str>) -> Result<PairingLink, PhoneError> {
     let field = |key: &str| -> Result<String, PhoneError> {
         first(key)
@@ -173,15 +190,7 @@ fn version_1<'a>(first: &impl Fn(&str) -> Option<&'a str>) -> Result<PairingLink
     // what the phone dials: a tab the parser dropped from the path, say,
     // never reaches the dial, and a host outside ASCII is dialled as its
     // punycode, as on iOS.
-    let Some(url) = url
-        .starts_with("wss://")
-        .then(|| Url::parse(&url).ok())
-        .flatten()
-        .filter(|parsed| {
-            parsed.host_str().is_some_and(|host| !host.is_empty()) && parsed.path() == "/client"
-        })
-        .map(String::from)
-    else {
+    let Some(url) = parse_wss_url(&url) else {
         return Err(PhoneError::invalid(
             "a version 1 link's address is not a wss:// address",
         ));
@@ -210,6 +219,7 @@ fn version_2(pairs: &[(String, String)]) -> Result<PairingLink, PhoneError> {
             _ => Err(PhoneError::invalid(format!("the link has no {key}"))),
         }
     };
+    one("v")?;
     let all = |key: &str| -> Vec<String> {
         pairs
             .iter()
@@ -232,9 +242,10 @@ fn version_2(pairs: &[(String, String)]) -> Result<PairingLink, PhoneError> {
         lookup,
         addrs: all("addr"),
     };
-    // Checked here, so a link that cannot be dialled is refused as it is
-    // scanned.
-    daemon.check()?;
+    // Avoid echoing malformed fields that could include the pairing code.
+    daemon
+        .check()
+        .map_err(|_| PhoneError::invalid("the link's computer address is malformed"))?;
     Ok(PairingLink::V2 {
         daemon,
         code: one("code")?,

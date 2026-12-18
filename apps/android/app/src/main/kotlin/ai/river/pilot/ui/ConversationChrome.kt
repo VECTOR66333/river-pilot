@@ -23,10 +23,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,8 +87,24 @@ internal fun composerModelLabel(
     }.joinToString(" · ")
 }
 
+internal interface ChatRecompositionObserver {
+    fun onMessageComposed(itemId: String) = Unit
+    fun onWorkComposed(entryId: String) = Unit
+    fun onTranscriptViewportComposed() = Unit
+    fun onComposerComposed() = Unit
+    fun onRootFleetComputed() = Unit
+    fun onRootTabsShellComposed() = Unit
+    fun onRootTabsContentComposed() = Unit
+}
+
+internal val LocalChatRecompositionObserver =
+    staticCompositionLocalOf<ChatRecompositionObserver?> { null }
+
 @Composable
 internal fun TranscriptViewport(modifier: Modifier, listModifier: Modifier, list: LazyListState, showJump: Boolean, jump: () -> Unit, entries: LazyListScope.() -> Unit) {
+    LocalChatRecompositionObserver.current?.let { observer ->
+        SideEffect { observer.onTranscriptViewportComposed() }
+    }
     Box(modifier) {
         LazyColumn(listModifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp), content = entries)
@@ -123,6 +141,9 @@ internal fun ConversationComposer(
     keepExpanded: Boolean = false,
     dictation: Dictation? = null,
 ) {
+    LocalChatRecompositionObserver.current?.let { observer ->
+        SideEffect { observer.onComposerComposed() }
+    }
     val session = dictation?.session
     var showedMic by remember { mutableStateOf(false) }
     dictation?.problem?.let { problem ->
@@ -136,7 +157,8 @@ internal fun ConversationComposer(
     var focused by remember { mutableStateOf(false) }
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val ime = WindowInsets.ime
+    val imeVisible by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
     var hadIme by remember { mutableStateOf(false) }
     LaunchedEffect(imeVisible, keepExpanded, text.isEmpty()) {
         if (imeVisible) {

@@ -21,6 +21,24 @@ describe('documentCache', () => {
     );
   });
 
+  it('keeps restored paths with unresolved parents separate from lexical siblings', () => {
+    for (const [cwd, restored, sibling] of [
+      ['/repo', '/repo/link/../a.txt', '/repo/a.txt'],
+      ['box:/repo', 'link/../a.txt', 'a.txt'],
+      ['C:/repo', 'link/../a.txt', 'a.txt'],
+    ]) {
+      const cache = createDocumentCache();
+      const throughLink = { path: '/other/a.txt', content: 'linked content', hash: 'linked' };
+      const direct = { path: sibling, content: 'workspace content', hash: 'direct' };
+      cache.set(null, cwd!, restored!, throughLink);
+      cache.set(null, cwd!, sibling!, direct);
+      expect(cache.get(null, cwd!, restored!)).toEqual(throughLink);
+      expect(cache.get(null, cwd!, sibling!)).toEqual(direct);
+      cache.delete(null, cwd!, sibling!);
+      expect(cache.get(null, cwd!, restored!)).toEqual(throughLink);
+    }
+  });
+
   it('evicts least-recently-used entries when maxEntries is exceeded', () => {
     const cache = createDocumentCache({ maxEntries: 2, maxBytes: 1024, maxEntryBytes: 512 });
     cache.set('vm', '/ws', '/ws/a.html', { path: '/ws/a.html', content: 'aaa', hash: 'h1' });

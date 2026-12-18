@@ -171,8 +171,8 @@ export function Memory({
     );
     return () => {
       active = false;
-      void stop.then((unlisten) => unlisten());
-      void resync.then((unlisten) => unlisten());
+      void stop.then((unlisten) => unlisten()).catch(() => {});
+      void resync.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [load, loadPreview, previewFor]);
 
@@ -974,8 +974,8 @@ function Timeline({
     );
     return () => {
       active = false;
-      void stop.then((unlisten) => unlisten());
-      void resync.then((unlisten) => unlisten());
+      void stop.then((unlisten) => unlisten()).catch(() => {});
+      void resync.then((unlisten) => unlisten()).catch(() => {});
     };
   }, [load]);
   if (!journal) return <p className="muted">Loading the timeline…</p>;

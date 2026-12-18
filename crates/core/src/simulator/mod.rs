@@ -14,7 +14,7 @@
 mod android;
 #[cfg(any(target_os = "macos", test))]
 mod display;
-mod hid;
+pub(crate) mod hid;
 pub mod lifecycle;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -797,8 +797,18 @@ impl Session {
         duration: f64,
         cancel: &Cancel,
     ) -> Result<()> {
+        if !x1.is_finite()
+            || !y1.is_finite()
+            || !x2.is_finite()
+            || !y2.is_finite()
+            || !duration.is_finite()
+        {
+            return Err(Error::Input(
+                "swipe coordinates and duration must be finite numbers".into(),
+            ));
+        }
         let points = hid::swipe_points((x1, y1), (x2, y2));
-        let step = Duration::from_secs_f64(duration.max(0.05) / points.len() as f64);
+        let step = Duration::from_secs_f64(duration.clamp(0.05, 60.0) / points.len() as f64);
         self.touch(Phase::Down, x1, y1, cancel)?;
         let mut last = (x1, y1);
         let dragged = points.into_iter().try_for_each(|(x, y)| {

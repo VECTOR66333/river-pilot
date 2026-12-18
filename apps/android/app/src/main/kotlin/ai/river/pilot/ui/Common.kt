@@ -6,6 +6,7 @@ import ai.river.pilot.kit.Attention
 import ai.river.pilot.kit.Inline
 import ai.river.pilot.kit.MarkdownBlock
 import ai.river.pilot.kit.MarkdownParser
+import ai.river.pilot.kit.StreamingMarkdownParser
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.owner
 import android.content.ClipData
@@ -50,6 +51,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -293,6 +295,8 @@ data class MarkdownLinks(
 
 val LocalMarkdownLinks = staticCompositionLocalOf { MarkdownLinks() }
 
+internal val LocalMarkdownBlockObserver = staticCompositionLocalOf<((MarkdownBlock) -> Unit)?> { null }
+
 /** Resolves the links in `content`'s Markdown against the thread `key`, on its host. */
 @Composable
 fun ThreadLinks(
@@ -324,7 +328,8 @@ fun MarkdownView(
     bodyStyle: TextStyle = MaterialTheme.typography.bodyMedium,
 ) {
     val links = LocalMarkdownLinks.current
-    val blocks = remember(text, links.repository) { MarkdownParser.blocks(text, links.repository) }
+    val parser = remember(links.repository) { StreamingMarkdownParser(links.repository) }
+    val blocks = remember(parser, text) { parser.parse(text) }
     ProvideTextStyle(bodyStyle) {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             for (block in blocks) MarkdownBlockView(block)
@@ -334,6 +339,7 @@ fun MarkdownView(
 
 @Composable
 private fun MarkdownBlockView(block: MarkdownBlock) {
+    LocalMarkdownBlockObserver.current?.let { observer -> SideEffect { observer(block) } }
     when (block) {
         is MarkdownBlock.Paragraph -> {
             val source = LocalMarkdownLinks.current.pictures

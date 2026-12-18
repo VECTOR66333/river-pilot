@@ -2615,3 +2615,248 @@ async fn waits_given_up_on_share_one_watch_on_the_exit() -> io::Result<()> {
     assert!(barrier.all_exited(), "the group outlived its end");
     Ok(())
 }
+
+#[test]
+fn output_blocking_handles_non_piped_stdio_combinations() -> io::Result<()> {
+    let mut cmd = Grouped::new("/bin/sh");
+    cmd.args(["-c", "printf out; printf err >&2"])
+        .stdout(std::process::Stdio::null());
+    let out = cmd.output_blocking(Some(BOUND), Leftovers::Kill)?;
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"err");
+
+    let mut cmd = Grouped::new("/bin/sh");
+    cmd.args(["-c", "printf out; printf err >&2"])
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output_blocking(Some(BOUND), Leftovers::Kill)?;
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"out");
+    assert!(out.stderr.is_empty());
+
+    let mut cmd = Grouped::new("/bin/sh");
+    cmd.args(["-c", "printf out; printf err >&2"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output_blocking(Some(BOUND), Leftovers::Kill)?;
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn in_terminal_does_not_leak_pty_slave_fd_into_child() -> io::Result<()> {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "for fd in /proc/self/fd/*; do n=$(basename \"$fd\"); [ \"$n\" -gt 2 ] || continue; t=$(readlink \"$fd\" 2>/dev/null || true); case \"$t\" in /dev/pts/*) echo \"LEAK:$n:$t\";; esac; done",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let _pty = crate::in_terminal(&mut cmd)?;
+    let out = cmd.output()?;
+    assert!(out.status.success());
+    let leaked = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        leaked.trim().is_empty(),
+        "in_terminal leaked PTY slave FD(s): {leaked}"
+    );
+    Ok(())
+}
+
+/// `in_terminal` gives the child a live controlling terminal whose
+/// foreground group is the child's own, without leaking a PTY slave
+/// descriptor (`fd > 2`) across `exec` on either Linux or macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn in_terminal_keeps_controlling_terminal_without_leaking_slave_fd() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const CASE: &str =
+        "process_tests::in_terminal_keeps_controlling_terminal_without_leaking_slave_fd";
+    const CHECK: &str = "RIVER_PILOT_PROCESS_TEST_TERMINAL_NO_LEAK";
+    if std::env::var_os(CHECK).is_some() {
+        #[cfg(target_os = "macos")]
+        let fd_dir = "/dev/fd";
+        #[cfg(target_os = "linux")]
+        let fd_dir = "/proc/self/fd";
+        let mut leaked = Vec::new();
+        for entry in std::fs::read_dir(fd_dir)? {
+            let entry = entry?;
+            let Some(fd) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::c_int>().ok())
+            else {
+                continue;
+            };
+            if fd <= 2 {
+                continue;
+            }
+            let mut buf = [0u8; 256];
+            // SAFETY: `buf` has `buf.len()` writable bytes; `ttyname_r`
+            // NUL-terminates it on success (return value 0).
+            if unsafe { libc::ttyname_r(fd, buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                let name = String::from_utf8_lossy(&buf[..len]);
+                if name.starts_with("/dev/pts/") || name.starts_with("/dev/ttys") {
+                    leaked.push(format!("{fd}:{name}"));
+                }
+            }
+        }
+        if !leaked.is_empty() {
+            return Err(io::Error::other(format!(
+                "in_terminal leaked PTY slave FD(s): {}",
+                leaked.join(", ")
+            )));
+        }
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|error| io::Error::other(format!("no controlling terminal: {error}")))?;
+        // SAFETY: `tty` is an open controlling-terminal descriptor and
+        // `getpgrp` takes no arguments.
+        let (fg, pgrp) = unsafe { (libc::tcgetpgrp(tty.as_raw_fd()), libc::getpgrp()) };
+        if fg != pgrp {
+            return Err(io::Error::other(format!(
+                "unexpected controlling terminal foreground group: {fg} != {pgrp}"
+            )));
+        }
+        return Ok(());
+    }
+    let mut command = this_test_binary()?;
+    command
+        .args(["--exact", CASE, "--nocapture"])
+        .env(CHECK, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let terminal = in_terminal(&mut command)?;
+    let output = command.output()?;
+    drop(terminal);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeded_chaos_concurrent_grouped_kill_signal_timeout_and_backpressure() -> io::Result<()> {
+    // Serialize calls to the process-wide kill_shared_leaders.
+    let _shared = SHARED.lock().await;
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    let mut rng = Rng(0x5eed_cafe_1234_9876);
+    let mut scenarios = Vec::with_capacity(32);
+    for round in 0..32usize {
+        let mode = rng.pick(6);
+        let leftovers = match rng.pick(3) {
+            0 => Leftovers::Kill,
+            1 => Leftovers::Keep,
+            _ => Leftovers::Shared,
+        };
+        let exit_code = (rng.pick(5) as i32) + 1;
+        scenarios.push((round, mode, leftovers, exit_code));
+    }
+
+    let mut tasks = Vec::with_capacity(scenarios.len());
+    for (round, mode, leftovers, exit_code) in scenarios {
+        tasks.push(tokio::spawn(async move {
+            match mode {
+                0 => {
+                    let mut cmd = Grouped::new("/bin/sh");
+                    cmd.args(["-c", &format!("printf 'ok-{round}'; exit {exit_code}")]);
+                    let out = cmd.output(Some(BOUND), leftovers).await?;
+                    assert_eq!(out.status.code(), Some(exit_code));
+                    assert_eq!(out.stdout, format!("ok-{round}").as_bytes());
+                }
+                1 => {
+                    let mut cmd = Grouped::new("/bin/sh");
+                    cmd.args([
+                        "-c",
+                        "head -c 81920 /dev/zero | tr '\\0' 'A'; head -c 81920 /dev/zero | tr '\\0' 'B' >&2",
+                    ]);
+                    let out = cmd.output(Some(BOUND), leftovers).await?;
+                    assert!(out.status.success());
+                    assert_eq!(out.stdout.len(), 81_920);
+                    assert_eq!(out.stderr.len(), 81_920);
+                    assert!(out.stdout.iter().all(|&b| b == b'A'));
+                    assert!(out.stderr.iter().all(|&b| b == b'B'));
+                }
+                2 => {
+                    let mut cmd = Grouped::new("/bin/sh");
+                    cmd.args(["-c", "sleep 30"]);
+                    let err = cmd
+                        .output(Some(Duration::from_millis(60)), Leftovers::Kill)
+                        .await
+                        .expect_err("sleeping command must time out");
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                }
+                3 => {
+                    let mut cmd = Grouped::new("/bin/sh");
+                    cmd.args(["-c", "sleep 30"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    let child = cmd.spawn(leftovers)?;
+                    drop(child);
+                }
+                4 => {
+                    tokio::task::spawn_blocking(move || -> io::Result<()> {
+                        let mut cmd = Grouped::new("/bin/sh");
+                        cmd.args(["-c", "sleep 30"]);
+                        let out = cmd.output_blocking_started(
+                            Some(BOUND),
+                            Leftovers::Kill,
+                            |sig| sig.send(libc::SIGKILL),
+                        )?;
+                        assert!(!out.status.success());
+                        Ok(())
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                }
+                _ => {
+                    let mut cmd = Grouped::new("/bin/sh");
+                    cmd.args(["-c", "sleep 30"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    let mut child = cmd.spawn(Leftovers::Kill)?;
+                    let status = tokio::time::timeout(BOUND, child.end())
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "end timed out"))??;
+                    assert!(status.is_some());
+                }
+            }
+            io::Result::Ok(())
+        }));
+    }
+
+    for task in tasks {
+        tokio::time::timeout(BOUND, task)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "chaos task timed out"))?
+            .map_err(io::Error::other)??;
+    }
+    Ok(())
+}

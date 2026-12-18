@@ -1,7 +1,16 @@
 /*
- * A long thread list, kept readable: a switch for what it shows, quiet
- * threads dimmed and folded away, and projects marked by a rule, not a box.
+ * A long thread list, kept readable: quiet threads dimmed and folded away,
+ * projects marked by a rule, not a box, and, where Settings turns it on, a
+ * switch for what it shows.
  */
+/* The first row sits 8px below what is above the list. */
+.sidebar nav {
+  padding-top: 8px;
+}
+/* Focus rests on the list only from code, after a move; its rows show their own focus. */
+.sidebar nav:focus {
+  outline: none;
+}
 /*
  * The switch stands above the list, outside its scroll, so nothing passes
  * under it and it needs no backing of its own: the sidebar's ground, glass
@@ -18,7 +27,7 @@
   border-radius: 12px;
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
-/* The first row keeps its distance from the switch at rest. */
+/* The first row keeps its distance from the switch at rest; later than `.sidebar nav`, so it wins. */
 .sidebar-focus + nav {
   padding-top: 0;
 }
@@ -26,7 +35,7 @@
 .sidebar-focus + nav > .thread-list > .warp:first-child {
   margin-top: 4px;
 }
-/* Scrolled, the list fades out under the switch instead of being cut off. */
+/* Scrolled, the list fades out at its top, under the switch if shown, instead of being cut off. */
 .sidebar nav[data-scrolled] {
   mask-image: linear-gradient(to bottom, transparent 0, #000 8px);
 }
@@ -363,8 +372,8 @@
   color: var(--text);
 }
 
-/* The thread that acts for the user, first in the icon row. What waits shows on its row and the
-   Needs you tab; the icon only marks what is new since the user last looked. */
+/* The thread that acts for the user, first in the icon row. What waits shows on its row and, if
+   shown, the Needs you tab; the icon only marks what is new since the user last looked. */
 .sidebar-actions .chief-icon {
   position: relative;
   display: flex;

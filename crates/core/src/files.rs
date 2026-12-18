@@ -519,7 +519,7 @@ pub async fn read_image_anchored(
 }
 
 fn image_nofollow(path: &Path) -> Result<ImageDocument> {
-    let (file, metadata) = open_regular_nofollow(path, "Image")?;
+    let (file, metadata) = open_canonical_regular(path, "Image")?;
     image_from_open_file(file, metadata, path)
 }
 
@@ -561,32 +561,21 @@ fn image_from_open_file(
 }
 
 fn image(path: &Path) -> Result<ImageDocument> {
-    let metadata = fs_err::metadata(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("opening image {}", path.display()))?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         bail!("Image is not a regular file: {}", path.display());
     }
-    if metadata.len() > MAX_IMAGE_BYTES as u64 {
-        bail!("Image exceeds the 20 MiB limit: {}", path.display());
-    }
-    let file = fs_err::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading image {}", path.display()))?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        bail!("Image exceeds the 20 MiB limit: {}", path.display());
-    }
-    let mime = image_type(&bytes).with_context(|| {
-        format!(
-            "File is not a supported PNG, JPEG, GIF, WebP, or SVG image: {}",
-            path.display()
-        )
-    })?;
-    debug!(path = %path.display(), bytes = bytes.len(), mime, "read image");
-    Ok(ImageDocument {
-        path: path.to_str().context("Image path is not UTF-8")?.to_owned(),
-        url: format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
-    })
+    image_from_open_file(file, metadata, path)
 }
 
 const ATTACHMENT_PREVIEW_HEAD: usize = 8192;
@@ -669,6 +658,25 @@ fn attachment_preview_anchored(
     attachment_preview_from_open_file(file, metadata, display_path)
 }
 
+fn read_preview_bytes(
+    file: &std::fs::File,
+    mut bytes: Vec<u8>,
+    size: u64,
+    path: &Path,
+    kind: &str,
+) -> Result<Option<Vec<u8>>> {
+    if size > MAX_IMAGE_BYTES as u64 {
+        return Ok(None);
+    }
+    if (bytes.len() as u64) < size {
+        let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
+        file.take(remaining)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {kind} {}", path.display()))?;
+    }
+    Ok((bytes.len() <= MAX_IMAGE_BYTES).then_some(bytes))
+}
+
 fn attachment_preview_from_open_file(
     file: std::fs::File,
     metadata: std::fs::Metadata,
@@ -679,7 +687,7 @@ fn attachment_preview_from_open_file(
         .to_str()
         .context("Attachment path is not UTF-8")?
         .to_owned();
-    let head_cap = ATTACHMENT_PREVIEW_HEAD.min(size as usize);
+    let head_cap = ATTACHMENT_PREVIEW_HEAD.min(usize::try_from(size).unwrap_or(usize::MAX));
     let mut head = Vec::with_capacity(head_cap);
     (&file)
         .take(ATTACHMENT_PREVIEW_HEAD as u64)
@@ -690,24 +698,14 @@ fn attachment_preview_from_open_file(
         image_type(&head),
         Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
     ) {
-        if size <= MAX_IMAGE_BYTES as u64 {
-            let mut bytes = head;
-            if bytes.len() < size as usize {
-                let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
-                (&file)
-                    .take(remaining)
-                    .read_to_end(&mut bytes)
-                    .with_context(|| format!("reading image preview {}", path.display()))?;
-            }
-            if bytes.len() <= MAX_IMAGE_BYTES
-                && let Some(url) = render_raster_image_preview_data_url(&bytes)
-            {
-                return Ok(AttachmentPreview::Image {
-                    path: path_str,
-                    url,
-                    size: Some(size),
-                });
-            }
+        if let Some(bytes) = read_preview_bytes(&file, head, size, path, "image preview")?
+            && let Some(url) = render_raster_image_preview_data_url(&bytes)
+        {
+            return Ok(AttachmentPreview::Image {
+                path: path_str,
+                url,
+                size: Some(size),
+            });
         }
         return Ok(AttachmentPreview::Binary {
             path: path_str,
@@ -716,24 +714,14 @@ fn attachment_preview_from_open_file(
     }
 
     if let Some(mime) = video_type(&head) {
-        if size <= MAX_IMAGE_BYTES as u64 {
-            let mut bytes = head;
-            if bytes.len() < size as usize {
-                let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
-                (&file)
-                    .take(remaining)
-                    .read_to_end(&mut bytes)
-                    .with_context(|| format!("reading video preview {}", path.display()))?;
-            }
-            if bytes.len() <= MAX_IMAGE_BYTES
-                && let Some(jpeg) = render_video_poster_jpeg_from_bytes(&bytes, mime)
-            {
-                return Ok(AttachmentPreview::Image {
-                    path: path_str,
-                    url: format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg)),
-                    size: Some(size),
-                });
-            }
+        if let Some(bytes) = read_preview_bytes(&file, head, size, path, "video preview")?
+            && let Some(jpeg) = render_video_poster_jpeg_from_bytes(&bytes, mime)
+        {
+            return Ok(AttachmentPreview::Image {
+                path: path_str,
+                url: format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg)),
+                size: Some(size),
+            });
         }
         return Ok(AttachmentPreview::Binary {
             path: path_str,
@@ -743,24 +731,14 @@ fn attachment_preview_from_open_file(
 
     if head.starts_with(b"%PDF-") {
         #[cfg(target_os = "macos")]
-        if size <= MAX_IMAGE_BYTES as u64 {
-            let mut bytes = head;
-            if bytes.len() < size as usize {
-                let remaining = (MAX_IMAGE_BYTES - bytes.len()) as u64 + 1;
-                (&file)
-                    .take(remaining)
-                    .read_to_end(&mut bytes)
-                    .with_context(|| format!("reading PDF {}", path.display()))?;
-            }
-            if bytes.len() <= MAX_IMAGE_BYTES
-                && let Some(png) = macos_pdf::render_first_page_png(&bytes)
-            {
-                return Ok(AttachmentPreview::Image {
-                    path: path_str,
-                    url: format!("data:image/png;base64,{}", STANDARD.encode(&png)),
-                    size: Some(size),
-                });
-            }
+        if let Some(bytes) = read_preview_bytes(&file, head, size, path, "PDF")?
+            && let Some(png) = macos_pdf::render_first_page_png(&bytes)
+        {
+            return Ok(AttachmentPreview::Image {
+                path: path_str,
+                url: format!("data:image/png;base64,{}", STANDARD.encode(&png)),
+                size: Some(size),
+            });
         }
         return Ok(AttachmentPreview::Binary {
             path: path_str,
@@ -1002,12 +980,12 @@ fn media_slice_from_open_file(
     if total_bytes > MAX_IMAGE_BYTES as u64 {
         bail!("Video exceeds the 20 MiB limit: {}", path.display());
     }
-    let mut head = [0u8; 96];
-    let head_read = (&file)
+    let mut head = Vec::with_capacity(96);
+    (&file)
         .take(96)
-        .read(&mut head)
+        .read_to_end(&mut head)
         .with_context(|| format!("reading video header {}", path.display()))?;
-    let mime = video_type(&head[..head_read]).with_context(|| {
+    let mime = video_type(&head).with_context(|| {
         format!(
             "File is not a supported MP4, MOV, or WebM video: {}",
             path.display()
@@ -1659,39 +1637,105 @@ impl Files {
         if content.len() > MAX_BYTES {
             bail!("Document exceeds the 2 MiB limit: {}", path.display());
         }
-        let current = read_nofollow(path)?;
-        if current.hash != hash {
-            return Ok(Save::Conflict { document: current });
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+            let (parent_fd, file_name) = open_canonical_parent_dir(path, "Document")?;
+            let (file, meta) = open_regular_in_dir(&parent_fd, &file_name, path, "Document")?;
+            let permissions = meta.permissions();
+            let current = document_from_preview(preview_from_open_file(file, meta, path)?)?;
+            if current.hash != hash {
+                return Ok(Save::Conflict { document: current });
+            }
+            if permissions.readonly() {
+                bail!("Document is read-only: {}", path.display());
+            }
+            let tmp_name = format!(".river-pilot-{}.tmp", Uuid::new_v4());
+            let mut file = std::fs::File::from(
+                openat(
+                    &parent_fd,
+                    &tmp_name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .map_err(std::io::Error::from)
+                .with_context(|| format!("staging document {}", path.display()))?,
+            );
+            struct StagedAt<'a> {
+                dir: &'a std::fs::File,
+                name: Option<String>,
+            }
+            impl Drop for StagedAt<'_> {
+                fn drop(&mut self) {
+                    if let Some(name) = &self.name
+                        && let Err(error) = unlinkat(self.dir, name.as_str(), AtFlags::empty())
+                    {
+                        error!(name = %name, %error, "removing staged document");
+                    }
+                }
+            }
+            let mut staged = StagedAt {
+                dir: &parent_fd,
+                name: Some(tmp_name.clone()),
+            };
+            file.set_permissions(permissions)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            let (file, meta) = open_regular_in_dir(&parent_fd, &file_name, path, "Document")?;
+            let current = document_from_preview(preview_from_open_file(file, meta, path)?)?;
+            if current.hash != hash {
+                return Ok(Save::Conflict { document: current });
+            }
+            renameat(&parent_fd, tmp_name.as_str(), &parent_fd, &file_name)
+                .map_err(std::io::Error::from)
+                .with_context(|| format!("saving document {}", path.display()))?;
+            staged.name = None;
+            debug!(path = %path.display(), "saved document");
+            Ok(Save::Saved {
+                document: document(path, content)?,
+            })
         }
-        let meta = fs_err::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            bail!("Refusing to follow symbolic link: {}", path.display());
+        #[cfg(not(unix))]
+        {
+            let current = read_nofollow(path)?;
+            if current.hash != hash {
+                return Ok(Save::Conflict { document: current });
+            }
+            let meta = fs_err::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                bail!("Refusing to follow symbolic link: {}", path.display());
+            }
+            let permissions = meta.permissions();
+            if permissions.readonly() {
+                bail!("Document is read-only: {}", path.display());
+            }
+            let temporary = path.with_file_name(format!(".river-pilot-{}.tmp", Uuid::new_v4()));
+            let mut file = fs_err::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            let mut staged = Staged(Some(temporary.clone()));
+            file.set_permissions(permissions)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            let current = read_nofollow(path)?;
+            if current.hash != hash {
+                return Ok(Save::Conflict { document: current });
+            }
+            fs_err::rename(&temporary, path)
+                .with_context(|| format!("saving document {}", path.display()))?;
+            staged.0 = None;
+            debug!(path = %path.display(), "saved document");
+            Ok(Save::Saved {
+                document: document(path, content)?,
+            })
         }
-        let permissions = meta.permissions();
-        if permissions.readonly() {
-            bail!("Document is read-only: {}", path.display());
-        }
-        let temporary = path.with_file_name(format!(".river-pilot-{}.tmp", Uuid::new_v4()));
-        let mut file = fs_err::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let mut staged = Staged(Some(temporary.clone()));
-        file.set_permissions(permissions)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        let current = read_nofollow(path)?;
-        if current.hash != hash {
-            return Ok(Save::Conflict { document: current });
-        }
-        fs_err::rename(&temporary, path)
-            .with_context(|| format!("saving document {}", path.display()))?;
-        staged.0 = None;
-        debug!(path = %path.display(), "saved document");
-        Ok(Save::Saved {
-            document: document(path, content)?,
-        })
     }
 
     fn save(&self, path: &str, cwd: &str, content: String, hash: &str) -> Result<Save> {
@@ -1749,38 +1793,87 @@ impl Files {
 
     fn renamed_resolved(&self, path: &Path, destination: &Path) -> Result<Document> {
         let guard = self.io.lock();
-        renames_within_limit(&read_nofollow(path)?, destination)?;
-        let meta = fs_err::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            bail!("Refusing to follow symbolic link: {}", path.display());
-        }
-        if meta.permissions().readonly() {
-            bail!("Document is read-only: {}", path.display());
-        }
-        // macOS permits same-path renames even with RENAME_EXCL.
-        match fs_err::symlink_metadata(destination) {
-            Ok(_) => bail!(
-                "Document destination already exists: {}",
-                destination.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        rename_noreplace(path, destination).with_context(|| {
-            format!(
-                "renaming document {} to {} without replacing an existing destination",
-                path.display(),
-                destination.display()
+        #[cfg(unix)]
+        let document = {
+            use rustix::fs::{AtFlags, statat};
+            let (src_parent, src_name) = open_canonical_parent_dir(path, "Document")?;
+            let (dst_parent, dst_name) = open_canonical_parent_dir(destination, "Document")?;
+            let (file, meta) = open_regular_in_dir(&src_parent, &src_name, path, "Document")?;
+            if meta.permissions().readonly() {
+                bail!("Document is read-only: {}", path.display());
+            }
+            let current = document_from_preview(preview_from_open_file(file, meta, path)?)?;
+            renames_within_limit(&current, destination)?;
+            match statat(&dst_parent, &dst_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => bail!(
+                    "Document destination already exists: {}",
+                    destination.display()
+                ),
+                Err(error) if error == rustix::io::Errno::NOENT => {}
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+            renameat_with(
+                &src_parent,
+                &src_name,
+                &dst_parent,
+                &dst_name,
+                RenameFlags::NOREPLACE,
             )
-        })?;
-        debug!(path = %path.display(), destination = %destination.display(), "renamed document");
-        let document = read_nofollow(destination).with_context(|| {
-            format!(
-                "Document was renamed from {} to {}, but reading the renamed document failed",
-                path.display(),
-                destination.display()
-            )
-        });
+            .map_err(std::io::Error::from)
+            .with_context(|| {
+                format!(
+                    "renaming document {} to {} without replacing an existing destination",
+                    path.display(),
+                    destination.display()
+                )
+            })?;
+            debug!(path = %path.display(), destination = %destination.display(), "renamed document");
+            open_regular_in_dir(&dst_parent, &dst_name, destination, "Document")
+                .and_then(|(file, meta)| {
+                    document_from_preview(preview_from_open_file(file, meta, destination)?)
+                })
+                .with_context(|| {
+                    format!(
+                        "Document was renamed from {} to {}, but reading the renamed document failed",
+                        path.display(),
+                        destination.display()
+                    )
+                })
+        };
+        #[cfg(not(unix))]
+        let document = {
+            renames_within_limit(&read_nofollow(path)?, destination)?;
+            let meta = fs_err::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                bail!("Refusing to follow symbolic link: {}", path.display());
+            }
+            if meta.permissions().readonly() {
+                bail!("Document is read-only: {}", path.display());
+            }
+            match fs_err::symlink_metadata(destination) {
+                Ok(_) => bail!(
+                    "Document destination already exists: {}",
+                    destination.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            rename_noreplace(path, destination).with_context(|| {
+                format!(
+                    "renaming document {} to {} without replacing an existing destination",
+                    path.display(),
+                    destination.display()
+                )
+            })?;
+            debug!(path = %path.display(), destination = %destination.display(), "renamed document");
+            read_nofollow(destination).with_context(|| {
+                format!(
+                    "Document was renamed from {} to {}, but reading the renamed document failed",
+                    path.display(),
+                    destination.display()
+                )
+            })
+        };
         drop(guard);
         document
     }
@@ -1834,61 +1927,8 @@ impl Files {
         token: String,
         emit: impl Fn(Change) + Send + 'static,
     ) -> Result<Document> {
-        if token.is_empty() {
-            bail!("Document watch token must not be empty");
-        }
-        let mut watchers = self.watchers.lock();
-        if watchers.contains_key(&token) {
-            bail!("Document watch token is already registered: {token}");
-        }
         let path = resolve(path, cwd)?;
-        let parent = path
-            .parent()
-            .context("Document has no parent directory")?
-            .to_path_buf();
-        let watched = path.clone();
-        let watched_parent = parent.clone();
-        let watched_token = token.clone();
-        let io = self.io.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let result = match event {
-                    Ok(event) => {
-                        if matches!(event.kind, EventKind::Access(_))
-                            || (!event.need_rescan()
-                                && !event.paths.is_empty()
-                                && !event
-                                    .paths
-                                    .iter()
-                                    .any(|path| path == &watched || path == &watched_parent))
-                        {
-                            return;
-                        }
-                        let _guard = io.lock();
-                        read(&watched)
-                    }
-                    Err(error) => Err(anyhow::Error::new(error)
-                        .context(format!("watching {}", watched.display()))),
-                };
-                let (document, error) = match result {
-                    Ok(document) => (Some(document), None),
-                    Err(error) => (None, Some(format!("{error:#}"))),
-                };
-                emit(Change {
-                    token: watched_token.clone(),
-                    document,
-                    error,
-                });
-            })?;
-        watcher
-            .watch(&parent, RecursiveMode::NonRecursive)
-            .with_context(|| format!("watching document directory {}", parent.display()))?;
-        let initial = {
-            let _guard = self.io.lock();
-            read(&path)
-        }?;
-        watchers.insert(token, watcher);
-        Ok(initial)
+        self.watch_inner(path, token, read, emit)
     }
 
     /// Watches an already-canonicalized path under a confinement guard:
@@ -1902,6 +1942,21 @@ impl Files {
         check: impl Fn(&Path) -> Result<()> + Send + Sync + 'static,
         emit: impl Fn(Change) + Send + 'static,
     ) -> Result<Document> {
+        self.watch_inner(
+            path.to_path_buf(),
+            token,
+            move |watched| check(watched).and_then(|()| read_nofollow(watched)),
+            emit,
+        )
+    }
+
+    fn watch_inner(
+        &self,
+        path: PathBuf,
+        token: String,
+        reader: impl Fn(&Path) -> Result<Document> + Send + Sync + 'static,
+        emit: impl Fn(Change) + Send + 'static,
+    ) -> Result<Document> {
         if token.is_empty() {
             bail!("Document watch token must not be empty");
         }
@@ -1913,12 +1968,12 @@ impl Files {
             .parent()
             .context("Document has no parent directory")?
             .to_path_buf();
-        let check = Arc::new(check);
-        let watched = path.to_path_buf();
+        let reader = Arc::new(reader);
+        let watched = path.clone();
         let watched_parent = parent.clone();
         let watched_token = token.clone();
         let io = self.io.clone();
-        let event_check = check.clone();
+        let event_reader = reader.clone();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 let result = match event {
@@ -1934,7 +1989,7 @@ impl Files {
                             return;
                         }
                         let _guard = io.lock();
-                        event_check(&watched).and_then(|()| read_nofollow(&watched))
+                        event_reader(&watched)
                     }
                     Err(error) => Err(anyhow::Error::new(error)
                         .context(format!("watching {}", watched.display()))),
@@ -1954,8 +2009,7 @@ impl Files {
             .with_context(|| format!("watching document directory {}", parent.display()))?;
         let initial = {
             let _guard = self.io.lock();
-            check(path)?;
-            read_nofollow(path)
+            reader(&path)
         }?;
         watchers.insert(token, watcher);
         Ok(initial)
@@ -2048,16 +2102,24 @@ fn open_canonical_regular(
     Ok((file, metadata))
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
-fn open_canonical_regular(
+#[cfg(unix)]
+fn open_canonical_parent_dir(
     canonical: &Path,
     label: &str,
-) -> Result<(std::fs::File, std::fs::Metadata)> {
+) -> Result<(std::fs::File, std::ffi::OsString)> {
     use rustix::fs::{Mode, OFlags, open, openat};
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    #[cfg(target_vendor = "apple")]
+    let dir_flags =
+        OFlags::from_bits_retain(libc::O_SEARCH as u32) | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_vendor = "apple"
+    )))]
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
 
     let mut components = canonical.components();
@@ -2106,10 +2168,21 @@ fn open_canonical_regular(
             }
         };
     }
+    Ok((current, (*file_name).to_os_string()))
+}
+
+#[cfg(unix)]
+fn open_regular_in_dir(
+    dir: &std::fs::File,
+    file_name: &std::ffi::OsStr,
+    display_path: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    use rustix::fs::{Mode, OFlags, openat};
 
     let file = match openat(
-        &current,
-        *file_name,
+        dir,
+        file_name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -2117,24 +2190,36 @@ fn open_canonical_regular(
         Err(error) if error == rustix::io::Errno::NOENT => {
             bail!(
                 "{DOCUMENT_MISSING}opening document {}: no such file",
-                canonical.display()
+                display_path.display()
             );
         }
         Err(error) if error == rustix::io::Errno::LOOP => {
-            bail!("Refusing to follow symbolic link: {}", canonical.display());
+            bail!(
+                "Refusing to follow symbolic link: {}",
+                display_path.display()
+            );
         }
         Err(error) => {
             return Err(std::io::Error::from(error))
-                .with_context(|| format!("opening {}", canonical.display()));
+                .with_context(|| format!("opening {}", display_path.display()));
         }
     };
     let metadata = file
         .metadata()
-        .with_context(|| format!("inspecting {}", canonical.display()))?;
+        .with_context(|| format!("inspecting {}", display_path.display()))?;
     if !metadata.is_file() {
-        bail!("{label} is not a regular file: {}", canonical.display());
+        bail!("{label} is not a regular file: {}", display_path.display());
     }
     Ok((file, metadata))
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn open_canonical_regular(
+    canonical: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    let (parent, file_name) = open_canonical_parent_dir(canonical, label)?;
+    open_regular_in_dir(&parent, &file_name, canonical, label)
 }
 
 #[cfg(windows)]
@@ -2176,34 +2261,8 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn open_regular_nofollow(
-    path: &Path,
-    label: &str,
-) -> Result<(std::fs::File, std::fs::Metadata)> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                bail!(
-                    "{DOCUMENT_MISSING}opening document {}: no such file",
-                    path.display()
-                );
-            }
-            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-                bail!("Refusing to follow symbolic link: {}", path.display());
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("opening {}", path.display()));
-            }
-        }
-    };
-    #[cfg(windows)]
+#[cfg(windows)]
+fn open_regular_nofollow(path: &Path, label: &str) -> Result<(std::fs::File, std::fs::Metadata)> {
     let file = match river_pilot_installer::ipc::open_workspace_file_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2562,8 +2621,8 @@ fn preview_nofollow(path: &Path) -> Result<Preview> {
     preview_from_open_file(file, metadata, path)
 }
 
-fn read(path: &Path) -> Result<Document> {
-    match preview(path)? {
+fn document_from_preview(preview: Preview) -> Result<Document> {
+    match preview {
         Preview::Text { document } => Ok(document),
         Preview::Image { path } => bail!("Document is an image, not editable text: {path}"),
         Preview::Pdf { path, .. } => bail!("Document is a PDF, not editable text: {path}"),
@@ -2573,6 +2632,10 @@ fn read(path: &Path) -> Result<Document> {
             max_bytes(Path::new(&path)) / (1024 * 1024)
         ),
     }
+}
+
+fn read(path: &Path) -> Result<Document> {
+    document_from_preview(preview(path)?)
 }
 
 /// Re-canonicalizes `path`, opens the resolved regular file anchored to its

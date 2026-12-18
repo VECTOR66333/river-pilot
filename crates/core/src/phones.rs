@@ -1059,7 +1059,11 @@ pub(crate) async fn resolve(address: &str) -> Result<Vec<IpAddr>> {
             .as_deref()
             .is_some_and(|name| name.eq_ignore_ascii_case(address))
     {
-        return Ok(tailscale.addresses.into_iter().filter(usable).collect());
+        let resolved: Vec<IpAddr> = tailscale.addresses.into_iter().filter(usable).collect();
+        if resolved.is_empty() {
+            bail!("{address} stands for no address this machine can listen on");
+        }
+        return Ok(resolved);
     }
     let mut resolved: Vec<IpAddr> = tokio::net::lookup_host((address, 0))
         .await

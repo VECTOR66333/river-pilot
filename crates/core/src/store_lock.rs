@@ -521,7 +521,9 @@ impl Site {
 
 impl Histogram {
     fn record(&mut self, duration: Duration) {
-        let micros = duration.as_micros().max(1) as u64;
+        let micros = u64::try_from(duration.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let octave = 63 - micros.leading_zeros() as usize;
         let bucket = if octave < 2 {
             micros as usize

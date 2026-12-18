@@ -110,6 +110,8 @@ fn item(id: &str, thread: &str, kind: ItemKind, state: ItemState, text: &str) ->
         scheduled: false,
         to: None,
         peer: None,
+        awaits_read: false,
+        read_at: None,
     }
 }
 

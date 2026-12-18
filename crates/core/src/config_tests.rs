@@ -334,6 +334,55 @@ fn sidebar_folds_idle_threads_until_its_own_file_says_otherwise() {
 }
 
 #[test]
+fn the_needs_you_tab_stays_hidden_until_its_own_file_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let sidebar = dir.path().join("sidebar.toml");
+    let setting = dir.path().join("sidebar-tabs.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+    fs_err::write(&sidebar, "foldIdle = false\n").unwrap();
+    // No file yet: no Needs you tab.
+    let config = load(&path).unwrap();
+    assert!(!config.sidebar_tabs.needs_you);
+    assert_eq!(json!(config)["sidebarTabs"]["needsYou"], false);
+
+    let config = patch_file(&path, json!({"sidebarTabs": {"needsYou": true}})).unwrap();
+    assert!(config.sidebar_tabs.needs_you);
+    assert_eq!(json!(config)["sidebarTabs"]["needsYou"], true);
+    // Read back from disk, as a restart or a reload does.
+    assert!(load(&path).unwrap().sidebar_tabs.needs_you);
+    // Builds that reject unknown keys in `config.toml` or `sidebar.toml`
+    // still read both unchanged after a rollback.
+    assert_eq!(
+        fs_err::read_to_string(&path).unwrap(),
+        "defaultModel = \"gpt-5.5\"\n"
+    );
+    assert_eq!(
+        fs_err::read_to_string(&sidebar).unwrap(),
+        "foldIdle = false\n"
+    );
+    assert_eq!(
+        fs_err::read_to_string(&setting).unwrap(),
+        "needsYou = true\n"
+    );
+
+    for patch in [json!({"needsYou": "yes"}), json!({"foldIdle": true})] {
+        assert!(patch_file(&path, json!({"sidebarTabs": patch})).is_err());
+        assert!(load(&path).unwrap().sidebar_tabs.needs_you);
+    }
+    let config = patch_file(&path, json!({"sidebarTabs": {"needsYou": false}})).unwrap();
+    assert!(!config.sidebar_tabs.needs_you);
+    assert!(!config.sidebar.fold_idle);
+
+    // A file that sets nothing keeps the default.
+    fs_err::write(&setting, "").unwrap();
+    assert!(!load(&path).unwrap().sidebar_tabs.needs_you);
+    fs_err::write(&setting, "needsYou = 1\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("sidebar-tabs.toml"), "{error}");
+}
+
+#[test]
 fn web_links_open_in_a_browser_tab_until_their_own_file_says_the_default_browser() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -1831,6 +1880,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("chatTables");
     file.as_table_mut().unwrap().remove("titleBar");
     file.as_table_mut().unwrap().remove("sidebar");
+    file.as_table_mut().unwrap().remove("sidebarTabs");
     file.as_table_mut().unwrap().remove("webLinks");
     file.as_table_mut().unwrap().remove("prLinks");
     file.as_table_mut().unwrap().remove("briefs");
