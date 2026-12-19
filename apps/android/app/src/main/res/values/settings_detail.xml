@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_advanced_detail">Storage and connection diagnostics</string>
+    <string name="settings_pending_count">Waiting to send: %1$d</string>
+    <string name="settings_about">About</string>
+    <string name="settings_reconnect_all">Reconnect all</string>
+    <string name="settings_online">Online</string>
+    <string name="settings_via_computer">Via another computer</string>
+    <string name="settings_relayed">Relayed</string>
+    <string name="settings_direct">Direct</string>
+    <string name="settings_paired_directly">Paired directly</string>
+    <plurals name="settings_thread_count">
+        <item quantity="one">%1$d thread</item>
+        <item quantity="other">%1$d threads</item>
+    </plurals>
+    <string name="settings_alerts_allowed">Allowed by Android</string>
+    <string name="settings_alerts_not_allowed">Not allowed by Android</string>
+</resources>

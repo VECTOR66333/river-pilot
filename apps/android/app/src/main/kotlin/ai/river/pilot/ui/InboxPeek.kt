@@ -2,18 +2,22 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
+import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.TranscriptEntry
+import ai.river.pilot.kit.TranscriptState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -61,7 +65,12 @@ internal fun RetainInboxTranscript(store: ThreadStore, thread: ThreadKey) {
 /** A preview never opens the thread, acknowledges unread messages or presents live controls. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
+internal fun InboxPeek(
+    model: AppModel,
+    key: ThreadKey,
+    snapshotQuestion: Item? = null,
+    onClose: () -> Unit,
+) {
     val store = model.store
     val host by
         remember(store, key) { store.observeHost(key.host) }
@@ -69,8 +78,44 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
     val transcript by
         remember(store, key) { store.observeTranscript(key) }
             .collectAsStateWithLifecycle(store.transcript(key))
+    InboxPeekContent(
+        host,
+        key,
+        transcript,
+        snapshotQuestion,
+        onRetry = { store.ensureTranscript(key) },
+        onClose = onClose,
+        onOpen = { model.open(key) },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun InboxPeekContent(
+    host: HostState?,
+    key: ThreadKey,
+    transcript: TranscriptState,
+    snapshotQuestion: Item? = null,
+    onRetry: () -> Unit,
+    onClose: () -> Unit,
+    onOpen: () -> Unit,
+) {
     val thread = host?.thread(key.thread)
+    // Resolution can arrive in the transcript before the snapshot. Check even items folded into
+    // work.
+    val pendingQuestion =
+        remember(snapshotQuestion, transcript) {
+            snapshotQuestion?.takeUnless { question ->
+                transcript.items.any { it.id == question.id && !it.isPendingRequest }
+            }
+        }
     val tail = remember(transcript) { transcript.entries.takeLast(24).asReversed() }
+    val history =
+        remember(tail, pendingQuestion?.id) {
+            if (pendingQuestion == null) tail
+            else
+                tail.filterNot { it is TranscriptEntry.Message && it.item.id == pendingQuestion.id }
+        }
     ModalBottomSheet(
         onDismissRequest = onClose,
         containerColor = RiverPilotPalette.page,
@@ -80,7 +125,7 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
                 setOf(SheetValue.Hidden, SheetValue.Expanded),
             ),
     ) {
-        Column(Modifier.fillMaxHeight(0.85f).padding(pagePadding).testTag("thread-peek")) {
+        Column(Modifier.fillMaxWidth().padding(pagePadding).testTag("thread-peek")) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     thread?.title ?: stringResource(R.string.conversation_title),
@@ -94,23 +139,40 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
                 }
             }
             LazyColumn(
-                Modifier.fillMaxWidth().weight(1f),
+                Modifier.fillMaxWidth().weight(1f, fill = false).testTag("peek-transcript"),
                 reverseLayout = true,
                 verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
             ) {
+                // The snapshot can have a pending question outside the loaded transcript page.
+                if (pendingQuestion != null)
+                    item {
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .background(RiverPilotPalette.card, RoundedCornerShape(14.dp))
+                                .padding(12.dp)
+                                .testTag("peek-pending-question"),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Caption(
+                                stringResource(R.string.review_pending_question),
+                                Modifier.semantics { heading() },
+                            )
+                            PeekText(pendingQuestion)
+                        }
+                    }
                 if (transcript.error != null)
                     item {
                         Column {
                             Caption(stringResource(R.string.review_failed_peek))
                             TextButton(
-                                onClick = { store.ensureTranscript(key) },
+                                onClick = onRetry,
                                 modifier = Modifier.testTag("peek-retry"),
                             ) {
                                 Text(stringResource(R.string.inbox_retry))
                             }
                         }
                     }
-                else if (tail.isEmpty())
+                else if (tail.isEmpty() && pendingQuestion == null)
                     item {
                         Caption(
                             stringResource(
@@ -123,7 +185,7 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
                             )
                         )
                     }
-                items(tail, key = { it.id }) { entry ->
+                items(history, key = { it.id }) { entry ->
                     when (entry) {
                         is TranscriptEntry.Work -> Caption(stringResource(R.string.review_work))
                         is TranscriptEntry.Message -> {
@@ -139,29 +201,9 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
                                     ItemKind.Peer -> R.string.review_peer
                                     else -> R.string.review_work
                                 }
-                            val text =
-                                if (item.kind == ItemKind.Question)
-                                    item.request?.questions?.firstOrNull()?.question
-                                        ?: item.shownText
-                                else item.shownText
                             Column(Modifier.fillMaxWidth()) {
                                 Caption(stringResource(label))
-                                SelectionContainer {
-                                    val preview = text.take(2048)
-                                    if (item.kind == ItemKind.Approval) {
-                                        // Never interpret a command as Markdown.
-                                        Text(
-                                            preview,
-                                            maxLines = 12,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
-                                    } else {
-                                        MarkdownView(preview)
-                                    }
-                                }
-                                if (text.length > 2048) Caption(stringResource(R.string.peek_more))
+                                PeekText(item)
                             }
                         }
                     }
@@ -172,7 +214,7 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
             Button(
                 onClick = {
                     onClose()
-                    model.open(key)
+                    onOpen()
                 },
                 modifier = Modifier.fillMaxWidth().testTag("peek-open-thread"),
             ) {
@@ -180,4 +222,28 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+private fun PeekText(item: Item) {
+    val text =
+        if (item.kind == ItemKind.Question)
+            item.request?.questions?.firstOrNull()?.question ?: item.shownText
+        else item.shownText
+    SelectionContainer {
+        val preview = text.take(2048)
+        if (item.kind == ItemKind.Approval) {
+            // Never interpret a command as Markdown.
+            Text(
+                preview,
+                maxLines = 12,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+            )
+        } else {
+            MarkdownView(preview)
+        }
+    }
+    if (text.length > 2048) Caption(stringResource(R.string.peek_more))
 }

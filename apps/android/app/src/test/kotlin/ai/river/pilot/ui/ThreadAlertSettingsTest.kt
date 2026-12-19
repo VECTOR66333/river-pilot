@@ -1,15 +1,23 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.R
 import ai.river.pilot.ThreadAlertChoice
 import android.Manifest
 import android.app.Application
+import android.app.NotificationManager
+import android.provider.Settings
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -43,6 +51,44 @@ class ThreadAlertSettingsTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("thread-alert-Default").performClick()
         assertEquals(ThreadAlertChoice.Default, model.alerts.choice(key))
         assertEquals(key, model.route)
+    }
+
+    @Test
+    fun androidPermissionAndAppBlockRefreshOnReturnWithoutOptingIn() {
+        val app = RuntimeEnvironment.getApplication() as Application
+        val owner =
+            object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this)
+            }
+        fun resume() =
+            compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+        fun pause() =
+            compose.runOnUiThread { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        resume()
+        connect(owner = owner)
+        compose.onNodeWithTag("settings").performClick()
+        val master = compose.onNodeWithTag("thread-alerts")
+        val blocked = app.getString(R.string.settings_alerts_not_allowed)
+        val fix = compose.onNodeWithText(app.getString(R.string.thread_alerts_blocked))
+        master.assertIsDisplayed().assertIsOff().assertTextContains(blocked)
+        fix.performClick()
+        val intent = shadowOf(app).nextStartedActivity
+        assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, intent.action)
+        assertEquals(app.packageName, intent.getStringExtra(Settings.EXTRA_APP_PACKAGE))
+
+        pause()
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        resume()
+        master.assertIsOff().assertTextContains(app.getString(R.string.settings_alerts_allowed))
+        fix.assertDoesNotExist()
+
+        pause()
+        shadowOf(checkNotNull(app.getSystemService(NotificationManager::class.java)))
+            .setNotificationsEnabled(false)
+        resume()
+        master.assertIsOff().assertTextContains(blocked)
+        fix.assertIsDisplayed()
     }
 
     @Test

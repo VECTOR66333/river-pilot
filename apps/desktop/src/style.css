@@ -9334,16 +9334,43 @@ body,
   overflow: hidden;
   background: var(--bg);
 }
-.pdf-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+.pdf-toolbar-row,
+.workspace-document-actions[data-pdf-actions] {
+  flex: none;
   padding: 6px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface, var(--bg));
-  flex-shrink: 0;
+}
+.workspace-document-actions[data-pdf-actions] {
+  padding-right: 4px;
+}
+.workspace-document-actions[data-pdf-actions] .document-view-actions {
+  flex: 1;
+  min-width: 0;
+}
+.workspace-document-actions[data-pdf-actions] .workspace-file-actions::before {
+  content: '';
+  height: 20px;
+  margin-left: 6px;
+  border-left: 1px solid var(--border);
+}
+.pdf-toolbar {
+  position: relative;
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  min-width: 0;
+}
+.pdf-tool-buttons {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  white-space: nowrap;
+}
+.pdf-tool-buttons[inert] {
+  position: absolute;
+  right: 0;
+  visibility: hidden;
 }
 .pdf-tool-btn {
   display: inline-flex;
@@ -9361,6 +9388,10 @@ body,
 }
 .pdf-tool-btn:hover:not(:disabled) {
   background: var(--hover);
+}
+.context-menu.pdf-action-menu {
+  min-width: min(180px, 100vw - 16px);
+  max-width: calc(100vw - 16px);
 }
 .pdf-loading {
   margin: 24px auto;

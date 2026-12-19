@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>River Pilot · Android UI Lab</title>
+<style>
+  :root { font: 15px/1.45 system-ui,sans-serif; color-scheme:light dark; --ink:light-dark(#16252c,#e8edef); --paper:light-dark(#fff,#17222a); --line:light-dark(#d7dfe4,#384750); --accent:light-dark(#00685a,#7ae3c4); color:var(--ink); background:light-dark(#f2f5f7,#0c151a) }
+  * { box-sizing:border-box }
+  body,h1,h2,p { margin:0 }
+  body { max-width:1800px; margin:auto; padding:clamp(12px,3vw,44px) }
+  h1 { font-size:clamp(22px,3vw,32px); letter-spacing:-.04em }
+  h2 { font-size:18px }
+  h1 span,small { color:var(--accent) }
+  small { font-size:12px; font-weight:600 }
+  header,nav,footer { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+  header { justify-content:space-between }
+  nav { margin:18px 0 }
+  button,input,select { font:inherit; color:inherit; background:var(--paper); border:1px solid var(--line); border-radius:9px; padding:8px 12px; min-width:0; max-width:100% }
+  button,select { cursor:pointer }
+  button:disabled { opacity:.5; cursor:default }
+  button:hover:not(:disabled),:focus-visible { border-color:var(--accent); outline:2px solid var(--accent) }
+  input[type=search] { flex:1 1 230px }
+  #grid { display:grid; gap:16px; grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--width,220px)),1fr)) }
+  .card { text-align:left; padding:14px; display:flex; flex-direction:column; align-items:stretch; gap:6px; overflow-wrap:anywhere }
+  .frames { display:flex; gap:8px; margin-top:auto; padding-top:8px }
+  .frame { flex:1; min-width:0; display:flex; flex-direction:column; gap:6px; text-align:center; font-size:12px; overflow-wrap:anywhere }
+  .frame img { display:block; width:100%; height:auto; border-radius:5px; border:1px solid var(--line) }
+  .missing { display:grid; place-items:center; min-height:160px; flex:1; border:1px dashed var(--line); border-radius:6px }
+  #grid:empty::after { content:'No matching captures. Clear a filter to see more.' }
+  dialog { background:var(--paper); color:inherit; width:min(98vw,1580px); height:96dvh; border:1px solid var(--line); padding:16px; border-radius:14px }
+  dialog[open] { display:flex; flex-direction:column; gap:10px }
+  dialog::backdrop { background:#081217b0 }
+  #details { font-size:13px; overflow-wrap:anywhere }
+  #stage { flex:1; overflow:auto; background:light-dark(#e9eef0,#0c151a); border-radius:8px }
+  #stage .frames { margin:auto; padding:12px; gap:16px }
+  footer { justify-content:center }
+  footer input { width:min(26vw,240px); accent-color:var(--accent) }
+</style>
+<header><h1>River Pilot <span>/</span> Android UI Lab</h1><p id="count" role="status"></p></header>
+<nav aria-label="Review filters">
+  <input id="search" type="search" placeholder="Find a scene, ID or setting…" aria-label="Find scenes">
+  <select id="view" aria-label="Compare"></select>
+  <select id="group" aria-label="Group"></select>
+  <select id="preset" aria-label="Display preset"></select>
+  <select id="filter" aria-label="Status"></select>
+  <button id="clear">Clear filters</button>
+</nav>
+<main id="grid"></main>
+<dialog aria-labelledby="title">
+  <header><h2 id="title"></h2><button id="close">Close</button></header>
+  <p id="details"></p>
+  <div id="stage" tabindex="0" aria-label="Zoomed captures"></div>
+  <footer>
+    <button id="prev">Previous</button><button id="next">Next</button>
+    <label>Zoom <input id="zoom" type="range" min="50" max="350" step="10" value="100"></label>
+    <output for="zoom" id="percent"></output><button id="copy">Copy scene</button>
+  </footer>
+</dialog>
+<script type="application/json" id="data">__LAB_DATA__</script>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const sets = JSON.parse($('#data').textContent);
+  // The two capture tests can run in either order. Keep reference phones first.
+  const rank = ([a,b]) => ({reference:0,large:1,wide:2})[(b||a).preset] ?? 3;
+  for (const rows of Object.values(sets)) rows.sort((x,y) => rank(x) - rank(y));
+  const view = $('#view'), group = $('#group'), filter = $('#filter'), dialog = $('dialog');
+  const grid = $('#grid'), stage = $('#stage'), zoom = $('#zoom');
+  const node = (tag, text, cls) => {
+    const e = document.createElement(tag);
+    if (text) e.textContent = text;
+    if (cls) e.className = cls;
+    return e;
+  };
+  const display = f => f.view || [f.preset, f.mode, f.palette, `${f.width} × ${f.height} dp`, `${Math.round(f.fontScale*100)}%`,
+    f.appTextSize && `reading ${f.appTextSize}%`, f.locale, f.rtl && 'RTL', f.longText && 'long text'].filter(Boolean).join(' · ');
+  const info = f => [f.id || f.file,display(f),f.renderer,f.revision].filter(Boolean).join(' · ');
+  const preset = $('#preset');
+  const presetName = ([a,b]) => {
+    if (view.value === 'iOS / Android' && a) return a.view;
+    const f = b || a;
+    if (view.value === 'Light / dark') return f.preset;
+    if (f.preset === 'reference') return f.mode[0].toUpperCase() + f.mode.slice(1);
+    return ({large:'Large text', wide:'Wide'})[f.preset] || f.preset;
+  };
+  const status = ([a,b]) => {
+    if (view.value === 'Captures') return b.src ? 'Available' : 'Missing';
+    if (!a?.src || !b?.src) return 'Missing';
+    if (view.value === 'Before / after') return a.src === b.src ? 'Identical PNG' : 'Changed PNG';
+    return a.relationship || 'Both modes';
+  };
+  let results = [], index = 0;
+  function frames(pair, full) {
+    const box = node('div', '', 'frames');
+    const labels = view.value.split(' / ').map(label => label === 'iOS' ? label : label[0].toUpperCase() + label.slice(1));
+    const values = labels.length === 1 ? [pair[1]] : pair;
+    values.forEach((f,i) => {
+      const column = node('div', '', 'frame');
+      if (labels.length > 1) column.append(node('strong', labels[i] + (f?.revision ? ` · ${f.revision}` : '')));
+      if (f?.src) {
+        const image = new Image();
+        image.alt = `${labels[i]}: ${f.name}`;
+        if (!full) {
+          image.loading = 'lazy';
+          image.style.aspectRatio = `auto ${f.width || 402} / ${f.height || 874}`;
+        }
+        image.onerror = () => image.replaceWith(node('span','Image unavailable','missing'));
+        image.src = f.src;
+        column.append(image);
+      } else column.append(node('div',f ? 'Missing image' : 'No matching capture','missing'));
+      box.append(column);
+    });
+    return box;
+  }
+  function draw() {
+    const words = $('#search').value.trim().toLowerCase().split(/\s+/);
+    results = sets[view.value].filter(pair => {
+      const f = pair[1] || pair[0];
+      const text = [f.name,f.group,info(f),status(pair),pair[0]?.note].join(' ').toLowerCase();
+      return (!group.value || f.group === group.value) && (!preset.value || presetName(pair) === preset.value)
+        && (!filter.value || status(pair) === filter.value) && words.every(w => text.includes(w));
+    });
+    const missing = results.filter(p => status(p)==='Missing').length;
+    const label = view.value === 'Captures' ? 'missing files' : 'unpaired';
+    $('#count').textContent = `${results.length} of ${sets[view.value].length} · ${missing} ${label}`;
+    grid.style.setProperty('--width',view.value === 'Captures' ? '220px' : '370px');
+    grid.replaceChildren(...results.map((pair,i) => {
+      const f = pair[1] || pair[0];
+      const card = node('button','','card');
+      card.append(node('small',`${f.group} · ${status(pair)}`),node('strong',f.name),node('span',f.id || f.file),node('small',display(f)),frames(pair,false));
+      card.onclick = () => show(i);
+      return card;
+    }));
+  }
+  function selectView() {
+    const rows = sets[view.value];
+    const previous = group.value;
+    const options = strings => [...new Set(strings)].sort().map(s => new Option(s,s));
+    group.replaceChildren(new Option('All groups',''),...options(rows.map(([a,b]) => (b||a).group)));
+    if ([...group.options].some(o => o.value === previous)) group.value = previous;
+    preset.replaceChildren(new Option('All presets',''),...options(rows.map(presetName)));
+    filter.replaceChildren(new Option('All states',''),...options(rows.map(status)));
+    draw();
+  }
+  function resize() {
+    const frame = stage.firstElementChild;
+    const f = results[index][1] || results[index][0];
+    const fit = Math.min(stage.clientWidth, (f.width || 402)/ (f.height || 874)*(stage.clientHeight-65)*frame.children.length+40);
+    frame.style.width = `${Math.max(100,fit*zoom.value/100)}px`;
+    $('#percent').textContent = `${zoom.value}%`;
+  }
+  function show(i) {
+    if (!results[i]) return;
+    index = i;
+    const [a,b] = results[i], f = b || a;
+    $('#title').textContent = `${i+1} / ${results.length} · ${f.name}`;
+    $('#details').textContent = [info(f),status(results[i]),a?.note && `Reference note: ${a.note}`].filter(Boolean).join(' · ');
+    $('#prev').disabled = !i;
+    $('#next').disabled = i+1 === results.length;
+    $('#copy').hidden = view.value === 'iOS / Android' && !b;
+    $('#copy').textContent = 'Copy scene';
+    $('#copy').onclick = async () => {
+      const text = f.args || JSON.stringify(f, (k,v) => k === 'src' ? undefined : v, 2);
+      try { await navigator.clipboard.writeText(text); $('#copy').textContent = 'Copied'; }
+      catch { window.prompt('Copy scene settings',text); }
+    };
+    stage.replaceChildren(frames(results[i],true));
+    if (!dialog.open) { dialog.showModal(); stage.focus(); }
+    resize(); stage.scrollTo(0,0);
+  }
+  for (const key of Object.keys(sets)) view.add(new Option(key,key));
+  view.onchange = selectView;
+  $('#search').oninput = group.onchange = preset.onchange = filter.onchange = draw;
+  $('#clear').onclick = () => { $('#search').value = group.value = preset.value = filter.value = ''; draw(); };
+  $('#close').onclick = () => dialog.close();
+  $('#prev').onclick = () => show(index-1);
+  $('#next').onclick = () => show(index+1);
+  dialog.onkeydown = e => {
+    if (e.target === zoom) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); show(index + (e.key === 'ArrowLeft' ? -1 : 1)); }
+  };
+  zoom.oninput = resize;
+  window.onresize = () => { if (dialog.open) resize(); };
+  selectView();
+</script>
+</html>

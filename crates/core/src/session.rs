@@ -857,6 +857,11 @@ impl Request {
             {
                 Some(crate::link::TEAM_SHARING_MANAGEMENT)
             }
+            Request::Backend { method, .. }
+                if crate::team_sharing::rpcs::PEER_METHODS.contains(&method.as_str()) =>
+            {
+                Some(crate::link::TEAM_SHARING_PEERS)
+            }
             // A daemon from before would ignore `host` and answer with its
             // own models, which the window would take for the host's.
             Request::Backend { method, params }
@@ -2980,7 +2985,7 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "ensure_wallet_preset"
                     | "ensure_sign_in"
             ) || crate::iroh_hosts::METHODS.contains(&method.as_str())
-                || crate::team_sharing::rpcs::METHODS.contains(&method.as_str())
+                || crate::team_sharing::rpcs::is_rpc_method(method.as_str())
                 || method.starts_with("phone_")
                 || method.starts_with("linked_sign_in");
             if refused {
@@ -5757,6 +5762,14 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("team.share.revoke", Replay::Unsafe),
     ("team.share.pause_writes", Replay::Unsafe),
     ("team.thread.set_local_only", Replay::Unsafe),
+    ("team.peers.list", Replay::Safe),
+    ("team.peers.remove", Replay::Unsafe),
+    ("team.pair.start", Replay::Unsafe),
+    ("team.pair.pending", Replay::Safe),
+    ("team.pair.confirm", Replay::Unsafe),
+    ("team.pair.cancel", Replay::Unsafe),
+    ("team.pair.join", Replay::Unsafe),
+    ("team.metrics", Replay::Safe),
 ];
 
 /// Backend method `method`'s `Replay`; `None` for a name that is no method.
@@ -5993,7 +6006,7 @@ fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
             if crate::iroh_hosts::METHODS.contains(&method) {
                 bail!("Only this computer's user may manage Iroh host links");
             }
-            if crate::team_sharing::rpcs::METHODS.contains(&method) {
+            if crate::team_sharing::rpcs::is_rpc_method(method) {
                 bail!("Only this computer's user may manage team sharing");
             }
             if method == "provider_limits" {
@@ -6739,7 +6752,7 @@ async fn backend_method(
         | "host_iroh_disable" | "host_iroh_probe" | "host_iroh_reach" => {
             crate::iroh_hosts::backend(core, method, &params).await
         }
-        method if crate::team_sharing::rpcs::METHODS.contains(&method) => {
+        method if crate::team_sharing::rpcs::is_rpc_method(method) => {
             crate::team_sharing::rpcs::handle(core, actor, shared_client, method, params).await
         }
         "ssh_hosts" => Ok(json!({"hosts": crate::ssh_config::hosts().unwrap_or_default()})),

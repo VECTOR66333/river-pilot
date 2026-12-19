@@ -39,6 +39,19 @@ internal fun RenameThreadDialog(store: ThreadStore, key: ThreadKey, onClose: () 
             .collectAsStateWithLifecycle(store.host(key.host))
     val current = host?.snapshot?.titles?.get(key.thread)
     val available = host?.canRenameThread(key.thread) == true
+    RenameThreadForm(key, current, available, onClose) {
+        store.act(key.host, Action.SetTitle(key.thread, it))
+    }
+}
+
+@Composable
+internal fun RenameThreadForm(
+    key: ThreadKey,
+    current: String?,
+    available: Boolean,
+    onClose: () -> Unit,
+    save: suspend (String) -> Boolean,
+) {
     var title by remember(key) { mutableStateOf(current.orEmpty()) }
     var saving by remember(key) { mutableStateOf(false) }
     var failed by remember(key) { mutableStateOf(false) }
@@ -79,7 +92,7 @@ internal fun RenameThreadDialog(store: ThreadStore, key: ThreadKey, onClose: () 
                     if (!saving) {
                         saving = true
                         scope.launch {
-                            if (store.act(key.host, Action.SetTitle(key.thread, next))) onClose()
+                            if (save(next)) onClose()
                             else {
                                 failed = true
                                 saving = false

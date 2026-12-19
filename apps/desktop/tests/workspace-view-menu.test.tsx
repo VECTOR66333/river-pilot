@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
+import { invoke } from '@tauri-apps/api/core';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { RecordPane } from '../src/RecordPane';
 import { defaultConfig, type Thread } from '../src/types';
-import type { WorkspaceState } from '../src/workspace';
+import { fileTab, type WorkspaceState } from '../src/workspace';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 const { revealItemInDir } = vi.hoisted(() => ({ revealItemInDir: vi.fn(async () => {}) }));
@@ -87,6 +88,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  vi.mocked(invoke).mockReset();
   vi.unstubAllGlobals();
 });
 
@@ -246,6 +248,52 @@ it('puts the document view toggle in the row beneath the tabs, and colours plan 
   expect(tab(`new-plan:${thread.id}`).classList.contains('brief-tab')).toBe(false);
   expect(tab('scratchpad').classList.contains('plan-tab')).toBe(false);
   expect(tab('scratchpad').classList.contains('brief-tab')).toBe(false);
+});
+
+it('keeps only the active PDF’s actions beside Reveal while caching its preview', async () => {
+  const local = fileTab({ kind: 'pdf', path: '/repo/one.pdf' }, '/repo', undefined, null);
+  const remote = fileTab({ kind: 'pdf', path: '/vm/two.pdf' }, '/vm', undefined, 'peer');
+  localStorage.setItem(
+    'river-pilot-workspace-owner',
+    JSON.stringify({
+      tabs: [local, remote, { kind: 'scratchpad', id: 'scratchpad' }],
+      active: local.id,
+      document: '',
+    }),
+  );
+  vi.mocked(invoke).mockImplementation(async (cmd) =>
+    cmd === 'pdf_preview_open' ? { session: 'test', url: 'about:blank' } : null,
+  );
+  await render();
+  const row = container.querySelector('.workspace-document-actions')!;
+  const labels = () =>
+    [...row.querySelectorAll('button')].map((b) => b.getAttribute('aria-label') ?? b.textContent);
+  const select = (id: string) => act(async () => document.getElementById(`tab-${id}`)!.click());
+  const frame = container.querySelector('.pdf-frame');
+  expect(frame).not.toBeNull();
+  expect(labels()).toEqual(['Open in default app', 'Save', 'Copy path', 'Reveal in Finder']);
+  expect(container.querySelector('.pdf-viewer .pdf-toolbar')).toBeNull();
+  await act(async () =>
+    row.querySelector<HTMLButtonElement>('[aria-label="Reveal in Finder"]')!.click(),
+  );
+  expect(revealItemInDir).toHaveBeenCalledWith('/repo/one.pdf');
+
+  await select(remote.id);
+  expect(labels()).toEqual(['Save', 'Copy path']);
+  expect(row.getAttribute('data-view-actions')).toBe('shown');
+  await act(async () => row.querySelector('button')!.click());
+  expect(invoke).toHaveBeenCalledWith('save_pdf_as', {
+    path: '/vm/two.pdf',
+    cwd: '/vm',
+    host: 'peer',
+    name: 'two.pdf',
+  });
+  await select('scratchpad');
+  expect(labels()).toEqual([]);
+  expect(container.querySelector('.pdf-toolbar')).toBeNull();
+  await select(local.id);
+  expect(container.querySelector('.workspace-panel:not([hidden]) .pdf-frame')).toBe(frame);
+  expect(labels()).toEqual(['Open in default app', 'Save', 'Copy path', 'Reveal in Finder']);
 });
 
 it('reveals the open file from Reveal in Finder in the document actions row', async () => {

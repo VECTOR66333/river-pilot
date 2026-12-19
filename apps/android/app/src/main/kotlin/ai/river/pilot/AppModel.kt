@@ -1523,6 +1523,13 @@ class AppModel(
         selectedTab = tab
     }
 
+    /** The Threads list owns move progress and Undo, even for a chat opened from another tab. */
+    internal fun showThreadListAfterMove() {
+        if (selectedTab != AppTab.Threads) back()
+        paths.remove(AppTab.Threads)
+        selectedTab = AppTab.Threads
+    }
+
     fun chooseOrderingHost(id: String) {
         orderingHost = id
         preferences.edit { putString(ORDERING_HOST, id) }

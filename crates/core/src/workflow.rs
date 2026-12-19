@@ -5037,9 +5037,11 @@ async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value>
         .as_str()
         .map(str::trim)
         .filter(|m| !m.is_empty())
+        .or_else(|| (input["humanCreated"] == true).then_some(config.default_model.as_str()))
     {
         Some(name) => {
-            let name = if name == config.default_model {
+            let use_default = name == config.default_model;
+            let name = if use_default {
                 state
                     .catalog
                     .served_default(&config, crate::providers::Asking::Known)
@@ -5057,8 +5059,9 @@ async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value>
             {
                 state.catalog.refresh_listing(&config);
                 name
-            } else if config.default_model_explicit && name == config.default_model {
-                state.catalog.qualify_default(&config).await?
+            } else if use_default {
+                // Listing can recover the account behind the original default.
+                state.catalog.default_for_create(&config).await?
             } else {
                 state.catalog.resolve(&config, &name).await?.unwrap_or(name)
             }

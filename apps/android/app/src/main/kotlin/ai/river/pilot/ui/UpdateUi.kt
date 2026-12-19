@@ -39,7 +39,21 @@ internal fun UpdateBanner(updates: AppUpdateController) {
     val state by updates.state.collectAsStateWithLifecycle()
     val dismissed = updates.dismissedVersionCode
     if (!updates.shouldShowBanner(state, dismissed)) return
+    UpdateBannerContent(
+        state,
+        updates::dismissBanner,
+        updates::downloadAndInstall,
+        updates::cancelDownload,
+    )
+}
 
+@Composable
+internal fun UpdateBannerContent(
+    state: UpdateState,
+    onDismiss: () -> Unit,
+    onInstall: () -> Unit,
+    onCancel: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val surfaceColor =
         if (colors.surface.luminance() > 0.5f) colors.surfaceContainerLowest
@@ -85,13 +99,13 @@ internal fun UpdateBanner(updates: AppUpdateController) {
                             )
                         }
                         TextButton(
-                            onClick = updates::dismissBanner,
+                            onClick = onDismiss,
                             modifier = Modifier.testTag("update-banner-later"),
                         ) {
                             Text(stringResource(R.string.update_action_later))
                         }
                         Button(
-                            onClick = updates::downloadAndInstall,
+                            onClick = onInstall,
                             modifier = Modifier.testTag("update-banner-install"),
                         ) {
                             Text(stringResource(R.string.update_action_update))
@@ -117,7 +131,7 @@ internal fun UpdateBanner(updates: AppUpdateController) {
                             overflow = TextOverflow.Ellipsis,
                         )
                         TextButton(
-                            onClick = updates::cancelDownload,
+                            onClick = onCancel,
                             modifier = Modifier.testTag("update-banner-cancel"),
                         ) {
                             Text(stringResource(R.string.update_action_cancel))
@@ -157,13 +171,13 @@ internal fun UpdateBanner(updates: AppUpdateController) {
                             )
                         }
                         TextButton(
-                            onClick = updates::dismissBanner,
+                            onClick = onDismiss,
                             modifier = Modifier.testTag("update-banner-later"),
                         ) {
                             Text(stringResource(R.string.update_action_later))
                         }
                         Button(
-                            onClick = updates::downloadAndInstall,
+                            onClick = onInstall,
                             modifier = Modifier.testTag("update-banner-allow"),
                         ) {
                             Text(stringResource(R.string.update_action_allow))
@@ -193,7 +207,7 @@ internal fun UpdateBanner(updates: AppUpdateController) {
                             )
                         }
                         Button(
-                            onClick = updates::downloadAndInstall,
+                            onClick = onInstall,
                             modifier = Modifier.testTag("update-banner-continue"),
                         ) {
                             Text(stringResource(R.string.update_action_continue))
@@ -233,13 +247,13 @@ internal fun UpdateBanner(updates: AppUpdateController) {
                                 )
                             }
                             TextButton(
-                                onClick = updates::dismissBanner,
+                                onClick = onDismiss,
                                 modifier = Modifier.testTag("update-banner-later"),
                             ) {
                                 Text(stringResource(R.string.update_action_later))
                             }
                             Button(
-                                onClick = updates::downloadAndInstall,
+                                onClick = onInstall,
                                 modifier = Modifier.testTag("update-banner-retry"),
                             ) {
                                 Text(stringResource(R.string.offline_retry))
@@ -257,14 +271,29 @@ internal fun UpdateBanner(updates: AppUpdateController) {
 @Composable
 internal fun UpdatesSettingsRows(updates: AppUpdateController) {
     val state by updates.state.collectAsStateWithLifecycle()
+    UpdatesSettingsContent(
+        state = state,
+        currentVersionCode = updates.currentVersionCode,
+        autoCheckEnabled = updates.autoCheckEnabled,
+        onAutoCheck = updates::setAutoCheck,
+        onCheck = updates::checkNow,
+        onInstall = updates::downloadAndInstall,
+        onCancel = updates::cancelDownload,
+    )
+}
+
+@Composable
+internal fun UpdatesSettingsContent(
+    state: UpdateState,
+    currentVersionCode: Int,
+    autoCheckEnabled: Boolean,
+    onAutoCheck: (Boolean) -> Unit,
+    onCheck: () -> Unit,
+    onInstall: () -> Unit,
+    onCancel: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
-    if (state is UpdateState.Unsupported) {
-        SettingsValue(
-            stringResource(R.string.update_settings_label),
-            stringResource(R.string.update_dev_disabled),
-        )
-        return
-    }
+    if (state is UpdateState.Unsupported) return UpdatesUnavailableRow()
     SettingsRow {
         Column(Modifier.weight(1f)) {
             Text(stringResource(R.string.update_auto_check_label))
@@ -275,8 +304,8 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
             )
         }
         Switch(
-            checked = updates.autoCheckEnabled,
-            onCheckedChange = updates::setAutoCheck,
+            checked = autoCheckEnabled,
+            onCheckedChange = onAutoCheck,
             modifier = Modifier.testTag("updates-auto-check"),
         )
     }
@@ -288,10 +317,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 val detail =
                     when (val current = state) {
                         UpdateState.Idle ->
-                            stringResource(
-                                R.string.update_status_version,
-                                updates.currentVersionCode,
-                            )
+                            stringResource(R.string.update_status_version, currentVersionCode)
                         UpdateState.Checking -> stringResource(R.string.update_status_checking)
                         UpdateState.UpToDate -> stringResource(R.string.update_status_up_to_date)
                         is UpdateState.Available ->
@@ -334,7 +360,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 }
                 is UpdateState.Available -> {
                     Button(
-                        onClick = updates::downloadAndInstall,
+                        onClick = onInstall,
                         modifier = Modifier.testTag("settings-install-update"),
                     ) {
                         Text(stringResource(R.string.update_action_update))
@@ -342,7 +368,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 }
                 is UpdateState.Downloading -> {
                     TextButton(
-                        onClick = updates::cancelDownload,
+                        onClick = onCancel,
                         modifier = Modifier.testTag("settings-cancel-update"),
                     ) {
                         Text(stringResource(R.string.update_action_cancel))
@@ -350,7 +376,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 }
                 is UpdateState.NeedsInstallPermission -> {
                     Button(
-                        onClick = updates::downloadAndInstall,
+                        onClick = onInstall,
                         modifier = Modifier.testTag("settings-allow-install"),
                     ) {
                         Text(stringResource(R.string.update_action_allow))
@@ -358,7 +384,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 }
                 is UpdateState.NeedsConfirmation -> {
                     Button(
-                        onClick = updates::downloadAndInstall,
+                        onClick = onInstall,
                         modifier = Modifier.testTag("settings-continue-update"),
                     ) {
                         Text(stringResource(R.string.update_action_continue))
@@ -366,10 +392,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 }
                 is UpdateState.Failed -> {
                     TextButton(
-                        onClick = {
-                            if (current.release != null) updates.downloadAndInstall()
-                            else updates.checkNow()
-                        },
+                        onClick = { if (current.release != null) onInstall() else onCheck() },
                         modifier = Modifier.testTag("settings-retry-update"),
                     ) {
                         Text(stringResource(R.string.offline_retry))
@@ -378,7 +401,7 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
                 UpdateState.Idle,
                 UpdateState.UpToDate -> {
                     TextButton(
-                        onClick = updates::checkNow,
+                        onClick = onCheck,
                         modifier = Modifier.testTag("settings-check-updates"),
                     ) {
                         Text(stringResource(R.string.update_action_check))
@@ -399,6 +422,14 @@ internal fun UpdatesSettingsRows(updates: AppUpdateController) {
             }
         }
     }
+}
+
+@Composable
+internal fun UpdatesUnavailableRow() {
+    SettingsValue(
+        stringResource(R.string.update_settings_label),
+        stringResource(R.string.update_dev_disabled),
+    )
 }
 
 private fun downloadFraction(downloadedBytes: Long, totalBytes: Long?): Float? {

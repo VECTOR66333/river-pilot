@@ -96,6 +96,7 @@ async fn zero_shares_and_zero_peers_mounts_nothing_and_respects_explicit_off() -
     core.state.config.lock().connections = Some(loopback_connections());
     // Supervise registers `core` via `own_core_for_test` so `phones::configure` genuinely executes.
     let sup = tokio::spawn(crate::phones::supervise(core.clone()));
+    crate::phones::track_test_task(sup.abort_handle());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     assert_eq!(core.state.config.lock().team_sharing.iroh_enabled, None);
@@ -273,6 +274,7 @@ async fn live_team_mount_and_unmount_never_drops_or_restarts_active_link_connect
     conns.phones = Some(true);
     core.state.config.lock().connections = Some(conns);
     let sup = tokio::spawn(crate::phones::supervise(core.clone()));
+    crate::phones::track_test_task(sup.abort_handle());
 
     let link_client = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
     let team_client = Endpoint::bind(loopback_options(SecretKey::generate())).await?;

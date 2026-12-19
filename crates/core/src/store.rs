@@ -1385,6 +1385,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS requests_external_team_caller_thread ON requests(thread_id) WHERE json_extract(body,'$.caller.kind')='external_team';
             CREATE INDEX IF NOT EXISTS requests_external_team_resumable ON requests(thread_id, id) WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') NOT IN ('replied','retired');
             CREATE INDEX IF NOT EXISTS requests_external_team_finished_thread ON requests(thread_id) WHERE json_extract(body,'$.externalTeamCaller') IS NOT NULL AND COALESCE(json_extract(body,'$.outcome'),'') IN ('replied','retired');
+            CREATE INDEX IF NOT EXISTS requests_external_team_undelivered ON requests(id) WHERE json_extract(body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(body,'$.externalTeamCaller.requestId'),'')!='';
             CREATE INDEX IF NOT EXISTS requests_outstanding_peers ON requests(json_extract(body,'$.caller.thread')) WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.state')!='completed';
             CREATE INDEX IF NOT EXISTS requests_caller_thread ON requests(json_extract(body,'$.caller.thread'));
             CREATE INDEX IF NOT EXISTS threads_parent ON threads(json_extract(body,'$.parent'));
@@ -1921,7 +1922,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2..=8 => return Ok(()),
+            2..=9 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -3805,6 +3806,7 @@ impl Store {
             Ok(result) => {
                 ended?;
                 if let (Some(settled), Ok(_)) = (settled, &result) {
+                    crate::team_sharing::enqueue_settled_external_replies(&self.root, &settled);
                     crate::delegation::announce_settled(settled);
                 }
                 if outer && result.is_ok() {
@@ -5485,7 +5487,7 @@ impl Store {
             if event.get("status").is_some() {
                 let current_ver: i64 =
                     conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-                if current_ver == 6 {
+                if current_ver == 6 || current_ver == 9 {
                     sync_flag_schema_version_conn(conn)?;
                 }
             }
@@ -6209,7 +6211,7 @@ pub(crate) fn sync_flag_schema_version_for_change(
         return sync_flag_schema_version_conn(conn);
     }
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if current == 6 {
+    if current == 6 || current == 9 {
         return sync_flag_schema_version_conn(conn);
     }
     Ok(())

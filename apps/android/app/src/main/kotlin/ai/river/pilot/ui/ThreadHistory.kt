@@ -78,6 +78,14 @@ internal fun HistoryMenu(navigation: ThreadHistory, supportsDocs: Boolean, close
 internal fun ThreadDocuments(model: AppModel, hostId: String, dismiss: () -> Unit) {
     // The sheet's Android dialog leaves composition when the reader opens a document.
     val segment = rememberSaveable(hostId) { mutableStateOf(DocSegment.Plans) }
+    ThreadDocumentsSheet(dismiss) {
+        DocsScreen(model, bottomClearance = 16.dp, hostId = hostId, segmentState = segment)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ThreadDocumentsSheet(dismiss: () -> Unit, content: @Composable () -> Unit) {
     ModalBottomSheet(
         onDismissRequest = dismiss,
         sheetState =
@@ -86,6 +94,6 @@ internal fun ThreadDocuments(model: AppModel, hostId: String, dismiss: () -> Uni
                 setOf(SheetValue.Hidden, SheetValue.Expanded),
             ),
     ) {
-        DocsScreen(model, bottomClearance = 16.dp, hostId = hostId, segmentState = segment)
+        content()
     }
 }

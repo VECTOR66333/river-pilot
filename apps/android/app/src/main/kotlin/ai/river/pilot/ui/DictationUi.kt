@@ -1,12 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.R
-import android.Manifest.permission.RECORD_AUDIO
-import android.content.Intent
-import android.content.pm.PackageManager.PERMISSION_GRANTED
-import android.net.Uri
 import android.os.SystemClock
-import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
@@ -47,14 +42,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun DictationButton(voice: Dictation) {
+internal fun DictationButton(voice: DictationControls) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val direction = LocalLayoutDirection.current
@@ -79,12 +73,7 @@ internal fun DictationButton(voice: Dictation) {
                     val down = awaitFirstDown()
                     // Leave the first permission request to the ordinary click on up. Opening
                     // Android’s permission dialog during a press would cancel the gesture.
-                    if (
-                        voice.session != null ||
-                            ContextCompat.checkSelfPermission(context, RECORD_AUDIO) !=
-                                PERMISSION_GRANTED
-                    )
-                        return@awaitEachGesture
+                    if (voice.session != null || !voice.canPress(context)) return@awaitEachGesture
                     down.consume()
                     // The mic replaces Done in place. Don't reopen it on the second tap.
                     val done = voice.doneTapAt
@@ -139,7 +128,7 @@ internal fun DictationButton(voice: Dictation) {
 }
 
 @Composable
-internal fun DictationProblem(problem: Int) {
+internal fun DictationProblem(problem: Int, voice: DictationControls) {
     val context = LocalContext.current
     Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -150,12 +139,7 @@ internal fun DictationProblem(problem: Int) {
             style = MaterialTheme.typography.bodySmall,
         )
         if (problem == R.string.dictation_permission) {
-            val settings =
-                Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", context.packageName, null),
-                )
-            TextButton(onClick = { context.startActivity(settings) }) {
+            TextButton(onClick = { voice.openSettings(context) }) {
                 Text(stringResource(R.string.dictation_settings))
             }
         }
@@ -163,7 +147,7 @@ internal fun DictationProblem(problem: Int) {
 }
 
 @Composable
-internal fun DictationPreview(session: Dictation.Session, compact: Boolean) {
+internal fun DictationPreview(session: Recording, compact: Boolean) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(
             onClick = { session.cancel() },
@@ -199,14 +183,15 @@ internal fun DictationPreview(session: Dictation.Session, compact: Boolean) {
 }
 
 @Composable
-internal fun DictationMeter(session: Dictation.Session) {
+internal fun DictationMeter(session: Recording) {
     val start = session.startedAt ?: return
     if (session.finishing || session.finalText != null) return
     val red = MaterialTheme.colorScheme.error
     val scale = rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
     var phase by remember(session) { mutableFloatStateOf(0f) }
-    var level by remember(session) { mutableFloatStateOf(0f) }
-    if (scale > 0f) {
+    val fixed = LocalDisplayTime.current
+    var level by remember(session) { mutableFloatStateOf(if (fixed == null) 0f else session.level) }
+    if (scale > 0f && fixed == null) {
         LaunchedEffect(session, scale) {
             var previous = withInfiniteAnimationFrameMillis { it }
             while (true) {
@@ -254,8 +239,10 @@ internal fun DictationMeter(session: Dictation.Session) {
 
 @Composable
 private fun ElapsedTime(start: Long) {
+    val fixed = LocalDisplayTime.current
     val seconds by
-        produceState(0L, start) {
+        produceState(if (fixed == null) 0L else (fixed - start) / 1000, start, fixed) {
+            if (fixed != null) return@produceState
             while (true) {
                 val elapsed = SystemClock.elapsedRealtime() - start
                 value = elapsed / 1000

@@ -39,7 +39,7 @@ internal fun scheduleThreadRefresh(context: Context, wanted: Boolean) {
             JobInfo.Builder(REFRESH_JOB, ComponentName(context, ThreadRefreshService::class.java))
                 .setPeriodic(15 * 60_000L)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPersisted(true)
+                .persistAcrossBoots()
                 .build()
         try {
             scheduler.schedule(job)

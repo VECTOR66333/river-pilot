@@ -4,6 +4,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.DraftRecord
 import ai.river.pilot.R
 import ai.river.pilot.kit.Attachment
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.ThreadKey
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -34,25 +35,56 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 private val DraftRecord.actionId: String
     get() = if (isQueued) message ?: filename else "thread-${thread?.thread ?: filename}"
 
-/** Opens one saved draft on demand. The conversation shows only edits to its missing queue rows. */
+/** A live composer owns its draft. A missing conversation can recover all its drafts here. */
 @Composable
 internal fun DraftRecovery(
     model: AppModel,
     thread: ThreadKey? = null,
-    visible: Set<String> = emptySet(),
+    visible: Set<String>? = null,
 ) {
     val records by model.recoveredDrafts.collectAsStateWithLifecycle()
     val failed by model.messageDrafts.recoveryScanFailed.collectAsStateWithLifecycle()
     val rows =
         if (thread == null) records
-        else records.filter { it.isQueued && it.thread == thread && it.message !in visible }
+        else
+            records.filter {
+                it.thread == thread && (visible == null || (it.isQueued && it.message !in visible))
+            }
     if (rows.isEmpty() && (!failed || thread != null)) return
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    DraftRecoveryContent(rows, hosts, thread, visible, failed, model.messageDrafts::scan) {
+        record,
+        close ->
+        val key = record.thread
+        val host = hosts.firstOrNull { it.id == key?.host && it.online }
+        val pictures =
+            if (key != null && host != null) {
+                PictureSource(
+                    model.store,
+                    host.id,
+                    host.thread(key.thread)?.cwd?.takeIf { it.isNotBlank() },
+                )
+            } else null
+        RecoveredDraftDialog(model, record, pictures, close)
+    }
+}
+
+@Composable
+internal fun DraftRecoveryContent(
+    rows: List<DraftRecord>,
+    hosts: List<HostState>,
+    thread: ThreadKey?,
+    visible: Set<String>?,
+    failed: Boolean,
+    onRetry: () -> Unit,
+    initialSelection: String? = null,
+    dialog: @Composable (DraftRecord, () -> Unit) -> Unit,
+) {
+    var selected by rememberSaveable { mutableStateOf(initialSelection) }
     Column {
         Text(
             stringResource(
-                if (thread == null) R.string.draft_saved_drafts else R.string.draft_saved_edits
+                if (visible == null) R.string.draft_saved_drafts else R.string.draft_saved_edits
             ),
             style = MaterialTheme.typography.titleSmall,
         )
@@ -73,7 +105,7 @@ internal fun DraftRecovery(
                 modifier = Modifier.testTag("recovered-$rowId"),
             ) {
                 Column {
-                    Text(name ?: type)
+                    Text(if (thread != null && visible == null) type else name ?: type)
                     if (name != null && thread == null)
                         Text(type, style = MaterialTheme.typography.bodySmall)
                 }
@@ -81,26 +113,12 @@ internal fun DraftRecovery(
         }
         if (failed && thread == null) {
             Text(stringResource(R.string.draft_scan_failed))
-            TextButton(onClick = model.messageDrafts::scan) {
-                Text(stringResource(R.string.draft_retry))
-            }
+            TextButton(onClick = onRetry) { Text(stringResource(R.string.draft_retry)) }
         }
     }
     rows
         .firstOrNull { it.filename == selected }
-        ?.let { record ->
-            val key = record.thread
-            val host = hosts.firstOrNull { it.id == key?.host && it.online }
-            val pictures =
-                if (key != null && host != null) {
-                    PictureSource(
-                        model.store,
-                        host.id,
-                        host.thread(key.thread)?.cwd?.takeIf { it.isNotBlank() },
-                    )
-                } else null
-            RecoveredDraftDialog(model, record, pictures) { selected = null }
-        }
+        ?.let { record -> dialog(record) { selected = null } }
 }
 
 @Composable
@@ -115,38 +133,72 @@ private fun RecoveredDraftDialog(
         draft.enter()
         onDispose { draft.leave() }
     }
+    val context = LocalContext.current
+    val request = if (draft.ready) draft.requestId else null
+    RecoveredDraftContent(
+        record = record,
+        text = draft.text,
+        attachments = draft.attachments,
+        pictures = pictures,
+        ready = draft.ready,
+        loading = draft.problem == null,
+        canCopy = request != null,
+        canDiscard = request != null || draft.canDiscardUnreadable,
+        onCopy = { label ->
+            context
+                .getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText(label, draft.text))
+        },
+        onDiscard = {
+            if (request == null) draft.discardUnreadable() else draft.discardIfCurrent(request)
+        },
+        close = close,
+        problem = { MessageDraftProblem(draft, showDiscard = false) },
+    )
+}
+
+@Composable
+internal fun RecoveredDraftContent(
+    record: DraftRecord,
+    text: String,
+    attachments: List<Attachment>,
+    pictures: PictureSource?,
+    ready: Boolean,
+    loading: Boolean,
+    canCopy: Boolean,
+    canDiscard: Boolean,
+    onCopy: (String) -> Unit,
+    onDiscard: () -> Boolean,
+    close: () -> Unit,
+    problem: @Composable () -> Unit,
+) {
     val id = record.actionId
     val label =
         stringResource(
             if (record.isQueued) R.string.draft_saved_edit else R.string.draft_thread_draft
         )
-    val context = LocalContext.current
-    var copyFailed by remember(draft) { mutableStateOf(false) }
-    val request = if (draft.ready) draft.requestId else null
+    var copyFailed by remember(record.filename) { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = close,
         title = { Text(label) },
         text = {
             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-                if (draft.ready) {
-                    if (draft.text.isNotEmpty()) SelectionContainer { Text(draft.text) }
-                    if (draft.attachments.isNotEmpty())
-                        RecoveredAttachments(draft.attachments, pictures)
-                    else if (draft.text.isEmpty()) Text(stringResource(R.string.draft_no_changes))
-                } else if (draft.problem == null) Text(stringResource(R.string.work_loading))
-                MessageDraftProblem(draft, showDiscard = false)
+                if (ready) {
+                    if (text.isNotEmpty()) SelectionContainer { Text(text) }
+                    if (attachments.isNotEmpty()) RecoveredAttachments(attachments, pictures)
+                    else if (text.isEmpty()) Text(stringResource(R.string.draft_no_changes))
+                } else if (loading) Text(stringResource(R.string.work_loading))
+                problem()
                 if (copyFailed) Text(stringResource(R.string.draft_copy_failed))
             }
         },
         confirmButton = {
             TextButton(
-                enabled = request != null && draft.text.isNotEmpty(),
+                enabled = canCopy && text.isNotEmpty(),
                 modifier = Modifier.testTag("copy-recovered-$id"),
                 onClick = {
                     try {
-                        context
-                            .getSystemService(ClipboardManager::class.java)
-                            .setPrimaryClip(ClipData.newPlainText(label, draft.text))
+                        onCopy(label)
                         close()
                     } catch (failure: RuntimeException) {
                         copyFailed = true
@@ -160,14 +212,9 @@ private fun RecoveredDraftDialog(
             Row {
                 TextButton(onClick = close) { Text(stringResource(R.string.common_cancel)) }
                 TextButton(
-                    enabled = request != null || draft.canDiscardUnreadable,
+                    enabled = canDiscard,
                     modifier = Modifier.testTag("discard-recovered-$id"),
-                    onClick = {
-                        val discarded =
-                            if (request == null) draft.discardUnreadable()
-                            else draft.discardIfCurrent(request)
-                        if (discarded) close()
-                    },
+                    onClick = { if (onDiscard()) close() },
                 ) {
                     Text(
                         stringResource(

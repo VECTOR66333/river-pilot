@@ -276,6 +276,10 @@ fn save_toml_file<T: Clone + Serialize>(
 
 /// Path to `iroh-links.toml` in River Pilot's settings directory.
 pub fn links_file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = crate::phones::test_config_dir() {
+        return dir.join(LINKS_FILE);
+    }
     crate::config::directory().join(LINKS_FILE)
 }
 
@@ -394,6 +398,10 @@ pub fn parse_addr_hints<S: AsRef<str>>(raw: &[S]) -> Result<Vec<SocketAddr>> {
 
 /// Path to `iroh-hosts.toml` in River Pilot's settings directory.
 pub fn file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = crate::phones::test_config_dir() {
+        return dir.join(FILE);
+    }
     crate::config::directory().join(FILE)
 }
 

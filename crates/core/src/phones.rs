@@ -340,8 +340,27 @@ pub(crate) async fn supervise(core: Core) {
     {
         let root = core.state.root.clone();
         let host = core.state.store.lock().host.clone();
+        let config_file = crate::config::file_for(&core);
+        #[cfg(test)]
+        let core_check = core.clone();
+        #[cfg(test)]
+        let _write = enter_background_write();
         let forgot = tokio::task::spawn_blocking(move || {
-            forget_an_older_reset(&root, &crate::config::file(), &host)
+            #[cfg(test)]
+            let _write = _write;
+            #[cfg(test)]
+            {
+                crate::config::with_saves_lock(|| {
+                    if !phone_test_owns(&core_check) {
+                        return Ok(false);
+                    }
+                    forget_an_older_reset(&root, &config_file, &host)
+                })
+            }
+            #[cfg(not(test))]
+            {
+                forget_an_older_reset(&root, &config_file, &host)
+            }
         })
         .await;
         match forgot {
@@ -550,7 +569,7 @@ pub(crate) async fn migrate(core: &Core, resolved: Option<&[IpAddr]>) {
         let config = core.state.config.lock();
         (config.phones.clone(), config.connections.is_some())
     };
-    if migrated || !crate::config::Phones::path(&crate::config::file()).exists() {
+    if migrated || !crate::config::Phones::path(&crate::config::file_for(core)).exists() {
         return;
     }
     let address = phones.address.trim();
@@ -586,7 +605,11 @@ pub(crate) async fn write_move(core: &Core, address: &str, listen: Listen_) -> R
     let address = address.trim().to_owned();
     let moved = {
         let core = core.clone();
+        #[cfg(test)]
+        let _write = enter_background_write();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _write = _write;
             crate::config::migrate_connections(&core, |phones| {
                 if phones.address.trim() != address {
                     return Ok(None);
@@ -702,12 +725,25 @@ pub(crate) async fn provide_fallback(core: Core, why: Provide) {
 async fn after_settings(core: Core) {
     let marked = {
         let core = core.clone();
+        let config_file = crate::config::file_for(&core);
         #[cfg(test)]
-        let _blocking = AfterSettingsActive::enter();
+        let _blocking = enter_background_write();
         tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             let _blocking = _blocking;
-            mark_a_rollbacks_pairing(&core, &crate::config::file())
+            #[cfg(test)]
+            {
+                crate::config::with_saves_lock(|| {
+                    if !phone_test_owns(&core) {
+                        return Ok(false);
+                    }
+                    mark_a_rollbacks_pairing(&core, &config_file)
+                })
+            }
+            #[cfg(not(test))]
+            {
+                mark_a_rollbacks_pairing(&core, &config_file)
+            }
         })
         .await
     };
@@ -1469,7 +1505,26 @@ pub(crate) fn unpaired(core: &Core, device: &str) {
     hang_up(device, token::REVOKED);
     changed(core);
     let resting = core.clone();
-    core.runtime().spawn_blocking(move || rest(&resting));
+    #[cfg(test)]
+    let _write = enter_background_write();
+    core.runtime().spawn_blocking(move || {
+        #[cfg(test)]
+        let _write = _write;
+        rest(&resting);
+    });
+}
+
+fn spawn_rest_task(core: &Core, task: impl std::future::Future<Output = ()> + Send + 'static) {
+    #[cfg(test)]
+    {
+        if !phone_test_owns(core) {
+            return;
+        }
+        let handle = core.runtime().spawn(task);
+        track_test_task(handle.abort_handle());
+    }
+    #[cfg(not(test))]
+    core.runtime().spawn(task);
 }
 
 /// Takes `connections.phones` back to unset, its default, where phones are
@@ -1484,6 +1539,10 @@ fn rest(core: &Core) {
     let mut open = false;
     let rested =
         crate::config::patch_where_sync(core, json!({"connections": {"phones": null}}), |disk| {
+            #[cfg(test)]
+            if !phone_test_owns(core) {
+                return false;
+            }
             if crate::config::is_closed(core)
                 || disk.connections.as_ref().and_then(|c| c.phones) != Some(true)
             {
@@ -1504,7 +1563,7 @@ fn rest(core: &Core) {
     match rested {
         Ok(true) => info!("no phone is paired: phones are off until one is"),
         Ok(false) if open => {
-            core.runtime().spawn(rest_once_idle(core.clone()));
+            spawn_rest_task(core, rest_once_idle(core.clone()));
         }
         Ok(false) => {}
         Err(error) => warn!(%error, "turning phones off with none paired"),
@@ -1528,7 +1587,15 @@ async fn rest_when(core: Core, ended: impl Fn() -> bool) {
     while !ended() {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    if let Err(error) = tokio::task::spawn_blocking(move || rest(&core)).await {
+    #[cfg(test)]
+    let _write = enter_background_write();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _write = _write;
+        rest(&core);
+    })
+    .await
+    {
         warn!(%error, "joining the phones' rest");
     }
 }
@@ -1540,7 +1607,7 @@ struct RestLater(Core);
 
 impl Drop for RestLater {
     fn drop(&mut self) {
-        self.0.runtime().spawn(rest_once_idle(self.0.clone()));
+        spawn_rest_task(&self.0, rest_once_idle(self.0.clone()));
     }
 }
 
@@ -1662,8 +1729,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             if params["rest"] == true
                 && let Some(id) = offer["offer"].as_str()
             {
-                core.runtime()
-                    .spawn(rest_after(core.clone(), id.to_owned()));
+                spawn_rest_task(core, rest_after(core.clone(), id.to_owned()));
             }
             Ok(offer)
         }
@@ -2693,14 +2759,16 @@ pub(crate) fn parse_tailscale(json: &[u8]) -> Option<Tailscale> {
 use test_isolation::{AfterSettingsActive, TEST_TASKS, after_settings_tracked};
 #[cfg(test)]
 pub(crate) use test_isolation::{
-    PhoneTestGuard, lock_for_test, own_core_for_test, phone_test_owns, track_test_task,
+    PhoneTestGuard, config_file_for_test, enter_background_write, lock_for_test, own_core_for_test,
+    phone_test_owns, rest_for_test, test_config_dir, test_config_file, track_test_task,
     wait_after_settings_idle,
 };
 
 #[cfg(test)]
 mod test_isolation {
     use std::{
-        collections::HashSet,
+        collections::HashMap,
+        path::PathBuf,
         sync::{
             Arc, LazyLock,
             atomic::{AtomicUsize, Ordering},
@@ -2713,22 +2781,33 @@ mod test_isolation {
 
     /// Serializes all tests in `river-pilot-core` that touch process-global phone
     /// state (`phones::CONTROL`, `phone_endpoint::CONTROL`, `phone_iroh`
-    /// statics, `river_pilot_net::log_filter::DUPLICATE_KEY`, or phone config files
-    /// in `config::directory()`). Using a Tokio mutex allows async tests on
-    /// separate per-test runtimes to await the lock without blocking workers
-    /// and does not poison if a test panics.
+    /// statics, `river_pilot_net::log_filter::DUPLICATE_KEY`, or per-test phone
+    /// config files). Using a Tokio mutex allows async tests on separate per-test
+    /// runtimes to await the lock without blocking workers and does not poison if
+    /// a test panics.
     static TEST_LOCK: LazyLock<Arc<tokio::sync::Mutex<()>>> =
         LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
-    /// `Core` state pointers created by the active phone test (or a Linux
-    /// network-namespace subprocess test): `phones::configure` ignores any
-    /// other `Core` so parallel unrelated suites (`config_tests`,
-    /// `session_tests`, `usage_send_tests`, etc.) cannot overwrite phone
-    /// state mid-test.
-    static OWNED_CORES: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+    /// Per-test temporary settings directory owned by the active `PhoneTestGuard`,
+    /// keeping phone config files (`phones.toml`, `connections.toml`,
+    /// `connections.moved`, `iroh-hosts.toml`, `iroh-links.toml`) completely
+    /// isolated from other tests and from lingering blocking writes of prior tests.
+    static ACTIVE_TEST_CONFIG_DIR: LazyLock<Mutex<Option<Arc<tempfile::TempDir>>>> =
+        LazyLock::new(Mutex::default);
 
-    /// Abort handles of background tasks spawned by `phones::supervise` and
-    /// `phones::configure` during the current phone test, aborted on drop.
+    /// `Core` state pointers created by the active phone test (or a Linux
+    /// network-namespace subprocess test), mapped to that test's scoped config
+    /// directory (`None` for subprocess tests that use `RIVER_PILOT_HOME`).
+    /// `phones::configure` and background phone config writers ignore any other
+    /// `Core` so parallel unrelated suites (`config_tests`, `session_tests`,
+    /// `usage_send_tests`, etc.) and lingering background tasks from prior tests
+    /// cannot overwrite phone state or config files mid-test.
+    static OWNED_CORES: LazyLock<Mutex<HashMap<usize, Option<Arc<tempfile::TempDir>>>>> =
+        LazyLock::new(Mutex::default);
+
+    /// Abort handles of background tasks spawned by `phones::supervise`,
+    /// `phones::configure`, and `phones::rest*` during the current phone test,
+    /// aborted on drop.
     pub(super) static TEST_TASKS: LazyLock<Mutex<Vec<tokio::task::AbortHandle>>> =
         LazyLock::new(Mutex::default);
 
@@ -2736,16 +2815,21 @@ mod test_isolation {
     static AFTER_SETTINGS_IDLE: LazyLock<tokio::sync::Notify> =
         LazyLock::new(tokio::sync::Notify::new);
 
-    /// Counts in-flight `after_settings` tasks and their `spawn_blocking`
-    /// closures so `reset_for_test` can wait for any lingering file I/O before
-    /// cleaning the phone config files.
-    pub(super) struct AfterSettingsActive;
+    /// Counts in-flight background phone tasks (`after_settings`, `rest`,
+    /// `save_picked_port`, `write_move`, `forget_an_older_reset`) and their
+    /// `spawn_blocking` closures so `reset_for_test` can wait for any lingering
+    /// file I/O before switching tests.
+    pub(crate) struct AfterSettingsActive;
 
     impl AfterSettingsActive {
         pub(super) fn enter() -> Self {
             AFTER_SETTINGS_COUNT.fetch_add(1, Ordering::AcqRel);
             Self
         }
+    }
+
+    pub(crate) fn enter_background_write() -> AfterSettingsActive {
+        AfterSettingsActive::enter()
     }
 
     impl Drop for AfterSettingsActive {
@@ -2774,7 +2858,40 @@ mod test_isolation {
 
     pub(crate) fn phone_test_owns(core: &Core) -> bool {
         let key = Arc::as_ptr(&core.state) as usize;
-        OWNED_CORES.lock().contains(&key)
+        OWNED_CORES.lock().contains_key(&key)
+    }
+
+    /// Returns the active phone test's isolated config directory, if a
+    /// `PhoneTestGuard` is currently held.
+    pub(crate) fn test_config_dir() -> Option<PathBuf> {
+        ACTIVE_TEST_CONFIG_DIR
+            .lock()
+            .as_ref()
+            .map(|dir| dir.path().to_path_buf())
+    }
+
+    /// Returns `config.toml` inside the active phone test's isolated config
+    /// directory (falling back to `crate::config::file()` outside a guard, such
+    /// as in network-namespace subprocess tests).
+    pub(crate) fn test_config_file() -> PathBuf {
+        test_config_dir()
+            .map(|dir| dir.join("config.toml"))
+            .unwrap_or_else(crate::config::file)
+    }
+
+    /// Returns the per-test `config.toml` path bound to `core` if it belongs to
+    /// an active `PhoneTestGuard`, or `None` for non-phone / subprocess tests.
+    pub(crate) fn config_file_for_test(core: &Core) -> Option<PathBuf> {
+        let key = Arc::as_ptr(&core.state) as usize;
+        OWNED_CORES
+            .lock()
+            .get(&key)
+            .and_then(|dir| dir.as_ref().map(|dir| dir.path().join("config.toml")))
+    }
+
+    /// Exposes `rest` for regression tests verifying stale-core fencing.
+    pub(crate) fn rest_for_test(core: &Core) {
+        rest(core);
     }
 
     /// Registers a test-spawned phone supervisor handle so `PhoneTestGuard`
@@ -2784,15 +2901,16 @@ mod test_isolation {
     }
 
     /// Marks `core` as belonging to a phone test so `phones::configure`
-    /// applies its settings.
+    /// applies its settings and binds it to the active test's config directory.
     pub(crate) fn own_core_for_test(core: &Core) {
         let key = Arc::as_ptr(&core.state) as usize;
-        OWNED_CORES.lock().insert(key);
+        let dir = ACTIVE_TEST_CONFIG_DIR.lock().clone();
+        OWNED_CORES.lock().insert(key, dir);
     }
 
-    /// Holds exclusive access to process-global phone state for one test and
-    /// tears down all phone tasks, gates, globals, and phone config files on
-    /// drop (even when the test panics).
+    /// Holds exclusive access to process-global phone state and a dedicated
+    /// temporary settings directory for one test, tearing down all phone tasks,
+    /// gates, globals, and phone config files on drop (even when the test panics).
     pub(crate) struct PhoneTestGuard {
         _lock: tokio::sync::OwnedMutexGuard<()>,
     }
@@ -2812,7 +2930,10 @@ mod test_isolation {
     }
 
     fn clear_phone_config_files() {
-        let file = crate::config::file();
+        let Some(dir) = test_config_dir() else {
+            return;
+        };
+        let file = dir.join("config.toml");
         for (path, label) in [
             (crate::config::Phones::path(&file), "phones.toml"),
             (crate::config::connections_path(&file), "connections.toml"),
@@ -2828,9 +2949,10 @@ mod test_isolation {
     }
 
     /// Synchronously unblocks all test gates, resets every phone static to
-    /// its initial state, clears `OWNED_CORES`, and removes phone config
-    /// files from `config::directory()`. Leaves `config.toml` and
-    /// `telemetry.toml` untouched for other suites.
+    /// its initial state, clears `OWNED_CORES`, and tears down the active
+    /// phone test's config files under `config::PUBLISH` + `config::SAVES` so
+    /// no concurrent `patch_locked` can be torn between `connections.toml` and
+    /// its mirrored `phones.toml` write.
     fn reset_state_sync() {
         HOLD_MIGRATION.store(false, Ordering::SeqCst);
         if let Some((_, go)) = DUPLICATE_KEY_GATE.lock().take() {
@@ -2863,8 +2985,12 @@ mod test_isolation {
         CONTROL.transports.reset_for_test();
         let _ = CONTROL.current.lock().take();
 
-        clear_phone_config_files();
-        OWNED_CORES.lock().clear();
+        let previous_dir = crate::config::with_saves_lock(|| {
+            clear_phone_config_files();
+            OWNED_CORES.lock().clear();
+            ACTIVE_TEST_CONFIG_DIR.lock().take()
+        });
+        drop(previous_dir);
     }
 
     async fn reset_for_test() {
@@ -2897,10 +3023,20 @@ mod test_isolation {
     }
 
     /// Acquires exclusive ownership of process-global phone state for a test,
-    /// cleanly halting and resetting any state left by an earlier test.
+    /// cleanly halting and resetting any state left by an earlier test and
+    /// installing a fresh temporary settings directory for this test.
     pub(crate) async fn lock_for_test() -> PhoneTestGuard {
         let lock = TEST_LOCK.clone().lock_owned().await;
         reset_for_test().await;
+        let config_dir = Arc::new(
+            tempfile::Builder::new()
+                .prefix("river-pilot-phone-test-config-")
+                .tempdir()
+                .expect("creating per-test phone config directory"),
+        );
+        crate::config::with_saves_lock(|| {
+            *ACTIVE_TEST_CONFIG_DIR.lock() = Some(config_dir);
+        });
         PhoneTestGuard { _lock: lock }
     }
 }

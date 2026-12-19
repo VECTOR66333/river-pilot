@@ -427,6 +427,7 @@ pub(crate) fn filter_hello_capabilities(mut hello: Hello, shared_client: bool) -
             c != super::TEAM_SHARING
                 && c != super::TEAM_SHARING_HUMAN_APPROVAL
                 && c != super::TEAM_SHARING_MANAGEMENT
+                && c != super::TEAM_SHARING_PEERS
         });
     }
     hello

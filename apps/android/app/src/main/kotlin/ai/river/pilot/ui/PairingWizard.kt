@@ -183,34 +183,90 @@ fun PairingScreen(
     initialPage: PairingPage? = null,
     onClose: (() -> Unit)? = null,
 ) {
-    val reducedMotion = rememberReducedMotion()
+    val context = LocalContext.current
+    PairingContent(
+        adding = adding,
+        targetHostName = targetHostName,
+        initialPage = initialPage,
+        onClose = onClose,
+        reducedMotion = rememberReducedMotion(),
+        notice = model.notice,
+        completions = model.pairingCompletions,
+        state = model.pairingState,
+        isBusy = {
+            model.pairingState is AppModel.PairingState.Pairing ||
+                (model.directPairingHost != null && !model.directPairIsAutomatic)
+        },
+        onPair = model::pair,
+        onCancel = model::cancelPairing,
+        offline = { PairingOffline(model, ink = LaunchTheme.ink) },
+        openSettings = {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        )
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        },
+        readClipboard = {
+            runCatching {
+                    context
+                        .getSystemService(ClipboardManager::class.java)
+                        ?.primaryClip
+                        ?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)
+                        ?.text
+                        ?.toString()
+                }
+                .getOrNull()
+        },
+    )
+}
+
+@Composable
+internal fun PairingContent(
+    adding: Boolean,
+    targetHostName: String?,
+    initialPage: PairingPage?,
+    onClose: (() -> Unit)?,
+    reducedMotion: Boolean,
+    notice: String?,
+    completions: Int,
+    state: AppModel.PairingState,
+    isBusy: () -> Boolean,
+    onPair: (String) -> Unit,
+    onCancel: () -> Unit,
+    offline: @Composable () -> Unit,
+    openSettings: () -> Unit,
+    readClipboard: () -> String?,
+    // Never rememberSaveable: links carry a bearer code. Keep them only while switching steps.
+    entry: PairingEntryState = remember { PairingEntryState() },
+) {
     // Someone whose computer was removed has seen the welcome: say why, and how to pair again.
     var page by remember {
         mutableStateOf(
             initialPage
-                ?: if (adding || model.notice != null) PairingPage.Computer else PairingPage.Welcome
+                ?: if (adding || notice != null) PairingPage.Computer else PairingPage.Welcome
         )
     }
-    // Held here in memory only (never rememberSaveable: a link carries a bearer code) because an
-    // attempt under way takes the scan step's place.
-    val entry = remember { PairingEntryState() }
-    var lastCompletions by remember { mutableIntStateOf(model.pairingCompletions) }
-
-    val state = model.pairingState
+    var lastCompletions by remember { mutableIntStateOf(completions) }
     val isPairing = state is AppModel.PairingState.Pairing
 
     LaunchedEffect(state) {
         // Where a failed attempt says why, and where the next one starts.
         if (state is AppModel.PairingState.Failed) page = PairingPage.Scan
     }
-    LaunchedEffect(model.notice) {
-        if (!adding && model.notice != null && page == PairingPage.Welcome) {
+    LaunchedEffect(notice) {
+        if (!adding && notice != null && page == PairingPage.Welcome) {
             page = PairingPage.Computer
         }
     }
-    LaunchedEffect(model.pairingCompletions) {
-        if (model.pairingCompletions != lastCompletions) {
-            lastCompletions = model.pairingCompletions
+    LaunchedEffect(completions) {
+        if (completions != lastCompletions) {
+            lastCompletions = completions
             entry.clear()
             if (adding) onClose?.invoke()
         }
@@ -221,7 +277,7 @@ fun PairingScreen(
             isPairing -> null
             page == PairingPage.Welcome -> null
             page == PairingPage.Computer ->
-                if (adding || model.notice != null) null else PairingPage.Welcome
+                if (adding || notice != null) null else PairingPage.Welcome
             else -> PairingPage.Computer
         }
 
@@ -230,7 +286,7 @@ fun PairingScreen(
     Box(Modifier.fillMaxSize().testTag("pairing-screen")) {
         LaunchGround(Modifier.fillMaxSize())
         if (isPairing) {
-            PairingProgress(model = model, state = state)
+            PairingProgress(state, onCancel, offline)
         } else {
             AnimatedContent(
                 targetState = page,
@@ -248,7 +304,7 @@ fun PairingScreen(
                         )
                     PairingPage.Computer ->
                         PairingComputerStep(
-                            notice = if (adding) null else model.notice,
+                            notice = if (adding) null else notice,
                             hostName = targetHostName,
                             reducedMotion = reducedMotion,
                             onNext = {
@@ -260,13 +316,13 @@ fun PairingScreen(
                         )
                     PairingPage.Scan ->
                         PairingScanStep(
-                            model = model,
                             entry = entry,
-                            active = page == PairingPage.Scan && !isPairing,
-                            isActive = {
-                                page == PairingPage.Scan &&
-                                    model.pairingState !is AppModel.PairingState.Pairing
-                            },
+                            failed = state as? AppModel.PairingState.Failed,
+                            isActive = { page == PairingPage.Scan },
+                            isBusy = isBusy,
+                            onPair = onPair,
+                            openSettings = openSettings,
+                            readClipboard = readClipboard,
                         )
                 }
             }
@@ -552,12 +608,14 @@ private fun ComputerStepWords(step: Int, computer: String) {
  */
 @Composable
 private fun PairingScanStep(
-    model: AppModel,
     entry: PairingEntryState,
-    active: Boolean,
+    failed: AppModel.PairingState.Failed?,
     isActive: () -> Boolean,
+    isBusy: () -> Boolean,
+    onPair: (String) -> Unit,
+    openSettings: () -> Unit,
+    readClipboard: () -> String?,
 ) {
-    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val camera = rememberPairingCameraState()
     var wrongCode by remember { mutableStateOf(false) }
@@ -568,10 +626,8 @@ private fun PairingScanStep(
     // The camera is off while a link is pasted or while this page is exiting, so a code in view
     // never overrides pasting or fires after Back.
     val scanning = hasCamera && !entry.typing
-    val busy =
-        model.pairingState is AppModel.PairingState.Pairing ||
-            (model.directPairingHost != null && !model.directPairIsAutomatic)
-    val scannerRunning = active && scanning && !busy
+    val busy = isBusy()
+    val scannerRunning = isActive() && scanning && !busy
 
     val framingRect =
         remember(containerBounds, finderBounds) {
@@ -587,15 +643,12 @@ private fun PairingScanStep(
     fun take(text: String) {
         // Re-check live wizard page, entry.typing, and model state so a queued decode callback
         // arriving right after switching to Paste or leaving Scan can never initiate pairing.
-        val currentlyBusy =
-            model.pairingState is AppModel.PairingState.Pairing ||
-                (model.directPairingHost != null && !model.directPairIsAutomatic)
-        if (!isActive() || entry.typing || !hasCamera || currentlyBusy) return
+        if (!isActive() || entry.typing || !hasCamera || isBusy()) return
         when (val reading = entry.readScan(text)) {
             is PairingScans.Reading.Link -> {
                 wrongCode = false
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                model.pair(reading.value)
+                onPair(reading.value)
             }
             PairingScans.Reading.NotPairing -> wrongCode = true
             PairingScans.Reading.Seen -> Unit
@@ -650,7 +703,6 @@ private fun PairingScanStep(
                 }
             },
             foot = {
-                val failed = model.pairingState as? AppModel.PairingState.Failed
                 val title =
                     when {
                         failed != null -> "That didn’t work"
@@ -713,17 +765,7 @@ private fun PairingScanStep(
                     Spacer(Modifier.height(20.dp))
                     LaunchGlassButton(
                         label = "Open Settings",
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.fromParts("package", context.packageName, null),
-                                        )
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            }
-                        },
+                        onClick = openSettings,
                         modifier = Modifier.fillMaxWidth().testTag("pairing-open-settings"),
                     )
                 }
@@ -734,7 +776,8 @@ private fun PairingScanStep(
                         link = entry.link,
                         onLinkChange = { entry.link = it },
                         busy = busy,
-                        onConnect = { model.pair(entry.link) },
+                        onConnect = { onPair(entry.link) },
+                        readClipboard = readClipboard,
                     )
                     if (hasCamera) {
                         Spacer(Modifier.height(12.dp))
@@ -766,23 +809,13 @@ private fun PairingLinkForm(
     onLinkChange: (String) -> Unit,
     busy: Boolean,
     onConnect: () -> Unit,
+    readClipboard: () -> String?,
 ) {
-    val context = LocalContext.current
     val stacked = LocalDensity.current.fontScale >= 1.5f
     val fieldShape = RoundedCornerShape(12.dp)
 
     fun pasteFromClipboard() {
-        val pasted =
-            runCatching {
-                    context
-                        .getSystemService(ClipboardManager::class.java)
-                        ?.primaryClip
-                        ?.takeIf { it.itemCount > 0 }
-                        ?.getItemAt(0)
-                        ?.text
-                        ?.toString()
-                }
-                .getOrNull()
+        val pasted = readClipboard()
         if (!pasted.isNullOrEmpty()) onLinkChange(pasted)
     }
 
@@ -861,7 +894,11 @@ private fun PairingLinkForm(
  * the computer asks with the same ones.
  */
 @Composable
-private fun PairingProgress(model: AppModel, state: AppModel.PairingState.Pairing) {
+private fun PairingProgress(
+    state: AppModel.PairingState.Pairing,
+    onCancel: () -> Unit,
+    offline: @Composable () -> Unit,
+) {
     val density = LocalDensity.current
     val accessibilityLarge = density.fontScale >= 1.5f
     val digits = state.digits
@@ -898,7 +935,7 @@ private fun PairingProgress(model: AppModel, state: AppModel.PairingState.Pairin
                     LaunchHeading("Connecting to ${state.name}…")
                 }
                 Spacer(Modifier.height(12.dp))
-                PairingOffline(model, ink = LaunchTheme.ink)
+                offline()
             } else {
                 Column(Modifier.fillMaxWidth().testTag("pairing-confirm")) {
                     LaunchBody(
@@ -917,7 +954,7 @@ private fun PairingProgress(model: AppModel, state: AppModel.PairingState.Pairin
             Spacer(Modifier.height(22.dp))
             LaunchGlassButton(
                 label = "Cancel",
-                onClick = model::cancelPairing,
+                onClick = onCancel,
                 modifier = Modifier.fillMaxWidth().testTag("pairing-cancel"),
             )
         },

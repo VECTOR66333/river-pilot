@@ -73,6 +73,11 @@ android {
         debug {
             isPseudoLocalesEnabled = true
         }
+        create("lab") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".lab"
+            matchingFallbacks += "debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -131,6 +136,8 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+    "labImplementation"(libs.androidx.compose.ui.tooling)
+    "labImplementation"(libs.androidx.compose.ui.tooling.preview)
 }
 
 val coverageEnabled = providers.gradleProperty("coverage").isPresent
@@ -142,6 +149,23 @@ tasks.withType<Test>().configureEach {
     // risks GC thrashing under parallel forks.
     maxHeapSize = "2g"
     timeout.set(Duration.ofMinutes(10))
+    if (name == "testLabUnitTest") {
+        // The shared journey suite targets the regular application and launcher, not the Lab.
+        filter.includeTestsMatching("ai.river.pilot.lab.*")
+        providers.gradleProperty("lab.output").orNull?.let { directory ->
+            val output = rootProject.file(directory)
+            doFirst {
+                require(!output.exists() || output.list()?.isEmpty() == true) {
+                    "Choose an empty Lab output directory, not $output"
+                }
+            }
+            systemProperty("lab.output", output.absolutePath)
+            for (key in listOf("select", "preset", "revision")) {
+                providers.gradleProperty("lab.$key").orNull?.let { systemProperty("lab.$key", it) }
+            }
+            outputs.upToDateWhen { false }
+        }
+    }
     testLogging {
         if (isCi) {
             events("started", "failed", "skipped")
@@ -457,8 +481,15 @@ val thirdPartyNotices = tasks.register<ThirdPartyNotices>("thirdPartyNotices") {
 }
 
 androidComponents {
-    // Every variant carries the native library, for each ABI the app ships.
+    beforeVariants(selector().withBuildType("lab")) { variant ->
+        variant.hostTests.getValue(com.android.build.api.variant.HostTestBuilder.UNIT_TEST_TYPE).enable = true
+    }
+    // Permission-dependent platform calls are not linked into the permissionless Lab.
     onVariants { variant ->
+        if (variant.buildType != "lab") {
+            variant.sources.kotlin?.addStaticSourceDirectory("src/paired/kotlin")
+        }
+        // Every variant carries the native library, for each ABI the app ships.
         val jniLibs = variant.sources.jniLibs ?: return@onVariants
         if (prebuiltRustLibraries != null) {
             jniLibs.addStaticSourceDirectory(prebuiltRustLibraries)

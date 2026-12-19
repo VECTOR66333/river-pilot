@@ -1046,6 +1046,22 @@ impl crate::providers::Account for Session {
         "ChatGPT".to_owned()
     }
 
+    fn excludes_fixed_model(&self, model: &str) -> bool {
+        // Codex rejects GPT-5.5 on ChatGPT sign-in, not on API keys.
+        // Free and Go use Luna rather than the paid recommendation.
+        model == "gpt-5.5"
+            || (model == "gpt-6.2-sol"
+                && self
+                    .inner
+                    .lock()
+                    .credentials
+                    .as_ref()
+                    .and_then(|c| c.plan.as_deref())
+                    .is_some_and(|plan| {
+                        plan.eq_ignore_ascii_case("free") || plan.eq_ignore_ascii_case("go")
+                    }))
+    }
+
     fn pins(&self) -> bool {
         true
     }

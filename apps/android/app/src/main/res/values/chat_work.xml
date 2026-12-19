@@ -1,0 +1,5 @@
+<resources>
+    <string name="work_details_label">Details</string>
+    <string name="work_command_exit">Exit %1$d</string>
+    <string name="work_reasoning">Reasoning</string>
+</resources>

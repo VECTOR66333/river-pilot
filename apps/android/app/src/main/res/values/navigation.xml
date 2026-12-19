@@ -56,6 +56,9 @@
     <string name="dashboard_refresh_failed">Couldn’t refresh pull requests and results from %1$s.</string>
     <string name="dashboard_loading">Loading pull requests and results from %1$s…</string>
     <string name="sidebar_options">Sidebar options</string>
+    <string name="sidebar_arrange">Arrange warps…</string>
+    <string name="sidebar_arrange_on">Arrange warps on %1$s…</string>
+    <string name="inbox_close">Close Needs you</string>
     <string name="sidebar_all_computers">All computers</string>
     <string name="sidebar_saved">Saved sidebar</string>
     <string name="sidebar_active">Active</string>
@@ -67,6 +70,7 @@
     <string name="connection_syncing">Syncing</string>
     <string name="connection_connecting">Connecting</string>
     <string name="connection_offline">Offline</string>
+    <string name="connection_hub_copy">Offline · Hub copy</string>
     <string name="connection_host_offline">%1$s · Offline</string>
     <string name="sidebar_stop_threads">Stop all threads…</string>
     <string name="sidebar_resume_threads">Resume stopped threads</string>

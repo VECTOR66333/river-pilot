@@ -1,0 +1,10 @@
+<resources>
+    <string name="pr_checks_expired">Check results are out of date. Wait for a refresh before merging.</string>
+    <string name="pr_merge_warning">You can’t undo a merge here.</string>
+    <string name="pr_merge_consequences">%1$s will ask GitHub to merge now, add this pull request to the merge queue, or enable auto-merge when requirements pass. GitHub may delete the branch.</string>
+    <string name="pr_squash_history">Combine all changes into one commit on the base branch.</string>
+    <string name="pr_rebase_history">Replay each commit on the base branch without a merge commit.</string>
+    <string name="pr_merge_history">Keep the original commits and join the branches with a merge commit.</string>
+    <string name="pr_previous_match">Previous matching line</string>
+    <string name="pr_next_match">Next matching line</string>
+</resources>

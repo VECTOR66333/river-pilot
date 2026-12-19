@@ -5,6 +5,7 @@ import ai.river.pilot.R
 import ai.river.pilot.kit.HostedPR
 import ai.river.pilot.kit.PullRequestBadge
 import ai.river.pilot.kit.PullRequestStage
+import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.badges
 import ai.river.pilot.kit.stage
@@ -80,11 +81,30 @@ internal fun DashboardSectionLabel(title: String, detail: String?) {
     }
 }
 
+internal class DashboardActions(
+    val openThread: (ThreadKey) -> Unit,
+    val openPR: (HostedPR) -> Unit,
+    val copyLink: (String) -> Unit,
+)
+
 @Composable
-internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = false, first: Boolean = true, last: Boolean = true) {
+internal fun dashboardActions(model: AppModel): DashboardActions {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    return remember(model, context) {
+        DashboardActions(model::open, { model.selectedPR = it }) { link ->
+            context.getSystemService(android.content.ClipboardManager::class.java)
+                .setPrimaryClip(android.content.ClipData.newPlainText("Pull request", link))
+        }
+    }
+}
+
+@Composable
+internal fun PullRequestRow(model: AppModel, row: HostedPR) = PullRequestRow(dashboardActions(model), row)
+
+@Composable
+internal fun PullRequestRow(actions: DashboardActions, row: HostedPR, card: Boolean = false, first: Boolean = true, last: Boolean = true) {
     val pr = row.pr
     val colors = MaterialTheme.colorScheme
-    val context = androidx.compose.ui.platform.LocalContext.current
     val parsedUrl = remember(pr.url) { runCatching { URI(pr.url) }.getOrNull() }
     val copyableUrl = parsedUrl?.let { (it.scheme == "https" || it.scheme == "http") && !it.host.isNullOrBlank() } == true
     var menu by remember(row.id) { mutableStateOf(false) }
@@ -95,7 +115,7 @@ internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = fals
     Box {
         Column(Modifier.fillMaxWidth().clip(shape).background(fill).combinedClickable(
             role = Role.Button, onLongClickLabel = "More actions", onLongClick = { menu = true },
-            onClick = { if (githubPullRequest(pr.url, pr.number)) model.selectedPR = row else model.open(row.threadKey) },
+            onClick = { if (githubPullRequest(pr.url, pr.number)) actions.openPR(row) else actions.openThread(row.threadKey) },
         ).testTag("pr-${pr.id}")) {
             if (!first) HorizontalDivider(Modifier.padding(start = if (card) 40.dp else 26.dp), color = colors.outlineVariant)
             Row(Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget).padding(horizontal = if (card) 14.dp else 2.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -112,10 +132,10 @@ internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = fals
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("Open thread") }, onClick = { menu = false; model.open(row.threadKey) })
+            DropdownMenuItem(text = { Text("Open thread") }, onClick = { menu = false; actions.openThread(row.threadKey) })
             if (copyableUrl) DropdownMenuItem(text = { Text("Copy link") }, onClick = {
                 menu = false
-                context.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Pull request", pr.url))
+                actions.copyLink(pr.url)
             })
         }
     }

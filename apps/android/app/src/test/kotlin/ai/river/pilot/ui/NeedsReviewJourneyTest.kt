@@ -1,22 +1,36 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.toJson
 import android.app.Application
 import android.net.ConnectivityManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import java.time.Instant
+import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -30,6 +44,75 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
 class NeedsReviewJourneyTest : RiverPilotJourneyBase() {
+    @Test
+    fun allRequestsAndBackFromSourceRestoreTheFilteredScrollPosition() {
+        connect()
+        val since = Instant.now().minusSeconds(430).toString()
+        val actions =
+            (10..29).map { id ->
+                Need(
+                    id = "$id",
+                    kind = "decision",
+                    declaredKind = "action",
+                    title = "Review $id",
+                    threadId = host.waitingThread,
+                    since = since,
+                )
+            }
+        host.publishNeeds(actions)
+        settled { model.store.needs.value[host.id]?.needs == actions }
+        openInbox()
+        val filter = compose.onNodeWithTag("needs-filter-actions")
+        filter.performScrollTo().performClick()
+        compose.onNodeWithTag("needs-list").performScrollToIndex(9).performSemanticsAction(
+            SemanticsActions.ScrollBy
+        ) {
+            it(0f, 20f)
+        }
+        val row = compose.onNodeWithTag("need-20")
+        val position = row.assertIsDisplayed().getUnclippedBoundsInRoot()
+        row.performClick()
+        compose.onNodeWithTag("inbox-age-20").assertTextEquals("7m")
+        compose.onNodeWithTag("needs-all").performClick()
+        filter.assertIsSelected()
+        assertEquals(position, row.getUnclippedBoundsInRoot())
+        val jump = compose.onNodeWithTag("needs-jump-${host.id}/${host.waitingThread}/need:20")
+        accessibleTarget(jump)
+        jump
+            .assertContentDescriptionEquals(
+                "Open ${host.waitingTitle} on ${model.store.host(host.id)!!.name}"
+            )
+            .performClick()
+        waitFor("composer")
+        assertEquals(ThreadKey(host.id, host.waitingThread), model.route)
+        compose.onNodeWithTag("back").performClick()
+        waitFor("needs-list")
+        filter.assertIsSelected()
+        assertEquals(position, row.getUnclippedBoundsInRoot())
+    }
+
+    @Test
+    fun questionUsesTheSameChoiceAndAnswerStateAsChat() {
+        connect()
+        openInbox()
+        compose.onNodeWithTag("inbox-q1").performClick()
+        val option = compose.onNodeWithTag("option-Roots")
+        val answer = compose.onNodeWithTag("answer")
+        assertEquals(Role.RadioButton, option.fetchSemanticsNode().config[SemanticsProperties.Role])
+        accessibleTarget(option)
+        answer.assertIsNotEnabled()
+        option.performClick().assertIsSelected()
+        answer.assertIsEnabled()
+        compose.onNodeWithTag("needs-jump-${host.id}/${host.waitingThread}/q1").performClick()
+        waitFor("composer")
+        option.assertIsSelected().performClick()
+        answer.assertIsNotEnabled()
+        compose.onNodeWithTag("back").performClick()
+        waitFor("needs-focus")
+        answer.assertIsNotEnabled()
+        assertTrue(host.answers.isEmpty())
+    }
+
     @Test
     fun movesBetweenPendingRequestsAndRetainsDraftUntilHostResolution() {
         connect()
@@ -124,6 +207,76 @@ class NeedsReviewJourneyTest : RiverPilotJourneyBase() {
         waitFor("peek-open-thread")
         compose.onNodeWithTag("peek-open-thread").performClick()
         settled { model.route == key }
+    }
+
+    @Test
+    fun peekDoesNotResurrectAQuestionResolvedInTheTranscript() {
+        connect()
+        val key = ThreadKey(host.id, host.waitingThread)
+        fun question() = model.store.host(host.id)!!.snapshot!!.items.single { it.id == "q1" }
+        val resolved = question().copy(state = ItemState.Resolved)
+        host.transcriptPages = { args ->
+            buildJsonObject {
+                put("threadId", args.getValue("threadId"))
+                put("items", listOf(resolved).toJson())
+            }
+        }
+        openInbox()
+        compose.onNodeWithTag("needs-filter-questions").performClick()
+        compose.onNodeWithTag("needs-peek").performClick()
+        waitFor("thread-peek")
+        // The store may have prefetched a pending page before the fixture answered it.
+        compose.runOnIdle { model.store.resync(key.host) }
+        settled {
+            model.store.transcript(key).items.any {
+                it.id == resolved.id && it.state == ItemState.Resolved
+            }
+        }
+        assertTrue(question().isPendingRequest)
+        compose.onNodeWithTag("peek-pending-question").assertDoesNotExist()
+        compose.onNodeWithTag("thread-peek").assertIsDisplayed()
+    }
+
+    @Test
+    fun peekSeparatesTheCurrentQuestionEvenBeyondTheTailAndKeepsEarlierContextScrollable() {
+        connect()
+        val key = ThreadKey(host.id, host.waitingThread)
+        val question =
+            model.store
+                .host(host.id)!!
+                .snapshot!!
+                .items
+                .single { it.id == "q1" }
+                .request!!
+                .questions!!
+                .single()
+                .question
+        openInbox()
+        compose.onNodeWithTag("needs-filter-questions").performClick()
+        compose.onNodeWithTag("needs-peek").performClick()
+        waitFor("peek-pending-question")
+        settled { model.store.transcript(key).loaded }
+        val sheet = compose.onNodeWithTag("thread-peek")
+        val shortHeight = sheet.fetchSemanticsNode().boundsInRoot.height
+        val inSheet = hasAnyAncestor(hasTestTag("thread-peek"))
+        val pending = compose.onNode(hasText(question) and inSheet)
+        pending.assertIsDisplayed()
+        repeat(26) {
+            host.publishItem(key.thread, "reply-$it", "assistant", "Context $it", 250 + it)
+        }
+        settled { model.store.transcript(key).items.any { it.id == "reply-25" } }
+        assertTrue(sheet.fetchSemanticsNode().boundsInRoot.height > shortHeight)
+        pending.assertIsDisplayed()
+        compose.onNodeWithText("Context 25").assertIsDisplayed()
+        compose.onNodeWithTag("peek-transcript").performScrollToNode(hasText("Context 2"))
+        compose.onNodeWithText("Context 2").assertIsDisplayed()
+        compose.onNodeWithTag("peek-open-thread").assertIsDisplayed()
+        compose.onNodeWithTag("peek-transcript").performScrollToIndex(0)
+        host.resolveRequest("q1")
+        waitFor("peek-pending-question", present = false)
+        sheet.assertIsDisplayed()
+        assertTrue(host.readChanges.isEmpty() && host.answers.isEmpty())
+        assertNull(model.route)
     }
 
     @Test

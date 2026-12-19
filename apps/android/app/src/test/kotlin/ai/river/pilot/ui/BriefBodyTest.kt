@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import org.junit.Assert.assertEquals
@@ -103,6 +105,45 @@ class BriefBodyTest {
         assertEquals(node("Risk").boundsInRoot.left, node("Low").boundsInRoot.left)
         assertEquals(node("South").boundsInRoot.top, node("High").boundsInRoot.top)
         compose.onNodeWithText("Rich").assertDoesNotExist()
+    }
+
+    @Test
+    fun comparisonHighlightsLeadValuesButKeepsTheExplanationsAndTableReadable() {
+        show(
+            """
+            <section><div><h2>East</h2><div>12.1 min</div><p>Distance 13</p></div>
+            <div><h2>West</h2><p>2.4 min</p><p>Distance 7</p></div></section>
+            <table><tr><th>Distance</th><th>Time</th></tr><tr><td>13</td><td>12.1</td></tr></table>
+            """
+                .trimIndent()
+        )
+        awaitText("East")
+        fun style(label: String) =
+            mutableListOf<TextLayoutResult>()
+                .also {
+                    node(label).config[SemanticsActions.GetTextLayoutResult].action!!.invoke(it)
+                }
+                .single()
+                .layoutInput
+                .style
+        val body = style("Distance 13")
+        for (value in listOf("12.1 min", "2.4 min")) {
+            assertTrue(style(value).fontSize > body.fontSize)
+            assertEquals(FontWeight.Bold, style(value).fontWeight)
+            assertEquals("tnum", style(value).fontFeatureSettings)
+        }
+        assertEquals(body.fontSize, style("12.1").fontSize)
+        assertEquals("tnum", style("12.1").fontFeatureSettings)
+        assertEquals(node("Time").boundsInRoot.left, node("12.1").boundsInRoot.left)
+    }
+
+    @Test
+    @Config(qualifiers = "w260dp")
+    fun narrowComparisonsStackInReadingOrder() {
+        show("<div><div><h2>One</h2><p>135</p></div><div><h2>Two</h2><p>240</p></div></div>")
+        awaitText("One")
+        assertTrue(node("135").boundsInRoot.bottom <= node("Two").boundsInRoot.top)
+        assertEquals(node("135").boundsInRoot.left, node("240").boundsInRoot.left)
     }
 
     @Test

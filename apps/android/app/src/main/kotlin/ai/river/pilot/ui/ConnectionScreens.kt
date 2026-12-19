@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -38,6 +39,34 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
     val paired = hostId?.let { model.pairingFor(it) }
     val status = hostId?.let { pairingStatuses[it] }
     val displayName = host?.name?.takeIf { it.isNotBlank() } ?: paired?.hostName?.takeIf { it.isNotBlank() }
+    OfflineSheetContent(
+        displayName = displayName,
+        lastSeen = host?.lastSeen,
+        now = System.currentTimeMillis(),
+        keepsSends = host?.snapshot?.capabilities?.commands == true,
+        failure = status?.lastFailure?.reason,
+        onRetry = {
+            model.reconnect(hostId)
+            model.store.resync(hostId)
+            onDismiss()
+        },
+        onDismiss = onDismiss,
+        onSettings = onSettings,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OfflineSheetContent(
+    displayName: String?,
+    lastSeen: Long?,
+    now: Long,
+    keepsSends: Boolean,
+    failure: String?,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    onSettings: () -> Unit,
+) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier.fillMaxWidth()
@@ -51,17 +80,17 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
                     displayName
                         ?.let { stringResource(R.string.offline_host_title, it) }
                         ?: stringResource(R.string.offline_title),
-                    Modifier.weight(1f).semantics { heading() },
+                    Modifier.weight(1f).testTag("offline-title").semantics { heading() },
                     style = MaterialTheme.typography.titleLarge,
                 )
                 TextButton(onClick = onSettings) { Text(stringResource(R.string.settings_title)) }
             }
             val summary =
                 listOfNotNull(
-                    host?.takeIf { it.lastSeen > 0 }?.let {
-                        stringResource(R.string.offline_last_seen, ThreadGrouping.timeAgo(it.lastSeen, System.currentTimeMillis()))
+                    lastSeen?.takeIf { it > 0 }?.let {
+                        stringResource(R.string.offline_last_seen, ThreadGrouping.timeAgo(it, now))
                     },
-                    stringResource(R.string.offline_keeps_sends).takeIf { host?.snapshot?.capabilities?.commands == true },
+                    stringResource(R.string.offline_keeps_sends).takeIf { keepsSends },
                 ).joinToString(" ")
             if (summary.isNotEmpty()) {
                 Text(
@@ -70,7 +99,7 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            status?.lastFailure?.reason?.takeIf { it.isNotBlank() }?.let { reason ->
+            failure?.takeIf { it.isNotBlank() }?.let { reason ->
                 Text(
                     reason,
                     style = MaterialTheme.typography.bodySmall,
@@ -91,12 +120,8 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
                 }
             }
             Button(
-                onClick = {
-                    model.reconnect(hostId)
-                    model.store.resync(hostId)
-                    onDismiss()
-                },
-                modifier = Modifier.fillMaxWidth(),
+                onClick = onRetry,
+                modifier = Modifier.fillMaxWidth().testTag("offline-retry"),
             ) {
                 Text(stringResource(R.string.offline_retry))
             }

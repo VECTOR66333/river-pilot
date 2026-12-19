@@ -17,6 +17,24 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35], application = Application::class)
 class NavigationRestoreTest {
     @Test
+    fun movingFromADocumentReturnsToTheListWithoutLosingTheDocument() {
+        val model = AppModel(RuntimeEnvironment.getApplication())
+        try {
+            model.open(ThreadKey("one", "previous"))
+            model.select(AppTab.Docs)
+            model.openPlan("two", "plan")
+            model.open(ThreadKey("two", "moved"))
+            model.showThreadListAfterMove()
+            assertEquals(AppTab.Threads, model.selectedTab)
+            assertEquals(null, model.currentRoute)
+            model.select(AppTab.Docs)
+            assertEquals(AppRoute.Plan("two", "plan"), model.currentRoute)
+        } finally {
+            runBlocking { model.close() }
+        }
+    }
+
+    @Test
     fun newModelRestoresTabHistoryAndSettings() {
         val application = RuntimeEnvironment.getApplication() as Application
         val first = ThreadKey("mac", "first")

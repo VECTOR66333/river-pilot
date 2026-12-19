@@ -315,7 +315,10 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
                 }
             }
         }
-        if TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host).unwrap_or(false) {
+        if matches!(sc, All | Direct)
+            && TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host)
+                .unwrap_or(false)
+        {
             match shared_transport(c).list_grants_across_peers().await {
                 Ok(rep) => {
                     unreach_peers.extend(

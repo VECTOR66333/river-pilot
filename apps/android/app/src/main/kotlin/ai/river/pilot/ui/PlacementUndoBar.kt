@@ -3,6 +3,7 @@ package ai.river.pilot.ui
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlacementMove
 import ai.river.pilot.kit.PlacementUndo
+import ai.river.pilot.kit.ThreadKey
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -74,7 +75,32 @@ internal fun PlacementErrors(history: PlacementUndo) {
     )
 }
 
-private val PlacementMove.label: String
+/** Only the visible details, not the command receipts held by the undo history. */
+internal data class MoveSummary(
+    val key: ThreadKey,
+    val title: String,
+    val target: Placement,
+    val token: String,
+    val pending: Boolean = false,
+    val undoing: Boolean = false,
+    val retryUndo: Boolean = false,
+    val uncertain: Boolean = false,
+) {
+    constructor(
+        move: PlacementMove
+    ) : this(
+        move.key,
+        move.title,
+        move.target,
+        move.token,
+        move.pending,
+        move.undoing,
+        move.retryUndo,
+        move.uncertain,
+    )
+}
+
+private val MoveSummary.label: String
     get() =
         when {
             undoing -> "Undoing…"
@@ -85,7 +111,7 @@ private val PlacementMove.label: String
             else -> "Retired"
         }
 
-private fun summary(moves: List<PlacementMove>): String {
+private fun summary(moves: List<MoveSummary>): String {
     if (moves.size == 1) return moves.first().label
     val counts =
         moves
@@ -111,14 +137,36 @@ internal fun PlacementUndoBar(
     toggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    PlacementBarContent(
+        remember(batch) { batch.map(::MoveSummary) },
+        expanded,
+        toggle,
+        undo = { history.undo(it) },
+        dismiss = history::dismiss,
+        modifier = modifier,
+    ) { paused ->
+        DisposableEffect(history, paused) {
+            history.pause(paused)
+            onDispose { history.pause(false) }
+        }
+        Countdown(history, paused || batch.any { it.pending || it.undoing })
+    }
+}
+
+@Composable
+internal fun PlacementBarContent(
+    batch: List<MoveSummary>,
+    expanded: Boolean,
+    toggle: () -> Unit,
+    undo: (String) -> Unit,
+    dismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    countdown: @Composable (Boolean) -> Unit,
+) {
     val source = remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
     var focused by remember { mutableStateOf(false) }
     val paused = expanded || hovered || focused
-    DisposableEffect(history, paused) {
-        history.pause(paused)
-        onDispose { history.pause(false) }
-    }
     BackHandler(expanded, toggle)
     val latest = batch.firstOrNull { !it.undoing }
     val next = latest ?: batch.first()
@@ -185,8 +233,7 @@ internal fun PlacementUndoBar(
                     enabled = latest != null,
                     modifier = Modifier.testTag("placement-undo"),
                     onClick = {
-                        if (expanded) batch.forEach { history.undo(it.token) }
-                        else history.undo(next.token)
+                        if (expanded) batch.forEach { undo(it.token) } else undo(next.token)
                     },
                 ) {
                     Text(
@@ -198,7 +245,7 @@ internal fun PlacementUndoBar(
                         }
                     )
                 }
-                IconButton(onClick = history::dismiss) {
+                IconButton(onClick = dismiss) {
                     Icon(Icons.Default.Close, "Dismiss undo", Modifier.size(18.dp))
                 }
             }
@@ -228,7 +275,7 @@ internal fun PlacementUndoBar(
                             TextButton(
                                 enabled = !move.undoing && move.token in newest,
                                 modifier = Modifier.testTag("undo-${move.token}"),
-                                onClick = { history.undo(move.token) },
+                                onClick = { undo(move.token) },
                             ) {
                                 Text(if (move.retryUndo) "Retry undo" else "Undo")
                             }
@@ -236,7 +283,7 @@ internal fun PlacementUndoBar(
                     }
                 }
             }
-            Countdown(history, paused || batch.any { it.pending || it.undoing })
+            countdown(paused)
         }
     }
 }
@@ -251,9 +298,14 @@ private fun Countdown(history: PlacementUndo, paused: Boolean) {
             fraction = history.fraction()
         }
     }
+    PlacementCountdown { fraction }
+}
+
+@Composable
+internal fun PlacementCountdown(fraction: () -> Float) {
     val color = RiverPilotPalette.ink
     Canvas(Modifier.fillMaxWidth().padding(horizontal = 12.dp).height(2.dp)) {
         drawRect(color.copy(alpha = .12f))
-        drawRect(color.copy(alpha = .65f), size = Size(size.width * fraction, size.height))
+        drawRect(color.copy(alpha = .65f), size = Size(size.width * fraction(), size.height))
     }
 }

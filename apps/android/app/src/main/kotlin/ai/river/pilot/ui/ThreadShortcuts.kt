@@ -62,7 +62,12 @@ internal fun ThreadBadges(pr: DashboardPR?, waiting: Int, time: String? = null) 
         ) {
             if (pr != null) {
                 val tint = pr.stage.tint
-                Icon(painterResource(R.drawable.ic_pull_request), null, Modifier.size(16.dp), tint)
+                Icon(
+                    painterResource(R.drawable.ic_pull_request),
+                    null,
+                    Modifier.size(16.dp).testTag("thread-pr"),
+                    tint,
+                )
                 Spacer(Modifier.size(6.dp).background(tint, CircleShape))
             }
             if (waiting > 0) {
@@ -76,6 +81,11 @@ internal fun ThreadBadges(pr: DashboardPR?, waiting: Int, time: String? = null) 
             }
         }
     }
+}
+
+@Composable
+internal fun ChiefGlyph(modifier: Modifier) {
+    Icon(painterResource(R.drawable.ic_chief), null, modifier, tint = RiverPilotPalette.ink)
 }
 
 @Composable
@@ -93,12 +103,7 @@ internal fun ChiefButton(unread: Boolean, onClick: () -> Unit) {
             Modifier.size(34.dp).background(RiverPilotPalette.card, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                painterResource(R.drawable.ic_chief),
-                null,
-                Modifier.size(19.dp),
-                tint = RiverPilotPalette.ink,
-            )
+            ChiefGlyph(Modifier.size(21.dp))
             if (unread)
                 Spacer(
                     Modifier.align(Alignment.TopEnd)

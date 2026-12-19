@@ -1,0 +1,144 @@
+id	group	large	wide
+welcome	Setup	false	false
+pairing	Setup	false	false
+scanner	Setup	false	false
+camera-denied	Setup	false	false
+link	Setup	false	false
+pair-error	Setup	false	false
+pair-offer	Setup	false	false
+pair-confirm	Setup	false	false
+threads	Threads & warps	true	true
+host-picker	Threads & warps	false	false
+chief	Threads & warps	false	false
+sidebar	Threads & warps	true	true
+sidebar-limited	Threads & warps	false	false
+stop-all	Threads & warps	false	false
+thread-menu	Threads & warps	false	false
+thread-peek	Threads & warps	false	false
+thread-notifications	Threads & warps	false	false
+rename-thread	Threads & warps	false	false
+move-backlog	Threads & warps	false	false
+retire	Threads & warps	false	false
+backlog	Threads & warps	true	false
+retired	Threads & warps	true	true
+retired-match	Threads & warps	false	false
+retired-empty	Threads & warps	false	false
+warp	Threads & warps	false	false
+warp-menu	Threads & warps	false	false
+warp-limited	Threads & warps	false	false
+arrange	Threads & warps	false	false
+rename-warp	Threads & warps	false	false
+warp-edit	Threads & warps	false	false
+inbox	Needs you	true	true
+filter-questions	Needs you	false	false
+filter-approvals	Needs you	false	false
+filter-pullRequests	Needs you	false	false
+filter-actions	Needs you	false	false
+review	Needs you	true	true
+approval	Needs you	true	true
+review-pr	Needs you	true	true
+review-action	Needs you	true	true
+peek	Needs you	false	false
+chat	Conversation	true	true
+chat-limited	Conversation	true	false
+quote	Conversation	false	false
+chat-menu	Conversation	true	true
+timestamps	Conversation	false	false
+composer	Conversation	false	false
+draft	Conversation	false	false
+attach	Conversation	false	false
+attached	Conversation	false	false
+paste-failed	Conversation	false	false
+model	Conversation	true	true
+model-choice	Conversation	false	false
+model-none	Conversation	false	false
+find-start	Conversation	false	false
+find	Conversation	false	false
+find-next	Conversation	false	false
+find-notes	Conversation	false	false
+find-empty	Conversation	false	false
+code-wrap	Conversation	false	false
+code-expanded	Conversation	false	false
+question	Questions & approvals	true	true
+question-choice	Questions & approvals	true	false
+question-text	Questions & approvals	false	false
+question-written	Questions & approvals	true	false
+question-long	Questions & approvals	true	false
+question-collapsed	Questions & approvals	true	false
+question-answered	Questions & approvals	false	false
+approval-chat	Questions & approvals	true	true
+running	Running & queued work	true	false
+running-menu	Running & queued work	true	false
+force-stop	Running & queued work	false	false
+send-options	Running & queued work	false	false
+queue	Running & queued work	false	false
+queue-edit	Running & queued work	false	false
+inline-work	Running & queued work	false	false
+work	Running & queued work	false	false
+work-expanded	Running & queued work	false	false
+new	New work & folders	true	true
+new-limited	New work & folders	true	false
+new-in-warp	New work & folders	false	false
+new-draft	New work & folders	false	false
+redirect	New work & folders	false	false
+new-computer	New work & folders	false	false
+targets	New work & folders	false	false
+change-target	New work & folders	false	false
+new-warp	New work & folders	false	false
+workspace	New work & folders	true	false
+folder-browser	New work & folders	false	false
+browse-long	New work & folders	false	false
+browse-child	New work & folders	false	false
+target-folder	New work & folders	false	false
+new-model	New work & folders	true	true
+search-recent	Search	true	true
+search-loss	Search	true	true
+search-docs	Search	true	true
+search	Search	true	true
+search-empty	Search	false	false
+docs	Docs & briefs	true	true
+chat-docs	Docs & briefs	false	false
+plan	Docs & briefs	true	true
+plan-idle	Docs & briefs	false	false
+build-confirm	Docs & briefs	false	false
+briefs	Docs & briefs	true	false
+briefs-loading	Docs & briefs	true	false
+brief-unread	Docs & briefs	false	false
+brief-menu	Docs & briefs	false	false
+brief-archive	Docs & briefs	false	false
+brief	Docs & briefs	true	false
+brief-markdown	Docs & briefs	true	false
+brief-plain	Docs & briefs	true	false
+prs	Pull requests	true	true
+pr-detail	Pull requests	true	true
+pr-failing	Pull requests	true	false
+checks	Pull requests	true	false
+check-search	Pull requests	true	false
+check-empty	Pull requests	true	false
+merge-dialog	Pull requests	true	true
+merge-rebase	Pull requests	true	false
+merge-commit	Pull requests	true	false
+settings	Settings & recovery	true	true
+settings-more	Settings & recovery	false	false
+computers	Settings & recovery	false	false
+settings-many	Settings & recovery	false	false
+add-computer	Settings & recovery	false	false
+forget-computer	Settings & recovery	false	false
+notifications	Settings & recovery	false	false
+notifications-needs	Settings & recovery	false	false
+appearance	Settings & recovery	true	true
+sakura-threads	Settings & recovery	false	false
+sakura	Settings & recovery	false	false
+storage	Settings & recovery	false	false
+clear-cache	Settings & recovery	false	false
+advanced	Settings & recovery	false	false
+licenses	Settings & recovery	false	false
+draft-recovery	Settings & recovery	false	false
+recovered-text	Settings & recovery	false	false
+disconnect-grace	Offline	false	false
+offline-threads	Offline	false	false
+offline	Offline	false	false
+settings-offline	Offline	false	false
+reconnected	Offline	false	false
+offline-chat	Offline	false	false
+offline-new	Offline	false	false

@@ -25,7 +25,9 @@ const accepted = new Set([
   'frontend_loaded',
   'open_themes_folder',
   'reconnect_now',
+  'release_restart',
   'reload_window',
+  'set_placement_undo',
   'set_dock_icon',
   'set_edge_to_edge_full_screen',
   'set_frame_keys_ready',
@@ -129,8 +131,10 @@ export function installHost(scene: Scene): LabReport {
         const method = String(args.method);
         const params = (args.params ?? {}) as Record<string, unknown>;
         const perThread = scene.threads[String(params.threadId)];
-        if (perThread && method in perThread) return replay(perThread[method]);
-        return method in scene.backend ? replay(scene.backend[method]) : miss(`backend ${method}`);
+        if (perThread && method in perThread) return replay(perThread[method], params);
+        return method in scene.backend
+          ? replay(scene.backend[method], params)
+          : miss(`backend ${method}`);
       }
       if (command === 'workflow') {
         // Reads are in the scene, a thread's under its id and the rest under ''.
@@ -139,6 +143,7 @@ export function installHost(scene: Scene): LabReport {
         const answer = () => {
           if (perThread && operation in perThread)
             return replay(perThread[operation], (args.input ?? {}) as Record<string, unknown>);
+          if (operation === 'share_list') return { shares: [] };
           return accepted.has(`workflow ${operation}`) ? null : miss(`workflow ${operation}`);
         };
         // `&slow=1500` holds session imports that long, to watch them search and bring over.
@@ -164,7 +169,7 @@ export function installHost(scene: Scene): LabReport {
         void emit('river-pilot-rows', moved);
         return null;
       }
-      if (command in scene.commands) return replay(scene.commands[command]);
+      if (command in scene.commands) return replay(scene.commands[command], args);
       return accepted.has(command) ? null : miss(command);
     },
     { shouldMockEvents: true },

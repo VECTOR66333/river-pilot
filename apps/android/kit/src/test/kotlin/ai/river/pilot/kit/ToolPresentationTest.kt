@@ -6,6 +6,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -41,6 +42,28 @@ class ToolPresentationTest {
         assertEquals(ToolKind.PullRequest, ToolKind.from("merge_pr"))
         assertEquals(ToolKind.PullRequest, ToolKind.from("commit"))
         assertEquals(ToolKind.Other, ToolKind.from("custom_unknown"))
+    }
+
+    @Test
+    fun commandHeadersDistinguishUnknownFromZeroWithoutReadingOutput() {
+        val header = buildJsonObject {
+            put("name", "bash")
+            putJsonObject("arguments") {
+                put("description", "Run checks")
+                put("command", "check --all")
+            }
+            put("outputBytes", 4132)
+        }
+        val old = header.decode<ToolCall>()
+        assertEquals(null, old.exitCode)
+        assertEquals("Run checks", old.title(active = false))
+        assertEquals("check --all", old.title(active = false, preferCommand = true))
+        for (code in listOf(null, 0, 127)) {
+            val call = JsonObject(header + ("exitCode" to JsonPrimitive(code))).decode<ToolCall>()
+            assertEquals(code, call.exitCode)
+            assertEquals(4132L, call.outputBytes)
+            assertEquals(null, call.output)
+        }
     }
 
     @Test

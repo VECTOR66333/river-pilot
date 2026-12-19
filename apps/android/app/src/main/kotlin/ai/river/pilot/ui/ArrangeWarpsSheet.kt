@@ -28,6 +28,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -53,6 +55,7 @@ internal fun ArrangeWarpsSheet(
     hostId: String,
     placement: Placement,
     sections: List<WarpSection>,
+    renameWarpId: String? = null,
     onClose: () -> Unit,
 ) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
@@ -63,11 +66,21 @@ internal fun ArrangeWarpsSheet(
         placement,
         sections,
         online,
-        act = { model.store.act(hostId, it) },
+        act = { action ->
+            // A linked sidebar can borrow a warp's title. Recheck ownership between batch saves.
+            if (
+                action is Action.UpdateWarp &&
+                    model.store.host(hostId)?.warps?.any { it.id == action.warp } != true
+            )
+                false
+            else model.store.act(hostId, action)
+        },
         refresh = { model.store.resync(hostId) },
         onClose = onClose,
         snapshotGeneration = host?.syncGeneration ?: 0,
         canReorder = host?.canMoveWarps == true,
+        renameWarpId = renameWarpId,
+        ownedWarpIds = remember(host?.warps) { host?.warps.orEmpty().mapTo(hashSetOf()) { it.id } },
     )
 }
 
@@ -82,6 +95,9 @@ internal fun ArrangeWarpsForm(
     onClose: () -> Unit,
     snapshotGeneration: Int = 0,
     canReorder: Boolean = true,
+    renameWarpId: String? = null,
+    ownedWarpIds: Set<String> = sections.mapNotNullTo(hashSetOf()) { it.warpId },
+    initialNames: Map<String, String> = emptyMap(),
 ) {
     val sourceWarps = remember(sections) { sections.filter { it.warpId != null } }
     val sourceOrder = remember(sourceWarps) { sourceWarps.map { requireNotNull(it.warpId) } }
@@ -100,7 +116,7 @@ internal fun ArrangeWarpsForm(
         }
     val warps = remember(displayedSections) { displayedSections.filter { it.warpId != null } }
     val scope = rememberCoroutineScope()
-    var names by rememberSaveable { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var names by rememberSaveable { mutableStateOf(initialNames) }
     // An acknowledgement can precede a snapshot. Overlay it only on the old title.
     var confirmed by
         rememberSaveable(snapshotGeneration) {
@@ -117,6 +133,7 @@ internal fun ArrangeWarpsForm(
     val changed =
         warps.mapNotNull { warp ->
             val id = requireNotNull(warp.warpId)
+            if (id !in ownedWarpIds) return@mapNotNull null
             names[id]?.trim()?.takeIf { it != title(id) }?.let { id to it }
         }
     val blank = changed.any { it.second.isBlank() }
@@ -154,7 +171,7 @@ internal fun ArrangeWarpsForm(
         }
     }
     fun saveSingle(id: String) {
-        if (busy || !online) return
+        if (busy || !online || id !in ownedWarpIds) return
         val typed = names[id]?.trim() ?: return
         if (typed.isBlank() || typed == title(id)) return
         submit {
@@ -224,7 +241,12 @@ internal fun ArrangeWarpsForm(
                     )
                 }
             }
-            val list = rememberLazyListState()
+            val list =
+                rememberLazyListState(
+                    initialFirstVisibleItemIndex =
+                        warps.indexOfFirst { it.warpId == renameWarpId }.coerceAtLeast(0)
+                )
+            var focusTarget by rememberSaveable(renameWarpId) { mutableStateOf(renameWarpId) }
             val handleCoords = remember { HashMap<String, LayoutCoordinates>() }
             var listCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
             var draggingId by remember { mutableStateOf<String?>(null) }
@@ -344,9 +366,18 @@ internal fun ArrangeWarpsForm(
                     val id = requireNotNull(warp.warpId)
                     val isDragging = draggingId == id
                     DisposableEffect(id) { onDispose { handleCoords.remove(id) } }
+                    val requester = remember { FocusRequester() }
+                    val owned = id in ownedWarpIds
+                    if (owned && focusTarget == id) {
+                        LaunchedEffect(id) {
+                            requester.requestFocus()
+                            focusTarget = null
+                        }
+                    }
                     WarpEditor(
                         warp,
-                        names[id] ?: title(id),
+                        requester,
+                        if (owned) names[id] ?: title(id) else warp.title,
                         update = { value ->
                             names = names + (id to value)
                             failed = false
@@ -365,6 +396,7 @@ internal fun ArrangeWarpsForm(
                         },
                         isDragging = isDragging,
                         onHandlePositioned = { coords -> handleCoords[id] = coords },
+                        owned = owned,
                         editable = !busy,
                         movable = movable,
                         canReorder = canReorder,
@@ -400,6 +432,7 @@ internal fun ArrangeWarpsForm(
 @Composable
 private fun WarpEditor(
     warp: WarpSection,
+    requester: FocusRequester,
     name: String,
     update: (String) -> Unit,
     index: Int,
@@ -407,6 +440,7 @@ private fun WarpEditor(
     dragOffset: () -> Float,
     isDragging: Boolean,
     onHandlePositioned: (LayoutCoordinates) -> Unit,
+    owned: Boolean,
     editable: Boolean,
     movable: Boolean,
     canReorder: Boolean,
@@ -438,12 +472,14 @@ private fun WarpEditor(
             onValueChange = update,
             modifier =
                 Modifier.weight(1f)
+                    .focusRequester(requester)
                     .onFocusChanged { state ->
                         if (focused && !state.isFocused) saveName()
                         focused = state.isFocused
                     }
                     .testTag("warp-name-${warp.warpId}")
                     .semantics { contentDescription = fieldLabel },
+            enabled = owned,
             readOnly = !editable,
             singleLine = focused,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),

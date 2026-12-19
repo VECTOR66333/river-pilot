@@ -246,7 +246,12 @@ internal constructor(
             check("id" !in reply || reply["id"] == JsonPrimitive(move.key.thread))
             if ("placementRefused" in reply) {
                 check(reply.size == 1 && reply["placementRefused"] == JsonPrimitive(true))
-                if (undo) retryUndo(move.token, refused = true) else remove(move.token)
+                if (undo) retryUndo(move.token, refused = true)
+                else {
+                    failures.value +=
+                        "Couldn’t move “${move.title}”. Check the thread and try again."
+                    remove(move.token)
+                }
                 store.resync(move.key.host)
                 return false
             }

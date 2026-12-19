@@ -18,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
 import kotlinx.serialization.json.JsonObject
@@ -88,6 +89,26 @@ class PlacementUndoJourneyTest : RiverPilotJourneyBase() {
         val list = compose.onNodeWithTag("thread-list").getBoundsInRoot()
         assertTrue(list.bottom <= bar.top)
         assertTrue(bar.bottom > bar.top && bar.bottom < dock.top)
+    }
+
+    @Test
+    fun movingFromARequestSourceExposesUndoInsteadOfReopeningReview() {
+        supported()
+        openInbox()
+        compose.onNodeWithTag("inbox-q1").performScrollTo().performClick()
+        compose.onNodeWithTag("needs-jump-${host.id}/${host.waitingThread}/q1").performClick()
+        waitFor("thread-menu")
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("chat-placement-Backlog").performScrollTo().performClick()
+        waitFor("placement-bar")
+        assertReservesSpace()
+        compose.onNodeWithTag("needs-focus").assertDoesNotExist()
+        settled { history.moves.value.singleOrNull()?.pending == false }
+        assertEquals(host.waitingThread, text(actions.single(), "id"))
+        compose.onNodeWithTag("placement-undo").performClick()
+        waitFor("placement-bar", false)
+        assertEquals("undo_placement", text(actions.last(), "action"))
+        assertEquals(actions.first()["token"], actions.last()["token"])
     }
 
     @Test

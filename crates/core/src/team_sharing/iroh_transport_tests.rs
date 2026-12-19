@@ -16,11 +16,21 @@ use super::{
     AudienceKind, IrohTeamTransport, PAIR_OFFER_TTL, RecipientKind, RemoteRoute, SharePermission,
     ShareTargetKind, TEAM_ALPN, TEAM_MAX_FRAME_BYTES, TEAM_WIRE_VERSION, TeamPeersConfig,
     TeamProtocol, TeamRequest, TeamResponse, TeamSharingDb, UpsertShareInput, arm_welcome_gate,
-    map_remote_error, oss_namespace, read_frame, reset_metrics, set_external_transport,
+    iroh_protocol::read_frame_with_header_timeout,
+    iroh_transport::{
+        arm_before_deliver_send_gate, arm_before_reconcile_finish_gate, flush_reply_outbox_with,
+        parse_pair_uri, request_outbox_reconcile,
+    },
+    map_remote_error, oss_namespace, read_frame, reset_metrics, rpcs, set_external_transport,
     shared_metrics, shared_offers, try_read_ext_brief, try_read_ext_thread, try_send_ext_warp,
     write_frame,
 };
-use crate::{records::ThreadView, session_tests::core_at};
+use crate::{
+    action::Actor,
+    records::ThreadView,
+    session::{Request, handle_in},
+    session_tests::core_at,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -332,18 +342,28 @@ async fn two_daemon_oss_discovery_briefs_ambiguity_message_and_request_gate() ->
                 .to_ascii_lowercase()
                 .contains("ambiguous")
         );
-        TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.replace_remote_routes_for_owner(
-            &oss_namespace(&peer_c.to_string()),
-            &peer_c.to_string(),
-            &[],
-            &[],
-            false,
-            now,
-        )?;
+        // Unpairing Carol purges her cached OSS routes so Alice's colliding route resolves immediately!
+        let mut cfg_b = TeamPeersConfig::load_for_host(dir_b.path(), &core_b.state.host)?;
+        assert!(cfg_b.remove(&peer_c.to_string()));
+        cfg_b.save(dir_b.path(), &core_b.state.host)?;
+        let resolved = super::resolve_external_route(dir_b.path(), "thread", &t1)?
+            .expect("unpairing competing peer must clear route collision");
+        assert_eq!(resolved.owner_id, ep_a.id().to_string());
+        assert!(
+            try_read_ext_thread(&core_b, &caller_b, &t1, &read_req)
+                .await?
+                .is_some()
+        );
     }
 
-    // 5. `try_send_ext_warp(Message)` works end-to-end; `try_send_ext_warp(Request)` fails closed
-    //    while `HelloAck.supports_reply_delivery == false` (until PR 3b-1c adds reply outbox).
+    // 5. `try_send_ext_warp(Message)` AND `try_send_ext_warp(Request)` work end-to-end:
+    //    settling the Request turn on Alice writes `team_reply_outbox` and delivers back to Bob!
+    {
+        let st = core_a.state.store.lock();
+        let mut th = st.thread(&t1)?;
+        th.queue_paused = true;
+        st.save_thread(&th)?;
+    }
     let msg_out = try_send_ext_warp(
         &core_b,
         &caller_b,
@@ -355,18 +375,72 @@ async fn two_daemon_oss_discovery_briefs_ambiguity_message_and_request_gate() ->
     .expect("public try_send_ext_warp(Message) resolved");
     assert_eq!(msg_out["external"], true);
     assert!(msg_out["context"].as_str().unwrap().contains("queuedId"));
-    let req_err = try_send_ext_warp(
+
+    let req_out = try_send_ext_warp(
         &core_b,
         &caller_b,
         &t1,
         crate::warps::SendKind::Request,
-        "Please reply",
+        "Please answer from Alice",
     )
-    .await
-    .expect_err("Request must fail closed while server omits supports_reply_delivery");
+    .await?
+    .expect("public try_send_ext_warp(Request) resolved now that supports_reply_delivery=true");
+    assert_eq!(req_out["external"], true);
+    let queued = core_a.state.store.lock().queued(Some(&t1))?;
+    let req_q = queued
+        .iter()
+        .find(|q| q.prompt.contains("Please answer from Alice"))
+        .expect("Request queued on Alice");
+    {
+        let mut st = core_a.state.store.lock();
+        st.claim_queued(&t1, Some(&req_q.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": req_q.id, "role": "user", "content": [{"type": "input_text", "text": req_q.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t1, "item": {"id": "alice-rep-1", "threadId": t1, "kind": "assistant", "state": "complete", "text": "Answer from Alice via outbox", "at": at}}))?;
+        st.complete_requests(&t1, crate::model::Status::Idle, None)?;
+    }
+    let dialer_a = ep_a.dialer();
+    let transport_a = IrohTeamTransport::new(
+        dir_a.path().to_path_buf(),
+        core_a.state.host.clone(),
+        Arc::new(move || Some(dialer_a.clone())),
+    );
+    assert_eq!(flush_reply_outbox_with(&core_a, &transport_a).await?, 1);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while core_b.state.store.lock().has_pending_peers(&caller_b)? {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let hist = format!("{:?}", core_b.state.store.lock().history(&caller_b)?);
+    assert!(hist.contains("Answer from Alice via outbox"));
+
+    // 6. `team.peers.remove` bumps affected `team_shares.version` monotonically (preventing stale
+    //    `upsert_if` resurrection), removes peer ACL/routes, and cancels queued peer work!
+    let ver_before = TeamSharingDb::open_if_exists_read_only(dir_a.path())?
+        .unwrap()
+        .get_share(&share.id)?
+        .unwrap()
+        .version;
+    let rem = handle_in(
+        &core_a,
+        Actor::User,
+        Request::Backend {
+            method: "team.peers.remove".into(),
+            params: json!({ "peerId": ep_b.id().to_string() }),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(rem["removed"], true);
+    let ver_after = TeamSharingDb::open_if_exists_read_only(dir_a.path())?
+        .unwrap()
+        .get_share(&share.id)?
+        .unwrap()
+        .version;
     assert!(
-        format!("{req_err:#}").contains("does not support team request replies"),
-        "unexpected error: {req_err:#}"
+        ver_after > ver_before,
+        "team.peers.remove must advance share version to prevent stale upsert_if resurrection"
     );
 
     // 6. Safe remote error mapping never forwards peer-supplied strings.
@@ -1046,6 +1120,7 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
         cfg_b.save(dir_b.path(), &core_b.state.host)?;
     }
     let sup = tokio::spawn(crate::phones::supervise(core_b.clone()));
+    crate::phones::track_test_task(sup.abort_handle());
     let deadline = tokio::time::Instant::now() + WAIT;
     while crate::phone_endpoint::dialer_for_team().is_none()
         || crate::phone_endpoint::host_endpoint_status().id.is_none()
@@ -1218,5 +1293,969 @@ async fn supervised_production_wiring_peer_eviction_and_endpoint_shutdown_draini
     let _ = sup.await;
     ep_a.shut(Close::restarting()).await;
     crate::phone_endpoint::reset_for_test();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supervised_first_pairing_populates_uri_hints_and_keeps_endpoint_alive_through_confirm()
+-> Result<()> {
+    let _lock = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    let core_a = core_at(dir_a.path())?;
+    let core_b = core_at(dir_b.path())?;
+    core_a.state.config.lock().connections = Some(loopback_connections());
+    let sup_a = tokio::spawn(crate::phones::supervise(core_a.clone()));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Fresh 0-shares/0-peers host starts endpoint BEFORE returning `team.pair.start` URI with hints!
+    let started = handle_in(
+        &core_a,
+        Actor::User,
+        Request::Backend {
+            method: "team.pair.start".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    let uri = started["uri"].as_str().expect("pairing uri").to_owned();
+    let parsed = parse_pair_uri(&uri)?;
+    assert!(
+        !parsed.addrs.is_empty(),
+        "team.pair.start on stopped host must start endpoint and include direct address hints: {uri}"
+    );
+
+    let ep_b = Endpoint::bind(loopback_options(SecretKey::generate())).await?;
+    let dialer_b = ep_b.dialer();
+    let transport_b = IrohTeamTransport::new(
+        dir_b.path().to_path_buf(),
+        core_b.state.host.clone(),
+        Arc::new(move || Some(dialer_b.clone())),
+    );
+    let tb = transport_b.clone();
+    let join_task = tokio::spawn(async move {
+        tb.dial_pair(
+            parsed.endpoint_id,
+            parsed.relays,
+            parsed.addrs,
+            parsed.code,
+            "Bob".into(),
+            vec![],
+            vec![],
+        )
+        .await
+    });
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let attempt_id = loop {
+        let p = handle_in(
+            &core_a,
+            Actor::User,
+            Request::Backend {
+                method: "team.pair.pending".into(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await?;
+        if let Some(id) = p["pending"]["attemptId"].as_str() {
+            break id.to_owned();
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    handle_in(
+        &core_a,
+        Actor::User,
+        Request::Backend {
+            method: "team.pair.confirm".into(),
+            params: json!({ "attemptId": attempt_id, "allow": true, "name": "Alice" }),
+        },
+        None,
+    )
+    .await?;
+
+    let paired = timeout(WAIT, join_task).await???;
+    assert_eq!(paired.name, "Alice");
+    assert_eq!(crate::phone_endpoint::host_endpoint_status().state, "ready");
+    assert!(
+        TeamPeersConfig::load_for_host(dir_a.path(), &core_a.state.host)?
+            .find(&ep_b.id().to_string())
+            .is_some()
+    );
+
+    sup_a.abort();
+    let _ = sup_a.await;
+    ep_b.shut(Close::restarting()).await;
+    crate::phone_endpoint::reset_for_test();
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_rpcs_enforce_actor_user_shared_daemon_and_capability_gate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+
+    // `TEAM_SHARING` remains unadvertised while `TEAM_SHARING_PEERS` is advertised (and
+    // withheld from shared daemons/clients) so local clients can drive pairing RPCs.
+    assert!(!crate::peers::DIAL_CAPABILITIES.contains(&crate::link::TEAM_SHARING));
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::TEAM_SHARING_PEERS));
+    assert!(crate::link::wire::PEER_ONLY_CAPABILITIES.contains(&crate::link::TEAM_SHARING_PEERS));
+    for m in rpcs::PEER_METHODS {
+        let req = Request::Backend {
+            method: (*m).to_owned(),
+            params: json!({}),
+        };
+        assert_eq!(req.requires(), Some(crate::link::TEAM_SHARING_PEERS));
+        let err = handle_in(&core, Actor::Agent("t1".into()), req, None)
+            .await
+            .expect_err("Actor::Agent must be denied");
+        assert!(format!("{err:#}").contains("Only this computer's user"));
+    }
+
+    let list = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.peers.list".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(list["irohActive"], false);
+    assert!(list["metrics"].is_object());
+    let metrics_resp = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.metrics".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert!(
+        metrics_resp["metrics"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|v| v.is_u64())
+    );
+
+    core.state.config.lock().shared_daemon.enabled = true;
+    for m in rpcs::PEER_METHODS {
+        let err = handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: (*m).to_owned(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await
+        .expect_err("shared daemon must block");
+        assert!(format!("{err:#}").to_ascii_lowercase().contains("shared"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_reply_revalidates_revocation_and_scopes_duplicate_external_ids_across_peers()
+-> Result<()> {
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    let core_a = core_at(dir_a.path())?;
+    let core_b = core_at(dir_b.path())?;
+    let ep_a = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
+    )
+    .await?;
+    let ep_b = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_b)),
+    )
+    .await?;
+    let peer_c = SecretKey::generate().public();
+    {
+        let mut pa = TeamPeersConfig::default();
+        pa.upsert(ep_b.id(), "Bob", vec![], vec![ep_addr_str(&ep_b)], 1)?;
+        pa.upsert(peer_c, "Carol", vec![], vec!["127.0.0.1:1".into()], 2)?;
+        pa.save(dir_a.path(), &core_a.state.host)?;
+        let mut pb = TeamPeersConfig::default();
+        pb.upsert(ep_a.id(), "Alice", vec![], vec![ep_addr_str(&ep_a)], 1)?;
+        pb.save(dir_b.path(), &core_b.state.host)?;
+    }
+
+    let t1 = create_thread(&core_a, "Revoked reply thread")?;
+    let t2 = create_thread(&core_a, "Second shared thread")?;
+    let caller_b = create_thread(&core_b, "Bob receiver")?;
+    {
+        let st = core_a.state.store.lock();
+        for tid in [&t1, &t2] {
+            let mut th = st.thread(tid)?;
+            th.queue_paused = true;
+            st.save_thread(&th)?;
+        }
+    }
+    let (share1, share2) = {
+        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t1.clone(),
+            host_ids: vec![core_a.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Peer,
+                    id: ep_b.id().to_string(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Peer,
+                    id: peer_c.to_string(),
+                },
+            ],
+        })?;
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t2.clone(),
+            host_ids: vec![core_a.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: peer_c.to_string(),
+            }],
+        })?;
+        (s1, s2)
+    };
+
+    let c_b = super::ExternalCallerIdentity::peer(ep_b.id().to_string());
+    let c_c = super::ExternalCallerIdentity::peer(peer_c.to_string());
+    assert!(
+        super::enqueue_external_turn(
+            &core_a,
+            super::ExternalTurnInput {
+                caller: &c_b,
+                share_id: &share1.id,
+                thread_id: &t1,
+                external_request_id: "dup-id-1",
+                kind: super::ExternalContextKind::Request,
+                text: "from Bob",
+                min_share_set_version: None,
+            },
+        )?
+        .is_ok()
+    );
+    assert!(
+        super::enqueue_external_turn(
+            &core_a,
+            super::ExternalTurnInput {
+                caller: &c_c,
+                share_id: &share2.id,
+                thread_id: &t2,
+                external_request_id: "dup-id-1",
+                kind: super::ExternalContextKind::Request,
+                text: "from Carol",
+                min_share_set_version: None,
+            },
+        )?
+        .is_ok()
+    );
+    for (tid, reply_txt) in [(&t1, "Secret reply for Bob"), (&t2, "Reply for Carol")] {
+        let mut st = core_a.state.store.lock();
+        let q = st.queued(Some(tid))?.into_iter().next().unwrap();
+        st.claim_queued(tid, Some(&q.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": tid, "item": {"type": "message", "id": q.id, "role": "user", "content": [{"type": "input_text", "text": q.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": tid, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": tid, "item": {"id": format!("rep-{tid}"), "threadId": tid, "kind": "assistant", "state": "complete", "text": reply_txt, "at": at}}))?;
+        st.complete_requests(tid, crate::model::Status::Idle, None)?;
+    }
+    let outbox_rows = TeamSharingDb::open_if_exists_read_only(dir_a.path())?
+        .unwrap()
+        .due_replies(i64::MAX)?;
+    assert_eq!(outbox_rows.len(), 2);
+    assert_ne!(outbox_rows[0].request_id, outbox_rows[1].request_id);
+
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "dup-id-1".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b.clone(),
+            share_id: share1.id.clone(),
+            deadline_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    rpcs::revoke_live(&core_a, &share1.id).await?;
+    let dialer_a = ep_a.dialer();
+    let transport_a = IrohTeamTransport::new(
+        dir_a.path().to_path_buf(),
+        core_a.state.host.clone(),
+        Arc::new(move || Some(dialer_a.clone())),
+    );
+    assert_eq!(flush_reply_outbox_with(&core_a, &transport_a).await?, 0);
+    assert!(!core_b.state.store.lock().has_pending_peers(&caller_b)?);
+    let remaining = TeamSharingDb::open_if_exists_read_only(dir_a.path())?
+        .unwrap()
+        .due_replies(i64::MAX)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].peer_id, peer_c.to_string());
+
+    ep_b.shut(Close::restarting()).await;
+    ep_a.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_header_timeout_waits_past_step_deadline_while_body_stays_bounded() -> Result<()> {
+    let (mut w, mut r) = tokio::io::duplex(256);
+    let body = serde_json::to_vec(&TeamResponse::ResultDelivered)?;
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::io::AsyncWriteExt::write_all(&mut w, &(body.len() as u32).to_be_bytes()).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut w, &body).await?;
+        Ok::<(), anyhow::Error>(())
+    });
+    let resp: TeamResponse = read_frame_with_header_timeout(&mut r, PAIR_OFFER_TTL).await?;
+    writer.await??;
+    assert!(matches!(resp, TeamResponse::ResultDelivered));
+
+    let (mut w2, mut r2) = tokio::io::duplex(256);
+    tokio::io::AsyncWriteExt::write_all(&mut w2, &16u32.to_be_bytes()).await?;
+    let err = read_frame_with_header_timeout::<_, TeamResponse>(&mut r2, PAIR_OFFER_TTL)
+        .await
+        .expect_err("stalled frame body must still time out at STEP_DEADLINE");
+    assert!(format!("{err:#}").contains("body timeout"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outage_retired_mid_dial_revocation_64k_ctrl_and_uv9_rollback_fence() -> Result<()> {
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    let core_a = core_at(dir_a.path())?;
+    let core_b = core_at(dir_b.path())?;
+    let ep_a = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
+    )
+    .await?;
+    let ep_b = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_b)),
+    )
+    .await?;
+    {
+        let mut pa = TeamPeersConfig::default();
+        pa.upsert(ep_b.id(), "Bob", vec![], vec![ep_addr_str(&ep_b)], 1)?;
+        pa.save(dir_a.path(), &core_a.state.host)?;
+        let mut pb = TeamPeersConfig::default();
+        pb.upsert(ep_a.id(), "Alice", vec![], vec![ep_addr_str(&ep_a)], 1)?;
+        pb.save(dir_b.path(), &core_b.state.host)?;
+    }
+
+    let t1 = create_thread(&core_a, "Outage & race thread")?;
+    let t2 = create_thread(&core_a, "Mid-dial revoke thread")?;
+    let caller_b = create_thread(&core_b, "Bob caller")?;
+    {
+        let st = core_a.state.store.lock();
+        for tid in [&t1, &t2] {
+            let mut th = st.thread(tid)?;
+            th.queue_paused = true;
+            st.save_thread(&th)?;
+        }
+    }
+    let (share1, share2) = {
+        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        let mk_s = |db: &mut TeamSharingDb, tid: String| {
+            db.upsert_share(UpsertShareInput {
+                id: None,
+                target_kind: ShareTargetKind::Thread,
+                target_id: tid,
+                host_ids: vec![core_a.state.host.clone()],
+                audience_kind: AudienceKind::Peers,
+                permission: SharePermission::Write,
+                writes_paused: false,
+                acl: vec![super::AclRecipient {
+                    kind: RecipientKind::Peer,
+                    id: ep_b.id().to_string(),
+                }],
+            })
+        };
+        (mk_s(&mut db, t1.clone())?, mk_s(&mut db, t2.clone())?)
+    };
+    let dialer_a = ep_a.dialer();
+    let transport_a = IrohTeamTransport::new(
+        dir_a.path().to_path_buf(),
+        core_a.state.host.clone(),
+        Arc::new(move || Some(dialer_a.clone())),
+    );
+    let c_b = super::ExternalCallerIdentity::peer(ep_b.id().to_string());
+
+    // 1. Outage does not consume reply; resumed completion reconciles & delivers real answer.
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "outage-req-1".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b.clone(),
+            share_id: share1.id.clone(),
+            deadline_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    let ext_caller = crate::delegation::Caller::external_team(&c_b, &share1.id, "outage-req-1");
+    {
+        let mut st = core_a.state.store.lock();
+        let (msg1, _) = st.enqueue_request(
+            &t1,
+            "first try".into(),
+            vec![],
+            vec![],
+            ext_caller.clone(),
+            None,
+        )?;
+        st.claim_queued(&t1, Some(&msg1.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": msg1.id, "role": "user", "content": [{"type": "input_text", "text": msg1.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        st.complete_outage(&t1, crate::delegation::Callers::All)?;
+    }
+    assert!(
+        core_a
+            .state
+            .store
+            .lock()
+            .undelivered_external_replies()?
+            .is_empty()
+    );
+    assert_eq!(flush_reply_outbox_with(&core_a, &transport_a).await?, 0);
+    {
+        let mut st = core_a.state.store.lock();
+        let (msg2, _) = st.enqueue_request(
+            &t1,
+            "resumed try".into(),
+            vec![],
+            vec![],
+            ext_caller.clone(),
+            None,
+        )?;
+        st.claim_queued(&t1, Some(&msg2.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": msg2.id, "role": "user", "content": [{"type": "input_text", "text": msg2.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        let (dup, _) =
+            st.enqueue_request(&t1, "dup resume".into(), vec![], vec![], ext_caller, None)?;
+        st.conn.execute(
+            "UPDATE requests SET body=json_set(body,'$.resume',json('true')) WHERE id=?1",
+            [&dup.id],
+        )?;
+        st.claim_queued(&t1, Some(&dup.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": dup.id, "role": "user", "content": [{"type": "input_text", "text": dup.prompt}]}}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t1, "item": {"id": "final-rep", "threadId": t1, "kind": "assistant", "state": "complete", "text": "Resumed final answer", "at": at}}))?;
+        st.complete_requests(&t1, crate::model::Status::Idle, None)?;
+    }
+    {
+        let mut db_a = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        for r in db_a.due_replies(i64::MAX)? {
+            db_a.ack_reply(&r.request_id)?;
+        }
+    }
+    request_outbox_reconcile(dir_a.path());
+    assert_eq!(
+        core_a
+            .state
+            .store
+            .lock()
+            .undelivered_external_replies()?
+            .len(),
+        1
+    );
+    assert_eq!(flush_reply_outbox_with(&core_a, &transport_a).await?, 1);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while core_b.state.store.lock().has_pending_peers(&caller_b)? {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let hist = format!("{:?}", core_b.state.store.lock().history(&caller_b)?);
+    assert!(hist.contains("Resumed final answer"));
+
+    // 2. Mid-dial revocation right before `write_frame` aborts without sending reply bytes.
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "mid-dial-req".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b.clone(),
+            share_id: share2.id.clone(),
+            deadline_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    let ext2 = crate::delegation::Caller::external_team(&c_b, &share2.id, "mid-dial-req");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t2, "secret q".into(), vec![], vec![], ext2, None)?;
+        st.claim_queued(&t2, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t2, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": m.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t2, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t2, "item": {"id": "secret-rep", "threadId": t2, "kind": "assistant", "state": "complete", "text": "TOP_SECRET_MID_DIAL", "at": at}}))?;
+        st.complete_requests(&t2, crate::model::Status::Idle, None)?;
+    }
+    let (reached, resume) = arm_before_deliver_send_gate(&core_a.state.host);
+    let (core_f, tr_f) = (core_a.clone(), transport_a.clone());
+    let flush_task = tokio::spawn(async move { flush_reply_outbox_with(&core_f, &tr_f).await });
+    timeout(WAIT, reached.notified()).await?;
+    rpcs::revoke_live(&core_a, &share2.id).await?;
+    resume.notify_one();
+    assert_eq!(timeout(WAIT, flush_task).await???, 0);
+    let hist2 = format!("{:?}", core_b.state.store.lock().history(&caller_b)?);
+    assert!(!hist2.contains("TOP_SECRET_MID_DIAL"));
+
+    // 3. Queued + active `Settlement::Retired` deliver retirement notices & reconciliation fallback,
+    //    AND 12K control-char (`\x01`) reply truncates safely under 64 KiB (`truncated=true`).
+    let t_ret = create_thread(&core_a, "Retiring shared thread")?;
+    let share_ret = {
+        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ret.clone(),
+            host_ids: vec![core_a.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: ep_b.id().to_string(),
+            }],
+        })?
+    };
+    let caller_b_ret = create_thread(&core_b, "B caller retire")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "retire-req-1".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b_ret.clone(),
+            share_id: share_ret.id.clone(),
+            deadline_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    let ext_ret = crate::delegation::Caller::external_team(&c_b, &share_ret.id, "retire-req-1");
+    {
+        let mut st = core_a.state.store.lock();
+        let _ = st.enqueue_request(&t_ret, "queued".into(), vec![], vec![], ext_ret, None)?;
+        st.settle_retired_requests(&t_ret)?;
+    }
+    assert_eq!(flush_reply_outbox_with(&core_a, &transport_a).await?, 1);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while core_b.state.store.lock().has_pending_peers(&caller_b_ret)? {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        format!("{:?}", core_b.state.store.lock().history(&caller_b_ret)?)
+            .contains("retired before starting request")
+    );
+
+    let ext_act = crate::delegation::Caller::external_team(&c_b, &share_ret.id, "act-ret-1");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t_ret, "active".into(), vec![], vec![], ext_act, None)?;
+        st.claim_queued(&t_ret, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t_ret, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": m.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t_ret, "status": "running", "turn": true}))?;
+        st.settle_retired_requests(&t_ret)?;
+        let undeliv = st.undelivered_external_replies()?;
+        assert_eq!(undeliv.len(), 1);
+        assert!(
+            undeliv[0].failed
+                && undeliv[0]
+                    .text
+                    .contains("retired before completing request")
+        );
+        st.mark_external_reply_delivered(&undeliv[0].local_request_id)?;
+    }
+
+    let caller_b_ctrl = create_thread(&core_b, "B caller ctrl")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "ctrl-req-1".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b_ctrl.clone(),
+            share_id: share_ret.id.clone(),
+            deadline_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    let ext_ctrl = crate::delegation::Caller::external_team(&c_b, &share_ret.id, "ctrl-req-1");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t_ret, "ctrl".into(), vec![], vec![], ext_ctrl, None)?;
+        st.claim_queued(&t_ret, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t_ret, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": m.prompt}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t_ret, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t_ret, "item": {"id": "ctrl-rep", "threadId": t_ret, "kind": "assistant", "state": "complete", "text": "\x01".repeat(12 * 1024), "at": at}}))?;
+        st.complete_requests(&t_ret, crate::model::Status::Idle, None)?;
+    }
+    assert_eq!(flush_reply_outbox_with(&core_a, &transport_a).await?, 1);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while core_b
+        .state
+        .store
+        .lock()
+        .has_pending_peers(&caller_b_ctrl)?
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let hist_ctrl = format!("{:?}", core_b.state.store.lock().history(&caller_b_ctrl)?);
+    assert!(hist_ctrl.contains("truncated") && hist_ctrl.contains("true"));
+
+    // 4. Rollback fence proof (`user_version = 9` blocks PR 3b-1a/3b-1b `2..=8` while queued or undelivered).
+    let uv = |c: &crate::app::Core| -> Result<i64> {
+        Ok(c.state
+            .store
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    };
+    let t_uv = create_thread(&core_b, "UV9 rollback proof")?;
+    assert_eq!(uv(&core_b)?, 2);
+    let c_id = super::ExternalCallerIdentity::peer(ep_a.id().to_string());
+    let ext_uv = crate::delegation::Caller::external_team(&c_id, "s-uv9", "uv9-req-1");
+    let local_rid = {
+        let mut st = core_b.state.store.lock();
+        st.enqueue_request(&t_uv, "work".into(), vec![], vec![], ext_uv, None)?
+            .0
+            .id
+    };
+    assert_eq!(uv(&core_b)?, 9);
+    {
+        let mut st = core_b.state.store.lock();
+        st.claim_queued(&t_uv, Some(&local_rid))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t_uv, "item": {"type": "message", "id": local_rid, "role": "user", "content": [{"type": "input_text", "text": "work"}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t_uv, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t_uv, "item": {"id": "uv9-rep", "threadId": t_uv, "kind": "assistant", "state": "complete", "text": "done", "at": at}}))?;
+        st.complete_requests(&t_uv, crate::model::Status::Idle, None)?;
+    }
+    assert_eq!(uv(&core_b)?, 9);
+    core_b
+        .state
+        .store
+        .lock()
+        .mark_external_reply_delivered(&local_rid)?;
+    assert_eq!(uv(&core_b)?, 2);
+
+    ep_b.shut(Close::restarting()).await;
+    ep_a.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbox_worker_retries_after_reconcile_and_db_errors_without_parking() -> Result<()> {
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+    let core_a = core_at(dir_a.path())?;
+    let core_b = core_at(dir_b.path())?;
+    let ep_a = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_a)),
+    )
+    .await?;
+    let ep_b = Endpoint::bind(
+        loopback_options(SecretKey::generate()).protocol(TeamProtocol::for_core(&core_b)),
+    )
+    .await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    {
+        let mut cfg_a = TeamPeersConfig::default();
+        cfg_a.upsert(ep_b.id(), "Bob", vec![], vec![ep_addr_str(&ep_b)], now)?;
+        cfg_a.save(dir_a.path(), &core_a.state.host)?;
+        let mut cfg_b = TeamPeersConfig::default();
+        cfg_b.upsert(ep_a.id(), "Alice", vec![], vec![ep_addr_str(&ep_a)], now)?;
+        cfg_b.save(dir_b.path(), &core_b.state.host)?;
+    }
+    let t1 = create_thread(&core_a, "Worker retry thread")?;
+    let caller_b = create_thread(&core_b, "Worker retry caller")?;
+    let share = {
+        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t1.clone(),
+            host_ids: vec![core_a.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: ep_b.id().to_string(),
+            }],
+        })?
+    };
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "worker-retry-1".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b.clone(),
+            share_id: share.id.clone(),
+            deadline_ms: now + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    let c_b = super::ExternalCallerIdentity::peer(ep_b.id().to_string());
+    let ext = crate::delegation::Caller::external_team(&c_b, &share.id, "worker-retry-1");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t1, "ask".into(), vec![], vec![], ext, None)?;
+        st.claim_queued(&t1, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": "ask"}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t1, "item": {"id": "wk-rep", "threadId": t1, "kind": "assistant", "state": "complete", "text": "Recovered by worker retry", "at": at}}))?;
+        st.complete_requests(&t1, crate::model::Status::Idle, None)?;
+    }
+    let db_path = dir_a.path().join(super::db::DB_FILE);
+    let backup = dir_a.path().join("team-sharing.sqlite.bak");
+    {
+        let mut db = TeamSharingDb::open(dir_a.path(), &core_a.state.host)?;
+        for r in db.due_replies(i64::MAX)? {
+            db.ack_reply(&r.request_id)?;
+        }
+    }
+    fs_err::rename(&db_path, &backup)?;
+    fs_err::create_dir(&db_path)?;
+    request_outbox_reconcile(dir_a.path());
+    assert!(!super::iroh_transport::should_park_outbox_worker(
+        false,
+        dir_a.path()
+    ));
+    assert!(!super::iroh_transport::should_park_outbox_worker(
+        true,
+        dir_a.path()
+    ));
+
+    let d_a = ep_a.dialer();
+    let tr_a = IrohTeamTransport::new(
+        dir_a.path().to_path_buf(),
+        core_a.state.host.clone(),
+        Arc::new(move || Some(d_a.clone())),
+    );
+    let tr_w = tr_a.clone();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(super::iroh_transport::run_reply_outbox_loop(
+        core_a.clone(),
+        move |_| tr_w.clone(),
+        Duration::from_millis(25),
+        stop_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    fs_err::remove_dir(&db_path)?;
+    fs_err::rename(&backup, &db_path)?;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if format!("{:?}", core_b.state.store.lock().history(&caller_b)?)
+            .contains("Recovered by worker retry")
+            && super::iroh_transport::should_park_outbox_worker(true, dir_a.path())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "worker parked after transient DB/reconcile error instead of retrying and acking outbox"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Let the worker finish its 25 ms sleep and genuinely PARK on `notify.notified().await`,
+    //    then break `team-sharing.sqlite` and settle a new request: `enqueue_settled_external_replies`
+    //    MUST wake the parked worker on open failure so it reconciles & delivers after DB recovery!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let caller_b_2 = create_thread(&core_b, "Worker parked wake caller")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "worker-retry-2".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b_2.clone(),
+            share_id: share.id.clone(),
+            deadline_ms: now + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    fs_err::rename(&db_path, &backup)?;
+    fs_err::create_dir(&db_path)?;
+    let ext2 = crate::delegation::Caller::external_team(&c_b, &share.id, "worker-retry-2");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t1, "ask2".into(), vec![], vec![], ext2, None)?;
+        st.claim_queued(&t1, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": "ask2"}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t1, "item": {"id": "wk-rep-2", "threadId": t1, "kind": "assistant", "state": "complete", "text": "Recovered after parked open error", "at": at}}))?;
+        st.complete_requests(&t1, crate::model::Status::Idle, None)?;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    fs_err::remove_dir(&db_path)?;
+    fs_err::rename(&backup, &db_path)?;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if format!("{:?}", core_b.state.store.lock().history(&caller_b_2)?)
+            .contains("Recovered after parked open error")
+            && super::iroh_transport::should_park_outbox_worker(true, dir_a.path())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "parked worker was not woken when enqueue_settled_external_replies failed to open DB"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let _ = stop_tx.send(true);
+    timeout(WAIT, worker).await??;
+
+    // 2b. Concurrent enqueue failure AFTER reconciliation's source snapshot MUST NOT be
+    //     overwritten when reconciliation finishes — `should_park_outbox_worker` stays false
+    //     and the next flush recovers & delivers the concurrently settled reply without restart!
+    let caller_b_conc = create_thread(&core_b, "Concurrent reconcile invalidation caller")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "worker-retry-conc".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b_conc.clone(),
+            share_id: share.id.clone(),
+            deadline_ms: now + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    request_outbox_reconcile(dir_a.path());
+    let (rec_hit, rec_go) = arm_before_reconcile_finish_gate(dir_a.path());
+    let (core_r, tr_r) = (core_a.clone(), tr_a.clone());
+    let rec_task = tokio::spawn(async move { flush_reply_outbox_with(&core_r, &tr_r).await });
+    tokio::task::spawn_blocking(move || rec_hit.recv_timeout(WAIT)).await??;
+    // Now reconciliation has already read its empty snapshot and released `store.lock()`;
+    // break `team-sharing.sqlite` and settle a new request so `enqueue_settled_external_replies`
+    // invalidates reconciliation concurrently, then restore DB and let the old reconcile finish!
+    fs_err::rename(&db_path, &backup)?;
+    fs_err::create_dir(&db_path)?;
+    let ext_conc = crate::delegation::Caller::external_team(&c_b, &share.id, "worker-retry-conc");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t1, "ask-conc".into(), vec![], vec![], ext_conc, None)?;
+        st.claim_queued(&t1, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": "ask-conc"}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t1, "item": {"id": "wk-rep-conc", "threadId": t1, "kind": "assistant", "state": "complete", "text": "Recovered concurrent invalidation", "at": at}}))?;
+        st.complete_requests(&t1, crate::model::Status::Idle, None)?;
+    }
+    fs_err::remove_dir(&db_path)?;
+    fs_err::rename(&backup, &db_path)?;
+    let _ = rec_go.send(());
+    assert_eq!(timeout(WAIT, rec_task).await???, 0);
+    assert!(
+        !super::iroh_transport::should_park_outbox_worker(true, dir_a.path()),
+        "older reconciliation must never overwrite a concurrent enqueue invalidation"
+    );
+    assert_eq!(flush_reply_outbox_with(&core_a, &tr_a).await?, 1);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if format!("{:?}", core_b.state.store.lock().history(&caller_b_conc)?)
+            .contains("Recovered concurrent invalidation")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(super::iroh_transport::should_park_outbox_worker(
+        true,
+        dir_a.path()
+    ));
+
+    // 3. When `mark_external_reply_delivered` fails after DeliverResult, `flush_reply_outbox_with`
+    //    must propagate Err AND retain the outbox row so a subsequent flush repairs `user_version`!
+    let caller_b_3 = create_thread(&core_b, "Marker failure caller")?;
+    TeamSharingDb::open(dir_b.path(), &core_b.state.host)?.upsert_request_route(
+        &super::RemoteRequestRoute {
+            request_id: "worker-retry-3".into(),
+            peer_id: ep_a.id().to_string(),
+            caller_thread_id: caller_b_3.clone(),
+            share_id: share.id.clone(),
+            deadline_ms: now + 600_000,
+            state: "pending".into(),
+        },
+    )?;
+    let ext3 = crate::delegation::Caller::external_team(&c_b, &share.id, "worker-retry-3");
+    {
+        let mut st = core_a.state.store.lock();
+        let (m, _) = st.enqueue_request(&t1, "ask3".into(), vec![], vec![], ext3, None)?;
+        st.claim_queued(&t1, Some(&m.id))?;
+        st.event(&json!({"kind": "modelItem", "threadId": t1, "item": {"type": "message", "id": m.id, "role": "user", "content": [{"type": "input_text", "text": "ask3"}]}}))?;
+        st.event(&json!({"kind": "status", "threadId": t1, "status": "running", "turn": true}))?;
+        let at = st.now()?;
+        st.event(&json!({"kind": "item", "threadId": t1, "item": {"id": "wk-rep-3", "threadId": t1, "kind": "assistant", "state": "complete", "text": "Marker retry reply", "at": at}}))?;
+        st.complete_requests(&t1, crate::model::Status::Idle, None)?;
+        st.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_mark_deliv BEFORE UPDATE ON requests \
+             WHEN json_extract(NEW.body,'$.externalReplyDelivered')=1 \
+             BEGIN SELECT RAISE(ABORT, 'inject mark failure'); END;",
+        )?;
+    }
+    assert!(
+        flush_reply_outbox_with(&core_a, &tr_a).await.is_err(),
+        "mark_external_reply_delivered failure must propagate from flush_reply_outbox_with"
+    );
+    assert_eq!(
+        TeamSharingDb::open_if_exists_read_only(dir_a.path())?
+            .unwrap()
+            .due_replies(i64::MAX)?
+            .len(),
+        1,
+        "outbox row must be retained when mark_external_reply_delivered fails"
+    );
+    assert_eq!(
+        core_a
+            .state
+            .store
+            .lock()
+            .undelivered_external_replies()?
+            .len(),
+        1
+    );
+    core_a
+        .state
+        .store
+        .lock()
+        .conn
+        .execute_batch("DROP TRIGGER fail_mark_deliv;")?;
+    assert_eq!(flush_reply_outbox_with(&core_a, &tr_a).await?, 1);
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir_a.path())?
+            .unwrap()
+            .due_replies(i64::MAX)?
+            .is_empty()
+    );
+    assert!(
+        core_a
+            .state
+            .store
+            .lock()
+            .undelivered_external_replies()?
+            .is_empty()
+    );
+
+    ep_b.shut(Close::restarting()).await;
+    ep_a.shut(Close::restarting()).await;
     Ok(())
 }

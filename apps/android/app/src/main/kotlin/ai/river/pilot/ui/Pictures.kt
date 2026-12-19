@@ -115,7 +115,7 @@ private data class CachedFilePreview(
     val weight: Int,
 )
 
-private sealed interface ShownFilePreview {
+internal sealed interface ShownFilePreview {
     data class PageBitmap(
         val bitmap: Bitmap,
         val size: Long?,
@@ -1105,25 +1105,43 @@ internal fun AttachmentFileCard(
         }
     }
     val preview = loaded ?: autoPreview ?: cached?.preview
+    var opened by remember { mutableStateOf(false) }
+    val canOpen = source != null && source.reads(attachment.path) && attachment.path.isNotEmpty()
+    AttachmentFileTile(attachment, preview, compact, modifier, onOpen = if (canOpen) ({ opened = true }) else null)
+    if (opened && source != null) {
+        AttachmentFilePreviewDialog(
+            attachment = attachment,
+            source = source,
+            initial = preview,
+            onImageLoaded = onImageLoaded,
+            onLoaded = { loaded = it },
+            onDismiss = { opened = false },
+        )
+    }
+}
 
+@Composable
+internal fun AttachmentFileTile(
+    attachment: Attachment,
+    preview: ShownFilePreview?,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+    onOpen: (() -> Unit)? = null,
+) {
     val category = attachment.visualCategory
     val kind = attachment.fileKind
     val cardWidth = if (compact) 116.dp else 128.dp
     val cardHeight = if (compact) 56.dp else 120.dp
     val footerHeight = if (compact) 20.dp else 26.dp
     val shape = RoundedCornerShape(8.dp)
-    var opened by remember { mutableStateOf(false) }
-    val canOpen = source != null && source.reads(attachment.path) && attachment.path.isNotEmpty()
 
     Surface(
         modifier =
             modifier
                 .size(width = cardWidth, height = cardHeight)
                 .then(
-                    if (canOpen) {
-                        Modifier.clickable(onClickLabel = "Open ${attachment.name}", role = Role.Button) {
-                            opened = true
-                        }
+                    if (onOpen != null) {
+                        Modifier.clickable(onClickLabel = "Open ${attachment.name}", role = Role.Button, onClick = onOpen)
                     } else {
                         Modifier
                     },
@@ -1178,17 +1196,6 @@ internal fun AttachmentFileCard(
                 }
             }
         }
-    }
-
-    if (opened && source != null) {
-        AttachmentFilePreviewDialog(
-            attachment = attachment,
-            source = source,
-            initial = preview,
-            onImageLoaded = onImageLoaded,
-            onLoaded = { loaded = it },
-            onDismiss = { opened = false },
-        )
     }
 }
 
@@ -1281,6 +1288,17 @@ private fun AttachmentFilePreviewDialog(
         }
     }
 
+    AttachmentPreviewDialog(attachment, active, loading, failed, onDismiss)
+}
+
+@Composable
+internal fun AttachmentPreviewDialog(
+    attachment: Attachment,
+    active: ShownFilePreview?,
+    loading: Boolean,
+    failed: String?,
+    onDismiss: () -> Unit,
+) {
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),

@@ -16,45 +16,17 @@ import { scenes, type Scene, type SceneName } from './scenes';
 const params = new URLSearchParams(location.search);
 const name = params.get('scene');
 
-function index(root: HTMLElement) {
-  document.title = 'River Pilot UI lab';
-  const list = document.createElement('ul');
-  for (const [key, value] of Object.entries(scenes)) {
-    const item = document.createElement('li');
-    for (const theme of ['dark', 'light']) {
-      const link = document.createElement('a');
-      link.href = `?scene=${key}&theme=${theme}`;
-      link.textContent = theme === 'dark' ? key : 'light';
-      item.append(link, ' ');
-    }
-    for (const width of [900, 480]) {
-      const link = document.createElement('a');
-      link.href = `?scene=${key}&theme=dark&width=${width}`;
-      link.textContent = `${width} px`;
-      item.append(link, ' ');
-    }
-    item.append(value.about);
-    list.append(item);
-  }
-  const heading = document.createElement('h1');
-  heading.textContent = 'River Pilot UI lab';
-  const note = document.createElement('p');
-  note.textContent =
-    'Each scene is the real window on a fake host. Nothing here reaches a daemon or a model.';
-  root.replaceChildren(heading, note, list);
-  root.style.cssText =
-    'font: 14px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Ubuntu Sans", Ubuntu, Cantarell, "Noto Sans", "Liberation Sans", sans-serif; padding: 32px; max-width: 720px';
-}
-
 async function open(scene: SceneName) {
   document.title = `River Pilot UI lab: ${scene}`;
   const theme = params.get('theme') === 'light' ? 'light' : 'dark';
-  const { selected, opens, runs, destination, simulates }: Scene = scenes[scene];
+  const { selected, settingsPage, runs, destination, simulates }: Scene = scenes[scene];
   // A scene starts from nothing the last one left behind, then from the two
   // things the window reads before its first render: theme and open thread.
   localStorage.clear();
   sessionStorage.clear();
   localStorage.setItem('river-pilot-theme', theme);
+  // Leave the sidebar unobstructed unless the hint itself is under review.
+  if (scene !== 'chief-hint') localStorage.setItem('river-pilot-chief-hint', 'seen');
   const palette = params.get('palette');
   if (palette) localStorage.setItem('river-pilot-palette', palette);
   // `&version=calm` opens a version of the Sortie theme, and the address follows the version
@@ -81,6 +53,7 @@ async function open(scene: SceneName) {
   if (width > 0) {
     // The window reads its layout from its own width, so the lab answers for it.
     Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => width });
+    document.body.style.overflowX = 'auto';
     root.style.cssText = `width: ${width}px; margin: 0 auto`;
   }
   document.documentElement.dataset.theme = theme;
@@ -99,12 +72,17 @@ async function open(scene: SceneName) {
   // A scene that simulates changes by itself from here on; `__riverPilotLab.flight`
   // stops it, starts it again, and makes several things happen at once.
   if (simulates) startFlight(scenes[scene], lab);
-  if (opens) {
+  if (settingsPage) {
+    const { SETTINGS_PAGES } = await import('../Settings');
     // The window starts listening some frames after it mounts, and an event
     // sent before then is lost: send it until a dialog shows.
     const send = () => {
-      if (document.querySelector('.modal')) return;
-      void emit(opens);
+      const pages = document.querySelectorAll<HTMLButtonElement>('.settings-nav button');
+      if (pages.length) {
+        pages[SETTINGS_PAGES.indexOf(settingsPage)]?.click();
+        return;
+      }
+      void emit('river-pilot-open-settings');
       requestAnimationFrame(send);
     };
     send();
@@ -125,5 +103,9 @@ if ('__TAURI_INTERNALS__' in window)
 // `lab.html?sounds=1` is not a scene: a board to hear each of Sortie's sounds by itself.
 else if (params.has('sounds'))
   void import('./soundBoard').then(({ mountSoundBoard }) => mountSoundBoard(root));
-else if (name && name in scenes) void open(name as SceneName);
-else index(root);
+else if (name && Object.hasOwn(scenes, name)) void open(name as SceneName);
+else {
+  const report = installHost(scenes.threads);
+  Object.assign(window, { __riverPilotLab: report });
+  void import('./Catalog').then(({ mountCatalog }) => mountCatalog(root));
+}

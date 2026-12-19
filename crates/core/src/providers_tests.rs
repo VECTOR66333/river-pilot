@@ -2520,6 +2520,213 @@ async fn a_config_naming_no_providers_keeps_a_signed_in_chatgpt_account() {
 }
 
 #[tokio::test]
+async fn first_start_resolves_an_installer_default_on_a_non_gpt_host() -> Result<()> {
+    for omitted in [false, true] {
+        let local = ModelServer::serving(&[("text-embedding-1", "x"), ("local-agent", "x")]).await;
+        let mut config = config_with(vec![local.provider("local", Api::Chat)]);
+        config.default_model = "gpt-5.5".into();
+        let (root, core) = core_with(config, None);
+        let thread = if omitted {
+            create_without_model(&core, root.path()).await?
+        } else {
+            create(&core, root.path(), "gpt-5.5").await?
+        };
+        assert_eq!(thread["model"], "local/local-agent");
+        assert_eq!(local.listings(), 1);
+        assert!(local.posts().is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn first_start_excludes_the_old_chatgpt_pick_but_preserves_a_pin() -> Result<()> {
+    let preset = crate::provider::preset("chatgpt").unwrap();
+    let mut legacy = preset.providers[0].clone();
+    legacy.models.fixed = ["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5", "gpt-5.5-mini"]
+        .map(String::from)
+        .into();
+    let mut config = config_with(vec![legacy]);
+    config.default_model = "gpt-5.5".into();
+    let (root, core) = core_with(config.clone(), Some(true));
+    let catalog = &core.state.catalog;
+    let thread = create(&core, root.path(), "gpt-5.5").await?;
+    let replacement = format!("chatgpt/{}", preset.recommended_model);
+    assert_ne!(thread["model"], "chatgpt/gpt-5.5");
+    assert_eq!(thread["model"], replacement);
+    assert!(!ids(&crate::app::models(&config, catalog, true).await?).contains(&"chatgpt/gpt-5.5"));
+    config.default_model = "chatgpt/gpt-5.5".into();
+    config.default_model_explicit = true;
+    *core.state.config.lock() = config.clone();
+    let pinned = create(&core, root.path(), &config.default_model).await?;
+    assert_eq!(pinned["model"], config.default_model);
+    let answer = availability(catalog, &config, &config.default_model).await;
+    assert_eq!(answer["available"], false);
+    assert_eq!(answer["default"], replacement);
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_start_uses_a_healthy_local_catalog_despite_a_failed_listing() -> Result<()> {
+    let broken = ModelServer::start("401 Unauthorized", "", "{}").await;
+    let local = ModelServer::serving(&[("local-agent", "x")]).await;
+    // Creation refreshes the workspace asynchronously. Removing the first
+    // folder during the second case can send a workspace error to its agent.
+    let mut roots = Vec::new();
+    for first in [true, false] {
+        let mut providers = vec![
+            broken.provider("down", Api::Chat),
+            local.provider("local", Api::Chat),
+        ];
+        if !first {
+            providers.reverse();
+        }
+        let config = config_with(providers);
+        let (root, core) = core_with(config.clone(), None);
+        let thread = create(&core, root.path(), &config.default_model).await?;
+        assert_eq!(thread["model"], "local/local-agent");
+        roots.push(root);
+    }
+    assert!(local.posts().is_empty());
+    assert!(broken.posts().is_empty());
+    Ok(())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn first_start_and_existing_threads_respect_the_original_provider_boundary() -> Result<()> {
+    let preset = crate::provider::preset("chatgpt").unwrap();
+    let api = ModelServer::serving(&[("gpt-5.5", "x")]).await;
+    for earlier in ["local-agent", "gpt-5.5"] {
+        let local = ModelServer::serving(&[(earlier, "x")]).await;
+        let mut config = config_with(vec![
+            local.provider("local", Api::Chat),
+            preset.providers[0].clone(),
+            api.provider("paid", Api::Responses),
+        ]);
+        config.default_model = "gpt-5.5".into();
+        let (root, core) = core_with(config.clone(), Some(true));
+        let catalog = &core.state.catalog;
+        let thread = create(&core, root.path(), &config.default_model).await?;
+        let local_serves = earlier == "gpt-5.5";
+        let expected = if local_serves {
+            "local/gpt-5.5".to_string()
+        } else {
+            format!("chatgpt/{}", preset.recommended_model)
+        };
+        assert_eq!(thread["model"], expected);
+        assert_eq!(
+            availability(catalog, &config, "gpt-5.5").await["available"],
+            local_serves
+        );
+        let route = catalog.route(&config, "gpt-5.5").await;
+        if local_serves {
+            assert_eq!(route?.provider.id, "local");
+        } else {
+            assert!(route.is_err());
+        }
+        assert_eq!(
+            catalog.route(&config, "paid/gpt-5.5").await?.provider.id,
+            "paid"
+        );
+        config.default_model_explicit = true;
+        *core.state.config.lock() = config.clone();
+        let pinned = create(&core, root.path(), &config.default_model).await?;
+        assert_eq!(
+            pinned["model"],
+            if local_serves {
+                "local/gpt-5.5"
+            } else {
+                "chatgpt/gpt-5.5"
+            }
+        );
+    }
+    assert!(api.posts().is_empty());
+    Ok(())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn first_start_does_not_redirect_explicit_names_or_block_a_local_default() -> Result<()> {
+    let chat = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+    let mut paid = Provider::new(
+        "paid",
+        Api::Responses,
+        "https://api.example.test",
+        Credential::Token("fixture".into()),
+    );
+    paid.models.fixed = vec!["gpt-5.5".into()];
+    let mut config = config_with(vec![chat, paid]);
+    config.default_model = "another-model".into();
+    let (root, core) = core_with(config.clone(), Some(true));
+    for model in ["gpt-5.5", "chatgpt/gpt-5.5", "paid/gpt-5.5"] {
+        let expected = if model.starts_with("paid/") {
+            model
+        } else {
+            "chatgpt/gpt-5.5"
+        };
+        assert_eq!(
+            core.state.catalog.resolve(&config, model).await?.as_deref(),
+            Some(expected)
+        );
+        assert_eq!(create(&core, root.path(), model).await?["model"], expected);
+        config.review.model = model.into();
+        let reviewer = core.state.catalog.reviewer(&config).await;
+        if model == "paid/gpt-5.5" {
+            assert_eq!(reviewer?, model);
+        } else {
+            assert!(reviewer.is_err(), "unexpected reviewer: {reviewer:?}");
+        }
+    }
+    config.default_model = "gpt-5.5".into();
+    let (root, core) = core_with(config.clone(), None);
+    assert_eq!(
+        create(&core, root.path(), "gpt-5.5").await?["model"],
+        "chatgpt/gpt-5.5"
+    );
+    let server = ModelServer::serving(&[("local-agent", "local")]).await;
+    let mut local = server.provider("local", Api::Chat);
+    local.credential = Credential::None;
+    config.providers.push(local);
+    *core.state.config.lock() = config;
+    assert_eq!(
+        create(&core, root.path(), "gpt-5.5").await?["model"],
+        "local/local-agent"
+    );
+    Ok(())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn first_start_respects_subscription_priority_without_a_preset_tag() -> Result<()> {
+    let api = ModelServer::serving(&[("gpt-5.5", "x")]).await;
+    for plan in ["Free", "go", "plus"] {
+        let root = tempfile::tempdir()?;
+        let mut chatgpt = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+        chatgpt.preset.clear();
+        let mut paid = api.provider("paid", Api::Responses);
+        paid.preset = "openai".into();
+        let mut config = config_with(vec![chatgpt, paid]);
+        config.default_model = "claude-opus-5-5".into();
+        fs_err::OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(root.path().join("chatgpt-session.json"))?
+            .write_all(json!({"access_token":"fixture", "refresh_token":"fixture", "account_id":"test", "expires_at":u64::MAX, "requires_reauth":false, "plan":plan}).to_string().as_bytes())?;
+        let core = core_in(root.path(), config.clone(), None);
+        let thread = create(&core, root.path(), &config.default_model).await?;
+        assert_eq!(
+            thread["model"],
+            if plan == "plus" {
+                "chatgpt/gpt-6.2-sol"
+            } else {
+                "chatgpt/gpt-6-luna"
+            }
+        );
+    }
+    assert!(api.posts().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn new_threads_never_take_a_default_no_configured_provider_serves() {
     let server = ModelServer::serving(&[
         ("text-embedding-1", "x"),
@@ -2947,11 +3154,9 @@ async fn the_default_after_first_run_is_the_first_run_service_s_while_signed_in_
         .retain(|entry| entry["id"] != json!(recommended));
     let fresh = crate::app::models(&config, catalog, true).await.unwrap();
     assert!(fresh["models"].to_string().contains("dep-6b6b20bd998f"));
-    let other = if crate::provider::preset("chatgpt").is_some() {
-        "chatgpt/gpt-5.5".to_owned()
-    } else {
-        all.hosted_model()
-    };
+    let chatgpt = crate::provider::preset("chatgpt")
+        .map(|preset| format!("chatgpt/{}", preset.recommended_model));
+    let other = chatgpt.clone().unwrap_or_else(|| all.hosted_model());
     assert_eq!(catalog.served_default(&config, Asking::List).await, other);
     // Without the hosted service, the first configured provider's.
     config.providers.retain(|provider| {
@@ -2961,11 +3166,9 @@ async fn the_default_after_first_run_is_the_first_run_service_s_while_signed_in_
             .iter()
             .all(|hosted| hosted.id != provider.id)
     });
-    let expected = if crate::provider::preset("chatgpt").is_some() {
-        "chatgpt/gpt-5.5"
-    } else {
-        "openrouter/vendor/routed-model"
-    };
+    let expected = chatgpt
+        .as_deref()
+        .unwrap_or("openrouter/vendor/routed-model");
     assert_eq!(
         catalog.served_default(&config, Asking::List).await,
         expected
@@ -3519,6 +3722,7 @@ async fn a_saved_deployment_handle_is_replaced_and_never_probed() {
     let server = ModelServer::serving(&[("dep-6b6b20bd998f", "x"), ("safe-model", "x")]).await;
     let mut config = config_with(vec![server.provider("hosted", Api::Responses)]);
     let catalog = Catalog::default();
+    let (root, core) = core_with(config.clone(), None);
     for handle in ["hosted/dep-6b6b20bd998f", "dep-6b6b20bd998f"] {
         config.default_model = handle.into();
         assert_eq!(
@@ -3526,7 +3730,13 @@ async fn a_saved_deployment_handle_is_replaced_and_never_probed() {
             "hosted/safe-model",
             "{handle}"
         );
+        let mut saved = config.clone();
+        saved.default_model_explicit = true;
+        *core.state.config.lock() = saved;
+        let thread = create(&core, root.path(), handle).await.unwrap();
+        assert_eq!(thread["model"], "hosted/safe-model");
     }
+    assert!(server.posts().is_empty());
     // With only the handle listed nothing replaces it, and the check
     // probes no handle.
     let only = ModelServer::serving(&[("dep-6b6b20bd998f", "x")]).await;
@@ -4733,12 +4943,16 @@ async fn sign_in_notices_reflect_readiness_and_withdraw_when_account_becomes_rea
 #[cfg(river_pilot_chatgpt_sign_in)]
 #[tokio::test]
 async fn chatgpt_sign_in_notification_withdraws_open_sign_in_notice() {
-    let mut seat = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+    // Use a model the subscription offers. An excluded ID fails before
+    // authentication because signing in cannot make that model available.
+    let preset = crate::provider::preset("chatgpt").unwrap();
+    let model = format!("chatgpt/{}", preset.recommended_model);
+    let mut seat = preset.providers[0].clone();
     seat.base_url = "http://127.0.0.1:9/v1".into();
     let (_root, core) = core_with(config_with(vec![seat]), None);
     let client = RoutedClient::new(core.clone());
 
-    probe(&client, "chatgpt/gpt-5.5").await.unwrap_err();
+    probe(&client, &model).await.unwrap_err();
     assert_eq!(core.state.notices.lock().len(), 1);
     assert_eq!(core.state.notices.lock()[0].title, "Sign in to ChatGPT");
 
@@ -4752,7 +4966,7 @@ async fn chatgpt_sign_in_notification_withdraws_open_sign_in_notice() {
 
     // After cancelling, another turn raises the card again; completing sign-in (`ready = true`)
     // withdraws it immediately through `set_notify`.
-    probe(&client, "chatgpt/gpt-5.5").await.unwrap_err();
+    probe(&client, &model).await.unwrap_err();
     assert_eq!(core.state.notices.lock().len(), 1);
     core.state.chatgpt.replace_test_account("acct-1", "tok-1");
     assert!(
@@ -5369,6 +5583,9 @@ async fn availability_recovers_persisted_requires_reauth_session_before_blocking
         }
     }
     impl Account for RecoverableAccount {
+        fn excludes_fixed_model(&self, id: &str) -> bool {
+            id == "gpt-5.5"
+        }
         fn ready(&self) -> bool {
             *self.readiness.lock() == Readiness::Ready
         }
@@ -5444,6 +5661,24 @@ async fn availability_recovers_persisted_requires_reauth_session_before_blocking
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+
+    // The first create may itself trigger recovery. The pre-listing choice
+    // must not pin an automatic seed to the excluded model.
+    let mut fixed = config.clone();
+    fixed.providers[0].models.fixed = vec!["gpt-5.5".into(), "gpt-5.5-mini".into()];
+    fixed.default_model = "gpt-5.5".into();
+    let (root, core) = core_with(fixed, None);
+    *healed.readiness.lock() = Readiness::RequiresReauth;
+    healed
+        .pending_auto
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    core.state
+        .catalog
+        .accounts
+        .register("chatgpt", healed.clone());
+    let thread = create(&core, root.path(), "gpt-5.5").await.unwrap();
+    assert!(healed.ready());
+    assert_eq!(thread["model"], "chatgpt/gpt-5.5-mini");
 
     // 3. Refused session: availability() tries once, reports unavailable, and does not retry.
     let catalog = Catalog::default();

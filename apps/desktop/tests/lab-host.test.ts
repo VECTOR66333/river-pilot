@@ -1,15 +1,16 @@
 // @vitest-environment jsdom
 import { invoke } from '@tauri-apps/api/core';
 import { clearMocks } from '@tauri-apps/api/mocks';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, assert, expect, test } from 'vitest';
 import { inboxCounts } from '../src/destinations';
+import type { FileDocument, FilePreview } from '../src/fileBuffer';
 import recorded from '../src/lab/fixtures/tidewatch.json';
 import { installHost } from '../src/lab/host';
 import { applyBatch, emptyRows, type Batch } from '../src/rows';
 import { scenes } from '../src/lab/scenes';
 import { PR_GROUPS, prGroup, prSegments } from '../src/prGroups';
 import type { PrIndex } from '../src/prIndex';
-import type { NeedsHuman, Thread } from '../src/types';
+import type { Artifact, NeedsHuman, Thread } from '../src/types';
 import type { WorkReport } from '../src/workLog';
 
 afterEach(() => clearMocks());
@@ -46,6 +47,69 @@ test('the composer scene answers what the plan strip and file completion read', 
   );
   const { threads } = await invoke<{ threads: { id: string; status: string }[] }>('snapshot');
   expect(threads.find((thread) => thread.id === id)?.status).toBe('running');
+  expect([...report.unanswered]).toEqual([]);
+});
+
+test('Quick Open previews, watches and saves the selected sample file', async () => {
+  const report = installHost(scenes['quick-open']);
+  const cwd = '/sample';
+  const files = await invoke<string[]>('list_workspace_files', { cwd });
+  expect(files.length).toBeGreaterThan(0);
+  for (const path of files) {
+    const preview = await invoke<FilePreview>('preview_document', { cwd, path });
+    assert(preview.kind === 'text');
+    const args = { cwd, path: `${cwd}/${path}` };
+    expect(preview.document.path).toBe(args.path);
+    await expect(invoke('watch_document', args)).resolves.toEqual(preview.document);
+    const content = `${preview.document.content}\n`;
+    const { document } = await invoke<{ document: FileDocument }>('write_document', {
+      ...args,
+      content,
+      hash: preview.document.hash,
+    });
+    expect(document.hash).not.toBe(preview.document.hash);
+    expect(document.content).toBe(content);
+    await expect(invoke('read_document', { cwd, path })).resolves.toEqual(document);
+  }
+  expect([...report.unanswered]).toEqual([]);
+});
+
+test.each(['plan', 'brief'] as const)('%s edits survive later reads', async (kind) => {
+  const report = installHost(scenes[kind]);
+  const threadId = scenes[kind].selected;
+  const read = () => invoke<Artifact>('workflow', { operation: 'plan', threadId: '' });
+  const update = (previous: Artifact, changes: object) =>
+    invoke<Artifact>('workflow', {
+      threadId,
+      operation: kind === 'plan' ? 'update_plan' : 'update_note',
+      input: { id: previous.id, revision: previous.revision, ...changes },
+    });
+  const original = await read();
+  const renamed = await update(original, { name: 'Revised comparison' });
+  let latest = renamed;
+  if (kind === 'plan') {
+    for (const index of [0, 1]) {
+      const todos = latest.todos!.map((task, i) =>
+        i === index
+          ? { ...task, status: task.status === 'completed' ? 'pending' : 'completed' }
+          : task,
+      );
+      latest = await update(latest, { todos });
+      expect(latest.todos).toEqual(todos);
+    }
+  } else {
+    latest = await update(renamed, { plan: 'New observations', overview: 'New summary' });
+    expect(latest).toMatchObject({ text: 'New observations', summary: 'New summary' });
+  }
+  expect(latest.title).toBe('Revised comparison');
+  expect(latest.revision).toBe(original.revision + (kind === 'plan' ? 3 : 2));
+  await expect(read()).resolves.toEqual(latest);
+  await expect(invoke('workflow', { operation: 'plans', threadId: '' })).resolves.toEqual({
+    plans: [latest],
+  });
+  await expect(invoke('workflow', { operation: 'details', threadId })).resolves.toMatchObject({
+    artifacts: [latest],
+  });
   expect([...report.unanswered]).toEqual([]);
 });
 

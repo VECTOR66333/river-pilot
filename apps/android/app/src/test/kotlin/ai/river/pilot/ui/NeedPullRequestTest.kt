@@ -64,6 +64,8 @@ class NeedPullRequestTest {
         val pending = PullRequestCheck("CI", "pending", required = true)
         for (update in
             listOf(
+                pr.copy(number = null),
+                pr.copy(title = " "),
                 pr.copy(autoMerge = true),
                 pr.copy(mergeQueue = "queued"),
                 pr.copy(isDraft = true),

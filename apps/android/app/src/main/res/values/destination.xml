@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="destination_change_to">Change computer to %1$s?</string>
+    <string name="destination_current">Selected</string>
+    <string name="destination_recent">Recent: %1$s</string>
+    <string name="destination_folder">Choose folder</string>
+    <string name="destination_default_folder">Computer’s default folder</string>
+    <string name="destination_warp_folder">Warp’s folder</string>
+    <string name="destination_worktree">New Git worktree</string>
+    <string name="destination_worktree_hint">Work on a new branch in a separate copy of the folder.</string>
+    <string name="destination_recents">Recent folders</string>
+    <string name="destination_browse">Browse %1$s</string>
+    <string name="destination_offline">Reconnect to browse this computer.</string>
+    <string name="destination_up">Up one folder</string>
+    <string name="destination_use_folder">Use this folder</string>
+    <string name="destination_open_folder">Open folder</string>
+    <string name="destination_default">Default</string>
+    <string name="destination_reset_model">Computer’s default</string>
+    <string name="destination_use_model">Use for draft</string>
+</resources>

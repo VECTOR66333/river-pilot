@@ -2,12 +2,13 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
-import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.InboxNeed
 import ai.river.pilot.kit.ItemKind
 import ai.river.pilot.kit.NeedFilter
 import ai.river.pilot.kit.NeedPriority
 import ai.river.pilot.kit.NeedsInbox
+import ai.river.pilot.kit.ThreadKey
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,7 +37,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,13 +50,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 @Composable
 internal fun InboxList(
-    model: AppModel,
+    onRefresh: () -> Unit,
     inbox: NeedsInbox,
     selected: NeedFilter,
     chipScroll: ScrollState,
@@ -65,7 +65,7 @@ internal fun InboxList(
 ) {
     Column(Modifier.fillMaxSize()) {
         InboxFilters(inbox, selected, chipScroll, onFilter)
-        Refreshable(onRefresh = { model.store.resync() }, content = content)
+        Refreshable(onRefresh = onRefresh, content = content)
     }
 }
 
@@ -121,8 +121,7 @@ private fun InboxFilters(
 }
 
 @Composable
-private fun RequestMeta(model: AppModel, row: InboxNeed, current: Boolean) {
-    val connection by model.store.connection.collectAsStateWithLifecycle()
+private fun RequestMeta(row: InboxNeed, current: Boolean, offline: Boolean) {
     val priority = row.priority
     val label = stringResource(R.string.review_priority, priority.name)
     val urgent = priority == NeedPriority.P0
@@ -163,9 +162,6 @@ private fun RequestMeta(model: AppModel, row: InboxNeed, current: Boolean) {
             }
         Caption(stringResource(kind), Modifier.weight(1f))
         if (!current) {
-            val offline =
-                connection != ConnectionState.Open ||
-                    model.store.host(row.threadKey.host)?.online != true
             Caption(
                 stringResource(
                     if (offline) R.string.connection_offline else R.string.connection_connecting
@@ -174,16 +170,20 @@ private fun RequestMeta(model: AppModel, row: InboxNeed, current: Boolean) {
                 color = if (offline) RiverPilotPalette.error else RiverPilotPalette.muted,
             )
         }
-        messageAge(row.since)?.let {
+        messageAge(row.since, sidebar = true)?.let {
             Caption(it, Modifier.testTag("inbox-age-${row.item?.id ?: row.need?.id}"))
         }
     }
 }
 
 @Composable
-private fun RequestSource(model: AppModel, row: InboxNeed, onPeek: () -> Unit) {
+private fun RequestSource(
+    host: HostState?,
+    row: InboxNeed,
+    onOpen: (ThreadKey) -> Unit,
+    onPeek: () -> Unit,
+) {
     val key = row.threadKey
-    val host = model.store.host(key.host)
     val computer = host?.name ?: key.host
     val thread = host?.thread(key.thread)
     val title =
@@ -191,7 +191,7 @@ private fun RequestSource(model: AppModel, row: InboxNeed, onPeek: () -> Unit) {
             ?: row.need?.threadTitle?.takeIf { it.isNotBlank() }
             ?: stringResource(R.string.conversation_title)
     val warp = host?.warps?.firstOrNull { it.id == thread?.warp }?.name
-    val origin = listOfNotNull(computer, warp, title).joinToString(" · ")
+    val origin = listOfNotNull(computer, warp).joinToString(" · ")
     val jump = stringResource(R.string.review_jump, title, computer)
     val peek = stringResource(R.string.review_peek_thread, title, computer)
     Row(
@@ -199,21 +199,31 @@ private fun RequestSource(model: AppModel, row: InboxNeed, onPeek: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
+        Column(
             Modifier.weight(1f)
                 .heightIn(min = RiverPilotMetrics.touchTarget)
                 .testTag("needs-jump-${row.id}")
-                .clickable(role = Role.Button) { model.open(key) }
-                .semantics { contentDescription = jump },
-            verticalAlignment = Alignment.CenterVertically,
+                .clickable(role = Role.Button) { onOpen(key) }
+                .semantics { contentDescription = jump }
+                .padding(vertical = 6.dp),
+            verticalArrangement = Arrangement.Center,
         ) {
             Text(
                 origin,
                 Modifier.clearAndSetSemantics {},
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.labelMedium,
                 color = RiverPilotPalette.muted,
+            )
+            Text(
+                title,
+                Modifier.clearAndSetSemantics {},
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelLarge,
+                color = RiverPilotPalette.ink,
+                textDecoration = TextDecoration.Underline,
             )
         }
         TextButton(
@@ -227,7 +237,9 @@ private fun RequestSource(model: AppModel, row: InboxNeed, onPeek: () -> Unit) {
 
 @Composable
 internal fun InboxRow(
-    model: AppModel,
+    host: HostState?,
+    connected: Boolean,
+    onOpen: (ThreadKey) -> Unit,
     row: InboxNeed,
     current: Boolean,
     onReview: () -> Unit,
@@ -267,7 +279,7 @@ internal fun InboxRow(
                 .padding(start = 14.dp, end = 14.dp, top = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            RequestMeta(model, row, current)
+            RequestMeta(row, current, !connected || host?.online != true)
             Text(
                 title.take(512),
                 style = MaterialTheme.typography.titleSmall,
@@ -284,13 +296,41 @@ internal fun InboxRow(
                     color = RiverPilotPalette.muted,
                 )
         }
-        Column(Modifier.padding(horizontal = 14.dp)) { RequestSource(model, row, onPeek) }
+        Column(Modifier.padding(horizontal = 14.dp)) { RequestSource(host, row, onOpen, onPeek) }
+    }
+}
+
+@Composable
+internal fun RequestBody(model: AppModel, row: InboxNeed, current: Boolean) {
+    val item = row.item
+    if (item == null) {
+        NeedCardView(model, checkNotNull(row.card), current, showHost = false)
+        return
+    }
+    val key = row.threadKey
+    val details = row.need
+    ThreadLinks(model, key) {
+        if (details != null) NeedDetails(details)
+        if (item.kind == ItemKind.Question) QuestionCard(item, key.host, model.store, model.drafts)
+        else ApprovalCard(item, key.host, model.store)
+    }
+    if (details != null && !details.isRequest && !details.legacy) {
+        HostActionButton(
+            stringResource(R.string.needs_dismiss),
+            stringResource(R.string.needs_dismissing),
+            "dismiss-need-${details.id}",
+            current,
+        ) {
+            model.store.act(key.host, details.dismissal(true))
+        }
     }
 }
 
 @Composable
 internal fun RequestReview(
-    model: AppModel,
+    host: HostState?,
+    connected: Boolean,
+    onOpen: (ThreadKey) -> Unit,
     row: InboxNeed,
     index: Int,
     count: Int,
@@ -298,10 +338,8 @@ internal fun RequestReview(
     onList: () -> Unit,
     onStep: (Int) -> Unit,
     onPeek: () -> Unit,
+    body: @Composable () -> Unit,
 ) {
-    val item = row.item
-    val key = row.threadKey
-    val store = model.store
     Column(Modifier.fillMaxSize().testTag("needs-focus")) {
         Column(
             Modifier.weight(1f)
@@ -310,29 +348,9 @@ internal fun RequestReview(
                 .padding(pagePadding),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            RequestMeta(model, row, current)
-            RequestSource(model, row, onPeek)
-            if (item == null) {
-                NeedCardView(model, checkNotNull(row.card), current, showHost = false)
-            } else {
-                val details = row.need
-                ThreadLinks(model, key) {
-                    if (details != null) NeedDetails(details)
-                    if (item.kind == ItemKind.Question)
-                        QuestionCard(item, key.host, store, model.drafts)
-                    else ApprovalCard(item, key.host, store)
-                }
-                if (details != null && !details.isRequest && !details.legacy) {
-                    HostActionButton(
-                        stringResource(R.string.needs_dismiss),
-                        stringResource(R.string.needs_dismissing),
-                        "dismiss-need-${details.id}",
-                        current,
-                    ) {
-                        store.act(key.host, details.dismissal(true))
-                    }
-                }
-            }
+            RequestMeta(row, current, !connected || host?.online != true)
+            RequestSource(host, row, onOpen, onPeek)
+            body()
         }
         HorizontalDivider(color = RiverPilotPalette.border)
         Row(

@@ -1,7 +1,10 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.PairingPreferences
+import ai.river.pilot.R
 import ai.river.pilot.kit.Admission
+import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRoute
 import ai.river.pilot.kit.Lookup
@@ -14,11 +17,15 @@ import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.base64Url
 import android.app.Application
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
@@ -133,6 +140,71 @@ class MultiComputerSettingsTest {
         }
 
     @Test
+    fun sustainedOutageOpensRecoveryThenSettingsReconnectsBeforeAutomaticRetry() {
+        PairingPreferences(app).save(pairingA)
+        val offline = AtomicBoolean(true)
+        val route =
+            object : DirectRoute {
+                override val hasConnectDeadline = false
+
+                override suspend fun admit(
+                    request: RelayRequest,
+                    claim: PairingClaim?,
+                    confirm: (digits: String) -> Unit,
+                ): Admission {
+                    if (offline.get()) throw IOException("Computer unavailable")
+                    return Admission(
+                        FakeHostConnection(pairingA.hostId, pairingA.hostName),
+                        pairingA,
+                    )
+                }
+            }
+        val model =
+            track(
+                AppModel(
+                    app,
+                    routes = { route },
+                    timing = fastRelayTiming.copy(firstBackoff = 120_000, maxBackoff = 120_000),
+                )
+            )
+        compose.runOnUiThread { model.store.start() }
+        settled { model.pairingStatuses.value[pairingA.hostId]?.state is ConnectionState.Offline }
+        val clock = AtomicLong(100_000L)
+        compose.setContent {
+            RiverPilotTheme {
+                if (model.showSettings) SettingsScreen(model, onDone = {})
+                else
+                    ConnectionStatus(
+                        model,
+                        pairingA.hostId,
+                        onSettings = { model.showSettings = true },
+                        nowMillis = clock::get,
+                    )
+            }
+        }
+        val offlineTitle = app.getString(R.string.connection_host_offline, pairingA.hostName)
+        clock.set(107_999L)
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.onNodeWithText(offlineTitle).assertDoesNotExist()
+        clock.set(108_000L)
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.onNodeWithText(offlineTitle).performClick()
+        compose
+            .onNodeWithText(app.getString(R.string.offline_host_title, pairingA.hostName))
+            .assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.offline_retry)).assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.settings_title)).performClick()
+        compose.onNodeWithText(app.getString(R.string.offline_retry)).assertDoesNotExist()
+        val row = compose.onNodeWithText(pairingA.hostName)
+        row.assertTextContains(app.getString(R.string.connection_offline))
+        offline.set(false)
+        compose.onNodeWithTag("settings-reconnect").assertIsDisplayed().performClick()
+        settled { model.store.host(pairingA.hostId)?.hasCurrentSnapshot == true }
+        row.assertTextContains(app.getString(R.string.settings_online), substring = true)
+        assertEquals(listOf(pairingA), model.pairings)
+    }
+
+    @Test
     fun pairTwoComputersKeepBothConnectedCancelThirdAndForgetOne() {
         val connA = FakeHostConnection("host-a", "Ada's Mac")
         val connB = FakeHostConnection("host-b", "Fedora")
@@ -218,6 +290,8 @@ class MultiComputerSettingsTest {
         compose.onNodeWithTag("forget-computer-confirm").performClick()
         settled { model.pairings == listOf(pairingB) }
         settled { model.store.hosts.value.map { it.id } == listOf("host-b") }
+        // The model prunes the host immediately; the relay closes its socket on its dispatcher.
+        settled { connA.closed }
         assertTrue(connA.closed)
         assertFalse(connB.closed)
         assertEquals("host-b", model.orderingHost)

@@ -304,6 +304,8 @@ data class ToolCall(
     val output: String? = null,
     /** The length of the output an `items` header leaves out; `body` reads it. */
     val outputBytes: Long? = null,
+    /** Shell exit status, absent on older hosts or when the process did not exit normally. */
+    val exitCode: Int? = null,
 )
 
 /**

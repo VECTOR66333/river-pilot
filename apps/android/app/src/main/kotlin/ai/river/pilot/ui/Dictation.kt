@@ -39,19 +39,66 @@ private fun recognitionRequest(tag: String) =
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
     }
 
+/** The composer only needs gesture handling and presentation, not a recognizer. */
+internal interface DictationControls {
+    val ready: Boolean
+    val unavailable: Boolean
+    var doneTapAt: Long?
+    var problem: Int?
+    val session: Recording?
+
+    fun begin(pressed: Boolean = false)
+
+    fun canPress(context: Context): Boolean
+
+    fun openSettings(context: Context)
+}
+
+internal interface Recording {
+    val pressed: Boolean
+    val finalText: String?
+    val startedAt: Long?
+    val finishing: Boolean
+    val partial: String
+    val level: Float
+    val canFinish: Boolean
+        get() = finalText != null || (startedAt != null && !finishing)
+
+    fun release(held: Boolean)
+
+    fun finish()
+
+    fun cancel(message: Int? = null)
+}
+
 /** One listener per gesture. Destroyed recognizers can still deliver queued callbacks. */
 internal class Dictation(
     private val support: MutableMap<String, String?>,
     private val locale: Locale,
-) {
-    var doneTapAt: Long? = null
+) : DictationControls {
+    override val ready
+        get() = prepared != null
+
+    override fun canPress(context: Context) =
+        ContextCompat.checkSelfPermission(context, RECORD_AUDIO) == PERMISSION_GRANTED
+
+    override fun openSettings(context: Context) {
+        context.startActivity(
+            Intent(
+                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.fromParts("package", context.packageName, null),
+            )
+        )
+    }
+
+    override var doneTapAt: Long? = null
     var prepared by mutableStateOf<SpeechRecognizer?>(null)
     private val tag = locale.toLanguageTag()
     val canPrepare
         get() = tag !in support || support[tag] != null
 
     // Keep the slot collapsed while silently rechecking a previously missing language.
-    var unavailable by mutableStateOf(!canPrepare)
+    override var unavailable by mutableStateOf(!canPrepare)
         private set
 
     private fun rememberSupport(installed: String?) {
@@ -84,11 +131,11 @@ internal class Dictation(
         }
     }
 
-    var problem by mutableStateOf<Int?>(null)
-    var session by mutableStateOf<Session?>(null)
+    override var problem by mutableStateOf<Int?>(null)
+    override var session by mutableStateOf<Session?>(null)
         private set
 
-    fun begin(pressed: Boolean = false) {
+    override fun begin(pressed: Boolean) {
         val speech = prepared ?: return
         val installed = support[tag] ?: return
         prepared = null
@@ -100,33 +147,31 @@ internal class Dictation(
         private val speech: SpeechRecognizer,
         private val installed: String,
         pressed: Boolean,
-    ) : RecognitionListener {
-        var pressed by mutableStateOf(pressed)
+    ) : RecognitionListener, Recording {
+        override var pressed by mutableStateOf(pressed)
             private set
 
         private var acceptOnFinal = false
-        val canFinish
-            get() = finalText != null || (startedAt != null && !finishing)
 
         private var segmentReady = false
         private var completed = ""
-        var finalText by mutableStateOf<String?>(null)
+        override var finalText by mutableStateOf<String?>(null)
             private set
 
-        var startedAt by mutableStateOf<Long?>(null)
+        override var startedAt by mutableStateOf<Long?>(null)
             private set
 
-        var finishing by mutableStateOf(false)
+        override var finishing by mutableStateOf(false)
             private set
 
-        var partial by mutableStateOf("")
+        override var partial by mutableStateOf("")
             private set
 
         // The meter samples this on the main thread. A missing callback must neither
         // stop the animation nor leave a stale loud reading on screen.
         private var levelAt = 0L
         private var holdMillis = 150L
-        var level = 0f
+        override var level = 0f
             get() = if (SystemClock.uptimeMillis() - levelAt < holdMillis) field else 0f
             private set
 
@@ -148,12 +193,12 @@ internal class Dictation(
                 .onFailure { onError(SpeechRecognizer.ERROR_CLIENT) }
         }
 
-        fun release(held: Boolean) {
+        override fun release(held: Boolean) {
             pressed = false
             if (held) finish()
         }
 
-        fun finish() {
+        override fun finish() {
             if (session !== this) return
             finalText?.let {
                 return accept(it)
@@ -166,7 +211,7 @@ internal class Dictation(
                 .onFailure { onError(SpeechRecognizer.ERROR_CLIENT) }
         }
 
-        fun cancel(message: Int? = null) {
+        override fun cancel(message: Int?) {
             if (session !== this) return
             session = null
             problem = message

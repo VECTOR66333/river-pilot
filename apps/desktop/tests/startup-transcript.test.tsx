@@ -8,7 +8,9 @@ import { RecordPane } from '../src/RecordPane';
 import { backendFor } from '../src/StatusBar';
 import { NAVIGATION_KEY } from '../src/navigation';
 import { OPEN_WORKSPACE_VIEW } from '../src/workspace';
+import { hostsSnapshot, setHostsForTest } from '../src/hosts';
 import { loadOutbox } from '../src/outbox';
+import type { Availability } from '../src/model-availability';
 import { SETTLE_MS, rowsStore } from '../src/rows';
 import { act as appAction, backend, workflow } from '../src/api';
 import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
@@ -51,6 +53,10 @@ vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({ setZoom: vi.fn(async () => {}) }),
 }));
 vi.mock('../src/windowWatch', () => ({ watchWindowFit: () => () => {} }));
+vi.mock('../src/compose', () => ({
+  useLaunchCommitted: () => true,
+  launchCommitted: () => Promise.resolve(),
+}));
 vi.mock('../src/fullScreenPreference', () => ({ applyFullScreenPreference: async () => {} }));
 vi.mock('../src/transcripts', async (original) => {
   const module = await original<typeof import('../src/transcripts')>();
@@ -182,6 +188,9 @@ function startup(providerReady = false) {
       if (args?.threadId === 'selected') return reread ? Promise.resolve(reread) : page.promise;
       return Promise.resolve({ threadId: args?.threadId, items: [], before: null });
     }
+    if (command === 'compose_save_draft' || command === 'compose_send')
+      return Promise.resolve(true);
+    if (command === 'sign_in_status') return Promise.resolve({ ready: true });
     if (command === 'frontend_loaded') return Promise.resolve();
     if (command === 'backend' && args?.method === 'hosts')
       return Promise.resolve({
@@ -2971,11 +2980,300 @@ it('starts a Chief of Staff only once the host has it acting for the user, and k
   expect(
     native.invoke.mock.calls.some(
       ([command, args]) =>
-        command === 'compose_submit' ||
+        command === 'compose_send' ||
         (command === 'act' && (args?.action as { action?: string })?.action === 'send'),
     ),
   ).toBe(false);
 });
+
+const firstSends = () => native.invoke.mock.calls.filter(([command]) => command === 'compose_send');
+
+async function startWithModel(
+  model: string,
+  answer: () => Availability | Promise<Availability>,
+  {
+    linked = false,
+    legacy = false,
+    noProviders = false,
+    message = '',
+    hello = Promise.resolve(),
+  } = {},
+  creation?: Promise<void>,
+) {
+  const pending = startup();
+  const capabilities = legacy ? [] : ['model_availability', 'host_models'];
+  vi.mocked(backend).mockImplementation(async (method, params) => {
+    if (method === 'attach') {
+      await hello;
+      return { state: 'connected', daemon: { capabilities } };
+    }
+    if (method === 'hosts')
+      return {
+        self: { id: 'self', name: 'ada-mbp' },
+        hosts: [
+          {
+            id: 'vm',
+            name: 'vm-ada',
+            state: 'connected',
+            data: 'up',
+            daemon: { capabilities: ['model_availability'] },
+          },
+        ],
+        config: {
+          defaultHost: linked ? 'vm-ada' : '',
+          hosts: [{ name: 'vm-ada', workspace: '/home/ada', command: [] }],
+        },
+      };
+    if (method === 'provider_presets') return [];
+    if (method === 'models') return { models: [], errors: [] };
+    if (method === 'model_availability') {
+      const request = params as { model: string; host?: string };
+      return request.model === model && request.host === (linked ? 'vm' : undefined)
+        ? answer()
+        : { available: true };
+    }
+    return { docs: [], skills: [], invalidSkills: [] };
+  });
+  vi.mocked(workflow).mockImplementation(async (id, kind) => {
+    if (kind !== 'create') return { prs: [] };
+    if (creation) await creation;
+    return host({ ...thread(id), host: linked ? 'vm' : 'self', model });
+  });
+  vi.mocked(appAction).mockImplementation(async (action) => {
+    if (action.action !== 'set_delegate') return {};
+    const created = hosted.find((t) => t.id === action.id)!;
+    const updated = { ...created, delegate: true };
+    hosted[hosted.indexOf(created)] = updated;
+    emit({ kind: 'thread', threadId: updated.id, thread: updated });
+    return updated;
+  });
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(undefined, undefined, [], [], undefined, {
+      defaultModel: linked ? 'here/other' : model,
+      providers: noProviders ? [] : defaultConfig.providers,
+    }),
+  );
+  const dismiss = [...container.querySelectorAll<HTMLButtonElement>('.setup-prompt button')].find(
+    (button) => button.textContent === 'Not now',
+  );
+  if (dismiss) await act(async () => dismiss.click());
+  if (message) {
+    const box = container.querySelector<HTMLTextAreaElement>('.new-thread-bar textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        box,
+        message,
+      );
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => box.form!.requestSubmit());
+  } else {
+    await act(async () => {
+      pressChief();
+    });
+  }
+  expect(createsOf()).toHaveLength(1);
+  const id = createsOf()[0][0];
+  if (!message && !creation)
+    expect(appAction).toHaveBeenCalledWith({ action: 'set_delegate', id, delegate: true });
+  return id;
+}
+
+it('keeps a normal first message in its own thread when there are no providers', async () => {
+  const message = 'Review the changes';
+  const id = await startWithModel('unserved', () => ({ available: false }), {
+    noProviders: true,
+    message,
+  });
+  expect(container.querySelector('.setup-prompt')).not.toBeNull();
+  expect(cachedComposerDraft(id)?.text).toBe(message);
+  expect(firstSends()).toHaveLength(0);
+  expect(appAction).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'set_delegate' }));
+});
+
+it('keeps an unavailable Chief pin, then sends once only on explicit replacement', async () => {
+  const id = await startWithModel('account/old', () => ({
+    available: false,
+    default: 'other/current',
+  }));
+  const notice = container.querySelector('.model-unavailable-notice');
+  expect(notice?.getAttribute('data-thread')).toBe(id);
+  expect(notice?.textContent).toContain('Choose model');
+  expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+  await act(async () => {
+    pressChief();
+  });
+  expect(createsOf()).toHaveLength(1);
+  expect(firstSends()).toHaveLength(0);
+  expect(appAction).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'set_model' }));
+  await act(async () => notice!.querySelector<HTMLButtonElement>('button[title]')!.click());
+  expect(appAction).toHaveBeenCalledWith(
+    expect.objectContaining({ action: 'set_model', id, model: 'other/current' }),
+  );
+  expect(firstSends()).toHaveLength(1);
+  expect(firstSends()[0][1]?.message).toMatchObject({ threadId: id, prompt: '/chief-of-staff' });
+});
+
+it.each(['', 'Newer draft'])(
+  'does not copy an earlier provisional send into the held Chief prompt (edit: %s)',
+  async (edit) => {
+    const creation = deferred<void>();
+    const saved = deferred<boolean>();
+    const id = await startWithModel(
+      'account/held',
+      () => ({ available: false, default: 'other/current' }),
+      {},
+      creation.promise,
+    );
+    const invoke = native.invoke.getMockImplementation()!;
+    native.invoke.mockImplementation((command, args) =>
+      command === 'compose_send' ? saved.promise : invoke(command, args),
+    );
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>(`[data-thread="${id}"] .thread-select`)!.click(),
+    );
+    const box = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        box,
+        'Follow up',
+      );
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>('.composer .send')!.click());
+    expect(firstSends()).toHaveLength(0);
+    expect(container.querySelector('.messages')?.textContent).toContain('Follow up');
+    await act(async () => creation.resolve());
+    expect(firstSends()).toHaveLength(1);
+    expect(firstSends()[0][1]?.message).toMatchObject({ threadId: id, prompt: 'Follow up' });
+    if (edit) await act(async () => seedComposerDraft(id, { text: edit, attachments: [] }));
+    await act(async () => saved.resolve(true));
+    expect(appAction).toHaveBeenCalledWith({ action: 'set_delegate', id, delegate: true });
+    const prompt = edit ? `/chief-of-staff\n${edit}` : '/chief-of-staff';
+    expect(cachedComposerDraft(id)?.text).toBe(prompt);
+    expect(firstSends()).toHaveLength(1);
+    const notice = container.querySelector('.model-unavailable-notice');
+    expect(notice?.getAttribute('data-thread')).toBe(id);
+    await act(async () => notice!.querySelector<HTMLButtonElement>('button[title]')!.click());
+    expect(firstSends()).toHaveLength(2);
+    expect(firstSends()[1][1]?.message).toMatchObject({ threadId: id, prompt });
+  },
+);
+
+it('holds a signed-out Chief through a sign-in without replaying its draft', async () => {
+  let signedIn = false;
+  const id = await startWithModel('account/code', () =>
+    signedIn ? { available: true } : { available: false, waiting: ['Account'] },
+  );
+  expect(container.querySelector('.setup-prompt')).not.toBeNull();
+  signedIn = true;
+  await act(async () =>
+    native.listeners.get('river-pilot-sign-in')!({ payload: { account: 'account' } }),
+  );
+  expect(container.querySelector('.setup-prompt')).toBeNull();
+  expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+  expect(firstSends()).toHaveLength(0);
+});
+
+it('holds a first message before hello and does not replay it when the daemon answers', async () => {
+  const hello = deferred<void>();
+  const message = 'Check this project';
+  const id = await startWithModel('here/pin', () => ({ available: true }), {
+    message,
+    hello: hello.promise,
+  });
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.text).toBe(message);
+  await act(async () => hello.resolve());
+  expect(backend).toHaveBeenCalledWith('model_availability', { model: 'here/pin' });
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.text).toBe(message);
+});
+
+it.each(['creation', 'model check'])(
+  'holds a Chief when its owner disconnects during %s',
+  async (phase) => {
+    const creation = deferred<void>();
+    const check = deferred<Availability>();
+    const id = await startWithModel(
+      'there/slow',
+      () => check.promise,
+      { linked: true },
+      creation.promise,
+    );
+    if (phase === 'model check') {
+      await act(async () => creation.resolve());
+      expect(backend).toHaveBeenCalledWith('model_availability', {
+        model: 'there/slow',
+        host: 'vm',
+      });
+    }
+    const connected = hostsSnapshot();
+    await act(async () => setHostsForTest({ ...connected, hosts: [] }));
+    if (phase === 'creation') await act(async () => creation.resolve());
+    await act(async () => check.resolve({ available: true }));
+    expect(appAction).toHaveBeenCalledWith({ action: 'set_delegate', id, delegate: true });
+    expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+    expect(firstSends()).toHaveLength(0);
+    await act(async () => setHostsForTest(connected));
+    expect(firstSends()).toHaveLength(0);
+  },
+);
+
+it('still sends locally after an older daemon confirms an empty capability list', async () => {
+  const id = await startWithModel('legacy/local', () => ({ available: false }), { legacy: true });
+  expect(backend).not.toHaveBeenCalledWith('model_availability', expect.anything());
+  expect(firstSends()).toHaveLength(1);
+  expect(cachedComposerDraft(id)?.text).toBe('');
+});
+
+it('checks the linked host’s confirmed model instead of the local default', async () => {
+  const id = await startWithModel('there/pin', () => ({ available: false }), { linked: true });
+  expect(createsOf()[0][2]).not.toHaveProperty('model');
+  expect(backend).toHaveBeenCalledWith('model_availability', { model: 'there/pin', host: 'vm' });
+  expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+  expect(firstSends()).toHaveLength(0);
+});
+
+it('does not queue another send while the Chief waits for a model check', async () => {
+  const gate = deferred<Availability>();
+  const id = await startWithModel('custom/offline', () => gate.promise);
+  await act(async () => container.querySelector<HTMLButtonElement>('.composer .send')!.click());
+  await act(async () => gate.resolve({ available: false }));
+  expect(firstSends()).toHaveLength(0);
+  expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+});
+
+it.each([true, null])(
+  'starts once after slow discovery of a custom model (available %s)',
+  async (available) => {
+    const gate = deferred<Availability>();
+    const id = await startWithModel('custom/coder', () => gate.promise);
+    expect(firstSends()).toHaveLength(0);
+    expect(cachedComposerDraft(id)?.text).toBe('/chief-of-staff');
+    await act(async () => container.querySelector<HTMLButtonElement>('.composer .send')!.click());
+    await act(async () => gate.resolve({ available }));
+    expect(firstSends()).toHaveLength(1);
+    expect(firstSends()[0][1]?.message).toMatchObject({ threadId: id, prompt: '/chief-of-staff' });
+    expect(cachedComposerDraft(id)?.text).toBe('');
+  },
+);
+
+it.each([false, true])(
+  'an older daemon knows only its own empty provider list (linked %s)',
+  async (linked) => {
+    const id = await startWithModel('legacy/choice', () => ({ available: false }), {
+      linked,
+      legacy: true,
+      noProviders: true,
+    });
+    expect(backend).not.toHaveBeenCalledWith('model_availability', expect.anything());
+    expect(firstSends()).toHaveLength(linked ? 1 : 0);
+    expect(cachedComposerDraft(id)?.text).toBe(linked ? '' : '/chief-of-staff');
+    expect(!!container.querySelector('.setup-prompt')).toBe(!linked);
+  },
+);
 
 it('defaults missing providers from an older daemon without fabricating optional capabilities', async () => {
   const olderConfig: Record<string, unknown> = {

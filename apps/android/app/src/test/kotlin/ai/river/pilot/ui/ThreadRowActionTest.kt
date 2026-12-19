@@ -87,7 +87,7 @@ class ThreadRowActionTest {
         val staff = WarpSection("staff", "mac", "staff", Placement.Active, "Staff", 1, listOf(row))
         val section = mutableStateOf(staff)
         val editable = mutableStateOf(false)
-        compose.setContent { RiverPilotTheme { ProjectHeader(section.value, editable.value, onToggle = {}) {} } }
+        compose.setContent { RiverPilotTheme { ProjectHeader(section.value, editable.value, setOf(row.hostId), onToggle = {}) {} } }
         val count = compose.onNodeWithContentDescription("1 Working", useUnmergedTree = true)
         val end = compose.onRoot().getBoundsInRoot().right.value
         assertEquals(16f, end - count.getBoundsInRoot().right.value, 1f)
@@ -508,7 +508,14 @@ class ThreadListPlacementJourneyTest : RiverPilotJourneyBase() {
         }
         host.publishMacs(includeSecond = true)
         compose.runOnIdle { model.store.resync(host.id) }
-        settled { model.store.host(host.secondHost)?.hasCurrentSnapshot == true }
+        // The VM can render in its own section before the Mac adds it to the shared sidebar.
+        // Wait for both snapshots so regrouping cannot dispose the row during the long press.
+        settled {
+            val mac = model.store.host(host.id)
+            mac?.hasCurrentSnapshot == true &&
+                mac.snapshot?.sidebarThreads?.any { it.host == host.secondHost && it.id == vmThreadId } == true &&
+                model.store.host(host.secondHost)?.hasCurrentSnapshot == true
+        }
         waitFor("thread-$vmThreadId")
 
         // Case A: ordering host (mac) has placementEdits=true, owning host (VM) lacks it -> VM row hides items.

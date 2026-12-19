@@ -405,7 +405,7 @@ async fn live() -> Result<Live> {
     // to Iroh from phones.toml, as its first start writes them.
     crate::config::patch(&core, json!({"connections": direct_only(0)})).await?;
     fs_err::write(
-        crate::config::moved_marker_path(&crate::config::file()),
+        crate::config::moved_marker_path(&crate::phones::test_config_file()),
         "moved\n",
     )?;
     crate::config::patch(
@@ -700,7 +700,7 @@ async fn a_moved_phone_carries_on_over_wss_after_a_rollback_and_moves_again() ->
 
     // Rolled back: a build from before Iroh reads phones.toml and the rows
     // only. Without connections.toml this daemon does just that.
-    let connections_file = crate::config::connections_path(&crate::config::file());
+    let connections_file = crate::config::connections_path(&crate::phones::test_config_file());
     let kept = fs_err::read_to_string(&connections_file)?;
     fs_err::remove_file(&connections_file)?;
     crate::config::reload(&live.core);
@@ -1108,7 +1108,9 @@ async fn phones_go_off_once_the_last_one_is_disconnected() -> Result<()> {
     assert_eq!(live.on(), None);
     live.rested().await?;
     // A build from before Iroh reads this file alone after a rollback.
-    let older = fs_err::read_to_string(crate::config::Phones::path(&crate::config::file()))?;
+    let older = fs_err::read_to_string(crate::config::Phones::path(
+        &crate::phones::test_config_file(),
+    ))?;
     assert!(older.contains("enabled = false"), "{older}");
     Ok(())
 }
@@ -1633,7 +1635,7 @@ async fn a_connections_change_is_refused_while_the_move_waits_and_older_phones_s
     );
     assert!(core.state.config.lock().connections.is_none());
     assert!(
-        !crate::config::connections_path(&crate::config::file()).exists(),
+        !crate::config::connections_path(&crate::phones::test_config_file()).exists(),
         "nothing written from the defaults"
     );
     let answer = answered_on_wss(&mut socket, live.call(1)).await?;
@@ -1687,7 +1689,7 @@ async fn turning_phones_off_while_the_move_waits_leaves_it_waiting() -> Result<(
         core.state.config.lock().phones_moving.as_deref(),
         Some("pending.invalid")
     );
-    assert!(!crate::config::connections_path(&crate::config::file()).exists());
+    assert!(!crate::config::connections_path(&crate::phones::test_config_file()).exists());
     let refused = crate::config::patch(&core, json!({"connections": {"phones": true}}))
         .await
         .expect_err("refused while the move waits, phones off too");
@@ -1719,7 +1721,7 @@ async fn a_phones_off_start_with_a_name_that_does_not_resolve_stays_unmigrated()
         core.state.config.lock().phones_moving.as_deref(),
         Some("pending.invalid")
     );
-    assert!(!crate::config::connections_path(&crate::config::file()).exists());
+    assert!(!crate::config::connections_path(&crate::phones::test_config_file()).exists());
     Ok(())
 }
 
@@ -1768,7 +1770,7 @@ async fn turning_phones_off_and_on_while_the_move_waits_keeps_the_older_path() -
         core.state.config.lock().phones_moving.as_deref(),
         Some("127.0.0.1")
     );
-    assert!(!crate::config::connections_path(&crate::config::file()).exists());
+    assert!(!crate::config::connections_path(&crate::phones::test_config_file()).exists());
 
     // Off for certain before on again: the listener's state still reads
     // the start before until its loop has stopped it.
@@ -1784,7 +1786,7 @@ async fn turning_phones_off_and_on_while_the_move_waits_keeps_the_older_path() -
     assert!(welcome.get("iroh").is_none(), "no endpoint before the move");
     let answer = answered_on_wss(&mut socket, live.call(1)).await?;
     assert_eq!(answer["type"], "result", "the older path is back: {answer}");
-    assert!(!crate::config::connections_path(&crate::config::file()).exists());
+    assert!(!crate::config::connections_path(&crate::phones::test_config_file()).exists());
 
     // The address resolves: the move keeps it, and maps no port. Hold the
     // endpoint down so the migration does not start a background UDP bind.
@@ -1832,9 +1834,11 @@ async fn phone_migrate_is_refused_unless_the_move_waits() -> Result<()> {
 
     // A computer that never used phones.toml has nothing to move: this
     // one's settings without connections.toml or phones.toml.
-    let file = crate::config::connections_path(&crate::config::file());
+    let file = crate::config::connections_path(&crate::phones::test_config_file());
     fs_err::remove_file(&file)?;
-    fs_err::remove_file(crate::config::Phones::path(&crate::config::file()))?;
+    fs_err::remove_file(crate::config::Phones::path(
+        &crate::phones::test_config_file(),
+    ))?;
     crate::config::reload(&live.core);
     assert!(live.core.state.config.lock().phones_moving.is_none());
     let refused = crate::phones::backend(&live.core, "phone_migrate", &json!({"listen": "all"}))
@@ -1962,14 +1966,14 @@ async fn phones_moved_says_a_computer_came_from_phones_toml() -> Result<()> {
     // An older window turns phones off: that writes a phones.toml, and the
     // computer still never moved.
     crate::config::patch(&core, json!({"phones": {"enabled": false}})).await?;
-    assert!(crate::config::Phones::path(&crate::config::file()).exists());
+    assert!(crate::config::Phones::path(&crate::phones::test_config_file()).exists());
     assert!(
         !moved(&core),
         "a fresh install, after an older window's off"
     );
 
     // A computer from before Iroh, listening on 0.0.0.0.
-    let file = crate::config::file();
+    let file = crate::phones::test_config_file();
     fs_err::remove_file(crate::config::connections_path(&file))?;
     crate::config::patch(
         &core,
@@ -2118,7 +2122,7 @@ async fn the_move_takes_phones_toml_as_it_is_when_it_writes() -> Result<()> {
     );
     assert_eq!(moved.port, port);
 
-    let file = crate::config::connections_path(&crate::config::file());
+    let file = crate::config::connections_path(&crate::phones::test_config_file());
     fs_err::remove_file(&file)?;
     crate::config::reload(&core);
     crate::config::patch(&core, json!({"phones": {"address": "127.0.0.2"}})).await?;
@@ -2386,7 +2390,7 @@ async fn a_full_reset_by_an_older_build_leaves_no_iroh_identity() -> Result<()> 
     crate::iroh_key::record_host(root.path(), "the-host-before-the-reset")?;
     let notice = root.path().join("phones-relays-notice");
     fs_err::write(&notice, "relays\n")?;
-    let marker = crate::config::moved_marker_path(&crate::config::file());
+    let marker = crate::config::moved_marker_path(&crate::phones::test_config_file());
     fs_err::create_dir_all(marker.parent().context("the settings directory")?)?;
     fs_err::write(&marker, "moved\n")?;
     assert!(
@@ -2555,7 +2559,7 @@ struct OlderPhones {
 }
 
 fn older_phones() -> Result<Option<OlderPhones>> {
-    let path = crate::config::Phones::path(&crate::config::file());
+    let path = crate::config::Phones::path(&crate::phones::test_config_file());
     if !path.exists() {
         return Ok(None);
     }
@@ -2685,7 +2689,7 @@ async fn a_list_computer_provides_a_rollback_fallback_and_a_rollback_serves_it()
     assert_eq!(crate::phones::listening(), None, "never served here");
     assert!(!tcp_open(port).await, "nothing listens on the fallback");
     assert!(
-        !crate::config::moved_marker_path(&crate::config::file()).exists(),
+        !crate::config::moved_marker_path(&crate::phones::test_config_file()).exists(),
         "a phone paired over Iroh never marks the computer as one that served wss://"
     );
     // Phones off and on in Settings turns phones.toml's switch too, and this
@@ -2707,7 +2711,9 @@ async fn a_list_computer_provides_a_rollback_fallback_and_a_rollback_serves_it()
     // Rolled back: no connections.toml, so this daemon serves phones.toml
     // alone, as a build from before Iroh does; the move is held back.
     crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
-    fs_err::remove_file(crate::config::connections_path(&crate::config::file()))?;
+    fs_err::remove_file(crate::config::connections_path(
+        &crate::phones::test_config_file(),
+    ))?;
     crate::config::reload(&core);
     wait_until(|| {
         crate::phones::status(&core).is_ok_and(|status| status["listener"]["state"] == "listening")
@@ -2818,9 +2824,9 @@ async fn a_phone_paired_during_a_rollback_reaches_the_update() -> Result<()> {
     let (app, session, _) = pair_with_allow(&core, &ada, None).await?;
     session.shutdown();
     app.shutdown();
-    let marker = crate::config::moved_marker_path(&crate::config::file());
+    let marker = crate::config::moved_marker_path(&crate::phones::test_config_file());
     assert!(
-        !crate::phones::mark_a_rollbacks_pairing(&core, &crate::config::file())?,
+        !crate::phones::mark_a_rollbacks_pairing(&core, &crate::phones::test_config_file())?,
         "only Iroh pairings: never marked"
     );
     assert!(!marker.exists());
@@ -2828,7 +2834,7 @@ async fn a_phone_paired_during_a_rollback_reaches_the_update() -> Result<()> {
     // A rollback: the older build serves phones.toml, and pairs Bob there,
     // writing a row of its own (no transport key).
     crate::phones::HOLD_MIGRATION.store(true, std::sync::atomic::Ordering::SeqCst);
-    let connections_file = crate::config::connections_path(&crate::config::file());
+    let connections_file = crate::config::connections_path(&crate::phones::test_config_file());
     let kept = fs_err::read_to_string(&connections_file)?;
     fs_err::remove_file(&connections_file)?;
     // The endpoint's states as Settings hears them, from here: the
@@ -3003,12 +3009,12 @@ async fn a_row_whose_transport_key_another_took_never_marks_the_computer() -> Re
     );
 
     assert!(
-        !crate::phones::mark_a_rollbacks_pairing(&core, &crate::config::file())?,
+        !crate::phones::mark_a_rollbacks_pairing(&core, &crate::phones::test_config_file())?,
         "a row whose key another took is no rollback's pairing"
     );
     // So nothing the marker would turn on: the settings, read again, say
     // phones never moved, and wss:// is not served.
-    let marker = crate::config::moved_marker_path(&crate::config::file());
+    let marker = crate::config::moved_marker_path(&crate::phones::test_config_file());
     assert!(!marker.exists(), "the computer was marked");
     crate::config::reload(&core);
     assert!(!core.state.config.lock().phones_moved, "phonesMoved");
@@ -3422,7 +3428,7 @@ async fn river_pilot_running_closed_starts_no_phones_and_writes_nothing_for_them
     let statuses = Arc::new(Statuses::default());
     let core = core_with(root.path(), statuses)?;
     let key = Arc::as_ptr(&core.state) as usize;
-    let file = crate::config::file();
+    let file = crate::phones::test_config_file();
     let on = direct_only(0);
     crate::config::patch_connections(&file, on.clone())?;
     let connections = fs_err::read(crate::config::connections_path(&file))?;
@@ -3505,7 +3511,7 @@ async fn a_move_and_a_key_reset_are_refused_while_river_pilot_runs_closed() -> R
     let _guard = crate::phones::lock_for_test().await;
     let root = tempfile::tempdir()?;
     let core = core(root.path())?;
-    let file = crate::config::file();
+    let file = crate::phones::test_config_file();
     crate::config::patch(
         &core,
         json!({"phones": {"enabled": true, "address": "127.0.0.1", "port": CONFIG_PORT}}),
@@ -5243,7 +5249,7 @@ async fn direct_pair_auto_enables_phones_live_without_dropping_host_link_and_res
     let shared_caller_core = crate::projector_tests::core(shared_caller_root.path())?;
 
     // Write connections.toml WITHOUT a `phones` key (unset) on loopback.
-    let connections_file = crate::config::connections_path(&crate::config::file());
+    let connections_file = crate::config::connections_path(&crate::phones::test_config_file());
     fs_err::create_dir_all(connections_file.parent().context("config dir")?)?;
     fs_err::write(
         &connections_file,
@@ -5719,7 +5725,7 @@ async fn direct_pair_auto_enables_from_absent_connections_respects_migration_and
         })?;
     }
 
-    let config_file = crate::config::file();
+    let config_file = crate::phones::test_config_file();
     let connections_file = crate::config::connections_path(&config_file);
     let phones_file = crate::config::Phones::path(&config_file);
     assert!(!connections_file.exists());
@@ -6023,7 +6029,7 @@ async fn direct_pair_is_refused_after_every_explicit_off_path_from_unset() -> Re
         ..PairedPhone::default()
     })?;
 
-    let config_file = crate::config::file();
+    let config_file = crate::phones::test_config_file();
     let connections_file = crate::config::connections_path(&config_file);
     let phones_file = crate::config::Phones::path(&config_file);
     let supervise = spawn_supervised(crate::phones::supervise(peer_core.clone()));
@@ -6794,7 +6800,7 @@ fn seed_paired_phone(core: &Core) -> Result<()> {
 }
 
 fn saved_phones_switch() -> Result<Option<bool>> {
-    let file = crate::config::connections_path(&crate::config::file());
+    let file = crate::config::connections_path(&crate::phones::test_config_file());
     let connections: river_pilot_net::settings::Connections =
         toml::from_str(&fs_err::read_to_string(file)?)?;
     Ok(connections.phones)
@@ -6944,7 +6950,7 @@ async fn fallback_provisioning_keeps_unset_phones_none() -> Result<()> {
 
     assert_eq!(saved_phones_switch()?, None);
     let table: toml::Table = toml::from_str(&fs_err::read_to_string(
-        crate::config::connections_path(&crate::config::file()),
+        crate::config::connections_path(&crate::phones::test_config_file()),
     )?)?;
     assert!(
         !table.contains_key("phones"),
@@ -7162,7 +7168,7 @@ async fn stale_probe_lease_drop_never_turns_phones_off_after_newer_enable() -> R
         let _ = save_entered_tx.send(());
         crate::config::patch_at(
             &core_for_save,
-            &crate::config::file(),
+            &crate::phones::test_config_file(),
             json!({"connections": {"phones": true}}),
         )
     });
@@ -7228,7 +7234,7 @@ async fn stale_probe_lease_drop_never_re_enables_phones_after_newer_disable() ->
         let _ = save_entered_tx.send(());
         crate::config::patch_at(
             &core_for_save,
-            &crate::config::file(),
+            &crate::phones::test_config_file(),
             json!({"connections": {"phones": false}}),
         )
     });

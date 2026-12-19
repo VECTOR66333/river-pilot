@@ -605,9 +605,14 @@ pub const TEAM_SHARING_HUMAN_APPROVAL: &str = "team_sharing_human_approval";
 /// Withheld from `shared-daemon.toml` links and clients.
 pub const TEAM_SHARING_MANAGEMENT: &str = "team_sharing_management";
 
+/// A daemon capability: serves the `Actor::User` OSS team peer/pairing/metrics RPCs.
+/// Withheld from `shared-daemon.toml` links and clients (`TEAM_SHARING` stays
+/// unadvertised until activation).
+pub const TEAM_SHARING_PEERS: &str = "team_sharing_peers";
+
 /// Capabilities that require a mutual `Actor::Peer` session and are withheld
 /// from one-way shared-daemon client links.
-pub const PEER_ONLY_CAPABILITIES: [&str; 11] = [
+pub const PEER_ONLY_CAPABILITIES: [&str; 12] = [
     HOST_RUN,
     ROOT_WARP_MOVES,
     THREAD_HANDOFF,
@@ -619,6 +624,7 @@ pub const PEER_ONLY_CAPABILITIES: [&str; 11] = [
     TEAM_SHARING,
     TEAM_SHARING_HUMAN_APPROVAL,
     TEAM_SHARING_MANAGEMENT,
+    TEAM_SHARING_PEERS,
 ];
 
 /// A client capability: this window was launched in isolated shared-client

@@ -656,18 +656,32 @@ pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool)
 /// `requests`, any non-quiescent current external-team request exists, or any
 /// non-purged thread / peer-outbox row persists the core `local_only` flag;
 /// else `2`.
+/// Indexed fence query matching `requests_external_team_undelivered` so `save_thread`
+/// and status sync never scan the full `requests` history.
+pub(crate) const UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(body,'$.externalTeamCaller.requestId'),'')!='')";
+
+/// Returns `9` while any unsettled/resumable `Caller::ExternalTeam` row or
+/// undelivered external reply (`externalReplyDelivered = false`) exists (so
+/// pre-3b-1c builds capped at `2..=8` cannot open the DB and drop replies),
+/// `8` while active team shares exist (blocking pre-Team `2..=7` builds),
+/// `6` while any non-purged thread / peer-outbox row persists `local_only`,
+/// else `2`.
 pub(crate) fn external_caller_fence(conn: &rusqlite::Connection) -> Result<i64> {
     let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)";
     let has = |t: &str| conn.query_row(q, [t], |r| r.get::<_, bool>(0));
     let ex =
         |sql: &str, p: &[&dyn rusqlite::ToSql]| conn.query_row(sql, p, |r| r.get::<_, bool>(0));
-    if has("maintenance")? && ex(FENCE_SQL, &[&FENCE_TASK])? {
-        return Ok(8);
-    }
     let (has_req, has_th) = (has("requests")?, has("threads")?);
     const EXT_Q: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='external_team')";
-    if has_req && (ex(EXT_Q, &[])? || (has_th && ex(RESUMABLE_EXTERNAL_TEAM_FENCE_SQL, &[])?)) {
-        return Ok(6);
+    if has_req
+        && (ex(EXT_Q, &[])?
+            || ex(UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL, &[])?
+            || (has_th && ex(RESUMABLE_EXTERNAL_TEAM_FENCE_SQL, &[])?))
+    {
+        return Ok(9);
+    }
+    if has("maintenance")? && ex(FENCE_SQL, &[&FENCE_TASK])? {
+        return Ok(8);
     }
     const TH_Q: &str = "SELECT EXISTS(SELECT 1 FROM threads WHERE json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0 AND EXISTS(SELECT 1 FROM json_each(json_extract(body,'$.flags')) WHERE value=?1))";
     let th_q = if has("purged_threads")? {
@@ -2160,6 +2174,13 @@ pub fn enqueue_external_turn(
                 input.external_request_id
             );
         } else {
+            // Carry external request_id on Caller only for `Request` turns; `Message` turns
+            // never expect a DeliverResult reply (dedup still uses `request_uuid` above).
+            let reply_req_id = if input.kind == ExternalContextKind::Request {
+                input.external_request_id
+            } else {
+                ""
+            };
             let (msg, _) = store.with_durable_commit(|store| {
                 store.enqueue_request(
                     input.thread_id,
@@ -2169,7 +2190,7 @@ pub fn enqueue_external_turn(
                     crate::delegation::Caller::external_team(
                         input.caller,
                         input.share_id,
-                        input.external_request_id,
+                        reply_req_id,
                     ),
                     Some(request_uuid),
                 )

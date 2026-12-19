@@ -2114,6 +2114,7 @@ impl Store {
                     "canceled",
                     None,
                     None,
+                    false,
                 )?;
                 crate::store::sync_flag_schema_version_conn(&store.conn)?;
             } else {

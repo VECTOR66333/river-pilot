@@ -1,10 +1,6 @@
 package ai.river.pilot.ui
 
-import ai.river.pilot.kit.Attachment
-import ai.river.pilot.kit.RelayClient
-import ai.river.pilot.kit.RiverPilotJson
-import ai.river.pilot.kit.ThreadStore
-import ai.river.pilot.kit.WebSocketConnection
+import ai.river.pilot.R
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -14,23 +10,18 @@ import android.database.Cursor
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import androidx.compose.material3.TextButton
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
 import java.io.File
 import java.util.Base64
 import java.util.concurrent.LinkedBlockingQueue
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -44,19 +35,18 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class ChatImagePasteTest {
-    @get:Rule val compose = createComposeRule()
+class ChatImagePasteTest : RiverPilotJourneyBase() {
     @get:Rule val temp = TemporaryFolder()
 
-    private class ImageProvider : ContentProvider() {
+    internal class ImageProvider : ContentProvider() {
         lateinit var image: File
         var mime = "image/png"
         var opens = 0
+        var readable = true
 
         override fun onCreate() = true
 
@@ -72,6 +62,7 @@ class ChatImagePasteTest {
 
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             opens++
+            if (!readable) throw SecurityException("Test grant revoked")
             return ParcelFileDescriptor.open(image, ParcelFileDescriptor.MODE_READ_ONLY)
         }
 
@@ -110,7 +101,7 @@ class ChatImagePasteTest {
     }
 
     @Test
-    fun onlyExplicitPasteReadsTheImageAndStagesItWithoutSending() {
+    fun onlyExplicitPasteWithAValidGrantStagesTheImageWithoutSending() {
         val source = provider()
         source.image.outputStream().use {
             Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888)
@@ -118,80 +109,48 @@ class ChatImagePasteTest {
         }
         app.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newUri(app.contentResolver, "example", uri))
-        val calls = LinkedBlockingQueue<JsonObject>()
-        val frames = Channel<String>(Channel.UNLIMITED)
-        val socket =
-            object : WebSocketConnection {
-                override suspend fun send(text: String) {
-                    val request = RiverPilotJson.parseToJsonElement(text).jsonObject
-                    val id = request["id"] ?: return
-                    val reply =
-                        when (request["call"]?.jsonPrimitive?.content) {
-                            "snapshot" ->
-                                """{"threads":[],"items":[],"queued":[],"alerts":{},"capabilities":{"attachments":true}}"""
-                            else -> {
-                                calls.add(request)
-                                """{"path":"/saved/image","name":"screen.png","mediaType":"image/png"}"""
-                            }
-                        }
-                    frames.send("""{"type":"result","id":$id,"host":"mac","result":$reply}""")
-                }
-
-                override suspend fun receive() = frames.receive()
-
-                override suspend fun ping() = Unit
-
-                override fun close() {
-                    frames.close()
+        connect()
+        val key = open(host.runningThread)
+        val uploads = LinkedBlockingQueue<Pair<String, JsonObject>>()
+        host.replyToCall = { computer, call, args ->
+            if (call != "save_attachment") null
+            else {
+                uploads.add(computer to args)
+                buildJsonObject {
+                    put("path", "/saved/image")
+                    put("name", "screen.png")
+                    put("mediaType", "image/png")
                 }
             }
-        val scope = CoroutineScope(Dispatchers.Main.immediate)
-        val relay =
-            RelayClient(
-                "wss://fixture.invalid/client",
-                { socket },
-                Dispatchers.Default.limitedParallelism(1),
-            )
-        val store = ThreadStore(relay, scope, Dispatchers.Default)
-        val attached = LinkedBlockingQueue<Attachment>()
-        try {
-            compose.runOnUiThread { store.start() }
-            frames.trySend(
-                """{"type":"hosts","hosts":[{"id":"mac","name":"Mac","protocol":1,"version":"1.0"}]}"""
-            )
-            compose.waitUntil(5000) {
-                ShadowLooper.idleMainLooper()
-                store.host("mac")?.hasCurrentSnapshot == true
-            }
-            compose.setContent {
-                RiverPilotTheme {
-                    val attacher =
-                        rememberAttacher(store, "mac", enabled = true, room = 1) {
-                            attached.add(it)
-                        }
-                    TextButton(onClick = attacher.attach, modifier = Modifier.testTag("choose")) {}
-                }
-            }
-            compose.onNodeWithTag("choose").performClick()
-            assertEquals(0, source.opens)
-            assertTrue(calls.isEmpty())
-            compose.onNodeWithTag("paste-image").performClick()
-            compose.waitUntil(5000) {
-                ShadowLooper.idleMainLooper()
-                attached.isNotEmpty()
-            }
-            assertEquals("/saved/image", attached.single().path)
-            val upload = calls.single()
-            assertEquals("save_attachment", upload.getValue("call").jsonPrimitive.content)
-            val args = upload.getValue("args").jsonObject
-            assertEquals("image/png", args.getValue("mediaType").jsonPrimitive.content)
-            assertArrayEquals(
-                source.image.readBytes(),
-                Base64.getDecoder().decode(args.getValue("bytesBase64").jsonPrimitive.content),
-            )
-        } finally {
-            scope.cancel()
-            runBlocking { relay.close() }
         }
+        val prompt = "Keep the draft through a failed paste"
+        val composer = compose.onNodeWithTag("composer")
+        composer.performTextReplacement(prompt)
+        val draft = model.messageDraft(key)
+        val attach = compose.onNodeWithTag("attach")
+        attach.performClick()
+        assertEquals(0, source.opens)
+        assertTrue(uploads.isEmpty())
+        source.readable = false
+        compose.onNodeWithTag("paste-image").performClick()
+        val error = app.getString(R.string.attach_paste_unavailable)
+        settled { compose.onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(1, source.opens)
+        assertTrue(uploads.isEmpty() && draft.attachments.isEmpty())
+        composer.assertTextContains(prompt)
+        source.readable = true
+        attach.performClick()
+        compose.onNodeWithTag("paste-image").performClick()
+        settled { draft.attachments.isNotEmpty() }
+        assertEquals("/saved/image", draft.attachments.single().path)
+        composer.assertTextContains(prompt)
+        assertTrue(host.sends.isEmpty())
+        val (computer, args) = uploads.single()
+        assertEquals(key.host, computer)
+        assertEquals("image/png", args.getValue("mediaType").jsonPrimitive.content)
+        assertArrayEquals(
+            source.image.readBytes(),
+            Base64.getDecoder().decode(args.getValue("bytesBase64").jsonPrimitive.content),
+        )
     }
 }

@@ -13,6 +13,7 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.owner
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -286,11 +287,29 @@ object StatusColors {
             Attention.Idle -> MaterialTheme.colorScheme.outlineVariant
         }
 
-    // The ordering Mac supplies an index. Both mobile clients use the same hues for a project.
-    private val warps = listOf(250, 155, 65, 305, 20, 200, 350, 110, 300, 280, 325, 350, 27, 10)
-        .map { hue -> Color.hsv(hue.toFloat(), saturation = 0.42f, value = 0.62f) }
+    // Desktop --warp-N colors converted from OKLCH to sRGB, as in iOS Theme.swift.
+    private val warps = listOf(
+        Color(0xFF4675A4) to Color(0xFF8AB5E3),
+        Color(0xFF42815A) to Color(0xFF88C19B),
+        Color(0xFF966634) to Color(0xFFD5A77B),
+        Color(0xFF7E649C) to Color(0xFFBDA5DA),
+        Color(0xFF9F5B5C) to Color(0xFFE09D9C),
+        Color(0xFF118186) to Color(0xFF6FC1C5),
+        Color(0xFF995B79) to Color(0xFFD99CB8),
+        Color(0xFF757633) to Color(0xFFB4B67A),
+        Color(0xFF7233BB) to Color(0xFFB88DFF),
+        Color(0xFF5449D0) to Color(0xFF979CFF),
+        Color(0xFF9827A0) to Color(0xFFDF7BE5),
+        Color(0xFFB8217C) to Color(0xFFF780BC),
+        Color(0xFFBE1219) to Color(0xFFFF7266),
+        Color(0xFFA90042) to Color(0xFFF55A7D),
+    )
 
-    fun warp(index: Int): Color = warps[(kotlin.math.abs(index.toLong()) % warps.size).toInt()]
+    @Composable
+    fun warp(index: Int): Color {
+        val (light, dark) = warps[kotlin.math.abs(index % warps.size)]
+        return if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) dark else light
+    }
 
 }
 
@@ -457,25 +476,58 @@ private fun MarkdownBlockView(block: MarkdownBlock) {
                     }
                 }
             }
-        is MarkdownBlock.Table ->
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                // One column of cells per table column keeps the cells of a column the same width.
-                block.header.forEachIndexed { column, heading ->
-                    Column(Modifier.width(IntrinsicSize.Max), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        InlineText(heading, MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold))
-                        HorizontalDivider()
-                        for (row in block.rows) InlineText(row.getOrNull(column).orEmpty(), MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
+        is MarkdownBlock.Table -> MarkdownTable(block)
         MarkdownBlock.Rule -> HorizontalDivider(Modifier.fillMaxWidth())
     }
 }
 
 @Composable
+private fun MarkdownTable(block: MarkdownBlock.Table) {
+    val body = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum")
+    val heading = body.copy(fontWeight = FontWeight.SemiBold)
+    Row(
+        Modifier.clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        block.header.forEachIndexed { column, header ->
+            val numeric = remember(block, column) {
+                block.rows.all { row ->
+                    val value = MarkdownParser.plain(row.getOrNull(column).orEmpty())
+                    value.isBlank() || (value.any(Char::isDigit) && value.none(Char::isLetter))
+                }
+            }
+            val alignment = if (numeric) Alignment.CenterEnd else Alignment.CenterStart
+            val cell = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+            Column(Modifier.widthIn(min = 96.dp).width(IntrinsicSize.Max)) {
+                Box(Modifier.background(MaterialTheme.colorScheme.surfaceContainer).then(cell), contentAlignment = alignment) {
+                    InlineText(header, heading)
+                }
+                for (row in block.rows) {
+                    HorizontalDivider(thickness = 0.5.dp)
+                    Box(cell, contentAlignment = alignment) {
+                        InlineText(row.getOrNull(column).orEmpty(), body)
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal val LocalCopyMessage = staticCompositionLocalOf<(Context, String, String) -> Unit> {
+    { context, label, text ->
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+}
+
+internal data class CodeDisplay(val wrapped: Boolean = false, val expanded: Boolean = false)
+internal val LocalCodeDisplay = staticCompositionLocalOf { CodeDisplay() }
+
+@Composable
 private fun CodeBlock(block: MarkdownBlock.Code) {
-    var wrapped by remember { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf(false) }
+    val display = LocalCodeDisplay.current
+    var wrapped by remember { mutableStateOf(display.wrapped) }
+    var expanded by remember { mutableStateOf(display.expanded) }
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
         CodeHeader(block, wrapped, onWrap = { wrapped = !wrapped }, expanded = false) { expanded = true }
         CodeText(block, wrapped)
@@ -495,7 +547,7 @@ private fun CodeBlock(block: MarkdownBlock.Code) {
 @Composable
 private fun CodeText(block: MarkdownBlock.Code, wrapped: Boolean) {
     val horizontal = rememberScrollState()
-    Box(if (wrapped) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
+    Box(if (wrapped) Modifier.fillMaxWidth().testTag("wrapped-code") else Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
         MarkableText(
             block, AnnotatedString(block.text), MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
             Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
@@ -513,6 +565,7 @@ private fun CodeHeader(
     onToggle: () -> Unit,
 ) {
     val context = LocalContext.current
+    val copy = LocalCopyMessage.current
     var copied by remember(block.text) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -537,8 +590,7 @@ private fun CodeHeader(
             TextButton(
                 onClick = {
                     runCatching {
-                        context.getSystemService(ClipboardManager::class.java)
-                            .setPrimaryClip(ClipData.newPlainText(block.language ?: "code", block.text))
+                        copy(context, block.language ?: "code", block.text)
                         copied = true
                     }
                 },
@@ -652,7 +704,7 @@ internal fun HistoryPreview(text: String) {
         }
         buildAnnotatedString { append(inline, InlineStyles(null, code, null)) }
     }
-    Text(preview, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 2,
+    Text(preview, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 3,
         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
 }
 

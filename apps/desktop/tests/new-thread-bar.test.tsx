@@ -3,6 +3,14 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { NewThreadBar, startThreadWith } from '../src/NewThreadBar';
+import {
+  cachedComposerDraft,
+  seedComposerDraft,
+  settledDraft,
+  updateComposerDraft,
+} from '../src/composerDrafts';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => true) }));
 
 let container: HTMLElement;
 let root: Root;
@@ -87,24 +95,72 @@ test('a second Enter while the thread is being created starts nothing more', asy
 });
 
 test('a send that fails after the thread exists leaves the prompt in that thread', async () => {
-  const kept: [string, string][] = [];
   const steps = {
-    create: async () => 'new-thread',
+    create: async () => ({ id: 'new-thread', model: 'local/code' }),
+    prepare: async () => true,
     send: vi.fn(async () => {
       throw new Error('the link dropped');
     }),
-    keep: (threadId: string, prompt: string) => kept.push([threadId, prompt]),
   };
   await expect(startThreadWith('Fix the build', steps)).rejects.toThrow('the link dropped');
-  expect(steps.send).toHaveBeenCalledWith('new-thread', 'Fix the build');
-  expect(kept).toEqual([['new-thread', 'Fix the build']]);
+  expect(steps.send).toHaveBeenCalledWith('new-thread', 'Fix the build', expect.any(Number));
+  expect(cachedComposerDraft('new-thread')?.text).toBe('Fix the build');
 });
 
 test('no thread made keeps the prompt in the box, and a sent one moves nowhere', async () => {
-  const keep = vi.fn();
+  const prepare = vi.fn(async () => true);
   const send = vi.fn(async () => {});
-  expect(await startThreadWith('Hi', { create: async () => undefined, send, keep })).toBe(false);
+  expect(await startThreadWith('Hi', { create: async () => undefined, send, prepare })).toBe(false);
+  expect(prepare).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
-  expect(await startThreadWith('Hi', { create: async () => 't', send, keep })).toBe(true);
-  expect(keep).not.toHaveBeenCalled();
+  const create = async () => ({ id: 't', model: 'local/code' });
+  expect(await startThreadWith('Hi', { create, send, prepare })).toBe(true);
+  expect(send).toHaveBeenCalledOnce();
+  expect(cachedComposerDraft('t')?.text).toBe('');
+});
+
+test('a repeated handoff to a held thread neither merges the prompt twice nor retries', async () => {
+  const steps = {
+    create: async () => ({ id: 'held', model: 'local/code' }),
+    prepare: vi.fn(async () => false),
+    send: vi.fn(),
+  };
+  await startThreadWith('First', steps);
+  await startThreadWith('First', steps);
+  expect(cachedComposerDraft('held')?.text).toBe('First');
+  expect(steps.prepare).toHaveBeenCalledOnce();
+  expect(steps.send).not.toHaveBeenCalled();
+});
+
+test('does not replace a newer draft while the first send is being saved', async () => {
+  const create = async () => ({ id: 'slow', model: 'local/code' });
+  const next = { text: 'A newer message', attachments: [] };
+  await startThreadWith('First', {
+    create,
+    prepare: async () => true,
+    send: async (id) => seedComposerDraft(id, next),
+  });
+  expect(cachedComposerDraft('slow')).toEqual(next);
+});
+
+test('a picture added while saving keeps the file but not the sent prompt', async () => {
+  const id = 'late-picture';
+  const attachments = [{ path: '/a.png', name: 'Image 1', mediaType: 'image/png' }];
+  await startThreadWith('First', {
+    create: async () => ({ id, model: 'local/code' }),
+    prepare: async () => true,
+    send: async () => updateComposerDraft(id, (current) => ({ ...current, attachments })),
+  });
+  expect(cachedComposerDraft(id)).toEqual({ text: '', attachments });
+  expect(await settledDraft(id)).toMatchObject({ text: '', attachments });
+});
+
+test('keeps both an automatic first message and edits to the provisional row', async () => {
+  const create = async () => ({ id: 'edited', model: 'local/code' });
+  const send = vi.fn();
+  const attachments = [{ path: '/a.png', name: 'a.png', mediaType: 'image/png' }];
+  seedComposerDraft('edited', { text: 'Follow up', attachments });
+  await startThreadWith('First', { create, prepare: async () => true, send });
+  expect(send).not.toHaveBeenCalled();
+  expect(cachedComposerDraft('edited')).toMatchObject({ text: 'First\nFollow up', attachments });
 });

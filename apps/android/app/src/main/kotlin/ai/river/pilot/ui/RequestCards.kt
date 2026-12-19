@@ -15,6 +15,7 @@ import ai.river.pilot.kit.QuestionDrafts
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadStore
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -203,19 +205,55 @@ fun QuestionCard(
     docked: Boolean = false,
     dictatingAnswer: Boolean = false,
 ) {
-    val step = rememberSaveable(item.id) { mutableIntStateOf(0) }
+    val key = ThreadKey(hostId, item.threadId)
+    val host by
+        remember(store, hostId) { store.observeHost(hostId) }
+            .collectAsStateWithLifecycle(store.host(hostId))
+    val all by drafts.drafts.collectAsStateWithLifecycle()
+    // The draft lives in `drafts`, not here: this card leaves composition when it scrolls away.
+    val draft = all[drafts.key(hostId, item)] ?: QuestionDraft()
+    val connection by store.connection.collectAsStateWithLifecycle()
     QuestionContent(
         item,
-        hostId,
-        store,
-        drafts,
-        if (docked) QuestionPlacement.Docked else QuestionPlacement.Inline,
-        step,
-        dictatingAnswer,
+        draft,
+        online = connection == ConnectionState.Open && host?.hasCurrentSnapshot == true,
+        allowSkip = host?.questionBatches == true,
+        placement = if (docked) QuestionPlacement.Docked else QuestionPlacement.Inline,
+        dictatingAnswer = dictatingAnswer,
+        onChange = { id, answer -> drafts.set(hostId, item, id, answer) },
+        onAnswer = { drafts.answer(hostId, item) },
+        onDismiss = if (host?.questionDismiss == true) ({ drafts.dismiss(hostId, item) }) else null,
+        onExplain = { id, prompt -> drafts.explain(hostId, item, id, prompt) },
+        explanation = { request ->
+            val pending by
+                remember(store, key) { store.observePending(key) }
+                    .collectAsStateWithLifecycle(
+                        remember(store, key) { store.pending.value[key].orEmpty() }
+                    )
+            val send = pending.firstOrNull { it.id == request }
+            Note(
+                stringResource(
+                    when {
+                        send == null -> R.string.question_explain_sent
+                        send.error != null -> R.string.question_explain_retry
+                        else -> R.string.question_explain_pending
+                    }
+                )
+            )
+        },
+        history = { RecordedHistory(item, hostId, store) { shown, _ -> RecordedQuestion(shown) } },
     )
 }
 
-private enum class QuestionPlacement {
+@Composable
+internal fun RecordedQuestion(item: Item) {
+    for (question in item.request?.questions.orEmpty()) {
+        MarkdownView(question.question)
+        question.answer?.let { Note(it.localizedLabel()) }
+    }
+}
+
+internal enum class QuestionPlacement {
     Inline,
     Docked,
     Sheet,
@@ -223,33 +261,32 @@ private enum class QuestionPlacement {
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun QuestionContent(
+internal fun QuestionContent(
     item: Item,
-    hostId: String,
-    store: ThreadStore,
-    drafts: QuestionDrafts,
+    draft: QuestionDraft,
+    online: Boolean,
+    allowSkip: Boolean,
     placement: QuestionPlacement,
-    stepState: MutableIntState,
     dictatingAnswer: Boolean,
+    onChange: (String, Answer) -> Unit,
+    onAnswer: () -> Unit,
+    onDismiss: (() -> Unit)?,
+    onExplain: (String, String) -> Unit,
+    explanation: @Composable (String) -> Unit,
+    history: @Composable () -> Unit,
+    stepState: MutableIntState = rememberSaveable(item.id) { mutableIntStateOf(0) },
+    initiallyReading: Boolean = false,
 ) {
     val docked = placement == QuestionPlacement.Docked
-    val host by
-        remember(store, hostId) { store.observeHost(hostId) }
-            .collectAsStateWithLifecycle(store.host(hostId))
-    val all by drafts.drafts.collectAsStateWithLifecycle()
-    // The draft lives in `drafts`, not here: this card leaves composition when it scrolls away.
-    val draft = all[drafts.key(hostId, item)] ?: QuestionDraft()
     val sending = draft.sending
     val questions = item.request?.questions.orEmpty()
-    val connection by store.connection.collectAsStateWithLifecycle()
-    val online = connection == ConnectionState.Open && host?.hasCurrentSnapshot == true
     fun settled(id: String): Boolean =
         draft.answers[id]?.let { it.isComplete || it.skipped == true } == true
     val complete = questions.isNotEmpty() && questions.all { settled(it.id) }
     var step by stepState
     val shown = step.coerceAtMost(questions.lastIndex)
     val current = questions.getOrNull(shown)
-    var reading by rememberSaveable(item.id) { mutableStateOf(false) }
+    var reading by rememberSaveable(item.id) { mutableStateOf(initiallyReading) }
     if (reading && docked && item.state == ItemState.Pending) {
         ModalBottomSheet(
             onDismissRequest = { reading = false },
@@ -283,12 +320,18 @@ private fun QuestionContent(
                 }
                 QuestionContent(
                     item,
-                    hostId,
-                    store,
-                    drafts,
+                    draft,
+                    online,
+                    allowSkip,
                     QuestionPlacement.Sheet,
-                    stepState,
                     dictatingAnswer,
+                    onChange,
+                    onAnswer,
+                    onDismiss,
+                    onExplain,
+                    explanation,
+                    history,
+                    stepState,
                 )
             }
         }
@@ -313,12 +356,7 @@ private fun QuestionContent(
         if (item.state != ItemState.Pending) {
             if (item.from != null) Note(stringResource(R.string.question_answered_for_you))
             if (item.request?.dismissed == true) Note(stringResource(R.string.question_unanswered))
-            RecordedHistory(item, hostId, store) { shown, _ ->
-                for (question in shown.request?.questions.orEmpty()) {
-                    MarkdownView(question.question)
-                    question.answer?.let { Note(it.localizedLabel()) }
-                }
-            }
+            history()
             return@Column
         }
         if (current == null) return@Column
@@ -353,24 +391,7 @@ private fun QuestionContent(
                     DockedQuestionPrompt(question.question, requestSurface) { reading = true }
                 else MarkdownView(question.question)
                 val request = draft.explanations[question.id]
-                if (request != null) {
-                    val key = ThreadKey(hostId, item.threadId)
-                    val pending by
-                        remember(store, key) { store.observePending(key) }
-                            .collectAsStateWithLifecycle(
-                                remember(store, key) { store.pending.value[key].orEmpty() }
-                            )
-                    val send = pending.firstOrNull { it.id == request }
-                    Note(
-                        stringResource(
-                            when {
-                                send == null -> R.string.question_explain_sent
-                                send.error != null -> R.string.question_explain_retry
-                                else -> R.string.question_explain_pending
-                            }
-                        )
-                    )
-                }
+                if (request != null) explanation(request)
                 val options = question.options.orEmpty()
                 if (options.isNotEmpty()) {
                     if (multiple) Note(stringResource(R.string.question_select_multiple))
@@ -378,6 +399,7 @@ private fun QuestionContent(
                         options.forEachIndexed { index, option ->
                             if (index > 0)
                                 HorizontalDivider(
+                                    modifier = Modifier.padding(start = 32.dp),
                                     thickness = 0.5.dp,
                                     color = RiverPilotPalette.border,
                                 )
@@ -389,12 +411,7 @@ private fun QuestionContent(
                                         multiple -> answer.selected + option
                                         else -> listOf(option)
                                     }
-                                drafts.set(
-                                    hostId,
-                                    item,
-                                    question.id,
-                                    answer.copy(selected = next, skipped = null),
-                                )
+                                onChange(question.id, answer.copy(selected = next, skipped = null))
                             }
                             val action =
                                 if (multiple)
@@ -412,14 +429,21 @@ private fun QuestionContent(
                                 Modifier.fillMaxWidth()
                                     .then(action)
                                     .heightIn(min = RiverPilotMetrics.touchTarget)
-                                    .testTag("option-$option"),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    .testTag("option-$option")
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (multiple)
                                     Checkbox(selected, onCheckedChange = null, enabled = !sending)
                                 else RadioButton(selected, onClick = null, enabled = !sending)
-                                Text(option, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    option,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color =
+                                        if (sending) RiverPilotPalette.muted
+                                        else RiverPilotPalette.ink,
+                                )
                             }
                         }
                     }
@@ -432,9 +456,7 @@ private fun QuestionContent(
                         )
                     BasicTextField(
                         value = answer.text,
-                        onValueChange = {
-                            drafts.set(hostId, item, question.id, Answer(answer.selected, it))
-                        },
+                        onValueChange = { onChange(question.id, Answer(answer.selected, it)) },
                         enabled = !sending,
                         maxLines = 5,
                         textStyle =
@@ -486,19 +508,19 @@ private fun QuestionContent(
             val last = shown == questions.lastIndex
             val prompt = stringResource(R.string.question_explain_prompt, question.question)
             TextButton(
-                onClick = { drafts.explain(hostId, item, question.id, prompt) },
+                onClick = { onExplain(question.id, prompt) },
                 enabled = online && !sending && question.id !in draft.explanations,
                 modifier = Modifier.testTag("explain"),
             ) {
                 Text(stringResource(R.string.question_explain))
             }
-            if (host?.questionBatches == true) {
+            if (allowSkip) {
                 TextButton(
                     onClick = {
-                        drafts.set(hostId, item, question.id, Answer(skipped = true))
+                        onChange(question.id, Answer(skipped = true))
                         val next =
                             questions.indexOfFirst { it.id != question.id && !settled(it.id) }
-                        if (next < 0) drafts.answer(hostId, item) else step = next
+                        if (next < 0) onAnswer() else step = next
                     },
                     enabled = online && !sending,
                     modifier = Modifier.testTag("skip"),
@@ -506,23 +528,30 @@ private fun QuestionContent(
                     Text(stringResource(R.string.question_skip))
                 }
             }
-            if (host?.questionDismiss == true) {
+            if (onDismiss != null) {
                 TextButton(
-                    onClick = { drafts.dismiss(hostId, item) },
+                    onClick = onDismiss,
                     enabled = online && !sending,
                     modifier = Modifier.testTag("dismiss"),
                 ) {
                     Text(stringResource(R.string.question_dismiss))
                 }
             }
+            val canAnswer =
+                online &&
+                    !sending &&
+                    !dictatingAnswer &&
+                    (if (last) complete else settled(question.id))
             Button(
-                onClick = { if (last) drafts.answer(hostId, item) else step++ },
-                enabled =
-                    online &&
-                        !sending &&
-                        !dictatingAnswer &&
-                        (if (last) complete else settled(question.id)),
+                onClick = { if (last) onAnswer() else step++ },
+                enabled = canAnswer,
                 modifier = Modifier.widthIn(min = 112.dp).testTag(if (last) "answer" else "next"),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        disabledContainerColor = Color.Transparent,
+                        disabledContentColor = RiverPilotPalette.muted,
+                    ),
+                border = if (canAnswer) null else BorderStroke(1.dp, RiverPilotPalette.quiet),
             ) {
                 Text(
                     stringResource(
@@ -590,18 +619,40 @@ fun ApprovalCard(preview: Item, hostId: String, store: ThreadStore, docked: Bool
     val online = connection == ConnectionState.Open && host?.hasCurrentSnapshot == true
     // Allow only what is shown in full: a request whose text a row cut short waits for the rest.
     val wait = ApprovalWait.of(item, item.id in failures)
+    ApprovalContent(
+        item,
+        host?.name ?: hostId,
+        docked,
+        online,
+        feedback,
+        decision?.allow,
+        onRespond = { store.approvals.respond(key, it) },
+        waitNote = if (wait == null) null else ({ ApprovalWaitNote(wait, item, hostId, store) }),
+    )
+}
+
+@Composable
+internal fun ApprovalContent(
+    item: Item,
+    computer: String,
+    docked: Boolean,
+    online: Boolean,
+    feedback: ActionFeedback,
+    submitted: Boolean?,
+    onRespond: (Boolean) -> Unit,
+    waitNote: (@Composable () -> Unit)?,
+) {
     val sending = stringResource(R.string.request_sending)
     val allow = stringResource(R.string.approval_allow)
     val deny = stringResource(R.string.approval_deny)
     val shape = RoundedCornerShape(22.dp)
-    val card = RiverPilotPalette.card
     Column(
         if (docked) Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 12.dp)
         else
             Modifier.fillMaxWidth()
                 .clip(shape)
-                .background(card)
-                .border(0.5.dp, RiverPilotPalette.border, shape)
+                .background(requestSurface)
+                .border(1.dp, RiverPilotPalette.needsYou.copy(alpha = 0.35f), shape)
                 .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -609,15 +660,15 @@ fun ApprovalCard(preview: Item, hostId: String, store: ThreadStore, docked: Bool
             Text(
                 stringResource(R.string.approval_heading),
                 Modifier.semantics { heading() },
-                style = MaterialTheme.typography.bodyMedium,
-                color = RiverPilotPalette.muted,
+                style = MaterialTheme.typography.titleMedium,
+                color = RiverPilotPalette.primaryText,
             )
         // The computer it would run on, always: two computers can hold the same request.
         Text(
-            stringResource(R.string.approval_on_computer, host?.name ?: hostId),
+            stringResource(R.string.approval_on_computer, computer),
             Modifier.testTag("approval-computer-${item.id}"),
-            style = MaterialTheme.typography.bodySmall,
-            color = RiverPilotPalette.muted,
+            style = MaterialTheme.typography.labelLarge,
+            color = RiverPilotPalette.ink,
         )
         SelectionContainer {
             Text(
@@ -625,27 +676,32 @@ fun ApprovalCard(preview: Item, hostId: String, store: ThreadStore, docked: Bool
                 Modifier.fillMaxWidth()
                     .background(RiverPilotPalette.inset, RoundedCornerShape(10.dp))
                     .padding(12.dp),
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodyMedium,
                 fontFamily = FontFamily.Monospace,
                 color = RiverPilotPalette.primaryText,
             )
         }
-        if (wait != null) ApprovalWaitNote(wait, item, hostId, store)
+        waitNote?.invoke()
         feedback.helpResource?.let { Note(stringResource(it)) }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(
-                onClick = { store.approvals.respond(key, false) },
+                onClick = { onRespond(false) },
                 enabled = online && feedback.canSubmit,
                 modifier = Modifier.weight(1f).testTag("deny"),
             ) {
-                Text(if (decision?.allow == false) feedback.title(deny, sending) else deny)
+                Text(if (submitted == false) feedback.title(deny, sending) else deny)
             }
             Button(
-                onClick = { store.approvals.respond(key, true) },
-                enabled = online && feedback.canSubmit && wait == null,
+                onClick = { onRespond(true) },
+                enabled = online && feedback.canSubmit && item.textBytes == null,
                 modifier = Modifier.weight(1f).testTag("approve"),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = RiverPilotPalette.needsYou,
+                        contentColor = RiverPilotPalette.needsYouInk,
+                    ),
             ) {
-                Text(if (decision?.allow == true) feedback.title(allow, sending) else allow)
+                Text(if (submitted == true) feedback.title(allow, sending) else allow)
             }
         }
     }

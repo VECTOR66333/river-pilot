@@ -338,6 +338,98 @@ To build a signed APK without the workflow, set `RIVER_PILOT_ANDROID_KEYSTORE_PA
 the keystore's absolute path and the other three variables to the values above,
 then run `scripts/android-release.sh <version code>`.
 
+## Android UI Lab
+
+Preview real screens with synthetic data and no pairing. Select **lab** for `:app`
+in Android Studio's Build Variants panel, or build from `apps/android` with the
+[checkout prerequisites](#from-a-checkout):
+
+```sh
+. scripts/env.sh
+./gradlew :app:assembleLab :app:testLabUnitTest :app:lintLab
+```
+
+The APK is `app/build/outputs/apk/lab/app-lab.apk`. River Pilot Lab
+(`ai.river.pilot.lab`) has its own launcher, plain application and sandbox.
+It requests no permissions. It does not start the production model, sync,
+notifications or updater. Camera, speech, files, network and host operations
+use local examples. **Copy scene** copies only the ID and display settings.
+The only preference written to disk is the set of favorite IDs.
+
+### Review a scene
+
+Open [LabPreviews.kt](app/src/lab/kotlin/ai/river/pilot/lab/LabPreviews.kt)
+for light/dark, narrow, large-type and split examples. In that directory,
+open a feature's `*Previews.kt` in Design or Split view. Each parameter provider
+loads at most seven states. The files are grouped by what you want to inspect:
+
+| Files (before `Previews.kt`) | Example IDs |
+| --- | --- |
+| Setup, Settings, Offline | `scanner`, `update-available`, `offline-chat` |
+| Threads, Inbox | `threads`, `warp-edit`, `review-pr` |
+| Conversation, Questions, Running | `chat`, `question-choice`, `queue-edit` |
+| NewWork, Search | `browse-child`, `search-docs` |
+| Docs, PullRequests | `brief`, `build-confirm`, `check-search`, `merge-rebase` |
+| Components | `thread-row`, `component-palette`, `component-attachments` |
+
+In the interactive Lab, search for **question**, open **Waiting for an answer**,
+choose an option, then tap the scene ID to change the font to 150% and the mode
+to Dark. **Done** keeps your choice; **Reset scene** restores the initial state.
+Use the arrows to step through filtered results. Back closes the current overlay
+or exits full screen before returning to the catalog. For a state that starts
+with a modal window, set **Display** from the catalog before opening it.
+On a separately provisioned test device, append the arguments from **Copy scene**
+to `adb shell am start -n ai.river.pilot.lab/ai.river.pilot.lab.LabActivity`,
+for example `--es scene question-choice --es mode Dark --ei font 150`.
+
+Studio's static renderer may not show a separate dialog, popup or sheet window.
+Check these in the Lab or the all-window captures. Viewport presets scale the
+scene, not native windows. RTL changes layout direction; long text substitutes
+longer fixture labels, not a translation of the app. Neither replaces device
+checks for real keyboard behavior, insets or accessibility services.
+
+### Capture and compare offline
+
+From `apps/android`, choose a **new** output directory per run. The native
+Robolectric runner uses API 35 at 2× density. It waits for each scene's ready
+control and writes PNGs plus `manifest.json`. No device or baseline update runs
+as part of the normal checks.
+
+```sh
+scripts/lab-capture.sh app/build/before smoke
+scripts/lab-capture.sh app/build/after smoke
+python3 scripts/lab-report.py app/build/after --before app/build/before --output app/build/review
+scripts/lab-capture.sh app/build/reference baseline sweep
+scripts/lab-capture.sh app/build/extra extras light
+scripts/lab-capture.sh app/build/reflow 'Docs & briefs' large
+scripts/lab-capture.sh app/build/stress threads,chat,question-choice stress
+```
+
+Open `app/build/review/index.html` locally. Use **Light / dark** or
+**Before / after**, filter by ID or group and enlarge a pair to compare it at
+the same zoom. Optional `--ios DIR` takes a directory with `comparison.csv`
+and the originals it names. A flat folder of PNGs has only unverified filename
+matches. Missing captures stay visible in the report.
+
+The first argument after the output selects an ID, comma-separated IDs, group,
+`smoke` (one per section), `baseline`, `extras` or `all`. The second selects
+`light`, `dark`, `reference` (both, the default), `large` (150%), `wide`
+(1,100 × 874 dp), `stress` or `sweep`. The [baseline index](app/src/testLab/resources/baseline.tsv)
+maps 143 IDs one to one to the original states. Its `large` and `wide` columns
+add 47 and 26 frames to the 286 phone renders in `baseline sweep`.
+
+### Add a state
+
+1. Add the stable ID, title and group to [SceneCatalog.kt](app/src/lab/kotlin/ai/river/pilot/lab/SceneCatalog.kt).
+   Keep the historical baseline index unchanged for additions.
+2. Initialize the state in the corresponding `*Scene.kt` using `lab/fixtures`.
+   Reuse production content, keep side effects in the production route and
+   handle every Lab action locally. Return a visible state-specific semantic tag
+   from the feature's readiness function. Reset and navigation dispose the scene.
+3. Add a parameter provider to the feature preview if the last group is full.
+   Test an interaction in `src/testLab`, run the Lab checks above and capture
+   the new ID. Keep screenshots and generated reports out of source control.
+
 ## Tests
 
 ```sh

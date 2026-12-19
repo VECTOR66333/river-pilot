@@ -27,10 +27,12 @@ export type WarpDialogTarget = { thread: Thread } | { warp: Warp };
 export function WarpDialog({
   target,
   warps,
+  beforeAssign,
   close,
 }: {
   target: WarpDialogTarget;
   warps: Warp[];
+  beforeAssign?(id: string): void;
   close(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -77,6 +79,7 @@ export function WarpDialog({
           void run(threadsNamed('act', { action }), async () => {
             setSaving(true);
             try {
+              if ('thread' in target) beforeAssign?.(target.thread.id);
               await act(action);
             } finally {
               setSaving(false);

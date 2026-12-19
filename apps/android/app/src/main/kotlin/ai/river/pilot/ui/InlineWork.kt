@@ -9,13 +9,20 @@ import ai.river.pilot.kit.ToolCall
 import ai.river.pilot.kit.WorkPreview
 import ai.river.pilot.kit.workPreviews
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -23,11 +30,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -49,7 +62,28 @@ internal fun InlineWork(
     var attempt by remember { mutableIntStateOf(0) }
     val recent = remember(members) { members.takeLast(INLINE_STEPS) }
     val rows = workRows(store, thread, recent, attempt)
-    val clipped = members.size > INLINE_STEPS || rows.size > INLINE_STEPS
+    InlineWorkContent(
+        rows,
+        members.size,
+        showAll,
+        collapse,
+        retry = { attempt++ },
+        tool = { ToolDetail(store, thread, it, inline = true) },
+        readFullText = { store.fullText(thread, it) },
+    )
+}
+
+@Composable
+internal fun InlineWorkContent(
+    rows: List<WorkRow>,
+    memberCount: Int,
+    showAll: () -> Unit,
+    collapse: () -> Unit,
+    retry: () -> Unit,
+    tool: @Composable (Item) -> Unit,
+    readFullText: suspend (Item) -> String,
+) {
+    val clipped = memberCount > INLINE_STEPS || rows.size > INLINE_STEPS
     Column(
         Modifier.fillMaxWidth().padding(start = 12.dp).testTag("inline-work"),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -63,16 +97,16 @@ internal fun InlineWork(
                     is WorkRow.Loading -> Note(stringResource(R.string.work_loading))
                     is WorkRow.Failed -> {
                         Note(stringResource(R.string.work_steps_failed))
-                        TextButton(onClick = { attempt++ }) {
-                            Text(stringResource(R.string.work_retry))
-                        }
+                        TextButton(onClick = retry) { Text(stringResource(R.string.work_retry)) }
                     }
                     is WorkRow.Step -> {
                         val step = row.item
                         if (step.kind == ItemKind.Tool && step.tool != null) {
-                            ToolDetail(store, thread, step, inline = true)
+                            tool(step)
                         } else if (step.kind == ItemKind.Error) {
-                            TranscriptError(step) { store.fullText(thread, step) }
+                            TranscriptError(step) { readFullText(step) }
+                        } else if (step.kind == ItemKind.Reasoning) {
+                            InlineReasoning(step, showAll)
                         } else {
                             val text = step.shownText
                             Note(step.kind.name)
@@ -90,6 +124,42 @@ internal fun InlineWork(
             }
         }
         TextButton(onClick = collapse) { Text(stringResource(R.string.chat_collapse_work)) }
+    }
+}
+
+@Composable
+private fun InlineReasoning(step: Item, showAll: () -> Unit) {
+    var expanded by rememberSaveable(step.id) { mutableStateOf(false) }
+    val state = stringResource(if (expanded) R.string.work_expanded else R.string.work_collapsed)
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(role = Role.Button) { expanded = !expanded }
+            .heightIn(min = RiverPilotMetrics.touchTarget)
+            .testTag("inline-reasoning-${step.id}")
+            .semantics { stateDescription = state },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Note(
+            stringResource(R.string.work_reasoning),
+            if (expanded) Modifier.weight(1f) else Modifier,
+        )
+        if (!expanded)
+            Text(
+                step.text.take(160),
+                Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, null)
+    }
+    if (expanded) {
+        val text =
+            remember(step.text) { step.text.take(1200).lineSequence().take(24).joinToString("\n") }
+        SelectionContainer { Text(text, style = MaterialTheme.typography.bodyMedium) }
+        if (step.textBytes != null || step.text.length > text.length)
+            TextButton(onClick = showAll) { Text(stringResource(R.string.conversation_open_work)) }
     }
 }
 

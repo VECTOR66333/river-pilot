@@ -1,0 +1,268 @@
+package ai.river.pilot.lab
+
+internal enum class Group(val title: String, val tags: String) {
+    Setup("Setup", "pairing onboarding camera"),
+    Threads("Threads & warps", "sidebar archive placement"),
+    Inbox("Needs you", "inbox requests waiting"),
+    Conversation("Conversation", "chat messages composer"),
+    Questions("Questions & approvals", "inbox review waiting"),
+    Running("Running & queued work", "queue work details tools"),
+    NewWork("New work & folders", "message destination workspace"),
+    Search("Search", "query results"),
+    Docs("Docs & briefs", "plans documents"),
+    PullRequests("Pull requests", "checks merge github"),
+    Settings("Settings & recovery", "appearance preferences computers"),
+    Offline("Offline", "connection cached drafts"),
+    Components("Components", "design system library"),
+}
+
+internal enum class Renderer {
+    Studio,
+    Lab,
+    Capture,
+}
+
+internal data class Scene(
+    val id: String,
+    val name: String,
+    val group: Group,
+    val renderers: Set<Renderer> = Renderer.entries.toSet(),
+) {
+    val tags = listOf(id, name, group.title, group.tags)
+
+    val readyTag: String
+        get() =
+            when (family) {
+                Family.Setup -> setupReady(id)
+                Family.Threads -> threadsReady(id)
+                Family.Chat -> chatReady(id)
+                Family.NewWork -> newWorkReady(id)
+                Family.Dashboard -> dashboardReady(id)
+                Family.Components -> componentsReady(id)
+            }
+
+    // Some journeys (Chief, offline recovery) start in one section and show another.
+    val family: Family
+        get() =
+            when (id) {
+                "chief",
+                "thread-notifications",
+                "offline-chat",
+                "reconnected" -> Family.Chat
+                "sakura-threads" -> Family.Threads
+                "settings-offline" -> Family.Setup
+                "offline-new" -> Family.NewWork
+                else ->
+                    when (group) {
+                        Group.Setup,
+                        Group.Settings -> Family.Setup
+                        Group.Threads,
+                        Group.Offline -> Family.Threads
+                        Group.Inbox,
+                        Group.NewWork -> Family.NewWork
+                        Group.Conversation,
+                        Group.Questions,
+                        Group.Running -> Family.Chat
+                        Group.Docs,
+                        Group.PullRequests,
+                        Group.Search -> Family.Dashboard
+                        Group.Components -> Family.Components
+                    }
+            }
+}
+
+internal enum class Family {
+    Setup,
+    Threads,
+    Chat,
+    NewWork,
+    Dashboard,
+    Components,
+}
+
+internal object SceneCatalog {
+    val scenes =
+        listOf(
+            Scene("welcome", "Welcome", Group.Setup),
+            Scene("pairing", "Find the pairing code", Group.Setup),
+            Scene("scanner", "Scan a code", Group.Setup),
+            Scene("camera-denied", "Camera unavailable or denied", Group.Setup),
+            Scene("link", "Paste a link", Group.Setup),
+            Scene("pair-error", "Invalid link", Group.Setup),
+            Scene("pair-offer", "Incoming link", Group.Setup),
+            Scene("pair-confirm", "Verify the digits", Group.Setup),
+            Scene("threads", "Active threads", Group.Threads),
+            Scene("host-picker", "Filter by computer", Group.Threads),
+            Scene("chief", "Chief of Staff", Group.Threads),
+            Scene("sidebar", "Threads menu", Group.Threads),
+            Scene("sidebar-limited", "Menu with limited host support", Group.Threads),
+            Scene("stop-all", "Confirm stopping all threads", Group.Threads),
+            Scene("thread-menu", "Thread actions", Group.Threads),
+            Scene("thread-peek", "Peek latest", Group.Threads),
+            Scene("thread-notifications", "Thread notifications", Group.Threads),
+            Scene("rename-thread", "Rename a thread", Group.Threads),
+            Scene("move-backlog", "Move to Backlog", Group.Threads),
+            Scene("retire", "Retire a thread", Group.Threads),
+            Scene("backlog", "Empty Backlog", Group.Threads),
+            Scene("retired", "Retired threads", Group.Threads),
+            Scene("retired-match", "Search the archive", Group.Threads),
+            Scene("retired-empty", "No archive matches", Group.Threads),
+            Scene("warp", "Collapsed warp", Group.Threads),
+            Scene("warp-menu", "Warp actions", Group.Threads),
+            Scene("warp-limited", "Warp without edit support", Group.Threads),
+            Scene("arrange", "Arrange warps", Group.Threads),
+            Scene("rename-warp", "Focus a warp name", Group.Threads),
+            Scene("warp-edit", "Edit a warp name", Group.Threads),
+            Scene("multi-host", "Threads from two computers", Group.Threads),
+            Scene("threads-loading", "Loading threads", Group.Threads),
+            Scene("threads-error", "Threads unavailable with retry", Group.Threads),
+            Scene("placement-review", "Review thread moves", Group.Threads),
+            Scene("stop-all-scope", "Choose computers to stop", Group.Threads),
+            Scene("inbox", "All four requests", Group.Inbox),
+            Scene("filter-questions", "Questions only", Group.Inbox),
+            Scene("filter-approvals", "Approvals only", Group.Inbox),
+            Scene("filter-pullRequests", "Pull requests only", Group.Inbox),
+            Scene("filter-actions", "Actions only", Group.Inbox),
+            Scene("review", "Review a question", Group.Inbox),
+            Scene("approval", "Review an approval", Group.Inbox),
+            Scene("review-pr", "Review a ready PR", Group.Inbox),
+            Scene("review-action", "Review a task", Group.Inbox),
+            Scene("peek", "Peek at a question", Group.Inbox),
+            Scene("inbox-empty", "All requests resolved", Group.Inbox),
+            Scene("inbox-dismissed", "Restore a dismissed action", Group.Inbox),
+            Scene("chat", "Conversation with attachments", Group.Conversation),
+            Scene("chat-limited", "Conversation without attachments", Group.Conversation),
+            Scene("quote", "Quote in an unsent reply", Group.Conversation),
+            Scene("chat-menu", "Conversation menu", Group.Conversation),
+            Scene("timestamps", "Show timestamps", Group.Conversation),
+            Scene("composer", "Focused composer", Group.Conversation),
+            Scene("draft", "Unsent message", Group.Conversation),
+            Scene("attach", "Attachment menu", Group.Conversation),
+            Scene("attached", "Staged document", Group.Conversation),
+            Scene("paste-failed", "Image access failed", Group.Conversation),
+            Scene("model", "Change the live model", Group.Conversation),
+            Scene("model-choice", "Different model selected", Group.Conversation),
+            Scene("model-none", "No matching models", Group.Conversation),
+            Scene("find-start", "Find in chat", Group.Conversation),
+            Scene("find", "Find “shard”", Group.Conversation),
+            Scene("find-next", "Change the find query", Group.Conversation),
+            Scene("find-notes", "Find in weekly notes", Group.Conversation),
+            Scene("find-empty", "No matches in chat", Group.Conversation),
+            Scene("code-wrap", "Wrap code", Group.Conversation),
+            Scene("code-expanded", "Expand code", Group.Conversation),
+            Scene("dictation-ready", "Ready to dictate", Group.Conversation),
+            Scene("dictation-listening", "Listening", Group.Conversation),
+            Scene("dictation-review", "Review dictated text", Group.Conversation),
+            Scene("dictation-denied", "Microphone permission denied", Group.Conversation),
+            Scene("dictation-failed", "Recognition failed", Group.Conversation),
+            Scene("question", "Waiting for an answer", Group.Questions),
+            Scene("question-choice", "Option selected", Group.Questions),
+            Scene("question-text", "Written answer only", Group.Questions),
+            Scene("question-written", "Choice plus a written note", Group.Questions),
+            Scene("question-long", "Long written answer", Group.Questions),
+            Scene("question-collapsed", "Question minimized", Group.Questions),
+            Scene("question-answered", "After an answer", Group.Questions),
+            Scene("approval-chat", "Command approval in chat", Group.Questions),
+            Scene("question-expanded", "Full question", Group.Questions),
+            Scene("running", "Running conversation", Group.Running),
+            Scene("running-menu", "Running thread menu", Group.Running),
+            Scene("force-stop", "Force-stop warning", Group.Running),
+            Scene("send-options", "Steer or queue", Group.Running),
+            Scene("queue", "Queued message", Group.Running),
+            Scene("queue-edit", "Editing queued text", Group.Running),
+            Scene("inline-work", "Expand work inline", Group.Running),
+            Scene("work", "Work details", Group.Running),
+            Scene("work-expanded", "Expanded command output", Group.Running),
+            Scene("new", "New thread with attachments", Group.NewWork),
+            Scene("new-limited", "New thread without attachments", Group.NewWork),
+            Scene("new-in-warp", "Start inside a warp", Group.NewWork),
+            Scene("new-draft", "Draft with a new worktree", Group.NewWork),
+            Scene("redirect", "Send to an existing thread", Group.NewWork),
+            Scene("new-computer", "Choose a computer", Group.NewWork),
+            Scene("targets", "Computers with similar names", Group.NewWork),
+            Scene("change-target", "Confirm switching computers", Group.NewWork),
+            Scene("new-warp", "Choose a warp", Group.NewWork),
+            Scene("workspace", "Recent folders", Group.NewWork),
+            Scene("folder-browser", "Browse remote folders", Group.NewWork),
+            Scene("browse-long", "Long directory list", Group.NewWork),
+            Scene("browse-child", "Inside a child directory", Group.NewWork),
+            Scene("target-folder", "Confirmed folder", Group.NewWork),
+            Scene("new-model", "Model for a draft", Group.NewWork),
+            Scene("new-attached", "Draft with a PDF", Group.NewWork),
+            Scene("new-failed", "Retry a refused start", Group.NewWork),
+            Scene("search-recent", "Recent activity", Group.Search),
+            Scene("search-loss", "Search “loss”", Group.Search),
+            Scene("search-docs", "Search “restart”", Group.Search),
+            Scene("search", "Search “shard”", Group.Search),
+            Scene("search-empty", "No results", Group.Search),
+            Scene("docs", "Plans", Group.Docs),
+            Scene("chat-docs", "Docs from a conversation", Group.Docs),
+            Scene("plan", "Plan with a waiting owner", Group.Docs),
+            Scene("plan-idle", "Plan with an idle owner", Group.Docs),
+            Scene("build-confirm", "Build confirmation", Group.Docs),
+            Scene("briefs", "All briefs", Group.Docs),
+            Scene("briefs-loading", "Brief previews loading", Group.Docs),
+            Scene("brief-unread", "Unread briefs", Group.Docs),
+            Scene("brief-menu", "Manage a brief", Group.Docs),
+            Scene("brief-archive", "No archived briefs", Group.Docs),
+            Scene("brief", "Rich brief", Group.Docs),
+            Scene("brief-markdown", "Markdown fallback", Group.Docs),
+            Scene("brief-plain", "Plain brief", Group.Docs),
+            Scene("docs-unsupported", "Update required for documents", Group.Docs),
+            Scene("docs-retry", "Document refresh failed", Group.Docs),
+            Scene("docs-multiple", "Documents on multiple computers", Group.Docs),
+            Scene("prs", "Pull requests", Group.PullRequests),
+            Scene("pr-detail", "Ready to merge", Group.PullRequests),
+            Scene("pr-failing", "Failed and pending checks", Group.PullRequests),
+            Scene("checks", "Failed check log", Group.PullRequests),
+            Scene("check-search", "Search in the log", Group.PullRequests),
+            Scene("check-empty", "No log matches", Group.PullRequests),
+            Scene("merge-dialog", "Squash confirmation", Group.PullRequests),
+            Scene("merge-rebase", "Rebase selected", Group.PullRequests),
+            Scene("merge-commit", "Merge commit selected", Group.PullRequests),
+            Scene("settings", "Settings overview", Group.Settings),
+            Scene("settings-more", "Lower settings", Group.Settings),
+            Scene("computers", "Manage computers", Group.Settings),
+            Scene("settings-many", "Five computers", Group.Settings),
+            Scene("add-computer", "Pair another computer", Group.Settings),
+            Scene("forget-computer", "Forget confirmation", Group.Settings),
+            Scene("notifications", "Notification preferences", Group.Settings),
+            Scene("notifications-needs", "Only Needs you enabled", Group.Settings),
+            Scene("appearance", "Appearance", Group.Settings),
+            Scene("sakura-threads", "Sakura on the thread list", Group.Settings),
+            Scene("sakura", "Sakura selected", Group.Settings),
+            Scene("storage", "Local storage", Group.Settings),
+            Scene("clear-cache", "Confirm clearing saved conversations", Group.Settings),
+            Scene("advanced", "Storage and diagnostics", Group.Settings),
+            Scene("licenses", "Third-party notices", Group.Settings),
+            Scene("draft-recovery", "Saved draft without a thread", Group.Settings),
+            Scene("recovered-text", "Recover draft contents", Group.Settings),
+            Scene("update-available", "Update available", Group.Settings),
+            Scene("update-download", "Download in progress", Group.Settings),
+            Scene("update-permission", "Install permission", Group.Settings),
+            Scene("update-confirm", "Confirm installation", Group.Settings),
+            Scene("update-installing", "Installing", Group.Settings),
+            Scene("update-failed", "Retry update", Group.Settings),
+            Scene("disconnect-grace", "Immediately after losing contact", Group.Offline),
+            Scene("offline-threads", "Offline after the grace period", Group.Offline),
+            Scene("offline", "Reconnect help", Group.Offline),
+            Scene("settings-offline", "Disconnected computer in Settings", Group.Offline),
+            Scene("reconnected", "Back online with a draft", Group.Offline),
+            Scene("offline-chat", "Conversation while disconnected", Group.Offline),
+            Scene("offline-new", "New work while disconnected", Group.Offline),
+            Scene("thread-row", "Thread row", Group.Components),
+            Scene("component-palette", "Palette swatches", Group.Components),
+            Scene("component-type", "Type and spacing", Group.Components),
+            Scene("component-icons", "Icons and status shapes", Group.Components),
+            Scene("component-warps", "Warp colors", Group.Components),
+            Scene("component-dock", "Dock, tabs and badges", Group.Components),
+            Scene("component-controls", "Buttons, fields and chips", Group.Components),
+            Scene("component-cards", "Cards and menus", Group.Components),
+            Scene("component-overlays", "Dialogs and sheets", Group.Components),
+            Scene("component-composer", "Message composer", Group.Components),
+            Scene("component-attachments", "Attachments", Group.Components),
+            Scene("component-markdown", "Code and tables", Group.Components),
+            Scene("component-feedback", "Progress, empty, error and retry", Group.Components),
+        )
+    val byId = scenes.associateBy { it.id }
+}

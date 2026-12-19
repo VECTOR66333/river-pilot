@@ -338,12 +338,17 @@ class SyncUiTest {
         }
 
         settled { model.store.connection.value == ConnectionState.Open }
-        clock.set(120_000L)
-        compose.mainClock.advanceTimeBy(2_000L)
-        compose.waitForIdle()
-
-        val node = compose.onNodeWithTag("settings").fetchSemanticsNode()
-        assertEquals("Offline", node.config[SemanticsProperties.StateDescription])
+        fun statusAt(elapsed: Long): String {
+            clock.set(100_000L + elapsed)
+            compose.mainClock.advanceTimeBy(2_000L)
+            compose.waitForIdle()
+            return compose
+                .onNodeWithTag("settings")
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.StateDescription]
+        }
+        assertEquals("Connecting", statusAt(7_999))
+        assertEquals("Offline", statusAt(8_000))
     }
 
     @Test

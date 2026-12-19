@@ -5,6 +5,7 @@ import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.PlanSummary
 import ai.river.pilot.kit.PullRequestBadge
 import ai.river.pilot.kit.badges
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -180,20 +181,48 @@ internal fun ThreadPullRequestStrip(pr: DashboardPR, open: (() -> Unit)?) {
 /** Show whole pills in status order. The strip's accessible label includes every status. */
 @Composable
 private fun FittingBadges(badges: List<PullRequestBadge>, modifier: Modifier) {
-    Layout(modifier = modifier, content = { for (badge in badges) BadgePill(badge) }) {
-        children,
-        constraints ->
+    if (badges.isEmpty()) return
+    val dot =
+        when {
+            badges.any { it.tone == PullRequestBadge.Tone.Bad } -> RiverPilotPalette.error
+            PullRequestBadge.Pending in badges -> RiverPilotPalette.unread
+            PullRequestBadge.Passing in badges -> RiverPilotPalette.success
+            else -> RiverPilotPalette.muted
+        }
+    Layout(
+        modifier = modifier,
+        content = {
+            Box(Modifier.size(8.dp).background(dot, CircleShape).testTag("thread-pr-dot"))
+            for (badge in badges) BadgePill(badge)
+        },
+    ) { children, constraints ->
         val spacing = 6.dp.roundToPx()
-        val pills = children.map { it.measure(Constraints(maxHeight = constraints.maxHeight)) }
+        val pills =
+            children.drop(1).map { it.measure(Constraints(maxHeight = constraints.maxHeight)) }
         var used = 0
-        val shown =
-            pills.takeWhile { pill ->
-                used += pill.width + if (used == 0) 0 else spacing
-                used <= constraints.maxWidth
+        val shown = buildList {
+            for (pill in pills) {
+                val width = pill.width + if (isEmpty()) 0 else spacing
+                if (used + width > constraints.maxWidth) break
+                add(pill)
+                used += width
             }
-        val height = shown.maxOfOrNull { it.height } ?: 0
-        val width = shown.sumOf { it.width } + spacing * (shown.size - 1).coerceAtLeast(0)
-        layout(width, height) {
+            // A short Draft badge can fit even when the checks beside it cannot.
+            if (
+                isEmpty() ||
+                    (size == 1 && badges.first() == PullRequestBadge.Draft && pills.size > 1)
+            ) {
+                val mark = children.first().measure(constraints)
+                if (isNotEmpty() && used + spacing + mark.width > constraints.maxWidth) {
+                    clear()
+                    used = 0
+                }
+                used += mark.width + if (isEmpty()) 0 else spacing
+                add(mark)
+            }
+        }
+        val height = shown.maxOf { it.height }
+        layout(used, height) {
             var x = 0
             for (pill in shown) {
                 pill.placeRelative(x, (height - pill.height) / 2)

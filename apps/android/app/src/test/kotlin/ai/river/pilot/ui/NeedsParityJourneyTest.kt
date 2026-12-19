@@ -4,6 +4,7 @@ import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.MobileDashboard
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.NeedPR
+import ai.river.pilot.kit.NeedsList
 import ai.river.pilot.kit.PullRequestCheck
 import ai.river.pilot.kit.RiverPilotJson
 import ai.river.pilot.kit.ThreadKey
@@ -12,6 +13,7 @@ import android.content.ClipboardManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -44,8 +46,13 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
     @Volatile private lateinit var pr: DashboardPR
     private lateinit var need: Need
 
-    private fun review(mergeSupported: Boolean = true, failed: Boolean = false) {
+    private fun review(
+        mergeSupported: Boolean = true,
+        failed: Boolean = false,
+        linked: Boolean = false,
+    ) {
         connect()
+        val reporter = if (linked) host.secondHost else host.id
         pr =
             DashboardPR(
                 id = "row",
@@ -53,6 +60,7 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
                 number = 19,
                 threadId = host.waitingThread,
                 threadTitle = host.waitingTitle,
+                threadHost = if (linked) host.id else null,
                 title = "Live dashboard title",
                 state = "OPEN",
                 checks = if (failed) "failed" else "passed",
@@ -82,16 +90,21 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
         }
         host.replyToCall = { computer, call, args ->
             when (call) {
-                "dashboard" ->
+                "needs" ->
+                    if (computer == host.id) null
+                    else RiverPilotJson.encodeToJsonElement(NeedsList(emptyList(), 0))
+                "dashboard" -> {
+                    val listed = if (computer == reporter) listOf(pr) else emptyList()
                     RiverPilotJson.encodeToJsonElement(
                         MobileDashboard(
-                            listOf(pr),
+                            listed,
                             emptyList(),
-                            totalPRs = 1,
+                            totalPRs = listed.size,
                             moreHistory = false,
                             truncated = false,
                         )
                     )
+                }
                 "merge_pr" -> {
                     merges.add(computer to args)
                     release.await()
@@ -105,12 +118,13 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
                 else -> null
             }
         }
+        if (linked) host.publishMacs(includeSecond = true)
         compose.runOnIdle { model.store.resync(host.id) }
         settled {
             model.store.needs.value[host.id]?.needs == listOf(need) &&
                 model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr &&
-                model.dashboard.currentGenerations.value[host.id] ==
-                    model.store.host(host.id)?.syncGeneration
+                model.dashboard.currentGenerations.value[reporter] ==
+                    model.store.host(reporter)?.syncGeneration
         }
         openInbox()
         compose.onNodeWithTag("needs-filter-pullRequests").performScrollTo().performClick()
@@ -172,8 +186,27 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun changingOwnersOnALinkedDashboardRevokesConfirmationWithoutRetargeting() {
+        review(linked = true)
+        val original = model.dashboard.pullRequests(model.store).single()
+        assertEquals(host.secondHost, original.hostId)
+        assertEquals(host.id, original.threadKey.host)
+        compose.onNodeWithTag("merge-need-pr").performClick()
+        compose.onNodeWithTag("pr-merge-confirm").assertIsDisplayed()
+        pr = pr.copy(threadHost = host.secondHost)
+        host.changePullRequestTitle(pr.title)
+        settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr }
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithTag("merge-need-pr").assertDoesNotExist()
+        compose.onNodeWithText("Checks passed").assertDoesNotExist()
+        compose.onNodeWithTag("dismiss-need-pr").assertIsEnabled()
+        assertTrue(merges.isEmpty())
+        assertNull(host.acted("dismiss_need"))
+    }
+
+    @Test
     fun expiredObservationRevokesConfirmationEvenWithPassingChecks() {
-        review()
+        review(linked = true)
         compose.onNodeWithTag("merge-need-pr").performClick()
         compose.onNodeWithTag("pr-merge-confirm").assertIsDisplayed()
         pr = pr.copy(lastCheckedAt = Instant.now().minusSeconds(601).toString())
@@ -182,6 +215,31 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
         compose.onNodeWithTag("merge-need-pr").assertDoesNotExist()
         compose.onNodeWithText("Checks passed").assertDoesNotExist()
+        for (timestamp in listOf(null, "not-a-timestamp")) {
+            pr = pr.copy(lastCheckedAt = timestamp)
+            host.changePullRequestTitle(pr.title)
+            settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr }
+            compose.onNodeWithTag("merge-need-pr").assertDoesNotExist()
+            compose.onNodeWithText("Checks passed").assertDoesNotExist()
+            compose.onNodeWithTag("open-need-pr").assertIsEnabled().performClick()
+            compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+            compose.onNodeWithTag("pr-detail-done").performClick()
+        }
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun reopeningADirectDashboardAfterLosingItsTimestampDoesNotRestoreMerge() {
+        review()
+        for (timestamp in listOf(Instant.now().minusSeconds(601).toString(), null)) {
+            pr = pr.copy(lastCheckedAt = timestamp)
+            host.changePullRequestTitle(pr.title)
+            settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr }
+            compose.onNodeWithTag("open-need-pr").performClick()
+            compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+            compose.onNodeWithTag("pr-copy-link").assertIsEnabled()
+            compose.onNodeWithTag("pr-detail-done").performClick()
+        }
         assertTrue(merges.isEmpty())
     }
 
@@ -229,9 +287,17 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
             250,
         )
         settled { model.store.transcript(key).items.any { it.id == "tail" } }
-        for (cell in listOf("Step", "Status", "Build", "Passed", "make test")) {
-            compose.onNodeWithText(cell).assertIsDisplayed()
-        }
+        fun bounds(cell: String) =
+            compose.onNodeWithText(cell).assertIsDisplayed().getBoundsInRoot()
+        val step = bounds("Step")
+        val status = bounds("Status")
+        val build = bounds("Build")
+        val passed = bounds("Passed")
+        assertTrue(step.right < status.left && step.bottom < build.top)
+        assertEquals(step.left, build.left)
+        assertEquals(status.left, passed.left)
+        assertEquals(build.top, passed.top)
+        assertTrue(bounds("make test").top > passed.bottom)
         compose.onNodeWithTag("peek-close").performClick()
         assertNull(model.route)
         assertTrue(host.readChanges.isEmpty() && host.answers.isEmpty())

@@ -48,6 +48,14 @@ pub(crate) fn caller_may_access_external(st: &Store, who: &str) -> Result<bool> 
     Ok(ok && crate::modules::readable_threads(st, who)?.is_none())
 }
 pub fn resolve_external_route(root: &Path, kind: &str, id: &str) -> Result<Option<Route>> {
+    resolve_external_route_inner(root, None, kind, id)
+}
+fn resolve_external_route_inner(
+    root: &Path,
+    host_id: Option<&str>,
+    kind: &str,
+    id: &str,
+) -> Result<Option<Route>> {
     let id = id.trim();
     if id.is_empty() {
         return Ok(None);
@@ -55,7 +63,16 @@ pub fn resolve_external_route(root: &Path, kind: &str, id: &str) -> Result<Optio
     let Some(db) = TeamSharingDb::open_if_exists_read_only(root)? else {
         return Ok(None);
     };
-    let rs = db.active_remote_routes(kind, id, chrono::Utc::now().timestamp_millis())?;
+    let mut rs = db.active_remote_routes(kind, id, chrono::Utc::now().timestamp_millis())?;
+    if let Some(host) = host_id {
+        rs.retain(|r| {
+            !r.namespace.starts_with("oss:")
+                || r.owner_id
+                    .parse::<river_pilot_net::EndpointId>()
+                    .ok()
+                    .is_some_and(|ep| super::peers_config::is_known_peer_in_memory(root, host, &ep))
+        });
+    }
     let Some(f) = rs.first() else {
         return Ok(None);
     };
@@ -70,7 +87,8 @@ fn pick(c: &Core, who: &str, kind: &str, id: &str, send: bool) -> Result<Option<
     if who.is_empty() || !tool::tool_available(c) || loc_t {
         return Ok(None);
     }
-    let Some(r) = resolve_external_route(&c.state.root, kind, id)? else {
+    let Some(r) = resolve_external_route_inner(&c.state.root, Some(&c.state.host), kind, id)?
+    else {
         return Ok(None);
     };
     let host = {

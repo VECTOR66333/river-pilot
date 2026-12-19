@@ -7,6 +7,7 @@ import { flushDrafts } from '../src/composerDrafts';
 import type { AttachState } from '../src/HostChip';
 import { linkReturns } from '../src/linkEpoch';
 import { LINK_PREFIX } from '../src/linkError';
+import { loadDeferred } from '../src/state';
 import { defaultConfig, type Config, type Thread, type ThreadDetails } from '../src/types';
 
 // What the window does when its link comes back: retry its closes at once,
@@ -30,6 +31,7 @@ const native = vi.hoisted(() => ({
     | {
         pinnedWarp?: string;
         prepare?(): void;
+        split(target: string): void;
         drop(target: { after: string | null; ahead: string | null; warp: string | null }): unknown;
       },
 }));
@@ -74,7 +76,13 @@ vi.mock('../src/compose', async (original) => ({
   useLaunchCommitted: () => true,
 }));
 // Surfaces these tests do not look at.
-vi.mock('../src/RecordPane', () => ({ RecordPane: () => null }));
+vi.mock('../src/RecordPane', () => ({
+  RecordPane: ({ openWarp }: { openWarp(id: string): void }) => (
+    <button data-warp-link onClick={() => openWarp('elsewhere')}>
+      Elsewhere
+    </button>
+  ),
+}));
 vi.mock('../src/StatusBar', () => ({
   StatusBar: ({ attach }: { attach: AttachState }) => {
     useLayoutEffect(() => {
@@ -1127,6 +1135,317 @@ it('lets a delegate thread reorder within its warp while keeping its warp pinned
   });
   expect(moves()).toHaveLength(2);
 });
+
+it.each([
+  ['visible', 1],
+  ['filtered', 1],
+  ['moved', 0],
+  ['shared partner', 2],
+  ['create warp', null],
+  ['peer reassigned before snapshot', null],
+  ['peer reassigned during snapshot', null],
+  ['peer reassigned in snapshot', null],
+  ['partner reordered in snapshot', null],
+  ['partner reordered in stream', null],
+  ['prior partner move answered', 1],
+  ['prior partner move pending', 1],
+  ['prior partner move answered together', 1],
+  ['newer rows', 2],
+  ['rows pending', 2],
+  ['reconnect', 1],
+  ['reconnect to older hub', null],
+  ['older hub, rows pending', 2],
+  ['older hub, rows received', 1],
+  ['older hub, another split', 2],
+  ['rollback and upgrade', null],
+  ['peer event pending', 1],
+  ['older hub, peer event pending', 2],
+  ['activation pending', 1],
+  ['created before rows', 1],
+  ['close answered', 0],
+  ['close pending', 1],
+  ['refused', null],
+  ['another split', 2],
+] as const)(
+  'positions the partner when dragging a pill out of a split (%s)',
+  async (scenario, position) => {
+    vi.useFakeTimers();
+    hostedWarps.push({ id: 'elsewhere', name: 'Elsewhere', color: 0 });
+    const olderHub = scenario.startsWith('older hub');
+    const peer = scenario.endsWith('peer event pending');
+    const peerPartner = scenario.startsWith('peer reassigned');
+    const reordered = scenario.startsWith('partner reordered');
+    const prior = scenario.startsWith('prior partner move');
+    const between = peer ? 'z-peer' : 'between';
+    const hubRev = olderHub ? undefined : 1;
+    const activating = scenario === 'activation pending';
+    const closing = scenario === 'close answered' || scenario === 'close pending';
+    if (closing) closable = ['other'];
+    let partner = 'partner';
+    if (!peer) hosted.push(thread(between, { position: 2 }));
+    const original = thread(partner, {
+      position: prior ? 1 : 3,
+      placement: activating ? 'backlog' : 'active',
+      ...(peerPartner && { host: 'peer' }),
+    });
+    if (!peerPartner && scenario !== 'created before rows') hosted.push(original);
+    let confirm!: (rows: Thread[]) => void;
+    let refuse!: (error: Error) => void;
+    const drop = new Promise<Thread[]>((resolve, reject) => {
+      confirm = resolve;
+      refuse = reject;
+    });
+    const moves: unknown[] = [];
+    let finishClose: (() => void) | undefined;
+    let confirmSecond!: (rows: Thread[]) => void;
+    actReply = (action) => {
+      if (action.action === 'close_thread' && scenario === 'close pending')
+        return new Promise<void>((resolve) => (finishClose = resolve));
+      if (action.action === 'set_placement') return { id: action.id, rev: 2 };
+      if (action.action !== 'move_thread') return {};
+      moves.push(action);
+      if (action.id === between)
+        return new Promise<Thread[]>((resolve) => (confirmSecond = resolve));
+      return action.id === 'selected' ? drop : [];
+    };
+    await start();
+    await link(connected(1, olderHub ? [] : ['hub_rev']));
+    const publishPeer = (row: Thread) =>
+      act(async () => {
+        native.listeners.get('river-pilot-event')!({
+          payload: { kind: 'thread', threadId: row.id, thread: row },
+        });
+        vi.advanceTimersToNextFrame();
+      });
+    if (peer) await publishPeer(thread(between, { host: 'peer', position: 2 }));
+    if (peerPartner) await publishPeer(original);
+    let publishCreation: (() => void) | undefined;
+    if (scenario === 'created before rows') {
+      const rows = new Promise<void>((resolve) => (publishCreation = resolve));
+      native.invoke.mockImplementation(async (command, args) => {
+        if (command === 'rows') await rows;
+        return respond(command, args);
+      });
+      await click('.new-thread');
+      partner = hosted.at(-1)!.id;
+      expect(partner).not.toBe('between');
+    }
+    if (activating) {
+      const backlog = [...container.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('Backlog'),
+      )!;
+      await act(async () => backlog.click());
+      await click('[aria-label="Activate partner"]');
+      expect(acts('set_placement', 'partner')).toBe(1);
+    }
+    const drag = async (selector: string) => {
+      const row = container.querySelector<HTMLElement>(selector)!;
+      await act(async () =>
+        row.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })),
+      );
+    };
+    const earlier = { ...original, position: 3, hubRev: 1, rev: 1 };
+    let finishEarlier!: () => void;
+    if (prior) {
+      const reply = actReply;
+      actReply = () => new Promise((resolve) => (finishEarlier = () => resolve([earlier])));
+      await drag('.thread-row[data-thread="partner"]');
+      await act(async () => native.drag!.drop({ after: between, ahead: null, warp: null }));
+      expect(acts('move_thread', partner)).toBe(1);
+      actReply = reply;
+      if (scenario === 'prior partner move answered') await act(async () => finishEarlier());
+    }
+    await drag(`.thread-row[data-thread="${partner}"]`);
+    await act(async () => native.drag!.split('selected'));
+    await drag('.split-pill[data-pill-thread="selected"]');
+    await act(async () => native.drag!.prepare!());
+    if (scenario === 'another split') {
+      await act(async () => native.drag!.split('between'));
+      expect(moves).toEqual([{ action: 'move_thread', id: 'partner', position, warp: null }]);
+      return;
+    }
+    const shifted = thread(between, { position: 1, ...(peer && { host: 'peer' }) });
+    const dragged = thread('selected', { position: prior ? 3 : 2, hubRev, rev: 2 });
+    if (olderHub) {
+      // Before hub_rev the window used the visible order at 100 ms, without
+      // waiting for an answer or asking the hub for another snapshot.
+      native.invoke.mockClear();
+      if (scenario === 'older hub, another split')
+        await act(async () => native.drag!.split(between));
+      else await act(async () => native.drag!.drop({ after: between, ahead: partner, warp: null }));
+      if (scenario === 'older hub, rows received') await publishRows(2, shifted, dragged);
+      if (peer) await publishRows(2, dragged);
+      await act(async () => vi.advanceTimersByTimeAsync(99));
+      expect(acts('move_thread', partner)).toBe(0);
+      expect(loadDeferred(localStorage, 'hub').some((edit) => edit.follow)).toBe(false);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(moves.at(-1)).toEqual({ action: 'move_thread', id: partner, position, warp: null });
+      await act(async () => confirm([shifted, dragged]));
+      expect(acts('move_thread', partner)).toBe(1);
+      expect(native.invoke.mock.calls.some(([cmd]) => cmd === 'snapshot')).toBe(false);
+      return;
+    }
+    await act(async () => native.drag!.drop({ after: between, ahead: partner, warp: null }));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(moves).toEqual([
+      { action: 'move_thread', id: 'selected', position: dragged.position, warp: null },
+    ]);
+    if (scenario === 'refused') {
+      await act(async () => refuse(new Error('Move refused')));
+      expect(moves).toHaveLength(1);
+      return;
+    }
+    let latest = [thread('other'), shifted, dragged, { ...original, id: partner }];
+    const reassigned = { ...original, warp: 'elsewhere', rev: 2 };
+    if (scenario === 'peer reassigned before snapshot') await publishPeer(reassigned);
+    if (peerPartner && scenario !== 'peer reassigned during snapshot') latest[3] = reassigned;
+    if (prior) latest = [thread('other'), shifted, { ...earlier, position: 2 }, dragged];
+    if (reordered) {
+      // A different window dragged the partner to the top, without changing its warp.
+      const order = [
+        { ...original, position: 0, hubRev: 1, rev: 1 },
+        thread('other', { position: 1 }),
+        { ...shifted, position: 2 },
+        { ...dragged, position: 3 },
+      ];
+      if (scenario === 'partner reordered in snapshot') latest = order;
+      else await publishRows(2, ...order);
+    }
+    if (peer) {
+      // Local rows can confirm the drop before the shifted peer's event arrives.
+      await publishRows(2, dragged);
+    } else if (closing) {
+      await click('[aria-label="Close other"]');
+      await settle();
+      expect(acts('close_thread', 'other')).toBe(1);
+    } else if (scenario === 'newer rows' || scenario === 'rows pending') {
+      // The hub already shows a later move of 'between' to last. The owner still lags.
+      latest = [
+        thread('other'),
+        thread('selected', { position: 1, hubRev, rev: 1, host: 'peer' }),
+        thread('partner', { position: 2 }),
+        thread('between', { position: 3, hubRev }),
+      ];
+      if (scenario === 'newer rows') await publishRows(2, ...latest);
+    } else if (scenario === 'filtered') {
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('[data-warp-link]')!.click(),
+      );
+      expect(container.querySelector('[data-warp-filter="elsewhere"]')).not.toBeNull();
+      expect(container.querySelector('.thread-row[data-thread="partner"]')).toBeNull();
+    } else if (scenario === 'create warp') {
+      HTMLDialogElement.prototype.showModal = function () {};
+      HTMLDialogElement.prototype.close = function () {};
+      await click('.thread-row[data-thread="partner"] .thread-select');
+      await threadAction('create_warp');
+      const input = container.querySelector<HTMLInputElement>('.warp-dialog input[required]')!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(input, 'Work');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await click('.warp-dialog button[type="submit"]');
+      expect(native.invoke).toHaveBeenCalledWith('act', {
+        action: expect.objectContaining({ action: 'create_warp', threads: [partner] }),
+      });
+      latest.at(-1)!.warp = 'work';
+    } else if (scenario === 'shared partner') {
+      await publishRows(2, ...latest);
+      await drag('.thread-row[data-thread="partner"]');
+      await act(async () => native.drag!.split(between));
+      await drag('.split-pill[data-pill-thread="between"]');
+      await act(async () => native.drag!.prepare!());
+      await act(async () => native.drag!.drop({ after: null, ahead: 'other', warp: null }));
+      expect(acts('move_thread', between)).toBe(1);
+    } else if (scenario === 'moved') {
+      await drag('.thread-row[data-thread="partner"]');
+      await act(async () => native.drag!.drop({ after: null, ahead: 'other', warp: null }));
+    }
+    let disconnected = scenario.startsWith('reconnect') || scenario === 'rollback and upgrade';
+    native.invoke.mockImplementation(async (command, args) => {
+      if (command !== 'rows' && command !== 'snapshot') return respond(command, args);
+      if (disconnected) throw `${LINK_PREFIX}the link dropped`;
+      if (command === 'snapshot') {
+        if (scenario === 'peer reassigned during snapshot')
+          native.listeners.get('river-pilot-event')!({
+            payload: { kind: 'thread', threadId: partner, thread: reassigned },
+          });
+        return { ...(respond(command) as object), threads: latest };
+      }
+      return {
+        entries: latest.filter((t) => t.host !== 'peer').map((t) => rowEntry(t, 2)),
+        through: 2,
+      };
+    });
+    await act(async () => {
+      confirm([shifted, dragged]);
+      if (scenario === 'prior partner move answered together') finishEarlier();
+    });
+    if (scenario === 'prior partner move pending') {
+      // Waiting for an earlier partner move must not block later edits to the dragged thread.
+      await click('.thread-row[data-thread="selected"] .thread-select');
+      await threadAction('unread');
+      expect(acts('set_unread', 'selected')).toBe(1);
+      await act(async () => finishEarlier());
+      await publishRows(2, earlier);
+    }
+    if (scenario === 'shared partner') {
+      expect(acts('move_thread', partner)).toBe(0);
+      latest = [thread(between), thread('other', { position: 1 }), dragged, original];
+      await act(async () => confirmSecond(latest));
+      expect(moves.slice(2)).toEqual([
+        { action: 'move_thread', id: partner, position, warp: null },
+      ]);
+      return;
+    }
+    if (scenario === 'create warp' || peerPartner || reordered) {
+      expect(moves).toHaveLength(1);
+      return;
+    }
+    if (disconnected) {
+      expect(moves).toHaveLength(1);
+      // A rolled-back desktop replays every action in the original queue.
+      expect(localStorage.getItem('river-pilot-pending-intents:hub')).toBeNull();
+      if (scenario === 'rollback and upgrade') {
+        // The old client moves the partner to another warp. Reopening the
+        // new version keeps local storage, but starts a new window session.
+        await act(async () => root.unmount());
+        sessionStorage.clear();
+        hosted.find((t) => t.id === partner)!.warp = 'elsewhere';
+        root = createRoot(container);
+        await start();
+        await link(connected(1));
+        await settle();
+        expect(moves).toHaveLength(1);
+        expect(loadDeferred(localStorage, 'hub')).toEqual([]);
+        return;
+      }
+      expect(loadDeferred(localStorage, 'hub')).toEqual([]);
+      expect(loadDeferred(sessionStorage, 'hub')).toMatchObject([
+        { moveConfirmed: true, follow: { id: partner } },
+      ]);
+      disconnected = false;
+      const rollback = scenario === 'reconnect to older hub';
+      await bounce(1, rollback ? [] : ['hub_rev']);
+      await settle();
+      if (rollback) {
+        expect(moves).toHaveLength(1);
+        expect(loadDeferred(sessionStorage, 'hub')).toEqual([]);
+        return;
+      }
+    }
+    if (peer) await publishPeer(shifted);
+    expect(moves.slice(1)).toEqual([{ action: 'move_thread', id: partner, position, warp: null }]);
+    if (scenario === 'reconnect') {
+      expect(loadDeferred(localStorage, 'hub')).toEqual([]);
+      expect(loadDeferred(sessionStorage, 'hub')).toEqual([]);
+    }
+    await act(async () => {
+      finishClose?.();
+      publishCreation?.();
+    });
+  },
+);
 
 it('preserves warp without group pinning on backlogged delegates and never drags a pinned split partner across warps', async () => {
   vi.useFakeTimers();

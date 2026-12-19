@@ -59,9 +59,19 @@ class ThreadPullRequestStripTest {
         val strip = compose.onNodeWithTag("thread-pr")
         compose.onNodeWithText("Draft", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Checks passed", useUnmergedTree = true).assertIsDisplayed()
+        val dot = compose.onNodeWithTag("thread-pr-dot", useUnmergedTree = true)
+        dot.assertIsNotDisplayed()
         compose.runOnIdle { width.value = 215.dp }
         compose.onNodeWithText("Draft", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Checks passed", useUnmergedTree = true).assertIsNotDisplayed()
+        dot.assertIsDisplayed()
+        // Include the boundary where Draft alone fits but Draft and a dot do not.
+        for (narrow in 212 downTo 146 step 6) {
+            compose.runOnIdle { width.value = narrow.dp }
+            dot.assertIsDisplayed()
+        }
+        compose.onNodeWithText("Draft", useUnmergedTree = true).assertIsNotDisplayed()
+        dot.assertIsDisplayed()
         for (word in
             listOf("#147", "File picker", "Draft", "Checks passed", "Approved", "In merge queue")) {
             strip.assertContentDescriptionContains(word, substring = true)

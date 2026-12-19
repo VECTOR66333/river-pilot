@@ -11,6 +11,7 @@ import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.SearchDocument
 import ai.river.pilot.kit.searchFolder
 import ai.river.pilot.kit.HostedHistory
+import ai.river.pilot.kit.HostedPR
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PullRequestStage
 import ai.river.pilot.kit.ThreadRow
@@ -116,28 +117,58 @@ fun PullRequestsScreen(model: AppModel, bottomClearance: Dp, onHeaderScrolled: (
 
     val groups = remember(hosts, boards) { model.dashboard.pullRequests(model.store).groupBy { it.pr.stage } }
     val scope = rememberCoroutineScope()
-    Refreshable(onRefresh = { scope.launch { model.dashboard.refresh(model.store) } }) {
+    PullRequestsContent(
+        groups, dashboardActions(model), bottomClearance, onHeaderScrolled, loaded,
+        truncated = boards.values.any { it.totalPRs > it.prs.size || it.truncated },
+        onRefresh = { scope.launch { model.dashboard.refresh(model.store) } },
+    ) {
+        dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
+            model.store.resync()
+            scope.launch { model.dashboard.refresh(model.store) }
+        }
+    }
+}
+
+@Composable
+internal fun PullRequestsContent(
+    groups: Map<PullRequestStage, List<HostedPR>>,
+    actions: DashboardActions,
+    bottomClearance: Dp,
+    onHeaderScrolled: (Boolean) -> Unit,
+    loaded: Boolean,
+    truncated: Boolean,
+    onRefresh: () -> Unit,
+    availability: LazyListScope.() -> Unit = {},
+) {
+    Refreshable(onRefresh) {
         LazyColumn(Modifier.fillMaxSize(), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
             item { PullRequestSummary(groups.mapValues { it.value.size }, loaded) }
-            dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
-                model.store.resync()
-                scope.launch { model.dashboard.refresh(model.store) }
-            }
+            availability()
             for (stage in PullRequestStage.entries) {
                 val rows = groups[stage].orEmpty()
                 if (rows.isNotEmpty()) {
                     item(key = stage.name) { DashboardSectionLabel(stage.localizedTitle(), stringResource(R.string.dashboard_count, rows.size)) }
                     itemsIndexed(rows, key = { _, row -> row.id }) { index, row ->
-                        PullRequestRow(model, row, card = stage == PullRequestStage.Ready, first = index == 0, last = index == rows.lastIndex)
+                        PullRequestRow(actions, row, card = stage == PullRequestStage.Ready, first = index == 0, last = index == rows.lastIndex)
                     }
                     item { Spacer(Modifier.height(30.dp)) }
                 }
             }
-            if (boards.values.any { it.totalPRs > it.prs.size || it.truncated }) {
+            if (truncated) {
                 item { Text(stringResource(R.string.search_recent_prs), style = MaterialTheme.typography.bodySmall) }
             }
         }
     }
+}
+
+@Composable
+internal fun LibraryHeading(title: String, modifier: Modifier = Modifier) {
+    Text(
+        title,
+        modifier.padding(top = 2.dp, bottom = 10.dp).semantics { heading() },
+        style = MaterialTheme.typography.headlineLarge,
+        color = RiverPilotPalette.ink,
+    )
 }
 
 @Composable
@@ -149,7 +180,6 @@ fun SearchScreen(
     onIndexReady: (DashboardSearch) -> Unit = {},
     onHeaderScrolled: (Boolean) -> Unit,
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
@@ -196,36 +226,82 @@ fun SearchScreen(
         value = built
         onIndexReady(built)
     }
-    // Don't show a cached document from a forgotten computer while rebuilding the index.
-    val results = remember(index, query, documents) { index?.takeIf { it.documents == documents }?.matches(query) }
-    val querying = query.isNotBlank()
-    val zone = ZoneId.systemDefault()
-    val now by produceState(java.time.Instant.now()) {
-        while (true) { value = java.time.Instant.now(); kotlinx.coroutines.delay(60_000) }
+    val now by produceState(Instant.now()) {
+        while (true) { value = Instant.now(); kotlinx.coroutines.delay(60_000) }
     }
+    val scope = rememberCoroutineScope()
+    SearchContent(
+        // Don't show a cached document from a forgotten computer while rebuilding the index.
+        index = index?.takeIf { it.documents == documents },
+        hosts = hosts, history = history, now = now,
+        bottomClearance = bottomClearance, onHeaderScrolled = onHeaderScrolled,
+        actions = dashboardActions(model),
+        openDocument = { segment, ref ->
+            if (segment == DocSegment.Plans) model.openPlan(ref.host, ref.id, ref.owner)
+            else model.openBrief(ref.host, ref.id, listOf(ref))
+        },
+        onRefresh = {
+            scope.launch { model.dashboard.refresh(model.store) }
+            for (host in ready) scope.launch { model.docs.refresh(model.store, host.id) }
+        },
+        anyDashboardLoading = anyDashboardLoading, loadingDocuments = loadingDocuments,
+        documentError = failedDocuments.isNotEmpty(),
+        truncated = boards.values.any { it.moreHistory || it.truncated },
+    ) {
+        dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
+            model.store.resync()
+            scope.launch { model.dashboard.refresh(model.store) }
+        }
+        items(failedDocuments, key = { "document-error/${it.id}" }) { host ->
+            TextButton(
+                onClick = { scope.launch { model.docs.refresh(model.store, host.id) } },
+                modifier = Modifier.testTag("search-retry-docs/${host.id}"),
+            ) { Text(stringResource(R.string.search_retry_documents, host.name)) }
+        }
+    }
+}
+
+@Composable
+internal fun SearchContent(
+    index: DashboardSearch?,
+    hosts: List<HostState>,
+    history: List<HostedHistory>,
+    now: Instant,
+    bottomClearance: Dp,
+    onHeaderScrolled: (Boolean) -> Unit,
+    actions: DashboardActions,
+    openDocument: (DocSegment, DocRef) -> Unit,
+    onRefresh: () -> Unit,
+    initialQuery: String = "",
+    zone: ZoneId = ZoneId.systemDefault(),
+    anyDashboardLoading: Boolean = false,
+    loadingDocuments: Boolean = false,
+    documentError: Boolean = false,
+    truncated: Boolean = false,
+    availability: LazyListScope.() -> Unit = {},
+) {
+    var query by rememberSaveable { mutableStateOf(initialQuery) }
+    val results = remember(index, query) { index?.matches(query) }
+    val querying = query.isNotBlank()
+    val locale = LocalConfiguration.current.locales[0]
     val dayFormat = remember(locale) { DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "EEEEddMMM"), locale) }
     val days = remember(history, zone) { HostedHistory.byDay(history, zone) }
-    val scope = rememberCoroutineScope()
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
-    Refreshable(onRefresh = {
-        scope.launch { model.dashboard.refresh(model.store) }
-        for (host in ready) scope.launch { model.docs.refresh(model.store, host.id) }
-    }) {
+    Refreshable(onRefresh) {
         LazyColumn(Modifier.fillMaxSize().nestedScroll(dismissOnScroll), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
             item {
-                Column(Modifier.padding(bottom = 22.dp)) {
-                    SmallLabel(stringResource(R.string.tab_search), Modifier.padding(bottom = 6.dp))
-                    val count = results?.count
-                    Text(if (querying && count != null) pluralStringResource(R.plurals.search_results, count, count) else stringResource(R.string.tab_search),
-                        Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-                    if (!querying) Text(stringResource(if (documentHosts.isEmpty()) R.string.search_detail else R.string.search_scope), Modifier.padding(top = 4.dp),
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                val count = results?.count
+                LibraryHeading(
+                    if (querying && count != null) pluralStringResource(R.plurals.search_results, count, count)
+                    else stringResource(R.string.tab_search),
+                    Modifier.testTag(if (querying) "search-results" else "search-recent"),
+                )
             }
             item {
                 RiverPilotTextField(
                     value = query, onValueChange = { query = it },
-                    placeholder = stringResource(R.string.tab_search), filled = true, modifier = Modifier.fillMaxWidth().padding(bottom = 26.dp).testTag("search-field"),
+                    placeholder = stringResource(if (hosts.none { it.snapshot?.capabilities?.documents == true }) R.string.search_detail else R.string.search_scope),
+                    filled = true, modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp).testTag("search-field"),
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
                     trailingIcon = if (query.isEmpty()) null else {
                         { IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.search_clear), modifier = Modifier.size(18.dp)) } }
@@ -233,20 +309,11 @@ fun SearchScreen(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 )
             }
-            dashboardAvailability(hosts, boards.keys, errors.keys, connection) {
-                model.store.resync()
-                scope.launch { model.dashboard.refresh(model.store) }
-            }
-            items(failedDocuments, key = { "document-error/${it.id}" }) { host ->
-                TextButton(
-                    onClick = { scope.launch { model.docs.refresh(model.store, host.id) } },
-                    modifier = Modifier.testTag("search-retry-docs/${host.id}"),
-                ) { Text(stringResource(R.string.search_retry_documents, host.name)) }
-            }
+            availability()
             if (querying) {
                 if (results != null) {
-                    if (results.count == 0 && !anyDashboardLoading && failedDocuments.isEmpty()) item {
-                        Unavailable(stringResource(if (loadingDocuments) R.string.docs_loading else R.string.search_no_matches))
+                    if (results.count == 0 && !anyDashboardLoading && !documentError) item {
+                        Unavailable(stringResource(if (loadingDocuments) R.string.docs_loading else R.string.search_no_matches), Modifier.testTag("search-empty"))
                     }
                     if (results.threads.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_threads), stringResource(R.string.dashboard_count, results.threads.size)) }
@@ -260,20 +327,21 @@ fun SearchScreen(
                                     row.activity ?: stringResource(R.string.search_backlog).takeIf { row.thread.placement == Placement.Backlog },
                                 ).joinToString(" · "),
                                 first = i == 0, mark = row.mark, unread = row.thread.unread,
-                            ) { model.open(row.key) }
+                                modifier = Modifier.testTag("search-thread-${row.thread.id}"),
+                            ) { actions.openThread(row.key) }
                         }
                         item { Spacer(Modifier.height(28.dp)) }
                     }
-                    documentRows(model, results.briefs, DocSegment.Briefs, hosts)
-                    documentRows(model, results.plans, DocSegment.Plans, hosts)
+                    documentRows(openDocument, results.briefs, DocSegment.Briefs, hosts)
+                    documentRows(openDocument, results.plans, DocSegment.Plans, hosts)
                     if (results.pullRequests.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_pull_requests), stringResource(R.string.dashboard_count, results.pullRequests.size)) }
-                        itemsIndexed(results.pullRequests, key = { _, row -> "pr/${row.id}" }) { i, row -> PullRequestRow(model, row, first = i == 0) }
+                        itemsIndexed(results.pullRequests, key = { _, row -> "pr/${row.id}" }) { i, row -> PullRequestRow(actions, row, first = i == 0) }
                         item { Spacer(Modifier.height(28.dp)) }
                     }
                     if (results.results.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.search_results_title), stringResource(R.string.dashboard_count, results.results.size)) }
-                        historyRows(model, results.results, now, locale, zone)
+                        historyRows(actions, results.results, now, locale, zone)
                         item { Spacer(Modifier.height(28.dp)) }
                     }
                 }
@@ -292,10 +360,10 @@ fun SearchScreen(
                         }
                         DashboardSectionLabel(title, day?.format(dayFormat))
                     }
-                    historyRows(model, entries, now, locale, zone)
+                    historyRows(actions, entries, now, locale, zone)
                     item { Spacer(Modifier.height(26.dp)) }
                 }
-                if (boards.values.any { it.moreHistory || it.truncated }) {
+                if (truncated) {
                     item { Text(stringResource(R.string.search_history_detail), style = MaterialTheme.typography.bodySmall) }
                 }
             }
@@ -303,7 +371,7 @@ fun SearchScreen(
     }
 }
 
-private fun LazyListScope.documentRows(model: AppModel, rows: List<SearchDocument>, segment: DocSegment, hosts: List<HostState>) {
+private fun LazyListScope.documentRows(openDocument: (DocSegment, DocRef) -> Unit, rows: List<SearchDocument>, segment: DocSegment, hosts: List<HostState>) {
     if (rows.isEmpty()) return
     val plans = segment == DocSegment.Plans
     item {
@@ -316,15 +384,15 @@ private fun LazyListScope.documentRows(model: AppModel, rows: List<SearchDocumen
             card.title.ifBlank { stringResource(R.string.search_untitled) },
             listOfNotNull(source, card.thread?.takeIf { it.isNotBlank() }).joinToString(" · "),
             first = index == 0, stamp = messageAge(card.at, sidebar = true), snippet = row.snippet,
+            modifier = Modifier.testTag("search-document-${card.id}"),
         ) {
-            if (plans) model.openPlan(row.hostId, card.id, row.ownerId)
-            else model.openBrief(row.hostId, card.id, listOf(DocRef(row.hostId, card.id, row.ownerId)))
+            openDocument(segment, DocRef(row.hostId, card.id, row.ownerId))
         }
     }
     item { Spacer(Modifier.height(28.dp)) }
 }
 
-private fun LazyListScope.historyRows(model: AppModel, rows: List<HostedHistory>, now: Instant, locale: Locale, zone: ZoneId) {
+private fun LazyListScope.historyRows(actions: DashboardActions, rows: List<HostedHistory>, now: Instant, locale: Locale, zone: ZoneId) {
     itemsIndexed(rows, key = { _, row -> "result/${row.id}" }) { i, row ->
         val stamp = row.instant?.let { time ->
             val minutes = (now.epochSecond - time.epochSecond) / 60
@@ -337,13 +405,13 @@ private fun LazyListScope.historyRows(model: AppModel, rows: List<HostedHistory>
                 else -> local.format(DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "MMMd"), locale))
             }
         }
-        SearchRow(row.entry.threadTitle.ifBlank { stringResource(R.string.search_untitled) }, row.entry.text, first = i == 0, stamp = stamp, history = true) { model.open(row.key) }
+        SearchRow(row.entry.threadTitle.ifBlank { stringResource(R.string.search_untitled) }, row.entry.text, first = i == 0, stamp = stamp, history = true) { actions.openThread(row.key) }
     }
 }
 
 @Composable
 private fun SearchRow(
-    title: String, detail: String, first: Boolean, mark: ThreadMark? = null, unread: Boolean = false,
+    title: String, detail: String, first: Boolean, modifier: Modifier = Modifier, mark: ThreadMark? = null, unread: Boolean = false,
     stamp: String? = null, snippet: String? = null, history: Boolean = false, onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -352,19 +420,23 @@ private fun SearchRow(
     }
     Column {
         if (!first) HorizontalDivider(Modifier.padding(start = 26.dp), thickness = 0.5.dp, color = colors.outlineVariant)
-        Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = RiverPilotMetrics.touchTarget)
+        Row(modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = RiverPilotMetrics.touchTarget)
             .semantics { if (status != null) stateDescription = status }
             .padding(horizontal = 2.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             StateMark(mark ?: ThreadMark.Quiet, Modifier.padding(top = 2.dp), unread = unread)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal, maxLines = if (history) 1 else 2, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (history) 4.dp else 2.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = if (history) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    if (stamp != null) Text(stamp, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
                 if (history) HistoryPreview(detail) else if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (snippet != null) Text(snippet, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             if (mark != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-            else if (stamp != null) Text(stamp, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
     }
 }

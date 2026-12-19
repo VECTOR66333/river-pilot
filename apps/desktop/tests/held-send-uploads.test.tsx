@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { act, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { startThreadWith } from '../src/NewThreadBar';
 import { ThreadChat } from '../src/ThreadChat';
 import { backend } from '../src/api';
 import { saveAttachment } from '../src/attachments';
@@ -263,6 +264,31 @@ async function sendHeldWhile(arrive: () => Promise<void>) {
   await arrive();
   await until(() => sent().length === 1);
 }
+
+it('holds the first prompt for a picture pasted before creation finished', async () => {
+  await act(async () => paste(message(), [new File(['one'], 'pasted.png', { type: 'image/png' })]));
+  await until(() => lands.length === 1);
+  const send = vi.fn();
+  await act(async () => {
+    await startThreadWith('Check this', {
+      create: async () => thread,
+      prepare: async () => true,
+      send,
+    });
+  });
+  expect(send).not.toHaveBeenCalled();
+  expect(written().text).toBe('Check this');
+  await act(async () => lands[0].resolve(saved('a1', 'pasted.png')));
+  await until(() => written().attachments.length === 1);
+  expect(written().text).toBe('Check this');
+  expect(notice()).not.toBeNull();
+  serves = true;
+  await pressSend();
+  await until(() => sent().length === 1);
+  expect(sent()[0].prompt).toBe(`Check this\n\n[Image 1](<${savedPath('a1')}>)`);
+  expect(sent()[0].attachments.map((file) => file.path)).toEqual([savedPath('a1')]);
+  expect(written().text).toBe('');
+});
 
 it('sends a pasted picture with a held message once it has uploaded', async () => {
   await type('Why is this cut off?');

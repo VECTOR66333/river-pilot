@@ -6,12 +6,14 @@ import ai.river.pilot.AppTab
 import ai.river.pilot.R
 import ai.river.pilot.kit.BriefDetail
 import ai.river.pilot.kit.BriefFilter
+import ai.river.pilot.kit.BriefMarks
 import ai.river.pilot.kit.BriefSummary
 import ai.river.pilot.kit.BuildAttempt
 import ai.river.pilot.kit.BuildBlock
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DocCard
 import ai.river.pilot.kit.DocPreview
+import ai.river.pilot.kit.DocRef
 import ai.river.pilot.kit.DocSegment
 import ai.river.pilot.kit.HostDocsState
 import ai.river.pilot.kit.HostState
@@ -108,7 +110,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -129,6 +130,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -156,20 +158,10 @@ fun DocsScreen(
     val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
     val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val docsByHost by model.docs.hosts.collectAsStateWithLifecycle()
-    var segment by segmentState
     val scope = rememberCoroutineScope()
-
     val marks by model.docs.marks.collectAsStateWithLifecycle()
-    var filter by rememberSaveable { mutableStateOf(BriefFilter.All) }
-    var selection by rememberSaveable { mutableStateOf<String?>(null) }
     val known = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
-    // Chat owns its scope. The root's picker never changes the Threads tab's selection.
-    val selected = hostId ?: selection?.takeIf { id -> known.any { it.id == id } }
     val sources = known.filter { hostId == null || it.id == hostId }
-    val ids = sources.map { it.id }
-    val loaded = preloadedPlans != null || ids.any { docsByHost[it]?.loaded == true }
-    val supported = loaded || sources.any { it.snapshot?.capabilities?.documents == true }
-    val waiting = sources.any { it.snapshot == null } || (hostId != null && sources.isEmpty())
     val ready =
         sources.filter {
             preloadedPlans == null &&
@@ -178,7 +170,6 @@ fun DocsScreen(
                 effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) ==
                     ConnectionState.Open
         }
-    val failed = ready.filter { docsByHost[it.id]?.error != null }
     for (source in ready) key(source.id) {
         LaunchedEffect(source.syncGeneration) { model.docs.refresh(model.store, source.id) }
     }
@@ -190,6 +181,66 @@ fun DocsScreen(
         }
     }
 
+    DocsContent(
+        bottomClearance = bottomClearance,
+        hostId = hostId,
+        known = known,
+        ready = ready,
+        docsByHost = docsByHost,
+        marks = marks,
+        segmentState = segmentState,
+        onHeaderScrolled = onHeaderScrolled,
+        preloadedPlans = preloadedPlans,
+        preloadedBriefs = preloadedBriefs,
+        preloadedPreviews = preloadedPreviews,
+        pairedName = { model.pairingFor(it)?.hostName },
+        onRefresh = ::refreshIfReady,
+        onRetry = { scope.launch { model.docs.refresh(model.store, it) } },
+        loadPreview = { source, segment, card ->
+            model.docs.loadPreview(model.store, source, segment, card)
+        },
+        toggleRead = model.docs::toggleRead,
+        toggleArchive = model.docs::toggleArchive,
+        openBrief = model::openBrief,
+        openPlan = model::openPlan,
+    )
+}
+
+@Composable
+internal fun DocsContent(
+    bottomClearance: Dp,
+    hostId: String?,
+    known: List<HostState>,
+    ready: List<HostState>,
+    docsByHost: Map<String, HostDocsState>,
+    marks: BriefMarks,
+    segmentState: MutableState<DocSegment>,
+    onHeaderScrolled: (Boolean) -> Unit,
+    onRefresh: () -> Unit,
+    onRetry: (String) -> Unit,
+    toggleRead: (ListedDoc) -> Unit,
+    toggleArchive: (ListedDoc) -> Unit,
+    openBrief: (String, String, List<DocRef>) -> Unit,
+    openPlan: (String, String, String) -> Unit,
+    pairedName: (String) -> String? = { null },
+    loadPreview: suspend (String, DocSegment, DocCard) -> Unit = { _, _, _ -> },
+    preloadedPlans: List<PlanSummary>? = null,
+    preloadedBriefs: List<BriefSummary>? = null,
+    preloadedPreviews: Map<String, DocPreview> = emptyMap(),
+    initialFilter: BriefFilter = BriefFilter.All,
+    initialMenu: String? = null,
+) {
+    var segment by segmentState
+    var filter by rememberSaveable { mutableStateOf(initialFilter) }
+    var selection by rememberSaveable { mutableStateOf<String?>(null) }
+    // Chat owns its scope. The root's picker never changes the Threads tab's selection.
+    val selected = hostId ?: selection?.takeIf { id -> known.any { it.id == id } }
+    val sources = known.filter { hostId == null || it.id == hostId }
+    val ids = sources.map { it.id }
+    val loaded = preloadedPlans != null || ids.any { docsByHost[it]?.loaded == true }
+    val supported = loaded || sources.any { it.snapshot?.capabilities?.documents == true }
+    val waiting = sources.any { it.snapshot == null } || (hostId != null && sources.isEmpty())
+    val failed = ready.filter { docsByHost[it.id]?.error != null }
     val large = LocalDensity.current.fontScale >= 1.5f
     val gridState = rememberRootGridState(onHeaderScrolled)
     // Preview arrivals do not invalidate the merged and sorted list.
@@ -221,10 +272,9 @@ fun DocsScreen(
             if (segment == DocSegment.Plans) listed else listed.filter { marks.shows(filter, it) }
         }
     val fallback = stringResource(R.string.docs_other_computer)
-    fun name(id: String): String =
-        known.ownerHostName(id, pairedName = model.pairingFor(id)?.hostName) ?: fallback
+    fun name(id: String): String = known.ownerHostName(id, pairedName = pairedName(id)) ?: fallback
 
-    Refreshable(onRefresh = ::refreshIfReady) {
+    Refreshable(onRefresh) {
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = if (large) 300.dp else 150.dp),
             modifier = Modifier.fillMaxSize().testTag("docs-grid"),
@@ -242,15 +292,7 @@ fun DocsScreen(
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            stringResource(R.string.tab_docs),
-                            modifier =
-                                Modifier.weight(1f).padding(top = 2.dp, bottom = 10.dp).semantics {
-                                    heading()
-                                },
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = RiverPilotPalette.ink,
-                        )
+                        LibraryHeading(stringResource(R.string.tab_docs), Modifier.weight(1f))
                         if (hostId == null && known.size > 1 && preloadedPlans == null) {
                             DocsPicker(known, selected, ::name) { selection = it }
                         }
@@ -284,9 +326,7 @@ fun DocsScreen(
                         }
                         for (source in failed) {
                             TextButton(
-                                onClick = {
-                                    scope.launch { model.docs.refresh(model.store, source.id) }
-                                },
+                                onClick = { onRetry(source.id) },
                                 modifier = Modifier.testTag("docs-error"),
                             ) {
                                 Text(stringResource(R.string.docs_retry_computer, name(source.id)))
@@ -362,7 +402,9 @@ fun DocsScreen(
                                 }
                             Text(
                                 stringResource(message),
-                                Modifier.fillMaxWidth().padding(top = 36.dp),
+                                Modifier.fillMaxWidth()
+                                    .padding(top = 36.dp)
+                                    .testTag("brief-empty-$filter"),
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -379,7 +421,7 @@ fun DocsScreen(
                             .firstOrNull { it.id == source }
                             ?.let {
                                 LaunchedEffect(source, segment, card.version, it.syncGeneration) {
-                                    model.docs.loadPreview(model.store, source, segment, card)
+                                    loadPreview(source, segment, card)
                                 }
                             }
                         val brief = segment == DocSegment.Briefs
@@ -395,13 +437,23 @@ fun DocsScreen(
                                 else null,
                             unread = unread && !archived,
                             actions =
-                                if (brief) ({ BriefActions(doc, unread, archived, model) })
+                                if (brief)
+                                    ({
+                                        BriefActions(
+                                            doc,
+                                            unread,
+                                            archived,
+                                            toggleRead,
+                                            toggleArchive,
+                                            doc.key == initialMenu,
+                                        )
+                                    })
                                 else null,
                             onClick = {
                                 if (source.isNotEmpty()) {
                                     if (brief) {
-                                        model.openBrief(source, card.id, cards.map { it.ref })
-                                    } else model.openPlan(source, card.id, doc.owner)
+                                        openBrief(source, card.id, cards.map { it.ref })
+                                    } else openPlan(source, card.id, doc.owner)
                                 }
                             },
                             modifier = Modifier.testTag("$prefix-${card.id}"),
@@ -496,8 +548,15 @@ private fun DocsPicker(
 }
 
 @Composable
-private fun BriefActions(doc: ListedDoc, unread: Boolean, archived: Boolean, model: AppModel) {
-    var open by remember(doc.key) { mutableStateOf(false) }
+private fun BriefActions(
+    doc: ListedDoc,
+    unread: Boolean,
+    archived: Boolean,
+    toggleRead: (ListedDoc) -> Unit,
+    toggleArchive: (ListedDoc) -> Unit,
+    initiallyOpen: Boolean,
+) {
+    var open by remember(doc.key) { mutableStateOf(initiallyOpen) }
     Box {
         IconButton(
             onClick = { open = true },
@@ -517,7 +576,7 @@ private fun BriefActions(doc: ListedDoc, unread: Boolean, archived: Boolean, mod
                 },
                 onClick = {
                     open = false
-                    model.docs.toggleRead(doc)
+                    toggleRead(doc)
                 },
                 modifier = Modifier.testTag("brief-toggle-read"),
             )
@@ -531,7 +590,7 @@ private fun BriefActions(doc: ListedDoc, unread: Boolean, archived: Boolean, mod
                 },
                 onClick = {
                     open = false
-                    model.docs.toggleArchive(doc)
+                    toggleArchive(doc)
                 },
                 modifier = Modifier.testTag("brief-toggle-archive"),
             )
@@ -809,6 +868,9 @@ private fun DocCardView(
             modifier =
                 Modifier.fillMaxWidth()
                     .height(196.dp)
+                    .testTag(
+                        if (preview == null) "preview-loading-${card.id}" else "preview-${card.id}"
+                    )
                     .padding(bottom = 7.dp)
                     .clearAndSetSemantics {},
         )
@@ -846,7 +908,7 @@ private fun DocCardView(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (statusKind != null && statusWords != null) {
-                    DocStepIcon(status = statusKind, size = 11.dp, colorOverride = statusColor)
+                    DocStepIcon(status = statusKind, size = 13.dp, colorOverride = statusColor)
                     Text(
                         statusWords,
                         style = MaterialTheme.typography.bodySmall,
@@ -916,8 +978,7 @@ private fun DocCardPage(
         ) {
             Text(
                 title,
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
+                style = MaterialTheme.typography.bodySmall,
                 fontWeight = if (bold) FontWeight.Bold else FontWeight.Medium,
                 color = ink,
                 maxLines = 3,
@@ -925,18 +986,17 @@ private fun DocCardPage(
                 modifier = Modifier.padding(bottom = 1.dp),
             )
             if (preview != null) {
+                val previewStyle =
+                    MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp)
                 for (step in preview.steps) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.Top,
                     ) {
-                        Box(Modifier.padding(top = 1.dp)) {
-                            DocStepIcon(status = step.status, size = 10.dp)
-                        }
+                        StepMarker(step.status, previewStyle.lineHeight, 12.dp)
                         Text(
                             step.content,
-                            fontSize = 9.sp,
-                            lineHeight = 12.sp,
+                            style = previewStyle,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             color = if (step.status == "completed") muted else ink,
@@ -946,10 +1006,9 @@ private fun DocCardPage(
                 for (line in preview.lines) {
                     Text(
                         line.text,
-                        fontSize = 9.sp,
-                        lineHeight = 12.sp,
+                        style = previewStyle,
                         fontWeight = if (line.heading) FontWeight.SemiBold else FontWeight.Normal,
-                        color = ink.copy(alpha = if (line.heading) 1f else 0.8f),
+                        color = ink,
                     )
                 }
             } else {
@@ -962,6 +1021,17 @@ private fun DocCardPage(
                 }
             }
         }
+    }
+}
+
+/** Center on the first line even when the text wraps or scales up. */
+@Composable
+private fun StepMarker(status: String?, lineHeight: TextUnit, size: Dp) {
+    Box(
+        Modifier.height(with(LocalDensity.current) { lineHeight.toDp() }),
+        contentAlignment = Alignment.Center,
+    ) {
+        DocStepIcon(status, size)
     }
 }
 
@@ -995,17 +1065,8 @@ internal fun DocStepIcon(status: String?, size: Dp, colorOverride: Color? = null
                 )
             }
             "in_progress" -> {
-                drawCircle(
-                    color = color,
-                    radius = r - stroke / 2f,
-                    style =
-                        Stroke(
-                            width = stroke,
-                            pathEffect =
-                                PathEffect.dashPathEffect(floatArrayOf(r * 0.55f, r * 0.42f)),
-                        ),
-                )
-                drawCircle(color = color, radius = r * 0.34f)
+                drawCircle(color = color, radius = r - stroke / 2f, style = Stroke(width = stroke))
+                drawCircle(color = color, radius = r * 0.4f)
             }
             "cancelled" -> {
                 drawCircle(color = color, radius = r - stroke / 2f, style = Stroke(width = stroke))
@@ -1130,7 +1191,18 @@ fun PlanDetailScreen(
         loading = false
     }
 
-    Scaffold(
+    PlanDetailContent(
+        detail = detail,
+        hostId = hostId,
+        hosts = hosts,
+        plans = docs[hostId]?.plans.orEmpty(),
+        pairedName = { model.pairingFor(it)?.hostName },
+        loading = loading,
+        error = error,
+        retry = { retryToken++ },
+        onBack = onBack,
+        openThread = model::open,
+        links = { key, content -> ThreadLinks(model, key, content) },
         bottomBar = {
             val plan = detail
             if (plan != null && preloaded == null && !unsupported) {
@@ -1139,7 +1211,6 @@ fun PlanDetailScreen(
                         model.docs.buildTarget(model.store, hostId, host.syncGeneration, plan)
                     else null
                 PlanBuildBar(
-                    model,
                     plan,
                     target,
                     attempt,
@@ -1152,9 +1223,33 @@ fun PlanDetailScreen(
                         ?.takeIf { verified && plan.threadId in it.snapshot?.owned.orEmpty() }
                         ?.let(plan::buildBlock),
                     onReload = { retryToken++ },
+                    ownerTitle = { model.store.host(it.host)?.thread(it.thread)?.title },
+                    onBuild = { model.buildPlan(plan, it) },
                 )
             }
         },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PlanDetailContent(
+    detail: PlanDetail?,
+    hostId: String,
+    hosts: List<HostState>,
+    plans: List<PlanSummary>,
+    onBack: () -> Unit,
+    openThread: (ThreadKey) -> Unit,
+    pairedName: (String) -> String? = { null },
+    loading: Boolean = false,
+    error: String? = null,
+    retry: () -> Unit = {},
+    links: @Composable (ThreadKey, @Composable () -> Unit) -> Unit = { _, content -> content() },
+    bottomBar: @Composable () -> Unit,
+) {
+    val host = hosts.firstOrNull { it.id == hostId }
+    Scaffold(
+        bottomBar = bottomBar,
         containerColor = RiverPilotPalette.page,
         contentColor = RiverPilotPalette.ink,
         topBar = {
@@ -1199,17 +1294,15 @@ fun PlanDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            error!!,
+                            error,
                             color = RiverPilotPalette.error,
                             style = MaterialTheme.typography.bodyMedium,
                         )
-                        TextButton(onClick = { retryToken += 1 }) {
-                            Text(stringResource(R.string.inbox_retry))
-                        }
+                        TextButton(onClick = retry) { Text(stringResource(R.string.inbox_retry)) }
                     }
                 }
                 detail != null -> {
-                    val plan = detail!!
+                    val plan = detail
                     val content: @Composable () -> Unit = {
                         Column(
                             Modifier.fillMaxWidth().testTag("plan-detail"),
@@ -1225,24 +1318,7 @@ fun PlanDetailScreen(
                                         fontWeight = FontWeight.Bold,
                                     )
                                 }
-                            plan.revision?.let {
-                                Caption(
-                                    listOfNotNull("Revision $it", host?.name).joinToString(" · ")
-                                )
-                            }
-                            plan.threadId
-                                ?.takeIf { it in host?.snapshot?.owned.orEmpty() }
-                                ?.let { thread ->
-                                    TextButton(
-                                        onClick = { model.open(ThreadKey(hostId, thread)) }
-                                    ) {
-                                        Text(
-                                            plan.threadTitle
-                                                ?: host?.thread(thread)?.title
-                                                ?: "Open thread"
-                                        )
-                                    }
-                                }
+                            PlanSource(plan, hostId, hosts, plans, pairedName, openThread)
                             (if (plan.isBuilding(host)) "building" else plan.state)
                                 ?.takeIf { it.isNotBlank() }
                                 ?.let { state ->
@@ -1286,9 +1362,11 @@ fun PlanDetailScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                                 verticalAlignment = Alignment.Top,
                                             ) {
-                                                Box(Modifier.padding(top = 3.dp)) {
-                                                    DocStepIcon(status = task.status, size = 15.dp)
-                                                }
+                                                StepMarker(
+                                                    task.status,
+                                                    MaterialTheme.typography.bodyMedium.lineHeight,
+                                                    15.dp,
+                                                )
                                                 Text(
                                                     task.content,
                                                     style =
@@ -1316,7 +1394,7 @@ fun PlanDetailScreen(
                     }
                     val threadId = plan.threadId
                     if (threadId != null) {
-                        ThreadLinks(model, ThreadKey(hostId, threadId), content)
+                        links(ThreadKey(hostId, threadId), content)
                     } else {
                         content()
                     }
@@ -1327,8 +1405,53 @@ fun PlanDetailScreen(
 }
 
 @Composable
-private fun PlanBuildBar(
-    model: AppModel,
+private fun PlanSource(
+    plan: PlanDetail,
+    hostId: String,
+    hosts: List<HostState>,
+    plans: List<PlanSummary>,
+    pairedName: (String) -> String?,
+    openThread: (ThreadKey) -> Unit,
+) {
+    val ownerId = plan.host ?: hostId
+    val owner = hosts.firstOrNull { it.id == ownerId }
+    val threadId = plan.threadId
+    val listed =
+        plans.firstOrNull {
+            it.id == plan.id &&
+                (it.host ?: hostId) == ownerId &&
+                it.revision == plan.revision?.toDouble()
+        }
+    val age = messageAge(plan.at ?: listed?.at)
+    Column {
+        Caption(
+            listOfNotNull(
+                    plan.revision?.let { stringResource(R.string.plan_revision, it) },
+                    hosts.ownerHostName(ownerId, threadId, pairedName(ownerId))
+                        ?: stringResource(R.string.docs_other_computer),
+                    age?.let { stringResource(R.string.brief_updated, it) },
+                )
+                .joinToString(" · "),
+            Modifier.testTag("plan-source"),
+        )
+        if (threadId != null && threadId in owner?.snapshot?.owned.orEmpty()) {
+            val title =
+                owner?.thread(threadId)?.title?.takeIf { it.isNotBlank() }
+                    ?: plan.threadTitle?.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.search_untitled)
+            TextButton(
+                onClick = { openThread(ThreadKey(ownerId, threadId)) },
+                modifier = Modifier.testTag("plan-owner"),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                Text(stringResource(R.string.plan_owner, title))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlanBuildBar(
     plan: PlanDetail,
     target: PlanBuild?,
     attempt: BuildAttempt?,
@@ -1339,13 +1462,17 @@ private fun PlanBuildBar(
     building: Boolean,
     block: BuildBlock?,
     onReload: () -> Unit,
+    ownerTitle: (ThreadKey) -> String?,
+    onBuild: (PlanBuild) -> Unit,
+    initiallyConfirming: Boolean = false,
 ) {
     val starting = attempt?.status == BuildAttempt.Status.Starting
     val accepted =
         attempt?.status == BuildAttempt.Status.Accepted && attempt.target.revision == plan.revision
     val active = plan.state == "active" && !building
     if (!active && !starting && !accepted) return
-    var confirming by remember(target, plan, attempt) { mutableStateOf(false) }
+    var confirming by
+        remember(target, plan, attempt) { mutableStateOf(initiallyConfirming && attempt == null) }
     Column(
         Modifier.fillMaxWidth().navigationBarsPadding().padding(pagePadding),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1396,9 +1523,7 @@ private fun PlanBuildBar(
             onDismissRequest = { confirming = false },
             title = { Text("Build plan") },
             text = {
-                val owner =
-                    model.store.host(target.owner.host)?.thread(target.owner.thread)?.title
-                        ?: target.owner.thread
+                val owner = ownerTitle(target.owner) ?: target.owner.thread
                 Text(
                     "Start building “${plan.title ?: plan.id}” (revision ${target.revision}) in “$owner” on $computer?"
                 )
@@ -1408,7 +1533,7 @@ private fun PlanBuildBar(
                     onClick = {
                         if (confirming) {
                             confirming = false
-                            model.buildPlan(plan, target)
+                            onBuild(target)
                         }
                     },
                     modifier = Modifier.testTag("plan-build-confirm"),
@@ -1499,6 +1624,77 @@ fun BriefDetailScreen(
         loading = false
     }
 
+    BriefDetailContent(
+        detail = detail,
+        ref = route?.ref ?: DocRef(hostId, briefId),
+        hosts = hosts,
+        briefs = model.docs.state(hostId).briefs,
+        pageIndex = route?.pages?.indexOf(route.ref) ?: -1,
+        pageCount = route?.pages?.size ?: 0,
+        onPage = { if (route != null) model.pageBrief(route, it) },
+        onBack = onBack,
+        openThread = model::open,
+        pairedName = { model.pairingFor(it)?.hostName },
+        loading = loading,
+        error = error,
+        retry = { retryToken++ },
+        links = { key, content -> ThreadLinks(model, key, content) },
+        questions = { brief, computer ->
+            // The document supplies no controls. Only the owning computer's live
+            // snapshot can offer a question, using the thread's draft.
+            val owner = brief.threadId
+            val snapshot = computer?.snapshot
+            if (
+                computer?.hasCurrentSnapshot == true &&
+                    effectiveHostConnection(
+                        computer.id,
+                        connection,
+                        hostConnections,
+                        pairingStatuses,
+                    ) == ConnectionState.Open &&
+                    brief.id == briefId &&
+                    owner != null &&
+                    snapshot != null &&
+                    owner in snapshot.owned
+            ) {
+                for (item in snapshot.items) {
+                    if (
+                        item.threadId == owner &&
+                            item.kind == ItemKind.Question &&
+                            item.isPendingRequest &&
+                            !item.request?.questions.isNullOrEmpty()
+                    ) {
+                        key(computer.id, owner, item.id) {
+                            QuestionCard(item, computer.id, model.store, model.drafts)
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BriefDetailContent(
+    detail: BriefDetail?,
+    ref: DocRef,
+    hosts: List<HostState>,
+    briefs: List<BriefSummary>,
+    pageIndex: Int,
+    pageCount: Int,
+    onPage: (Int) -> Unit,
+    onBack: () -> Unit,
+    openThread: (ThreadKey) -> Unit,
+    pairedName: (String) -> String? = { null },
+    loading: Boolean = false,
+    error: String? = null,
+    retry: () -> Unit = {},
+    links: @Composable (ThreadKey, @Composable () -> Unit) -> Unit = { _, content -> content() },
+    body: @Composable (BriefDetail) -> Unit = { BriefBody(it.html, it.text) },
+    questions: @Composable (BriefDetail, HostState?) -> Unit,
+) {
+    val paging = pageIndex >= 0 && pageCount > 1
     Scaffold(
         containerColor = RiverPilotPalette.page,
         contentColor = RiverPilotPalette.ink,
@@ -1506,10 +1702,12 @@ fun BriefDetailScreen(
             CenterAlignedTopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = RiverPilotPalette.page),
                 expandedHeight = RiverPilotMetrics.topBarHeight,
-                actions = { if (route != null) BriefNavigation(model, route.ref) },
+                actions = { if (paging) BriefNavigation(pageIndex, pageCount, onPage) },
                 title = {
                     Text(
-                        detail?.title ?: stringResource(R.string.docs_brief_title),
+                        if (paging)
+                            stringResource(R.string.brief_position, pageIndex + 1, pageCount)
+                        else detail?.title ?: stringResource(R.string.docs_brief_title),
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1545,22 +1743,18 @@ fun BriefDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            error!!,
+                            error,
                             color = RiverPilotPalette.error,
                             style = MaterialTheme.typography.bodyMedium,
                         )
-                        TextButton(onClick = { retryToken += 1 }) {
-                            Text(stringResource(R.string.inbox_retry))
-                        }
+                        TextButton(onClick = retry) { Text(stringResource(R.string.inbox_retry)) }
                     }
                 }
                 detail != null -> {
-                    val brief = detail!!
-                    val ownerId = brief.host ?: route?.ref?.owner ?: hostId
+                    val brief = detail
+                    val ownerId = brief.host ?: ref.owner
                     val listed =
-                        model.docs.state(hostId).briefs.firstOrNull {
-                            it.id == brief.id && (it.host ?: hostId) == ownerId
-                        }
+                        briefs.firstOrNull { it.id == brief.id && (it.host ?: ref.host) == ownerId }
                     val computer = hosts.firstOrNull { it.id == ownerId }
                     val threadId = brief.threadId ?: listed?.threadId
                     val thread = threadId?.let { computer?.thread(it) }
@@ -1569,13 +1763,22 @@ fun BriefDetailScreen(
                             Modifier.fillMaxWidth().testTag("brief-detail"),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
+                            val heading = brief.title?.takeIf { it.isNotBlank() } ?: listed?.title
+                            if (!heading.isNullOrBlank()) {
+                                Text(
+                                    heading,
+                                    modifier = Modifier.fillMaxWidth().semantics { heading() },
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                             Column {
                                 val title =
                                     thread?.title ?: brief.threadTitle ?: listed?.threadTitle
                                 if (!title.isNullOrBlank()) {
                                     if (threadId != null && thread != null) {
                                         TextButton(
-                                            onClick = { model.open(ThreadKey(ownerId, threadId)) },
+                                            onClick = { openThread(ThreadKey(ownerId, threadId)) },
                                             modifier = Modifier.testTag("brief-owner"),
                                         ) {
                                             Text(title)
@@ -1588,7 +1791,7 @@ fun BriefDetailScreen(
                                             hosts.ownerHostName(
                                                 ownerId,
                                                 threadId,
-                                                model.pairingFor(ownerId)?.hostName,
+                                                pairedName(ownerId),
                                             ) ?: stringResource(R.string.docs_other_computer),
                                             age?.let { stringResource(R.string.brief_updated, it) },
                                         )
@@ -1596,16 +1799,6 @@ fun BriefDetailScreen(
                                     Modifier.testTag("brief-source"),
                                 )
                             }
-                            brief.title
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { title ->
-                                    Text(
-                                        title,
-                                        modifier = Modifier.semantics { heading() },
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
                             brief.summary
                                 ?.takeIf { it.isNotBlank() }
                                 ?.let { summary ->
@@ -1615,41 +1808,12 @@ fun BriefDetailScreen(
                                         color = RiverPilotPalette.muted,
                                     )
                                 }
-                            key(hostId, briefId) { BriefBody(brief.html, brief.text) }
-                            // The document supplies no controls. Only the owning computer's
-                            // live snapshot can offer a question, using the thread's draft.
-                            val owner = brief.threadId
-                            val snapshot = computer?.snapshot
-                            if (
-                                computer?.hasCurrentSnapshot == true &&
-                                    effectiveHostConnection(
-                                        ownerId,
-                                        connection,
-                                        hostConnections,
-                                        pairingStatuses,
-                                    ) == ConnectionState.Open &&
-                                    brief.id == briefId &&
-                                    owner != null &&
-                                    snapshot != null &&
-                                    owner in snapshot.owned
-                            ) {
-                                for (item in snapshot.items) {
-                                    if (
-                                        item.threadId == owner &&
-                                            item.kind == ItemKind.Question &&
-                                            item.isPendingRequest &&
-                                            !item.request?.questions.isNullOrEmpty()
-                                    ) {
-                                        key(ownerId, owner, item.id) {
-                                            QuestionCard(item, ownerId, model.store, model.drafts)
-                                        }
-                                    }
-                                }
-                            }
+                            key(ref.host, ref.id) { body(brief) }
+                            questions(brief, computer)
                         }
                     }
                     if (threadId != null) {
-                        ThreadLinks(model, ThreadKey(ownerId, threadId), content)
+                        links(ThreadKey(ownerId, threadId), content)
                     } else {
                         content()
                     }

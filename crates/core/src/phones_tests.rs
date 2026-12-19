@@ -657,8 +657,10 @@ async fn phone_test_guard_resets_global_state_even_after_a_panic() -> anyhow::Re
     let notified = resume.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
+    let panicked_file = Arc::new(parking_lot::Mutex::new(None));
     let panicked = tokio::spawn({
         let resume = resume.clone();
+        let panicked_file = panicked_file.clone();
         async move {
             let _guard = crate::phones::lock_for_test().await;
             crate::phones::HOLD_MIGRATION.store(true, Ordering::SeqCst);
@@ -666,8 +668,9 @@ async fn phone_test_guard_resets_global_state_even_after_a_panic() -> anyhow::Re
             river_pilot_net::log_filter::mark_duplicate_key();
             *crate::phone_endpoint::PUSH_GATE.lock() =
                 Some((Arc::new(tokio::sync::Notify::new()), resume));
-            let file = crate::config::file();
-            fs_err::create_dir_all(crate::config::directory()).unwrap();
+            let file = crate::phones::test_config_file();
+            *panicked_file.lock() = Some(file.clone());
+            fs_err::create_dir_all(file.parent().unwrap()).unwrap();
             fs_err::write(crate::config::connections_path(&file), "phones = true\n").unwrap();
             fs_err::write(crate::config::moved_marker_path(&file), "moved\n").unwrap();
             panic!("simulated phone test failure");
@@ -681,15 +684,132 @@ async fn phone_test_guard_resets_global_state_even_after_a_panic() -> anyhow::Re
         .await
         .expect("parked gate unblocked on guard drop");
 
-    // The next phone test acquires the lock cleanly with every global reset.
+    let old_file = panicked_file
+        .lock()
+        .clone()
+        .expect("panicking test recorded its config path");
+    assert!(
+        !crate::config::connections_path(&old_file).exists(),
+        "panicking test's connections.toml must be removed on guard drop"
+    );
+    assert!(
+        !crate::config::moved_marker_path(&old_file).exists(),
+        "panicking test's connections.moved must be removed on guard drop"
+    );
+    assert!(
+        !old_file.parent().unwrap().exists(),
+        "panicking test's per-test config directory must be removed on guard drop"
+    );
+
+    // The next phone test acquires the lock cleanly with every global reset
+    // and its own fresh temporary config directory.
     let _guard = crate::phones::lock_for_test().await;
     assert!(!crate::phones::HOLD_MIGRATION.load(Ordering::SeqCst));
     assert!(!crate::phone_endpoint::DIRECT_ONLY.load(Ordering::SeqCst));
     assert!(!river_pilot_net::log_filter::duplicate_key());
     assert!(crate::phone_endpoint::PUSH_GATE.lock().is_none());
-    let file = crate::config::file();
+    let file = crate::phones::test_config_file();
+    assert_ne!(file, old_file);
     assert!(!crate::config::connections_path(&file).exists());
     assert!(!crate::config::moved_marker_path(&file).exists());
+    Ok(())
+}
+
+/// Regression test: each `lock_for_test()` scope gets its own temporary config
+/// directory, and a stale `Core` from a finished phone test running `rest`,
+/// `save_phones_fallback`, or `migrate_connections` cannot write `phones.toml`
+/// or `connections.toml` into the next test's config directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_core_background_writes_cannot_dirty_next_phone_test_config() -> anyhow::Result<()> {
+    let root1 = tempfile::tempdir()?;
+    let (stale_core, dir1) = {
+        let _guard = crate::phones::lock_for_test().await;
+        let dir1 = crate::phones::test_config_file();
+        let core1 = crate::projector_tests::core(root1.path())?;
+        crate::phones::own_core_for_test(&core1);
+        crate::config::patch(
+            &core1,
+            serde_json::json!({
+                "connections": {
+                    "phones": true,
+                    "relays": "none",
+                    "lookup": "none",
+                    "listen": ["127.0.0.1"],
+                    "port": 41234,
+                }
+            }),
+        )
+        .await?;
+        crate::config::patch(
+            &core1,
+            serde_json::json!({
+                "phones": {
+                    "enabled": true,
+                    "address": "127.0.0.1",
+                    "port": 41234,
+                }
+            }),
+        )
+        .await?;
+        assert!(crate::config::Phones::path(&dir1).exists());
+        assert!(crate::config::connections_path(&dir1).exists());
+        // Spawn an un-drained background `unpaired` -> `rest` right before drop.
+        crate::phones::unpaired(&core1, "stale-device");
+        (core1, dir1)
+    };
+
+    let _guard2 = crate::phones::lock_for_test().await;
+    let dir2 = crate::phones::test_config_file();
+    assert_ne!(
+        dir1, dir2,
+        "each phone test must get its own isolated config directory"
+    );
+    assert!(!crate::config::Phones::path(&dir2).exists());
+    assert!(!crate::config::connections_path(&dir2).exists());
+
+    let root2 = tempfile::tempdir()?;
+    let core2 = crate::projector_tests::core(root2.path())?;
+    crate::phones::own_core_for_test(&core2);
+    crate::config::patch(
+        &core2,
+        serde_json::json!({
+            "connections": {
+                "phones": true,
+                "relays": "none",
+                "lookup": "none",
+                "listen": ["127.0.0.1"],
+                "port": 41235,
+            }
+        }),
+    )
+    .await?;
+
+    // Lingering background writers from `stale_core` must be complete no-ops
+    // against test 2's config directory and settings.
+    crate::phones::rest_for_test(&stale_core);
+    let fallback = crate::config::save_phones_fallback(
+        &stale_core,
+        &river_pilot_net::settings::Listen::Addresses(vec![std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )]),
+        "127.0.0.1",
+    )?;
+    assert_eq!(fallback, None);
+    let migrated = crate::config::migrate_connections(&stale_core, |_| {
+        Ok(Some(serde_json::json!({"phones": false})))
+    })?;
+    assert!(migrated.is_none());
+
+    assert!(
+        !crate::config::Phones::path(&dir2).exists(),
+        "stale core must not create phones.toml in the next test's config dir"
+    );
+    let saved = crate::config::load(&dir2)?;
+    assert_eq!(
+        saved.connections.as_ref().and_then(|c| c.phones),
+        Some(true),
+        "stale core's rest() must not clear the next test's connections.phones"
+    );
     Ok(())
 }
 

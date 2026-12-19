@@ -1,5 +1,14 @@
 import { useRef, useState } from 'react';
 import { useGrowWithText } from './composerAssist';
+import {
+  cachedComposerDraft,
+  clearSent,
+  seedComposerDraft,
+  sendRev,
+  type ComposerDraft,
+} from './composerDrafts';
+import { oneSendAtATime, submissionSettled, submittingNow, uploading } from './outbox';
+import type { Thread } from './types';
 
 /**
  * Starts a thread with `prompt` as its first message. Creating the thread
@@ -10,19 +19,44 @@ import { useGrowWithText } from './composerAssist';
 export async function startThreadWith(
   prompt: string,
   steps: {
-    create(): Promise<string | undefined>;
-    send(threadId: string, prompt: string): Promise<unknown>;
-    keep(threadId: string, prompt: string): void;
+    create(): Promise<Pick<Thread, 'id' | 'model' | 'host'> | undefined>;
+    /** False keeps the message in the composer for an explicit send. */
+    prepare(thread: Pick<Thread, 'id' | 'model' | 'host'>): Promise<boolean>;
+    send(threadId: string, prompt: string, clearedRev: number): Promise<unknown>;
   },
 ): Promise<boolean> {
-  const threadId = await steps.create();
-  if (!threadId) return false;
-  try {
-    await steps.send(threadId, prompt);
-  } catch (error) {
-    steps.keep(threadId, prompt);
-    throw error;
-  }
+  const thread = await steps.create();
+  if (!thread) return false;
+  const { id } = thread;
+  // Send on the provisional row may still be saving its own message. Let
+  // it clear that draft before merging anything the composer still holds.
+  while (submittingNow(id)) await submissionSettled(id);
+  // Keep the prompt safe while delegation and availability are pending. As
+  // with a typed send, the outbox clears only the draft it actually took.
+  const current = cachedComposerDraft(id);
+  if (current?.firstSend) return true;
+  const draft: ComposerDraft = {
+    text: current?.text ? `${prompt}\n${current.text}` : prompt,
+    attachments: current?.attachments ?? [],
+    firstSend: { model: thread.model, delivery: 'steer' },
+  };
+  seedComposerDraft(id, draft);
+  const rev = sendRev();
+  await oneSendAtATime(id, async () => {
+    if (!(await steps.prepare(thread))) return;
+    // The provisional row was editable before creation finished. Never
+    // include those edits or later changes in the automatic submission.
+    // Pending pictures have no link in the text until they land.
+    if (
+      current?.text ||
+      draft.attachments.length ||
+      uploading(id) ||
+      cachedComposerDraft(id) !== draft
+    )
+      return;
+    await steps.send(id, prompt, rev);
+    clearSent(id, draft, rev);
+  });
   return true;
 }
 

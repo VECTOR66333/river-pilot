@@ -11,8 +11,6 @@ import ai.river.pilot.kit.Question
 import ai.river.pilot.kit.QuestionDrafts
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +86,9 @@ internal fun Note(
     Text(text, modifier, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+/** When set, display relative ages at this instant and don't start refresh timers. */
+internal val LocalDisplayTime = staticCompositionLocalOf<Long?> { null }
+
 private val sidebarFormatters = ConcurrentHashMap<Pair<Locale, String>, DateTimeFormatter>()
 
 private fun sidebarFormatter(locale: Locale, skeleton: String): DateTimeFormatter =
@@ -123,6 +125,7 @@ internal fun messageAge(at: String?, sidebar: Boolean = false): String? {
         if (!sidebar) return MessageAge.label(at, now, zone, hour24, locale, labels)
         return MessageAge.sidebarLabel(at, now, zone, sidebarFormatter(locale, if (hour24) "Hm" else "hm"), sidebarFormatter(locale, "MMMd"), labels)
     }
+    LocalDisplayTime.current?.let { return label(it) }
     val initial = remember(at, context, sidebar, labels) { label(System.currentTimeMillis()) }
     val label by produceState(initial, at, context, lifecycle, sidebar, labels) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -213,6 +216,34 @@ fun MessageView(
 ) {
     when (item.kind) {
         ItemKind.User, ItemKind.Peer, ItemKind.Assistant ->
+            TextMessage(
+                item, fromTitle, place, showTimes, onQuote, onOpenThread,
+                recorded = {
+                    RecordedHistory(item, hostId, store) { shown, load ->
+                        RecordedReply(shown.id, shown.recordedQuestions, onExpand = load)
+                    }
+                },
+                onCut = { CutTextRetry(item, hostId, store) },
+            )
+        ItemKind.Question -> QuestionCard(item, hostId, store, drafts)
+        ItemKind.Approval -> ApprovalCard(item, hostId, store)
+        ItemKind.Error -> TranscriptError(item) { store.fullText(ThreadKey(hostId, item.threadId), item) }
+        ItemKind.Compaction -> Note(stringResource(R.string.message_compacted))
+        ItemKind.System, ItemKind.Reasoning, ItemKind.Tool -> Note(item.shownText)
+    }
+}
+
+@Composable
+internal fun TextMessage(
+    item: Item,
+    fromTitle: String?,
+    place: TurnPlace,
+    showTimes: Boolean,
+    onQuote: ((String, String) -> Unit)?,
+    onOpenThread: (String) -> Unit,
+    recorded: @Composable () -> Unit,
+    onCut: @Composable () -> Unit,
+) {
             Column(Modifier.messageActions(item, fromTitle, onQuote), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val from = item.from
                 val age = if (showTimes) messageAge(item.at) else null
@@ -223,9 +254,7 @@ fun MessageView(
                 }
                 val answer = place.answer
                 when {
-                    item.isQuestionReply -> RecordedHistory(item, hostId, store) { shown, load ->
-                        RecordedReply(shown.id, shown.recordedQuestions, onExpand = load)
-                    }
+                    item.isQuestionReply -> recorded()
                     item.kind == ItemKind.Assistant && answer != null -> AnswerCard(item, answer, place, age)
                     item.kind == ItemKind.Assistant -> {
                         if (place.conclusion) HorizontalDivider(Modifier.padding(top = 4.dp, bottom = 10.dp).testTag("conclusion-${item.id}"))
@@ -267,15 +296,9 @@ fun MessageView(
                         )
                     }
                 }
-                if (item.textBytes != null && !item.isQuestionReply) CutTextRetry(item, hostId, store)
+                if (item.textBytes != null && !item.isQuestionReply) onCut()
                 if (age != null && answer == null && (item.kind == ItemKind.Assistant || from != null)) Note(age, Modifier.testTag("age-${item.id}"))
             }
-        ItemKind.Question -> QuestionCard(item, hostId, store, drafts)
-        ItemKind.Approval -> ApprovalCard(item, hostId, store)
-        ItemKind.Error -> TranscriptError(item) { store.fullText(ThreadKey(hostId, item.threadId), item) }
-        ItemKind.Compaction -> Note(stringResource(R.string.message_compacted))
-        ItemKind.System, ItemKind.Reasoning, ItemKind.Tool -> Note(item.shownText)
-    }
 }
 
 /** Keep diagnostics available on request without inserting their raw contents into the conversation. */
@@ -284,6 +307,7 @@ internal fun TranscriptError(item: Item, readFullText: suspend () -> String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val copyLabel = stringResource(R.string.transcript_copy_error)
+    val copyMessage = LocalCopyMessage.current
     val actionsLabel = stringResource(R.string.transcript_error_actions)
     var menu by remember(item.id) { mutableStateOf(false) }
     var copying by remember(item.id) { mutableStateOf(false) }
@@ -296,7 +320,7 @@ internal fun TranscriptError(item: Item, readFullText: suspend () -> String) {
         scope.launch {
             try {
                 val text = if (item.textBytes == null) item.text else readFullText()
-                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(copyLabel, text))
+                copyMessage(context, copyLabel, text)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

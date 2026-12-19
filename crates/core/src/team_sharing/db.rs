@@ -703,6 +703,53 @@ impl TeamSharingDb {
         Ok(())
     }
 
+    pub fn delete_remote_routes_for_owner(
+        &mut self,
+        namespace: &str,
+        owner_id: &str,
+    ) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2",
+            params![namespace, owner_id],
+        )?)
+    }
+
+    pub fn delete_all_oss_remote_routes(&mut self) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM remote_routes WHERE namespace LIKE 'oss:%'", [])?)
+    }
+
+    pub fn remove_peer_acl_and_routes(&mut self, peer_id: &str) -> Result<bool> {
+        let ns = super::oss_namespace(peer_id);
+        let now = chrono::Utc::now().timestamp_millis();
+        self.durable(|db| {
+            let tx = db.write_tx()?;
+            let affected: Vec<String> = tx
+                .prepare("SELECT DISTINCT share_id FROM team_share_acl WHERE recipient_kind='peer' AND recipient_id=?1")?
+                .query_map([peer_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let acl_removed = tx.execute(
+                "DELETE FROM team_share_acl WHERE recipient_kind='peer' AND recipient_id=?1",
+                [peer_id],
+            )?;
+            if !affected.is_empty() {
+                let ver = bump_version(&tx)?;
+                for sid in &affected {
+                    tx.execute(
+                        "UPDATE team_shares SET version=?1, updated_at_ms=?2 WHERE id=?3",
+                        params![ver, now, sid],
+                    )?;
+                }
+            }
+            tx.execute("DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2", params![ns, peer_id])?;
+            tx.execute("DELETE FROM team_reply_outbox WHERE peer_id=?1", [peer_id])?;
+            tx.execute("DELETE FROM remote_request_routes WHERE peer_id=?1", [peer_id])?;
+            tx.commit()?;
+            Ok(acl_removed > 0)
+        })
+    }
+
     pub fn upsert_remote_route(&mut self, r: &RemoteRoute) -> Result<()> {
         insert_routes_conn(&self.conn, std::slice::from_ref(r))
     }

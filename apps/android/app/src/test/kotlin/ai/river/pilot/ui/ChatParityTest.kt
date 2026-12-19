@@ -1,8 +1,18 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.kit.Item
+import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ItemState
+import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.ToolCall
+import ai.river.pilot.kit.toJson
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
@@ -24,14 +34,21 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -107,6 +124,218 @@ class ChatParityTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun headingNamesTheComputerWhenThereIsMoreThanOne() {
+        connect()
+        val key = open(host.runningThread)
+        val heading = compose.onNodeWithTag("thread-heading")
+        heading.assertTextContains("Working · River Pilot")
+        val computer = checkNotNull(model.store.host(key.host)).name
+        host.publishMacs(includeSecond = true)
+        settled { model.store.hosts.value.size == 2 }
+        heading.assertTextContains("Working · $computer · River Pilot")
+    }
+
+    @Test
+    fun collapsedWorkNamesOnlyTheRunningActivityAndKeepsDurationAndCount() {
+        connect()
+        val key = open(host.runningThread)
+        host.publishItem(key.thread, "start", "user", "Run a sample", 100)
+        val command = "python sweep.py --warmup 2000"
+        val step =
+            Item(
+                id = "sweep",
+                seq = 101L,
+                threadId = key.thread,
+                kind = ItemKind.Tool,
+                text = "",
+                state = ItemState.Running,
+                at = "2025-01-01T00:00:00Z",
+                tool =
+                    ToolCall(
+                        "bash",
+                        buildJsonObject { put("command", command) },
+                        outputBytes = 4096,
+                    ),
+            )
+        host.publishToolHeader(step)
+        waitFor("work-sweep")
+        val active = compose.onNodeWithTag("work-current-work-sweep", useUnmergedTree = true)
+        active.assertIsDisplayed().assertTextContains(command)
+        val summary = compose.onNodeWithTag("work-summary-work-sweep", useUnmergedTree = true)
+        summary
+            .assertTextContains("Working ", substring = true)
+            .assertTextContains("1 event", substring = true)
+        host.publishToolHeader(
+            step.copy(state = ItemState.Complete, doneAt = "2025-01-01T00:02:00Z")
+        )
+        host.publishItem(key.thread, "finished", "assistant", "Complete", 102)
+        waitFor("assistant-finished")
+        active.assertDoesNotExist()
+        summary.assertTextContains("Worked for 2m · 1 event")
+        assertTrue(host.bodyReads.isEmpty())
+    }
+
+    @Test
+    fun olderHostsKeepPlacementInTheListAndSettingsInChat() {
+        connect()
+        open(host.runningThread)
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("chat-placement-Backlog").assertDoesNotExist()
+        compose.onNodeWithTag("chat-placement-Retired").assertDoesNotExist()
+        compose.onNodeWithTag("thread-model").assertIsEnabled()
+        compose.onNodeWithText("Settings").performClick()
+        settled { model.showSettings }
+    }
+
+    private fun openWithPlacementUndo(fromBacklog: Boolean = false): ThreadKey {
+        connect(commands = true)
+        if (fromBacklog) {
+            compose.onNodeWithTag("sidebar-options").performClick()
+            compose.onNodeWithText("Backlog").performClick()
+        }
+        val key = open(host.runningThread)
+        val row = checkNotNull(model.store.host(key.host)?.thread(key.thread))
+        host.snapshotOverride = { owner, base ->
+            val caps =
+                base.getValue("capabilities").jsonObject +
+                    ("placementUndo" to JsonPrimitive(owner == key.host))
+            JsonObject(base + ("capabilities" to JsonObject(caps)))
+        }
+        host.replyToCommand = { owner, args ->
+            check(owner == key.host)
+            val action = args.getValue("action").jsonObject
+            val placement = action["placement"] ?: Placement.Active.toJson()
+            val result = JsonObject(row.toJson().jsonObject + ("placement" to placement))
+            host.publishThread(row.id, result)
+            result
+        }
+        resynced(key)
+        return key
+    }
+
+    @Test
+    fun chatMovesWaitForTheAttachmentToReachTheDraft() {
+        val key = openWithPlacementUndo()
+        val row = checkNotNull(model.store.host(key.host)?.thread(key.thread))
+        host.publishThread(row.id, row.copy(status = ThreadStatus.Idle).toJson().jsonObject)
+        settled { model.store.host(key.host)?.thread(key.thread)?.status == ThreadStatus.Idle }
+        val source =
+            Robolectric.setupContentProvider(
+                ChatImagePasteTest.ImageProvider::class.java,
+                "test.clip",
+            )
+        val app = RuntimeEnvironment.getApplication()
+        source.image = java.io.File.createTempFile("test", ".png", app.cacheDir)
+        source.image.outputStream().use {
+            Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888)
+                .compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        clipboard.setPrimaryClip(
+            ClipData.newUri(
+                app.contentResolver,
+                "image",
+                Uri.parse("content://test.clip/screen.png"),
+            )
+        )
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        host.replyToCall = { _, call, _ ->
+            if (call != "save_attachment") null
+            else {
+                started.complete(Unit)
+                release.await()
+                buildJsonObject {
+                    put("path", "/saved/image")
+                    put("name", "screen.png")
+                    put("mediaType", "image/png")
+                }
+            }
+        }
+        try {
+            compose.onNodeWithTag("attach").performClick()
+            compose.onNodeWithTag("paste-image").performClick()
+            settled { started.isCompleted }
+            compose.onNodeWithTag("thread-menu").performClick()
+            compose.onNodeWithTag("chat-placement-Backlog").assertIsNotEnabled()
+            compose.onNodeWithTag("chat-placement-Retired").assertIsNotEnabled()
+        } finally {
+            release.complete(Unit)
+            source.image.delete()
+        }
+        settled { model.messageDraft(key).attachments.isNotEmpty() }
+        compose.onNodeWithTag("chat-placement-Backlog").assertIsEnabled()
+        compose.onNodeWithTag("chat-placement-Retired").assertIsEnabled()
+        assertTrue(host.sends.isEmpty())
+    }
+
+    @Test
+    fun refusedChatMoveReportsTheThreadOutsideTheCurrentListAndOffersNoUndo() {
+        val key = openWithPlacementUndo(fromBacklog = true)
+        val title = checkNotNull(model.store.host(key.host)?.thread(key.thread)).title
+        host.replyToCommand = { _, _ -> buildJsonObject { put("placementRefused", true) } }
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("chat-placement-Backlog").performClick()
+        settled { model.store.placementUndo.errors.value.isNotEmpty() }
+        assertTrue(model.store.placementUndo.errors.value.single().contains(title))
+        compose.onNodeWithText("OK").performClick()
+        compose.onNodeWithTag("thread-${key.thread}").assertDoesNotExist()
+        compose.onNodeWithTag("placement-bar").assertDoesNotExist()
+        assertTrue(model.store.placementUndo.moves.value.isEmpty())
+    }
+
+    @Test
+    fun chatRetireRefusesAnUnsentDraftBeforeCallingTheHost() {
+        val key = openWithPlacementUndo()
+        val row = checkNotNull(model.store.host(key.host)?.thread(key.thread))
+        host.publishThread(row.id, row.copy(status = ThreadStatus.Idle).toJson().jsonObject)
+        settled { model.store.host(key.host)?.thread(key.thread)?.status == ThreadStatus.Idle }
+        compose.onNodeWithTag("composer").performTextInput("Still editing")
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("chat-placement-Retired").performScrollTo().performClick()
+        settled { model.store.placementUndo.errors.value.isNotEmpty() }
+        compose.onNodeWithText("unsent message", substring = true).assertIsDisplayed()
+        assertNull(host.acted("place_with_undo"))
+        assertNull(host.acted("set_placement"))
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun movingFromChatUsesTheOwnersUndoAndCannotRetireRunningWork() {
+        val key = openWithPlacementUndo()
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("chat-placement-Retired").assertIsNotEnabled()
+        compose.onNodeWithTag("chat-placement-Backlog").performClick()
+        waitFor("placement-bar")
+        settled { model.store.host(key.host)?.thread(key.thread)?.placement == Placement.Backlog }
+        assertNull(model.route)
+        compose.onNodeWithText("Undo").performClick()
+        settled { model.store.host(key.host)?.thread(key.thread)?.placement == Placement.Active }
+        val actions =
+            host.sends.map { it.getValue("args").jsonObject.getValue("action").jsonObject }
+        assertEquals(
+            listOf("place_with_undo", "undo_placement"),
+            actions.map { text(it, "action") },
+        )
+        assertTrue(actions.all { text(it, "id") == key.thread })
+        assertEquals(actions.first()["token"], actions.last()["token"])
+        assertNull(host.acted("set_placement"))
+    }
+
+    @Test
+    fun attachWithoutAnImageUsesTheSystemMultiContentPicker() {
+        connect()
+        open(host.runningThread)
+        clipboard.setPrimaryClip(ClipData.newPlainText("note", "text"))
+        compose.onNodeWithTag("attach").performClick()
+        compose.onNodeWithTag("paste-image").assertDoesNotExist()
+        val intent = shadowOf(RuntimeEnvironment.getApplication()).nextStartedActivity
+        assertEquals(Intent.ACTION_GET_CONTENT, intent.action)
+        assertEquals("*/*", intent.type)
+        assertTrue(intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
+        assertTrue(host.sends.isEmpty())
+    }
+
+    @Test
     fun forceStopWithoutToolsIsStillSeparate() {
         connect()
         val key = open(host.runningThread)
@@ -151,7 +380,7 @@ class ChatParityTest : RiverPilotJourneyBase() {
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun wrappingAndFullScreenKeepTheOriginalCodeForCopy() {
-        val line = "val answer = " + "1234567890".repeat(6)
+        val line = "val answer = " + "1234567890".repeat(6) + "\n\n    println(answer)"
         compose.setContent {
             RiverPilotTheme { MarkdownView("```kotlin\n$line\n```", Modifier.width(260.dp)) }
         }

@@ -63,6 +63,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.material.icons.filled.MoreVert
@@ -77,6 +78,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -302,6 +304,42 @@ internal fun PlacementHeading(label: Int, onShowActive: () -> Unit) {
     }
 }
 
+/** The sidebar can include known computers without a current snapshot. */
+internal data class ThreadComputers(
+    val hosts: List<HostState>,
+    val entries: List<HostState>,
+    val selected: String,
+    val pairedNames: Map<String, String>,
+    val connection: ConnectionState,
+    val hostConnections: Map<String, ConnectionState>,
+    val pairingStatuses: Map<String, PairingConnectionStatus>,
+) {
+    val unified = ThreadGrouping.isAllHosts(selected)
+    val shown = if (unified) entries else entries.filter { it.id == selected }
+}
+
+@Composable
+internal fun rememberThreadComputers(model: AppModel): ThreadComputers {
+    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val connection by model.store.connection.collectAsStateWithLifecycle()
+    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
+    val statuses by model.pairingStatuses.collectAsStateWithLifecycle()
+    val names = remember(model.pairings) { model.pairings.associate { it.hostId to it.hostName } }
+    val entries = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
+    val selected = model.orderingHost
+    return remember(hosts, entries, selected, names, connection, hostConnections, statuses) {
+        ThreadComputers(hosts, entries, selected, names, connection, hostConnections, statuses)
+    }
+}
+
+internal class ThreadRowActions(
+    val selected: () -> ThreadKey?,
+    val open: (ThreadKey) -> Unit,
+    val peek: (ThreadKey) -> Unit,
+    val rename: (ThreadKey) -> Unit,
+    val notifications: (ThreadKey) -> Unit,
+)
+
 @Composable
 fun ThreadListScreen(
     model: AppModel,
@@ -310,199 +348,98 @@ fun ThreadListScreen(
     notices: SnackbarHostState? = null,
     onShowActive: () -> Unit,
 ) {
-    val hosts by model.store.hosts.collectAsStateWithLifecycle()
-    val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
-    val selected = model.orderingHost
-    val unified = ThreadGrouping.isAllHosts(selected)
-    val pairedNames = remember(model.pairings) { model.pairings.associate { it.hostId to it.hostName } }
-    val knownHosts = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
-    val host = if (unified) null else knownHosts.firstOrNull { it.id == selected }
-    val shownHosts = if (unified) knownHosts else listOfNotNull(host)
+    val computers = rememberThreadComputers(model)
+    val hosts = computers.hosts
+    val selected = computers.selected
     var peek by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
     var renaming by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
+    var notifications by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
+    notifications?.let { key ->
+        ThreadNotificationDialog(model.alerts, key) { notifications = null }
+    }
     peek?.let { key ->
         // A split detail already retains its transcript. Dismissing Peek must not release it.
         if (model.route != key) RetainInboxTranscript(model.store, key)
         InboxPeek(model, key, onClose = { peek = null })
     }
     renaming?.let { key -> RenameThreadDialog(model.store, key) { renaming = null } }
+    val rows = remember(model, selected, placement) {
+        ThreadRowActions({ model.route }, model::selectThread, { peek = it }, { renaming = it }, { notifications = it })
+    }
+    val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
+    val busy = remember(moves) { moves.filter { it.pending || it.undoing }.mapTo(HashSet()) { it.key } }
     if (placement == Placement.Retired) {
-        RetiredThreads(model, shownHosts, bottomClearance, onShowActive, onPeek = { peek = it }, onRename = { renaming = it })
+        RetiredThreads(model, computers, bottomClearance, onShowActive, rows, busy)
         return
     }
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val pullRequests = remember(hosts, boards) { latestThreadPRs(model.dashboard.pullRequests(model.store)) }
     val preferredHostId = remember(hosts, model.pairings) { model.unifiedOrderingHost(hosts) }
-    val fallbackHostId =
-        selected.takeIf { !unified && model.pairingFor(it) != null }
-            ?: model.pairings.firstOrNull()?.hostId
-    val sections = remember(hosts, selected, preferredHostId, placement, pairedNames) {
-        if (unified) ThreadTriage.sections(hosts, null, placement, preferredHostId, pairedNames)
-        else host?.let { ThreadTriage.sections(hosts, it.id, placement, pairedHostNames = pairedNames) }.orEmpty()
-    }
-    val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
-    val collapsed = model.collapsedWarps
+    val pairedNames = computers.pairedNames
     var startHost by rememberSaveable { mutableStateOf<String?>(null) }
     var startWarp by rememberSaveable { mutableStateOf<String?>(null) }
     var arrangingHostId by rememberSaveable(selected, placement) { mutableStateOf<String?>(null) }
+    var renameWarpId by rememberSaveable(selected, placement) { mutableStateOf<String?>(null) }
     var confirmingMove by remember(selected, placement) { mutableStateOf<Pair<String, PlacementConfirmation>?>(null) }
-    val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
-    var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
-    val foldIdle = placement == Placement.Active && model.foldIdleThreads
-    val folds = remember(sections, foldIdle, expandedVersion) {
-        val now = Instant.now()
-        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, foldIdle = foldIdle) }
-    }
-    val connection by model.store.connection.collectAsStateWithLifecycle()
-    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
-    val owners = remember(hosts) { hosts.associateBy { it.id } }
-    val fullRowIds = remember(hosts) { hosts.associate { h -> h.id to h.snapshot?.threads.orEmpty().mapTo(HashSet()) { it.id } } }
-    val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
-    val busy = remember(moves) { moves.filter { it.pending || it.undoing }.mapTo(HashSet()) { it.key } }
     val scope = rememberCoroutineScope()
-    val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
-    val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId) {
-        resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, model.pairings.isNotEmpty(), fallbackHostId)
-    }
-    val syncBanner = remember(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
-        resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
-    }
-    Refreshable(onRefresh = { model.store.resync(if (unified) null else host?.id) }) {
-        LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), contentPadding = PaddingValues(bottom = bottomClearance)) {
-            if (placement == Placement.Backlog) item(key = "placement") {
-                Box(Modifier.padding(horizontal = listInset)) { PlacementHeading(R.string.sidebar_backlog, onShowActive) }
-            }
-            if (syncBanner != null) item(key = "sync") {
-                Box(Modifier.padding(horizontal = listInset)) {
-                    ThreadListSyncBanner(syncBanner) { retryId -> model.store.resync(retryId) }
-                }
-            }
-            if (sections.isEmpty()) {
-                item {
-                    when (val state = emptyState) {
-                        ThreadListEmptyState.Syncing ->
-                            Unavailable(stringResource(R.string.threads_syncing), Modifier.testTag("threads-loading"))
-                        ThreadListEmptyState.Connecting ->
-                            Unavailable(stringResource(R.string.threads_connecting), Modifier.testTag("threads-loading"))
-                        is ThreadListEmptyState.Unavailable ->
-                            Unavailable("Threads unavailable", Modifier.testTag("threads-unavailable"), "Try loading this sidebar again.") {
-                                Button(onClick = { model.store.resync(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
-                            }
-                        is ThreadListEmptyState.Offline ->
-                            Unavailable(stringResource(if (shownHosts.size > 1) R.string.threads_offline_many else R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
-                                Button(onClick = { model.reconnect(state.retryHostId); model.store.resync(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
-                            }
-                        ThreadListEmptyState.Empty ->
-                            Unavailable("No threads", Modifier.testTag("threads-empty"), "Threads in this placement appear here.")
-                    }
+    ThreadListContent(
+        computers, placement, bottomClearance, rows, preferredHostId, pullRequests, busy,
+        collapsed = model.collapsedWarps,
+        foldIdle = placement == Placement.Active && model.foldIdleThreads,
+        onShowActive = onShowActive,
+        onRefresh = model.store::resync,
+        onReconnect = { model.reconnect(it); model.store.resync(it) },
+        onToggle = model::toggleWarp,
+        onStart = { host, warp -> startHost = host; startWarp = warp },
+        onArrange = { host, warp -> arrangingHostId = host; renameWarpId = warp },
+        onAction = { host, action -> scope.launch { model.store.act(host, action) } },
+        onSetPlacement = { row, target, reversible ->
+            if (target != Placement.Active && reversible) {
+                model.store.placementUndo.place(row.key, row.thread.placement, target, model::hasUnsentWork)
+            } else if (target != Placement.Active) {
+                placementConfirmation(row.thread, target, hosts, row.hostId)?.let {
+                    confirmingMove = row.hostId to it
                 }
             } else {
-                for (section in sections) {
-                    val fold = folds.getValue(section.id)
-                    if (fold.members.isEmpty()) continue
-                    val project = section.warpId != null
-                    val closed = project && section.id in collapsed
-                    item(key = "space/${section.id}") { Spacer(Modifier.height(12.dp)) }
-                    if (project) item(key = section.id) {
-                        val editor = owners[section.hostId]
-                        val available = editor != null && editor.hasCurrentSnapshot && isHostConnected(editor, connection, hostConnections, pairingStatuses)
-                        val capabilities = editor?.snapshot?.capabilities
-                        // A linked computer can supply a warp name missing from the sidebar owner.
-                        val canStart = placement == Placement.Active && available && capabilities?.newThreads == true &&
-                            editor.warps.any { it.id == section.warpId }
-                        SectionSurface(section.color, first = true, last = closed, dividerStart = rowTextInset) {
-                            ProjectHeader(
-                                section, collapsed = closed, onToggle = { model.toggleWarp(section.id) },
-                                canArrange = available && capabilities?.warpEdits == true,
-                                onStart = if (canStart) ({ startHost = section.hostId; startWarp = section.warpId }) else null,
-                                arrange = { arrangingHostId = section.hostId },
-                            )
-                        }
-                    }
-                    if (closed) continue
-                    itemsIndexed(fold.members, key = { _, member -> "${section.id}/${member.row.id}" }) { index, member ->
-                        val row = member.row
-                        val owner = owners[row.hostId]
-                        val online = owner != null && isHostConnected(owner, connection, hostConnections, pairingStatuses)
-                        // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
-                        // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
-                        // can never bypass confirmation or pin rules.
-                        val hasFullRow = row.thread.id in fullRowIds[row.hostId].orEmpty()
-                        val capabilities = owner?.snapshot?.capabilities
-                        val reversible = capabilities?.placementUndo == true
-                        val canEditPlacement = online && hasFullRow && row.key !in busy && owner?.hasCurrentSnapshot == true &&
-                            (reversible || capabilities?.placementEdits == true)
-                        SectionSurface(
-                            section.color, first = !project && index == 0,
-                            last = index == fold.members.lastIndex && fold.quiet == 0,
-                            dividerStart = rowTextInset + threadIndent(member.depth),
-                        ) {
-                            ThreadRowView(
-                                row = row,
-                                isSelected = model.route == row.key,
-                                hubCopy = owner?.hubCopy == true,
-                                pullRequest = pullRequests[row.key],
-                                waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
-                                onPeek = { peek = row.key },
-                                onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ renaming = row.key }) else null,
-                                depth = member.depth,
-                                showHost = showHost,
-                                online = online,
-                                canEditPlacement = canEditPlacement,
-                                pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
-                                onOpen = { model.selectThread(row.key) },
-                                onAction = { action -> scope.launch { model.store.act(row.hostId, action) } },
-                                onSetPlacement = { target ->
-                                    if (target != Placement.Active && reversible) {
-                                        model.store.placementUndo.place(row.key, row.thread.placement, target, model::hasUnsentWork)
-                                    } else if (target != Placement.Active) {
-                                        placementConfirmation(row.thread, target, hosts, row.hostId)?.let {
-                                            confirmingMove = row.hostId to it
-                                        }
-                                    } else {
-                                        scope.launch {
-                                            try {
-                                                model.store.performAction(row.hostId, Action.SetPlacement(row.thread.id, target))
-                                            } catch (cancelled: CancellationException) {
-                                                throw cancelled
-                                            } catch (failure: Exception) {
-                                                notices?.showSnackbar(failure.message ?: "Could not update thread placement.")
-                                            }
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                    }
-                    if (fold.quiet > 0) item(key = "fold/${section.id}") {
-                        SectionSurface(section.color, first = false, last = true) {
-                            TextButton(
-                                onClick = { expanded[section.id] = expanded[section.id] != true; expandedVersion++ },
-                                modifier = Modifier.testTag("fold-quiet-${section.id}"),
-                            ) {
-                                Text(if (expanded[section.id] == true) "Hide quiet threads" else "Show ${fold.quiet} quiet families")
-                            }
-                        }
+                scope.launch {
+                    try {
+                        model.store.performAction(row.hostId, Action.SetPlacement(row.thread.id, target))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        notices?.showSnackbar(failure.message ?: "Could not update thread placement.")
                     }
                 }
             }
-        }
-    }
+        },
+        savedDrafts = {
+            val drafts by model.recoveredDrafts.collectAsStateWithLifecycle()
+            if (drafts.isNotEmpty()) {
+                TextButton(
+                    onClick = { model.showSettings = true },
+                    modifier = Modifier.padding(horizontal = listInset).testTag("open-saved-drafts"),
+                ) { Text(stringResource(R.string.draft_saved_drafts)) }
+            }
+        },
+    )
     startHost?.let { id ->
         NewMessageSheet(model, NewThreadOptions(id, startWarp)) { startHost = null; startWarp = null }
     }
     arrangingHostId?.let { targetHostId ->
-        if (owners[targetHostId]?.snapshot?.capabilities?.warpEdits == true) {
+        if (hosts.firstOrNull { it.id == targetHostId }?.snapshot?.capabilities?.warpEdits == true) {
             val hostSections = remember(hosts, targetHostId, placement, pairedNames) {
                 ThreadTriage.arrangeSections(ThreadTriage.sections(hosts, targetHostId, placement, pairedHostNames = pairedNames))
             }
-            ArrangeWarpsSheet(model, targetHostId, placement, hostSections, onClose = { arrangingHostId = null })
+            ArrangeWarpsSheet(model, targetHostId, placement, hostSections, renameWarpId) {
+                arrangingHostId = null
+                renameWarpId = null
+            }
         }
     }
     confirmingMove?.let { (hostId, confirmation) ->
         PlacementConfirmDialog(
             confirmation = confirmation,
-            thread = owners[hostId]?.snapshot?.threads?.firstOrNull { it.id == confirmation.thread.id } ?: confirmation.thread,
+            thread = hosts.firstOrNull { it.id == hostId }?.snapshot?.threads?.firstOrNull { it.id == confirmation.thread.id } ?: confirmation.thread,
             onDismiss = { confirmingMove = null },
             onConfirm = {
                 val rootKey = ThreadKey(hostId, confirmation.thread.id)
@@ -524,6 +461,188 @@ fun ThreadListScreen(
                 model.store.performAction(hostId, Action.SetPlacement(confirmation.thread.id, confirmation.target))
             },
         )
+    }
+}
+
+@Composable
+internal fun ThreadListContent(
+    computers: ThreadComputers,
+    placement: Placement,
+    bottomClearance: Dp,
+    rows: ThreadRowActions,
+    preferredHostId: String?,
+    pullRequests: Map<ThreadKey, DashboardPR>,
+    busy: Set<ThreadKey>,
+    collapsed: Set<String>,
+    foldIdle: Boolean,
+    onShowActive: () -> Unit,
+    onRefresh: (String?) -> Unit,
+    onReconnect: (String?) -> Unit,
+    onToggle: (String) -> Unit,
+    onStart: (String, String?) -> Unit,
+    onArrange: (String, String?) -> Unit,
+    onAction: (String, Action) -> Unit,
+    onSetPlacement: (ThreadRow, Placement, Boolean) -> Unit,
+    savedDrafts: @Composable () -> Unit = {},
+    initialRowMenu: ThreadKey? = null,
+    initialWarpMenu: String? = null,
+) {
+    val (hosts, _, selected, pairedNames, connection, hostConnections, pairingStatuses) = computers
+    val unified = computers.unified
+    val shownHosts = computers.shown
+    val host = if (unified) null else shownHosts.firstOrNull()
+    val fallbackHostId = selected.takeIf { !unified && it in pairedNames } ?: pairedNames.keys.firstOrNull()
+    val sections = remember(hosts, selected, preferredHostId, placement, pairedNames) {
+        if (unified) ThreadTriage.sections(hosts, null, placement, preferredHostId, pairedNames)
+        else host?.let { ThreadTriage.sections(hosts, it.id, placement, pairedHostNames = pairedNames) }.orEmpty()
+    }
+    val showHost = remember(sections) { sections.asSequence().flatMap { it.rows.asSequence() }.map { it.hostId }.toSet().size > 1 }
+    val expanded = remember(selected, placement) { mutableStateMapOf<String, Boolean>() }
+    var expandedVersion by remember(selected, placement) { mutableIntStateOf(0) }
+    val folds = remember(sections, foldIdle, expandedVersion) {
+        val now = Instant.now()
+        sections.associate { it.id to ThreadTriage.fold(it.rows, expanded[it.id] == true, now, foldIdle = foldIdle) }
+    }
+    val owners = remember(hosts) { hosts.associateBy { it.id } }
+    val liveHosts = remember(owners, connection, hostConnections, pairingStatuses) {
+        owners.filterValues { !it.hubCopy && isHostConnected(it, connection, hostConnections, pairingStatuses) }.keys
+    }
+    val fullRowIds = remember(hosts) { hosts.associate { h -> h.id to h.snapshot?.threads.orEmpty().mapTo(HashSet()) { it.id } } }
+    val rowTextInset = listInset + with(LocalDensity.current) { 16.sp.toDp() } + rowGap
+    val emptyState = remember(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId) {
+        resolveThreadListEmptyState(shownHosts, connection, hostConnections, pairingStatuses, pairedNames.isNotEmpty(), fallbackHostId)
+    }
+    val syncBanner = remember(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState) {
+        resolveSyncBannerState(shownHosts, connection, hostConnections, pairingStatuses, sections.isNotEmpty(), emptyState)
+    }
+    Refreshable(onRefresh = { onRefresh(host?.id) }) {
+        LazyColumn(Modifier.fillMaxSize().testTag("thread-list"), contentPadding = PaddingValues(bottom = bottomClearance)) {
+            if (placement == Placement.Backlog) item(key = "placement") {
+                Box(Modifier.padding(horizontal = listInset)) { PlacementHeading(R.string.sidebar_backlog, onShowActive) }
+            }
+            if (placement == Placement.Active) item(key = "saved-drafts") { savedDrafts() }
+            if (syncBanner != null) item(key = "sync") {
+                Box(Modifier.padding(horizontal = listInset)) {
+                    ThreadListSyncBanner(syncBanner, onRefresh)
+                }
+            }
+            if (sections.isEmpty()) {
+                item {
+                    when (val state = emptyState) {
+                        ThreadListEmptyState.Syncing ->
+                            Unavailable(stringResource(R.string.threads_syncing), Modifier.testTag("threads-loading"))
+                        ThreadListEmptyState.Connecting ->
+                            Unavailable(stringResource(R.string.threads_connecting), Modifier.testTag("threads-loading"))
+                        is ThreadListEmptyState.Unavailable ->
+                            Unavailable("Threads unavailable", Modifier.testTag("threads-unavailable"), "Try loading this sidebar again.") {
+                                Button(onClick = { onRefresh(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                            }
+                        is ThreadListEmptyState.Offline ->
+                            Unavailable(stringResource(if (shownHosts.size > 1) R.string.threads_offline_many else R.string.threads_offline), Modifier.testTag("threads-unavailable"), stringResource(R.string.threads_offline_detail)) {
+                                Button(onClick = { onReconnect(state.retryHostId) }, modifier = Modifier.testTag("threads-retry")) { Text("Retry") }
+                            }
+                        ThreadListEmptyState.Empty ->
+                            if (placement == Placement.Backlog) {
+                                Unavailable(
+                                    stringResource(R.string.thread_backlog_empty),
+                                    Modifier.testTag("threads-empty"),
+                                    stringResource(R.string.thread_backlog_help),
+                                )
+                            } else {
+                                Unavailable("No threads", Modifier.testTag("threads-empty"), "Threads in this placement appear here.")
+                            }
+                    }
+                }
+            } else {
+                for (section in sections) {
+                    val fold = folds.getValue(section.id)
+                    if (fold.members.isEmpty()) continue
+                    val project = section.warpId != null
+                    val closed = project && section.id in collapsed
+                    item(key = "space/${section.id}") { Spacer(Modifier.height(12.dp)) }
+                    if (project) item(key = section.id) {
+                        val editor = owners[section.hostId]
+                        val available = editor != null && editor.hasCurrentSnapshot && isHostConnected(editor, connection, hostConnections, pairingStatuses)
+                        val capabilities = editor?.snapshot?.capabilities
+                        // A linked computer can supply a warp name missing from the sidebar owner.
+                        val ownsWarp = available && editor.warps.any { it.id == section.warpId }
+                        val canStart =
+                            placement == Placement.Active &&
+                                ownsWarp &&
+                                capabilities?.newThreads == true
+                        SectionSurface(section.color, first = true, last = closed, dividerStart = rowTextInset) {
+                            ProjectHeader(
+                                section, liveHosts = liveHosts, collapsed = closed, onToggle = { onToggle(section.id) },
+                                canArrange = available && capabilities?.warpEdits == true,
+                                onStart = if (canStart) ({ onStart(section.hostId, section.warpId) }) else null,
+                                onRename = if (ownsWarp) ({ onArrange(section.hostId, section.warpId) }) else null,
+                                initialMenu = initialWarpMenu == section.warpId,
+                                arrange = { onArrange(section.hostId, null) },
+                            )
+                        }
+                    }
+                    if (closed) continue
+                    itemsIndexed(fold.members, key = { _, member -> "${section.id}/${member.row.id}" }) { index, member ->
+                        val row = member.row
+                        val owner = owners[row.hostId]
+                        val online = row.hostId in liveHosts
+                        // Gate placement moves on having the owner's full thread row (which ThreadTriage.sections
+                        // already merges into `row.thread`) so a sidebar-only stub lacking `persistent`/`delegate`
+                        // can never bypass confirmation or pin rules.
+                        val hasFullRow = row.thread.id in fullRowIds[row.hostId].orEmpty()
+                        val capabilities = owner?.snapshot?.capabilities
+                        val reversible = capabilities?.placementUndo == true
+                        val canEditPlacement = online && hasFullRow && row.key !in busy && owner?.hasCurrentSnapshot == true &&
+                            (reversible || capabilities?.placementEdits == true)
+                        SectionSurface(
+                            section.color, first = !project && index == 0,
+                            last = index == fold.members.lastIndex && fold.quiet == 0,
+                            dividerStart = rowTextInset + threadIndent(member.depth),
+                        ) {
+                            ThreadRowView(
+                                row = row,
+                                isSelected = rows.selected() == row.key,
+                                initialMenu = initialRowMenu == row.key,
+                                connectionLabel = when {
+                                    owner?.hubCopy == true -> stringResource(R.string.connection_hub_copy)
+                                    online -> null
+                                    owner == null && row.hostId !in pairedNames -> stringResource(R.string.conversation_host_not_paired_title)
+                                    owner?.error != null -> stringResource(R.string.sync_banner_error)
+                                    owner != null && isHostSyncing(owner, connection, hostConnections, pairingStatuses) -> stringResource(R.string.connection_syncing)
+                                    effectiveHostConnection(row.hostId, connection, hostConnections, pairingStatuses) == ConnectionState.Connecting &&
+                                        !isBackgroundRetrying(row.hostId, hostConnections, pairingStatuses) -> stringResource(R.string.connection_connecting)
+                                    else -> stringResource(R.string.connection_offline)
+                                },
+                                pullRequest = pullRequests[row.key],
+                                waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
+                                compact = project && fold.members.size > 4,
+                                onPeek = { rows.peek(row.key) },
+                                onNotifications = if (row.hostId in pairedNames) ({ rows.notifications(row.key) }) else null,
+                                onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ rows.rename(row.key) }) else null,
+                                depth = member.depth,
+                                showHost = showHost,
+                                online = online,
+                                canEditPlacement = canEditPlacement,
+                                pendingApproval = reversible && row.thread.id in owner?.snapshot?.threadsWithApproval.orEmpty(),
+                                onOpen = { rows.open(row.key) },
+                                onAction = { onAction(row.hostId, it) },
+                                onSetPlacement = { onSetPlacement(row, it, reversible) },
+                            )
+                        }
+                    }
+                    if (fold.quiet > 0) item(key = "fold/${section.id}") {
+                        SectionSurface(section.color, first = false, last = true) {
+                            TextButton(
+                                onClick = { expanded[section.id] = expanded[section.id] != true; expandedVersion++ },
+                                modifier = Modifier.testTag("fold-quiet-${section.id}"),
+                            ) {
+                                Text(if (expanded[section.id] == true) "Hide quiet threads" else "Show ${fold.quiet} quiet families")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -575,13 +694,17 @@ private fun SectionSurface(
 internal fun ProjectHeader(
     section: WarpSection,
     canArrange: Boolean,
+    liveHosts: Set<String>,
     collapsed: Boolean = false,
     onToggle: () -> Unit,
     onStart: (() -> Unit)? = null,
+    onRename: (() -> Unit)? = null,
+    initialMenu: Boolean = false,
     arrange: () -> Unit,
 ) {
-    val counts = remember(section.rows) {
-        section.rows.groupingBy { it.mark }.eachCount().filterKeys { it != ThreadMark.Quiet }
+    val counts = remember(section.rows, liveHosts) {
+        section.rows.groupingBy { it.sidebarMark(it.hostId in liveHosts) ?: ThreadMark.Quiet }
+            .eachCount().filterKeys { it != ThreadMark.Quiet }
     }
     val largeType = LocalDensity.current.fontScale > 1.3f || counts.size > 2
     val ink = RiverPilotPalette.ink
@@ -602,9 +725,41 @@ internal fun ProjectHeader(
                 maxLines = if (largeType) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
             )
             if (!largeType && counts.isNotEmpty()) ProjectCounts(counts)
-            if (canArrange) IconButton(onClick = arrange, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("arrange-${section.warpId}")) {
-                Icon(Icons.Default.MoreVert, "Arrange warps", Modifier.size(18.dp), tint = RiverPilotPalette.muted)
-            }
+            if (canArrange)
+                Box {
+                    var menu by remember(section.id, section.hostId) { mutableStateOf(initialMenu) }
+                    IconButton(
+                        onClick = { if (onRename == null) arrange() else menu = true },
+                        modifier =
+                            Modifier.size(RiverPilotMetrics.touchTarget)
+                                .testTag("arrange-${section.warpId}"),
+                    ) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            stringResource(R.string.thread_warp_options, section.title),
+                            Modifier.size(18.dp),
+                            tint = RiverPilotPalette.muted,
+                        )
+                    }
+                    DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                        if (onRename != null)
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.thread_warp_rename)) },
+                                modifier = Modifier.testTag("warp-rename-${section.warpId}"),
+                                onClick = {
+                                    menu = false
+                                    onRename()
+                                },
+                            )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.thread_warp_arrange)) },
+                            onClick = {
+                                menu = false
+                                arrange()
+                            },
+                        )
+                    }
+                }
             if (onStart != null) IconButton(onClick = onStart, modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-in-${section.warpId}")) {
                 Icon(Icons.Default.Add, "New thread in ${section.title}", Modifier.size(20.dp), tint = RiverPilotPalette.muted)
             }
@@ -632,7 +787,7 @@ private fun ProjectCounts(counts: Map<ThreadMark, Int>, modifier: Modifier = Mod
     }
 }
 
-private fun placementLabel(target: Placement): String = when (target) {
+internal fun placementLabel(target: Placement): String = when (target) {
     Placement.Active -> "Move to Active"
     Placement.Backlog -> "Move to Backlog"
     Placement.Retired -> "Retire"
@@ -778,14 +933,17 @@ internal fun ThreadRowView(
     pendingApproval: Boolean = false,
     onSetPlacement: ((Placement) -> Unit)? = null,
     isSelected: Boolean = false,
-    hubCopy: Boolean = false,
+    connectionLabel: String? = null,
     pullRequest: DashboardPR? = null,
     waiting: Int = 0,
     onPeek: (() -> Unit)? = null,
     onRename: (() -> Unit)? = null,
+    onNotifications: (() -> Unit)? = null,
+    compact: Boolean = false,
+    initialMenu: Boolean = false,
 ) {
     val thread = row.thread
-    var menu by remember(row.key, online) { mutableStateOf(false) }
+    var menu by remember(row.key, online) { mutableStateOf(initialMenu) }
     var actionWidth by remember { mutableIntStateOf(0) }
     val swipe = remember(row.key, online, thread.unread, thread.isRunning) { AnchoredDraggableState(false) }
     val anchors = remember(actionWidth) { DraggableAnchors { false at 0f; if (actionWidth > 0) true at -actionWidth.toFloat() } }
@@ -799,6 +957,7 @@ internal fun ThreadRowView(
     }
     val peekLabel = stringResource(R.string.thread_peek_latest)
     val renameLabel = stringResource(R.string.thread_rename)
+    val notificationLabel = stringResource(R.string.thread_alerts)
     val readLabel = if (thread.unread) "Mark as read" else "Mark as unread"
     val changeRead = { choose { onAction(Action.SetUnread(thread.id, !thread.unread)) } }
     val stop = { choose { onAction(Action.Stop(thread.id)) } }
@@ -812,16 +971,21 @@ internal fun ThreadRowView(
         val stage = pr.stage.localizedTitle()
         pr.number?.let { stringResource(R.string.thread_row_pr, it, stage) } ?: stringResource(R.string.thread_row_pr_status, stage)
     }
+    val mark = row.sidebarMark(connectionLabel == null)
     val state = listOfNotNull(
-        row.mark.label,
+        connectionLabel,
+        mark?.label,
+        if (thread.delegate == true) stringResource(R.string.sidebar_chief) else null,
         if (thread.unread && row.mark != ThreadMark.Unread) stringResource(R.string.sidebar_unread) else null,
         prDescription,
         if (waiting > 0) pluralStringResource(R.plurals.threads_waiting, waiting, waiting) else null,
     ).joinToString(", ")
     val inlineTime = with(LocalDensity.current) { windowWidth.toDp() - indent >= 300.dp && fontScale <= 1.3f }
+    val dense = compact && inlineTime
+    val verticalInset = if (dense) 5.dp else 12.dp
     val time = messageAge(thread.lastUsedAt, sidebar = true)
     val detail = listOfNotNull(
-        if (hubCopy) "Offline · Hub copy" else row.activity,
+        connectionLabel ?: row.activity,
         row.hostName.takeIf { showHost && it.isNotEmpty() },
         time.takeUnless { inlineTime },
     ).joinToString(" · ")
@@ -845,11 +1009,22 @@ internal fun ThreadRowView(
             Modifier.fillMaxWidth().offset { IntOffset(swipe.requireOffset().roundToInt(), 0) }
                 .then(if (isSelected) Modifier.background(RiverPilotPalette.ink.copy(alpha = 0.08f)).semantics { selected = true } else Modifier)
                 .combinedClickable(role = Role.Button, onClick = { if (swipe.settledValue) closeActions() else onOpen() },
-                    onLongClickLabel = "Thread actions", onLongClick = if (online || onPeek != null) ({ menu = true }) else null)
+                    onLongClickLabel = "Thread actions",
+                    onLongClick =
+                        if (online || onPeek != null || onNotifications != null) ({ menu = true })
+                        else null,
+                )
                 .testTag("thread-${thread.id}").semantics {
                     stateDescription = state
                     customActions = buildList {
                         if (onPeek != null) add(CustomAccessibilityAction(peekLabel) { choose(onPeek); true })
+                        if (onNotifications != null)
+                            add(
+                                CustomAccessibilityAction(notificationLabel) {
+                                    choose(onNotifications)
+                                    true
+                                }
+                            )
                         if (!online) return@buildList
                         if (onRename != null) add(CustomAccessibilityAction(renameLabel) { choose(onRename); true })
                         add(CustomAccessibilityAction(readLabel) { changeRead(); true })
@@ -858,31 +1033,60 @@ internal fun ThreadRowView(
                             if (move.enabled) add(CustomAccessibilityAction(placementLabel(move.placement)) { choosePlacement(move.placement); true })
                         }
                     }
-                }.heightIn(min = if (detail.isEmpty()) RiverPilotMetrics.touchTarget else 67.dp)
-                .padding(start = listInset + indent, end = listInset, top = 12.dp, bottom = 12.dp),
+                }
+                .heightIn(
+                    min = if (dense || detail.isEmpty()) RiverPilotMetrics.touchTarget else 67.dp
+                )
+                .padding(
+                    start = listInset + indent,
+                    end = listInset,
+                    top = verticalInset,
+                    bottom = verticalInset,
+                ),
             contentAlignment = Alignment.CenterStart,
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(rowGap), verticalAlignment = Alignment.Top) {
-                StateMark(row.mark, Modifier.padding(top = 2.dp), unread = thread.unread)
+                StateMark(mark ?: ThreadMark.Quiet, Modifier.padding(top = 2.dp), unread = thread.unread)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(thread.title.ifEmpty { "Untitled" }, style = MaterialTheme.typography.bodyLarge,
-                        color = RiverPilotPalette.primaryText, fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (thread.delegate == true)
+                            ChiefGlyph(Modifier.padding(end = 5.dp).size(17.dp))
+                        Text(
+                            thread.title.ifEmpty { "Untitled" },
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = RiverPilotPalette.primaryText,
+                            fontWeight =
+                                if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = if (dense) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
                         maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
+                    if (!inlineTime) ThreadBadges(pullRequest, waiting)
                 }
-                ThreadBadges(pullRequest, waiting, time.takeIf { inlineTime })
+                if (inlineTime) ThreadBadges(pullRequest, waiting, time)
             }
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             if (onPeek != null) DropdownMenuItem(text = { Text(peekLabel) }, onClick = { choose(onPeek) })
+            if (onNotifications != null) ThreadNotificationMenuItem { choose(onNotifications) }
             if (!online) return@DropdownMenu
             if (onRename != null) RenameThreadMenuItem { choose(onRename) }
             DropdownMenuItem(text = { Text(readLabel) }, onClick = changeRead)
             if (thread.isRunning) DropdownMenuItem(text = { Text("Stop") }, onClick = stop)
             for (move in moves) {
+                val retire = move.placement == Placement.Retired
                 DropdownMenuItem(
                     text = { Text(placementLabel(move.placement)) },
+                    leadingIcon = if (retire) ({ Icon(Icons.Filled.Delete, null) }) else null,
+                    colors =
+                        if (retire)
+                            MenuDefaults.itemColors(
+                                textColor = MaterialTheme.colorScheme.error,
+                                leadingIconColor = MaterialTheme.colorScheme.error,
+                            )
+                        else MenuDefaults.itemColors(),
                     enabled = move.enabled,
                     onClick = { choosePlacement(move.placement) },
                 )
@@ -890,6 +1094,10 @@ internal fun ThreadRowView(
         }
     }
 }
+
+// A cached running state is not live activity. Keep unread and attention marks visible.
+private fun ThreadRow.sidebarMark(live: Boolean): ThreadMark? =
+    mark.takeUnless { !live && (it == ThreadMark.Running || it == ThreadMark.Delegating) }
 
 @Composable
 private fun markColor(mark: ThreadMark): Color = when (mark) {

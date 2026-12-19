@@ -181,10 +181,17 @@ internal fun FindBar(
     revision: Int,
     onTarget: (FindTarget?) -> Unit,
     onDone: () -> Unit,
+    initial: FindMatches = remember { FindMatches() },
+    initialIndex: Int = initial.rows.lastIndex,
 ) {
     val focus = remember { FocusRequester() }
-    val find = remember { FindState() }
-    var text by rememberSaveable { mutableStateOf("") }
+    val find = remember {
+        FindState().apply {
+            take(initial)
+            step(initialIndex - index)
+        }
+    }
+    var text by rememberSaveable { mutableStateOf(initial.query) }
     val query = text.trim()
     val prefix = remember(revision, source.docked, source.queued) { Any() }
     val latest by rememberUpdatedState(source to prefix)

@@ -190,12 +190,25 @@ async fn reject(send: &mut SendStream, conn: Unwelcomed, code: &str, msg: &str, 
 pub async fn read_frame<R: tokio::io::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
     recv: &mut R,
 ) -> Result<T> {
-    read_frame_counted(recv, None).await
+    read_frame_counted(recv, None, STEP_DEADLINE).await
+}
+
+/// Reads a frame using a custom `header_timeout` for the initial 4-byte length prefix
+/// (honoring the full pairing offer TTL while keeping frame bodies bounded to `STEP_DEADLINE`).
+pub async fn read_frame_with_header_timeout<
+    R: tokio::io::AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+>(
+    recv: &mut R,
+    header_timeout: Duration,
+) -> Result<T> {
+    read_frame_counted(recv, None, header_timeout).await
 }
 
 async fn read_frame_counted<R: tokio::io::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
     recv: &mut R,
     metrics: Option<&TeamMetrics>,
+    header_timeout: Duration,
 ) -> Result<T> {
     let bump = |r| {
         if let Some(m) = metrics {
@@ -203,7 +216,7 @@ async fn read_frame_counted<R: tokio::io::AsyncRead + Unpin, T: serde::de::Deser
         }
     };
     let mut len_buf = [0u8; 4];
-    timeout(STEP_DEADLINE, recv.read_exact(&mut len_buf))
+    timeout(header_timeout, recv.read_exact(&mut len_buf))
         .await
         .map_err(|_| {
             bump(FrameRejectReason::Timeout);
@@ -406,7 +419,9 @@ impl TeamProtocol {
                 .record_connection_refused(ConnRefuseReason::BadHello);
             return conn.refuse(Close::new(CloseCode::BAD_HELLO, "No team hello in time"));
         };
-        let Ok(first) = read_frame_counted::<_, TeamRequest>(&mut recv, Some(&self.metrics)).await
+        let Ok(first) =
+            read_frame_counted::<_, TeamRequest>(&mut recv, Some(&self.metrics), STEP_DEADLINE)
+                .await
         else {
             self.metrics
                 .record_connection_refused(ConnRefuseReason::BadHello);
@@ -662,9 +677,7 @@ impl TeamProtocol {
             version: TEAM_WIRE_VERSION,
             host_id: self.core.state.host.clone(),
             share_set_version: ver,
-            // Reply outbox delivery (`team_reply_outbox` + `user_version = 9`) lands in PR 3b-1c;
-            // keep false here so Request-kind `warp_send` fails closed until delivery is active.
-            supports_reply_delivery: false,
+            supports_reply_delivery: true,
         };
         if write_frame(send, &ack).await.is_err() {
             return;
@@ -698,7 +711,13 @@ impl TeamProtocol {
             w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
             return;
         }
-        let req = match read_frame_counted::<_, TeamRequest>(&mut rx, Some(&self.metrics)).await {
+        let req = match read_frame_counted::<_, TeamRequest>(
+            &mut rx,
+            Some(&self.metrics),
+            STEP_DEADLINE,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(e) => {
                 debug!(peer = %remote.fmt_short(), error = %format!("{e:#}"), "bad team RPC frame");

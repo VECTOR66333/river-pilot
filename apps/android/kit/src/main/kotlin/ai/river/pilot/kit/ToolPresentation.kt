@@ -77,7 +77,7 @@ internal fun Map<String, JsonElement>.paths(): Set<String> = buildSet {
 }
 
 /** A readable row title. Rendering it never formats nested arguments or tool output. */
-fun ToolCall.title(active: Boolean): String {
+fun ToolCall.title(active: Boolean, preferCommand: Boolean = false): String {
     val args = namedArguments()
     fun arg(key: String) = args.string(key)
     fun file(path: String) = path.trimEnd('/').substringAfterLast('/')
@@ -96,9 +96,10 @@ fun ToolCall.title(active: Boolean): String {
                             value.mapNotNull { (it as? JsonPrimitive)?.content }.joinToString(" ")
                         else -> arg("command")
                     }
-                arg("description").ifBlank {
-                    command.ifBlank { tense("Running command", "Ran command") }
-                } to ""
+                val label =
+                    if (preferCommand) command.ifBlank { arg("description") }
+                    else arg("description").ifBlank { command }
+                label.ifBlank { tense("Running command", "Ran command") } to ""
             }
             "code_execution" -> tense("Running code", "Ran code") to ""
             "read_file" -> {

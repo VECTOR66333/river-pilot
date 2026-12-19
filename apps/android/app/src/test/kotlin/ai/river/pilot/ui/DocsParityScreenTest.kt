@@ -21,9 +21,12 @@ import ai.river.pilot.kit.RelayUpdate
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.toJson
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -34,6 +37,8 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -53,6 +58,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
@@ -70,6 +76,7 @@ class DocsParityScreenTest {
         val computers = listOf(HostInfo("a", "Desk", 1, "1"), HostInfo("b", "Laptop", 1, "1"))
         var failList = false
         var failRead = false
+        var plainTitle = "Report b"
         val calls = CopyOnWriteArrayList<Pair<String, String>>()
 
         override suspend fun start() {
@@ -115,7 +122,15 @@ class DocsParityScreenTest {
                 }
                 "plans" -> {
                     if (failList && host == "b") throw IOException("private failure")
-                    listOf(PlanSummary("p$host", "Plan $host")).toJson()
+                    listOf(
+                            PlanSummary(
+                                "p$host",
+                                "Plan $host",
+                                revision = if (host == "a") 3.0 else 2.0,
+                                at = "2025-01-01T10:00:00Z",
+                            )
+                        )
+                        .toJson()
                 }
                 "plan" ->
                     PlanDetail(
@@ -125,6 +140,7 @@ class DocsParityScreenTest {
                             state = "active",
                             revision = 2,
                             threadId = id,
+                            at = if (id == "waiting") "2025-01-01T10:00:00Z" else null,
                         )
                         .toJson()
                 "read_brief" -> {
@@ -135,7 +151,7 @@ class DocsParityScreenTest {
                         if (failRead) throw IOException("private failure")
                         BriefDetail(
                                 id,
-                                "Report $host",
+                                if (host == "b") plainTitle else "Report $host",
                                 text = "Read from $host",
                                 revision = 1.0,
                                 threadId = "idle",
@@ -214,6 +230,9 @@ class DocsParityScreenTest {
         assertEquals(AppRoute.Plan("b", "pb"), model.currentRoute)
         waitFor("plan-detail")
         compose.onNodeWithText("Plan on b").assertIsDisplayed()
+        compose
+            .onNodeWithTag("plan-source")
+            .assertTextContains("Laptop · Updated", substring = true)
         compose.onNodeWithTag("doc-back").performClick()
         compose.onNodeWithTag("docs-computer").performClick()
         compose.onNodeWithTag("docs-computer-all").performClick()
@@ -362,6 +381,59 @@ class DocsParityScreenTest {
         compose.onNodeWithTag("brief-filter-Unread").assertTextContains("Unread 1").performClick()
         compose.onNodeWithTag("brief-ra").assertIsDisplayed()
         compose.onNodeWithTag("brief-rb").assertDoesNotExist()
+    }
+
+    @Test
+    fun waitingPlanShowsItsOwnTimestampAndLinksOnlyToTheOwningComputer() {
+        start(plan = "waiting")
+        waitFor("plan-build")
+        compose.onNodeWithTag("plan-build").assertIsNotEnabled()
+        compose
+            .onNodeWithTag("plan-source")
+            .assertTextContains("Revision 2 · Desk · Updated", substring = true)
+        compose
+            .onNodeWithTag("plan-owner")
+            .assertTextContains("Owner thread: waiting")
+            .performClick()
+        assertEquals(AppRoute.Thread(ThreadKey("a", "waiting")), model.currentRoute)
+        assertTrue(relay.calls.none { it.second == "build_plan" })
+    }
+
+    @Test
+    fun olderDetailDoesNotInheritANewerCardsTimestampOrInventAnOwnerLink() {
+        start()
+        waitFor("plan-pa")
+        compose.onNodeWithTag("plan-pa").performClick()
+        waitFor("plan-detail")
+        compose.onNodeWithTag("plan-source").assertTextContains("Revision 2 · Desk")
+        compose.onNodeWithTag("plan-owner").assertDoesNotExist()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w320dp-h800dp")
+    fun pagedPlainBriefKeepsTheWholeTitleAboveItsOwnerAndPagerControlsUsable() {
+        relay.plainTitle = "A long report about how to reproduce the change across two computers"
+        start()
+        waitFor("plan-pb")
+        waitFor("plan-pa")
+        compose.onNodeWithTag("docs-briefs").performClick()
+        compose.onNodeWithTag("brief-rb").performClick()
+        waitFor("brief-detail")
+        val heading = compose.onNodeWithText(relay.plainTitle).assertIsDisplayed()
+        val layouts = mutableListOf<TextLayoutResult>()
+        heading.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertTrue(layouts.single().lineCount > 1 && !layouts.single().hasVisualOverflow)
+        val title = heading.fetchSemanticsNode()
+        assertTrue(title.config.contains(SemanticsProperties.Heading))
+        assertTrue(
+            title.boundsInRoot.bottom <=
+                compose.onNodeWithTag("brief-owner").fetchSemanticsNode().boundsInRoot.top
+        )
+        compose.onNodeWithText("2 of 2").assertIsDisplayed()
+        compose.onNodeWithTag("brief-next").assertIsNotEnabled()
+        compose.onNodeWithTag("brief-previous").performClick()
+        assertEquals("ra", (model.currentRoute as AppRoute.Brief).id)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.kit.Attention
+import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadRow
@@ -9,10 +10,13 @@ import ai.river.pilot.kit.WarpSection
 import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -20,6 +24,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
@@ -53,6 +58,32 @@ class ThreadSidebarLayoutTest {
         )
     private val row = ThreadRow("mac", "Studio Mac", true, thread, Attention.Idle, null)
 
+    @Test
+    fun openWarpMenuCannotRetargetAnotherComputer() {
+        val section =
+            mutableStateOf(
+                WarpSection("shared", "mac", "warp", Placement.Active, "Project", 3, listOf(row))
+            )
+        compose.setContent {
+            RiverPilotTheme {
+                ProjectHeader(
+                    section.value,
+                    canArrange = true,
+                    liveHosts = setOf(row.hostId),
+                    onToggle = {},
+                    onRename = {},
+                    arrange = {},
+                )
+            }
+        }
+        compose.onNodeWithTag("arrange-warp").performClick()
+        compose.onNodeWithText("Rename warp…").assertIsDisplayed()
+        compose.runOnIdle { section.value = section.value.copy(hostId = "other") }
+        compose.onNodeWithText("Rename warp…").assertDoesNotExist()
+        compose.onNodeWithText("Arrange warps…").assertDoesNotExist()
+        compose.onNodeWithTag("arrange-warp").assertIsDisplayed()
+    }
+
     private fun layout(text: String): TextLayoutResult {
         val results = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText(text, useUnmergedTree = true).performSemanticsAction(
@@ -77,7 +108,13 @@ class ThreadSidebarLayoutTest {
             ) {
                 RiverPilotTheme {
                     Box(Modifier.width(360.dp)) {
-                        ProjectHeader(section.value, canArrange = true, onToggle = {}, arrange = {})
+                        ProjectHeader(
+                            section.value,
+                            canArrange = true,
+                            liveHosts = setOf(row.hostId),
+                            onToggle = {},
+                            arrange = {},
+                        )
                     }
                 }
             }
@@ -105,6 +142,101 @@ class ThreadSidebarLayoutTest {
             largeTitle.isLineEllipsized(largeTitle.lineCount - 1),
         )
         compose.onNodeWithText("1", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun onlyRetirementUsesTheDestructiveMenuColor() {
+        var destructive = Color.Unspecified
+        compose.setContent {
+            RiverPilotTheme {
+                val error = MaterialTheme.colorScheme.error
+                SideEffect { destructive = error }
+                ThreadRowView(
+                    row,
+                    depth = 0,
+                    showHost = false,
+                    online = true,
+                    onOpen = {},
+                    onAction = {},
+                    canEditPlacement = true,
+                    onSetPlacement = {},
+                )
+            }
+        }
+        compose.onNodeWithTag("thread-review").performSemanticsAction(SemanticsActions.OnLongClick)
+        assertEquals(destructive, layout("Retire").layoutInput.style.color)
+        assertFalse(destructive == layout("Move to Backlog").layoutInput.style.color)
+    }
+
+    @Test
+    fun compactRowsKeepActivityAndMoveBothBadgesBelowLargeText() {
+        val title = "A long review title that wraps across several lines of the sidebar"
+        val activity = "Reviewing the change"
+        val compact = mutableStateOf(false)
+        val scale = mutableFloatStateOf(1f)
+        val pr =
+            DashboardPR(
+                "p",
+                "https://example.invalid/p",
+                12,
+                thread.id,
+                threadTitle = title,
+                title = title,
+                state = "open",
+                autoMerge = false,
+            )
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalDensity provides Density(LocalDensity.current.density, scale.floatValue)
+            ) {
+                RiverPilotTheme {
+                    Box(Modifier.width(300.dp)) {
+                        ThreadRowView(
+                            row.copy(
+                                thread = thread.copy(title = title, delegate = true, unread = true),
+                                activity = activity,
+                            ),
+                            depth = 0,
+                            showHost = false,
+                            online = true,
+                            onOpen = {},
+                            onAction = {},
+                            pullRequest = pr,
+                            waiting = 12,
+                            compact = compact.value,
+                        )
+                    }
+                }
+            }
+        }
+        val button = compose.onNodeWithTag("thread-review")
+        val state = button.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        assertTrue(state.contains("Chief of Staff"))
+        assertTrue(state.contains("Unread"))
+        assertTrue(state.contains("12 waiting"))
+        assertTrue(state.contains("Pull request 12"))
+        val normal = button.fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle { compact.value = true }
+        val dense = button.fetchSemanticsNode().boundsInRoot
+        assertTrue(dense.height < normal.height)
+        assertTrue(dense.height >= 48 * compose.density.density)
+        assertEquals(1, layout(title).lineCount)
+        compose.onNodeWithText(activity, useUnmergedTree = true).assertIsDisplayed()
+        val icon = compose.onNodeWithTag("thread-pr", useUnmergedTree = true)
+        val count = compose.onNodeWithText("12", useUnmergedTree = true)
+        val label = compose.onNodeWithText(title, useUnmergedTree = true)
+        assertTrue(
+            label.fetchSemanticsNode().boundsInRoot.right <=
+                icon.fetchSemanticsNode().boundsInRoot.left
+        )
+        compose.runOnIdle { scale.floatValue = 1.8f }
+        assertEquals(2, layout(title).lineCount)
+        val detail = compose.onNodeWithText(activity, substring = true, useUnmergedTree = true)
+        val prBounds = icon.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val countBounds = count.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(detail.fetchSemanticsNode().boundsInRoot.bottom <= prBounds.top)
+        assertTrue(prBounds.right < countBounds.left)
+        assertTrue(countBounds.right <= button.fetchSemanticsNode().boundsInRoot.right)
     }
 
     @Test

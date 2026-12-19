@@ -69,6 +69,7 @@ data class PlanDetail(
     val revision: Long? = null,
     val builtRevision: Long? = null,
     val host: String? = null,
+    val at: String? = null,
 ) {
     /** The host checks the owning thread and its queue before starting any build. */
     fun buildBlock(owner: HostState): BuildBlock? {
@@ -399,6 +400,7 @@ object DocumentsDecoder {
             revision = (obj["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull,
             builtRevision = (obj["builtRevision"] as? JsonPrimitive)?.longOrNull,
             host = obj.stringOrNull("host"),
+            at = obj.stringOrNull("at"),
         )
     }
 

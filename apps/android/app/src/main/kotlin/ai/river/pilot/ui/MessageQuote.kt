@@ -3,8 +3,6 @@ package ai.river.pilot.ui
 import ai.river.pilot.R
 import ai.river.pilot.kit.Item
 import ai.river.pilot.kit.ItemKind
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.icu.text.BreakIterator
 import androidx.compose.foundation.text.contextmenu.builder.item
 import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
@@ -65,14 +63,8 @@ internal fun Modifier.messageActions(
     val label = stringResource(R.string.quote_in_chat)
     val context = LocalContext.current
     val copyLabel = stringResource(R.string.copy_message)
-    val copy = {
-        runCatching {
-                context
-                    .getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText(source, text))
-            }
-            .isSuccess
-    }
+    val copyMessage = LocalCopyMessage.current
+    val copy = { runCatching { copyMessage(context, source, text) }.isSuccess }
     val quote = { onQuote(text, header) }
     return testTag("message-${message.id}")
         .appendTextContextMenuComponents {

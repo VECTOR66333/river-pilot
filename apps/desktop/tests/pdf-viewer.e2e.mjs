@@ -263,8 +263,15 @@ describe('In-app PDF viewer', () => {
     );
 
     // Toolbar "Open in default app" invokes open_external_file.
-    const openExternalBtn = await $('.pdf-toolbar').$('button=Open in default app');
-    await openExternalBtn.click();
+    const toolbar = await $('.workspace-document-actions .pdf-toolbar');
+    await toolbar.waitForDisplayed();
+    const more = await toolbar.$('button[aria-haspopup="menu"]');
+    let actions = toolbar;
+    if (await more.isExisting()) {
+      await more.click();
+      actions = await $('[role="menu"][aria-label="PDF actions"]');
+    }
+    await actions.$('button=Open in default app').click();
     await browser.waitUntil(
       async () => (await browser.execute(() => window.__pdfExternalOpenRequests.length)) === 1,
     );

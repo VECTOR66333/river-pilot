@@ -676,6 +676,31 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun deletingAnOpenThreadLeavesItsUnsentDraftInPlaceAndReachableFromThreads() {
+        connect()
+        val key = open(host.runningThread)
+        val prompt = "Copy this before leaving the conversation"
+        compose.onNodeWithTag("composer").performTextReplacement(prompt)
+        host.removeThread(key.thread)
+        val recovered = "recovered-thread-${key.thread}"
+        waitFor(recovered)
+        compose.onNodeWithTag("composer").assertDoesNotExist()
+        compose.onNodeWithTag(recovered).assertIsDisplayed().performClick()
+        compose.onNodeWithText(prompt).assertIsDisplayed()
+        compose.onNodeWithTag("copy-recovered-thread-${key.thread}").performClick()
+        compose.onNodeWithTag("back").performClick()
+        waitFor("open-saved-drafts")
+        compose.onNodeWithTag("open-saved-drafts").performClick()
+        compose.onNodeWithTag(recovered).performScrollTo().performClick()
+        settled { compose.onAllNodesWithText(prompt).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("discard-recovered-thread-${key.thread}").performClick()
+        waitFor(recovered, present = false)
+        compose.runOnIdle { model.showSettings = false }
+        compose.onNodeWithTag("open-saved-drafts").assertDoesNotExist()
+        assertTrue(host.sends.isEmpty())
+    }
+
+    @Test
     fun aDeletedConversationDraftCanBeRecoveredInSettingsAfterRestart() {
         connect()
         val key = open(host.runningThread)

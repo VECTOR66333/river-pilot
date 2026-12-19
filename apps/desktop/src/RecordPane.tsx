@@ -1071,7 +1071,7 @@ export function RecordPane({
   }, [hasPinnedTabs, syncTabScroll]);
   const activeBriefKey = activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : '';
   const activeFindKey = `${workspace.active}:${activeBriefKey}`;
-  const activeFile = activeTab && localFilePath(activeTab);
+  const activeFile = activeTab && (visible || activeTab.kind !== 'pdf') && localFilePath(activeTab);
   const resolveActiveFind = ():
     | { kind: 'none' }
     | { kind: 'search'; input: HTMLInputElement }
@@ -1619,9 +1619,11 @@ export function RecordPane({
   // Explicit visibility flag avoids WebKit's stale `:has(:not(:empty))` invalidation
   // when PlanPane or FileEditor portals the view toggle into `.document-view-actions`.
   // A brief's toggle goes in its own bar instead.
+  const pdfActions = visible && activeTab?.kind === 'pdf';
   const hasViewActions = Boolean(
     activeTab &&
-    ((activeTab.kind === 'new-plan' && !!activePlanOwner) ||
+    (pdfActions ||
+      (activeTab.kind === 'new-plan' && !!activePlanOwner) ||
       (activeTab.kind === 'plan' &&
         artifactKind(activeTab) !== 'brief' &&
         !!activePlanOwner &&
@@ -3494,6 +3496,7 @@ export function RecordPane({
           className="workspace-document-actions"
           role="group"
           aria-label="Document actions"
+          data-pdf-actions={pdfActions || undefined}
           data-view-actions={hasDocumentActions ? 'shown' : undefined}
         >
           <div
@@ -4061,6 +4064,7 @@ export function RecordPane({
                     cwd={tab.cwd}
                     host={tab.host}
                     threadId={tabFileSameHost ? thread?.id : undefined}
+                    actionsTarget={visible && isActiveTab ? viewActions : null}
                     errorChanged={(failed) => tabErrorChanged(tab.id, failed)}
                     fail={fail}
                   />

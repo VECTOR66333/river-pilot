@@ -49,7 +49,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -100,12 +99,13 @@ private fun HostState.canRestore(key: ThreadKey) =
 @Composable
 internal fun RetiredThreads(
     model: AppModel,
-    hosts: List<HostState>,
+    computers: ThreadComputers,
     bottomClearance: Dp,
     onShowActive: () -> Unit,
-    onPeek: (ThreadKey) -> Unit,
-    onRename: (ThreadKey) -> Unit,
+    rows: ThreadRowActions,
+    busy: Set<ThreadKey>,
 ) {
+    val hosts = computers.shown
     val scope = rememberCoroutineScope()
     val restoring = remember { mutableStateMapOf<ThreadKey, Boolean>() }
     fun restore(key: ThreadKey) {
@@ -123,28 +123,64 @@ internal fun RetiredThreads(
             }
         }
     }
-    val owners = remember(hosts) { hosts.associateBy { it.id } }
-    var limit by rememberSaveable { mutableIntStateOf(PAGE_SIZE) }
-    var index by remember(owners.keys) { mutableStateOf<List<ArchivedThread>?>(null) }
+    val hostIds = remember(hosts) { hosts.mapTo(hashSetOf()) { it.id } }
+    var index by remember(hostIds) { mutableStateOf<List<ArchivedThread>?>(null) }
     // Keep the previous page visible while a new snapshot is sorted. Messages don't reorder it.
     LaunchedEffect(hosts.map { it.id to (it.snapshot?.threads to it.snapshot?.retiredTitles) }) {
         index = withContext(Dispatchers.Default) { retiredIndex(hosts) }
     }
     var query by rememberSaveable { mutableStateOf("") }
-    var matches by remember(owners.keys) { mutableStateOf<List<ArchivedThread>?>(null) }
+    var matches by remember(hostIds) { mutableStateOf<List<ArchivedThread>?>(null) }
     LaunchedEffect(index, query) {
         val titles = index ?: return@LaunchedEffect
-        val term = query.trim()
         matches =
-            if (term.isEmpty()) titles
-            else
-                withContext(Dispatchers.Default) {
-                    titles.filter { it.title.contains(term, ignoreCase = true) }
-                }
+            if (query.isBlank()) titles
+            else withContext(Dispatchers.Default) { retiredMatches(titles, query) }
     }
+    RetiredThreadList(
+        computers,
+        bottomClearance,
+        onShowActive,
+        rows,
+        busy,
+        query,
+        { query = it },
+        matches,
+        !index.isNullOrEmpty(),
+        restoring,
+        ::restore,
+        onRefresh = { hosts.forEach { model.store.resync(it.id) } },
+    )
+}
+
+internal fun retiredMatches(titles: List<ArchivedThread>, query: String): List<ArchivedThread> {
+    val term = query.trim()
+    return if (term.isEmpty()) titles
+    else titles.filter { it.title.contains(term, ignoreCase = true) }
+}
+
+@Composable
+internal fun RetiredThreadList(
+    computers: ThreadComputers,
+    bottomClearance: Dp,
+    onShowActive: () -> Unit,
+    rows: ThreadRowActions,
+    busy: Set<ThreadKey>,
+    query: String,
+    onQuery: (String) -> Unit,
+    matches: List<ArchivedThread>?,
+    hasArchive: Boolean,
+    restoring: Map<ThreadKey, Boolean>,
+    restore: (ThreadKey) -> Unit,
+    onRefresh: () -> Unit,
+    now: () -> Instant = Instant::now,
+) {
+    val hosts = computers.shown
+    val owners = remember(hosts) { hosts.associateBy { it.id } }
+    var limit by rememberSaveable { mutableIntStateOf(PAGE_SIZE) }
     val groups =
         remember(matches, limit) {
-            val recent = Instant.now().minus(7, ChronoUnit.DAYS)
+            val recent = now().minus(7, ChronoUnit.DAYS)
             val month = DateTimeFormatter.ofPattern("MMMM yyyy").withZone(ZoneId.systemDefault())
             matches.orEmpty().take(limit).groupBy {
                 when {
@@ -154,11 +190,7 @@ internal fun RetiredThreads(
                 }
             }
         }
-    val connection by model.store.connection.collectAsStateWithLifecycle()
-    val connections by model.store.hostConnections.collectAsStateWithLifecycle()
-    val statuses by model.pairingStatuses.collectAsStateWithLifecycle()
-    val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
-    Refreshable(onRefresh = { hosts.forEach { model.store.resync(it.id) } }) {
+    Refreshable(onRefresh = onRefresh) {
         LazyColumn(
             Modifier.fillMaxSize().testTag("thread-list"),
             contentPadding =
@@ -173,7 +205,7 @@ internal fun RetiredThreads(
                 RiverPilotTextField(
                     value = query,
                     onValueChange = {
-                        query = it
+                        onQuery(it)
                         limit = PAGE_SIZE
                     },
                     placeholder = "Search retired threads",
@@ -185,10 +217,11 @@ internal fun RetiredThreads(
                     Unavailable(
                         when {
                             matches == null || hosts.any { it.syncing } -> "Loading threads…"
-                            query.isNotBlank() && !index.isNullOrEmpty() -> "No matches"
+                            query.isNotBlank() && hasArchive -> "No matches"
                             hosts.none { it.hasCurrentSnapshot } -> "Retired threads unavailable"
                             else -> "No retired threads"
-                        }
+                        },
+                        Modifier.testTag("archive-empty"),
                     )
                 }
             }
@@ -204,8 +237,14 @@ internal fun RetiredThreads(
                 items(entries, key = { "archive/${it.key.host}/${it.key.thread}" }) { entry ->
                     val key = entry.key
                     val host = owners.getValue(key.host)
-                    val online = isHostConnected(host, connection, connections, statuses)
-                    val chosen = model.route == key
+                    val online =
+                        isHostConnected(
+                            host,
+                            computers.connection,
+                            computers.hostConnections,
+                            computers.pairingStatuses,
+                        )
+                    val chosen = rows.selected() == key
                     val waiting = host.snapshot?.waitingByThread?.get(key.thread) ?: 0
                     val label =
                         if (waiting > 0)
@@ -221,7 +260,7 @@ internal fun RetiredThreads(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(
                                 Modifier.weight(1f)
-                                    .clickable { model.selectThread(key) }
+                                    .clickable { rows.open(key) }
                                     .semantics {
                                         selected = chosen
                                         if (label != null) stateDescription = label
@@ -236,24 +275,23 @@ internal fun RetiredThreads(
                                 )
                                 val name =
                                     cleanHostDisplayName(host.name)
-                                        ?: cleanHostDisplayName(model.pairingFor(host.id)?.hostName)
+                                        ?: cleanHostDisplayName(computers.pairedNames[host.id])
                                         ?: "Computer"
-                                Text(
+                                val computer =
                                     when {
                                         host.hubCopy -> "$name · Hub copy"
                                         online -> name
                                         else -> "$name · Offline"
-                                    },
+                                    }
+                                val age = messageAge(entry.used?.toString(), sidebar = true)
+                                Text(
+                                    listOfNotNull(computer, age).joinToString(" · "),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = RiverPilotPalette.muted,
                                 )
                             }
                             ThreadBadges(pr = null, waiting = waiting)
-                            if (
-                                online &&
-                                    host.canRestore(key) &&
-                                    moves.none { it.key == key && (it.pending || it.undoing) }
-                            ) {
+                            if (online && host.canRestore(key) && key !in busy) {
                                 TextButton(
                                     enabled = restoring[key] != true,
                                     onClick = { restore(key) },
@@ -277,13 +315,19 @@ internal fun RetiredThreads(
                                         },
                                         onClick = {
                                             menu = false
-                                            onPeek(key)
+                                            rows.peek(key)
                                         },
                                     )
+                                    if (key.host in computers.pairedNames) {
+                                        ThreadNotificationMenuItem {
+                                            menu = false
+                                            rows.notifications(key)
+                                        }
+                                    }
                                     if (online && host.canRenameThread(key.thread)) {
                                         RenameThreadMenuItem {
                                             menu = false
-                                            onRename(key)
+                                            rows.rename(key)
                                         }
                                     }
                                 }

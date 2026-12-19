@@ -190,6 +190,15 @@ export interface Intent {
   threadId: string;
   action: Action;
   at: number;
+  /** A split partner takes the pair's place only once this move succeeds. */
+  follow?: {
+    id: string;
+    from: Pick<Thread, 'warp' | 'placement' | 'hubRev'>;
+    before: string | null;
+    warp: string | null;
+  };
+  /** Only the partner remains to be placed. Never replay the first move. */
+  moveConfirmed?: boolean;
   /** The touched fields as they were before this edit, for a refusal. */
   before?: Partial<Thread>;
   /** The row revision the host's answer wrote; the edit shows until a row this new arrives. */
@@ -761,7 +770,7 @@ export function baseBefore(
   return before;
 }
 
-function touchedFields(action: Action): (keyof Thread)[] {
+export function touchedFields(action: Action): (keyof Thread)[] {
   switch (action.action) {
     case 'set_title':
       return ['title', 'untitled'];

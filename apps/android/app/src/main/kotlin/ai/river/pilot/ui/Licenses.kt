@@ -85,6 +85,12 @@ fun ThirdPartyLicensesScreen(onBack: () -> Unit) {
     val state by produceState(ThirdPartyNotices.loaded) {
         if (value == null) value = ThirdPartyNotices.load(assets)
     }
+    ThirdPartyLicensesContent(state, onBack)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ThirdPartyLicensesContent(state: ThirdPartyNotices.State?, onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(

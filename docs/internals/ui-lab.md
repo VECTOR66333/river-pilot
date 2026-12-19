@@ -2,9 +2,23 @@
 
 From `apps/desktop`, `pnpm run web`, then open `http://127.0.0.1:1420/lab.html` in a browser. The
 lab is the real window on a fake host (`apps/desktop/src/lab/host.ts`): no daemon, no model,
-no thread of yours. It lists scenes;
-`lab.html?scene=threads&theme=light&palette=mac` opens one in a mode and a
-theme. Use it to see a state without producing it, at any window width.
+no thread of yours. Use a separate browser profile if you run other apps on
+that origin: opening a scene clears its local and session storage.
+
+- **Scenes** groups full windows by feature. Search for a name or state, then
+  pick a palette, mode and width. Open a card and go back to return to the
+  filtered list. For example, `lab.html?scene=brief&theme=light&palette=mac`
+  opens a Markdown brief. `themes` opens Appearance, `phones` opens Phones,
+  and `settings-keys` opens Keyboard without stepping through General first.
+- **Components** renders production controls in isolation. Try
+  `lab.html?components=1&q=approval` to work through sample requests. Reset
+  examples restores the initial state. The link below each example opens a
+  related full window with the same display settings.
+
+To add a scene, define it in `src/lab/scenes.ts` and list it in one group in
+`src/lab/Catalog.tsx`. For a component, add its example and related scene to
+`src/lab/Examples.tsx`. Run `pnpm test tests/lab-catalog.test.tsx tests/lab-host.test.ts`
+from `apps/desktop`.
 
 A scene (`apps/desktop/src/lab/scenes.ts`) is the answers a host gives the window: `rows`
 and `snapshot` at startup, each thread's transcript, details, workspace and
@@ -13,7 +27,8 @@ build working in a sample project, then stripped of paths, logins and host
 names; `apps/desktop/tests/lab-host.test.ts` fails if any come back. A call no scene answers
 is logged as `lab: no answer for <command>` and listed in
 `window.__riverPilotLab.unanswered`, so a new startup call shows up as a gap, not as
-a blank window. Writes are accepted and dropped. `window.__riverPilotLab.emit` sends
+a blank window. Quick Open file edits and changes to the sample plan and brief
+last until reload. Other writes are dropped. `window.__riverPilotLab.emit` sends
 the window an event a host or the menu bar would, such as
 `emit('river-pilot-open-settings')`.
 

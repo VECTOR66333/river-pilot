@@ -16,6 +16,8 @@ import { readJsonArray } from './storageJson';
 export interface ComposerDraft {
   text: string;
   attachments: Attachment[];
+  /** In memory only: the window already tried to send this new thread's draft. */
+  firstSend?: { model: string; delivery: 'steer' };
 }
 
 /** A draft as the compose store keeps it. */
@@ -318,7 +320,14 @@ export function clearSent(id: string, sent: ComposerDraft, rev: number) {
   const known = stored.get(id);
   if (!known || known.rev < rev) stored.set(id, { threadId: id, text: '', attachments: [], rev });
   const current = drafts.get(id);
-  if (current?.text !== sent.text || current.attachments !== sent.attachments) return;
+  if (current?.text !== sent.text) return;
+  if (current.attachments !== sent.attachments) {
+    // A picture that landed during the automatic send belongs to the next
+    // message. Remove only that same attempt's now-durable prompt.
+    if (sent.firstSend && current.firstSend === sent.firstSend)
+      seedComposerDraft(id, { text: '', attachments: current.attachments });
+    return;
+  }
   const pendingSave = unsaved.get(id);
   if (pendingSave && pendingSave.draft.rev < rev) {
     clearTimeout(pendingSave.timer);

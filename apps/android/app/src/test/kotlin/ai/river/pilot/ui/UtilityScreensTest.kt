@@ -13,6 +13,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onLast
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.sp
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -80,6 +82,23 @@ class UtilityScreensTest {
                 .onBackPressedDispatcher
                 .onBackPressed()
         }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun historyPreviewKeepsThreeReadableLinesBeforeTruncatingLongDetails() {
+        val summary = "Compare **results** across runs. ".repeat(12)
+        compose.setContent { RiverPilotTheme { HistoryPreview(summary) } }
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Compare results", substring = true).performSemanticsAction(
+            SemanticsActions.GetTextLayoutResult
+        ) {
+            it(layouts)
+        }
+        val preview = layouts.single()
+        assertEquals(15.sp, preview.layoutInput.style.fontSize)
+        assertEquals(3, preview.lineCount)
+        assertTrue(preview.isLineEllipsized(2))
+    }
 
     @Test
     fun offlineWithoutASelectedComputerHasNoLastSeenAndIndependentRetrySettingsAndBack() {

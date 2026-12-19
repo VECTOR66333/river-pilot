@@ -585,9 +585,16 @@ export function ThreadChat({
     modelHost,
   );
   const unavailable = availability?.available === false ? availability : undefined;
-  /** The send the composer held back because nothing serves the thread's model, and that model. */
-  const [held, setHeldSend] = useState<{ delivery: 'steer' | 'queue'; model: string }>();
-  const heldSend = held?.model === model ? held.delivery : undefined;
+  // A first message held before the composer mounted gets the same notice
+  // as Send. Escape or a model choice dismisses it without replaying it.
+  const [held, setHeldSend] = useState<
+    { delivery: 'steer' | 'queue'; model: string } | 'initial' | undefined
+  >('initial');
+  const attempt = held === 'initial' ? contents.firstSend : held;
+  const heldSend =
+    attempt?.model === model && !(contents.firstSend && submittingThis)
+      ? attempt.delivery
+      : undefined;
   /** The thread's model now, as a send held on an earlier one reads it. */
   const currentModel = useRef(model);
   useLayoutEffect(() => {
@@ -860,6 +867,7 @@ export function ThreadChat({
         const added =
           file && pictures.has(id) ? { ...file, name: nextImageName(current.attachments) } : file;
         return {
+          ...current,
           text: settle(current.text, id, file).text,
           attachments:
             !added || attached || !linked ? current.attachments : [...current.attachments, added],
@@ -1582,13 +1590,17 @@ export function ThreadChat({
    * nothing to send: a shortcut reports itself there (`reportKey`).
    */
   const send = (delivery: 'steer' | 'queue' = 'steer', sent?: () => void) => {
-    // Its host refused to create the thread: the text stays for the user to keep or discard.
-    if (createFailed !== undefined) return Promise.resolve();
+    // A refused create leaves its text to keep or discard. While the first
+    // send checks the model, Enter must not queue a second, unchecked send.
+    if (createFailed !== undefined || (contents.firstSend && submittingThis))
+      return Promise.resolve();
     if (unavailable) {
       setHeldSend({ delivery, model });
       return sendNow(delivery, model, sent);
     }
-    setHeldSend(undefined);
+    // Sending from a provisional row cannot dismiss a first prompt that
+    // only arrives when the host confirms the thread.
+    if (held !== 'initial' || contents.firstSend) setHeldSend(undefined);
     return sendNow(delivery, undefined, sent);
   };
   /**

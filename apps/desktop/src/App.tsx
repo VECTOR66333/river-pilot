@@ -102,6 +102,7 @@ import {
   loadDeferred,
   newlyUnconfirmed,
   pendingNote,
+  reapplyPending,
   refusalNote,
   receiveAnswer,
   receiveRow,
@@ -115,6 +116,8 @@ import {
   saveDeferred,
   pendingThreadFlags,
   settleWithoutHubRev,
+  settledBy,
+  touchedFields,
   unansweredThreads,
   unconfirmedThreads,
 } from './state';
@@ -195,13 +198,21 @@ import { InstantTooltip } from './InstantTooltip';
 import { LinkHoverBar } from './LinkHoverBar';
 import { dispatchBrowserTab, openInDefaultBrowser } from './linkActions';
 import { RetiredThreads } from './RetiredThreads';
-import { ownerRuns, ownerSupports, useAttachState, useDaemonCapabilities } from './HostChip';
+import {
+  type AttachState,
+  ownerRuns,
+  ownerSupports,
+  useAttachState,
+  useDaemonCapabilities,
+} from './HostChip';
 import { below, type MenuPlace } from './ActionMenu';
 import {
   defaultHost,
   fileHost,
   hostIdOf,
   hostName,
+  hostOf,
+  hostReady,
   hostsSnapshot,
   hostWorkspace,
   isLocal,
@@ -394,7 +405,7 @@ import { SetupAddProvider } from './SetupAddProvider';
 import { Welcome, type WelcomeState } from './Welcome';
 import { PrivacyPrompt, promptUpdates } from './PrivacySettings';
 import { usePresets } from './ProviderSettings';
-import { useModelAvailability } from './model-availability';
+import { askModelAvailability, useModelAvailability } from './model-availability';
 import { ensureModelCatalog, HOST_MODELS, loadedModels } from './model-catalog';
 import { needsSetup, ProviderSetup, SetupPrompt } from './SetupPrompt';
 import { UpdateDialog, useUpdates } from './UpdateControls';
@@ -511,10 +522,7 @@ const PLACEMENTS: {
 ];
 
 const WARP_FOLD_KEY = 'river-pilot-warp-collapsed:';
-/**
- * How long after a pill dragged out of a split moves that the other thread
- * takes the pair's place: long enough for the move to show in the order.
- */
+/** Keep the original drop timing until all supported hubs advertise hub_rev. */
 const FOLLOW_MS = 100;
 /** A pane of a split that has no workspace pane actions to show. */
 /** Before the daemon resolves any workspace's repository. */
@@ -565,6 +573,17 @@ function awaitingDraft(intent: Intent) {
 
 function canUndo(thread: Thread, hub: readonly string[]) {
   return hub.includes(PLACEMENT_UNDO) && ownerSupports(thread.host, PLACEMENT_UNDO, hub);
+}
+
+/** Only a live hello can establish that the first send needs the older daemon fallback. */
+function canCheckFirstModel(attach: AttachState, host?: string): boolean | undefined {
+  if (attach.state !== 'connected' || attach.data === 'down') return undefined;
+  const hub = attach.daemon?.capabilities;
+  if (!hub) return undefined;
+  // An explicitly empty list, unlike a missing hello, is a legacy daemon.
+  if (!host) return hub.includes('model_availability');
+  if (!hostReady(hostOf({ host }))) return undefined;
+  return hub.includes(HOST_MODELS) && ownerRuns(host, 'model_availability', hub);
 }
 
 /** Where a toast about thread `threadId` points: its sidebar row, else the status bar. */
@@ -1557,6 +1576,10 @@ export function App() {
    */
   const intentQueue = useRef<Intent[]>([]);
   const pumping = useRef<Set<string>>(new Set());
+  /** Confirmed split drops whose partner still needs to be placed. */
+  const pendingFollows = useRef(new Map<string, Intent>());
+  const pumpingFollows = useRef<Set<string>>(new Set());
+  const parkedFollows = useRef(new Map<string, { epoch: number; intent: Intent }>());
   /**
    * Threads whose head edit the host answered as one that may have run
    * (`refusedAsRepeat`) over a link that stayed up: a handler that failed
@@ -1580,12 +1603,16 @@ export function App() {
     `${linkEpoch()}/${threadEdits.current.get(threadId) ?? 0}`;
   // Don't replay a retirement after a window restart if the draft check
   // hadn't passed yet. Once sent, replay only the original command.
-  const persistQueue = () =>
+  const persistQueue = () => {
     saveDeferred(
       localStorage,
       'hub',
       intentQueue.current.filter((intent) => !awaitingDraft(intent)),
     );
+    // Only this window may finish a confirmed drop. Older versions replay
+    // every local-storage edit, and a later session may have moved the partner.
+    saveDeferred(sessionStorage, 'hub', [...pendingFollows.current.values()]);
+  };
   /** Shows the host's row of `id` with the edits still pending laid over it. */
   const showHost = useCallback((id: string) => {
     setState((current) => showingHost(current, hostThreads.current, pendingIntents.current, id));
@@ -1596,6 +1623,8 @@ export function App() {
    */
   const windowWaits = useWaitOwner();
   const placementAnswers = useRef(new Map<string, (result: PlacementResult) => void>());
+  const movePartner =
+    useRef<(follow: NonNullable<Intent['follow']>, order: Thread[]) => void>(null);
   const pumpIntents = useCallback(() => {
     const answer = (intent: Intent, result: PlacementResult) => {
       placementAnswers.current.get(intent.id)?.(result);
@@ -1606,6 +1635,38 @@ export function App() {
       setState((current) => refuse(current, hostThreads.current, pendingIntents.current, intent));
       markUnconfirmed.current();
       answer(intent, 'refused');
+    };
+    const pumpFollows = () => {
+      for (const [partnerId, intent] of [...pendingFollows.current]) {
+        if (pumpingFollows.current.has(partnerId)) continue;
+        // A reconnect can change which hub version handles the second step.
+        if (attachRef.current.state !== 'connected') continue;
+        if (!capabilities.current.includes('hub_rev')) {
+          pendingFollows.current.delete(partnerId);
+          parkedFollows.current.delete(partnerId);
+          persistQueue();
+          continue;
+        }
+        // An earlier move of the partner can already be in the snapshot.
+        // Wait for its answer to tell us which revision belongs to it.
+        if (
+          intentQueue.current.some(
+            (edit) => edit.threadId === partnerId && touchedFields(edit.action).includes('warp'),
+          )
+        )
+          continue;
+        const parked = parkedFollows.current.get(partnerId);
+        if (parked !== undefined) {
+          if (parked.epoch === linkEpoch() && parked.intent === intent) continue;
+          parkedFollows.current.delete(partnerId);
+        }
+        pumpingFollows.current.add(partnerId);
+        void pumpFollow(partnerId, intent).finally(() => {
+          pumpingFollows.current.delete(partnerId);
+          if (pendingFollows.current.has(partnerId) && !parkedFollows.current.has(partnerId))
+            pumpFollows();
+        });
+      }
     };
     const threads = new Set(intentQueue.current.map((intent) => intent.threadId));
     for (const threadId of threads) {
@@ -1619,6 +1680,34 @@ export function App() {
       }
       pumping.current.add(threadId);
       void pumpThread(threadId).finally(() => pumping.current.delete(threadId));
+    }
+    pumpFollows();
+    function recordPartnerMove(intent: Intent) {
+      if (!touchedFields(intent.action).includes('warp') || intent.hubRev === undefined) return;
+      for (const { follow } of intentQueue.current)
+        if (follow?.id === intent.threadId)
+          follow.from.hubRev = Math.max(follow.from.hubRev ?? 0, intent.hubRev);
+      const confirmed = pendingFollows.current.get(intent.threadId)?.follow;
+      if (confirmed) confirmed.from.hubRev = Math.max(confirmed.from.hubRev ?? 0, intent.hubRev);
+    }
+    async function pumpFollow(partnerId: string, intent: Intent) {
+      // Local rows and peer events arrive separately. Only a post-move
+      // snapshot gives both in the same order.
+      const epoch = linkEpoch();
+      const snapshot = await invoke<Snapshot>('snapshot').catch((error: unknown) => {
+        if (!isLinkError(error)) void report(error);
+      });
+      // A later drag of the partner can cancel or supersede this one during the read.
+      if (pendingFollows.current.get(partnerId) !== intent || !intent.follow) return;
+      if (linkEpoch() !== epoch) return;
+      if (!snapshot) {
+        parkedFollows.current.set(partnerId, { epoch, intent });
+        return;
+      }
+      pendingFollows.current.delete(partnerId);
+      parkedFollows.current.delete(partnerId);
+      persistQueue();
+      movePartner.current?.(intent.follow, snapshot.threads);
     }
     async function pumpThread(threadId: string) {
       for (;;) {
@@ -1664,6 +1753,7 @@ export function App() {
           }
           intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
           persistQueue();
+          if (pendingFollows.current.has(intent.threadId)) pumpFollows();
           markUnconfirmed.current();
           continue;
         }
@@ -1711,6 +1801,10 @@ export function App() {
             // The answer can beat the owner's row: the edit stays shown until
             // a row that includes it arrives.
             receiveAnswer(hostThreads.current, pendingIntents.current, intent, reply);
+            if (intent.follow) {
+              intent.moveConfirmed = true;
+              pendingFollows.current.set(intent.follow.id, intent);
+            }
             if (intent.action.action === 'set_flag') {
               confirmFlagChange(intent.threadId, intent.id);
             }
@@ -1758,7 +1852,9 @@ export function App() {
         if (stop) return;
         if (resend) continue;
         intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
+        recordPartnerMove(intent);
         persistQueue();
+        if (intent.moveConfirmed || pendingFollows.current.has(intent.threadId)) pumpFollows();
         // Let this pump release the thread before a waiting Undo queues
         // its own edit, even on an immediately repeated receipt.
         if (placementAnswers.current.has(intent.id)) queueMicrotask(() => answer(intent, 'done'));
@@ -1776,8 +1872,21 @@ export function App() {
     }, 1_000);
     return () => clearInterval(timer);
   }, [pumpIntents]);
+  // A later move of the partner wins, even while the drop awaits a host reply.
+  const cancelFollow = useCallback((id: string) => {
+    for (const queued of intentQueue.current) if (queued.follow?.id === id) delete queued.follow;
+    const confirmed = pendingFollows.current.get(id);
+    if (confirmed) {
+      delete confirmed.follow;
+      pendingFollows.current.delete(id);
+      parkedFollows.current.delete(id);
+    }
+  }, []);
   const commit = useCallback(
-    (action: Action, onAnswer?: (result: PlacementResult) => void) => {
+    (
+      action: Action,
+      options?: { onAnswer?: (result: PlacementResult) => void; follow?: Intent['follow'] },
+    ) => {
       if (!isLocalAction(action)) {
         // Once the host has every thread it names (`provisional.ts`); the
         // same action asked again meanwhile replaces this one.
@@ -1791,6 +1900,7 @@ export function App() {
         id: crypto.randomUUID(),
         threadId: action.id,
         action,
+        follow: options?.follow,
         at: Date.now(),
         before: baseBefore(
           stateRef.current.threads.find((thread) => thread.id === action.id),
@@ -1801,7 +1911,16 @@ export function App() {
       if (action.action === 'place_with_undo' || action.action === 'undo_placement') {
         // The hub forwards this command to the owner, including on replay.
         intent.command = true;
-        if (onAnswer) placementAnswers.current.set(intent.id, onAnswer);
+        if (options?.onAnswer) placementAnswers.current.set(intent.id, options.onAnswer);
+      }
+      if (touchedFields(action).some((key) => key === 'warp' || key === 'placement'))
+        cancelFollow(action.id);
+      if (intent.follow) {
+        const { id, from } = intent.follow;
+        cancelFollow(id);
+        for (const edit of pendingIntents.current.values())
+          if (edit.threadId === id && edit.hubRev !== undefined)
+            from.hubRev = Math.max(from.hubRev ?? 0, edit.hubRev);
       }
       pendingIntents.current.set(intent.id, intent);
       if (action.action === 'set_flag') {
@@ -1815,12 +1934,15 @@ export function App() {
       threadEdits.current.set(action.id, (threadEdits.current.get(action.id) ?? 0) + 1);
       pumpIntents();
     },
-    [fail, pumpIntents, windowWaits],
+    [cancelFollow, fail, pumpIntents, windowWaits],
   );
   // Intents that could not reach this host last time this window was open.
   useEffect(() => {
     if (!initialized) return;
     intentQueue.current = [...loadDeferred(localStorage, 'hub'), ...intentQueue.current];
+    for (const intent of loadDeferred(sessionStorage, 'hub'))
+      if (intent.moveConfirmed && intent.follow && !pendingFollows.current.has(intent.follow.id))
+        pendingFollows.current.set(intent.follow.id, intent);
     for (const intent of intentQueue.current) {
       pendingIntents.current.set(intent.id, intent);
       if (intent.action.action === 'set_flag') beginFlagChange(intent.threadId, intent.id);
@@ -1994,14 +2116,15 @@ export function App() {
     markUnconfirmed.current();
     // Edits parked by a "may have run" answer go again only if the link's
     // epoch moved since (`linkEpoch`); a sample alone sends nothing.
-    if (initialized && reachable && intentQueue.current.length) pumpIntents();
+    if (initialized && reachable && (intentQueue.current.length || pendingFollows.current.size))
+      pumpIntents();
   }, [attach, returns, initialized, pumpIntents, daemonCapabilities, showHost, retryCloses]);
   useEffect(() => {
     if (!initialized) return;
     const stop = listen<{ host: string }>('river-pilot-peer-synced', ({ payload }) => {
       retryCloses();
       noteSync();
-      if (intentQueue.current.length) pumpIntents();
+      if (intentQueue.current.length || pendingFollows.current.size) pumpIntents();
       // Pages of that host's threads served while it was away may be behind,
       // retired threads most of all: peer catch-up skips their items.
       const threads = stateRef.current.threads;
@@ -2094,7 +2217,7 @@ export function App() {
     performance.mark('river-pilot-startup-committed');
   }, [initialized]);
   const sendPlacement = useCallback(
-    (action: Action) => new Promise<PlacementResult>((resolve) => commit(action, resolve)),
+    (action: Action) => new Promise<PlacementResult>((onAnswer) => commit(action, { onAnswer })),
     [commit],
   );
   const {
@@ -3001,7 +3124,7 @@ export function App() {
        * neither, and is not called.
        */
       acted?: () => void,
-    ): Promise<string | undefined> => {
+    ): Promise<Thread | undefined> => {
       const host = debug ? '' : (hostChoice ?? defaultHost());
       if (workspaceRequired && !host && !debug) return;
       // A thread its host has not confirmed lends nothing to a create: its host does not know it.
@@ -3123,7 +3246,9 @@ export function App() {
               : config.defaultWorkspace,
         host,
         warp,
-        ...(debug ? {} : model),
+        // A linked host has its own defaults and provider accounts. Only
+        // carry a model across hosts when the user chose one for this thread.
+        ...(debug || (host && !settings) ? {} : model),
         contextWindow,
       });
       creations.current.set(id, creation);
@@ -3152,7 +3277,7 @@ export function App() {
           // A read already under way may have passed its deletion; only a newer read can show it.
           void (peer ? peerReadRef : reloadRef).current().catch(fail);
         }
-        return id;
+        return hostThreads.current.get(id) ?? created;
       } catch (error) {
         // Creating is not safe to repeat: a lost answer waits for the host's row, a deletion or a refusal.
         if (isLinkError(error) || refusedAsRepeat(error)) {
@@ -3209,10 +3334,32 @@ export function App() {
   );
   /** Starts a thread as ⌘N would, with `prompt` as its first message. */
   const startThread = useCallback(
-    (prompt: string) =>
+    (prompt: string, delegate = false) =>
       startThreadWith(prompt, {
         create: createQuick,
-        send: (threadId, text) =>
+        prepare: async (created) => {
+          const { id } = created;
+          if (delegate) await act({ action: 'set_delegate', id, delegate: true });
+          // Check the owner's actual choice, not the provisional row.
+          const host = fileHost(created);
+          const canAsk = canCheckFirstModel(attachRef.current, host);
+          if (canAsk === undefined) return false;
+          const model = created.model || config.defaultModel;
+          const answer = canAsk ? await askModelAvailability(config, model, host) : undefined;
+          // A custom provider can serve an unlisted model (null). An older
+          // daemon can only tell us when there are no local providers at all.
+          if (answer?.available === false || (!host && !canAsk && !config.providers.length)) {
+            if (!host && !answer?.default) setSetupAway(false);
+            return false;
+          }
+          const latest = hostThreads.current.get(id) ?? created;
+          return (
+            (!canAsk || (!!answer && canCheckFirstModel(attachRef.current, host) === true)) &&
+            latest.model === created.model &&
+            fileHost(latest) === host
+          );
+        },
+        send: (threadId, text, clearedRev) =>
           submit(
             {
               id: crypto.randomUUID(),
@@ -3222,11 +3369,10 @@ export function App() {
               attachments: [],
               delivery: 'steer',
             },
-            null,
+            clearedRev,
           ),
-        keep: (threadId, text) => seedComposerDraft(threadId, { text, attachments: [] }),
       }),
-    [createQuick],
+    [config, createQuick],
   );
   const [startingChief, setStartingChief] = useState(false);
   // Shown once, and never to a user who has had a Chief of Staff: that one can be set up.
@@ -3325,27 +3471,7 @@ export function App() {
       chiefSetup.current = true;
       setStartingChief(true);
       try {
-        await startThreadWith('/chief-of-staff', {
-          create: createQuick,
-          send: async (threadId, text) => {
-            // The setup runs as a thread that acts for the user: the host has that before the
-            // message goes. A refusal keeps the message as the new thread's draft.
-            await act({ action: 'set_delegate', id: threadId, delegate: true });
-            return submit(
-              {
-                id: crypto.randomUUID(),
-                threadId,
-                prompt: text,
-                // As a message typed in the new-thread box: the agent finds the skill its text names.
-                skills: [],
-                attachments: [],
-                delivery: 'steer',
-              },
-              null,
-            );
-          },
-          keep: (threadId, text) => seedComposerDraft(threadId, { text, attachments: [] }),
-        });
+        await startThread('/chief-of-staff', true);
       } catch (error) {
         fail(error);
       } finally {
@@ -3353,7 +3479,7 @@ export function App() {
         setStartingChief(false);
       }
     })();
-  }, [loaded, chief, openLinkedThread, createQuick, fail]);
+  }, [loaded, chief, openLinkedThread, startThread, fail]);
   useEffect(() => {
     if (!loaded || !heldChief.current) return;
     heldChief.current = false;
@@ -3377,7 +3503,7 @@ export function App() {
     () => ({
       threadIds,
       async restore(contents: ComposerDraft) {
-        const id = await createQuick();
+        const id = (await createQuick())?.id;
         if (!id)
           throw new Error(
             'Choose a project for the new thread first; the draft stays on the status board.',
@@ -3510,10 +3636,12 @@ export function App() {
       setCreating({ host });
       return;
     }
-    const moved = await createQuick(source.warp ?? undefined, host, false, {
-      ...source,
-      contextWindow: threadContextWindow(source),
-    });
+    const moved = (
+      await createQuick(source.warp ?? undefined, host, false, {
+        ...source,
+        contextWindow: threadContextWindow(source),
+      })
+    )?.id;
     if (!moved) return;
     await uploadsSettled(thread);
     const draft = cachedComposerDraft(thread);
@@ -4233,26 +4361,72 @@ export function App() {
     },
     [commit, dropShown],
   );
+  useLayoutEffect(() => {
+    movePartner.current = ({ id, from, before, warp }, snapshot) => {
+      if (closing.current.has(id)) return;
+      // Count in the full order, even if the partner is filtered out. Its own
+      // queued edits (such as activation) will run before this move.
+      const rows = new Map(snapshot.map((thread) => [thread.id, thread]));
+      // Another window can reassign the partner. Either the snapshot or the
+      // stream can show that first. Neither may undo the newer assignment.
+      const mine = [...pendingIntents.current.values()].filter((edit) => edit.threadId === id);
+      const projected = (row: Thread) => {
+        const settled = settledBy(mine, row);
+        return reapplyPending(
+          { ...stateRef.current, threads: [row] },
+          mine.filter((edit) => !settled.includes(edit)),
+        ).threads[0];
+      };
+      // Only an explicit move advances hubRev, not a shift caused by the drop.
+      const moved = (row: Thread) =>
+        row.warp !== from.warp ||
+        row.placement !== from.placement ||
+        (row.hubRev ?? 0) > (from.hubRev ?? 0);
+      const partner = rows.get(id);
+      if (!partner) return;
+      const next = projected(partner);
+      const streamed = hostThreads.current.get(id);
+      if (moved(next) || (streamed && moved(projected(streamed)))) return;
+      rows.set(id, next);
+      // Local closes can finish before the deletion rows arrive. Pending
+      // closes and peer replicas still count toward the position.
+      const threads = orderedWhileClosing(rows.keys(), closedThreads.current, rows, isLocal).filter(
+        (thread) => !thread.deleted,
+      );
+      const family = threadTree(threads).find((branch) => branch.thread.id === id);
+      if (!family || family.thread.parent) return;
+      const order = threads
+        .filter(
+          (thread) =>
+            thread.placement === family.thread.placement && !branchContains(family, thread.id),
+        )
+        .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+      const at = order.findIndex((thread) => thread.id === before);
+      commit({ action: 'move_thread', id, position: at < 0 ? order.length : at, warp });
+    };
+  }, [commit]);
   /** Moves root thread `id` to where it was dropped: after `after`, else before `ahead`. */
   const moveNear = useCallback(
-    (id: string, after: string | null, ahead: string | null, warp: string | null) => {
+    (
+      id: string,
+      after: string | null,
+      ahead: string | null,
+      warp: string | null,
+      follow?: Intent['follow'],
+    ) => {
       const family = rootsRef.current.find((branch) => branch.thread.id === id);
       if (!family || family.thread.parent) return Promise.resolve();
       const siblings = rootsRef.current.filter(
         (branch) => branch.thread.placement === family.thread.placement,
       );
       const others = siblings.map((branch) => branch.thread.id).filter((other) => other !== id);
-      commit({
-        action: 'move_thread',
-        id,
-        position: familyDropPosition(
-          dropShown(stateRef.current.threads),
-          family,
-          siblings,
-          dropPosition(others, after, ahead),
-        ),
-        warp,
-      });
+      const position = familyDropPosition(
+        dropShown(stateRef.current.threads),
+        family,
+        siblings,
+        dropPosition(others, after, ahead),
+      );
+      commit({ action: 'move_thread', id, position, warp }, { follow });
       return Promise.resolve();
     },
     [commit, dropShown],
@@ -5112,7 +5286,18 @@ export function App() {
             )
           : undefined;
       const follow =
-        partner && before !== undefined ? { id: partner, before, warp: followWarp } : undefined;
+        partnerThread && before !== undefined
+          ? {
+              id: partnerThread.id,
+              from: {
+                warp: partnerThread.warp,
+                placement: partnerThread.placement,
+                hubRev: partnerThread.hubRev,
+              },
+              before,
+              warp: followWarp,
+            }
+          : undefined;
       endSidebarDrag.current?.dispose();
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
@@ -5133,20 +5318,24 @@ export function App() {
           if (!active) setDraggedOut(undefined);
         },
         drop: async ({ after, ahead, warp }) => {
+          const defer = capabilities.current.includes('hub_rev');
           await moveNear(
             thread.id,
             after,
             ahead,
             thread.placement === 'backlog' ? thread.warp : (pinnedWarp ?? warp),
+            defer ? follow : undefined,
           );
-          // The other thread follows once the move shows, against the new order.
-          if (follow)
+          if (follow && !defer)
             setTimeout(() => moveBefore(follow.id, follow.before, follow.warp), FOLLOW_MS);
         },
         split: (target) => {
           openSideBySide(target, thread.id);
-          if (follow)
-            setTimeout(() => moveBefore(follow.id, follow.before, follow.warp), FOLLOW_MS);
+          if (!follow) return;
+          // Opening a split doesn't move a row, so there's no reply to wait for.
+          const place = () => moveBefore(follow.id, follow.before, follow.warp);
+          if (capabilities.current.includes('hub_rev')) place();
+          else setTimeout(place, FOLLOW_MS);
         },
         fail,
       });
@@ -6375,7 +6564,15 @@ export function App() {
         />
       )}
       {warpDialog && (
-        <WarpDialog target={warpDialog} warps={warps} close={() => setWarpDialog(undefined)} />
+        <WarpDialog
+          target={warpDialog}
+          warps={warps}
+          beforeAssign={(id) => {
+            cancelFollow(id);
+            persistQueue();
+          }}
+          close={() => setWarpDialog(undefined)}
+        />
       )}
       {sleeping && <ThreadSleep thread={sleeping} close={() => setSleeping(undefined)} />}
       {deleteThread && (

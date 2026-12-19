@@ -1,7 +1,17 @@
+import type { SettingsPage } from '../Settings';
 import type { Destination } from '../destinations';
+import type { FileDocument } from '../fileBuffer';
 import type { Batch } from '../rows';
 import type { TranscriptPage } from '../transcripts';
-import type { Config, Item, KeyAction, PhoneOfferState, Snapshot, Thread } from '../types';
+import type {
+  Artifact,
+  Config,
+  Item,
+  KeyAction,
+  PhoneOfferState,
+  Snapshot,
+  Thread,
+} from '../types';
 import type { WelcomeState } from '../Welcome';
 import { stateScene } from './fixtures/states';
 import {
@@ -51,8 +61,8 @@ export interface Scene {
   threads: Record<string, Record<string, unknown>>;
   /** The thread the window opens on. */
   selected: string | null;
-  /** An event the lab sends the window once it listens, as the menu bar would. */
-  opens?: string;
+  /** The Settings page the lab selects after opening the dialog. */
+  settingsPage?: SettingsPage;
   /** The destination the main pane opens on, in place of that thread's conversation. */
   destination?: Destination;
   /** A shortcut action the lab runs once the window listens, to open a dialog. */
@@ -94,6 +104,16 @@ const startup = {
   launch_committed: true,
   compose_load: { drafts: [], pending: [], answers: [] },
   take_notification_target: null,
+  take_link: null,
+  app_notices: [],
+  third_party_notices: null,
+  retired_shared_profiles: [],
+  vendor_sign_ins: [],
+  swipe_between_pages: false,
+  simulator_is_local_daemon: false,
+  suggest_next_message: null,
+  history_state: { answers: true, record: { state: 'none', id: null, serving: true } },
+  extension_metadata: { flavor: { id: 'lab', productName: 'River Pilot' }, modules: [] },
   check_update: null,
   user_themes: { folder: '/Users/sam/.config/river-pilot/themes', files: [] },
   ...recorded.commands,
@@ -127,7 +147,7 @@ function scene(
     rows: Batch;
     snapshot: StartupSnapshot;
     selected: string | null;
-    opens?: string;
+    settingsPage?: SettingsPage;
     transcripts?: Record<string, TranscriptPage>;
     destination?: Destination;
     /** Threads whose recorded messages the scene leaves out. */
@@ -145,6 +165,17 @@ function scene(
     backend: {
       provider_limits: { accounts: [], limits: [] },
       provider_wallets: { accounts: [], wallets: [] },
+      provider_sharing: { accounts: [], offers: [] },
+      provider_billing: { accounts: [], billing: [] },
+      web_search: { configured: false, today: 0, dailyLimit: 100, threadDailyLimit: 10 },
+      model_route: ({ model }: { model: string }) => ({
+        model,
+        provider: 'example',
+        providerName: 'Example',
+        baseUrl: 'https://models.example.com/v1',
+        api: 'Responses',
+        auth: 'session:example',
+      }),
       ...(state.backend ?? recorded.backend),
     },
     transcripts: Object.fromEntries(
@@ -157,11 +188,13 @@ function scene(
         activity: emptyWork,
         status_activity: emptyStatus,
         import_candidates: recentSessions,
+        share_providers: { providers: [] },
+        share_byo: { providers: [] },
         ...state.reads,
       },
     },
     selected: state.selected,
-    opens: state.opens,
+    settingsPage: state.settingsPage,
     destination: state.destination,
   };
 }
@@ -335,6 +368,100 @@ function withTitled(patches: Record<string, Partial<Thread>>) {
       ),
     },
     snapshot: { ...snapshot, threads: snapshot.threads.map(patched) },
+  };
+}
+
+function emptyPage(destination: Destination, about: string) {
+  return scene(about, {
+    ...none,
+    snapshot: { ...snapshot, threads: [], needsHuman: [] },
+    destination,
+    reads: { pr_index: { prs: [], threads: [] } },
+  });
+}
+
+function sampleFiles() {
+  type FileRequest = { cwd: string; path: string };
+  const saved = new Map<string, FileDocument>();
+  let revision = 0;
+  function read({ cwd, path }: FileRequest): FileDocument {
+    const absolute = path.startsWith('/') ? path : `${cwd}/${path}`;
+    const name = absolute.slice(cwd.length + 1);
+    const content =
+      name === 'README.md'
+        ? '# Tidewatch\n\nCompare the tidal range at nearby stations.\n'
+        : name === 'package.json'
+          ? '{ "name": "tidewatch" }\n'
+          : `// ${name}\nexport const stations = ["Marina", "Point", "Bay"];\n`;
+    return saved.get(absolute) ?? { path: absolute, content, hash: `sample:${name}` };
+  }
+  return {
+    list_workspace_files: composer.files,
+    preview_document: (args: FileRequest) => ({ kind: 'text', document: read(args) }),
+    watch_document: read,
+    read_document: read,
+    write_document: (args: FileRequest & { content: string }) => {
+      const { path } = read(args);
+      const document = { path, content: args.content, hash: `edit:${++revision}` };
+      saved.set(path, document);
+      return { status: 'saved', document };
+    },
+  };
+}
+
+function documentScene(kind: 'plan' | 'brief'): Scene {
+  let document: Artifact =
+    kind === 'plan'
+      ? (composer.plan as Artifact)
+      : {
+          id: 'ab52ec04-c41f-4af1-9390-db174f101a36',
+          threadId: planned,
+          revision: 1,
+          kind,
+          title: 'Tide station comparison',
+          summary: 'The third station has the largest range.',
+          at: composer.plan.at,
+          text: '## Tidal range\n\nThe third station has the **largest range**.\n\n| Station | Low | High |\n|---|---:|---:|\n| Marina | 0.4 m | 2.1 m |\n| Point | 0.3 m | 2.5 m |\n| Bay | 0.1 m | 3.2 m |\n\n## Next reading\n\nRepeat the measurements at the same time tomorrow.',
+        };
+  function update(input: {
+    name?: string;
+    overview?: string;
+    plan?: string;
+    todos?: Artifact['todos'];
+    state?: Artifact['state'];
+  }) {
+    document = {
+      ...document,
+      revision: document.revision + 1,
+      title: input.name ?? document.title,
+      summary: input.overview ?? document.summary,
+      text: input.plan ?? document.text,
+      todos: input.todos ?? document.todos,
+      state: input.state ?? document.state,
+    };
+    return document;
+  }
+  const title = snapshot.threads.find((thread) => thread.id === planned)!.title;
+  const base = scene(
+    kind === 'plan'
+      ? 'An active plan in the workspace with its task checklist.'
+      : 'A Markdown brief in the workspace with headings and a table.',
+    {
+      ...withTitled({ [title]: { document: `artifact:${document.id}` } }),
+      selected: planned,
+      reads: { plans: () => ({ plans: [document] }), plan: () => document },
+    },
+  );
+  return {
+    ...base,
+    threads: {
+      ...base.threads,
+      [planned]: {
+        ...reads[planned],
+        details: () => ({ ...(reads[planned].details as object), artifacts: [document] }),
+        [kind === 'plan' ? 'update_plan' : 'update_note']: update,
+      },
+    },
   };
 }
 
@@ -589,7 +716,7 @@ function phonesScene(about: string, offer: PhoneOfferState, moving?: typeof movi
     rows,
     snapshot: { ...snapshot, config },
     selected: finishedFix,
-    opens: 'river-pilot-open-settings',
+    settingsPage: 'phones',
     backend: {
       ...recorded.backend,
       ...phonesBackend(offer, moving),
@@ -610,19 +737,36 @@ export const scenes = {
   populated: populated(),
   crowded: crowded(),
   flight: flight(),
+  'chief-hint': { ...opened, about: 'The first invitation to set up a Chief of Staff.' },
   chief: chiefHome(),
   'chief-warp': chiefInWarp(),
   'chief-decisions': chiefDecisions(),
   'thread-decisions': chiefDecisions(false),
   ...setupScenes(),
-  settings: scene('Settings, open over the sample project. Appearance is its second page.', {
-    rows,
-    snapshot,
-    selected: finishedFix,
-    opens: 'river-pilot-open-settings',
-  }),
+  settings: {
+    ...opened,
+    about: 'General settings over the sample project.',
+    settingsPage: 'general',
+  },
+  'settings-agent': {
+    ...opened,
+    about: 'Agent settings, model defaults and reviewer.',
+    settingsPage: 'agent',
+  },
+  'settings-sharing': {
+    ...opened,
+    about: 'Sharing providers and default audience.',
+    settingsPage: 'sharing',
+  },
+  'settings-privacy': { ...opened, about: 'Privacy and local history.', settingsPage: 'privacy' },
+  'settings-keys': { ...opened, about: 'Keyboard shortcuts and bindings.', settingsPage: 'keys' },
+  'settings-about': {
+    ...opened,
+    about: 'About this build, updates and licenses.',
+    settingsPage: 'about',
+  },
   phones: phonesScene(
-    'Settings → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed. Phones is the sixth page.',
+    'Settings → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed.',
     { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
   ),
   'phones-button': scene(
@@ -669,21 +813,21 @@ export const scenes = {
     },
   ),
   'phones-allow': phonesScene(
-    'Phones, with a phone waiting for Allow once Pair a phone is clicked: its name, its model and its six digits. Phones is the sixth page.',
+    'Phones, with a phone waiting for Allow once Pair a phone is clicked: its name, its model and its six digits.',
     waitingPhone,
   ),
   'phones-moving': phonesScene(
-    'Phones while the move from wss:// waits for its name to resolve: only the switch, where older apps connect, and the paired phone. Phones is the sixth page.',
+    'Phones while the move from wss:// waits for its name to resolve: only the switch, where older apps connect, and the paired phone.',
     { state: 'closed' },
     movingStatus,
   ),
   'phones-move-now': phonesScene(
-    'Phones while the move from wss:// waits for a name that is gone: where phones connect now, chosen on the click. Phones is the sixth page.',
+    'Phones while the move from wss:// waits for a name that is gone: where phones connect now, chosen on the click.',
     { state: 'closed' },
     goneStatus,
   ),
   'phones-leaked': phonesScene(
-    'Phones, with a code two phones presented, once Pair a phone is clicked: both refused, and the code may have been seen. Phones is the sixth page.',
+    'Phones, with a code two phones presented, once Pair a phone is clicked: both refused, and the code may have been seen.',
     { state: 'leaked' },
   ),
   question: scene(
@@ -783,6 +927,27 @@ export const scenes = {
       },
     },
   ),
+  'find-in-chat': {
+    ...opened,
+    about: 'Find text in a finished conversation. Try “rounding”.',
+    runs: 'find_in_chat',
+  },
+  'quick-open': {
+    ...opened,
+    about: 'Find a file in the sample project by name.',
+    commands: { ...opened.commands, ...sampleFiles() },
+    runs: 'quick_open',
+  },
+  'model-menu': {
+    ...opened,
+    about: 'Pick a model and adjust reasoning effort.',
+    runs: 'model_palette',
+  },
+  plan: documentScene('plan'),
+  brief: documentScene('brief'),
+  'empty-inbox': emptyPage('inbox', 'Inbox with no open decisions or approvals.'),
+  'empty-history': emptyPage('history', 'History before the first recorded outcome.'),
+  'empty-prs': emptyPage('prs', 'Pull requests before any are attached.'),
   'thread-menu': scene(
     'Threads to right-click: one persists, one sleeps, one is held in the backlog. The menu bar needs the app.',
     {
@@ -829,12 +994,12 @@ export const scenes = {
   ),
   changes: changesScene(),
   'linked-hosts': scene(
-    'Settings with two linked hosts: this computer signed one in to its Example sign-in, and could not sign the other in. Hosts is the fifth page.',
+    'Settings with two linked hosts: this computer signed one in to its Example sign-in, and could not sign the other in.',
     {
       rows,
       snapshot,
       selected: finishedFix,
-      opens: 'river-pilot-open-settings',
+      settingsPage: 'hosts',
       backend: {
         ...recorded.backend,
         ssh_hosts: { hosts: [] },
@@ -876,7 +1041,7 @@ export const scenes = {
     },
   ),
   'signed-in-by-host': scene(
-    'Settings on a host another computer signed in to its Example sign-in, which says which. Providers is the fourth page.',
+    'Settings on a host another computer signed in to its Example sign-in, which says which.',
     {
       rows,
       snapshot: {
@@ -904,7 +1069,7 @@ export const scenes = {
         },
       },
       selected: finishedFix,
-      opens: 'river-pilot-open-settings',
+      settingsPage: 'endpoints',
       commands: {
         sign_in_status: {
           signedIn: true,
@@ -922,12 +1087,12 @@ export const scenes = {
     },
   ),
   themes: scene(
-    "Settings with the user's own themes: two that load, one of them faint, and two files that are not themes. Appearance is the second page; add &palette=user:dusk.json to wear one.",
+    "Settings with the user's own themes: two that load, one of them faint, and two files that are not themes. Add &palette=user:dusk.json to wear one.",
     {
       rows,
       snapshot,
       selected: finishedFix,
-      opens: 'river-pilot-open-settings',
+      settingsPage: 'appearance',
       commands: { user_themes: userThemes },
     },
   ),
@@ -1063,6 +1228,7 @@ export const scenes = {
     'A multi-turn peer thread whose earlier reply stays folded while its latest architecture report opens on the canvas with full-width tables and a unified Document Reader.',
     {
       rows,
+      commands: { list_workspace_files: composer.files },
       snapshot: {
         ...snapshot,
         config: { ...snapshot.config, chatTables: { fullWidth: true } },

@@ -25,20 +25,30 @@ use river_pilot_net::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    sync::{Notify, watch},
+    time::timeout,
+};
+use tracing::warn;
 
 use super::{
-    AudienceKind, DirectoryShare, ExternalBrief, ExternalContextKind, ExternalReadThreadResponse,
-    ExternalTeamTransport, ExternalThreadSummary, RemoteRequestRoute, RemoteRoute, TEAM_ALPN,
-    TEAM_WIRE_VERSION, TeamPeerRecord, TeamPeersConfig, TeamRequest, TeamResponse, TeamSharingDb,
-    iroh_protocol::sharing_enabled,
+    AudienceKind, DirectoryShare, ExternalAccessMode, ExternalBrief, ExternalCallerIdentity,
+    ExternalContextKind, ExternalReadThreadResponse, ExternalTeamTransport, ExternalThreadSummary,
+    PAIR_OFFER_TTL, RemoteRequestRoute, RemoteRoute, ShareAccessRequest, TEAM_ALPN,
+    TEAM_WIRE_VERSION, TeamPeerRecord, TeamPeersConfig, TeamReplyOutboxEntry, TeamRequest,
+    TeamResponse, TeamSharingDb, evaluate_share_access,
+    iroh_protocol::{read_frame_with_header_timeout, sharing_enabled},
     metrics::{TeamMetrics, inc, shared_metrics},
-    peers_config::is_known_peer_in_memory,
-    read_frame,
+    peers_config::{is_known_peer_in_memory, validate_hints},
     routing::ExtFut,
     write_frame,
 };
-use crate::{app::Core, phone_endpoint::TeamDialLease, records::ThreadView};
+use crate::{
+    app::Core,
+    delegation::{Caller, SettledEntry},
+    phone_endpoint::TeamDialLease,
+    records::ThreadView,
+};
 
 pub const OUTBOUND_IDLE_TTL: Duration = Duration::from_secs(60);
 const ROUTE_LEASE_MS: i64 = 15 * 60 * 1000;
@@ -47,6 +57,8 @@ const MAX_GRANT_FANS: usize = 8;
 const MAX_WARP_DISCOVERY_PER_PEER: usize = 32;
 const WARP_DISCOVERY_DEADLINE: Duration = Duration::from_secs(15);
 const LIST_GRANTS_DEADLINE: Duration = Duration::from_secs(20);
+const MAX_REPLY_TEXT_CHARS: usize = 12 * 1024;
+const MAX_REPLY_FRAMED_BYTES: usize = crate::delegation::MAX_EVENT_BYTES - 2048;
 const NO_REPLY_ERR: &str =
     "Teammate's River Pilot version does not support team request replies yet";
 
@@ -55,6 +67,121 @@ type LeaseHook = Arc<dyn Fn() -> Option<TeamDialLease> + Send + Sync>;
 type AuthHook = Arc<dyn Fn(&EndpointId) -> bool + Send + Sync>;
 type TransportMap = HashMap<(PathBuf, String), Arc<IrohTeamTransport>>;
 static TRANSPORTS: LazyLock<Mutex<TransportMap>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct OutboxState {
+    notify: HashMap<PathBuf, Arc<Notify>>,
+    workers: HashMap<(PathBuf, String), watch::Sender<bool>>,
+    /// Per-root `(wanted_gen, completed_gen)` reconciliation watermark so a concurrent
+    /// enqueue failure invalidation can never be overwritten by an older snapshot.
+    reconcile_gen: HashMap<PathBuf, (u64, u64)>,
+}
+static OUTBOX: LazyLock<Mutex<OutboxState>> = LazyLock::new(Default::default);
+
+fn invalidate_reconcile(root: &Path) {
+    let mut g = OUTBOX.lock();
+    let e = g.reconcile_gen.entry(root.to_path_buf()).or_insert((1, 0));
+    e.0 = e.0.wrapping_add(1);
+    if e.0 == e.1 {
+        e.0 = e.0.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+type DeliverGate = (Arc<Notify>, Arc<Notify>);
+#[cfg(test)]
+static BEFORE_DELIVER_SEND_GATE: LazyLock<Mutex<HashMap<String, DeliverGate>>> =
+    LazyLock::new(Default::default);
+#[cfg(test)]
+type ReconcileGate = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+#[cfg(test)]
+static BEFORE_RECONCILE_FINISH_GATE: LazyLock<Mutex<HashMap<PathBuf, ReconcileGate>>> =
+    LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) fn arm_before_deliver_send_gate(host: &str) -> DeliverGate {
+    let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    BEFORE_DELIVER_SEND_GATE
+        .lock()
+        .insert(host.to_owned(), pair.clone());
+    pair
+}
+#[cfg(test)]
+pub(crate) fn arm_before_reconcile_finish_gate(
+    root: &Path,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (hit_tx, hit_rx) = std::sync::mpsc::sync_channel(1);
+    let (go_tx, go_rx) = std::sync::mpsc::sync_channel(1);
+    BEFORE_RECONCILE_FINISH_GATE
+        .lock()
+        .insert(root.to_path_buf(), (hit_tx, go_rx));
+    (hit_rx, go_tx)
+}
+#[cfg(test)]
+pub(crate) fn request_outbox_reconcile(root: &Path) {
+    invalidate_reconcile(root);
+}
+
+pub fn build_pair_uri(ep: &EndpointId, code: &str, relays: &[String], addrs: &[String]) -> String {
+    let mut parts = vec![
+        format!("endpoint={}", urlencoding::encode(&ep.to_string())),
+        format!("code={}", urlencoding::encode(code)),
+    ];
+    for (k, vals) in [("relay", relays), ("addr", addrs)] {
+        parts.extend(
+            vals.iter()
+                .map(|v| format!("{k}={}", urlencoding::encode(v))),
+        );
+    }
+    format!("river-pilot://team-pair?{}", parts.join("&"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedPairUri {
+    pub endpoint_id: EndpointId,
+    pub code: String,
+    pub relays: Vec<String>,
+    pub addrs: Vec<String>,
+}
+
+pub fn parse_pair_uri(raw: &str) -> Result<ParsedPairUri> {
+    let rest = raw
+        .trim()
+        .strip_prefix("river-pilot://team-pair?")
+        .context("Invalid pairing URI")?;
+    let (mut ep, mut code, mut relays, mut addrs) = (None, None, Vec::new(), Vec::new());
+    for (k, v) in rest.split('&').filter_map(|p| p.split_once('=')) {
+        let val = urlencoding::decode(v)
+            .context("Invalid URL encoding")?
+            .into_owned();
+        match k {
+            "endpoint" => ep = Some(val.parse().context("Invalid endpoint ID")?),
+            "code" => code = Some(val),
+            "relay" => relays.push(val),
+            "addr" => addrs.push(val),
+            _ => {}
+        }
+    }
+    let (endpoint_id, code) = (
+        ep.context("Missing endpoint")?,
+        code.context("Missing code")?,
+    );
+    ensure!(
+        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+        "Pairing code must be 6 digits"
+    );
+    let (relays, addrs) = validate_hints(relays, addrs)?;
+    Ok(ParsedPairUri {
+        endpoint_id,
+        code,
+        relays,
+        addrs,
+    })
+}
 
 /// Per-owner OSS route namespace isolating each teammate's cached routes.
 pub fn oss_namespace(peer_id: &str) -> String {
@@ -160,7 +287,17 @@ fn resp_err(resp: TeamResponse, op: &str) -> anyhow::Error {
     }
 }
 
-async fn exchange(conn: &Connection, req: &TeamRequest) -> Result<TeamResponse> {
+enum DeliverOutcome {
+    Delivered,
+    PermanentReject,
+    TransientError,
+}
+
+async fn exchange_with_timeout(
+    conn: &Connection,
+    req: &TeamRequest,
+    header_wait: Duration,
+) -> Result<TeamResponse> {
     let (mut s, mut r) = match timeout(STEP_DEADLINE, conn.open_bi()).await {
         Ok(Ok(pair)) => pair,
         Ok(Err(_)) => bail!("Teammate connection failed"),
@@ -169,9 +306,22 @@ async fn exchange(conn: &Connection, req: &TeamRequest) -> Result<TeamResponse> 
     if write_frame(&mut s, req).await.is_err() {
         bail!("Teammate write failed");
     }
-    read_frame(&mut r)
+    read_frame_with_header_timeout(&mut r, header_wait)
         .await
         .map_err(|_| anyhow!("Invalid team protocol response"))
+}
+
+async fn exchange_with_lease_timeout(
+    conn: &Connection,
+    req: &TeamRequest,
+    header_wait: Duration,
+    lease: &mut TeamDialLease,
+) -> Result<TeamResponse> {
+    tokio::select! {
+        biased;
+        () = lease.wait_shutdown() => bail!("Team Iroh endpoint shutting down"),
+        res = exchange_with_timeout(conn, req, header_wait) => res,
+    }
 }
 
 async fn exchange_with_lease(
@@ -179,11 +329,7 @@ async fn exchange_with_lease(
     req: &TeamRequest,
     lease: &mut TeamDialLease,
 ) -> Result<TeamResponse> {
-    tokio::select! {
-        biased;
-        () = lease.wait_shutdown() => bail!("Team Iroh endpoint shutting down"),
-        res = exchange(conn, req) => res,
-    }
+    exchange_with_lease_timeout(conn, req, STEP_DEADLINE, lease).await
 }
 
 fn default_auth_check(root: PathBuf, host_id: String) -> AuthHook {
@@ -504,6 +650,141 @@ impl IrohTeamTransport {
                 Err(e)
             }
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one outbound pairing dial request"
+    )]
+    pub async fn dial_pair(
+        &self,
+        ep: EndpointId,
+        relays: Vec<String>,
+        addrs: Vec<String>,
+        code: String,
+        my_name: String,
+        my_relays: Vec<String>,
+        my_addrs: Vec<String>,
+    ) -> Result<TeamPeerRecord> {
+        let ((relays, addrs), (my_relays, my_addrs)) = (
+            validate_hints(relays, addrs)?,
+            validate_hints(my_relays, my_addrs)?,
+        );
+        let mut lease = self.acquire_lease()?;
+        let conn = self
+            .dial(build_addr(ep, &relays, &addrs), &mut lease)
+            .await?;
+        let req = TeamRequest::Pair {
+            code,
+            name: my_name,
+            relays: my_relays,
+            addrs: my_addrs,
+        };
+        let resp = exchange_with_lease_timeout(&conn, &req, PAIR_OFFER_TTL, &mut lease).await?;
+        Close::new(CloseCode::CANCELLED, "Pairing complete").apply(&conn);
+        let TeamResponse::PairOk { name, .. } = resp else {
+            return Err(resp_err(resp, "Pair"));
+        };
+        let (root, host) = (self.root.clone(), self.host_id.clone());
+        tokio::task::spawn_blocking(move || {
+            let _g = super::rpcs::lock_share_mutations();
+            let mut cfg = TeamPeersConfig::load_for_host(&root, &host)?;
+            let rec = cfg.upsert(
+                ep,
+                &name,
+                relays,
+                addrs,
+                chrono::Utc::now().timestamp_millis(),
+            )?;
+            cfg.save(&root, &host)?;
+            Ok(rec)
+        })
+        .await
+        .context("joining peer save")?
+    }
+
+    async fn deliver_result_outcome(
+        &self,
+        c: &Core,
+        peer: &TeamPeerRecord,
+        ext_req_id: &str,
+        share_id: &str,
+        thread_id: &str,
+        payload: Value,
+    ) -> DeliverOutcome {
+        use DeliverOutcome::*;
+        let Ok(id) = peer.peer_id.parse::<EndpointId>() else {
+            return PermanentReject;
+        };
+        let req = TeamRequest::DeliverResult {
+            request_id: ext_req_id.into(),
+            share_id: share_id.into(),
+            thread_id: thread_id.into(),
+            payload,
+        };
+        let auth = || reply_still_authorized_async(c, &peer.peer_id, share_id, thread_id);
+        for attempt in 0..2 {
+            match auth().await {
+                Ok(true) => {}
+                Ok(false) => return PermanentReject,
+                Err(_) => return TransientError,
+            }
+            let Ok(mut lease) = self.acquire_lease() else {
+                return TransientError;
+            };
+            let Ok((conn, pooled, _)) = self.connect_peer(peer, &mut lease).await else {
+                return TransientError;
+            };
+            let retry = |p| {
+                let again = p && attempt == 0;
+                if again {
+                    self.evict_if_same(&id, &conn);
+                }
+                again
+            };
+            let step = tokio::select! {
+                biased;
+                () = lease.wait_shutdown() => return TransientError,
+                res = async {
+                    let (mut s, mut r) = timeout(STEP_DEADLINE, conn.open_bi()).await.ok()?.ok()?;
+                    #[cfg(test)]
+                    {
+                        let gate = BEFORE_DELIVER_SEND_GATE.lock().remove(&c.state.host);
+                        if let Some((hit, go)) = gate {
+                            hit.notify_one();
+                            go.notified().await;
+                        }
+                    }
+                    match auth().await {
+                        Ok(true) => {}
+                        Ok(false) => { let _ = s.reset(0u32.into()); return Some(Err(PermanentReject)); }
+                        Err(_) => { let _ = s.reset(0u32.into()); return Some(Err(TransientError)); }
+                    }
+                    write_frame(&mut s, &req).await.ok()?;
+                    Some(Ok(read_frame_with_header_timeout(&mut r, STEP_DEADLINE).await.ok()?))
+                } => res,
+            };
+            match step {
+                Some(Err(o)) => return o,
+                Some(Ok(TeamResponse::ResultDelivered)) => {
+                    if let Some(e) = self.pool.lock().conns.get_mut(&id) {
+                        e.last_used = Instant::now();
+                    }
+                    return Delivered;
+                }
+                Some(Ok(TeamResponse::Error { ref code, .. }))
+                    if matches!(
+                        code.as_str(),
+                        "not_found" | "revoked" | "bad_request" | "permission_denied"
+                    ) =>
+                {
+                    return PermanentReject;
+                }
+                _ if retry(pooled) => continue,
+                _ => return TransientError,
+            }
+        }
+        TransientError
     }
 
     async fn query_share_threads(
@@ -872,22 +1153,369 @@ pub fn shared_transport(c: &Core) -> Arc<IrohTeamTransport> {
         .clone()
 }
 
-pub(crate) fn evict_peer_in_all_transports(root: &Path, peer: &EndpointId) {
+fn for_root(root: &Path, f: impl Fn(&IrohTeamTransport)) {
     let list: Vec<_> = TRANSPORTS
         .lock()
         .iter()
         .filter(|((r, _), _)| r == root)
         .map(|(_, t)| t.clone())
         .collect();
-    list.iter().for_each(|t| t.evict(peer));
+    list.iter().for_each(|t| f(t));
+}
+
+pub(crate) fn evict_peer_in_all_transports(root: &Path, peer: &EndpointId) {
+    for_root(root, |t| t.evict(peer));
 }
 
 pub(crate) fn clear_outbound_pool(root: &Path) {
-    let list: Vec<_> = TRANSPORTS
+    for_root(root, |t| t.clear());
+    let stops: Vec<_> = {
+        let mut g = OUTBOX.lock();
+        let keys: Vec<_> = g
+            .workers
+            .keys()
+            .filter(|(r, _)| r == root)
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| g.workers.remove(&k))
+            .collect()
+    };
+    for tx in stops {
+        let _ = tx.send(true);
+    }
+}
+
+fn outbox_notify(root: &Path) -> Arc<Notify> {
+    OUTBOX
         .lock()
-        .iter()
-        .filter(|((r, _), _)| r == root)
-        .map(|(_, t)| t.clone())
-        .collect();
-    list.iter().for_each(|t| t.clear());
+        .notify
+        .entry(root.to_path_buf())
+        .or_insert_with(|| Arc::new(Notify::new()))
+        .clone()
+}
+
+fn build_outbox_entry(
+    reply: &crate::delegation::UndeliveredExternalReply,
+    now: i64,
+) -> TeamReplyOutboxEntry {
+    let make_payload = |text: &str, truncated: bool| {
+        json!({
+            "externalRequestId": reply.external_request_id,
+            "shareId": reply.share_id,
+            "threadId": reply.thread_id,
+            "failed": reply.failed,
+            "text": text,
+            "truncated": truncated,
+        })
+    };
+    let fits = |text: &str, truncated: bool| -> bool {
+        let raw = json!({"thread": reply.thread_id, "requestId": reply.external_request_id, "payload": make_payload(text, truncated)}).to_string();
+        super::frame_external_context(
+            ExternalContextKind::Reply,
+            &reply.peer_id,
+            &reply.share_id,
+            &raw,
+        )
+        .len()
+            <= MAX_REPLY_FRAMED_BYTES
+    };
+    let mut end = reply
+        .text
+        .char_indices()
+        .nth(MAX_REPLY_TEXT_CHARS)
+        .map_or(reply.text.len(), |(i, _)| i);
+    let mut truncated_flag = end < reply.text.len();
+    if !fits(&reply.text[..end], truncated_flag) {
+        truncated_flag = true;
+        let (mut lo, mut hi) = (0usize, end);
+        while lo < hi {
+            let mid = reply.text.floor_char_boundary(lo + (hi - lo).div_ceil(2));
+            if mid <= lo {
+                break;
+            }
+            if fits(&reply.text[..mid], true) {
+                lo = mid;
+            } else {
+                hi = reply.text.floor_char_boundary(mid - 1);
+            }
+        }
+        end = lo;
+    }
+    TeamReplyOutboxEntry {
+        request_id: reply.local_request_id.clone(),
+        peer_id: reply.peer_id.clone(),
+        payload_json: make_payload(&reply.text[..end], truncated_flag).to_string(),
+        attempts: 0,
+        next_retry_ms: now,
+        deadline_ms: now.saturating_add(REQUEST_ROUTE_TTL_MS),
+    }
+}
+
+pub(crate) fn enqueue_settled_external_replies(root: &Path, settled: &[SettledEntry]) {
+    let mut host = None;
+    let mut replies = Vec::new();
+    for e in settled.iter().filter(|e| e.expects_external_reply) {
+        if let Caller::ExternalTeam {
+            peer_id,
+            share_id,
+            request_id,
+            ..
+        } = &e.caller
+            && !request_id.is_empty()
+        {
+            host.get_or_insert(e.host.as_str());
+            replies.push(crate::delegation::UndeliveredExternalReply {
+                local_request_id: e.request_id.clone(),
+                external_request_id: request_id.clone(),
+                peer_id: peer_id.clone(),
+                share_id: share_id.clone(),
+                thread_id: e.thread_id.clone(),
+                failed: e.failed,
+                text: e.text.clone(),
+            });
+        }
+    }
+    let Some(host) = host else { return };
+    let now = chrono::Utc::now().timestamp_millis();
+    let Ok(mut db) = TeamSharingDb::open(root, host) else {
+        invalidate_reconcile(root);
+        outbox_notify(root).notify_one();
+        warn!("failed opening team-sharing.sqlite to enqueue external replies");
+        return;
+    };
+    for reply in &replies {
+        if let Err(err) = db.enqueue_reply(&build_outbox_entry(reply, now)) {
+            invalidate_reconcile(root);
+            warn!(error = %format!("{err:#}"), "failed enqueuing external reply");
+        }
+    }
+    outbox_notify(root).notify_one();
+}
+
+async fn reply_still_authorized_async(
+    c: &Core,
+    peer_id: &str,
+    share_id: &str,
+    thread_id: &str,
+) -> Result<bool> {
+    let (core, peer_id, share_id, thread_id) = (
+        c.clone(),
+        peer_id.to_owned(),
+        share_id.to_owned(),
+        thread_id.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let Ok(ep) = peer_id.parse::<EndpointId>() else {
+            return Ok(false);
+        };
+        if !sharing_enabled(&core)
+            || !is_known_peer_in_memory(&core.state.root, &core.state.host, &ep)
+        {
+            return Ok(false);
+        }
+        let Some(db) = TeamSharingDb::open_if_exists_read_only(&core.state.root)? else {
+            return Ok(false);
+        };
+        let (cfg, caller, st) = (
+            core.state.config.lock().team_sharing,
+            ExternalCallerIdentity::peer(peer_id),
+            core.state.reader.lock(),
+        );
+        let req = ShareAccessRequest {
+            caller: &caller,
+            share_id: &share_id,
+            target_thread_id: &thread_id,
+            mode: ExternalAccessMode::Read,
+            min_share_set_version: None,
+        };
+        Ok(evaluate_share_access(&st, &db, &cfg, req)?.is_ok())
+    })
+    .await
+    .context("joining reply authorization re-check")?
+}
+
+async fn finish_outbox_entry(
+    core: Core,
+    local_id: String,
+    attempts: i64,
+    done: bool,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        if done {
+            core.state
+                .store
+                .lock()
+                .mark_external_reply_delivered(&local_id)?;
+            if let Some(mut db) = TeamSharingDb::open_if_exists(&core.state.root)? {
+                db.ack_reply(&local_id)?;
+            }
+        } else if let Some(mut db) = TeamSharingDb::open_if_exists(&core.state.root)? {
+            let backoff = (5_000_i64 << attempts.min(4)).min(60_000);
+            let next = chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_add(backoff);
+            db.mark_reply_attempt(&local_id, next)?;
+        }
+        Ok(())
+    })
+    .await
+    .context("joining outbox entry update")?
+}
+
+pub async fn flush_reply_outbox_with(c: &Core, transport: &IrohTeamTransport) -> Result<usize> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let target_gen = {
+        let mut g = OUTBOX.lock();
+        let e = g
+            .reconcile_gen
+            .entry(c.state.root.clone())
+            .or_insert((1, 0));
+        (e.0 != e.1).then_some(e.0)
+    };
+    let core_rec = c.clone();
+    let (due, peers) = tokio::task::spawn_blocking(move || {
+        if let Some(want_gen) = target_gen {
+            let missing = core_rec.state.store.lock().undelivered_external_replies()?;
+            #[cfg(test)]
+            if let Some((hit, go)) = BEFORE_RECONCILE_FINISH_GATE
+                .lock()
+                .remove(&core_rec.state.root)
+            {
+                let _ = hit.send(());
+                let _ = go.recv();
+            }
+            if !missing.is_empty() {
+                let mut db = TeamSharingDb::open(&core_rec.state.root, &core_rec.state.host)?;
+                let have: HashSet<String> = db
+                    .due_replies(i64::MAX)?
+                    .into_iter()
+                    .map(|r| r.request_id)
+                    .collect();
+                for m in missing
+                    .into_iter()
+                    .filter(|m| !have.contains(&m.local_request_id))
+                {
+                    db.enqueue_reply(&build_outbox_entry(&m, now))?;
+                }
+            }
+            let mut g = OUTBOX.lock();
+            if let Some(e) = g.reconcile_gen.get_mut(&core_rec.state.root)
+                && e.0 == want_gen
+            {
+                e.1 = want_gen;
+            }
+        }
+        let due = match TeamSharingDb::open_if_exists(&core_rec.state.root)? {
+            Some(db) => db.due_replies(now)?,
+            None => Vec::new(),
+        };
+        let peers = TeamPeersConfig::load_for_host(&core_rec.state.root, &core_rec.state.host)?;
+        Ok::<_, anyhow::Error>((due, peers))
+    })
+    .await
+    .context("reading team_reply_outbox")??;
+
+    let (mut delivered, mut finish_err) = (0, None);
+    for entry in due {
+        let peer = peers.find(&entry.peer_id).cloned();
+        let parsed = serde_json::from_str::<Value>(&entry.payload_json)
+            .ok()
+            .and_then(|v| {
+                Some((
+                    v["externalRequestId"].as_str()?.to_owned(),
+                    v["shareId"].as_str()?.to_owned(),
+                    v["threadId"].as_str()?.to_owned(),
+                    v,
+                ))
+            });
+        let outcome = match (now <= entry.deadline_ms, peer, parsed) {
+            (true, Some(peer), Some((ext_id, sid, tid, payload))) => {
+                transport
+                    .deliver_result_outcome(c, &peer, &ext_id, &sid, &tid, payload)
+                    .await
+            }
+            _ => DeliverOutcome::PermanentReject,
+        };
+        let done = matches!(
+            outcome,
+            DeliverOutcome::Delivered | DeliverOutcome::PermanentReject
+        );
+        if let Err(err) =
+            finish_outbox_entry(c.clone(), entry.request_id, entry.attempts, done).await
+        {
+            if finish_err.is_none() {
+                finish_err = Some(err);
+            }
+            continue;
+        }
+        delivered += usize::from(matches!(outcome, DeliverOutcome::Delivered));
+    }
+    if let Some(err) = finish_err {
+        return Err(err);
+    }
+    Ok(delivered)
+}
+
+pub(crate) fn should_park_outbox_worker(flush_ok: bool, root: &Path) -> bool {
+    flush_ok
+        && OUTBOX
+            .lock()
+            .reconcile_gen
+            .get(root)
+            .is_some_and(|(w, d)| w == d)
+        && match TeamSharingDb::open_if_exists_read_only(root) {
+            Ok(None) => true,
+            Ok(Some(db)) => db.due_replies(i64::MAX).is_ok_and(|v| v.is_empty()),
+            Err(_) => false,
+        }
+}
+
+pub(crate) async fn run_reply_outbox_loop(
+    core: Core,
+    transport_fn: impl Fn(&Core) -> Arc<IrohTeamTransport>,
+    retry_interval: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
+    let notify = outbox_notify(&core.state.root);
+    while !*stop.borrow() {
+        let tr = transport_fn(&core);
+        let flush_ok = flush_reply_outbox_with(&core, &tr).await.is_ok();
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            () = notify.notified() => {}
+            () = tokio::time::sleep(retry_interval) => {
+                if should_park_outbox_worker(flush_ok, &core.state.root) {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        () = notify.notified() => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spawns one lightweight per-daemon worker draining `team_reply_outbox` whenever
+/// external turns settle (and recovering undelivered settled turns after restart).
+pub(crate) fn ensure_reply_outbox_worker(c: &Core) {
+    let key = (c.state.root.clone(), c.state.host.clone());
+    let rx = {
+        let mut g = OUTBOX.lock();
+        if g.workers.contains_key(&key) {
+            return;
+        }
+        let (tx, rx) = watch::channel(false);
+        g.workers.insert(key, tx);
+        rx
+    };
+    let core = c.clone();
+    tokio::spawn(run_reply_outbox_loop(
+        core,
+        shared_transport,
+        Duration::from_secs(10),
+        rx,
+    ));
 }

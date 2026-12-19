@@ -5,11 +5,14 @@ import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.HostedPR
+import ai.river.pilot.kit.MergeAttempt
+import ai.river.pilot.kit.MergeMethod
 import ai.river.pilot.kit.Need
 import ai.river.pilot.kit.NeedCard
 import ai.river.pilot.kit.PullRequestBadge
 import ai.river.pilot.kit.PullRequestCheck
 import ai.river.pilot.kit.PullRequestStage
+import ai.river.pilot.kit.PullRequestTarget
 import ai.river.pilot.kit.badges
 import ai.river.pilot.kit.githubPullRequest
 import ai.river.pilot.kit.mergeObstacle
@@ -29,7 +32,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import java.time.Instant
 import kotlinx.coroutines.delay
 
@@ -63,7 +68,9 @@ internal fun NeedCard.readyToMerge(row: HostedPR): Boolean {
         return false
     val pr = row.pr
     if (
-        pr.stage != PullRequestStage.Ready ||
+        pr.number == null ||
+            pr.title.isBlank() ||
+            pr.stage != PullRequestStage.Ready ||
             pr.mergeObstacle != null ||
             PullRequestBadge.Passing !in pr.badges
     )
@@ -79,10 +86,23 @@ internal fun NeedCard.readyToMerge(row: HostedPR): Boolean {
 }
 
 // The host expires an observation after ten minutes (needs_human::pr_kind).
-private fun DashboardPR.expiration(): Long? =
+internal fun DashboardPR.expiration(): Long? =
     lastCheckedAt?.let {
         runCatching { Instant.parse(it).plusSeconds(600).toEpochMilli() }.getOrNull()
     }
+
+@Composable
+internal fun freshChecks(expires: Long?): Boolean {
+    if (expires == null) return false
+    // A delay can pause in deep sleep. Recheck wall time when the screen resumes.
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    var expired by remember(expires) { mutableStateOf(false) }
+    LaunchedEffect(expires, lifecycle) {
+        delay(expires - System.currentTimeMillis())
+        expired = true
+    }
+    return !expired && expires > System.currentTimeMillis()
+}
 
 @Composable
 internal fun NeedPullRequest(model: AppModel, card: NeedCard, reachable: Boolean) {
@@ -107,16 +127,7 @@ internal fun NeedPullRequest(model: AppModel, card: NeedCard, reachable: Boolean
         effectiveHostConnection(id, connection, connections, pairings) == ConnectionState.Open
     val source = hosts.firstOrNull { it.id == row?.hostId }
     val expires = remember(row?.pr?.lastCheckedAt) { row?.pr?.expiration() }
-    var fresh by
-        remember(expires) {
-            mutableStateOf(expires != null && expires > System.currentTimeMillis())
-        }
-    LaunchedEffect(expires) {
-        if (expires != null) {
-            delay(expires - System.currentTimeMillis())
-            fresh = false
-        }
-    }
+    val fresh = freshChecks(expires)
     if (
         row == null ||
             !reachable ||
@@ -128,6 +139,39 @@ internal fun NeedPullRequest(model: AppModel, card: NeedCard, reachable: Boolean
         Caption(stringResource(R.string.pr_status_unavailable))
         return
     }
+    NeedPullRequestContent(
+        card,
+        row,
+        fresh,
+        attempt,
+        targetForRow = { board.target(row, store) },
+    ) { target, method ->
+        // Needs and dashboard refresh independently. Recheck both before dispatch, even if
+        // Compose has not yet removed a stale dialog. DashboardStore.merge rechecks target.
+        val current =
+            store.needs.value[card.hostId]?.needs?.singleOrNull {
+                it.threadId == card.need.threadId && it.id == card.need.id
+            }
+        if (
+            current == card.need &&
+                card.hostId in store.needsCurrent.value &&
+                expires != null &&
+                expires > System.currentTimeMillis()
+        ) {
+            model.mergePR(target, method)
+        }
+    }
+}
+
+@Composable
+internal fun NeedPullRequestContent(
+    card: NeedCard,
+    row: HostedPR,
+    fresh: Boolean,
+    attempt: MergeAttempt?,
+    targetForRow: () -> PullRequestTarget?,
+    confirm: (PullRequestTarget, MergeMethod) -> Unit,
+) {
     val pr = row.pr
     Caption(pr.url.removePrefix("https://github.com/").replace("/pull/", " #"))
     if (pr.title.isNotBlank() && pr.title != card.need.title)
@@ -143,7 +187,7 @@ internal fun NeedPullRequest(model: AppModel, card: NeedCard, reachable: Boolean
         for (badge in pr.badges) BadgePill(badge)
     }
     if (!card.readyToMerge(row)) return
-    val target = board.target(row, store) ?: return
+    val target = targetForRow() ?: return
     var choosing by remember(card, target, attempt) { mutableStateOf(false) }
     Button(
         onClick = { choosing = true },
@@ -159,20 +203,7 @@ internal fun NeedPullRequest(model: AppModel, card: NeedCard, reachable: Boolean
         MergeConfirmation(target, card.hostName, onDismiss = { choosing = false }) { method ->
             if (!choosing) return@MergeConfirmation
             choosing = false
-            // Needs and dashboard refresh independently. Recheck both before dispatch, even if
-            // Compose has not yet removed a stale dialog. DashboardStore.merge rechecks target.
-            val current =
-                store.needs.value[card.hostId]?.needs?.singleOrNull {
-                    it.threadId == card.need.threadId && it.id == card.need.id
-                }
-            if (
-                current == card.need &&
-                    card.hostId in store.needsCurrent.value &&
-                    expires != null &&
-                    expires > System.currentTimeMillis()
-            ) {
-                model.mergePR(target, method)
-            }
+            confirm(target, method)
         }
     }
 }

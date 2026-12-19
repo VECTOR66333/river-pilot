@@ -54,6 +54,7 @@
     <string name="conversation_send_after_turn">Send after current turn</string>
     <string name="conversation_steer_now">Steer now</string>
     <string name="conversation_hold_to_queue">Steer or hold Send to queue…</string>
+    <string name="conversation_steer_hint">Steer…</string>
     <string name="conversation_queueing_after_turn">Queuing after this turn…</string>
     <string name="conversation_restore">Restore</string>
     <string name="conversation_title">Thread</string>

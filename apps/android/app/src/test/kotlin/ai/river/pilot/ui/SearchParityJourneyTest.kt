@@ -7,6 +7,7 @@ import ai.river.pilot.kit.BriefSummary
 import ai.river.pilot.kit.Capabilities
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.DirectPairing
+import ai.river.pilot.kit.HistoryEntry
 import ai.river.pilot.kit.MobileDashboard
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlanSummary
@@ -18,6 +19,9 @@ import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.toJson
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
@@ -38,12 +42,14 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
@@ -56,6 +62,8 @@ class SearchParityJourneyTest {
     private lateinit var model: AppModel
     private lateinit var relay: RelayClient
     private val updated = Instant.now().toString()
+    private val historyText =
+        "A longer explanation of the reviewed changes and the remaining work. ".repeat(3).trim()
     @Volatile private var holdMac = false
     @Volatile private var failMac = false
     @Volatile private var delayed: JsonObject? = null
@@ -122,7 +130,18 @@ class SearchParityJourneyTest {
                     "dashboard" ->
                         MobileDashboard(
                                 if (host == vm) listOf(pr) else emptyList(),
-                                emptyList(),
+                                if (host == vm)
+                                    listOf(
+                                        HistoryEntry(
+                                            "h",
+                                            "t",
+                                            threadTitle = "Review",
+                                            at = updated,
+                                            kind = "result",
+                                            text = historyText,
+                                        )
+                                    )
+                                else emptyList(),
                                 totalPRs = if (host == vm) 1 else 0,
                                 moreHistory = false,
                                 truncated = false,
@@ -217,6 +236,34 @@ class SearchParityJourneyTest {
 
     private fun query(text: String) =
         compose.onNodeWithTag("search-field").performTextReplacement(text)
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun searchShowsScopeInTheFieldAndHistoryUsesTheWidthBelowTheTimestamp() {
+        connect()
+        compose.onNodeWithTag("tab-Search").performClick()
+        settled { compose.onAllNodes(hasText(historyText)).fetchSemanticsNodes().isNotEmpty() }
+        compose
+            .onNode(
+                hasText("Search") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+            )
+            .assertIsDisplayed()
+        compose.onNodeWithText("SEARCH").assertDoesNotExist()
+        compose
+            .onNodeWithTag("search-field")
+            .assertContentDescriptionContains("briefs, plans", substring = true)
+        fun bounds(text: String) =
+            compose.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val stamp = bounds("now")
+        val preview = bounds(historyText)
+        assertTrue(preview.top >= stamp.bottom)
+        assertTrue(
+            "Preview $preview should use the space below $stamp",
+            preview.right >= stamp.right,
+        )
+        compose.onNodeWithText(historyText).performClick()
+        assertEquals(vm, model.route?.host)
+    }
 
     @Test
     fun coldSearchShowsTheFastHostsSnippetAndOpensTheChosenBrief() {

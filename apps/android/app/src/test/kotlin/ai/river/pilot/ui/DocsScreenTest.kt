@@ -30,6 +30,9 @@ import ai.river.pilot.kit.Snapshot
 import ai.river.pilot.kit.ThreadStatus
 import ai.river.pilot.kit.WebSocketConnection
 import android.app.Application
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertContentDescriptionContains
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
@@ -39,6 +42,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.sp
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,6 +65,7 @@ import kotlinx.serialization.json.putJsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -656,7 +663,26 @@ class DocsScreenTest {
         }
         compose.waitForIdle()
 
-        compose.onNodeWithTag("plan-plan-steps").assertIsDisplayed()
+        assertTrue(
+            compose
+                .onNodeWithText("Docs")
+                .fetchSemanticsNode()
+                .config
+                .contains(SemanticsProperties.Heading)
+        )
+        compose
+            .onNodeWithTag("plan-plan-steps")
+            .assertIsDisplayed()
+            .assertContentDescriptionContains("1 of 3", substring = true)
+        val first = compose.onNodeWithText("Reproduce from the checkpoint", useUnmergedTree = true)
+        val second = compose.onNodeWithText("Lower the warmup", useUnmergedTree = true)
+        val layouts = mutableListOf<TextLayoutResult>()
+        first.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertTrue(layouts.single().layoutInput.style.fontSize >= 12.sp)
+        val firstBounds = first.fetchSemanticsNode().boundsInRoot
+        val secondBounds = second.fetchSemanticsNode().boundsInRoot
+        assertEquals(firstBounds.left, secondBounds.left)
+        assertTrue(firstBounds.bottom <= secondBounds.top)
         compose.onNodeWithTag("plan-plan-trashed").assertDoesNotExist()
         assertEquals(1, planReadCalls.get())
         assertEquals(0, briefReadCalls.get())
@@ -673,6 +699,8 @@ class DocsScreenTest {
         }
         compose.onNodeWithText("Locate the repeating shard.").assertIsDisplayed()
         compose.onNodeWithText("Reproduce from the checkpoint").assertIsDisplayed()
+        compose.onNodeWithText("Lower the warmup").assertIsDisplayed()
+        compose.onNodeWithText("Dropped step").assertIsDisplayed()
         compose.onNodeWithText("Find the step, then the shard.").assertIsDisplayed()
 
         compose.onNodeWithTag("doc-back").performClick()

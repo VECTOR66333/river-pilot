@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,6 +47,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal enum class HostActionStyle {
+    Text,
+    Outlined,
+    Filled,
+}
+
 /**
  * A button for one call to the host. It reads `pending` while the call is on its way, and
  * "Retry …" after a call the host refused or that did not reach it; the reason is in
@@ -55,33 +63,37 @@ internal fun HostActionButton(
     label: String,
     pending: String,
     tag: String,
-    enabled: Boolean = true,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    style: HostActionStyle = HostActionStyle.Text,
     action: suspend () -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
     var running by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
-    TextButton(
-        enabled = enabled && !running,
-        modifier = Modifier.testTag(tag),
-        onClick = {
-            running = true
-            scope.launch {
-                try {
-                    failed = !action()
-                } finally {
-                    running = false
-                }
+    fun submit() {
+        if (running) return
+        running = true
+        scope.launch {
+            try {
+                failed = !action()
+            } finally {
+                running = false
             }
-        },
-    ) {
-        Text(
-            when {
-                running -> pending
-                failed -> "Retry ${label.lowercase()}"
-                else -> label
-            },
-        )
+        }
+    }
+    val title =
+        when {
+            running -> pending
+            failed -> "Retry ${label.lowercase()}"
+            else -> label
+        }
+    val tagged = modifier.testTag(tag)
+    val available = enabled && !running
+    when (style) {
+        HostActionStyle.Text -> TextButton(::submit, tagged, available) { Text(title) }
+        HostActionStyle.Outlined -> OutlinedButton(::submit, tagged, available) { Text(title) }
+        HostActionStyle.Filled -> Button(::submit, tagged, available) { Text(title) }
     }
 }
 
@@ -103,7 +115,13 @@ internal fun AlertCard(
                 Text("Alert", style = MaterialTheme.typography.labelMedium)
                 SelectionContainer { MarkdownView(alert.shownText) }
             }
-            HostActionButton("Dismiss", "Dismissing…", "dismiss-alert-${alert.id}", enabled, dismiss)
+            HostActionButton(
+                "Dismiss",
+                "Dismissing…",
+                "dismiss-alert-${alert.id}",
+                enabled,
+                action = dismiss,
+            )
         }
     }
 }
@@ -187,6 +205,22 @@ internal fun readPastedImage(resolver: ContentResolver, uri: Uri): PickedFile? {
     return file.takeIf { it.mediaType.startsWith("image/") && bounds.outWidth > 0 && bounds.outHeight > 0 }
 }
 
+@Composable
+internal fun AttachmentDialog(onDismiss: () -> Unit, chooseFiles: () -> Unit, paste: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.conversation_attach_files)) },
+        confirmButton = {
+            TextButton(onClick = paste, modifier = Modifier.testTag("paste-image")) {
+                Text(stringResource(R.string.attach_paste_image))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = chooseFiles) { Text(stringResource(R.string.conversation_attach_files)) }
+        },
+    )
+}
+
 /** The attach button's state: `attach` offers available sources. */
 internal class Attacher(
     val busy: Boolean,
@@ -261,24 +295,15 @@ internal fun rememberAttacher(
         picker.launch("*/*")
     }
     if (choosing) {
-        AlertDialog(
-            onDismissRequest = { choosing = false },
-            title = { Text(stringResource(R.string.conversation_attach_files)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    choosing = false
-                    // The clipboard may have changed while the chooser was open. Never coerce text to a URI.
-                    val uri = runCatching {
-                        clipboard.primaryClip?.takeIf { it.itemCount == 1 && it.description.hasMimeType("image/*") }
-                            ?.getItemAt(0)?.uri
-                    }.getOrNull()
-                    if (uri == null) error = unavailable else upload(listOf(uri), paste = true)
-                }, modifier = Modifier.testTag("paste-image")) { Text(stringResource(R.string.attach_paste_image)) }
-            },
-            dismissButton = {
-                TextButton(onClick = ::chooseFiles) { Text(stringResource(R.string.conversation_attach_files)) }
-            },
-        )
+        AttachmentDialog(onDismiss = { choosing = false }, chooseFiles = ::chooseFiles) {
+            choosing = false
+            // The clipboard may have changed while the chooser was open. Never coerce text to a URI.
+            val uri = runCatching {
+                clipboard.primaryClip?.takeIf { it.itemCount == 1 && it.description.hasMimeType("image/*") }
+                    ?.getItemAt(0)?.uri
+            }.getOrNull()
+            if (uri == null) error = unavailable else upload(listOf(uri), paste = true)
+        }
     }
     return Attacher(uploading > 0, error) {
         // Only inspect metadata on Attach. Reading the clip itself requires a separate Paste tap.

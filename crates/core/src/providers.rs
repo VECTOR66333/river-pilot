@@ -71,6 +71,11 @@ pub trait Account: SessionAuth {
     }
     /// What the account is called where the user signs in.
     fn label(&self) -> String;
+    /// Models known not to work on this sign-in's fixed catalog. A provider
+    /// that lists its own models remains authoritative for its account.
+    fn excludes_fixed_model(&self, _: &str) -> bool {
+        false
+    }
     /// Whether `pinned` can pin this account: whether Tab suggestions
     /// (`crate::next_message`) may use it. An account that cannot is never
     /// offered for them.
@@ -850,7 +855,21 @@ impl Catalog {
         } else {
             Vec::new()
         };
-        Ok(offered(provider, listing))
+        Ok(self.offered(provider, listing))
+    }
+
+    fn excludes_fixed(&self, provider: &Provider, id: &str) -> bool {
+        !provider.models.listed()
+            && provider
+                .account()
+                .and_then(|name| self.accounts.get(name))
+                .is_some_and(|account| account.excludes_fixed_model(id))
+    }
+
+    fn offered(&self, provider: &Provider, listing: Vec<ModelEntry>) -> Vec<ModelEntry> {
+        let mut entries = offered(provider, listing);
+        entries.retain(|entry| !self.excludes_fixed(provider, &entry.id));
+        entries
     }
 
     /// `models` as far as it is known without asking anyone: the last
@@ -859,7 +878,7 @@ impl Catalog {
     fn known_models(&self, provider: &Provider) -> Option<Vec<ModelEntry>> {
         self.accounts.require_ready(provider).ok()?;
         if !provider.models.listed() {
-            return Some(offered(provider, Vec::new()));
+            return Some(self.offered(provider, Vec::new()));
         }
         let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
         let models = slot.cached.read().as_ref()?.models.clone();
@@ -1080,14 +1099,25 @@ impl Catalog {
             return Ok(Some(name.to_owned()));
         }
         let ids = self.listed(config).await?;
+        // Exact references take precedence over nicknames even when the
+        // provider has stopped offering them. Never turn one into a sibling
+        // model or the same ID on a different billing account.
+        if let Some((provider, id)) = self
+            .excluded_route(config, name, Asking::Listed, tokio::time::Instant::now())
+            .await
+        {
+            return Ok(Some(format!("{}/{id}", provider.id)));
+        }
         if ids.is_empty() {
             warn!(%name, "no provider listed models; using the name as given");
             return Ok(Some(name.to_owned()));
         }
         let order = order(config);
-        let reviewer = prefer_reviewer
-            .then(|| reviewer_in(&config.review.model, &ids, &order).ok())
-            .flatten();
+        let reviewer = if prefer_reviewer {
+            self.listed_reviewer(config, &ids, &order).await.ok()
+        } else {
+            None
+        };
         resolve_in(name, &ids, &order, reviewer.as_deref())
     }
 
@@ -1205,20 +1235,60 @@ impl Catalog {
         .await
     }
 
-    /// Qualify a saved bare id only on an exact match. Unlike a typed
-    /// nickname, it must not resolve to a similar model when absent.
-    pub(crate) async fn qualify_default(&self, config: &Config) -> Result<String> {
+    /// Resolve a cold default after the first listing, not as a nickname.
+    /// Before that listing the host may know only the installer seed.
+    pub(crate) async fn default_for_create(&self, config: &Config) -> Result<String> {
         let model = &config.default_model;
-        if crate::provider::split(&config.providers, model).is_some() {
+        let qualified = crate::provider::split(&config.providers, model).is_some();
+        if config.default_model_explicit && qualified && !handle_reference(config, model) {
             return Ok(model.clone());
         }
         let ids = self.listed(config).await?;
+        if config.default_model_explicit
+            && let Some((provider, id)) = self
+                .excluded_route(config, model, Asking::Listed, tokio::time::Instant::now())
+                .await
+        {
+            return Ok(format!("{}/{id}", provider.id));
+        }
+        let selected = self.served_default(config, Asking::Listed).await;
+        if selected != *model || qualified {
+            return Ok(selected);
+        }
         Ok(config
             .providers
             .iter()
             .map(|provider| format!("{}/{model}", provider.id))
             .find(|reference| ids.contains(reference))
             .unwrap_or_else(|| model.clone()))
+    }
+
+    /// A bare ID routes in provider order. Removing a model from one
+    /// subscription must not redirect its threads to a later API key.
+    async fn excluded_route<'a>(
+        &self,
+        config: &'a Config,
+        model: &'a str,
+        asking: Asking,
+        deadline: tokio::time::Instant,
+    ) -> Option<(&'a Provider, &'a str)> {
+        if let Some((provider, id)) = crate::provider::split(&config.providers, model) {
+            return self.excludes_fixed(provider, id).then_some((provider, id));
+        }
+        let index = config
+            .providers
+            .iter()
+            .position(|p| self.excludes_fixed(p, model))?;
+        for earlier in self.usable(&config.providers[..index]) {
+            if self
+                .offers_before(earlier, asking, deadline)
+                .await
+                .is_ok_and(|entries| entries.iter().any(|entry| entry.id == model))
+            {
+                return None;
+            }
+        }
+        Some((&config.providers[index], model))
     }
 
     /// A served alternative for automatic selection or for the composer
@@ -1230,6 +1300,45 @@ impl Catalog {
         deadline: tokio::time::Instant,
     ) -> String {
         let default = &config.default_model;
+        if let Some((provider, id)) = self.excluded_route(config, default, asking, deadline).await {
+            // A provider earlier in the routing order might serve this ID.
+            // Defer automatic selection until the first listing has finished.
+            if asking == Asking::Known
+                && crate::provider::split(&config.providers, default).is_none()
+                && self
+                    .usable(&config.providers)
+                    .into_iter()
+                    .take_while(|p| p.id != provider.id)
+                    .any(|p| self.known_models(p).is_none())
+            {
+                return default.clone();
+            }
+            if let Some(pick) = self
+                .recommended_before(std::slice::from_ref(provider), asking, deadline)
+                .await
+            {
+                return pick;
+            }
+            // A disconnected subscription must not suppress a configured
+            // local runtime, or silently switch a saved choice to an API key.
+            if !config.default_model_explicit && default == id {
+                for local in config.providers.iter().filter(|p| {
+                    matches!(p.credential, river_pilot_harness::Credential::None)
+                        && crate::provider::is_loopback_url(&p.base_url)
+                }) {
+                    if asking == Asking::Known && self.known_models(local).is_none() {
+                        return default.clone();
+                    }
+                    if let Some(pick) = self
+                        .recommended_before(std::slice::from_ref(local), asking, deadline)
+                        .await
+                    {
+                        return pick;
+                    }
+                }
+            }
+            return format!("{}/{id}", provider.id);
+        }
         // A deployment handle is never the default to keep, however it
         // came to be saved (`crate::app::is_deployment_handle`).
         let served = if handle_reference(config, default) {
@@ -1237,8 +1346,14 @@ impl Catalog {
         } else {
             self.serves_before(config, default, asking, deadline).await
         };
-        if served == Some(false)
-            && let Some(recommended) = self.recommended_before(config, asking, deadline).await
+        if (served == Some(false)
+            || (served.is_none()
+                && asking == Asking::Listed
+                && !config.default_model_explicit
+                && crate::provider::split(&config.providers, default).is_none()))
+            && let Some(recommended) = self
+                .recommended_before(&config.providers, asking, deadline)
+                .await
         {
             return recommended;
         }
@@ -1255,7 +1370,7 @@ impl Catalog {
     ) -> Result<Vec<ModelEntry>> {
         match asking {
             Asking::List => self.models_before(provider, false, deadline).await,
-            Asking::Known => self.known_models(provider).context("not listed yet"),
+            Asking::Known | Asking::Listed => self.known_models(provider).context("not listed yet"),
         }
     }
 
@@ -1332,7 +1447,7 @@ impl Catalog {
     /// listed.
     pub async fn recommended(&self, config: &Config, asking: Asking) -> Option<String> {
         self.recommended_before(
-            config,
+            &config.providers,
             asking,
             tokio::time::Instant::now() + LISTING_TIMEOUT,
         )
@@ -1341,11 +1456,11 @@ impl Catalog {
 
     async fn recommended_before(
         &self,
-        config: &Config,
+        providers: &[Provider],
         asking: Asking,
         deadline: tokio::time::Instant,
     ) -> Option<String> {
-        let usable = self.usable(&config.providers);
+        let usable = self.usable(providers);
         let first_run: Vec<&Provider> = usable
             .iter()
             .copied()
@@ -1368,6 +1483,7 @@ impl Catalog {
                     .map(|models| {
                         models
                             .into_iter()
+                            .filter(|entry| entry.chat.tools != Some(false))
                             .map(|entry| entry.id)
                             .filter(|id| crate::app::is_chat_model(id))
                             .collect::<Vec<_>>()
@@ -1391,10 +1507,22 @@ impl Catalog {
         }
         let all = || listings.iter().flatten();
         let recommended = all().find_map(|(provider, models)| {
-            let preset = crate::provider::preset(&provider.preset)?;
-            models
-                .contains(&preset.recommended_model)
-                .then(|| format!("{}/{}", provider.id, preset.recommended_model))
+            // The migration bridge writes the session but not a preset ID.
+            let chatgpt =
+                provider.account() == Some(crate::oauth::CHATGPT) && !provider.models.listed();
+            let preset = crate::provider::preset(if chatgpt {
+                crate::oauth::CHATGPT
+            } else {
+                &provider.preset
+            })?;
+            let pick = &preset.recommended_model;
+            if models.contains(pick) {
+                Some(format!("{}/{}", provider.id, pick))
+            } else if chatgpt && self.excludes_fixed(provider, pick) {
+                models.first().map(|id| format!("{}/{id}", provider.id))
+            } else {
+                None
+            }
         });
         // Only a provider whose preset names a pick of its own looks to the
         // others': a gateway of one's own keeps the model its check
@@ -1444,11 +1572,27 @@ impl Catalog {
 
     /// The model a `role: "reviewer"` spawn with no `model` gets: `[review] model`.
     pub async fn reviewer(&self, config: &Config) -> Result<String> {
-        reviewer_in(
-            &config.review.model,
-            &self.listed(config).await?,
-            &order(config),
-        )
+        self.listed_reviewer(config, &self.listed(config).await?, &order(config))
+            .await
+    }
+
+    async fn listed_reviewer(
+        &self,
+        config: &Config,
+        ids: &[String],
+        order: &[&str],
+    ) -> Result<String> {
+        let name = config.review.model.trim();
+        if let Some((provider, id)) = self
+            .excluded_route(config, name, Asking::Listed, tokio::time::Instant::now())
+            .await
+        {
+            bail!(
+                "[review] model: {}/{id} is unavailable. Choose a listed reviewer model with its provider.",
+                provider.id
+            );
+        }
+        reviewer_in(name, ids, order)
     }
 
     /// A reviewer's effort, configured or inherited from the thread that
@@ -1498,6 +1642,12 @@ impl Catalog {
             Some(found) => found,
             None => self.provider_for(config, reference).await?,
         };
+        if self.excludes_fixed(provider, model) {
+            bail!(
+                "{} does not offer {model}. Choose another model.",
+                provider.display_name()
+            );
+        }
         let owned_by = if !provider.owner_dialects.is_empty() {
             self.models(provider, false)
                 .await
@@ -1544,6 +1694,9 @@ impl Catalog {
         }
         let mut errors = Vec::new();
         for provider in &config.providers {
+            if self.excludes_fixed(provider, model) {
+                return Ok((provider, model));
+            }
             match self.models(provider, false).await {
                 Ok(models) if models.iter().any(|entry| entry.id == model) => {
                     return Ok((provider, model));
@@ -1593,6 +1746,9 @@ pub enum Asking {
     List,
     /// Only what is known already: never waits on a provider.
     Known,
+    /// The first listing finished. Use the providers that answered even
+    /// when another failed, without issuing a second round of requests.
+    Listed,
 }
 
 /// The provider `reference`'s first segment names, when it reads as
@@ -1646,7 +1802,19 @@ fn offered(provider: &Provider, listing: Vec<ModelEntry>) -> Vec<ModelEntry> {
         .filter(|entry| !open_router || entry.chat.supported != Some(false))
         .filter(|entry| provider.models.keeps(&entry.id, entry.owned_by.as_deref()))
         .collect();
-    for id in &provider.models.fixed {
+    // Old presets and the migration bridge copied this exact catalog into
+    // config. Refresh it in memory only; leave custom lists and URLs alone.
+    let fixed = if provider.account() == Some(crate::oauth::CHATGPT)
+        && provider.api == Api::Responses
+        && !provider.models.listed()
+        && provider.models.fixed == ["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5", "gpt-5.5-mini"]
+        && let Some(preset) = crate::provider::preset(crate::oauth::CHATGPT)
+    {
+        &preset.providers[0].models.fixed
+    } else {
+        &provider.models.fixed
+    };
+    for id in fixed {
         if !models.iter().any(|entry| entry.id == *id) {
             models.push(ModelEntry {
                 id: id.clone(),
@@ -2085,22 +2253,32 @@ pub(crate) async fn availability_within(
     // there is, without asking its listing (`Catalog::route`): that
     // provider may serve a model it does not list, and only it can say,
     // once it is signed in.
-    let routed = crate::provider::split(&config.providers, model)
-        .map(|(provider, _)| provider)
+    let routed = catalog
+        .excluded_route(config, model, Asking::List, deadline)
+        .await
+        .or_else(|| crate::provider::split(&config.providers, model))
         .or(match config.providers.as_slice() {
-            [only] => Some(only),
+            [only] => Some((only, model)),
             _ => None,
         });
-    let refused = if let Some(provider) = routed {
+    let refused = if let Some((provider, id)) = routed {
         // Attempt one-shot automatic recovery for a persisted `requires_reauth`
         // session within the shared availability deadline before checking readiness.
         let _ =
             tokio::time::timeout_at(deadline, catalog.accounts.try_recover(provider, false)).await;
         let refused = catalog.accounts.require_ready(provider).err();
-        if refused.is_none() {
-            let served = catalog
-                .serves_before(config, model, Asking::List, deadline)
-                .await;
+        if refused.is_none()
+            && !catalog.usable(std::slice::from_ref(provider)).is_empty()
+            && !catalog.excludes_fixed(provider, id)
+        {
+            // An exact reference kept across starts can be tried without
+            // blocking the send behind a background catalog refresh.
+            let asking = if catalog.listed_before(config, model) {
+                Asking::Known
+            } else {
+                Asking::List
+            };
+            let served = catalog.serves_before(config, model, asking, deadline).await;
             return json!({"available": served.filter(|served| *served)});
         }
         refused

@@ -18,6 +18,7 @@
     <string name="review_peek_thread">Peek at %1$s on %2$s</string>
     <string name="review_jump">Open %1$s on %2$s</string>
     <string name="review_close_peek">Close preview</string>
+    <string name="review_pending_question">Waiting on your answer</string>
     <string name="review_earlier">Open the thread to read earlier messages.</string>
     <string name="review_empty_peek">No messages yet.</string>
     <string name="review_failed_peek">Couldn’t load this thread.</string>

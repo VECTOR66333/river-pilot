@@ -255,7 +255,14 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
                             ),
                     ),
                 need("action", "decision", "Rotate the staging key")
-                    .copy(declaredKind = "action", body = "1. Open the vault\n2. Rotate"),
+                    .copy(
+                        declaredKind = "action",
+                        priority = "p3",
+                        action = "Update credentials",
+                        context = "The current key expires soon.",
+                        url = "https://example.com/instructions",
+                        body = "1. Open the vault\n2. Rotate",
+                    ),
             )
         )
         settled { model.store.needs.value[host.id]?.needs?.size == 3 }
@@ -264,7 +271,8 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
 
         // The decision is its question's row, with what the thread said about it.
         compose.onNodeWithTag("inbox-q1").assertIsDisplayed().performClick()
-        compose.onNodeWithText("P1 · Choose a pin").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Priority P1").assertIsDisplayed()
+        compose.onNodeWithText("Choose a pin").assertIsDisplayed()
         compose.onNodeWithText("Both chains verify today.").assertIsDisplayed()
         compose.onNodeWithText("Recommended: Roots").assertIsDisplayed()
         compose.onNodeWithTag("needs-all").performClick()
@@ -286,7 +294,20 @@ class RiverPilotInboxAndApprovalJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("needs-all").performClick()
         reveal("need-action")
         compose.onNodeWithTag("need-action").performClick()
-        compose.onNodeWithTag("complete-need-action").performClick()
+        compose.onNodeWithContentDescription("Priority P3").assertIsDisplayed()
+        compose.onNodeWithText("P3").assertDoesNotExist()
+        compose.onNodeWithText("Action", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Update credentials").assertIsDisplayed()
+        compose.onNodeWithText("The current key expires soon.").assertIsDisplayed()
+        compose.onNodeWithText("Open the vault").assertIsDisplayed()
+        compose.onNodeWithTag("open-need-action").assertIsEnabled()
+        val done = compose.onNodeWithTag("complete-need-action")
+        val dismiss = compose.onNodeWithTag("dismiss-need-action")
+        accessibleTarget(done)
+        accessibleTarget(dismiss)
+        assertTrue(dismiss.getBoundsInRoot().right < done.getBoundsInRoot().left)
+        done.performClick()
+        assertNull(host.acted("dismiss_need"))
         assertEquals(
             listOf(host.waitingThread, "action", "v1"),
             listOf("id", "need", "version").map { text(acted("complete_need"), it) },

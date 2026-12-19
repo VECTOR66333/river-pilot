@@ -191,8 +191,16 @@ impl TeamPeersConfig {
             *g = next;
             dropped
         };
-        for id in removed {
-            super::iroh_transport::evict_peer_in_all_transports(root, &id);
+        if !removed.is_empty() {
+            for id in &removed {
+                super::iroh_transport::evict_peer_in_all_transports(root, id);
+            }
+            if let Ok(Some(mut db)) = super::TeamSharingDb::open_if_exists(root) {
+                for id in &removed {
+                    let s = id.to_string();
+                    let _ = db.delete_remote_routes_for_owner(&super::oss_namespace(&s), &s);
+                }
+            }
         }
         Ok(())
     }
@@ -247,6 +255,9 @@ pub fn remove_peers_file(root: &Path) -> Result<()> {
         set.write().clear();
     }
     super::iroh_transport::clear_outbound_pool(root);
+    if let Ok(Some(mut db)) = super::TeamSharingDb::open_if_exists(root) {
+        let _ = db.delete_all_oss_remote_routes();
+    }
     Ok(())
 }
 

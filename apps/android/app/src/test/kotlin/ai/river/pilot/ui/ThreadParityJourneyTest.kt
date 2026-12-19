@@ -1,14 +1,21 @@
 package ai.river.pilot.ui
 
+import ai.river.pilot.ThreadAlertChoice
 import ai.river.pilot.kit.HostedPR
 import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.cleanHostDisplayName
 import android.app.Application
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -22,6 +29,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -55,6 +63,78 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         }
         compose.runOnIdle { model.store.resync(host.id) }
         settled { model.store.host(host.id)?.snapshot?.capabilities?.titleEdits == enabled }
+    }
+
+    @Test
+    fun appearanceAndSidebarControlTheSameRequestCount() {
+        connect()
+        waitFor("needs-inbox-open")
+        compose.runOnIdle { model.showSettings = true }
+        val setting = compose.onNodeWithTag("settings-show-request-pill")
+        setting.performScrollTo().assertIsOn().performClick()
+        setting.assertIsOff()
+        compose.runOnIdle { model.showSettings = false }
+        compose.onNodeWithTag("needs-inbox-open").assertDoesNotExist()
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithTag("show-request-pill").performScrollTo().assertIsOff().performClick()
+        waitFor("needs-inbox-open")
+        compose.runOnIdle { model.showSettings = true }
+        setting.performScrollTo().assertIsOn()
+    }
+
+    @Test
+    fun notificationsFromTheRowAndChatShareThePairedOwnersChoices() {
+        connect()
+        val key = ThreadKey(host.id, host.runningThread)
+        menu(key.thread)
+        compose.onNodeWithTag("row-thread-alerts").performClick()
+        compose.onNodeWithTag("thread-alert-Default").assertIsSelected()
+        compose.onNodeWithTag("thread-alert-Mute").performClick()
+        assertNull(model.route)
+        assertEquals(ThreadAlertChoice.Mute, model.alerts.choice(key))
+        assertEquals(
+            ThreadAlertChoice.Default,
+            model.alerts.choice(ThreadKey(host.id, host.waitingThread)),
+        )
+        assertNull(model.alerts.choice(ThreadKey(host.secondHost, key.thread)))
+        open(key.thread)
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("menu-thread-alerts").performScrollTo().performClick()
+        compose.onNodeWithTag("thread-alert-Mute").assertIsSelected()
+        compose.onNodeWithTag("thread-alert-Always").performClick()
+        assertEquals(ThreadAlertChoice.Always, model.alerts.choice(key))
+        assertFalse(model.alerts.enabled)
+    }
+
+    @Test
+    fun warpMenuFocusesItsNameAndSavesToThatWarp() {
+        connect()
+        val warp = requireNotNull(model.store.host(host.id)?.thread(host.runningThread)?.warp)
+        compose.onNodeWithTag("new-in-$warp").assertIsDisplayed()
+        compose.onNodeWithTag("arrange-$warp").performClick()
+        compose.onNodeWithText("Arrange warps…").assertIsDisplayed()
+        compose.onNodeWithText("Rename warp…").performClick()
+        val field = compose.onNodeWithTag("warp-name-$warp")
+        field.assertIsFocused().performTextReplacement("  Shortlist  ")
+        compose.onNodeWithText("Done").performClick()
+        val action = acted("update_warp")
+        assertEquals(warp, text(action, "warp"))
+        assertEquals("Shortlist", text(action, "name"))
+        assertEquals(host.id, host.actionCalls.single { it.second == action }.first)
+        waitFor("warp-name-$warp", present = false)
+    }
+
+    @Test
+    fun emptyBacklogExplainsTheActiveRowAction() {
+        connect()
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithText("Backlog").performScrollTo().performClick()
+        compose.onNodeWithTag("threads-empty").assertIsDisplayed()
+        val action = placementLabel(Placement.Backlog)
+        compose.onNodeWithText(action, substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("show-active").performClick()
+        menu(host.waitingThread)
+        compose.onNodeWithText(action).performScrollTo().assertIsEnabled()
     }
 
     @Test
@@ -135,6 +215,12 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         assertTrue(model.store.host(host.id)?.thread(key.thread)?.unread == true)
         host.publishOffline()
         settled { model.store.host(host.id)?.online == false }
+        val cached = compose.onNodeWithTag("thread-${key.thread}")
+        cached.assertTextContains("Offline")
+        assertEquals(
+            "Offline, Unread",
+            cached.fetchSemanticsNode().config[SemanticsProperties.StateDescription],
+        )
         menu(key.thread)
         compose.onNodeWithText("Mark as read").assertDoesNotExist()
         compose.onNodeWithText("Stop").assertDoesNotExist()
@@ -174,6 +260,44 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun archiveKeepsOwnerAndDateButOnlyPairedRowsOfferNotifications() {
+        connect()
+        val previous =
+            requireNotNull(model.store.host(host.id)?.snapshot).threads.first {
+                it.placement == Placement.Retired
+            }
+        val remote =
+            previous.copy(id = "remote", title = "Peer work", lastUsedAt = "2023-03-10T12:00:00Z")
+        host.snapshotOverride = { target, base ->
+            if (target == host.id) base
+            else
+                JsonObject(
+                    base + ("threads" to JsonArray(listOf(Json.encodeToJsonElement(remote))))
+                )
+        }
+        host.publishMacs(includeSecond = true)
+        settled { model.store.host(host.secondHost)?.hasCurrentSnapshot == true }
+        compose.runOnIdle { model.chooseOrderingHost(ThreadGrouping.ALL_HOSTS) }
+        compose.onNodeWithTag("sidebar-options").performClick()
+        compose.onNodeWithText("Retired").performScrollTo().performClick()
+        waitFor("thread-remote")
+        val computer = checkNotNull(cleanHostDisplayName(model.store.host(host.secondHost)?.name))
+        val metadata =
+            compose
+                .onNodeWithTag("thread-remote")
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.Text]
+                .last()
+                .text
+        assertTrue(metadata.startsWith("$computer · "))
+        assertTrue(metadata.substringAfter(" · ").any(Char::isDigit))
+        compose.onNodeWithTag("restore-remote").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Options for Peer work").performClick()
+        compose.onNodeWithTag("row-thread-alerts").assertDoesNotExist()
+        compose.onNodeWithText("Peek latest").assertIsDisplayed()
+    }
+
+    @Test
     fun archiveSearchAndRestoreRemainAvailableAfterPeekAndCancelledRename() {
         connect()
         host.retiredTitle = "old" to "Archived project"
@@ -181,6 +305,8 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("sidebar-options").performClick()
         compose.onNodeWithText("Retired").performScrollTo().performClick()
         waitFor("thread-old")
+        val computer = checkNotNull(cleanHostDisplayName(model.store.host(host.id)?.name))
+        compose.onNodeWithTag("thread-old").assertTextContains(computer)
         compose.onNodeWithTag("archive-search").performTextInput("proj")
         val options = compose.onNodeWithContentDescription("Options for Archived project")
         options.performClick()
@@ -189,6 +315,10 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         settled { model.store.transcript(ThreadKey(host.id, "old")).loaded }
         compose.onNodeWithTag("peek-close").performClick()
         waitFor("thread-peek", present = false)
+        options.performClick()
+        compose.onNodeWithTag("row-thread-alerts").performClick()
+        compose.onNodeWithTag("thread-alert-Mute").performClick()
+        assertEquals(ThreadAlertChoice.Mute, model.alerts.choice(ThreadKey(host.id, "old")))
         options.performClick()
         compose.onNodeWithText("Rename…").performClick()
         compose.onNodeWithTag("rename-field").assertTextContains("Archived project")
@@ -203,6 +333,7 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
     fun listAndChatPrefillAndSendOnlyChangedTrimmedTitles() {
         connect()
         titleEdits(true)
+        val before = checkNotNull(model.store.host(host.id)?.snapshot).threads
         menu(host.waitingThread)
         compose.onNodeWithText("Rename…").performClick()
         val field = compose.onNodeWithTag("rename-field")
@@ -217,6 +348,16 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         assertEquals(host.id, host.actionCalls.single { it.second == sent }.first)
         assertEquals(host.waitingThread, text(sent, "id"))
         assertEquals("Review changes", text(sent, "title"))
+        val original = before.single { it.id == host.waitingThread }
+        val renamed = original.copy(title = checkNotNull(text(sent, "title")))
+        host.publishThread(renamed.id, Json.encodeToJsonElement(renamed).jsonObject)
+        settled { model.store.host(host.id)?.thread(renamed.id)?.title == renamed.title }
+        val after = checkNotNull(model.store.host(host.id)?.snapshot).threads
+        assertEquals(
+            before.associate { it.id to if (it == original) renamed.title else it.title },
+            after.associate { it.id to it.title },
+        )
+        compose.onNodeWithTag("thread-${renamed.id}").assertTextContains(renamed.title)
         waitFor("rename-field", present = false)
         assertNull(model.route)
         val key = open(host.runningThread)

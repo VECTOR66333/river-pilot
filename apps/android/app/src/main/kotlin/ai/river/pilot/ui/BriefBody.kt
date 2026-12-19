@@ -27,8 +27,10 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -47,12 +49,12 @@ internal fun BriefBody(html: String?, markdown: String?) {
     val body = markdown?.takeIf { it.isNotBlank() }
     val source = html?.takeIf { it.isNotBlank() }
     val blocks =
-        if (source == null) emptyList()
+        if (source == null) RichBrief(null)
         else
             key(source) {
                 val parsed by
-                    produceState<List<BriefBlock>?>(null) {
-                        value = withContext(Dispatchers.Default) { BriefReader(source).read() }
+                    produceState<RichBrief?>(null) {
+                        value = withContext(Dispatchers.Default) { RichBrief(source) }
                     }
                 parsed
             }
@@ -60,39 +62,55 @@ internal fun BriefBody(html: String?, markdown: String?) {
         LinearProgressIndicator(Modifier.fillMaxWidth())
         return
     }
-    if (blocks.isEmpty() && body == null) {
-        if (source != null) Caption(stringResource(R.string.brief_body_unavailable))
-        return
-    }
-    HorizontalDivider(color = RiverPilotPalette.border)
-    var showRich by rememberSaveable(source, body) { mutableStateOf(blocks.isNotEmpty()) }
-    if (blocks.isNotEmpty() && body != null) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = showRich,
-                onClick = { showRich = true },
-                label = { Text(stringResource(R.string.brief_body_rich)) },
-            )
-            FilterChip(
-                selected = !showRich,
-                onClick = { showRich = false },
-                label = { Text(stringResource(R.string.brief_body_markdown)) },
-            )
+    blocks.Content(body)
+}
+
+/** Parse once, outside composition, and share the same native reader for both formats. */
+internal class RichBrief(private val source: String?) {
+    private val blocks = source?.let { BriefReader(it).read() }.orEmpty()
+
+    @Composable
+    fun Content(body: String?, preferMarkdown: Boolean = false) {
+        if (blocks.isEmpty() && body == null) {
+            if (source != null) Caption(stringResource(R.string.brief_body_unavailable))
+            return
         }
-    }
-    if (showRich) {
-        SelectionContainer { RichBlocks(blocks) }
-    } else if (body != null) {
-        // Preserve thread links for ordinary Markdown briefs. A rich brief's alternate text
-        // must not inherit the owning thread's picture loader or navigation callbacks.
-        val content: @Composable () -> Unit = { SelectionContainer { MarkdownView(body) } }
-        if (source == null) content()
-        else
-            CompositionLocalProvider(
-                LocalMarkdownLinks provides MarkdownLinks(),
-                LocalUriHandler provides NoNavigation,
-                content = content,
-            )
+        var showRich by
+            rememberSaveable(source, body) {
+                mutableStateOf(blocks.isNotEmpty() && (body == null || !preferMarkdown))
+            }
+        HorizontalDivider(
+            Modifier.testTag(if (showRich) "brief-rich" else "brief-text"),
+            color = RiverPilotPalette.border,
+        )
+        if (blocks.isNotEmpty() && body != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = showRich,
+                    onClick = { showRich = true },
+                    label = { Text(stringResource(R.string.brief_body_rich)) },
+                )
+                FilterChip(
+                    selected = !showRich,
+                    onClick = { showRich = false },
+                    label = { Text(stringResource(R.string.brief_body_markdown)) },
+                )
+            }
+        }
+        if (showRich) {
+            SelectionContainer { RichBlocks(blocks) }
+        } else if (body != null) {
+            // Preserve thread links for ordinary Markdown briefs. A rich brief's alternate text
+            // must not inherit the owning thread's picture loader or navigation callbacks.
+            val content: @Composable () -> Unit = { SelectionContainer { MarkdownView(body) } }
+            if (source == null) content()
+            else
+                CompositionLocalProvider(
+                    LocalMarkdownLinks provides MarkdownLinks(),
+                    LocalUriHandler provides NoNavigation,
+                    content = content,
+                )
+        }
     }
 }
 
@@ -331,7 +349,7 @@ private fun RichBlocks(
             "h2" -> typography.titleMedium
             "pre" -> typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
             "td",
-            "th" -> typography.bodySmall
+            "th" -> typography.bodyMedium.copy(fontFeatureSettings = "tnum")
             else -> if (heading) typography.titleSmall else typography.bodyMedium
         }
     val card =
@@ -339,7 +357,23 @@ private fun RichBlocks(
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for ((index, block) in blocks.withIndex()) {
             val children = block.children
+            // Emphasize the lead value in paired cards, not every number in the explanation.
+            val value =
+                if (
+                    role == "comparison" &&
+                        blocks.getOrNull(index - 1)?.tag?.startsWith('h') == true
+                )
+                    block.text ?: children.singleOrNull()?.text
+                else null
             when {
+                value != null &&
+                    value.any(Char::isDigit) &&
+                    block.tag in listOf("text", "div", "p") ->
+                    Text(
+                        value,
+                        style = typography.headlineMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.Bold,
+                    )
                 block.text != null ->
                     Text(
                         block.text,
@@ -362,11 +396,24 @@ private fun RichBlocks(
                     children.all { child ->
                         child.tag == "div" && child.children.any { it.tag.startsWith('h') }
                     } -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (child in children) RichBlocks(
-                            child.children,
-                            Modifier.weight(1f).then(card),
-                        )
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        if (maxWidth < 288.dp * LocalDensity.current.fontScale) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (child in children) RichBlocks(
+                                    child.children,
+                                    Modifier.fillMaxWidth().then(card),
+                                    "comparison",
+                                )
+                            }
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (child in children) RichBlocks(
+                                    child.children,
+                                    Modifier.weight(1f).then(card),
+                                    "comparison",
+                                )
+                            }
+                        }
                     }
                 }
                 else ->
@@ -389,14 +436,15 @@ private fun RichBlocks(
 private fun RichTable(rows: List<BriefBlock>) {
     val columns = rows.maxOf { it.children.size }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val width = maxOf(maxWidth, 108.dp * columns)
+        val width = maxOf(maxWidth, 108.dp * LocalDensity.current.fontScale * columns)
         Column(Modifier.horizontalScroll(rememberScrollState())) {
             for (row in rows) {
                 Row(Modifier.width(width)) {
                     for (cell in row.children) {
                         RichBlocks(
                             cell.children,
-                            Modifier.width(width / columns).padding(6.dp),
+                            Modifier.width(width / columns)
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
                             cell.tag,
                         )
                     }

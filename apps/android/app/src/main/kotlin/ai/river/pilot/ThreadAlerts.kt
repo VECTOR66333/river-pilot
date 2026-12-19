@@ -518,7 +518,7 @@ internal class ThreadAlerts(
                 .setContentIntent(tap)
                 .build()
         return try {
-            service.notify(token, 0, note)
+            service.postThreadAlert(token, note)
             token
         } catch (_: SecurityException) {
             null // Permission revoked between the check and the post.

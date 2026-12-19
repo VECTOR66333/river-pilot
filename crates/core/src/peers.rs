@@ -2097,6 +2097,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::PEER_ARTIFACT_SHARES,
     link::TEAM_SHARING_HUMAN_APPROVAL,
     link::TEAM_SHARING_MANAGEMENT,
+    link::TEAM_SHARING_PEERS,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).
     link::ONE_WAY_SHARED_HOST,

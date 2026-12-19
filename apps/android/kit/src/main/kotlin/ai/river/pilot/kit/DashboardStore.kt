@@ -45,6 +45,7 @@ class DashboardStore {
     private val snapshotsFlow = MutableStateFlow<Map<String, MobileDashboard>>(emptyMap())
     private val errorsFlow = MutableStateFlow<Map<String, String>>(emptyMap())
     private val loading = HashSet<String>()
+    private val timestampedSources = HashSet<String>()
     private val generations = MutableStateFlow<Map<String, Int>>(emptyMap())
     private val attempts = MutableStateFlow<Map<String, MergeAttempt>>(emptyMap())
     val currentGenerations: StateFlow<Map<String, Int>> = generations
@@ -54,6 +55,7 @@ class DashboardStore {
     val errors: StateFlow<Map<String, String>> = errorsFlow
 
     fun forget(hostId: String) {
+        timestampedSources.remove(hostId)
         generations.value = generations.value - hostId
         snapshotsFlow.value = snapshotsFlow.value - hostId
         errorsFlow.value = errorsFlow.value - hostId
@@ -112,9 +114,14 @@ class DashboardStore {
         return log.takeIf { target == target(row, store) }
     }
 
+    /** Only legacy direct dashboards may omit timestamps. Refreshing or reopening a row must not reset this evidence. */
+    fun allowsUntimedMerge(row: HostedPR): Boolean =
+        row.pr.lastCheckedAt == null && row.hostId == row.threadKey.host && row.hostId !in timestampedSources
+
     suspend fun merge(confirmed: PullRequestTarget, method: MergeMethod, store: ThreadStore) {
         val row = confirmed.row
         val url = row.pr.url
+        if (row.pr.lastCheckedAt == null && !allowsUntimedMerge(row)) return
         val prior = attempts.value[url]
         if (prior?.pending == true || prior?.outcome != null || row.pr.mergeObstacle != null || confirmed != target(row, store)) return
         val pending = MergeAttempt(row, pending = true)
@@ -226,6 +233,7 @@ class DashboardStore {
             val result = store.dashboard(host.id, open)
             val current = store.host(host.id)
             if (current == null || current.syncGeneration != host.syncGeneration) return
+            if (result.prs.any { it.lastCheckedAt != null }) timestampedSources.add(host.id)
             val observations = snapshotsFlow.value[host.id]?.settled.orEmpty() + result.settled.orEmpty()
             var settled = newestSettled(observations).values.sortedBy { it.url }
             if (settled.size > SETTLED_LIMIT) {

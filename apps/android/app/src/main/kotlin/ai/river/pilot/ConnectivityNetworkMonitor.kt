@@ -37,9 +37,7 @@ class ConnectivityNetworkMonitor(private val context: Context) : NetworkMonitor 
                     linkProperties: LinkProperties,
                 ) = changed(NetworkChange.PropertiesChanged(network))
             }
-        context
-            .getSystemService(ConnectivityManager::class.java)
-            .registerDefaultNetworkCallback(callback)
+        context.getSystemService(ConnectivityManager::class.java).watchDefaultNetwork(callback)
         registered = callback
     }
 
