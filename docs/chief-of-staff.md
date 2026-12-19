@@ -69,8 +69,9 @@ Built-in skills behind it:
 ### Decision dock
 
 A thread's open decisions sit in a dock over the message box, not in the
-transcript. The dock starts as its heading, the count of open
-decisions. Click it to open the list. Each row is one decision: its priority
+transcript. With several open, the dock starts as its heading, the count
+of open decisions; click it to open the list. A lone decision starts open,
+without taking the keyboard, unless you folded the dock over it. Each row is one decision: its priority
 and its question, and the warp of the thread it names (`about`) when that
 thread is in one. A decision that names no thread shows no warp: the window
 does not guess what a decision or a reply is about. The list shows four

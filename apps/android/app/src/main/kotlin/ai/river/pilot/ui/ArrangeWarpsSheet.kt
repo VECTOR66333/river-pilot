@@ -84,7 +84,6 @@ internal fun ArrangeWarpsSheet(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ArrangeWarpsForm(
     placement: Placement,
@@ -206,41 +205,24 @@ internal fun ArrangeWarpsForm(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = { if (!busy) onClose() },
-        sheetState =
-            rememberBottomSheetState(
-                SheetValue.Hidden,
-                setOf(SheetValue.Hidden, SheetValue.Expanded),
-            ),
-        sheetGesturesEnabled = !busy,
-        properties =
-            ModalBottomSheetProperties(
-                shouldDismissOnBackPress = !busy,
-                shouldDismissOnClickOutside = !busy,
-            ),
+    PilotSheet(
+        onDismiss = onClose,
+        expandable = renameWarpId == null,
+        locked = busy,
+        fillViewport = true,
     ) {
-        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 16.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stringResource(
-                        if (placement == Placement.Backlog) R.string.arrange_backlog
-                        else R.string.arrange_active
-                    ),
-                    Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                TextButton(
-                    onClick = ::done,
-                    enabled = !busy && !blank && (online || changed.isEmpty()),
-                ) {
-                    Text(
-                        stringResource(
-                            if (busy) R.string.arrange_saving else R.string.settings_done
-                        )
-                    )
-                }
-            }
+        SheetHeader(
+            stringResource(
+                if (placement == Placement.Backlog) R.string.arrange_backlog
+                else R.string.arrange_active
+            ),
+            onNavigate = onClose,
+            enabled = !busy,
+            navigationModifier = Modifier.testTag("arrange-close"),
+        )
+        Column(
+            Modifier.fillMaxWidth().imePadding().padding(horizontal = RiverPilotMetrics.pageMargin)
+        ) {
             val list =
                 rememberLazyListState(
                     initialFirstVisibleItemIndex =
@@ -262,7 +244,8 @@ internal fun ArrangeWarpsForm(
                     val layout = list.layoutInfo
                     val viewportStart = layout.viewportStartOffset.toFloat()
                     val viewportEnd = layout.viewportEndOffset.toFloat()
-                    val edge = 72f
+                    // Leave a stable drop area in the middle, even at medium height.
+                    val edge = minOf(72f, (viewportEnd - viewportStart) / 4f)
                     val step =
                         when {
                             dragPointerY < viewportStart + edge && list.canScrollBackward -> -18f
@@ -357,7 +340,10 @@ internal fun ArrangeWarpsForm(
                         }
                     }
             LazyColumn(
-                Modifier.fillMaxWidth().weight(1f, fill = false).then(listDrag),
+                Modifier.fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .then(listDrag)
+                    .testTag("arrange-list"),
                 state = list,
                 contentPadding = PaddingValues(vertical = 6.dp),
             ) {
@@ -425,6 +411,16 @@ internal fun ArrangeWarpsForm(
                     )
                 }
             }
+            Button(
+                onClick = ::done,
+                enabled = !busy && !blank && (online || changed.isEmpty()),
+                modifier =
+                    Modifier.padding(vertical = 8.dp)
+                        .fillMaxWidth()
+                        .heightIn(min = RiverPilotMetrics.touchTarget),
+            ) {
+                Text(stringResource(if (busy) R.string.arrange_saving else R.string.settings_done))
+            }
         }
     }
 }
@@ -457,89 +453,93 @@ private fun WarpEditor(
     val fieldLabel = stringResource(R.string.arrange_name)
     val top = if (index == 0) 16.dp else 0.dp
     val bottom = if (index == count - 1) 16.dp else 0.dp
-    Row(
+    Column(
         Modifier.fillMaxWidth()
             .zIndex(if (isDragging) 1f else 0f)
             .graphicsLayer { translationY = dragOffset() }
-            .background(colors.surfaceContainer, RoundedCornerShape(top, top, bottom, bottom))
-            .padding(start = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .background(RiverPilotPalette.card, RoundedCornerShape(top, top, bottom, bottom))
     ) {
-        Spacer(Modifier.size(10.dp).background(StatusColors.warp(warp.color ?: 0), CircleShape))
-        BasicTextField(
-            value = name,
-            onValueChange = update,
-            modifier =
-                Modifier.weight(1f)
-                    .focusRequester(requester)
-                    .onFocusChanged { state ->
-                        if (focused && !state.isFocused) saveName()
-                        focused = state.isFocused
-                    }
-                    .testTag("warp-name-${warp.warpId}")
-                    .semantics { contentDescription = fieldLabel },
-            enabled = owned,
-            readOnly = !editable,
-            singleLine = focused,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.onSurface),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { saveName() }),
-            decorationBox = { input ->
-                Box(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (name.isEmpty()) Text(fieldLabel, color = colors.onSurfaceVariant)
-                    input()
-                }
-            },
-        )
-        if (!canReorder) return@Row
-        Box {
-            IconButton(
-                onClick = { menu = true },
-                enabled = movable,
+        if (index > 0) SettingsDivider()
+        Row(
+            Modifier.fillMaxWidth().padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Spacer(Modifier.size(10.dp).background(StatusColors.warp(warp.color ?: 0), CircleShape))
+            BasicTextField(
+                value = name,
+                onValueChange = update,
                 modifier =
-                    Modifier.size(48.dp).onGloballyPositioned(onHandlePositioned).semantics {
-                        customActions = buildList {
-                            if (movable && index > 0)
-                                add(
-                                    CustomAccessibilityAction(up) {
-                                        move(index - 1)
-                                        true
-                                    }
-                                )
-                            if (movable && index + 1 < count)
-                                add(
-                                    CustomAccessibilityAction(down) {
-                                        move(index + 1)
-                                        true
-                                    }
-                                )
+                    Modifier.weight(1f)
+                        .focusRequester(requester)
+                        .onFocusChanged { state ->
+                            if (focused && !state.isFocused) saveName()
+                            focused = state.isFocused
                         }
-                    },
-            ) {
-                Icon(Icons.Default.Menu, description, tint = colors.onSurfaceVariant)
-            }
-            DropdownMenu(expanded = menu && movable, onDismissRequest = { menu = false }) {
-                if (index > 0)
-                    DropdownMenuItem(
-                        text = { Text(up) },
-                        onClick = {
-                            menu = false
-                            move(index - 1)
+                        .testTag("warp-name-${warp.warpId}")
+                        .semantics { contentDescription = fieldLabel },
+                enabled = owned,
+                readOnly = !editable,
+                singleLine = focused,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+                cursorBrush = SolidColor(colors.onSurface),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { saveName() }),
+                decorationBox = { input ->
+                    Box(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (name.isEmpty()) Text(fieldLabel, color = colors.onSurfaceVariant)
+                        input()
+                    }
+                },
+            )
+            if (!canReorder) return@Row
+            Box {
+                IconButton(
+                    onClick = { menu = true },
+                    enabled = movable,
+                    modifier =
+                        Modifier.size(48.dp).onGloballyPositioned(onHandlePositioned).semantics {
+                            customActions = buildList {
+                                if (movable && index > 0)
+                                    add(
+                                        CustomAccessibilityAction(up) {
+                                            move(index - 1)
+                                            true
+                                        }
+                                    )
+                                if (movable && index + 1 < count)
+                                    add(
+                                        CustomAccessibilityAction(down) {
+                                            move(index + 1)
+                                            true
+                                        }
+                                    )
+                            }
                         },
-                    )
-                if (index + 1 < count)
-                    DropdownMenuItem(
-                        text = { Text(down) },
-                        onClick = {
-                            menu = false
-                            move(index + 1)
-                        },
-                    )
+                ) {
+                    Icon(Icons.Default.Menu, description, tint = colors.onSurfaceVariant)
+                }
+                DropdownMenu(expanded = menu && movable, onDismissRequest = { menu = false }) {
+                    if (index > 0)
+                        DropdownMenuItem(
+                            text = { Text(up) },
+                            onClick = {
+                                menu = false
+                                move(index - 1)
+                            },
+                        )
+                    if (index + 1 < count)
+                        DropdownMenuItem(
+                            text = { Text(down) },
+                            onClick = {
+                                menu = false
+                                move(index + 1)
+                            },
+                        )
+                }
             }
         }
     }

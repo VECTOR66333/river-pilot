@@ -5300,9 +5300,11 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
     let blocker = rusqlite::Connection::open(super::db_path(&core.state.root))?;
     blocker.execute_batch("BEGIN IMMEDIATE;")?;
 
+    let pause_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pause_task = {
-        let (c, s) = (core.clone(), sid.clone());
+        let (c, s, started) = (core.clone(), sid.clone(), pause_started.clone());
         tokio::spawn(async move {
+            started.store(true, std::sync::atomic::Ordering::Release);
             session::handle(
                 &c,
                 Actor::User,
@@ -5316,13 +5318,22 @@ async fn pause_writes_serializes_cancel_under_mutation_and_store_locks_against_r
     };
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut consecutive_held = 0u32;
     loop {
         assert!(
             !pause_task.is_finished(),
             "pause_writes(true) finished unexpectedly while SQLite write lock was held"
         );
-        if core.state.store.try_lock().is_none() && rpcs::SHARE_MUTATION_LOCK.try_lock().is_none() {
-            break;
+        if pause_started.load(std::sync::atomic::Ordering::Acquire)
+            && core.state.store.try_lock().is_none()
+            && rpcs::SHARE_MUTATION_LOCK.try_lock().is_none()
+        {
+            consecutive_held += 1;
+            if consecutive_held >= 3 {
+                break;
+            }
+        } else {
+            consecutive_held = 0;
         }
         assert!(
             tokio::time::Instant::now() < deadline,

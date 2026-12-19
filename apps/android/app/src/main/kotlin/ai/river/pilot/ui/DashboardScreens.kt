@@ -301,7 +301,7 @@ internal fun SearchContent(
                 RiverPilotTextField(
                     value = query, onValueChange = { query = it },
                     placeholder = stringResource(if (hosts.none { it.snapshot?.capabilities?.documents == true }) R.string.search_detail else R.string.search_scope),
-                    filled = true, modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp).testTag("search-field"),
+                    fieldStyle = FieldStyle.Search, modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp).testTag("search-field"),
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
                     trailingIcon = if (query.isEmpty()) null else {
                         { IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.search_clear), modifier = Modifier.size(18.dp)) } }

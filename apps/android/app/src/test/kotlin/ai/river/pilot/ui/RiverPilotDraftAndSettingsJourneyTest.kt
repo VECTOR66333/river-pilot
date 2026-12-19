@@ -2,9 +2,13 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.R
 import ai.river.pilot.kit.Attachment
+import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.Need
+import ai.river.pilot.kit.PairingLink
+import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.base64Url
 import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.ui.geometry.Offset
@@ -21,6 +25,7 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
@@ -30,7 +35,6 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -327,6 +331,54 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    fun swipingAwaySettingsDuringPairingDoesNotReopenAddComputer() {
+        connect()
+        compose.onNodeWithTag("settings").performClick()
+        compose.onNodeWithTag("add-computer").performScrollTo().performClick()
+        waitFor("add-computer-back")
+        compose.onAllNodes(isRoot()).onLast().performTouchInput { swipeDown() }
+        compose.waitForIdle()
+        assertTrue(!model.showSettings && !model.showAddComputer)
+        compose.onNodeWithTag("settings").assertIsDisplayed()
+        compose.onNodeWithTag("add-computer-back").assertDoesNotExist()
+    }
+
+    @Test
+    fun linkAndNestedPairingReturnToSettingsThenRestoreTheSelectedTab() {
+        connect()
+        compose.onNodeWithTag("tab-Search").performClick()
+        compose.runOnIdle { model.showSettings = true }
+        val add = compose.onNodeWithTag("add-computer")
+        add.performScrollTo().performClick()
+        waitFor("add-computer-back")
+        compose.runOnIdle {
+            val endpoint =
+                RiverPilotAddress.Iroh(
+                    "b".repeat(64),
+                    listOf("https://relay.example/"),
+                    Lookup.Public,
+                    emptyList(),
+                )
+            model.offeredLink = PairingLink(endpoint, ByteArray(32) { 3 }.base64Url(), "h1", "Lab")
+        }
+        waitFor("offered-pair")
+        compose.onNodeWithText("Cancel").performClick()
+        assertNull(model.offeredLink)
+        compose.onNodeWithTag("add-computer-back").assertIsDisplayed()
+        backOnTheSheet()
+        add.assertIsDisplayed()
+        assertTrue(model.showSettings && !model.showAddComputer)
+        backOnTheSheet()
+        compose.onNodeWithTag("tab-Search").assertIsSelected()
+        compose.runOnIdle { model.pairHost("other", "Lab") }
+        waitFor("add-computer-back")
+        backOnTheSheet()
+        compose.onNodeWithTag("tab-Search").assertIsSelected()
+        assertNull(model.pairingTarget)
+        assertTrue(!model.showSettings && !model.showAddComputer)
+    }
+
+    @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun settingsSwitchesSidebarAndAppearanceAndReturnsFromAdvanced() {
         connect()
@@ -348,7 +400,7 @@ class RiverPilotDraftAndSettingsJourneyTest : RiverPilotJourneyBase() {
             File(File("build/reports/settings").apply { mkdirs() }, "settings-android.png")
         preview.outputStream().use {
             compose
-                .onRoot()
+                .onNode(isRoot() and hasAnyDescendant(hasText("Mac mini")))
                 .captureToImage()
                 .asAndroidBitmap()
                 .compress(Bitmap.CompressFormat.PNG, 100, it)

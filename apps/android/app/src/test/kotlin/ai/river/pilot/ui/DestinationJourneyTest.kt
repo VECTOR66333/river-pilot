@@ -29,6 +29,9 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.util.concurrent.LinkedBlockingQueue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.json.JsonArray
@@ -45,6 +48,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w400dp-h800dp")
@@ -56,6 +60,29 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
         node("new-message").performClick()
         settled { model.messageDraft(null).ready }
         node("new-message-text").performTextInput("Check the changes")
+    }
+
+    @Test
+    fun keyboardExpandsMediumComposerAndKeepsSendAboveTheInsets() {
+        connect()
+        draft()
+        val list = node("new-message-list")
+        val medium = list.getBoundsInRoot().top
+        assertTrue(medium >= 400.dp)
+        compose.runOnUiThread {
+            val view = checkNotNull(ShadowDialog.getLatestDialog().window).decorView
+            val height = (view.resources.displayMetrics.density * 300).toInt()
+            val keyboard =
+                WindowInsetsCompat.Builder()
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, height))
+                    .build()
+            ViewCompat.dispatchApplyWindowInsets(view, keyboard)
+        }
+        compose.waitForIdle()
+        assertTrue(list.getBoundsInRoot().top < medium)
+        val send = node("new-message-send").assertIsDisplayed().assertIsEnabled()
+        assertTrue(send.getBoundsInRoot().bottom <= 500.dp)
+        node("new-message-text").assertTextContains("Check the changes")
     }
 
     @Test
@@ -98,9 +125,73 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
     }
 
     @Test
-    @Config(qualifiers = "w360dp-h480dp")
-    fun attemptedStartWarningPrecedesALongScrollableComputerPath() {
-        val path = "/checkout".repeat(48)
+    @Config(qualifiers = "w320dp-h540dp")
+    fun computerSheetCanCancelOrChooseAQueuedHostAtLargeType() {
+        val hosts = List(10) { HostState("host$it", "Computer $it", false, 0) }
+        val options = NewThreadOptions(hosts.first().id)
+        var changed: String? = null
+        compose.setContent {
+            RiverPilotTheme(readingPercent = 200) {
+                ComputerChoice(
+                    hosts,
+                    options,
+                    false,
+                    true,
+                    availability = {
+                        if (it == hosts.last()) ComputerAvailability.Queued
+                        else ComputerAvailability.Unavailable
+                    },
+                ) {
+                    changed = it
+                }
+            }
+        }
+        node("new-thread-computer").performClick()
+        node("new-thread-computer-host0").assertIsSelected().assertIsNotEnabled()
+        node("new-thread-computer-cancel").performClick()
+        node("new-thread-computer-host0").assertDoesNotExist()
+        assertNull(changed)
+        node("new-thread-computer").performClick()
+        node("new-thread-computer-host9").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals("host9", changed)
+    }
+
+    @Test
+    fun offlineComputersWithMatchingNamesKeepTheirIdentityAndQueueStatus() {
+        val snapshot = snapshotWithFolder("/shared/work")
+        val hosts = listOf("east", "west").map { HostState(it, "Studio", false, 0, snapshot) }
+        var chosen: String? = null
+        compose.setContent {
+            RiverPilotTheme {
+                ComputerChoice(
+                    hosts,
+                    null,
+                    false,
+                    true,
+                    availability = { ComputerAvailability.Queued },
+                ) {
+                    chosen = it
+                }
+            }
+        }
+        node("new-thread-computer").performClick()
+        settled {
+            compose
+                .onAllNodesWithText("/shared/work", substring = true)
+                .fetchSemanticsNodes()
+                .size == 2
+        }
+        for (host in hosts) {
+            node("new-thread-computer-${host.id}")
+                .assertTextContains("/shared/work", substring = true)
+                .assertTextContains(host.id)
+                .assertTextContains("Starts when it reconnects")
+        }
+        node("new-thread-computer-west").performClick()
+        assertEquals("west", chosen)
+    }
+
+    private fun snapshotWithFolder(path: String): Snapshot {
         val thread =
             RiverPilotThread(
                 "t",
@@ -112,7 +203,14 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
                 status = ThreadStatus.Idle,
                 unread = false,
             )
-        val snapshot = Snapshot(listOf(thread), emptyList(), emptyList(), emptyMap())
+        return Snapshot(listOf(thread), emptyList(), emptyList(), emptyMap())
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h480dp")
+    fun attemptedStartWarningPrecedesALongScrollableComputerPath() {
+        val path = "/checkout".repeat(48)
+        val snapshot = snapshotWithFolder(path)
         val mac = HostState("mac", "Mac", true, 0)
         val vm = HostState("vm", "VM", true, 0, snapshot)
         var changed: String? = null
@@ -123,6 +221,7 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
                     NewThreadOptions(mac.id),
                     attempted = true,
                     enabled = true,
+                    availability = { ComputerAvailability.Ready },
                 ) {
                     changed = it
                 }
@@ -278,7 +377,11 @@ class DestinationJourneyTest : RiverPilotJourneyBase() {
         node("model-claude-opus-5").assertIsDisplayed().performClick()
         node("model-search").assertIsNotFocused()
         node("effort-high").performScrollTo().performClick()
-        node("window-1000000").performScrollTo().performClick()
+        node("window-1000000")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+            .assertIsSelected()
         node("model-apply").assertIsDisplayed().assertIsEnabled().performClick()
         waitFor("model-sheet", present = false)
         assertEquals(

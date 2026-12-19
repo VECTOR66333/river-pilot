@@ -5,8 +5,15 @@ import type { SettingTarget } from './settingsIndex';
 import { lookupInEffect, portMapped, relayHost } from './phoneText';
 import type { ConnectionsConfig } from './types';
 
+/** What an automatic update check sends, behind "Learn more" in Settings → Privacy. */
 export const UPDATES_DISCLOSURE =
-  'Soon after River Pilot starts and about every 15 minutes, it reads this project’s GitHub releases over HTTPS and downloads a new build, so GitHub sees your IP address and your app version (falling back to GH_TOKEN, GITHUB_TOKEN, or your gh sign-in only when GitHub won’t serve the release without one, such as for a private repository or when its anonymous limit is reached). Off, River Pilot checks only when you click Check for updates.';
+  'Soon after River Pilot starts and about every 15 minutes, it reads this project’s GitHub releases over HTTPS and downloads a new build, so GitHub sees your IP address and your app version (falling back to GH_TOKEN, GITHUB_TOKEN, or your gh sign-in only when GitHub won’t serve the release without one, such as for a private repository or when its anonymous limit is reached).';
+
+const updatesMore = (
+  <SettingsMore>
+    <p className="muted">{UPDATES_DISCLOSURE}</p>
+  </SettingsMore>
+);
 
 /** Settings → Privacy. */
 export function PrivacySettings({
@@ -85,13 +92,17 @@ export function PrivacySettings({
         ) : selfUpdating && updates ? (
           <>
             {check(['updates', 'automatic'], updates.automatic, 'Check for updates automatically')}
-            <p className="muted">{UPDATES_DISCLOSURE}</p>
+            <p className="muted">Off, River Pilot checks only when you click Check for updates.</p>
+            {updatesMore}
           </>
         ) : selfUpdating ? (
-          <p className="muted">
-            {UPDATES_DISCLOSURE} This host’s River Pilot daemon is too old to turn it off; update it
-            first.
-          </p>
+          <>
+            <p className="muted">
+              River Pilot checks for updates automatically. This host’s River Pilot daemon is too
+              old to turn it off; update it first.
+            </p>
+            {updatesMore}
+          </>
         ) : (
           <p className="muted">
             This build of River Pilot does not update itself, so it checks for nothing.
@@ -232,72 +243,4 @@ export function phonesFlow(
     ? ' River Pilot also asks your router to forward one UDP port to this computer (router port mapping), so phones can reach it directly.'
     : '';
   return `${base} While phones are allowed, this computer stays connected to ${relay}, and a phone’s connection may start there or stay there. The relay sees both devices’ addresses and the timing of their traffic, never its content.${looked}${mapped}`;
-}
-
-/**
- * The update choice the first-launch card offers: only in a build that
- * updates itself, only when the daemon keeps the setting (an older one
- * sends none and would refuse it), and only until the card has asked
- * (`asked`); then as the setting stands.
- */
-export function promptUpdates(
-  selfUpdating: boolean,
-  updates: { automatic: boolean; asked?: boolean } | undefined,
-): boolean | undefined {
-  return selfUpdating && !updates?.asked ? updates?.automatic : undefined;
-}
-
-/**
- * The first-launch card: in a build that updates itself it asks, once, about
- * automatic update checks, already checked. It hides at once on Continue and
- * returns, with the choice kept, if saving fails.
- */
-export function PrivacyPrompt({
-  known = true,
-  updates,
-  answer,
-}: {
-  /** Whether it is known yet if this build updates itself. */
-  known?: boolean;
-  /**
-   * Whether this build checks for updates on its own, when it installs them
-   * itself: asked on the card, already checked unless turned off.
-   */
-  updates?: boolean;
-  /** Saves the update choice. */
-  answer(automaticUpdates: boolean): Promise<void>;
-}) {
-  // The user's own choice once they change it; until then the setting as
-  // it arrives, which may come after the card shows.
-  const [automaticChoice, setAutomatic] = useState<boolean>();
-  const automatic = updates === undefined ? undefined : (automaticChoice ?? updates);
-  const [saving, setSaving] = useState(false);
-  if (!known || saving || automatic === undefined) return null;
-  return (
-    <section className="privacy-prompt" role="dialog" aria-label="Updates">
-      <h3>Updates</h3>
-      <p>You can change this any time in Settings → Privacy.</p>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={automatic}
-          onChange={(event) => setAutomatic(event.target.checked)}
-        />
-        <span>Check for updates automatically</span>
-      </label>
-      <p className="muted">{UPDATES_DISCLOSURE}</p>
-      <div className="row">
-        <button
-          type="button"
-          className="primary"
-          onClick={() => {
-            setSaving(true);
-            answer(automatic).catch(() => setSaving(false));
-          }}
-        >
-          Continue
-        </button>
-      </div>
-    </section>
-  );
 }

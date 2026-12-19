@@ -11,7 +11,6 @@ import ai.river.pilot.kit.NeedCard
 import ai.river.pilot.kit.NeedsInbox
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -401,7 +400,7 @@ fun SettingsScreen(
 ) {
     var advanced by rememberSaveable { mutableStateOf(false) }
     val formScroll = rememberScrollState()
-    var showLicenses by remember { mutableStateOf(false) }
+    var showLicenses by rememberSaveable { mutableStateOf(false) }
     if (showLicenses) {
         BackHandler { showLicenses = false }
         ThirdPartyLicensesScreen(onBack = { showLicenses = false })
@@ -437,18 +436,16 @@ internal fun SettingsScaffold(
     content: @Composable (Modifier) -> Unit,
 ) {
     BackHandler(enabled = advanced, onBack = onBack)
-    Scaffold(
-        topBar = {
-            CenterAlignedTopAppBar(
-                expandedHeight = RiverPilotMetrics.topBarHeight,
-                title = { Text(stringResource(if (advanced) R.string.settings_advanced else R.string.settings_title), style = MaterialTheme.typography.titleMedium) },
-                navigationIcon = {
-                    if (advanced) IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back)) }
-                },
-                actions = { if (!advanced) TextButton(onClick = onDone) { Text(stringResource(R.string.settings_done)) } },
-            )
-        },
-    ) { padding -> content(Modifier.padding(padding)) }
+    Column(Modifier.fillMaxSize()) {
+        val back = stringResource(R.string.inbox_back)
+        SheetHeader(
+            stringResource(if (advanced) R.string.settings_advanced else R.string.settings_title),
+            if (advanced) onBack else onDone,
+            label = if (advanced) back else stringResource(R.string.settings_done),
+            navigationModifier = if (advanced) Modifier.semantics { contentDescription = back } else Modifier,
+        )
+        content(Modifier.weight(1f))
+    }
 }
 
 @Composable
@@ -651,24 +648,24 @@ internal fun SavedConversationsContent(
         Caption(stringResource(if (failed) R.string.settings_clear_failed else R.string.settings_cache_explanation))
     }
     if (confirming) {
-        AlertDialog(
+        CompactDialog(
             onDismissRequest = { confirming = false },
-            title = { Text(stringResource(R.string.settings_clear_cache_title)) },
+            title = stringResource(R.string.settings_clear_cache_title),
             text = { Text(stringResource(R.string.settings_clear_cache_detail, waiting)) },
-            confirmButton = {
-                TextButton(
-                    modifier = Modifier.testTag("clear-cache-confirm"),
-                    enabled = (size ?: 0L) > 0,
-                    onClick = {
-                        confirming = false
-                        onClear()
-                    },
-                ) { Text(stringResource(R.string.settings_clear_cache), color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirming = false }) { Text(stringResource(R.string.common_cancel)) }
-            },
-        )
+        ) {
+            DialogAction(stringResource(R.string.common_cancel), onClick = { confirming = false })
+            DialogAction(
+                stringResource(R.string.settings_clear_cache),
+                modifier = Modifier.testTag("clear-cache-confirm"),
+                enabled = (size ?: 0L) > 0,
+                primary = true,
+                destructive = true,
+                onClick = {
+                    confirming = false
+                    onClear()
+                },
+            )
+        }
     }
 }
 
@@ -731,22 +728,21 @@ fun OfferedLinkDialog(
 @Composable
 internal fun OfferedLinkContent(link: PairingLink, onPair: () -> Unit, onDismiss: () -> Unit) {
     val name = link.displayName("this River Pilot")
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Pair with $name?") },
-        text = {
-            Text(
-                when (val address = link.address) {
-                    is RiverPilotAddress.Pinned -> "This phone will connect to ${address(address.url)} and send it what you type. "
-                    is RiverPilotAddress.Iroh ->
-                        "This phone will connect to $name (endpoint ${address.endpointId.take(12)}…) and send it what you type. "
-                } +
-                    "Pair only with a code you just made in River Pilot’s Settings → Phones on your own computer.",
-            )
+        title = "Pair with $name?",
+        detail = when (val address = link.address) {
+            is RiverPilotAddress.Pinned -> address(address.url)
+            is RiverPilotAddress.Iroh -> "Endpoint ${address.endpointId.take(12)}…"
         },
-        confirmButton = { TextButton(onClick = onPair, modifier = Modifier.testTag("offered-pair")) { Text("Pair") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+        text = {
+            Text("This computer will receive what you type. Only pair if you just created this code on your own computer in")
+            Text("River Pilot → Settings → Phones.", style = MaterialTheme.typography.labelLarge, color = RiverPilotPalette.ink)
+        },
+    ) {
+        DialogAction(stringResource(R.string.common_cancel), onDismiss)
+        DialogAction("Pair", onPair, Modifier.testTag("offered-pair"), primary = true)
+    }
 }
 
 /**
@@ -754,46 +750,63 @@ internal fun OfferedLinkContent(link: PairingLink, onPair: () -> Unit, onDismiss
  * over the screens of already-paired computers so they remain usable.
  */
 @Composable
-fun PairingBanner(model: AppModel) {
+fun PairingBanner(model: AppModel, overSheet: Boolean = false) {
     val state = model.pairingState
     if (state is AppModel.PairingState.Idle) return
+    val pairing = state is AppModel.PairingState.Pairing
+    val dismiss = if (pairing) model::cancelPairing else model::dismissPairingFailure
+    val label = if (pairing) stringResource(R.string.common_cancel) else "OK"
+    val action = Modifier.testTag(if (pairing) "pairing-cancel" else "pairing-dismiss")
+    if (overSheet) {
+        CompactDialog(
+            onDismissRequest = dismiss,
+            text = {
+                PairingMessage(state)
+                if (state is AppModel.PairingState.Pairing && state.digits == null) PairingOffline(model)
+            },
+        ) { DialogAction(label, dismiss, action) }
+        return
+    }
     Surface(
         modifier = Modifier.fillMaxWidth().testTag("pairing-banner"),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            when (state) {
-                AppModel.PairingState.Idle -> Unit
-                is AppModel.PairingState.Pairing -> {
-                    val digits = state.digits
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (digits == null) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text("Pairing with ${state.name}…", Modifier.weight(1f))
-                        } else {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("Confirm on ${state.name}. It should show", style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    digits.chunked(3).joinToString(" "),
-                                    Modifier.testTag("pairing-digits").semantics { contentDescription = digits.toList().joinToString(" ") },
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
-                        TextButton(onClick = model::cancelPairing, modifier = Modifier.testTag("pairing-cancel")) { Text("Cancel") }
-                    }
-                    if (digits == null) PairingOffline(model)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f)) { PairingMessage(state) }
+                TextButton(onClick = dismiss, modifier = action) { Text(label) }
+            }
+            if (state is AppModel.PairingState.Pairing && state.digits == null) PairingOffline(model)
+            HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
+        }
+    }
+}
+
+@Composable
+private fun PairingMessage(state: AppModel.PairingState) {
+    when (state) {
+        AppModel.PairingState.Idle -> Unit
+        is AppModel.PairingState.Failed ->
+            Text(state.reason, Modifier.testTag("pairing-error"), color = MaterialTheme.colorScheme.error)
+        is AppModel.PairingState.Pairing -> {
+            val digits = state.digits
+            if (digits == null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("Pairing with ${state.name}…")
                 }
-                is AppModel.PairingState.Failed -> {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(state.reason, Modifier.weight(1f).testTag("pairing-error"), color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = model::dismissPairingFailure, modifier = Modifier.testTag("pairing-dismiss")) { Text("OK") }
-                    }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Confirm on ${state.name}. It should show", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        digits.chunked(3).joinToString(" "),
+                        Modifier.testTag("pairing-digits").semantics { contentDescription = digits.toList().joinToString(" ") },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
         }
     }
 }

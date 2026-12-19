@@ -9,12 +9,7 @@ import ai.river.pilot.kit.ThreadKey
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -178,54 +173,44 @@ internal fun RecoveredDraftContent(
             if (record.isQueued) R.string.draft_saved_edit else R.string.draft_thread_draft
         )
     var copyFailed by remember(record.filename) { mutableStateOf(false) }
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = close,
-        title = { Text(label) },
+        title = label,
         text = {
-            Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-                if (ready) {
-                    if (text.isNotEmpty()) SelectionContainer { Text(text) }
-                    if (attachments.isNotEmpty()) RecoveredAttachments(attachments, pictures)
-                    else if (text.isEmpty()) Text(stringResource(R.string.draft_no_changes))
-                } else if (loading) Text(stringResource(R.string.work_loading))
-                problem()
-                if (copyFailed) Text(stringResource(R.string.draft_copy_failed))
-            }
+            if (ready) {
+                if (text.isNotEmpty()) SelectionContainer { Text(text) }
+                if (attachments.isNotEmpty()) RecoveredAttachments(attachments, pictures)
+                else if (text.isEmpty()) Text(stringResource(R.string.draft_no_changes))
+            } else if (loading) Text(stringResource(R.string.work_loading))
+            problem()
+            if (copyFailed) Text(stringResource(R.string.draft_copy_failed))
         },
-        confirmButton = {
-            TextButton(
-                enabled = canCopy && text.isNotEmpty(),
-                modifier = Modifier.testTag("copy-recovered-$id"),
-                onClick = {
-                    try {
-                        onCopy(label)
-                        close()
-                    } catch (failure: RuntimeException) {
-                        copyFailed = true
-                    }
-                },
-            ) {
-                Text(stringResource(R.string.draft_copy))
-            }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = close) { Text(stringResource(R.string.common_cancel)) }
-                TextButton(
-                    enabled = canDiscard,
-                    modifier = Modifier.testTag("discard-recovered-$id"),
-                    onClick = { if (onDiscard()) close() },
-                ) {
-                    Text(
-                        stringResource(
-                            if (record.isQueued) R.string.draft_discard
-                            else R.string.draft_discard_draft
-                        )
-                    )
+    ) {
+        DialogAction(stringResource(R.string.common_cancel), close)
+        DialogAction(
+            stringResource(
+                if (record.isQueued) R.string.draft_discard else R.string.draft_discard_draft
+            ),
+            enabled = canDiscard,
+            modifier = Modifier.testTag("discard-recovered-$id"),
+            destructive = true,
+            onClick = { if (onDiscard()) close() },
+        )
+        DialogAction(
+            stringResource(R.string.draft_copy),
+            primary = true,
+            enabled = canCopy && text.isNotEmpty(),
+            modifier = Modifier.testTag("copy-recovered-$id"),
+            onClick = {
+                try {
+                    onCopy(label)
+                    close()
+                } catch (failure: RuntimeException) {
+                    copyFailed = true
                 }
-            }
-        },
-    )
+            },
+        )
+    }
 }
 
 /** Saved files live on the computer. Their names and paths remain available when it is offline. */

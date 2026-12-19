@@ -40,7 +40,6 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -452,21 +451,23 @@ internal fun ComputersContent(
     }
     if (forgettingId != null && forgettingName != null) {
         val targetId = forgettingId!!
-        AlertDialog(
+        CompactDialog(
             onDismissRequest = { forgettingId = null },
-            title = { Text("Forget $forgettingName?") },
-            text = { Text("This phone unpairs from $forgettingName and must pair again to connect.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        forgettingId = null
-                        onForget(targetId)
-                    },
-                    modifier = Modifier.testTag("forget-computer-confirm"),
-                ) { Text("Forget", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { forgettingId = null }) { Text("Keep") } },
-        )
+            title = "Forget $forgettingName?",
+            text = { Text("You’ll need to pair this phone again before it can reconnect.") },
+        ) {
+            DialogAction("Keep", onClick = { forgettingId = null })
+            DialogAction(
+                "Forget",
+                onClick = {
+                    forgettingId = null
+                    onForget(targetId)
+                },
+                modifier = Modifier.testTag("forget-computer-confirm"),
+                primary = true,
+                destructive = true,
+            )
+        }
     }
 }
 

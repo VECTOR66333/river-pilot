@@ -11,6 +11,7 @@ import ai.river.pilot.ui.PairingCameraTestOverride
 import ai.river.pilot.ui.PairingContent
 import ai.river.pilot.ui.PairingEntryState
 import ai.river.pilot.ui.PairingPage
+import ai.river.pilot.ui.PilotSheet
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -142,44 +143,52 @@ private fun PairingScene(id: String) {
                 },
             )
         }
-    BackHandler(enabled = adding) { open("settings") }
-    CompositionLocalProvider(LocalPairingCameraTestOverride provides camera) {
-        PairingContent(
-            adding = adding,
-            targetHostName = null,
-            initialPage =
-                when (id) {
-                    "welcome",
-                    "pair-offer" -> PairingPage.Welcome
-                    "pairing",
-                    "add-computer" -> PairingPage.Computer
-                    else -> PairingPage.Scan
+    val body: @Composable () -> Unit = {
+        CompositionLocalProvider(LocalPairingCameraTestOverride provides camera) {
+            PairingContent(
+                adding = adding,
+                targetHostName = null,
+                initialPage =
+                    when (id) {
+                        "welcome",
+                        "pair-offer" -> PairingPage.Welcome
+                        "pairing",
+                        "add-computer" -> PairingPage.Computer
+                        else -> PairingPage.Scan
+                    },
+                onClose = { open("settings") },
+                reducedMotion = true,
+                notice = null,
+                completions = 0,
+                state = state,
+                isBusy = { state is PairingState.Pairing },
+                onPair = { text ->
+                    val uri = text.toUri()
+                    state =
+                        if (
+                            uri.scheme == "river-pilot" &&
+                                uri.host == "pair" &&
+                                !uri.getQueryParameter("code").isNullOrBlank()
+                        ) {
+                            confirmation
+                        } else invalid
                 },
-            onClose = { open("settings") },
-            reducedMotion = true,
-            notice = null,
-            completions = 0,
-            state = state,
-            isBusy = { state is PairingState.Pairing },
-            onPair = { text ->
-                val uri = text.toUri()
-                state =
-                    if (
-                        uri.scheme == "river-pilot" &&
-                            uri.host == "pair" &&
-                            !uri.getQueryParameter("code").isNullOrBlank()
-                    ) {
-                        confirmation
-                    } else invalid
-            },
-            onCancel = { state = PairingState.Idle },
-            offline = {},
-            openSettings = {
-                denied = false
-                state = PairingState.Idle
-            },
-            readClipboard = { sampleLink },
-            entry = entry,
-        )
+                onCancel = { state = PairingState.Idle },
+                offline = {},
+                openSettings = {
+                    denied = false
+                    state = PairingState.Idle
+                },
+                readClipboard = { sampleLink },
+                entry = entry,
+            )
+        }
     }
+    if (adding) {
+        ThreadsScene("threads")
+        PilotSheet(onDismiss = { open("settings") }, dismissOnBack = false) {
+            BackHandler { open("settings") }
+            body()
+        }
+    } else body()
 }

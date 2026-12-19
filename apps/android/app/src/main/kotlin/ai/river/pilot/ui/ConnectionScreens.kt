@@ -67,7 +67,11 @@ internal fun OfflineSheetContent(
     onDismiss: () -> Unit,
     onSettings: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    PilotSheet(onDismiss, expandable = true) {
+        SheetHeader(
+            displayName?.let { stringResource(R.string.offline_host_title, it) } ?: stringResource(R.string.offline_title),
+            onDismiss, titleModifier = Modifier.testTag("offline-title"),
+        )
         Column(
             Modifier.fillMaxWidth()
                 .verticalScroll(rememberScrollState())
@@ -75,16 +79,6 @@ internal fun OfflineSheetContent(
                 .padding(start = 20.dp, end = 20.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    displayName
-                        ?.let { stringResource(R.string.offline_host_title, it) }
-                        ?: stringResource(R.string.offline_title),
-                    Modifier.weight(1f).testTag("offline-title").semantics { heading() },
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                TextButton(onClick = onSettings) { Text(stringResource(R.string.settings_title)) }
-            }
             val summary =
                 listOfNotNull(
                     lastSeen?.takeIf { it > 0 }?.let {
@@ -106,7 +100,7 @@ internal fun OfflineSheetContent(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            Card(Modifier.fillMaxWidth()) {
+            SheetGroup {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     CheckText(
                         stringResource(R.string.offline_mac),
@@ -119,12 +113,8 @@ internal fun OfflineSheetContent(
                     )
                 }
             }
-            Button(
-                onClick = onRetry,
-                modifier = Modifier.fillMaxWidth().testTag("offline-retry"),
-            ) {
-                Text(stringResource(R.string.offline_retry))
-            }
+            SheetAction(stringResource(R.string.offline_retry), Modifier.testTag("offline-retry"), onClick = onRetry)
+            TextButton(onClick = onSettings, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.settings_title)) }
         }
     }
 }

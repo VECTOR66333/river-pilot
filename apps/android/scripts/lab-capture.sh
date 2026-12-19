@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 . scripts/env.sh
 
 if [[ $# -lt 1 || $# -gt 3 ]]; then
-    echo 'usage: scripts/lab-capture.sh OUTPUT [smoke|baseline|extras|all|ID,...|GROUP] [reference|light|dark|large|wide|stress|sweep]' >&2
+    echo 'usage: scripts/lab-capture.sh OUTPUT [smoke|baseline|extras|all|ID,...|GROUP] [reference|light|dark|large|wide|compact|stress|sweep]' >&2
     exit 2
 fi
 revision=$(git rev-parse --short=12 HEAD)

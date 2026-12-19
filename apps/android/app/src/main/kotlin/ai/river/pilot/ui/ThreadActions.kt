@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -135,25 +134,20 @@ internal fun ForceStopDialog(
     onDismiss: () -> Unit,
     onKill: (tools: Boolean) -> Unit,
 ) {
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Force stop this thread?") },
+        title = "Force stop this thread?",
         text = {
             Text(
                 "Force stop ends the agent's session at once and puts the thread on hold. " +
                     "Ending its tools as well also ends the processes they left running in the background.",
             )
         },
-        confirmButton = {
-            Column(horizontalAlignment = Alignment.End) {
-                TextButton(onClick = { onKill(false) }, modifier = Modifier.testTag("kill-thread")) { Text("Force stop") }
-                TextButton(onClick = { onKill(true) }, modifier = Modifier.testTag("kill-thread-and-tools")) {
-                    Text("Force stop and end its tools", color = MaterialTheme.colorScheme.error)
-                }
-                TextButton(onClick = onDismiss) { Text("Cancel") }
-            }
-        },
-    )
+    ) {
+        DialogAction("Force stop and end its tools", { onKill(true) }, Modifier.testTag("kill-thread-and-tools"), destructive = true)
+        DialogAction(stringResource(R.string.common_cancel), onDismiss)
+        DialogAction("Force stop", { onKill(false) }, Modifier.testTag("kill-thread"), primary = true, destructive = true)
+    }
 }
 
 /** A file the user picked, read whole: the host takes it in one call. */
@@ -207,18 +201,10 @@ internal fun readPastedImage(resolver: ContentResolver, uri: Uri): PickedFile? {
 
 @Composable
 internal fun AttachmentDialog(onDismiss: () -> Unit, chooseFiles: () -> Unit, paste: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.conversation_attach_files)) },
-        confirmButton = {
-            TextButton(onClick = paste, modifier = Modifier.testTag("paste-image")) {
-                Text(stringResource(R.string.attach_paste_image))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = chooseFiles) { Text(stringResource(R.string.conversation_attach_files)) }
-        },
-    )
+    CompactDialog(onDismissRequest = onDismiss, title = stringResource(R.string.conversation_attach_files)) {
+        DialogAction(stringResource(R.string.conversation_attach_files), chooseFiles)
+        DialogAction(stringResource(R.string.attach_paste_image), paste, Modifier.testTag("paste-image"), primary = true)
+    }
 }
 
 /** The attach button's state: `attach` offers available sources. */

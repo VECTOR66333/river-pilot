@@ -69,7 +69,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
@@ -291,12 +290,13 @@ internal fun DocsContent(
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        LibraryHeading(stringResource(R.string.tab_docs), Modifier.weight(1f))
-                        if (hostId == null && known.size > 1 && preloadedPlans == null) {
-                            DocsPicker(known, selected, ::name) { selection = it }
+                    if (hostId == null)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LibraryHeading(stringResource(R.string.tab_docs), Modifier.weight(1f))
+                            if (known.size > 1 && preloadedPlans == null) {
+                                DocsPicker(known, selected, ::name) { selection = it }
+                            }
                         }
-                    }
                     if (supported) {
                         DocsSegmentSwitch(segment = segment, onChange = { segment = it })
                         if (segment == DocSegment.Briefs && listed.isNotEmpty()) {
@@ -1519,37 +1519,29 @@ internal fun PlanBuildBar(
         }
     }
     if (confirming && target != null) {
-        AlertDialog(
+        CompactDialog(
             onDismissRequest = { confirming = false },
-            title = { Text("Build plan") },
+            title = "Build plan?",
             text = {
                 val owner = ownerTitle(target.owner) ?: target.owner.thread
                 Text(
                     "Start building “${plan.title ?: plan.id}” (revision ${target.revision}) in “$owner” on $computer?"
                 )
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (confirming) {
-                            confirming = false
-                            onBuild(target)
-                        }
-                    },
-                    modifier = Modifier.testTag("plan-build-confirm"),
-                ) {
-                    Text("Start build")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { confirming = false },
-                    modifier = Modifier.testTag("plan-build-cancel"),
-                ) {
-                    Text("Cancel")
-                }
-            },
-        )
+        ) {
+            DialogAction("Cancel", { confirming = false }, Modifier.testTag("plan-build-cancel"))
+            DialogAction(
+                "Start build",
+                onClick = {
+                    if (confirming) {
+                        confirming = false
+                        onBuild(target)
+                    }
+                },
+                modifier = Modifier.testTag("plan-build-confirm"),
+                primary = true,
+            )
+        }
     }
 }
 

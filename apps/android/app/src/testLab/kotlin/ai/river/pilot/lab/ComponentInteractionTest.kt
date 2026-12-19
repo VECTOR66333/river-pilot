@@ -41,9 +41,11 @@ class ComponentInteractionTest {
         remove.assertCountEquals(3)
         val sent = compose.onAllNodes(hasTestTag("attachment-card") and hasClickAction())
         sent.assertCountEquals(4)[0].performClick()
+        val sheet = compose.onNodeWithTag("attachment-preview-sheet")
+        sheet.assertIsDisplayed()
         compose.onNodeWithTag("picture-whole").assertIsDisplayed()
         compose.runOnIdle { reset.intValue++ }
-        compose.onNodeWithTag("attachment-preview-dialog").assertDoesNotExist()
+        sheet.assertDoesNotExist()
         remove.assertCountEquals(4)
     }
 

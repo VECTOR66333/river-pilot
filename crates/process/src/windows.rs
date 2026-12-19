@@ -1300,7 +1300,70 @@ pub fn exit_unless_interrupted(code: i32) -> ! {
 
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+
     use super::*;
+
+    const DESCENDANT_ROLE_ENV: &str = "RIVER_PILOT_TEST_WIN_JOB_DESCENDANT_ROLE";
+    const DESCENDANT_TEST_NAME: &str =
+        "windows::tests::job_object_terminates_descendant_tree_on_drop";
+    const GRANDCHILD_READY_MARKER: &str = "RIVER_PILOT_GRANDCHILD_READY";
+    const GRANDCHILD_PID_PREFIX: &str = "RIVER_PILOT_GRANDCHILD_PID=";
+
+    /// Owned Win32 process handle opened before `drop(child)` so the kernel
+    /// pins the process object (preventing PID reuse) and `WaitForSingleObject`
+    /// observes the real exit signal. Terminates on drop unless exited, so a
+    /// failed assertion never leaks a sleeping helper process.
+    struct ObservedProcess {
+        handle: HANDLE,
+        terminate_on_drop: bool,
+    }
+
+    // SAFETY: Win32 process handles are thread-safe kernel objects.
+    unsafe impl Send for ObservedProcess {}
+
+    impl ObservedProcess {
+        fn open(pid: u32) -> io::Result<Self> {
+            // SAFETY: opening a test helper process we spawned for exit
+            // synchronization and best-effort failure cleanup.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                handle,
+                terminate_on_drop: true,
+            })
+        }
+
+        fn wait_exit(&mut self, timeout: Duration) -> io::Result<bool> {
+            let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: `self.handle` is a valid waitable process handle owned by `self`.
+            match unsafe { WaitForSingleObject(self.handle, ms) } {
+                WAIT_OBJECT_0 => {
+                    self.terminate_on_drop = false;
+                    Ok(true)
+                }
+                WAIT_TIMEOUT => Ok(false),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    impl Drop for ObservedProcess {
+        fn drop(&mut self) {
+            if self.terminate_on_drop {
+                // SAFETY: `self.handle` was opened with `PROCESS_TERMINATE`.
+                unsafe {
+                    let _ = TerminateProcess(self.handle, 1);
+                }
+            }
+            // SAFETY: `self.handle` is owned exclusively by `self` and closed once.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
 
     #[test]
     fn grouped_output_blocking_runs_command_and_captures_stdout() {
@@ -1318,53 +1381,159 @@ mod tests {
 
     #[tokio::test]
     async fn job_object_terminates_descendant_tree_on_drop() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let pid_file = dir.path().join("grandchild.pid");
-        let script = format!(
-            "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
-             Set-Content -Path '{}' -Value $p.Id; \
-             Start-Sleep -Seconds 60",
-            pid_file.display()
-        );
-        let mut cmd = Grouped::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-        let child = cmd.spawn(Leftovers::Kill).expect("spawn powershell");
+        if let Ok(role) = std::env::var(DESCENDANT_ROLE_ENV) {
+            match role.as_str() {
+                "grandchild" => {
+                    use std::io::Write as _;
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let grandchild_pid: u32 = loop {
-            if let Ok(text) = std::fs::read_to_string(&pid_file)
-                && let Ok(pid) = text.trim().parse::<u32>()
-            {
-                break pid;
+                    // Leading newline separates the marker from libtest's inline test-name output.
+                    println!("\n{GRANDCHILD_READY_MARKER}");
+                    let _ = std::io::stdout().flush();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    return;
+                }
+                "child" => {
+                    use std::io::{BufRead as _, Write as _};
+
+                    let exe = std::env::current_exe().expect("current_exe");
+                    let mut grandchild = Command::new(exe)
+                        .args([
+                            "--exact",
+                            DESCENDANT_TEST_NAME,
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env(DESCENDANT_ROLE_ENV, "grandchild")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .expect("spawn grandchild");
+                    let grandchild_pid = grandchild.id();
+                    let grandchild_stdout = grandchild.stdout.take().expect("grandchild stdout");
+                    let mut grandchild_stderr =
+                        grandchild.stderr.take().expect("grandchild stderr");
+                    let mut reader = std::io::BufReader::new(grandchild_stdout);
+                    let mut line = String::new();
+                    let mut ready = false;
+                    while reader.read_line(&mut line).expect("read grandchild stdout") > 0 {
+                        if line.trim() == GRANDCHILD_READY_MARKER {
+                            ready = true;
+                            break;
+                        }
+                        line.clear();
+                    }
+                    if !ready {
+                        let mut err = String::new();
+                        let _ = grandchild_stderr.read_to_string(&mut err);
+                        let status = grandchild.wait().ok();
+                        panic!(
+                            "grandchild {grandchild_pid} exited before ready ({status:?}): {err}"
+                        );
+                    }
+                    drop(reader);
+                    drop(grandchild_stderr);
+                    println!("\n{GRANDCHILD_PID_PREFIX}{grandchild_pid}");
+                    let _ = std::io::stdout().flush();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let _ = grandchild.kill();
+                    let _ = grandchild.wait();
+                    return;
+                }
+                other => panic!("unexpected {DESCENDANT_ROLE_ENV}={other:?}"),
             }
-            assert!(Instant::now() < deadline, "grandchild pid never appeared");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+        // Spawn the already-loaded test binary as a lightweight child -> grandchild
+        // tree, avoiding cold-starting legacy Windows PowerShell 5.1 (.NET Framework 4.8)
+        // and non-atomic PID file / Get-Process polling.
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Grouped::new(exe);
+        cmd.args([
+            "--exact",
+            DESCENDANT_TEST_NAME,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(DESCENDANT_ROLE_ENV, "child")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn(Leftovers::Kill).expect("spawn child helper");
+        let child_pid = child.id().expect("child pid");
+        let mut child_handle = ObservedProcess::open(child_pid).expect("open child process handle");
+
+        let stdout = child.take_stdout().expect("child stdout");
+        let mut stderr = child.take_stderr().expect("child stderr");
+
+        let grandchild_pid: u32 = {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            let mut seen = Vec::new();
+            let read_pid = async {
+                while let Some(line) = lines.next_line().await.expect("read child stdout") {
+                    if let Some(pid_text) = line.trim().strip_prefix(GRANDCHILD_PID_PREFIX)
+                        && let Ok(pid) = pid_text.parse::<u32>()
+                    {
+                        return Some(pid);
+                    }
+                    seen.push(line);
+                }
+                None
+            };
+            match tokio::time::timeout(Duration::from_secs(15), read_pid).await {
+                Ok(Some(pid)) => pid,
+                outcome => {
+                    drop(child);
+                    let mut err_buf = String::new();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        stderr.read_to_string(&mut err_buf),
+                    )
+                    .await;
+                    panic!(
+                        "grandchild pid never appeared ({outcome:?}); stdout={seen:?}; stderr={err_buf:?}"
+                    );
+                }
+            }
         };
+        drop(stderr);
+
+        let mut grandchild_handle =
+            ObservedProcess::open(grandchild_pid).expect("open grandchild process handle");
+        assert!(
+            !child_handle.wait_exit(Duration::ZERO).expect("probe child"),
+            "child {child_pid} exited before drop"
+        );
+        assert!(
+            !grandchild_handle
+                .wait_exit(Duration::ZERO)
+                .expect("probe grandchild"),
+            "grandchild {grandchild_pid} exited before drop"
+        );
 
         drop(child);
 
-        // Give Windows a brief moment to complete asynchronous Job Object teardown.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let check = Grouped::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!("if (Get-Process -Id {grandchild_pid} -ErrorAction SilentlyContinue) {{ exit 1 }} else {{ exit 0 }}"),
-                ])
-                .output(Some(Duration::from_secs(10)), Leftovers::Kill)
+        // Wait directly on the pinned Win32 process handles for both processes
+        // to exit, avoiding PID reuse races and external process polling.
+        let wait_timeout = Duration::from_secs(5);
+        let child_exited =
+            tokio::task::spawn_blocking(move || child_handle.wait_exit(wait_timeout))
                 .await
-                .expect("check grandchild");
-            if check.status.success() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "grandchild {grandchild_pid} survived Job Object termination"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+                .expect("join child exit wait")
+                .expect("wait on child handle");
+        assert!(child_exited, "child {child_pid} survived Job Object drop");
+
+        let grandchild_exited =
+            tokio::task::spawn_blocking(move || grandchild_handle.wait_exit(wait_timeout))
+                .await
+                .expect("join grandchild exit wait")
+                .expect("wait on grandchild handle");
+        assert!(
+            grandchild_exited,
+            "grandchild {grandchild_pid} survived Job Object drop"
+        );
     }
 
     #[tokio::test]

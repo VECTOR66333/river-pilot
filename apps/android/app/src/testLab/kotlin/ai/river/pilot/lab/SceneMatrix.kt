@@ -16,7 +16,14 @@ private val baseline by lazy {
 }
 
 internal data class Frame(val scene: Scene, val preset: String, val display: Display) {
-    val width = if (preset == "wide") 1100 else 402
+    val viewport =
+        when (preset) {
+            "wide" -> Viewport.Wide
+            "compact",
+            "compact-black" -> Viewport.Compact
+            else -> Viewport.Reference
+        }
+    val width = viewport.width
     val path = "$preset/${display.mode.name.lowercase()}/${scene.id}.png"
 }
 
@@ -76,6 +83,11 @@ internal fun matrix(selection: String, preset: String): List<Frame> {
             "dark" -> pair.takeLast(1)
             "reference" -> pair
             "large" -> listOf(large)
+            "compact" ->
+                listOf(
+                    Frame(scene, "compact", light),
+                    Frame(scene, "compact-black", light.copy(mode = Mode.Black, font = 200)),
+                )
             "wide" -> listOf(wide)
             "sweep" ->
                 buildList {

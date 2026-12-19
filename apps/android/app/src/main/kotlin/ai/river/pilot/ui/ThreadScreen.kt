@@ -68,7 +68,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.ui.draw.rotate
@@ -310,15 +309,13 @@ fun ThreadScreen(
                         }
                     }
                     if (thread != null) {
-                        var choosingAlerts by rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
-                        if (choosingAlerts) ThreadNotificationDialog(model.alerts, key) { choosingAlerts = false }
                         var renaming by remember(key) { mutableStateOf(false) }
                         if (renaming) RenameThreadDialog(store, key) { renaming = false }
                         ConversationMenu(
                             key, host, thread, navigation, connection == ConnectionState.Open, changingReadState,
                             showTimes, onToggleTimes = { showTimes = !showTimes }, onFind = { finding = !finding },
                             setUnread = ::setUnread, openPr = openPrUrl?.let { url -> { runCatching { uris.openUri(url) }; Unit } },
-                            onAlerts = if (key.host in pairedHostIds) ({ choosingAlerts = true }) else null,
+                            notifications = if (key.host in pairedHostIds) ({ model.alerts.options(key) }) else null,
                             onRename = { renaming = true }, onSettings = onSettings, onChooseModel = onChooseModel,
                         ) { dismiss ->
                             ConversationActions(
@@ -435,52 +432,51 @@ internal fun ConversationMenu(
     onFind: () -> Unit,
     setUnread: (Boolean) -> Unit,
     openPr: (() -> Unit)?,
-    onAlerts: (() -> Unit)?,
+    notifications: (() -> ThreadNotificationOptions?)?,
     onRename: () -> Unit,
     onSettings: () -> Unit,
     onChooseModel: () -> Unit,
-    initiallyOpen: Boolean = false,
+    initialMenu: ThreadMenuPage? = null,
     extraActions: @Composable (dismiss: () -> Unit) -> Unit,
 ) {
     IconButton(onClick = onFind, modifier = Modifier.testTag("find-in-thread")) {
         Icon(Icons.Filled.Search, stringResource(R.string.find_in_thread))
     }
-    var menu by remember(key) { mutableStateOf(initiallyOpen) }
+    var menu by rememberSaveable(key.host, key.thread) { mutableStateOf(initialMenu) }
     Box {
-        IconButton(onClick = { menu = true }, enabled = !changingReadState, modifier = Modifier.testTag("thread-menu")) {
+        IconButton(onClick = { menu = ThreadMenuPage.Actions }, enabled = !changingReadState, modifier = Modifier.testTag("thread-menu")) {
             if (changingReadState) {
                 val label = stringResource(R.string.conversation_updating_read_status)
                 CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label }, strokeWidth = 2.dp)
             } else Icon(Icons.Filled.MoreVert, stringResource(R.string.conversation_options), Modifier.rotate(90f))
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            HistoryMenu(navigation, host.snapshot?.capabilities?.documents == true) { menu = false }
+        ThreadPopup(menu, notifications, { menu = it }) { choice ->
+            HistoryMenu(navigation, host.snapshot?.capabilities?.documents == true) { menu = null }
             DropdownMenuItem(text = { Text(stringResource(if (thread.unread) R.string.conversation_mark_read else R.string.conversation_mark_unread)) }, onClick = {
-                menu = false
+                menu = null
                 setUnread(!thread.unread)
             }, enabled = host.online && connected && !changingReadState)
-            DropdownMenuItem(text = { Text(stringResource(if (showTimes) R.string.conversation_hide_times else R.string.conversation_show_times)) }, onClick = { menu = false; onToggleTimes() })
+            DropdownMenuItem(text = { Text(stringResource(if (showTimes) R.string.conversation_hide_times else R.string.conversation_show_times)) }, onClick = { menu = null; onToggleTimes() })
             if (openPr != null) DropdownMenuItem(
                 text = { Text(stringResource(R.string.conversation_open_pr)) },
-                onClick = { menu = false; openPr() },
+                onClick = { menu = null; openPr() },
                 modifier = Modifier.testTag("menu-open-pr"),
             )
-            if (onAlerts != null) DropdownMenuItem(
-                text = { Text(stringResource(R.string.thread_alerts)) },
-                onClick = { menu = false; onAlerts() },
-                modifier = Modifier.testTag("menu-thread-alerts"),
-            )
-            if (host.id == key.host && host.canRenameThread(key.thread) && connected) {
-                RenameThreadMenuItem { menu = false; onRename() }
+            val canRename = host.id == key.host && host.canRenameThread(key.thread) && connected
+            if (choice != null || canRename) {
+                ThreadMenuDivider()
+                if (choice != null) ThreadNotificationMenuItem(choice, "menu-thread-alerts") { menu = ThreadMenuPage.Notifications }
+                if (canRename) RenameThreadMenuItem { menu = null; onRename() }
+                ThreadMenuDivider()
             }
-            DropdownMenuItem(text = { Text(stringResource(R.string.nav_settings)) }, onClick = { menu = false; onSettings() })
+            DropdownMenuItem(text = { Text(stringResource(R.string.nav_settings)) }, onClick = { menu = null; onSettings() })
             // Only where the computer sent the thread's settings: the picker sends all three back.
             if (host.snapshot?.capabilities?.modelSettings == true && host.hasRow(key.thread)) DropdownMenuItem(
                 text = { Text(stringResource(R.string.conversation_model)) },
-                onClick = { menu = false; onChooseModel() },
+                onClick = { menu = null; onChooseModel() },
                 enabled = host.online && connected, modifier = Modifier.testTag("thread-model"),
             )
-            extraActions { menu = false }
+            extraActions { menu = null }
         }
     }
 }

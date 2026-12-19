@@ -2,9 +2,6 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
-import ai.river.pilot.ThreadAlertChoice
-import ai.river.pilot.ThreadAlerts
-import ai.river.pilot.kit.ThreadKey
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,15 +10,8 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -136,64 +126,4 @@ private fun AlertSwitch(tag: String, label: Int, checked: Boolean, onChange: (Bo
         Text(stringResource(label), Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = null)
     }
-}
-
-@Composable
-internal fun ThreadNotificationMenuItem(onClick: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text(stringResource(R.string.thread_alerts)) },
-        onClick = onClick,
-        modifier = Modifier.testTag("row-thread-alerts"),
-    )
-}
-
-@Composable
-internal fun ThreadNotificationDialog(alerts: ThreadAlerts, key: ThreadKey, dismiss: () -> Unit) {
-    val selected = alerts.choice(key) ?: return
-    ThreadNotificationChoices(selected, alerts.enabled, { alerts.choose(key, it) }, dismiss)
-}
-
-@Composable
-internal fun ThreadNotificationChoices(
-    selected: ThreadAlertChoice,
-    enabled: Boolean,
-    choose: (ThreadAlertChoice) -> Unit,
-    dismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = dismiss,
-        title = { Text(stringResource(R.string.thread_alerts)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
-                Text(
-                    stringResource(
-                        if (enabled) R.string.thread_alerts_choices else R.string.thread_alerts_off
-                    )
-                )
-                for (choice in ThreadAlertChoice.entries) {
-                    val label =
-                        when (choice) {
-                            ThreadAlertChoice.Default -> R.string.thread_alerts_default
-                            ThreadAlertChoice.Always -> R.string.thread_alerts_always
-                            ThreadAlertChoice.Mute -> R.string.thread_alerts_mute
-                        }
-                    SettingsRow(
-                        Modifier.testTag("thread-alert-$choice").selectable(
-                            selected == choice,
-                            role = Role.RadioButton,
-                        ) {
-                            choose(choice)
-                            dismiss()
-                        }
-                    ) {
-                        RadioButton(selected == choice, onClick = null)
-                        Text(stringResource(label))
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = dismiss) { Text(stringResource(R.string.common_cancel)) }
-        },
-    )
 }

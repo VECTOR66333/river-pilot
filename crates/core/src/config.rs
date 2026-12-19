@@ -989,9 +989,8 @@ impl ProviderOverflow {
 pub struct Updates {
     /// On unless the user turns it off.
     pub automatic: bool,
-    /// Whether the first-launch card has asked about it, whatever else the
-    /// card asks, so it asks once even in a build with nothing else to
-    /// offer.
+    /// Whether an older build's first-launch card asked about it. Nothing
+    /// asks now; kept so an `updates.toml` that holds it still reads.
     pub asked: bool,
 }
 

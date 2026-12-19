@@ -18,6 +18,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
@@ -287,6 +289,11 @@ class NeedsParityJourneyTest : RiverPilotJourneyBase() {
             250,
         )
         settled { model.store.transcript(key).items.any { it.id == "tail" } }
+        // Expand Peek from its compact detent to read the entire table and code block.
+        val peek = compose.onNodeWithTag("thread-peek")
+        val medium = peek.fetchSemanticsNode().boundsInRoot.height
+        peek.performTouchInput { swipeUp(startY = 24f, endY = -height.toFloat()) }
+        assertTrue(peek.fetchSemanticsNode().boundsInRoot.height > medium)
         fun bounds(cell: String) =
             compose.onNodeWithText(cell).assertIsDisplayed().getBoundsInRoot()
         val step = bounds("Step")

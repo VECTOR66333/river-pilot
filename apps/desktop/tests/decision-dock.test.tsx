@@ -78,6 +78,11 @@ const show = (decisions: DockDecision[], reveal?: string) =>
       />,
     ),
   );
+/** As a thread switch does: the dock is made anew. */
+const remount = async () => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+};
 const press = (element: Element | null) =>
   act(async () =>
     (element as HTMLElement).dispatchEvent(new MouseEvent('click', { bubbles: true })),
@@ -92,7 +97,6 @@ const draft = (id: string) => row(id).querySelector('textarea');
 
 it('keeps a lone decision open, with what was typed in it, when more decisions arrive', async () => {
   await show([decision('racks')]);
-  await press(container.querySelector('.dock-heading'));
   const area = draft('racks')!;
   await type(area, 'a long answer about racks');
   area.focus();
@@ -139,13 +143,70 @@ it('opens and focuses the same decision again when its link is followed a second
   expect(row('queue').contains(document.activeElement)).toBe(true);
 });
 
-it('starts folded again for a decision that arrives after the last one is gone', async () => {
-  await show([decision('racks')]);
+it('shows a lone decision open, and several as the heading alone', async () => {
+  await show([decision('lone-open')]);
+  expect(container.querySelector('.dock-heading')!.getAttribute('aria-expanded')).toBe('true');
+  expect(row('lone-open').hasAttribute('data-open')).toBe(true);
+  expect(draft('lone-open')).not.toBeNull();
+
+  await remount();
+  await show([decision('two-a'), decision('two-b')]);
+  expect(container.querySelector('.dock-heading')!.getAttribute('aria-expanded')).toBe('false');
+  expect(container.querySelector('.dock-body')).toBeNull();
+});
+
+it('keeps a lone decision the reader folded folded, also when its thread is shown again', async () => {
+  await show([decision('folded')]);
   await press(container.querySelector('.dock-heading'));
+  expect(container.querySelector('.dock-body')).toBeNull();
+
+  await show([decision('folded')]);
+  expect(container.querySelector('.dock-body')).toBeNull();
+  await remount();
+  await show([decision('folded')]);
+  expect(container.querySelector('.dock-body')).toBeNull();
+
+  // Another decision alone opens; one the reader opened again stays open.
+  await remount();
+  await show([decision('another')]);
+  expect(row('another').hasAttribute('data-open')).toBe(true);
+  await remount();
+  await show([decision('folded')]);
+  await press(container.querySelector('.dock-heading'));
+  await remount();
+  await show([decision('folded')]);
+  expect(row('folded').hasAttribute('data-open')).toBe(true);
+});
+
+it('stays folded over the one decision left of several the reader folded', async () => {
+  await show([decision('left-a'), decision('left-b')]);
+  await press(container.querySelector('.dock-heading'));
+  await press(container.querySelector('.dock-heading'));
+  await show([decision('left-b')]);
+  expect(container.querySelector('.dock-body')).toBeNull();
+});
+
+it('opens a lone decision that arrives without taking the keyboard or what is typed', async () => {
+  const composer = document.createElement('textarea');
+  document.body.append(composer);
+  composer.value = 'a draft';
+  composer.focus();
+  composer.setSelectionRange(3, 3);
+
+  await show([]);
+  await show([decision('arrives')]);
+  expect(row('arrives').hasAttribute('data-open')).toBe(true);
+  expect(document.activeElement).toBe(composer);
+  expect(composer.value).toBe('a draft');
+  expect(composer.selectionStart).toBe(3);
+
+  // The next one alone, after that one is answered, opens the same way.
   await show([]);
   expect(container.querySelector('.decision-dock')).toBeNull();
-  await show([decision('queue')]);
-  expect(container.querySelector('.dock-body')).toBeNull();
+  await show([decision('next')]);
+  expect(row('next').hasAttribute('data-open')).toBe(true);
+  expect(document.activeElement).toBe(composer);
+  composer.remove();
 });
 
 it('names a warp only on a decision that names a thread in one', async () => {
@@ -190,7 +251,9 @@ it('tags every recommended option on a multiple=true decision and falls back to 
         id: 'notes',
         question: true,
         blocking: false,
-        questions: [{ id: 'notes', question: 'Which notes should we file?', options, multiple: true }],
+        questions: [
+          { id: 'notes', question: 'Which notes should we file?', options, multiple: true },
+        ],
       },
     } as Item,
     need: {
@@ -216,11 +279,9 @@ it('tags every recommended option on a multiple=true decision and falls back to 
     true,
     true,
   ]);
-  expect(buttons.map((button) => button.querySelector('.question-option-recommended')?.textContent)).toEqual([
-    'Recommended',
-    'Recommended',
-    'Recommended',
-  ]);
+  expect(
+    buttons.map((button) => button.querySelector('.question-option-recommended')?.textContent),
+  ).toEqual(['Recommended', 'Recommended', 'Recommended']);
 
   // Older remote daemon sending only `recommendation` (no `recommendations` array) still tags it.
   const legacy: DockDecision = {

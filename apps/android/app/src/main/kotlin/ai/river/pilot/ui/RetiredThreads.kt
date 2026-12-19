@@ -20,8 +20,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -209,7 +207,7 @@ internal fun RetiredThreadList(
                         limit = PAGE_SIZE
                     },
                     placeholder = "Search retired threads",
-                    filled = true,
+                    fieldStyle = FieldStyle.Search,
                     modifier =
                         Modifier.fillMaxWidth().padding(top = 12.dp).testTag("archive-search"),
                 )
@@ -301,32 +299,37 @@ internal fun RetiredThreadList(
                                 }
                             }
                             Box {
-                                var menu by remember(key) { mutableStateOf(false) }
-                                IconButton(onClick = { menu = true }) {
+                                var menu by remember(key) { mutableStateOf<ThreadMenuPage?>(null) }
+                                IconButton(onClick = { menu = ThreadMenuPage.Actions }) {
                                     Icon(
                                         Icons.Filled.MoreVert,
                                         stringResource(R.string.thread_archive_options, entry.title),
                                     )
                                 }
-                                DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(stringResource(R.string.thread_peek_latest))
-                                        },
-                                        onClick = {
-                                            menu = false
-                                            rows.peek(key)
-                                        },
-                                    )
-                                    if (key.host in computers.pairedNames) {
-                                        ThreadNotificationMenuItem {
-                                            menu = false
+                                ThreadPopup(
+                                    menu,
+                                    {
+                                        if (key.host in computers.pairedNames)
                                             rows.notifications(key)
+                                        else null
+                                    },
+                                    { menu = it },
+                                ) { choice ->
+                                    ThreadMenuItem(
+                                        ThreadGlyph.Peek,
+                                        stringResource(R.string.thread_peek_latest),
+                                    ) {
+                                        menu = null
+                                        rows.peek(key)
+                                    }
+                                    if (choice != null) {
+                                        ThreadNotificationMenuItem(choice, "row-thread-alerts") {
+                                            menu = ThreadMenuPage.Notifications
                                         }
                                     }
                                     if (online && host.canRenameThread(key.thread)) {
                                         RenameThreadMenuItem {
-                                            menu = false
+                                            menu = null
                                             rows.rename(key)
                                         }
                                     }

@@ -18,12 +18,28 @@ import { QuestionCard, answerControl, ignoreDecisionClicked } from './QuestionCa
 import { warpAccent } from './warpStyle';
 
 const ROWS_BEFORE_SCROLL = 4;
+const FOLDED_KEPT = 256;
+
+/** The decisions the reader folded the dock over, so one alone stays folded across thread switches. */
+const foldedByReader = new Set<string>();
+
+function readerFolded(decisions: readonly DockDecision[], folded: boolean) {
+  for (const { item } of decisions) {
+    foldedByReader.delete(item.id);
+    if (folded) foldedByReader.add(item.id);
+  }
+  for (const id of foldedByReader) {
+    if (foldedByReader.size <= FOLDED_KEPT) break;
+    foldedByReader.delete(id);
+  }
+}
 
 /**
- * A Chief of Staff's open decisions, over the message box. It starts as its
+ * A thread's open decisions, over the message box. Several start as the
  * heading alone; opened, it lists one row a decision, and a row opens to the
- * decision's context and its form. A lone decision shows open. Only the reader
- * closes an open row: it stays open whatever arrives.
+ * decision's context and its form. A lone decision shows open, heading and
+ * row, without taking the keyboard, unless the reader folded it. Only the
+ * reader closes an open row: it stays open whatever arrives.
  */
 export const DecisionDock = memo(function DecisionDock({
   threadId,
@@ -44,12 +60,18 @@ export const DecisionDock = memo(function DecisionDock({
 }) {
   const actions = useContext(Actions);
   const references = useContext(ThreadRepositories);
-  const [folded, setFolded] = useState(true);
+  const lone = decisions.length === 1 ? decisions[0].item.id : undefined;
+  const [folded, setFolded] = useState(() => !lone || foldedByReader.has(lone));
+  const [loneSeen, setLoneSeen] = useState(lone);
+  if (lone !== loneSeen) {
+    setLoneSeen(lone);
+    if (lone && folded && !foldedByReader.has(lone)) setFolded(false);
+  }
   const [chosen, setChosen] = useState<string>();
   const bodyId = useId();
   const [revealed, setRevealed] = useState<string>();
   if (!reveal && revealed) setRevealed(undefined);
-  const single = decisions.length === 1;
+  const single = !!lone;
   if (reveal && reveal !== revealed && decisions.some((each) => each.item.id === reveal)) {
     setRevealed(reveal);
     setFolded(false);
@@ -108,6 +130,7 @@ export const DecisionDock = memo(function DecisionDock({
         aria-expanded={!folded}
         aria-controls={bodyId}
         onClick={() => {
+          readerFolded(decisions, !folded);
           setFolded(!folded);
         }}
       >
@@ -219,9 +242,10 @@ export const DecisionDock = memo(function DecisionDock({
 });
 
 function rowOf(list: Element, decision: string | undefined): HTMLElement | null {
-  return decision
-    ? list.querySelector<HTMLElement>(`[data-decision="${CSS.escape(decision)}"]`)
-    : null;
+  if (!decision) return null;
+  for (const row of list.children)
+    if (row instanceof HTMLElement && row.dataset.decision === decision) return row;
+  return null;
 }
 
 function offsetTop(child: Element | null | undefined): number {

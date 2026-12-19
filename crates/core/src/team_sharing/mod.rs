@@ -634,11 +634,11 @@ pub fn authorize_external_team_thread_resume(
     authorize_external_team_turn(root, config, store, thread_id, req_id.as_deref())
 }
 
-pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool) -> Result<()> {
+pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool) -> Result<bool> {
     let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance')";
     let has_m: bool = conn.query_row(q, [], |r| r.get(0))?;
     if !has_m || conn.query_row(FENCE_SQL, [FENCE_TASK], |r| r.get::<_, bool>(0))? == active {
-        return Ok(());
+        return Ok(false);
     }
     let sql = if active {
         "INSERT OR REPLACE INTO maintenance(task,through,done) VALUES(?1,0,1)"
@@ -648,14 +648,10 @@ pub(crate) fn set_active_shares_fence(conn: &rusqlite::Connection, active: bool)
     crate::store::atomically_conn(conn, "team_share_fence", |c| {
         c.execute(sql, [FENCE_TASK])?;
         crate::store::sync_flag_schema_version_conn(c)
-    })
+    })?;
+    Ok(true)
 }
 
-/// Returns `8` while active team shares exist (fencing pre-gate `2..=7`
-/// builds), `6` while any unsettled `Caller::ExternalTeam` row exists in
-/// `requests`, any non-quiescent current external-team request exists, or any
-/// non-purged thread / peer-outbox row persists the core `local_only` flag;
-/// else `2`.
 /// Indexed fence query matching `requests_external_team_undelivered` so `save_thread`
 /// and status sync never scan the full `requests` history.
 pub(crate) const UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(body,'$.externalTeamCaller.requestId'),'')!='')";
@@ -700,8 +696,9 @@ pub(crate) fn external_caller_fence(conn: &rusqlite::Connection) -> Result<i64> 
 }
 
 pub(crate) fn set_fence_durable(st: &mut crate::store::Store, on: bool) -> Result<()> {
-    st.with_durable_commit(|st| set_active_shares_fence(&st.conn, on))?;
-    let _ = st.checkpoint_wal_passive(std::time::Duration::from_secs(5));
+    if st.with_durable_commit(|st| set_active_shares_fence(&st.conn, on))? {
+        let _ = st.checkpoint_wal_passive(std::time::Duration::from_secs(5));
+    }
     Ok(())
 }
 
@@ -2258,6 +2255,46 @@ pub struct DirectoryShare {
     pub version: i64,
 }
 
+#[derive(Clone, Debug)]
+pub enum DirectoryShareMutation {
+    Upsert {
+        share: TeamShare,
+        title: String,
+        summary: String,
+        expected_version: Option<i64>,
+    },
+    Pause {
+        share_id: String,
+        writes_paused: bool,
+        expected_version: Option<i64>,
+    },
+    Revoke {
+        share_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryMutationAck {
+    pub share_id: Option<String>,
+    pub version: Option<i64>,
+    pub revoked_version: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DirectorySyncStatus {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_sync_ms: Option<i64>,
+    pub share_set_version: i64,
+    pub applied_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// Pluggable directory provider for discovering teammates and shared targets.
 pub trait TeamDirectory: Send + Sync + 'static {
     fn id(&self) -> &'static str;
@@ -2267,8 +2304,111 @@ pub trait TeamDirectory: Send + Sync + 'static {
     fn is_available(&self, core: &Core) -> bool;
     fn list_peers<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryPeer>>>;
     fn list_shares<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<Vec<DirectoryShare>>>;
+    fn sync_share_mutation<'a>(
+        &'a self,
+        _core: &'a Core,
+        _op: DirectoryShareMutation,
+    ) -> BoxFuture<'a, Result<Option<DirectoryMutationAck>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn sync_now<'a>(&'a self, core: &'a Core) -> BoxFuture<'a, Result<DirectorySyncStatus>> {
+        let s = self.status(core);
+        Box::pin(async move { Ok(s) })
+    }
+    fn status(&self, core: &Core) -> DirectorySyncStatus {
+        let enabled = core
+            .state
+            .config
+            .lock()
+            .team_sharing
+            .hosted_directory_enabled;
+        DirectorySyncStatus {
+            id: self.id().to_owned(),
+            label: self.label().to_owned(),
+            enabled,
+            available: self.is_available(core),
+            ..Default::default()
+        }
+    }
 }
 
 pub fn directories() -> Vec<Arc<dyn TeamDirectory>> {
     crate::modules::team_directories()
+}
+
+/// Applies a Coordinator `/shares/mine` snapshot durably to `team-sharing.sqlite`,
+/// raising the rollback fence BEFORE inserting new shares, lowering it ONLY after
+/// durable removal, enforcing this host's membership in `host_ids`, and canceling
+/// queued/running external turns for both revoked AND narrowed shares.
+pub async fn apply_directory_reconciliation(
+    core: &Core,
+    remote_version: i64,
+    shares: &[DirectorySnapshotShare],
+    revocations: &[DirectorySnapshotRevocation],
+) -> Result<AppliedDirectorySnapshot> {
+    let (res, rev_turns) = {
+        let (_g, mut st) = (rpcs::lock_share_mutations(), core.state.store.lock());
+        let mut db = TeamSharingDb::open(&core.state.root, &core.state.host)?;
+        if shares
+            .iter()
+            .any(|s| s.host_ids.iter().any(|h| h.trim() == core.state.host))
+        {
+            set_fence_durable(&mut st, true)?;
+        }
+        let res = db
+            .apply_directory_snapshot(&core.state.host, remote_version, shares, revocations)
+            .inspect_err(|_| {
+                let _ = set_fence_durable(&mut st, db.has_any_shares().unwrap_or(true));
+            })?;
+        set_fence_durable(&mut st, db.has_any_shares()?)?;
+        let mut rev = RevokedExternalTurns::default();
+        for sid in &res.revoked_share_ids {
+            rev.extend(rpcs::cancel_reqs(&mut st, sid, None)?);
+            let _ = st.cancel_external_team_requests_for_share(sid)?;
+        }
+        for sid in &res.updated_share_ids {
+            let cur = db.get_share(sid)?;
+            rev.extend(rpcs::cancel_reqs(&mut st, sid, cur.as_ref())?);
+        }
+        (res, rev)
+    };
+    if !rev_turns.is_empty() {
+        finish_revoked_external_turns(core, &rev_turns).await;
+    }
+    if !res.revoked_pending_targets.is_empty() {
+        let labels: Vec<(ShareTargetKind, String)> = {
+            let st = core.state.reader.lock();
+            res.revoked_pending_targets
+                .iter()
+                .map(|(tk, tid)| {
+                    let name = if *tk == ShareTargetKind::Thread {
+                        st.find_thread(tid).ok().flatten().map(|t| t.title)
+                    } else {
+                        st.warp(tid).ok().map(|w| w.name)
+                    }
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tid.clone());
+                    (*tk, name)
+                })
+                .collect()
+        };
+        for (tk, label) in labels {
+            crate::errors::needs_you(
+                core,
+                "Team share conflict with remote revocation",
+                &format!(
+                    "Your pending share for {} \"{label}\" was cleared because it conflicted with a revocation on the team directory. Share it again if teammates should still have access.",
+                    tk.as_str()
+                ),
+            );
+        }
+    }
+    if res.changed {
+        let _ = core.emit(
+            EVENT,
+            serde_json::json!({"shareSetVersion": res.share_set_version}),
+        );
+        crate::phones::configure(core);
+    }
+    Ok(res)
 }

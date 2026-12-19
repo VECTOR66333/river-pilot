@@ -1194,7 +1194,8 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
       ),
     );
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.dock-heading')!.click();
+      const heading = container.querySelector<HTMLButtonElement>('.dock-heading')!;
+      if (heading.getAttribute('aria-expanded') === 'false') heading.click();
     });
 
     const dockPrompt = container.querySelector('.dock-form .question-prompt')!;

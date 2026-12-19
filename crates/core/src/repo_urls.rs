@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
@@ -10,6 +15,138 @@ use crate::{app::Core, credentials::Operation, store::Store};
 
 const LOOKUPS: usize = 4;
 static REFRESHES: Semaphore = Semaphore::const_new(LOOKUPS);
+
+/// How long a `remote_url -> canonical_url` answer from `gh repo view` stays
+/// fresh in memory before re-checking GitHub for a repository rename or transfer.
+const CANONICAL_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How long a failed canonicalization attempt backs off per distinct remote URL
+/// so offline or unauthenticated hosts do not re-invoke `gh` for every worktree.
+const CANONICAL_FAILURE_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Debug)]
+enum CanonicalEntry {
+    Resolved { url: String, checked_at: Instant },
+    Failed { checked_at: Instant },
+}
+
+#[derive(Default)]
+pub(crate) struct CanonicalCache {
+    entries: parking_lot::Mutex<HashMap<String, CanonicalEntry>>,
+    in_flight: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+static CANONICAL_REPOS: LazyLock<CanonicalCache> = LazyLock::new(CanonicalCache::default);
+
+/// Cached repository state read from `repo_urls` before refreshing a workspace,
+/// used to preserve an already-canonicalized URL when `gh` is unavailable or
+/// paused for low quota.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedRepo {
+    pub(crate) url: Option<String>,
+    pub(crate) remote_url: Option<String>,
+}
+
+/// The result of resolving one workspace's GitHub repository URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedRepo {
+    url: String,
+    remote_url: Option<String>,
+}
+
+enum Canonical {
+    Resolved(String),
+    Skipped,
+}
+
+impl CanonicalCache {
+    fn fresh_entry(&self, remote_url: &str) -> Option<Canonical> {
+        let entries = self.entries.lock();
+        match entries.get(remote_url)? {
+            CanonicalEntry::Resolved { url, checked_at }
+                if checked_at.elapsed() < CANONICAL_TTL =>
+            {
+                Some(Canonical::Resolved(url.clone()))
+            }
+            CanonicalEntry::Failed { checked_at }
+                if checked_at.elapsed() < CANONICAL_FAILURE_TTL =>
+            {
+                Some(Canonical::Skipped)
+            }
+            _ => None,
+        }
+    }
+
+    async fn canonicalize<'a, Q, F, Fut>(
+        &self,
+        operation: &'a Operation,
+        cwd: &'a str,
+        remote_url: &str,
+        quota_paused: Q,
+        gh_view: F,
+    ) -> Canonical
+    where
+        Q: Fn() -> bool,
+        F: FnOnce(&'a Operation, &'a str, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        if let Some(cached) = self.fresh_entry(remote_url) {
+            return cached;
+        }
+        let Some(slug) = remote_url.strip_prefix("https://github.com/") else {
+            return Canonical::Skipped;
+        };
+        let lock = {
+            let mut in_flight = self.in_flight.lock();
+            in_flight
+                .entry(remote_url.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = lock.lock().await;
+        let outcome = if let Some(cached) = self.fresh_entry(remote_url) {
+            cached
+        } else if quota_paused() {
+            // Do not record a failure when paused so canonicalization resumes
+            // as soon as the quota window resets.
+            Canonical::Skipped
+        } else {
+            match gh_view(operation, cwd, Some(slug.to_owned()))
+                .await
+                .and_then(|output| parse_github_repo_url(&output))
+            {
+                Ok(canonical) => {
+                    self.entries.lock().insert(
+                        remote_url.to_owned(),
+                        CanonicalEntry::Resolved {
+                            url: canonical.clone(),
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    Canonical::Resolved(canonical)
+                }
+                Err(_) => {
+                    self.entries.lock().insert(
+                        remote_url.to_owned(),
+                        CanonicalEntry::Failed {
+                            checked_at: Instant::now(),
+                        },
+                    );
+                    Canonical::Skipped
+                }
+            }
+        };
+        drop(guard);
+        let mut in_flight = self.in_flight.lock();
+        if in_flight
+            .get(remote_url)
+            .is_some_and(|entry| Arc::strong_count(entry) == 2)
+        {
+            in_flight.remove(remote_url);
+        }
+        outcome
+    }
+}
 
 /// The cache row for a workspace. A thread an earlier build ran over ssh
 /// keeps that build's `[remote, cwd]` key, so it only ever sees the URL
@@ -72,28 +209,48 @@ impl Store {
     }
 
     /// Marks the workspaces due a repository lookup as checked now and
-    /// returns their directories: every local workspace, or only `cwd`.
-    /// A workspace is due five minutes after its last lookup; the sweep
-    /// doubles that for each consecutive failure, up to 64 times.
+    /// returns their directories: every local workspace owned by this host, or
+    /// only `cwd`. A workspace with a non-retired thread is due five minutes
+    /// after its last lookup; the sweep doubles that for each consecutive
+    /// failure, up to 64 times. A workspace used only by retired threads stops
+    /// periodic re-sweeps once it has a cached URL, while unresolved or
+    /// interrupted rows keep retrying with the normal TTL and backoff.
     pub(crate) fn claim_stale_repos(&mut self, cwd: Option<&str>) -> Result<Vec<String>> {
         let tx = self.conn.write_transaction()?;
         let mut stale = Vec::new();
         {
             let mut query = tx.prepare(
-                "SELECT DISTINCT json_extract(body,'$.cwd') FROM threads WHERE json_extract(body,'$.remote') IS NULL AND (?1 IS NULL OR json_extract(body,'$.cwd')=?1)",
+                "SELECT json_extract(body,'$.cwd'), \
+                 MAX(CASE WHEN coalesce(json_extract(body,'$.placement'),'')!='retired' THEN 1 ELSE 0 END) \
+                 FROM threads \
+                 WHERE json_extract(body,'$.remote') IS NULL \
+                   AND json_extract(body,'$.deleted') IS NOT 1 \
+                   AND coalesce(json_extract(body,'$.host'),'') IN ('', ?2) \
+                   AND json_extract(body,'$.cwd') IS NOT NULL \
+                   AND (?1 IS NULL OR json_extract(body,'$.cwd')=?1) \
+                 GROUP BY json_extract(body,'$.cwd')",
             )?;
             let mut due = tx.prepare(
                 "SELECT NOT EXISTS(SELECT 1 FROM repo_urls WHERE id=?1 AND julianday(json_extract(body,'$.checkedAt'))>julianday('now',printf('-%d minutes',5*CASE WHEN ?2 THEN 1<<min(coalesce(json_extract(body,'$.failures'),0),6) ELSE 1 END)))",
+            )?;
+            let mut resolved = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM repo_urls WHERE id=?1 AND json_extract(body,'$.url') IS NOT NULL)",
             )?;
             let mut claim = tx.prepare(
                 "INSERT INTO repo_urls VALUES(?1,json_object('checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))) ON CONFLICT(id) DO UPDATE SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
             )?;
             let backoff = cwd.is_none();
-            let mut rows = query.query([cwd])?;
+            let mut rows = query.query(params![cwd, &self.host])?;
             while let Some(row) = rows.next()? {
                 let cwd: String = row.get(0)?;
+                let has_live: i64 = row.get(1)?;
                 let key = key(&cwd);
-                if due.query_row(params![key, backoff], |r| r.get::<_, bool>(0))? {
+                let skip_retired = backoff
+                    && has_live == 0
+                    && resolved.query_row([&key], |r| r.get::<_, bool>(0))?;
+                if !skip_retired
+                    && due.query_row(params![&key, backoff], |r| r.get::<_, bool>(0))?
+                {
                     claim.execute([&key])?;
                     stale.push(cwd);
                 }
@@ -103,21 +260,73 @@ impl Store {
         Ok(stale)
     }
 
+    pub(crate) fn cached_repos(&self, cwds: &[String]) -> Result<HashMap<String, CachedRepo>> {
+        let mut query = self.conn.prepare(
+            "SELECT json_extract(body,'$.url'), json_extract(body,'$.remoteUrl') FROM repo_urls WHERE id=?1",
+        )?;
+        let mut out = HashMap::new();
+        for cwd in cwds {
+            if let Some((url, remote_url)) = query
+                .query_row([key(cwd)], |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                })
+                .optional()?
+            {
+                out.insert(cwd.clone(), CachedRepo { url, remote_url });
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
     pub(crate) fn record_repo_lookups(
         &mut self,
         lookups: &[(String, Result<String>)],
     ) -> Result<()> {
+        let resolved: Vec<(String, Result<ResolvedRepo>)> = lookups
+            .iter()
+            .map(|(cwd, result)| {
+                let mapped = match result {
+                    Ok(url) => Ok(ResolvedRepo {
+                        url: url.clone(),
+                        remote_url: None,
+                    }),
+                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                };
+                (cwd.clone(), mapped)
+            })
+            .collect();
+        self.record_resolved_lookups(&resolved)
+    }
+
+    fn record_resolved_lookups(
+        &mut self,
+        lookups: &[(String, Result<ResolvedRepo>)],
+    ) -> Result<()> {
         let tx = self.conn.write_transaction()?;
         {
-            let mut resolved = tx.prepare(
-                "UPDATE repo_urls SET body=json_remove(json_set(body,'$.url',?2,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')),'$.error','$.failures') WHERE id=?1",
+            let mut resolved_with_remote = tx.prepare(
+                "UPDATE repo_urls SET body=json_remove(json_set(body,'$.url',?2,'$.remoteUrl',?3,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')),'$.error','$.failures') WHERE id=?1",
+            )?;
+            let mut resolved_without_remote = tx.prepare(
+                "UPDATE repo_urls SET body=json_remove(json_set(body,'$.url',?2,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')),'$.remoteUrl','$.error','$.failures') WHERE id=?1",
             )?;
             let mut failed = tx.prepare(
                 "UPDATE repo_urls SET body=json_set(body,'$.error',?2,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'),'$.failures',coalesce(json_extract(body,'$.failures'),0)+1) WHERE id=?1",
             )?;
             for (cwd, result) in lookups {
                 match result {
-                    Ok(url) => resolved.execute(params![key(cwd), url])?,
+                    Ok(ResolvedRepo {
+                        url,
+                        remote_url: Some(remote_url),
+                    }) => resolved_with_remote.execute(params![key(cwd), url, remote_url])?,
+                    Ok(ResolvedRepo {
+                        url,
+                        remote_url: None,
+                    }) => resolved_without_remote.execute(params![key(cwd), url])?,
                     Err(error) => failed.execute(params![key(cwd), format!("{error:#}")])?,
                 };
             }
@@ -139,14 +348,16 @@ pub fn schedule(core: &Core, id: &str) {
 
 /// Starts lookups for every workspace due one; see `claim_stale_repos`.
 pub async fn refresh_all(core: &Core) -> Result<()> {
-    let (stale, before) = {
+    let (stale, existing, before) = {
         let mut store = core.state.store.lock();
-        (store.claim_stale_repos(None)?, store.repo_urls()?)
+        let stale = store.claim_stale_repos(None)?;
+        let existing = store.cached_repos(&stale)?;
+        (stale, existing, store.repo_urls()?)
     };
     if !stale.is_empty() {
         let core = core.clone();
         core.runtime().spawn(async move {
-            if let Err(error) = resolve(&core, stale, before).await {
+            if let Err(error) = resolve(&core, stale, existing, before).await {
                 tracing::error!(
                     error = format!("{error:#}"),
                     "recording workspace GitHub repositories"
@@ -158,21 +369,20 @@ pub async fn refresh_all(core: &Core) -> Result<()> {
 }
 
 async fn refresh(core: &Core, id: &str) -> Result<()> {
-    let (stale, before) = {
+    let (stale, existing, before) = {
         let mut store = core.state.store.lock();
         let thread = store.thread(id)?;
         if thread.remote.is_some() {
             return Ok(());
         }
-        (
-            store.claim_stale_repos(Some(&thread.cwd))?,
-            store.repo_urls()?,
-        )
+        let stale = store.claim_stale_repos(Some(&thread.cwd))?;
+        let existing = store.cached_repos(&stale)?;
+        (stale, existing, store.repo_urls()?)
     };
     if stale.is_empty() {
         return publish(core, before);
     }
-    resolve(core, stale, before).await
+    resolve(core, stale, existing, before).await
 }
 
 /// Sends `river-pilot-repo-urls` unless `urls`, this daemon's map, is the one last
@@ -284,18 +494,26 @@ pub fn for_thread(core: &Core, store: &Store, id: &str) -> Result<Option<String>
 
 /// Looks up each workspace's repository without the store lock, then records
 /// every result in one transaction and publishes the URLs once.
-async fn resolve(core: &Core, cwds: Vec<String>, before: HashMap<String, String>) -> Result<()> {
+async fn resolve(
+    core: &Core,
+    cwds: Vec<String>,
+    existing: HashMap<String, CachedRepo>,
+    before: HashMap<String, String>,
+) -> Result<()> {
     let lookups: Vec<_> = futures_util::stream::iter(cwds)
-        .map(|cwd| async move {
-            let result = lookup(&cwd).await;
-            (cwd, result)
+        .map(|cwd| {
+            let prior = existing.get(&cwd).cloned();
+            async move {
+                let result = lookup(&cwd, prior.as_ref()).await;
+                (cwd, result)
+            }
         })
         .buffer_unordered(LOOKUPS)
         .collect()
         .await;
     let urls = {
         let mut store = core.state.store.lock();
-        store.record_repo_lookups(&lookups)?;
+        store.record_resolved_lookups(&lookups)?;
         Some(store.repo_urls()?).filter(|urls| *urls != before)
     };
     if let Some(urls) = urls {
@@ -311,10 +529,71 @@ async fn resolve(core: &Core, cwds: Vec<String>, before: HashMap<String, String>
 
 #[cfg(test)]
 pub(crate) async fn lookup_for_test(cwd: &str) -> Result<String> {
-    lookup(cwd).await
+    lookup(cwd, None).await.map(|resolved| resolved.url)
 }
 
-async fn lookup(cwd: &str) -> Result<String> {
+#[cfg(test)]
+pub(crate) async fn lookup_with_for_test<Q, F, Fut>(
+    cwd: &str,
+    existing: Option<&CachedRepo>,
+    cache: &CanonicalCache,
+    quota_paused: Q,
+    gh_view: F,
+) -> Result<String>
+where
+    Q: Fn() -> bool,
+    F: FnOnce(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let operation = Operation::new();
+    lookup_with(
+        &operation,
+        cwd,
+        existing,
+        cache,
+        quota_paused,
+        |_, dir, repo| gh_view(dir.to_owned(), repo),
+    )
+    .await
+    .map(|resolved| resolved.url)
+}
+
+async fn lookup(cwd: &str, existing: Option<&CachedRepo>) -> Result<ResolvedRepo> {
+    let operation = Operation::new();
+    lookup_with(
+        &operation,
+        cwd,
+        existing,
+        &CANONICAL_REPOS,
+        || crate::pr_poller::pollers().quota_paused(),
+        |operation, dir, repo| async move {
+            match repo {
+                Some(slug) => {
+                    crate::workflow::gh(operation, dir, &["repo", "view", &slug, "--json", "url"])
+                        .await
+                }
+                None => {
+                    crate::workflow::gh(operation, dir, &["repo", "view", "--json", "url"]).await
+                }
+            }
+        },
+    )
+    .await
+}
+
+async fn lookup_with<'a, Q, F, Fut>(
+    operation: &'a Operation,
+    cwd: &'a str,
+    existing: Option<&CachedRepo>,
+    cache: &CanonicalCache,
+    quota_paused: Q,
+    gh_view: F,
+) -> Result<ResolvedRepo>
+where
+    Q: Fn() -> bool,
+    F: FnOnce(&'a Operation, &'a str, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
     ensure!(
         tokio::fs::try_exists(cwd)
             .await
@@ -328,13 +607,53 @@ async fn lookup(cwd: &str) -> Result<String> {
     {
         bail!("{reason}");
     }
-    let operation = Operation::new();
-    if let Ok(output) =
-        crate::workflow::gh(&operation, cwd, &["repo", "view", "--json", "url"]).await
-    {
-        return parse_github_repo_url(&output);
+    match lookup_via_git_remote(operation, cwd).await {
+        Ok(remote_url) => {
+            match cache
+                .canonicalize(operation, cwd, &remote_url, &quota_paused, gh_view)
+                .await
+            {
+                Canonical::Resolved(url) => Ok(ResolvedRepo {
+                    url,
+                    remote_url: Some(remote_url),
+                }),
+                Canonical::Skipped => {
+                    // Preserve an already-cached canonical URL (for example after a
+                    // repository transfer) unless the workspace's local remote changed.
+                    if let Some(cached) = existing
+                        && let Some(url) = &cached.url
+                        && cached
+                            .remote_url
+                            .as_deref()
+                            .is_none_or(|prev| prev == remote_url)
+                    {
+                        return Ok(ResolvedRepo {
+                            url: url.clone(),
+                            remote_url: cached.remote_url.clone(),
+                        });
+                    }
+                    Ok(ResolvedRepo {
+                        url: remote_url.clone(),
+                        remote_url: Some(remote_url),
+                    })
+                }
+            }
+        }
+        Err(remote_err) => {
+            // Recheck quota right before invoking `gh` (after semaphore wait and git inspection).
+            if quota_paused() {
+                return Err(remote_err)
+                    .context("GitHub GraphQL quota is low; skipped gh repo view fallback");
+            }
+            let output = gh_view(operation, cwd, None).await.with_context(|| {
+                format!("Falling back to gh after local remote lookup failed ({remote_err:#})")
+            })?;
+            Ok(ResolvedRepo {
+                url: parse_github_repo_url(&output)?,
+                remote_url: None,
+            })
+        }
     }
-    lookup_via_git_remote(&operation, cwd).await
 }
 
 fn parse_github_repo_url(output: &str) -> Result<String> {
@@ -358,17 +677,97 @@ fn parse_github_repo_url(output: &str) -> Result<String> {
     Ok(url.to_owned())
 }
 
-pub(crate) async fn lookup_via_git_remote(operation: &Operation, cwd: &str) -> Result<String> {
-    let origin = crate::git::run_inspect(
+/// Reads any `remote.<name>.gh-resolved` selection written by `gh repo set-default`.
+/// Returns `Ok(None)` when no `gh-resolved` config exists, `Ok(Some(remote))` when
+/// exactly one remote is marked `base` (with any other remotes marked `other`), or
+/// `Err` when the config uses a form that `gh` must interpret.
+async fn gh_default_remote(operation: &Operation, cwd: &str) -> Result<Option<String>> {
+    let Ok(raw) = crate::git::run_inspect(
         &crate::machine::Machine,
         operation,
         cwd,
-        &["remote", "get-url", "origin"],
+        &[
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.gh-resolved$",
+        ],
     )
     .await
-    .context("Reading git origin remote")?;
-    let cleaned = crate::credentials::repository(&origin)
-        .context("Workspace origin remote is not a repository URL")?;
+    else {
+        return Ok(None);
+    };
+    parse_gh_resolved(&raw)
+}
+
+fn parse_gh_resolved(raw: &str) -> Result<Option<String>> {
+    let mut entries = HashMap::new();
+    for record in raw.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((key, value)) = record.split_once('\n') else {
+            bail!("Malformed git gh-resolved entry");
+        };
+        let Some(remote) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.strip_suffix(".gh-resolved"))
+            .filter(|name| !name.is_empty())
+        else {
+            bail!("Unexpected git gh-resolved key: {key}");
+        };
+        entries.insert(remote.to_owned(), value.trim().to_owned());
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut base = None;
+    for (remote, value) in entries {
+        if value == "other" {
+            continue;
+        }
+        if value != "base" {
+            bail!("Non-base gh-resolved setting on remote {remote}: {value}");
+        }
+        if base.replace(remote).is_some() {
+            bail!("Multiple remotes marked gh-resolved=base");
+        }
+    }
+    match base {
+        Some(remote) => Ok(Some(remote)),
+        None => bail!("gh-resolved configured without a base remote"),
+    }
+}
+
+async fn resolve_remote(operation: &Operation, cwd: &str, remote_name: &str) -> Result<String> {
+    let remote = crate::git::run_inspect(
+        &crate::machine::Machine,
+        operation,
+        cwd,
+        &["remote", "get-url", "--", remote_name],
+    )
+    .await
+    .with_context(|| format!("Reading git {remote_name} remote"))?;
+    let cleaned = crate::credentials::repository(&remote)
+        .with_context(|| format!("Workspace {remote_name} remote is not a repository URL"))?;
     crate::github_files::repository(&cleaned)
-        .context("Workspace origin remote is not on github.com")
+        .with_context(|| format!("Workspace {remote_name} remote is not on github.com"))
+}
+
+pub(crate) async fn lookup_via_git_remote(operation: &Operation, cwd: &str) -> Result<String> {
+    if let Some(remote_name) = gh_default_remote(operation, cwd).await? {
+        return resolve_remote(operation, cwd, &remote_name).await;
+    }
+    let remotes_raw =
+        crate::git::run_inspect(&crate::machine::Machine, operation, cwd, &["remote"])
+            .await
+            .context("Listing git remotes")?;
+    let remotes: std::collections::HashSet<&str> = remotes_raw
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    for candidate in ["upstream", "github", "origin"] {
+        if remotes.contains(candidate) {
+            return resolve_remote(operation, cwd, candidate).await;
+        }
+    }
+    bail!("No GitHub git remote found")
 }

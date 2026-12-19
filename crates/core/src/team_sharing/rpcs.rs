@@ -54,6 +54,8 @@ pub const PEER_METHODS: &[&str] = &[
     "team.pair.cancel",
     "team.pair.join",
     "team.metrics",
+    "team.directory.status",
+    "team.directory.sync",
 ];
 pub fn is_rpc_method(m: &str) -> bool {
     METHODS.contains(&m) || PEER_METHODS.contains(&m)
@@ -194,7 +196,7 @@ pub(crate) fn sync_share_fence(c: &Core) -> Result<()> {
 pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, mut up: Up, exp: Exp<'_>) -> ShareRes {
     let exact = exp.is_some();
     let exp = exp.map(|o| o.map(|(id, v)| (id.as_str(), *v)));
-    mutate(c, |st, on| {
+    let (s, ver) = mutate(c, |st, on| {
         ensure!(on, "Team sharing is turned off");
         let tgt = (up.target_kind, up.target_id.as_str(), up.permission, exact);
         up.target_id = validate_target(st, w, tgt)?.0;
@@ -211,11 +213,188 @@ pub(crate) async fn upsert_live(c: &Core, w: OptS<'_>, mut up: Up, exp: Exp<'_>)
         let (ver, rev) = (db.share_set_version()?, cancel_reqs(st, &s.id, Some(&s))?);
         Ok((s, ver, rev, true))
     })
-    .await
+    .await?;
+    spawn_target_sync(c, s.target_kind, s.target_id.clone());
+    Ok((s, ver))
+}
+const DIRECTORY_MUTATION_TIMEOUT: Duration = Duration::from_secs(10);
+type DirTargetKey = (std::path::PathBuf, ShareTargetKind, String);
+static DIRECTORY_TARGET_LOCKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<DirTargetKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+fn directory_target_lock(
+    c: &Core,
+    tk: ShareTargetKind,
+    tid: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let key = (c.state.root.clone(), tk, tid.to_owned());
+    let mut map = DIRECTORY_TARGET_LOCKS.lock();
+    map.retain(|_, v| std::sync::Arc::strong_count(v) > 1);
+    map.entry(key).or_default().clone()
+}
+fn spawn_target_sync(c: &Core, tk: ShareTargetKind, tid: String) {
+    if !c.state.config.lock().team_sharing.hosted_directory_enabled {
+        return;
+    }
+    let core = c.clone();
+    tokio::spawn(async move {
+        if let Err(err) = sync_target_pending(&core, tk, &tid).await {
+            tracing::warn!(error = %format!("{err:#}"), "background team directory sync deferred");
+        }
+    });
+}
+/// Durably claims (for upserts) and publishes any pending hosted directory mutation for
+/// `(tk, tid)` serialized per target with a bounded timeout, acknowledging ONLY when every
+/// available directory succeeds AND at least one publishing directory returns `Some(ack)`.
+/// Returns `Ok(true)` when a mutation was acknowledged, `Ok(false)` when nothing was sent,
+/// and `Err` on persistence, publication, or timeout failures so explicit sync never masks them.
+async fn sync_target_pending(c: &Core, tk: ShareTargetKind, tid: &str) -> Result<bool> {
+    if !c.state.config.lock().team_sharing.hosted_directory_enabled {
+        return Ok(false);
+    }
+    let target_lock = directory_target_lock(c, tk, tid);
+    let _target_guard = target_lock.lock().await;
+    let dirs: Vec<_> = directories()
+        .into_iter()
+        .filter(|d| d.is_available(c))
+        .collect();
+    if dirs.is_empty() {
+        return Ok(false);
+    }
+    let claimed = {
+        let _g = lock_share_mutations();
+        let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? else {
+            return Ok(false);
+        };
+        let Some(p) = db.directory_pending_state(tk, tid)? else {
+            return Ok(false);
+        };
+        let share_opt = db.get_share_by_target(tk, tid)?;
+        let op = match (share_opt, p.pending_kind.as_str()) {
+            (Some(s), "pause") if s.audience_kind != AudienceKind::Peers => {
+                let share_id = if p.remote_share_id.is_empty() {
+                    s.id
+                } else {
+                    p.remote_share_id
+                };
+                Some(DirectoryShareMutation::Pause {
+                    share_id,
+                    writes_paused: s.writes_paused,
+                    expected_version: (!s.writes_paused).then_some(p.expected_version).flatten(),
+                })
+            }
+            (Some(s), _) if s.audience_kind != AudienceKind::Peers => {
+                if db.claim_directory_publish(tk, tid, p.pending_gen)? {
+                    Some(DirectoryShareMutation::Upsert {
+                        share: s,
+                        title: String::new(),
+                        summary: String::new(),
+                        expected_version: p.expected_version,
+                    })
+                } else {
+                    None
+                }
+            }
+            // Pending revoke without a confirmed server share ID waits for `/shares/mine`
+            // snapshot reconciliation to either supply the real server ID (lost create ACK)
+            // or confirm absence (failed first publish), never sending a guaranteed-404 local UUID.
+            (_, "revoke") if p.remote_share_id.is_empty() => None,
+            (_, "revoke") => Some(DirectoryShareMutation::Revoke {
+                share_id: p.remote_share_id,
+            }),
+            _ => None,
+        };
+        op.map(|op| (p.pending_gen, op))
+    };
+    let Some((pgen, mut op)) = claimed else {
+        return Ok(false);
+    };
+    if let DirectoryShareMutation::Upsert { ref mut title, .. } = op {
+        let st = c.state.reader.lock();
+        *title = if tk == ShareTargetKind::Thread {
+            st.find_thread(tid).ok().flatten().map(|t| t.title)
+        } else {
+            st.warp(tid).ok().map(|w| w.name)
+        }
+        .unwrap_or_default();
+    }
+    let op_kind = match &op {
+        DirectoryShareMutation::Upsert { .. } => "upsert",
+        DirectoryShareMutation::Pause { .. } => "pause",
+        DirectoryShareMutation::Revoke { .. } => "revoke",
+    };
+    let (mut first_err, mut ack) = (None, None);
+    for dir in dirs {
+        match tokio::time::timeout(
+            DIRECTORY_MUTATION_TIMEOUT,
+            dir.sync_share_mutation(c, op.clone()),
+        )
+        .await
+        {
+            Ok(Ok(Some(a))) => ack = Some(a),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(directory = dir.id(), error = %format!("{err:#}"), "team directory mutation sync failed");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    directory = dir.id(),
+                    "team directory mutation sync timed out"
+                );
+                if first_err.is_none() {
+                    first_err = Some(anyhow::anyhow!(
+                        "Team directory {} mutation sync timed out",
+                        dir.id()
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if let Some(ack) = ack {
+        let _g = lock_share_mutations();
+        if let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? {
+            db.ack_directory_local_pending(tk, tid, pgen, Some(&ack), op_kind)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+async fn flush_pending_directory_mutations(c: &Core) -> Result<bool> {
+    let targets: Vec<(ShareTargetKind, String)> = {
+        let _g = lock_share_mutations();
+        match TeamSharingDb::open_if_exists(&c.state.root)? {
+            Some(mut db) => {
+                db.enqueue_untracked_directory_shares()?;
+                db.list_pending_directory_sync()?
+                    .into_iter()
+                    .map(|p| (p.target_kind, p.target_id))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    let (mut any_acked, mut first_err) = (false, None);
+    for (tk, tid) in targets {
+        match sync_target_pending(c, tk, &tid).await {
+            Ok(acked) => any_acked |= acked,
+            Err(err) if first_err.is_none() => first_err = Some(err),
+            Err(_) => {}
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(any_acked),
+    }
 }
 pub(crate) async fn revoke_live(c: &Core, sid: &str) -> Result<(Option<ShareRevocation>, i64)> {
     let sid = non_empty(sid, "id")?;
-    mutate(c, |st, _| {
+    let (r, ver) = mutate(c, |st, _| {
         let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? else {
             return Ok((None, 0, Default::default(), false));
         };
@@ -231,11 +410,15 @@ pub(crate) async fn revoke_live(c: &Core, sid: &str) -> Result<(Option<ShareRevo
         };
         Ok((r, ver, rev, emit))
     })
-    .await
+    .await?;
+    if let Some(ref rev) = r {
+        spawn_target_sync(c, rev.target_kind, rev.target_id.clone());
+    }
+    Ok((r, ver))
 }
 pub(crate) async fn pause_live(c: &Core, sid: &str, paused: bool, exp: Option<i64>) -> ShareRes {
     let sid = non_empty(sid, "id")?;
-    mutate(c, |st, on| {
+    let (s, ver) = mutate(c, |st, on| {
         ensure!(paused || on, "Team sharing is turned off");
         let mut db = TeamSharingDb::open_if_exists(&c.state.root)?.context("Share not found")?;
         let s = db.pause_if(sid, paused, exp)?.context("Share not found")?;
@@ -243,7 +426,11 @@ pub(crate) async fn pause_live(c: &Core, sid: &str, paused: bool, exp: Option<i6
         let rev = cancel_reqs(st, sid, on.then_some(&s))?;
         Ok((s, ver, rev, true))
     })
-    .await
+    .await?;
+    if s.audience_kind != AudienceKind::Peers {
+        spawn_target_sync(c, s.target_kind, s.target_id.clone());
+    }
+    Ok((s, ver))
 }
 pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> Result<Value> {
     ensure!(*a == Actor::User, "Only the local user may manage sharing");
@@ -295,6 +482,83 @@ pub(crate) async fn handle(c: &Core, a: &Actor, sh: bool, m: &str, p: Value) -> 
         "team.metrics" => Ok(json!({
             "metrics": shared_metrics(&c.state.root).snapshot(),
         })),
+        "team.directory.status" => {
+            let dirs: Vec<_> = directories().into_iter().map(|d| d.status(c)).collect();
+            Ok(json!({
+                "hostedDirectoryEnabled": c.state.config.lock().team_sharing.hosted_directory_enabled,
+                "directories": dirs,
+            }))
+        }
+        "team.directory.sync" => {
+            ensure!(
+                c.state.config.lock().team_sharing.hosted_directory_enabled,
+                "Hosted team directory is turned off"
+            );
+            let pass1_err = flush_pending_directory_mutations(c).await.err();
+            let metrics = shared_metrics(&c.state.root);
+            let dirs: Vec<_> = directories()
+                .into_iter()
+                .filter(|d| d.is_available(c))
+                .collect();
+            let (mut results, mut synced_ok, mut sync_err) = (Vec::new(), 0_u64, None);
+            for dir in &dirs {
+                match dir.sync_now(c).await {
+                    Ok(st) => {
+                        synced_ok += 1;
+                        results.push(st);
+                    }
+                    Err(err) => {
+                        metrics.record_directory_sync(false);
+                        if sync_err.is_none() {
+                            sync_err = Some(err);
+                        }
+                    }
+                }
+            }
+            // Second pass flushes any pending revokes whose real server share ID was discovered
+            // by `sync_now` (lost create ACK) AND retries any Pass-1 409 conflict whose
+            // `expected_version` was just rebased by `sync_now`. If Pass 2 published new remote
+            // mutations, pull one final snapshot so `team_shares.id` and `applied_version` are
+            // immediately consistent with the Coordinator before returning success!
+            let final_err = if let Some(err) = sync_err {
+                Some(err)
+            } else {
+                match flush_pending_directory_mutations(c).await {
+                    Err(err) => {
+                        metrics.record_directory_sync(false);
+                        Some(err)
+                    }
+                    Ok(true) => {
+                        results.clear();
+                        let mut post_err = None;
+                        for dir in &dirs {
+                            match dir.sync_now(c).await {
+                                Ok(st) => results.push(st),
+                                Err(err) => {
+                                    metrics.record_directory_sync(false);
+                                    if post_err.is_none() {
+                                        post_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        post_err
+                    }
+                    Ok(false) if pass1_err.is_some() && synced_ok == 0 => {
+                        metrics.record_directory_sync(false);
+                        pass1_err
+                    }
+                    Ok(false) => None,
+                }
+            };
+            if let Some(err) = final_err {
+                return Err(err);
+            }
+            for _ in 0..synced_ok {
+                metrics.record_directory_sync(true);
+            }
+            Ok(json!({ "directories": results }))
+        }
         "team.peers.list" => {
             let now = chrono::Utc::now().timestamp_millis();
             let peers = TeamPeersConfig::load_for_host(&c.state.root, &c.state.host)?.peers;

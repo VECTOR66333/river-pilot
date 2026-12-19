@@ -5,7 +5,7 @@ import ai.river.pilot.kit.Attachment
 import ai.river.pilot.lab.fixtures.componentFiles
 import ai.river.pilot.lab.fixtures.notesFile
 import ai.river.pilot.ui.AttachmentFileTile
-import ai.river.pilot.ui.AttachmentPreviewDialog
+import ai.river.pilot.ui.AttachmentPreviewSheet
 import ai.river.pilot.ui.AttachmentTags
 import ai.river.pilot.ui.AttachmentsRow
 import ai.river.pilot.ui.Caption
@@ -143,7 +143,7 @@ internal fun AttachmentSamples() {
     files.keys
         .firstOrNull { it.path == opened }
         ?.let { attachment ->
-            AttachmentPreviewDialog(
+            AttachmentPreviewSheet(
                 attachment,
                 files.getValue(attachment),
                 loading = false,

@@ -4,11 +4,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.DocSegment
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -73,7 +69,6 @@ internal fun HistoryMenu(navigation: ThreadHistory, supportsDocs: Boolean, close
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ThreadDocuments(model: AppModel, hostId: String, dismiss: () -> Unit) {
     // The sheet's Android dialog leaves composition when the reader opens a document.
@@ -83,17 +78,14 @@ internal fun ThreadDocuments(model: AppModel, hostId: String, dismiss: () -> Uni
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ThreadDocumentsSheet(dismiss: () -> Unit, content: @Composable () -> Unit) {
-    ModalBottomSheet(
-        onDismissRequest = dismiss,
-        sheetState =
-            rememberBottomSheetState(
-                SheetValue.Hidden,
-                setOf(SheetValue.Hidden, SheetValue.Expanded),
-            ),
-    ) {
+    PilotSheet(onDismiss = dismiss) {
+        SheetHeader(
+            stringResource(R.string.thread_documents),
+            onNavigate = dismiss,
+            navigationModifier = Modifier.testTag("close-thread-documents"),
+        )
         content()
     }
 }

@@ -35,6 +35,12 @@ annotations = true
 hostedSearch = true
 efforts = ["low", "medium", "high", "xhigh"]
 
-# The ChatGPT backend lists no models; these are the ones it serves.
+# The models it serves, whatever the backend's own catalog says: that
+# catalog is not OpenAI-shaped, so it is read apart from `models.url` and only
+# adds to these (`seat_listing_url` in `crates/core/src/providers.rs`). Signing
+# in copies this list into the user's configuration, so when it changes, add
+# the list it replaces to `CHATGPT_EARLIER_CATALOGS`
+# (`crates/core/src/providers.rs`): a saved copy of one of those is read as
+# this list, and without that nobody already signed in is offered a new model.
 [providers.models]
-fixed = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-5.5-mini"]
+fixed = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra", "gpt-5.5-mini"]

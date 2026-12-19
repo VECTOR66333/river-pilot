@@ -22,6 +22,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -37,6 +38,9 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -471,6 +475,15 @@ class ThreadNavigationJourneyTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("doc-back").performClick()
         waitFor("brief-summary")
         backOnTheSheet()
+        waitFor("docs-grid", false)
+        assertEquals(key, model.route)
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("menu-documents").performClick()
+        waitFor("docs-grid")
+        val close = compose.onNodeWithTag("close-thread-documents")
+        val bounds = close.assertIsDisplayed().getBoundsInRoot()
+        assertTrue(bounds.width >= 48.dp && bounds.height >= 48.dp)
+        close.performClick()
         waitFor("docs-grid", false)
         assertEquals(key, model.route)
     }

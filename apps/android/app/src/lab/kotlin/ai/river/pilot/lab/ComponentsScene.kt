@@ -17,6 +17,7 @@ import ai.river.pilot.ui.ArrangeWarpsForm
 import ai.river.pilot.ui.Caption
 import ai.river.pilot.ui.ChiefButton
 import ai.river.pilot.ui.EarlierHistory
+import ai.river.pilot.ui.FieldStyle
 import ai.river.pilot.ui.FloatingDock
 import ai.river.pilot.ui.HistoryMenu
 import ai.river.pilot.ui.HostActionButton
@@ -188,7 +189,7 @@ private fun ControlSamples() {
         { query = it },
         "Search threads",
         Modifier.fillMaxWidth().testTag("component-search"),
-        filled = true,
+        fieldStyle = FieldStyle.Search,
     )
     RiverPilotTextField(
         title,

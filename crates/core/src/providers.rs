@@ -852,6 +852,16 @@ impl Catalog {
         self.accounts.require_ready(provider)?;
         let listing = if provider.models.listed() {
             self.listing_until(provider, fresh, deadline).await?
+        } else if seat_listing_url(provider).is_some() {
+            // What the sign-in lists only adds to the fixed models, so a
+            // listing that fails takes none of them away.
+            match self.listing_until(provider, fresh, deadline).await {
+                Ok(listing) => listing,
+                Err(error) => {
+                    warn!(provider = %provider.id, error = %format!("{error:#}"), "listing the sign-in's models failed; offering its fixed models");
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
@@ -877,12 +887,40 @@ impl Catalog {
     /// none. `None` while it has never been listed.
     fn known_models(&self, provider: &Provider) -> Option<Vec<ModelEntry>> {
         self.accounts.require_ready(provider).ok()?;
+        let cached = || {
+            let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+            let models = slot.cached.read().as_ref()?.models.clone();
+            Some(models)
+        };
         if !provider.models.listed() {
-            return Some(self.offered(provider, Vec::new()));
+            // With what the sign-in last listed (`seat_listing_url`): in
+            // this process, else as kept across starts, so a model only its
+            // backend names is still known before the first listing.
+            let listed = cached().unwrap_or_else(|| self.kept_seat_models(provider));
+            return Some(self.offered(provider, listed));
         }
-        let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
-        let models = slot.cached.read().as_ref()?.models.clone();
-        Some(offered(provider, models))
+        Some(offered(provider, cached()?))
+    }
+
+    /// What a sign-in's own catalog (`seat_listing_url`) named in the last
+    /// successful listing kept across starts; nothing for any other
+    /// provider.
+    fn kept_seat_models(&self, provider: &Provider) -> Vec<ModelEntry> {
+        if seat_listing_url(provider).is_none() {
+            return Vec::new();
+        }
+        let ids = self
+            .saved
+            .lock()
+            .as_ref()
+            .map(|(_, saved)| saved.models(provider))
+            .unwrap_or_default();
+        ids.into_iter()
+            .map(|id| ModelEntry {
+                id,
+                ..ModelEntry::default()
+            })
+            .collect()
     }
 
     /// Catalog metadata is advisory. Never wait for a refresh (or start a
@@ -990,6 +1028,24 @@ impl Catalog {
         let session = self.accounts.session(provider);
         if let Some(url) = provider.models_url() {
             return river_pilot_harness::auth::list_models_at(endpoint, session, &url).await;
+        }
+        if let Some(url) = seat_listing_url(provider) {
+            let (status, text) = river_pilot_harness::auth::json_at(
+                endpoint,
+                session,
+                reqwest::Method::GET,
+                &url,
+                None,
+            )
+            .await
+            .with_context(|| format!("listing models at {url}"))?;
+            if !status.is_success() {
+                bail!(
+                    "models: HTTP {status}: {}",
+                    river_pilot_harness::auth::refusal_text(&text)
+                );
+            }
+            return seat_models(&text);
         }
         match provider.api {
             Api::Responses => {
@@ -1774,7 +1830,7 @@ fn handle_reference(config: &Config, reference: &str) -> bool {
 /// What one listing request for `provider` reads (`Listing`).
 fn listing_key(provider: &Provider) -> Listing {
     let mut endpoint = provider.endpoint();
-    let url = provider.models_url();
+    let url = provider.models_url().or_else(|| seat_listing_url(provider));
     if url.is_some() {
         // Providers at different paths read one `models.url` alike.
         endpoint.base_url.clear();
@@ -1792,22 +1848,96 @@ fn listing_key(provider: &Provider) -> Listing {
     }
 }
 
+/// Every catalog the ChatGPT preset (`presets/chatgpt.toml`) shipped before
+/// its current one, oldest first. A provider whose saved fixed models are
+/// exactly one of these holds an untouched copy of the preset, and offers the
+/// preset's current catalog instead (`offered`). Add the outgoing catalog
+/// here whenever the preset's changes.
+const CHATGPT_EARLIER_CATALOGS: &[&[&str]] = &[
+    &["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5", "gpt-5.5-mini"],
+    &[
+        "gpt-6-luna",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-5.5-mini",
+    ],
+];
+
+/// The Codex client version River Pilot names when it asks the ChatGPT
+/// backend for its models (`seat_listing_url`). The backend lists a model
+/// only to a client at least as new as the model asks for.
+const CHATGPT_CLIENT_VERSION: &str = "99.0.0";
+
+/// Where the ChatGPT sign-in lists the models the signed-in plan may run,
+/// for a provider that names only fixed models: the Codex backend's own
+/// catalog, which is not OpenAI-shaped (`seat_models`). What it lists is
+/// offered after the fixed models, so a model OpenAI adds shows up without a
+/// new River Pilot, and nothing goes missing while it cannot be read.
+fn seat_listing_url(provider: &Provider) -> Option<String> {
+    if provider.account() != Some(crate::oauth::CHATGPT)
+        || provider.api != Api::Responses
+        || provider.models.listed()
+    {
+        return None;
+    }
+    // Tests sign in with made-up tokens, and many use the preset's own
+    // provider: none of them may reach the real backend.
+    #[cfg(test)]
+    if !provider.base_url.starts_with("http://127.0.0.1:") {
+        return None;
+    }
+    Some(format!(
+        "{}?client_version={CHATGPT_CLIENT_VERSION}",
+        provider.endpoint().url("models")
+    ))
+}
+
+/// The models a Codex backend's catalog (`{"models": [{"slug",
+/// "visibility", …}]}`) puts in a picker: those whose visibility is `list`,
+/// or that name none. `hide` and `none` are models the backend still serves
+/// but does not offer.
+fn seat_models(text: &str) -> Result<Vec<ModelEntry>> {
+    let body: Value = serde_json::from_str(text).context("decoding model list")?;
+    Ok(body["models"]
+        .as_array()
+        .context("model list has no models array")?
+        .iter()
+        .filter(|model| matches!(model["visibility"].as_str(), None | Some("list")))
+        .filter_map(|model| {
+            Some(ModelEntry {
+                id: model["slug"].as_str()?.to_owned(),
+                ..ModelEntry::default()
+            })
+        })
+        .collect())
+}
+
 /// The models `provider` offers from `listing`: those its filters keep,
-/// and its fixed models.
+/// and its fixed models, which come first where the provider names no
+/// listing of its own (`seat_listing_url`).
 fn offered(provider: &Provider, listing: Vec<ModelEntry>) -> Vec<ModelEntry> {
     let open_router = provider.open_router();
-    let mut models: Vec<ModelEntry> = listing
+    let listing = listing
         .into_iter()
         // Batch-only entries cannot answer an interactive turn.
         .filter(|entry| !open_router || entry.chat.supported != Some(false))
-        .filter(|entry| provider.models.keeps(&entry.id, entry.owned_by.as_deref()))
-        .collect();
-    // Old presets and the migration bridge copied this exact catalog into
-    // config. Refresh it in memory only; leave custom lists and URLs alone.
+        .filter(|entry| provider.models.keeps(&entry.id, entry.owned_by.as_deref()));
+    let (mut models, rest): (Vec<ModelEntry>, Vec<ModelEntry>) = if provider.models.listed() {
+        (listing.collect(), Vec::new())
+    } else {
+        (Vec::new(), listing.collect())
+    };
+    // Signing in and the migration bridge copy the preset's catalog into
+    // config, where a later preset no longer reaches it. Read a copy of an
+    // earlier catalog as the current one, in memory only; leave custom lists
+    // and URLs alone.
     let fixed = if provider.account() == Some(crate::oauth::CHATGPT)
         && provider.api == Api::Responses
         && !provider.models.listed()
-        && provider.models.fixed == ["gpt-6.2-astra", "gpt-6-astra", "gpt-5.5", "gpt-5.5-mini"]
+        && CHATGPT_EARLIER_CATALOGS
+            .iter()
+            .any(|earlier| provider.models.fixed == *earlier)
         && let Some(preset) = crate::provider::preset(crate::oauth::CHATGPT)
     {
         &preset.providers[0].models.fixed
@@ -1820,6 +1950,11 @@ fn offered(provider: &Provider, listing: Vec<ModelEntry>) -> Vec<ModelEntry> {
                 id: id.clone(),
                 ..ModelEntry::default()
             });
+        }
+    }
+    for entry in rest {
+        if !models.iter().any(|known| known.id == entry.id) {
+            models.push(entry);
         }
     }
     models

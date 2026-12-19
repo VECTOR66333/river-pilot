@@ -9,6 +9,7 @@ import ai.river.pilot.kit.cleanHostDisplayName
 import android.app.Application
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
@@ -28,6 +29,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -87,9 +89,15 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         connect()
         val key = ThreadKey(host.id, host.runningThread)
         menu(key.thread)
-        compose.onNodeWithTag("row-thread-alerts").performClick()
+        val alerts = compose.onNodeWithTag("row-thread-alerts")
+        alerts.assertHeightIsAtLeast(48.dp).assertTextContains("Default").performClick()
         compose.onNodeWithTag("thread-alert-Default").assertIsSelected()
-        compose.onNodeWithTag("thread-alert-Mute").performClick()
+        compose.onNodeWithTag("thread-alert-back").performClick()
+        compose.onNodeWithTag("thread-alert-Default").assertDoesNotExist()
+        compose.onNodeWithText("Peek latest").assertIsDisplayed()
+        alerts.performClick()
+        compose.onNodeWithTag("thread-alert-Mute").assertHeightIsAtLeast(48.dp).performClick()
+        alerts.assertDoesNotExist()
         assertNull(model.route)
         assertEquals(ThreadAlertChoice.Mute, model.alerts.choice(key))
         assertEquals(
@@ -99,11 +107,28 @@ class ThreadParityJourneyTest : RiverPilotJourneyBase() {
         assertNull(model.alerts.choice(ThreadKey(host.secondHost, key.thread)))
         open(key.thread)
         compose.onNodeWithTag("thread-menu").performClick()
-        compose.onNodeWithTag("menu-thread-alerts").performScrollTo().performClick()
+        compose
+            .onNodeWithTag("menu-thread-alerts")
+            .performScrollTo()
+            .assertTextContains("Mute")
+            .performClick()
         compose.onNodeWithTag("thread-alert-Mute").assertIsSelected()
         compose.onNodeWithTag("thread-alert-Always").performClick()
         assertEquals(ThreadAlertChoice.Always, model.alerts.choice(key))
         assertFalse(model.alerts.enabled)
+    }
+
+    @Test
+    fun notificationChoicesStayOpenWhenTheHostDisconnects() {
+        connect()
+        val key = ThreadKey(host.id, host.runningThread)
+        menu(key.thread)
+        compose.onNodeWithTag("row-thread-alerts").performClick()
+        compose.onNodeWithTag("thread-alert-Default").assertIsSelected()
+        host.publishOffline()
+        settled { model.store.host(host.id)?.online == false }
+        compose.onNodeWithTag("thread-alert-Mute").performClick()
+        assertEquals(ThreadAlertChoice.Mute, model.alerts.choice(key))
     }
 
     @Test

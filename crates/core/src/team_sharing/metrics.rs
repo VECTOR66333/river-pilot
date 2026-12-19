@@ -107,6 +107,8 @@ team_counters!(
     outbound_dials_ok,
     outbound_dials_failed,
     outbound_pool_evictions,
+    directory_sync_ok,
+    directory_sync_err,
 );
 
 pub(crate) fn inc(c: &AtomicU64) {
@@ -114,6 +116,14 @@ pub(crate) fn inc(c: &AtomicU64) {
 }
 
 impl TeamMetrics {
+    pub fn record_directory_sync(&self, ok: bool) {
+        inc(if ok {
+            &self.directory_sync_ok
+        } else {
+            &self.directory_sync_err
+        });
+    }
+
     pub fn record_pairing_error(&self, err: &PairAttemptError) {
         use PairAttemptError::*;
         inc(match err {

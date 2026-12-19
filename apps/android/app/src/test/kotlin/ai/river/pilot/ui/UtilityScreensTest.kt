@@ -181,6 +181,7 @@ class UtilityScreensTest {
         done.performClick()
         assertEquals(listOf(Action.UpdateWarp("w0", "Plans")), changes)
         compose.onNodeWithText("Saving…").assertIsNotEnabled()
+        compose.onNodeWithTag("arrange-close").assertIsNotEnabled()
         back()
         assertFalse(closed)
         compose.runOnIdle { decisions.trySend(true).getOrThrow() }
@@ -418,34 +419,74 @@ class UtilityScreensTest {
         assertTrue(release.getBoundsInRoot().top < design.getBoundsInRoot().top)
     }
 
+    private fun manyWarps() =
+        (0 until 15).map { i ->
+            val thread =
+                RiverPilotThread(
+                    "thread-$i",
+                    "Warp $i",
+                    "",
+                    "",
+                    Placement.Active,
+                    i,
+                    status = ThreadStatus.Idle,
+                    unread = false,
+                )
+            WarpSection(
+                "w$i",
+                "studio",
+                "w$i",
+                Placement.Active,
+                "Warp $i",
+                i,
+                listOf(ThreadRow("studio", "Studio Mac", true, thread, Attention.Idle, "Warp $i")),
+            )
+        }
+
+    @Test
+    @Config(qualifiers = "w411dp-h891dp")
+    fun arrangingExpandsAndDraggingAHandleMovesRatherThanClosesTheSheet() {
+        val actions = mutableListOf<Action>()
+        var closes = 0
+        val warps = manyWarps()
+        compose.setContent {
+            RiverPilotTheme {
+                ArrangeWarpsForm(
+                    Placement.Active,
+                    warps,
+                    online = true,
+                    act = { actions.add(it) },
+                    refresh = {},
+                    onClose = { closes++ },
+                )
+            }
+        }
+        val list = compose.onNodeWithTag("arrange-list")
+        val mediumTop = list.getBoundsInRoot().top
+        compose
+            .onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Expand))
+            .performSemanticsAction(SemanticsActions.Expand)
+        compose.waitForIdle()
+        val expandedTop = list.getBoundsInRoot().top
+        assertTrue(expandedTop < mediumTop)
+        val handle = compose.onNodeWithContentDescription("Reorder Warp 0")
+        val target = compose.onNodeWithContentDescription("Reorder Warp 4")
+        val distance =
+            target.fetchSemanticsNode().boundsInRoot.center -
+                handle.fetchSemanticsNode().boundsInRoot.center
+        handle.performTouchInput { swipe(center, center + distance) }
+        compose.waitForIdle()
+        assertEquals(listOf(Action.MoveWarp("w0", Placement.Active, "thread-5")), actions)
+        assertEquals(expandedTop, list.getBoundsInRoot().top)
+        assertEquals(0, closes)
+        compose.onNodeWithTag("arrange-close").performClick()
+        assertEquals(1, closes)
+    }
+
     @Test
     @Config(qualifiers = "w320dp-h420dp")
     fun overflowingWarpListDragAutoScrollsAndLandsOnScrolledTarget() {
-        val many =
-            (0 until 15).map { i ->
-                val thread =
-                    RiverPilotThread(
-                        "thread-$i",
-                        "Warp $i",
-                        "",
-                        "",
-                        Placement.Active,
-                        i,
-                        status = ThreadStatus.Idle,
-                        unread = false,
-                    )
-                WarpSection(
-                    "w$i",
-                    "studio",
-                    "w$i",
-                    Placement.Active,
-                    "Warp $i",
-                    i,
-                    listOf(
-                        ThreadRow("studio", "Studio Mac", true, thread, Attention.Idle, "Warp $i")
-                    ),
-                )
-            }
+        val many = manyWarps()
         val moves = mutableListOf<Action>()
         compose.setContent {
             RiverPilotTheme {

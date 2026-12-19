@@ -276,7 +276,7 @@ pub fn forget_team(root: &Path) -> Result<Vec<String>> {
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let has_undeliv: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.externalReplyDelivered')=0 AND COALESCE(json_extract(body,'$.outcome'),'')!='canceled' AND COALESCE(json_extract(body,'$.externalTeamCaller.requestId'),'')!='')",
+                crate::team_sharing::UNDELIVERED_EXTERNAL_REPLY_FENCE_SQL,
                 [],
                 |row| row.get(0),
             )?;

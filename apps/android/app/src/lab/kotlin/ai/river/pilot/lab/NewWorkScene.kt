@@ -26,7 +26,6 @@ import ai.river.pilot.ui.NewMessageDestination
 import ai.river.pilot.ui.NewMessageEditor
 import ai.river.pilot.ui.QuestionsContent
 import ai.river.pilot.ui.QueuedStart
-import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -123,7 +122,7 @@ private fun DraftScene(example: NewWorkExample) {
             recipient?.thread,
             choices.firstOrNull { it.key == recipient },
             connected = !example.offline,
-            queues = example.offline,
+            queuesStart = { example.offline },
             queuesSends = example.offline,
         )
     val close = { open(if (example.offline) "offline-threads" else "threads") }
@@ -291,7 +290,7 @@ private fun InboxScene(id: String, example: InboxExample) {
             details = { NeedDetails(card.need) },
         )
     }
-    BackHandler(enabled = selected != null, onBack = ::back)
+    ThreadsScene("threads")
     InboxScaffold(selected != null, ::back, { open("threads") }) {
         QuestionsContent(
             listOf(host),

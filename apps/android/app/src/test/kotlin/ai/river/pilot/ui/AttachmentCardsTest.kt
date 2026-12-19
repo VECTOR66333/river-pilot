@@ -1,14 +1,29 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.kit.Attachment
+import ai.river.pilot.kit.Capabilities
+import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.HostInfo
+import ai.river.pilot.kit.RelayTransport
+import ai.river.pilot.kit.RelayUpdate
+import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadStore
+import ai.river.pilot.kit.toJson
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.activity.ComponentDialog
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -17,11 +32,29 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -30,6 +63,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -160,6 +194,138 @@ class AttachmentCardsTest {
 
         compose.onNodeWithTag("remove-attachment").performClick()
         assertEquals(listOf(md), removed)
+    }
+
+    @Test
+    fun fileSheetScrollsUnderTheFixedHeaderAtDoubleTextSize() {
+        val file =
+            Attachment("/att/notes.txt", "Mobile release planning meeting notes.txt", "text/plain")
+        val text = (1..100).joinToString("\n") { "Line $it" }
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalDensity provides Density(LocalDensity.current.density, 2f)
+            ) {
+                RiverPilotTheme {
+                    AttachmentPreviewSheet(file, ShownFilePreview.Text(text, null), false, null) {}
+                }
+            }
+        }
+        val sheet = compose.onNodeWithTag("attachment-preview-sheet").getUnclippedBoundsInRoot()
+        assertTrue(sheet.height > 650.dp)
+        val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        val title = compose.onNode(hasText(file.name) and heading)
+        val header = title.assertIsDisplayed().getUnclippedBoundsInRoot()
+        val close = compose.onNodeWithText("Close").getUnclippedBoundsInRoot()
+        assertTrue(close.height >= 48.dp)
+        assertTrue(close.right <= header.left || close.bottom <= header.top)
+        val document = compose.onNodeWithText(text)
+        assertTrue(document.getUnclippedBoundsInRoot().width >= sheet.width - 32.dp)
+        document.performTouchInput { swipeUp() }
+        compose.waitForIdle()
+        val range =
+            document.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        assertTrue(range.value() > 0f)
+        assertEquals(header, title.getUnclippedBoundsInRoot())
+    }
+
+    @Test
+    fun backCancelsTheFileReadAndReopeningRetriesThenRevalidatesTheCachedPreview() {
+        val cancelled = CompletableDeferred<Unit>()
+        val reads = mutableListOf<JsonObject>()
+        val relay =
+            object : RelayTransport {
+                override val url = "fixture"
+                override val updates = Channel<RelayUpdate>(Channel.UNLIMITED)
+                override val hostConnections = MutableStateFlow(emptyMap<String, ConnectionState>())
+                override val openUpdate = RelayUpdate.State(ConnectionState.Open)
+
+                override suspend fun start() {
+                    updates.send(openUpdate)
+                    updates.send(RelayUpdate.Hosts(listOf(HostInfo("mac", "Mac", 1, "1"))))
+                }
+
+                override suspend fun close() {
+                    updates.close()
+                }
+
+                override suspend fun networkSwitched() = false
+
+                override suspend fun reconnectNow(fresh: Boolean) = false
+
+                override suspend fun call(
+                    host: String,
+                    name: String,
+                    args: JsonElement,
+                ): JsonElement {
+                    if (name == "snapshot") {
+                        return Snapshot(
+                                emptyList(),
+                                emptyList(),
+                                emptyList(),
+                                emptyMap(),
+                                capabilities = Capabilities(attachmentPreviews = true),
+                            )
+                            .toJson()
+                    }
+                    if (name != "read_attachment_preview") return JsonObject(emptyMap())
+                    reads += args.jsonObject
+                    return when (reads.size) {
+                        1 -> JsonObject(emptyMap()) // No automatic thumbnail.
+                        2 ->
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                cancelled.complete(Unit)
+                            }
+                        3 -> throw IOException("Preview unavailable")
+                        4 ->
+                            buildJsonObject {
+                                put("kind", "text")
+                                put("text", "Recovered notes")
+                                put("etag", "v1")
+                            }
+                        else -> buildJsonObject { put("unchanged", true) }
+                    }
+                }
+            }
+        val scope = MainScope()
+        val store = ThreadStore(relay, scope, Dispatchers.Main.immediate)
+        val file = Attachment("/att/notes.txt", "notes.txt", "text/plain")
+        try {
+            compose.runOnUiThread { store.start() }
+            compose.setContent {
+                RiverPilotTheme {
+                    AttachmentFileCard(file, PictureSource(store, "mac", "/repo"), compact = false)
+                }
+            }
+            val tile = compose.onNodeWithTag("attachment-card")
+            val sheet = hasTestTag("attachment-preview-sheet")
+            tile.performClick()
+            val progress = SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
+            compose.onNode(hasAnyAncestor(sheet) and progress).assertIsDisplayed()
+            compose.runOnIdle {
+                (ShadowDialog.getLatestDialog() as ComponentDialog)
+                    .onBackPressedDispatcher
+                    .onBackPressed()
+            }
+            compose.onNode(sheet).assertDoesNotExist()
+            assertTrue(cancelled.isCompleted)
+
+            tile.performClick()
+            compose.onNodeWithText("Preview unavailable").assertIsDisplayed()
+            compose.onNodeWithText("Close").performClick()
+            val body = compose.onNode(hasAnyAncestor(sheet) and hasText("Recovered notes"))
+            tile.performClick()
+            body.assertIsDisplayed()
+            compose.onNodeWithText("Close").performClick()
+            body.assertDoesNotExist()
+            tile.performClick()
+            body.assertIsDisplayed()
+            assertEquals(5, reads.size)
+            assertEquals("v1", reads.last().getValue("known").jsonPrimitive.content)
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

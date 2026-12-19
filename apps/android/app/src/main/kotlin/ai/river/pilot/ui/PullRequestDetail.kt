@@ -20,6 +20,8 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.Build
 import android.os.PersistableBundle
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -27,6 +29,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -39,8 +42,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -52,8 +57,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -84,10 +87,9 @@ internal fun PullRequestDetail(model: AppModel, opened: HostedPR, dismiss: () ->
     val row = current ?: opened
     val pr = row.pr
     val owner = hosts.firstOrNull { it.id == row.threadKey.host }
-    val online =
-        owner?.hasCurrentSnapshot == true &&
-            effectiveHostConnection(owner.id, connection, connections, pairings) ==
-                ConnectionState.Open
+    fun connected(id: String) =
+        effectiveHostConnection(id, connection, connections, pairings) == ConnectionState.Open
+    val online = owner?.hasCurrentSnapshot == true && connected(owner.id) && connected(row.hostId)
     val target =
         remember(current, online, hosts, connections, snapshots, generations) {
             if (online && current != null) board.target(current, store) else null
@@ -111,37 +113,34 @@ internal fun PullRequestDetail(model: AppModel, opened: HostedPR, dismiss: () ->
             !fresh -> stringResource(R.string.pr_checks_expired)
             else -> null
         }
-    // Keep confirmation across Dialog window recreation on density changes, but never
-    // across a different target, merge attempt or check expiry.
-    val choosing = remember(target, attempt, fresh) { mutableStateOf<MergeMethod?>(null) }
-    // A periodic refresh changing only lastCheckedAt must not dismiss a loaded log.
-    var log by
-        remember(opened, target?.ownerGeneration, target?.sourceGeneration, pr.checkDetails) {
-            mutableStateOf<PullRequestCheck?>(null)
-        }
-    val check = log
-    val back = { if (check != null) log = null else dismiss() }
-    Dialog(
-        onDismissRequest = back,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
+    key(opened) {
         PullRequestDetailContent(
             row = row,
             ownerName = owner?.name,
             target = target,
             obstacle = obstacle,
             attempt = attempt,
-            choosingMethod = choosing,
-            check = check,
-            onReadLog = { log = it },
             logContent = { source, item -> CheckLogView(model, source, item) },
-            back = back,
+            dismiss = dismiss,
             openThread = {
                 dismiss()
                 if (model.route != row.threadKey) model.open(row.threadKey)
             },
             onMerge = { source, method ->
-                if (legacy || (expires != null && expires > System.currentTimeMillis())) {
+                // A tap can beat recomposition. The store rechecks the exact row and generations.
+                fun stillConnected(id: String) =
+                    effectiveHostConnection(
+                        id,
+                        store.connection.value,
+                        store.hostConnections.value,
+                        model.pairingStatuses.value,
+                    ) == ConnectionState.Open
+                if (
+                    model.selectedPR == opened &&
+                        stillConnected(row.hostId) &&
+                        stillConnected(row.threadKey.host) &&
+                        (legacy || (expires != null && expires > System.currentTimeMillis()))
+                ) {
                     model.mergePR(source, method)
                 }
             },
@@ -156,33 +155,37 @@ internal fun PullRequestDetailContent(
     target: PullRequestTarget?,
     obstacle: String?,
     attempt: MergeAttempt?,
-    choosingMethod: MutableState<MergeMethod?>,
-    check: PullRequestCheck?,
-    onReadLog: (PullRequestCheck) -> Unit,
     logContent: @Composable (PullRequestTarget, PullRequestCheck) -> Unit,
-    back: () -> Unit,
+    dismiss: () -> Unit,
     openThread: () -> Unit,
     onMerge: (PullRequestTarget, MergeMethod) -> Unit,
     copyText: (String, String, Boolean) -> Unit = prClipboard(),
+    initialMethod: MergeMethod? = null,
+    initialCheck: PullRequestCheck? = null,
 ) {
     val pr = row.pr
     val outcome = attempt?.outcome
-    var choosing by choosingMethod
-    Surface(Modifier.fillMaxSize(), color = RiverPilotPalette.page) {
-        Column(Modifier.safeDrawingPadding().imePadding().padding(pagePadding)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    check?.name ?: "Pull request",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                )
-                TextButton(onClick = back, modifier = Modifier.testTag("pr-detail-done")) {
-                    Text(if (check == null) "Done" else "Back")
-                }
-            }
+    val canMerge = target != null && obstacle == null && attempt?.pending != true && outcome == null
+    // Keep selection above both sheet windows, but never carry approval to new evidence.
+    var choosing by remember(target, attempt, canMerge) { mutableStateOf(initialMethod) }
+    // A periodic refresh changing only lastCheckedAt must not dismiss a loaded log.
+    var log by
+        remember(target?.ownerGeneration, target?.sourceGeneration, pr.checkDetails) {
+            mutableStateOf(initialCheck)
+        }
+    val check = log
+    val listState = rememberLazyListState()
+    PilotSheet(onDismiss = dismiss, dismissOnBack = check == null) {
+        BackHandler(enabled = check != null) { log = null }
+        Column(Modifier.fillMaxSize()) {
+            SheetHeader(
+                title = if (check == null) "Pull request" else "Failed steps",
+                label = if (check == null) "Close" else "Back",
+                onNavigate = { if (check == null) dismiss() else log = null },
+                navigationModifier = Modifier.testTag("pr-detail-done"),
+            )
             if (check != null && target != null) {
-                logContent(target, check)
+                Column(Modifier.imePadding().padding(pagePadding)) { logContent(target, check) }
                 return@Column
             }
             val checks =
@@ -191,7 +194,8 @@ internal fun PullRequestDetailContent(
                 }
             LazyColumn(
                 Modifier.fillMaxSize().testTag("pr-detail"),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                state = listState,
+                contentPadding = pagePadding,
             ) {
                 item {
                     Caption(pr.url.removePrefix("https://github.com/").replace("/pull/", " #"))
@@ -210,17 +214,19 @@ internal fun PullRequestDetailContent(
                         }
                     }
                 }
-                item { SmallLabel("Checks", Modifier.semantics { heading() }) }
+                item {
+                    SmallLabel("Checks", Modifier.padding(vertical = 10.dp).semantics { heading() })
+                }
                 itemsIndexed(checks) { index, item ->
                     val canReadLog =
                         target != null &&
                             item.result == Result.Failed &&
                             !item.name.isNullOrBlank() &&
                             checks.singleOrNull { it.name == item.name } != null
-                    CheckRow(item, index, canReadLog) { onReadLog(item) }
+                    CheckRow(item, index, index == checks.lastIndex, canReadLog) { log = item }
                 }
                 item {
-                    CheckSummary(checks)
+                    Column(Modifier.padding(vertical = 10.dp)) { CheckSummary(checks) }
                     if (outcome != null) {
                         Text(
                             outcome.label,
@@ -228,18 +234,16 @@ internal fun PullRequestDetailContent(
                             color = RiverPilotPalette.success,
                         )
                     } else {
-                        Button(
-                            onClick = { choosing = MergeMethod.Squash },
-                            enabled =
-                                target != null && obstacle == null && attempt?.pending != true,
-                            modifier = Modifier.fillMaxWidth().testTag("pr-merge"),
-                        ) {
-                            Text(
+                        SheetAction(
+                            label =
                                 stringResource(
                                     if (attempt?.pending == true) R.string.pr_merging
                                     else R.string.pr_merge
-                                )
-                            )
+                                ),
+                            enabled = canMerge,
+                            modifier = Modifier.testTag("pr-merge"),
+                        ) {
+                            choosing = MergeMethod.Squash
                         }
                         if (obstacle != null) Caption(obstacle)
                         else if (attempt?.pending == false)
@@ -261,19 +265,22 @@ internal fun PullRequestDetailContent(
             }
         }
     }
-    val initial = choosing
-    if (initial != null && target != null && obstacle == null) {
-        MergeConfirmation(
-            target,
-            ownerName.orEmpty(),
+    val method = choosing
+    if (method != null && target != null && canMerge) {
+        MergeMethodSheet(
+            target = target,
+            computer = ownerName?.takeIf { it.isNotBlank() } ?: row.threadKey.host,
+            method = method,
+            onChoose = { choosing = it },
             onDismiss = { choosing = null },
-            initialMethod = initial,
-        ) { method ->
-            if (choosing != null) {
-                choosing = null
-                onMerge(target, method)
-            }
-        }
+            onConfirm = {
+                // Consume the visible choice before dispatch, even on two taps in one frame.
+                if (choosing == method) {
+                    choosing = null
+                    onMerge(target, method)
+                }
+            },
+        )
     }
 }
 
@@ -298,6 +305,7 @@ private fun CheckSummary(checks: List<PullRequestCheck>) {
 private fun CheckRow(
     check: PullRequestCheck,
     index: Int,
+    last: Boolean,
     canReadLog: Boolean,
     readLog: () -> Unit,
 ) {
@@ -310,10 +318,17 @@ private fun CheckRow(
             Result.Pending -> RiverPilotPalette.ink
             Result.Skipped -> RiverPilotPalette.muted
         }
-    Column {
-        HorizontalDivider()
+    // Keep the group lazy even on PRs with hundreds of checks.
+    val top = if (index == 0) 16.dp else 0.dp
+    val bottom = if (last) 16.dp else 0.dp
+    Column(
+        Modifier.background(RiverPilotPalette.card, RoundedCornerShape(top, top, bottom, bottom))
+    ) {
+        if (index > 0) SettingsDivider()
         Row(
-            Modifier.fillMaxWidth().padding(top = 6.dp).semantics(mergeDescendants = true) {},
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).semantics(
+                mergeDescendants = true
+            ) {},
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -337,7 +352,7 @@ private fun CheckRow(
                 )
             }
         }
-        FlowRow {
+        FlowRow(Modifier.padding(horizontal = 8.dp)) {
             if (failed) {
                 TextButton(
                     onClick = readLog,
@@ -401,19 +416,111 @@ private fun GithubLink(url: String, title: String) {
 }
 
 @Composable
+private fun MergeMethodSheet(
+    target: PullRequestTarget,
+    computer: String,
+    method: MergeMethod,
+    onChoose: (MergeMethod) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    PilotSheet(onDismiss = onDismiss) {
+        SheetHeader(
+            title = "Merge pull request?",
+            label = stringResource(R.string.common_cancel),
+            onNavigate = onDismiss,
+            navigationModifier = Modifier.testTag("pr-merge-cancel"),
+        )
+        Column(
+            Modifier.weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Column {
+                Text(target.row.pr.title, style = MaterialTheme.typography.titleSmall)
+                Caption(target.row.pr.url)
+            }
+            SheetGroup(Modifier.selectableGroup()) {
+                MergeMethods(method, grouped = true, onChoose = onChoose)
+            }
+            MergeWarning(computer)
+            SheetAction(method.title, Modifier.testTag("pr-merge-confirm"), onClick = onConfirm)
+        }
+    }
+}
+
+@Composable
+private fun MergeWarning(computer: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.pr_merge_warning), style = MaterialTheme.typography.titleSmall)
+        Caption(stringResource(R.string.pr_merge_consequences, computer))
+    }
+}
+
+@Composable
+private fun MergeMethods(method: MergeMethod, grouped: Boolean, onChoose: (MergeMethod) -> Unit) {
+    for (choice in MergeMethod.entries) {
+        val selected = method == choice
+        val modifier =
+            Modifier.selectable(selected, role = Role.RadioButton) { onChoose(choice) }
+                .testTag("pr-method-${choice.wire}")
+        if (grouped) {
+            if (choice != MergeMethod.entries.first()) SettingsDivider()
+            SettingsRow(modifier) {
+                if (LocalDensity.current.fontScale <= 1.3f) {
+                    val glyph =
+                        when (choice) {
+                            MergeMethod.Squash -> R.drawable.ic_pr_squash
+                            MergeMethod.Rebase -> R.drawable.ic_pr_rebase
+                            MergeMethod.Merge -> R.drawable.ic_pr_merge
+                        }
+                    Icon(painterResource(glyph), null, tint = RiverPilotPalette.muted)
+                }
+                MergeMethodLabel(choice, Modifier.weight(1f))
+                if (selected) Icon(Icons.Filled.Check, null) else Spacer(Modifier.size(24.dp))
+            }
+        } else {
+            Row(
+                modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = selected, onClick = null)
+                MergeMethodLabel(choice, Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MergeMethodLabel(choice: MergeMethod, modifier: Modifier) {
+    Column(modifier) {
+        Text(choice.title, style = MaterialTheme.typography.titleSmall)
+        Caption(
+            stringResource(
+                when (choice) {
+                    MergeMethod.Squash -> R.string.pr_squash_history
+                    MergeMethod.Rebase -> R.string.pr_rebase_history
+                    MergeMethod.Merge -> R.string.pr_merge_history
+                }
+            )
+        )
+    }
+}
+
+@Composable
 internal fun MergeConfirmation(
     target: PullRequestTarget,
     computer: String,
     onDismiss: () -> Unit,
-    initialMethod: MergeMethod = MergeMethod.Squash,
     onConfirm: (MergeMethod) -> Unit,
 ) {
-    var method by remember(target) { mutableStateOf(initialMethod) }
-    AlertDialog(
+    var method by remember(target) { mutableStateOf(MergeMethod.Squash) }
+    CompactDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Merge pull request?") },
+        title = "Merge pull request?",
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+            Column(Modifier.selectableGroup()) {
                 Text(target.row.pr.title)
                 Caption(target.row.pr.url)
                 Text(
@@ -422,45 +529,18 @@ internal fun MergeConfirmation(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(stringResource(R.string.pr_merge_consequences, computer))
-                for (choice in MergeMethod.entries) {
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .heightIn(min = RiverPilotMetrics.touchTarget)
-                            .selectable(
-                                method == choice,
-                                role = Role.RadioButton,
-                                onClick = { method = choice },
-                            )
-                            .testTag("pr-method-${choice.wire}"),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = method == choice, onClick = null)
-                        Column(Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp)) {
-                            Text(choice.title, style = MaterialTheme.typography.titleSmall)
-                            Caption(
-                                stringResource(
-                                    when (choice) {
-                                        MergeMethod.Squash -> R.string.pr_squash_history
-                                        MergeMethod.Rebase -> R.string.pr_rebase_history
-                                        MergeMethod.Merge -> R.string.pr_merge_history
-                                    }
-                                )
-                            )
-                        }
-                    }
-                }
+                MergeMethods(method, grouped = false) { method = it }
             }
         },
-        confirmButton = {
-            TextButton(
-                onClick = { onConfirm(method) },
-                modifier = Modifier.testTag("pr-merge-confirm"),
-            ) {
-                Text(method.title)
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+    ) {
+        DialogAction("Cancel", onDismiss)
+        DialogAction(
+            method.title,
+            { onConfirm(method) },
+            Modifier.testTag("pr-merge-confirm"),
+            primary = true,
+        )
+    }
 }
 
 @Composable
@@ -481,34 +561,45 @@ private fun CheckLogView(model: AppModel, target: PullRequestTarget, check: Pull
     val content = log
     if (loading) CircularProgressIndicator()
     else if (content == null || content.lines.isEmpty()) {
-        Caption("No log available for this check.")
-        GithubLink(target.row.pr.url, "Open on GitHub")
-    } else CheckLogContent(content)
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            check.name?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
+            Caption("No log available for this check.")
+            GithubLink(target.row.pr.url, "Open on GitHub")
+        }
+    } else CheckLogContent(content, check.name)
 }
 
 @Composable
 internal fun CheckLogContent(
     content: CheckLog,
+    checkName: String?,
     initialQuery: String = "",
     initialMatch: Int = 0,
     copy: (String, String, Boolean) -> Unit = prClipboard(),
 ) {
-    if (content.truncated) Caption("Showing a shortened log.")
-    val copyText = content.copyText
-    if (copyText != null) {
-        CopyPrText(
-            stringResource(R.string.pr_copy_log),
-            copyText,
-            "pr-copy-log",
-            sensitive = true,
-            copyText = copy,
-        )
-    } else Caption(stringResource(R.string.pr_log_oversized))
-    LogSearch(content.lines, initialQuery, initialMatch)
+    LogSearch(content.lines, initialQuery, initialMatch, checkName) {
+        if (content.truncated) Caption("Showing a shortened log.")
+        val copyText = content.copyText
+        if (copyText != null) {
+            CopyPrText(
+                stringResource(R.string.pr_copy_log),
+                copyText,
+                "pr-copy-log",
+                sensitive = true,
+                copyText = copy,
+            )
+        } else Caption(stringResource(R.string.pr_log_oversized))
+    }
 }
 
 @Composable
-internal fun LogSearch(lines: List<String>, initialQuery: String = "", initialMatch: Int = 0) {
+internal fun LogSearch(
+    lines: List<String>,
+    initialQuery: String = "",
+    initialMatch: Int = 0,
+    checkName: String? = null,
+    actions: (@Composable () -> Unit)? = null,
+) {
     val state = rememberLazyListState()
     var query by remember { mutableStateOf(initialQuery) }
     val search = query.trim()
@@ -530,36 +621,66 @@ internal fun LogSearch(lines: List<String>, initialQuery: String = "", initialMa
     }
     val line = matches.getOrNull(selected)
     var offset by remember(line, search) { mutableIntStateOf(0) }
-    LaunchedEffect(line, search, offset) { if (line != null) state.scrollToItem(line, offset) }
-    OutlinedTextField(
-        query,
-        { query = it.take(128) },
-        Modifier.fillMaxWidth().testTag("pr-log-search"),
-        singleLine = true,
-        label = { Text("Find in log") },
-    )
-    if (query.isNotBlank())
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Caption(
-                if (matches.isEmpty()) "No matches" else "${selected + 1} of ${matches.size}",
-                Modifier.weight(1f)
-                    .testTag(if (matches.isEmpty()) "pr-log-no-match" else "pr-log-match"),
+    val hasHeader = checkName != null || actions != null
+    LaunchedEffect(line, search, offset, hasHeader) {
+        if (line != null) state.scrollToItem(if (hasHeader) line + 1 else line, offset)
+    }
+    // Keep results visible even when the keyboard leaves less space than the search controls need.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        Column(Modifier.heightIn(max = maxHeight * 0.6f).verticalScroll(rememberScrollState())) {
+            OutlinedTextField(
+                query,
+                { query = it.take(128) },
+                Modifier.fillMaxWidth().testTag("pr-log-search"),
+                singleLine = true,
+                label = { Text("Find in log") },
             )
-            if (matches.isNotEmpty()) {
-                IconButton(onClick = { selected = (selected + matches.size - 1) % matches.size }) {
-                    Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.pr_previous_match))
+            if (query.isNotBlank())
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Caption(
+                        if (matches.isEmpty()) "No matches"
+                        else "${selected + 1} of ${matches.size}",
+                        Modifier.weight(1f)
+                            .testTag(if (matches.isEmpty()) "pr-log-no-match" else "pr-log-match"),
+                    )
+                    if (matches.isNotEmpty()) {
+                        IconButton(
+                            onClick = { selected = (selected + matches.size - 1) % matches.size }
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowUp,
+                                stringResource(R.string.pr_previous_match),
+                            )
+                        }
+                        IconButton(onClick = { selected = (selected + 1) % matches.size }) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowDown,
+                                stringResource(R.string.pr_next_match),
+                            )
+                        }
+                    }
                 }
-                IconButton(onClick = { selected = (selected + 1) % matches.size }) {
-                    Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.pr_next_match))
-                }
-            }
         }
+    }
     SelectionContainer {
         LazyColumn(
             Modifier.fillMaxSize().testTag("pr-check-log"),
             state = state,
             contentPadding = PaddingValues(vertical = 8.dp),
         ) {
+            // Job names can be much longer than the viewport at large reading sizes.
+            if (hasHeader)
+                item {
+                    Column {
+                        actions?.invoke()
+                        if (checkName != null)
+                            Text(
+                                checkName,
+                                Modifier.padding(bottom = 8.dp),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                    }
+                }
             itemsIndexed(lines) { index, text ->
                 val start = if (line == index) text.indexOf(search, ignoreCase = true) else -1
                 val marked =

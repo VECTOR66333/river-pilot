@@ -22,6 +22,11 @@ internal data class PilotColors(
     val unread: Color,
     val error: Color,
     val success: Color,
+    val control: Color = inset,
+    val controlBorder: Color = border,
+    val code: Color = inset,
+    val ink: Color = if (canvas.luminance() < 0.5f) Color(0xFFEBE8E1) else Color(0xFF1F1F1E),
+    val quiet: Color = if (canvas.luminance() < 0.5f) Color(0x33ECEAE4) else Color(0x331B1B1A),
 ) {
     fun material(base: ColorScheme) =
         base.copy(
@@ -51,20 +56,26 @@ internal fun PaletteChoice.colors(dark: Boolean, pureBlack: Boolean): PilotColor
     fun tone(light: Int, night: Int) = Color(0xFF000000.toInt() or if (dark) night else light)
     val colors =
         when (this) {
+            // RiverPilot/Assets.xcassets/Theme on iOS. Selected is the user's bubble.
             PaletteChoice.Default ->
                 PilotColors(
-                    page = tone(0xF3F2EE, 0x0E0E0D),
-                    canvas = tone(0xFAFAF9, 0x141414),
-                    card = tone(0xFDFCFA, 0x181817),
-                    inset = tone(0xF0EFEB, 0x232322),
-                    selected = tone(0xEDEDEB, 0x2A2A2A),
-                    muted = tone(0x595C57, 0xABABAB),
-                    subtle = tone(0x8D8E89, 0x76756F),
-                    border = if (dark) Color(0x1CECEAE4) else Color(0x1C1E1E1C),
+                    page = tone(0xEAECF1, 0x17181C),
+                    canvas = tone(0xFFFFFF, 0x131417),
+                    card = tone(0xFFFFFF, 0x1D1F24),
+                    inset = tone(0xE6E8ED, 0x2C3038),
+                    selected = tone(0xDFE3EC, 0x282C35),
+                    muted = tone(0x4D535C, 0x989EA8),
+                    subtle = tone(0x5A606A, 0x6E7480),
+                    border = tone(0xDCDEE4, 0x24272F),
                     accent = tone(0x303030, 0xE3E3E3),
-                    unread = tone(0x2563EB, 0x6AA9FF),
-                    error = tone(0xA04635, 0xEFAC9B),
-                    success = tone(0x3A7D44, 0x7FC48A),
+                    unread = tone(0x0A63D6, 0x78B8FF),
+                    error = tone(0xB3372B, 0xF79A8E),
+                    success = tone(0x1A7741, 0x5FC67F),
+                    control = tone(0xF3F4F7, 0x23262C),
+                    controlBorder = tone(0x7D828B, 0x5A5E68),
+                    code = tone(0xEFF1F5, 0x1E2127),
+                    ink = tone(0x17191C, 0xE1E3E8),
+                    quiet = tone(0x17191C, 0xE1E3E8).copy(alpha = 0.2f),
                 )
             PaletteChoice.RiverPilot ->
                 PilotColors(
@@ -157,7 +168,7 @@ internal object RiverPilotPalette {
         @Composable get() = if (dark) Color.White else Color.Black
 
     val ink: Color
-        @Composable get() = if (dark) Color(0xFFEBE8E1) else Color(0xFF1F1F1E)
+        @Composable get() = colors.ink
 
     val border: Color
         @Composable get() = colors.border
@@ -169,7 +180,7 @@ internal object RiverPilotPalette {
         @Composable get() = colors.subtle
 
     val quiet: Color
-        @Composable get() = if (dark) Color(0x33ECEAE4) else Color(0x331B1B1A)
+        @Composable get() = colors.quiet
 
     val error: Color
         @Composable get() = colors.error

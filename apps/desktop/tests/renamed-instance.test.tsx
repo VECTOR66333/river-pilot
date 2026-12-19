@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { PrivacySettings, promptUpdates } from '../src/PrivacySettings';
+import { PrivacySettings } from '../src/PrivacySettings';
 import { UpdateDialog, type Updates } from '../src/UpdateControls';
 import { installReviewedUpdate, stagedKey, type UpdateStatus } from '../src/updateInstall';
 
@@ -73,8 +73,7 @@ describe('renamed side-by-side instance UI', () => {
     expect(install).not.toHaveBeenCalled();
   });
 
-  it('explains disabled updates in PrivacySettings and skips automatic-update prompting', () => {
-    expect(promptUpdates(false, { automatic: true })).toBeUndefined();
+  it('explains disabled updates in PrivacySettings', () => {
     const html = renderToStaticMarkup(
       <PrivacySettings
         updates={{ automatic: true }}

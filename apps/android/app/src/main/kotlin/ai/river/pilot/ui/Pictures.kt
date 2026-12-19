@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -78,6 +79,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -1109,7 +1111,7 @@ internal fun AttachmentFileCard(
     val canOpen = source != null && source.reads(attachment.path) && attachment.path.isNotEmpty()
     AttachmentFileTile(attachment, preview, compact, modifier, onOpen = if (canOpen) ({ opened = true }) else null)
     if (opened && source != null) {
-        AttachmentFilePreviewDialog(
+        AttachmentFilePreviewSheet(
             attachment = attachment,
             source = source,
             initial = preview,
@@ -1200,7 +1202,7 @@ internal fun AttachmentFileTile(
 }
 
 @Composable
-private fun AttachmentFilePreviewDialog(
+private fun AttachmentFilePreviewSheet(
     attachment: Attachment,
     source: PictureSource,
     initial: ShownFilePreview?,
@@ -1288,89 +1290,63 @@ private fun AttachmentFilePreviewDialog(
         }
     }
 
-    AttachmentPreviewDialog(attachment, active, loading, failed, onDismiss)
+    AttachmentPreviewSheet(attachment, active, loading, failed, onDismiss)
 }
 
 @Composable
-internal fun AttachmentPreviewDialog(
+internal fun AttachmentPreviewSheet(
     attachment: Attachment,
     active: ShownFilePreview?,
     loading: Boolean,
     failed: String?,
     onDismiss: () -> Unit,
 ) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize().padding(16.dp).testTag("attachment-preview-dialog"),
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface,
-        ) {
-            Column(Modifier.fillMaxSize()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FileTypeIcon(category = attachment.visualCategory, size = 16.dp)
-                    Text(
-                        attachment.name,
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    TextButton(onClick = onDismiss) {
-                        Text("Close")
+    PilotSheet(onDismiss = onDismiss) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.9f).testTag("attachment-preview-sheet")) {
+            SheetHeader(attachment.name, onDismiss)
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                when (val shown = active) {
+                    is ShownFilePreview.PageBitmap -> {
+                        val image = remember(shown.bitmap) { shown.bitmap.asImageBitmap() }
+                        Image(
+                            image,
+                            contentDescription = attachment.name,
+                            modifier = Modifier.fillMaxSize().padding(12.dp).testTag("picture-whole"),
+                            contentScale = ContentScale.Fit,
+                        )
                     }
-                }
-                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    when (val shown = active) {
-                        is ShownFilePreview.PageBitmap -> {
-                            val image = remember(shown.bitmap) { shown.bitmap.asImageBitmap() }
-                            Image(
-                                image,
-                                contentDescription = attachment.name,
-                                modifier = Modifier.fillMaxSize().padding(12.dp).testTag("picture-whole"),
-                                contentScale = ContentScale.Fit,
+                    is ShownFilePreview.Text ->
+                        Text(
+                            shown.text,
+                            Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(vertical = 16.dp),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = TextDirection.ContentOrLtr,
+                            ),
+                        )
+                    is ShownFilePreview.Binary ->
+                        BinaryBadgeBody(
+                            category = attachment.visualCategory,
+                            kind = attachment.fileKind,
+                            size = shown.size,
+                            compact = false,
+                        )
+                    else ->
+                        if (loading) {
+                            CircularProgressIndicator()
+                        } else {
+                            Text(
+                                failed ?: attachment.fileKind,
+                                Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium,
                             )
                         }
-                        is ShownFilePreview.Text -> {
-                            Column(
-                                Modifier
-                                    .fillMaxSize()
-                                    .padding(16.dp)
-                                    .verticalScroll(rememberScrollState()),
-                            ) {
-                                Text(
-                                    shown.text,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                            }
-                        }
-                        is ShownFilePreview.Binary ->
-                            BinaryBadgeBody(
-                                category = attachment.visualCategory,
-                                kind = attachment.fileKind,
-                                size = shown.size,
-                                compact = false,
-                            )
-                        else ->
-                            if (loading) {
-                                CircularProgressIndicator()
-                            } else {
-                                Text(
-                                    failed ?: attachment.fileKind,
-                                    Modifier.padding(24.dp),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                            }
-                    }
                 }
             }
         }

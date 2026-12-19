@@ -403,7 +403,6 @@ import { StatusDock } from './StatusDock';
 import { useChatgpt, useChatgptOffered } from './ChatgptControls';
 import { SetupAddProvider } from './SetupAddProvider';
 import { Welcome, type WelcomeState } from './Welcome';
-import { PrivacyPrompt, promptUpdates } from './PrivacySettings';
 import { usePresets } from './ProviderSettings';
 import { askModelAvailability, useModelAvailability } from './model-availability';
 import { ensureModelCatalog, HOST_MODELS, loadedModels } from './model-catalog';
@@ -1321,20 +1320,6 @@ export function App() {
   const setUpWelcome = useCallback(async (patch: Record<string, unknown>) => {
     await act({ action: 'set_config', patch });
   }, []);
-  const answerPrivacy = useCallback(
-    async (automaticUpdates: boolean) => {
-      try {
-        await act({
-          action: 'set_config',
-          patch: { updates: { automatic: automaticUpdates, asked: true } },
-        });
-      } catch (error) {
-        fail(error);
-        throw error;
-      }
-    },
-    [fail],
-  );
   const zoomAction = useEffectEvent((event: KeyboardEvent) => resolve(config, event)?.action);
   useEffect(() => attachUiZoom(zoomAction, fail), [fail]);
   // A touchpad pinch on Linux, which the host takes from WebKitGTK (`pinch.rs`).
@@ -6499,11 +6484,6 @@ export function App() {
           fail={fail}
         />
       )}
-      <PrivacyPrompt
-        known={updates.status !== null || !!updates.error}
-        updates={promptUpdates(canUpdate, config.updates)}
-        answer={answerPrivacy}
-      />
       <Toast />
       <InstantTooltip />
       <LinkHoverBar />

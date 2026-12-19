@@ -35,6 +35,17 @@ class ChatInteractionTest {
     private fun tag(name: String) = compose.onNodeWithTag(name)
 
     @Test
+    fun closingFilePreviewReturnsToTheConversationWithItsStagedFile() {
+        show("file-preview")
+        tag("attachment-preview-sheet").assertIsDisplayed()
+        compose.onNodeWithText("Checkpoint review", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        tag("attachment-preview-sheet").assertDoesNotExist()
+        tag("composer").assertIsDisplayed()
+        tag("remove-attachment").performClick().assertDoesNotExist()
+    }
+
+    @Test
     fun queueEditSurvivesStressLabelsAndSendsIntoTranscript() {
         var longText by mutableStateOf(false)
         show("queue") { longText }

@@ -283,77 +283,73 @@ internal fun PairingContent(
 
     BackHandler(enabled = previous != null) { previous?.let { page = it } }
 
-    Box(Modifier.fillMaxSize().testTag("pairing-screen")) {
-        LaunchGround(Modifier.fillMaxSize())
-        if (isPairing) {
-            PairingProgress(state, onCancel, offline)
-        } else {
-            AnimatedContent(
-                targetState = page,
-                transitionSpec = {
-                    if (reducedMotion) fadeIn(tween(0)) togetherWith fadeOut(tween(0))
-                    else fadeIn(tween(260)) togetherWith fadeOut(tween(200))
-                },
-                label = "Pairing wizard page",
-            ) { current ->
-                when (current) {
-                    PairingPage.Welcome ->
-                        PairingWelcome(
-                            reducedMotion = reducedMotion,
-                            onNext = { page = PairingPage.Computer },
-                        )
-                    PairingPage.Computer ->
-                        PairingComputerStep(
-                            notice = if (adding) null else notice,
-                            hostName = targetHostName,
-                            reducedMotion = reducedMotion,
-                            onNext = {
-                                // Back from making a code: take whatever the camera sees, even the
-                                // last one.
-                                entry.resetScans()
-                                page = PairingPage.Scan
-                            },
-                        )
-                    PairingPage.Scan ->
-                        PairingScanStep(
-                            entry = entry,
-                            failed = state as? AppModel.PairingState.Failed,
-                            isActive = { page == PairingPage.Scan },
-                            isBusy = isBusy,
-                            onPair = onPair,
-                            openSettings = openSettings,
-                            readClipboard = readClipboard,
-                        )
+    Column(Modifier.fillMaxSize().testTag("pairing-screen")) {
+        if (adding && onClose != null) {
+            SheetHeader(
+                "Add a computer",
+                { if (previous != null) page = previous else onClose() },
+                label = if (previous == null && targetHostName != null) "Close" else "Back",
+                navigationModifier =
+                    Modifier.testTag(if (previous == null) "add-computer-back" else "pairing-back"),
+            )
+        }
+        Box(Modifier.fillMaxSize()) {
+            LaunchGround(Modifier.fillMaxSize())
+            if (isPairing) {
+                PairingProgress(state, onCancel, offline)
+            } else {
+                AnimatedContent(
+                    targetState = page,
+                    transitionSpec = {
+                        if (reducedMotion) fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                        else fadeIn(tween(260)) togetherWith fadeOut(tween(200))
+                    },
+                    label = "Pairing wizard page",
+                ) { current ->
+                    when (current) {
+                        PairingPage.Welcome ->
+                            PairingWelcome(
+                                reducedMotion = reducedMotion,
+                                onNext = { page = PairingPage.Computer },
+                            )
+                        PairingPage.Computer ->
+                            PairingComputerStep(
+                                notice = if (adding) null else notice,
+                                hostName = targetHostName,
+                                reducedMotion = reducedMotion,
+                                onNext = {
+                                    // Back from making a code: take whatever the camera sees, even
+                                    // the
+                                    // last one.
+                                    entry.resetScans()
+                                    page = PairingPage.Scan
+                                },
+                            )
+                        PairingPage.Scan ->
+                            PairingScanStep(
+                                entry = entry,
+                                failed = state as? AppModel.PairingState.Failed,
+                                isActive = { page == PairingPage.Scan },
+                                isBusy = isBusy,
+                                onPair = onPair,
+                                openSettings = openSettings,
+                                readClipboard = readClipboard,
+                            )
+                    }
                 }
             }
-        }
 
-        // Top navigation chrome over the navy/camera background.
-        if (previous != null || (adding && onClose != null)) {
-            Box(
-                Modifier.fillMaxWidth()
-                    .statusBarsPadding()
-                    .heightIn(min = RiverPilotMetrics.topBarHeight)
-                    .padding(horizontal = 12.dp)
-            ) {
-                if (previous != null) {
+            // Top navigation chrome over the navy/camera background.
+            if (!adding && previous != null) {
+                Box(
+                    Modifier.fillMaxWidth()
+                        .statusBarsPadding()
+                        .heightIn(min = RiverPilotMetrics.topBarHeight)
+                        .padding(horizontal = 12.dp)
+                ) {
                     LaunchBackButton(
                         onClick = { page = previous },
                         modifier = Modifier.align(Alignment.CenterStart).testTag("pairing-back"),
-                    )
-                } else if (adding && onClose != null) {
-                    LaunchBackButton(
-                        onClick = onClose,
-                        modifier =
-                            Modifier.align(Alignment.CenterStart).testTag("add-computer-back"),
-                    )
-                }
-                if (adding) {
-                    Text(
-                        "Add a computer",
-                        modifier = Modifier.align(Alignment.Center).semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = LaunchTheme.ink,
                     )
                 }
             }

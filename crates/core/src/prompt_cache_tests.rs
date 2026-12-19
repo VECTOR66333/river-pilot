@@ -187,7 +187,7 @@ fn rows() -> Vec<Row> {
             api: Api::Responses,
             shape: openai.clone(),
             seat: true,
-            models: &["gpt-6.2-astra", "gpt-6.2-sol"],
+            models: &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
             system: SystemPrompt::LeadingDeveloper,
             cache_key: CacheKey::Thread,
         },

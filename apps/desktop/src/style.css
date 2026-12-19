@@ -6216,35 +6216,6 @@ body,
   color: var(--text);
   font-size: 11px;
 }
-.privacy-prompt {
-  position: fixed;
-  right: 16px;
-  bottom: 40px;
-  z-index: 30;
-  width: min(380px, calc(100vw - 32px));
-  max-height: calc(100vh - 80px);
-  overflow: auto;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-  box-shadow: 0 4px 16px #0003;
-  font-size: 12px;
-}
-.privacy-prompt h3 {
-  margin: 0 0 8px;
-  font-size: 14px;
-}
-.privacy-prompt p {
-  margin: 0 0 8px;
-}
-.privacy-prompt p.muted {
-  margin-left: 22px;
-  color: var(--muted);
-}
-.privacy-prompt .row {
-  justify-content: flex-end;
-}
 .status-dock {
   /* The pin's place, a few pixels in from the window's edge or past its rounded corner. */
   --status-pin-right: max(6px, calc(var(--display-corner-right, 0px) / var(--ui-zoom, 1)));

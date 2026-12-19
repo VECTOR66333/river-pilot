@@ -118,6 +118,19 @@ impl SavedListing {
         })
     }
 
+    /// The model ids `provider`, configured as it is now, listed.
+    pub fn models(&self, provider: &Provider) -> Vec<String> {
+        let prefix = format!("{}/", provider.id);
+        self.providers
+            .get(&provider.id)
+            .filter(|saved| saved.fingerprint == fingerprint(provider))
+            .into_iter()
+            .flat_map(|saved| &saved.references)
+            .filter_map(|reference| reference.strip_prefix(&prefix))
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Whether `other` names the same references for the same providers,
     /// whenever it was listed: nothing to write.
     pub fn names_the_same(&self, other: &Self) -> bool {

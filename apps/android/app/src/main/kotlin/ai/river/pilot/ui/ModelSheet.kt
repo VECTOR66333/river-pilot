@@ -7,7 +7,7 @@ import ai.river.pilot.kit.ModelList
 import ai.river.pilot.kit.ModelSettings
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.ThreadKey
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,7 +33,13 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
-import androidx.compose.material3.RadioButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Icon
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -134,22 +140,13 @@ internal fun ModelPickerContent(
     var query by remember(key) { mutableStateOf(initialQuery) }
     var applying by remember(key) { mutableStateOf(false) }
     var refused by remember(key) { mutableStateOf(false) }
-    ModalBottomSheet(
-        onDismissRequest = { if (!applying) onDismiss() },
-        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
-        sheetGesturesEnabled = !applying,
-        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !applying, shouldDismissOnClickOutside = !applying),
-    ) {
+    PilotSheet(onDismiss, locked = applying) {
+        SheetHeader("Model", onDismiss, label = stringResource(R.string.common_cancel), enabled = !applying)
         BoxWithConstraints(Modifier.fillMaxWidth().imePadding()) {
-            val listMaxHeight = (maxHeight * 0.42f).coerceIn(120.dp, 280.dp)
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = RiverPilotMetrics.pageMargin).testTag("model-sheet"),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Model", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onDismiss, enabled = !applying) { Text("Cancel") }
-                }
                 when (val shown = catalog) {
                     ModelCatalog.Loading ->
                         Box(Modifier.fillMaxWidth().height(240.dp), contentAlignment = Alignment.Center) {
@@ -174,48 +171,40 @@ internal fun ModelPickerContent(
                         val option = list.option(picked.model)
                         val focus = LocalFocusManager.current
                         val rows = remember(list, current.model, query) { list.listed(current.model, query) }
-                        // In short windows, scroll the options instead of squeezing the models to
-                        // zero height.
-                        Column(
-                            Modifier.fillMaxWidth()
-                                .weight(1f, fill = false)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            RiverPilotTextField(query, { query = it }, "Search models", Modifier.fillMaxWidth().testTag("model-search"))
-                            LazyColumn(
-                                Modifier.fillMaxWidth().heightIn(max = listMaxHeight).selectableGroup(),
-                                contentPadding = PaddingValues(vertical = 4.dp),
-                            ) {
-                                if (rows.isEmpty()) item { Text("No model matches.", Modifier.testTag("model-empty"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                                items(rows, key = { it.id }) { row ->
-                                    Row(
+                        val efforts = option?.efforts.orEmpty()
+                        val windows = option?.contextWindows.orEmpty()
+                        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).selectableGroup()) {
+                            item {
+                                RiverPilotTextField(query, { query = it }, "Search models", Modifier.fillMaxWidth().padding(bottom = 8.dp).testTag("model-search"), enabled = !applying)
+                            }
+                            if (rows.isEmpty()) item { Text("No model matches.", Modifier.testTag("model-empty"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                            itemsIndexed(rows, key = { _, row -> row.id }) { index, row ->
+                                Column(Modifier.clip(groupShape(index == 0, index == rows.lastIndex)).background(RiverPilotPalette.card)) {
+                                    if (index > 0) SettingsDivider()
+                                    SettingsRow(
                                         Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = RiverPilotMetrics.touchTarget)
-                                            .selectable(selected = row.id == picked.model, role = Role.RadioButton) {
+                                            .selectable(selected = row.id == picked.model, enabled = !applying, role = Role.RadioButton) {
                                                 focus.clearFocus()
                                                 // An effort or window the new model does not take falls back, as on the desktop.
                                                 chosen = ModelSettings(row.id, list.effort(row.id, picked.effort), list.window(row.id, picked.contextWindow))
                                             }.testTag("model-${row.id}"),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        RadioButton(selected = row.id == picked.model, onClick = null)
                                         Column(Modifier.weight(1f)) {
-                                            Text(row.id, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(row.id)
                                             val default = if (thread == null && row.id == list.defaultModel) stringResource(R.string.destination_default) else null
                                             val detail = listOfNotNull(row.owner, default).joinToString(stringResource(R.string.conversation_detail_separator))
                                             if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
+                                        if (row.id == picked.model) Icon(Icons.Filled.Check, null)
                                     }
                                 }
                             }
-                            val efforts = option?.efforts.orEmpty()
+                            item {
                             if (efforts.isNotEmpty()) {
                                 Choices("Reasoning effort") {
                                     for (effort in efforts) {
                                         FilterChip(
+                                            enabled = !applying,
                                             selected = effort == picked.effort,
                                             onClick = { chosen = picked.copy(effort = effort) },
                                             label = { Text(effort) },
@@ -224,10 +213,10 @@ internal fun ModelPickerContent(
                                     }
                                 }
                             }
-                            val windows = option?.contextWindows.orEmpty()
                             if (windows.size > 1) {
                                 Choices("Context window") {
                                     FilterChip(
+                                            enabled = !applying,
                                         selected = picked.contextWindow == null || picked.contextWindow == windows[0],
                                         onClick = { chosen = picked.copy(contextWindow = null) },
                                         label = { Text("Default (${ModelList.windowLabel(windows[0])})") },
@@ -235,6 +224,7 @@ internal fun ModelPickerContent(
                                     )
                                     for (window in windows.drop(1)) {
                                         FilterChip(
+                                            enabled = !applying,
                                             selected = picked.contextWindow == window,
                                             onClick = { chosen = picked.copy(contextWindow = window) },
                                             label = { Text(ModelList.windowLabel(window)) },
@@ -243,13 +233,10 @@ internal fun ModelPickerContent(
                                     }
                                 }
                             }
+                            }
                         }
                         if (refused) Text("The computer did not make the change. Try again.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        Row(
-                            Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                        Column(Modifier.fillMaxWidth().padding(bottom = 12.dp).heightIn(max = this@BoxWithConstraints.maxHeight / 2).verticalScroll(rememberScrollState())) {
                             if (reset != null)
                                 TextButton(
                                     onClick = {
@@ -257,31 +244,28 @@ internal fun ModelPickerContent(
                                         onDismiss()
                                     },
                                     enabled = !applying,
-                                    modifier = Modifier.weight(1f).testTag("model-reset"),
+                                    modifier = Modifier.fillMaxWidth().testTag("model-reset"),
                                 ) {
                                     Text(stringResource(R.string.destination_reset_model))
                                 }
-                            Button(
+                            SheetAction(
+                                label = if (thread == null) stringResource(R.string.destination_use_model) else if (applying) "Applying…" else "Apply",
                                 enabled = picked.model.isNotBlank() && (thread == null || picked != current) && !applying,
-                                modifier = Modifier.weight(1f).testTag("model-apply"),
+                                modifier = Modifier.testTag("model-apply"),
                                 onClick = {
+                                    if (applying) return@SheetAction
+                                    val selection = chosen ?: current
                                     applying = true
                                     refused = false
                                     scope.launch {
                                         try {
-                                            if (apply(picked)) onDismiss() else refused = true
+                                            if (apply(selection)) onDismiss() else refused = true
                                         } finally {
                                             applying = false
                                         }
                                     }
                                 },
-                            ) {
-                                Text(
-                                    if (thread == null)
-                                        stringResource(R.string.destination_use_model)
-                                    else if (applying) "Applying…" else "Apply"
-                                )
-                            }
+                            )
                         }
                     }
                 }
@@ -295,8 +279,8 @@ private fun Choices(
     title: String,
     chips: @Composable () -> Unit,
 ) {
-    Column {
+    Column(Modifier.padding(top = 10.dp)) {
         Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) { chips() }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { chips() }
     }
 }

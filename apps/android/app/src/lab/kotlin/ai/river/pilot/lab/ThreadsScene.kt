@@ -28,7 +28,7 @@ import ai.river.pilot.ui.RiverPilotPalette
 import ai.river.pilot.ui.RootTabsFrame
 import ai.river.pilot.ui.SidebarOptionsContent
 import ai.river.pilot.ui.ThreadListContent
-import ai.river.pilot.ui.ThreadNotificationChoices
+import ai.river.pilot.ui.ThreadNotificationOptions
 import ai.river.pilot.ui.ThreadPanes
 import ai.river.pilot.ui.ThreadRowActions
 import ai.river.pilot.ui.retiredIndex
@@ -291,7 +291,6 @@ private fun ThreadPage(id: String, samples: ThreadSamples, clearance: Dp) {
     val spike = ThreadKey("studio", "spike")
     var rename by remember { mutableStateOf(spike.takeIf { id == "rename-thread" }) }
     var peek by remember { mutableStateOf(spike.takeIf { id == "thread-peek" }) }
-    var alerts by remember { mutableStateOf<ThreadKey?>(null) }
     val choices = remember { mutableStateMapOf<ThreadKey, ThreadAlertChoice>() }
     fun openThread(key: ThreadKey) {
         val owner = samples.hosts.first { it.id == key.host }
@@ -308,7 +307,11 @@ private fun ThreadPage(id: String, samples: ThreadSamples, clearance: Dp) {
         )
     }
     val rows =
-        ThreadRowActions({ null }, ::openThread, { peek = it }, { rename = it }, { alerts = it })
+        ThreadRowActions({ null }, ::openThread, { peek = it }, { rename = it }) { key ->
+            ThreadNotificationOptions(choices[key] ?: ThreadAlertChoice.Default, false) {
+                choices[key] = it
+            }
+        }
     rename?.let { key ->
         val host = samples.hosts.first { it.id == key.host }
         RenameThreadForm(
@@ -330,14 +333,6 @@ private fun ThreadPage(id: String, samples: ThreadSamples, clearance: Dp) {
             onRetry = samples::refresh,
             onClose = { peek = null },
             onOpen = { openThread(key) },
-        )
-    }
-    alerts?.let { key ->
-        ThreadNotificationChoices(
-            choices[key] ?: ThreadAlertChoice.Default,
-            false,
-            { choices[key] = it },
-            { alerts = null },
         )
     }
     if (samples.placement == Placement.Retired) {

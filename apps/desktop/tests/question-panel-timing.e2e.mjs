@@ -129,23 +129,25 @@ describe('Decision dock and pinned timing', () => {
       JSON.stringify(frames),
     );
     await send('question scroll fixture');
+    // A lone decision arrives open.
     await $('.decision-dock .dock-heading').waitForDisplayed();
-    assert.equal(await $('.decision-dock .dock-heading').getAttribute('aria-expanded'), 'false');
-    assert.equal(await $('.composer').isDisplayed(), true);
-    const collapsed = await geometry();
-    assert.ok(collapsed.same);
-    // The timing sits under the message box, so a bar above the box leaves it where it was.
-    assert.ok(collapsed.dock > 0, JSON.stringify({ before, collapsed }));
-    assert.ok(Math.abs(before.top - collapsed.top) < 1, JSON.stringify({ before, collapsed }));
-    await capture('startup-collapsed');
-    await $('.decision-dock .dock-heading').click();
+    assert.equal(await $('.decision-dock .dock-heading').getAttribute('aria-expanded'), 'true');
     await $('.decision-dock .question-card form').waitForDisplayed();
+    assert.equal(await $('.composer').isDisplayed(), true);
     const expanded = await geometry();
     assert.ok(expanded.same);
     assert.ok(expanded.composer > 0);
-    assert.ok(expanded.dock > collapsed.dock, JSON.stringify({ collapsed, expanded }));
+    // The timing sits under the message box, so a dock above the box leaves it where it was.
+    assert.ok(Math.abs(before.top - expanded.top) < 1, JSON.stringify({ before, expanded }));
     await capture('startup-open');
+    await $('.decision-dock .dock-heading').click();
+    await $('.decision-dock .question-card form').waitForDisplayed({ reverse: true });
+    const collapsed = await geometry();
+    assert.ok(collapsed.same);
+    assert.ok(collapsed.dock > 0, JSON.stringify({ before, collapsed }));
+    assert.ok(expanded.dock > collapsed.dock, JSON.stringify({ collapsed, expanded }));
     assert.ok(Math.abs(collapsed.top - expanded.top) < 1, JSON.stringify({ collapsed, expanded }));
+    await capture('startup-collapsed');
     for (const [width, name] of [
       [480, 'timing-aligned-narrow'],
       [1440, 'timing-aligned-wide'],

@@ -15,6 +15,7 @@ import ai.river.pilot.kit.PairingLink
 import ai.river.pilot.kit.RelayError
 import ai.river.pilot.kit.RelayRequest
 import ai.river.pilot.kit.RiverPilotAddress
+import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.WebSocketConnection
 import ai.river.pilot.kit.base64Url
 import android.app.Application
@@ -24,10 +25,14 @@ import android.net.Uri
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -318,13 +323,16 @@ class PairingScreensTest {
         assertTrue(dial.claims.single()?.name.orEmpty().isNotEmpty())
     }
 
-    @Test
-    fun aPhonePairedWithAnotherComputerShowsTheDigitsInTheProgressDialog() {
+    private fun pairedPhone(dial: FakeDial, host: MobileFixtureHost? = null): AppModel {
         val saved =
-            DirectPairing(null, endpoint.copy(endpointId = "c".repeat(64)), "h0", "Old Mac", "d0")
+            DirectPairing(
+                null,
+                endpoint.copy(endpointId = "c".repeat(64)),
+                host?.id ?: "h0",
+                "Old Mac",
+                "d0",
+            )
         PairingPreferences(app).save(saved)
-        val dial = FakeDial()
-        // The computer paired before answers on a connection that carries nothing.
         val model =
             track(
                 AppModel(
@@ -338,7 +346,7 @@ class PairingScreensTest {
                                     request: RelayRequest,
                                     claim: PairingClaim?,
                                     confirm: (digits: String) -> Unit,
-                                ) = Admission(Quiet(), saved)
+                                ) = Admission(host ?: Quiet(), saved)
                             }
                         } else {
                             dial
@@ -347,6 +355,56 @@ class PairingScreensTest {
                 )
             )
         assertTrue(model.connects)
+        return model
+    }
+
+    @Test
+    fun acceptedExternalLinkShowsApprovalAboveSettingsAndReturnsOnCancel() {
+        val dial = FakeDial()
+        val model = pairedPhone(dial)
+        model.showSettings = true
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        acceptAndCancelAboveSheet(model, dial)
+        compose.onNodeWithTag("add-computer").assertIsDisplayed()
+        assertTrue(model.showSettings)
+    }
+
+    @Test
+    fun acceptedExternalLinkReturnsToLocallyOwnedDocumentsSheet() {
+        val dial = FakeDial()
+        val host = MobileFixtureHost(true, null)
+        val model = pairedPhone(dial, host)
+        model.store.start()
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled { model.store.host(host.id)?.snapshot != null }
+        compose.runOnIdle { model.open(ThreadKey(host.id, host.runningThread)) }
+        compose.onNodeWithTag("thread-menu").performClick()
+        compose.onNodeWithTag("menu-documents").performClick()
+        val close = compose.onNodeWithTag("close-thread-documents").assertIsDisplayed()
+        acceptAndCancelAboveSheet(model, dial)
+        close.assertIsDisplayed().performClick()
+        close.assertDoesNotExist()
+    }
+
+    private fun acceptAndCancelAboveSheet(model: AppModel, dial: FakeDial) {
+        compose.runOnIdle { model.offeredLink = link }
+        compose.onNodeWithTag("offered-pair").performClick()
+        dial.digits.trySend("905113")
+        settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "905113" }
+        compose
+            .onNodeWithTag("pairing-digits")
+            .assert(hasAnyAncestor(isDialog()))
+            .assertTextEquals("905 113")
+            .assertIsDisplayed()
+        compose.onNodeWithTag("pairing-cancel").assertIsDisplayed().performClick()
+        settled { model.pairingState == AppModel.PairingState.Idle }
+    }
+
+    @Test
+    fun aPhonePairedWithAnotherComputerShowsTheDigitsInTheProgressDialog() {
+        val dial = FakeDial()
+        val model = pairedPhone(dial)
+        val saved = model.pairing
         compose.setContent { RiverPilotTheme { PairingBanner(model) } }
         compose.runOnIdle { model.pair(link) }
         dial.digits.trySend("905113")
@@ -439,22 +497,24 @@ class PairingScreensTest {
         compose.runOnIdle { model.offer("spoofed") }
         settled { model.offeredLink == spoofedLink }
         compose.onNodeWithText("Pair with AdacaM Mac?").assertExists()
-        compose
-            .onNodeWithText(
-                "This phone will connect to AdacaM Mac (endpoint ${endpoint.endpointId.take(12)}…) and send it what you type. Pair only with a code you just made in River Pilot’s Settings → Phones on your own computer."
-            )
-            .assertExists()
+        assertPairingDetails()
         compose.onNodeWithTag("offered-pair").performClick()
         settled { model.pairingState == AppModel.PairingState.Pairing("AdacaM Mac") }
 
         compose.runOnIdle { model.offer("invisible") }
         settled { model.offeredLink == invisibleNameLink }
         compose.onNodeWithText("Pair with this River Pilot?").assertExists()
+        assertPairingDetails()
+    }
+
+    private fun assertPairingDetails() {
+        compose.onNodeWithText("Endpoint ${endpoint.endpointId.take(12)}…").assertIsDisplayed()
         compose
             .onNodeWithText(
-                "This phone will connect to this River Pilot (endpoint ${endpoint.endpointId.take(12)}…) and send it what you type. Pair only with a code you just made in River Pilot’s Settings → Phones on your own computer."
+                "This computer will receive what you type. Only pair if you just created this code on your own computer in"
             )
-            .assertExists()
+            .assertIsDisplayed()
+        compose.onNodeWithText("River Pilot → Settings → Phones.").assertIsDisplayed()
     }
 
     /**

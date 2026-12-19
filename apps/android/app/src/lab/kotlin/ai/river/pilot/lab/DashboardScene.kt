@@ -78,7 +78,7 @@ internal fun dashboardReady(id: String): String =
         "check-empty" -> "pr-log-no-match"
         "merge-dialog",
         "merge-rebase",
-        "merge-commit" -> "pr-merge-confirm"
+        "merge-commit" -> "pr-merge-cancel"
         else -> error("Unknown dashboard scene: $id")
     }
 
@@ -207,7 +207,6 @@ internal fun DashboardScene(id: String) {
     val document = session.document
     val query = queries[id]
     when {
-        selected != null -> PullRequestReader(session, fixture, selected, actions)
         document != null -> {
             BackHandler(onBack = session::back)
             if (session.pages.isEmpty()) PlanReader(session, fixture, document, actions)
@@ -275,6 +274,7 @@ internal fun DashboardScene(id: String) {
                 }
             }
     }
+    if (selected != null) PullRequestReader(session, fixture, selected, actions)
 }
 
 @Composable
@@ -413,34 +413,28 @@ private fun PullRequestReader(
     actions: DashboardActions,
 ) {
     val initialQuery = logs[session.id].takeIf { session.direct }
-    var check by remember {
-        mutableStateOf(
-            row.pr.checkDetails?.firstOrNull {
-                initialQuery != null && it.result == PullRequestCheck.Result.Failed
-            }
-        )
-    }
-    val back = { if (check != null) check = null else session.back() }
-    BackHandler(onBack = back)
     PullRequestDetailContent(
         row = row,
         ownerName = fixture.hosts.first().name,
         target = PullRequestTarget(row, 1, 1),
         obstacle = row.pr.mergeObstacle,
         attempt = session.attempts[row.id],
-        choosingMethod = remember { mutableStateOf(methods[session.id].takeIf { session.direct }) },
-        check = check,
-        onReadLog = { check = it },
-        logContent = { _, _ ->
+        initialMethod = methods[session.id].takeIf { session.direct },
+        initialCheck =
+            row.pr.checkDetails?.firstOrNull {
+                initialQuery != null && it.result == PullRequestCheck.Result.Failed
+            },
+        logContent = { _, check ->
             CheckLogContent(
                 fixture.log,
+                check.name,
                 initialQuery.orEmpty(),
                 initialMatch = if (session.id == "check-search") 1 else 0,
             ) { _, text, _ ->
                 session.clipboard = text
             }
         },
-        back = back,
+        dismiss = session::back,
         openThread = { actions.openThread(row.threadKey) },
         onMerge = { target, _ ->
             session.attempts =

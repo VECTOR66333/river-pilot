@@ -2566,6 +2566,151 @@ async fn first_start_excludes_the_old_chatgpt_pick_but_preserves_a_pin() -> Resu
     Ok(())
 }
 
+/// The picker offers a ChatGPT sign-in every model its preset names,
+/// GPT-6.3 Astra among them, also where the configuration holds a copy of a
+/// catalog the preset shipped earlier; a list the user wrote stays theirs.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn a_chatgpt_sign_in_is_offered_the_presets_current_models() -> Result<()> {
+    let preset = &crate::provider::preset("chatgpt").unwrap().providers[0];
+    let current: Vec<&str> = preset.models.fixed.iter().map(String::as_str).collect();
+    assert!(current.contains(&"gpt-6.3-astra"), "{current:?}");
+    assert!(
+        !super::CHATGPT_EARLIER_CATALOGS.contains(&current.as_slice()),
+        "the current catalog is listed as an earlier one"
+    );
+    let offered = async |fixed: &[&str]| -> Result<Vec<String>> {
+        let mut provider = preset.clone();
+        provider.models.fixed = fixed.iter().map(|id| (*id).to_owned()).collect();
+        let config = config_with(vec![provider]);
+        let (_root, core) = core_with(config.clone(), Some(true));
+        let list = crate::app::models(&config, &core.state.catalog, true).await?;
+        Ok(ids(&list).into_iter().map(str::to_owned).collect())
+    };
+    let expected = offered(&current).await?;
+    assert!(
+        expected.contains(&"chatgpt/gpt-6.3-astra".to_owned()),
+        "{expected:?}"
+    );
+    for earlier in super::CHATGPT_EARLIER_CATALOGS {
+        assert_eq!(offered(earlier).await?, expected, "{earlier:?}");
+    }
+    assert_eq!(
+        offered(&["gpt-6.2-astra"]).await?,
+        ["chatgpt/gpt-6.2-astra"]
+    );
+    Ok(())
+}
+
+/// A ChatGPT sign-in is asked what its plan may run, at the Codex backend's
+/// own catalog, and the picker offers what that lists after the preset's
+/// models: a model OpenAI adds needs no new River Pilot. A model the backend
+/// hides is not offered, one the sign-in cannot run stays out, and a listing
+/// that fails or does not read takes nothing away.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn a_chatgpt_sign_in_is_also_offered_what_its_backend_lists() -> Result<()> {
+    let preset = &crate::provider::preset("chatgpt").unwrap().providers[0];
+    let fixed: Vec<String> = preset
+        .models
+        .fixed
+        .iter()
+        .map(|id| format!("chatgpt/{id}"))
+        .collect();
+    let catalog = json!({"models": [
+        {"slug": "gpt-6.3-astra", "visibility": "list"},
+        {"slug": "gpt-7-astra", "visibility": "list"},
+        {"slug": "gpt-7-nova"},
+        {"slug": "gpt-7-internal", "visibility": "hide"},
+        {"slug": "gpt-5.5", "visibility": "list"},
+        {"display_name": "nameless", "visibility": "list"},
+    ]})
+    .to_string();
+    let with_new = [
+        fixed.clone(),
+        vec![
+            "chatgpt/gpt-7-astra".to_owned(),
+            "chatgpt/gpt-7-nova".to_owned(),
+        ],
+    ]
+    .concat();
+    for (status, body, expected) in [
+        ("200 OK", catalog.as_str(), &with_new),
+        ("200 OK", r#"{"data":[{"id":"gpt-7-astra"}]}"#, &fixed),
+        ("404 Not Found", "{}", &fixed),
+    ] {
+        let server = ModelServer::start(status, "", body).await;
+        let mut seat = preset.clone();
+        seat.base_url = server.base_url.clone();
+        let config = config_with(vec![seat.clone()]);
+        let (_root, core) = core_with(config.clone(), Some(true));
+        let catalog = &core.state.catalog;
+        // Before anything is listed, the fixed models are known.
+        let known = |catalog: &Catalog| -> Vec<String> {
+            catalog
+                .known_models(&seat)
+                .unwrap()
+                .into_iter()
+                .map(|entry| format!("chatgpt/{}", entry.id))
+                .collect()
+        };
+        assert_eq!(known(catalog), fixed, "{status} {body}");
+        let list = crate::app::models(&config, catalog, true).await?;
+        // The model list sorts; what the catalog knows keeps its order.
+        let mut sorted = expected.clone();
+        sorted.sort();
+        assert_eq!(ids(&list), sorted, "{status} {body}");
+        assert_eq!(list["errors"], json!([]), "{status} {body}");
+        assert_eq!(&known(catalog), expected, "{status} {body}");
+        let requests = server.requests.lock().clone();
+        assert!(
+            requests[0].starts_with("GET /v1/models?client_version="),
+            "{requests:?}"
+        );
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-access"),
+            "{requests:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A model only the ChatGPT backend names stays known across a restart,
+/// from the listing kept in the data directory: the next start says it is
+/// available before it has listed anything.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn a_model_the_chatgpt_backend_listed_is_known_after_a_restart() -> Result<()> {
+    let server = ModelServer::start(
+        "200 OK",
+        "",
+        r#"{"models":[{"slug":"gpt-7-astra","visibility":"list"}]}"#,
+    )
+    .await;
+    let mut seat = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+    seat.base_url = server.base_url.clone();
+    let config = config_with(vec![seat.clone()]);
+    let root = tempfile::tempdir()?;
+    let earlier = core_in(root.path(), config.clone(), Some(true));
+    let list = crate::app::models(&config, &earlier.state.catalog, true).await?;
+    assert!(ids(&list).contains(&"chatgpt/gpt-7-astra"), "{list}");
+    let asked = server.requests.lock().len();
+    // The session file is still there, so the next start is signed in.
+    let core = next_start(earlier, root.path(), &config).await?;
+    let catalog = &core.state.catalog;
+    let known = catalog.known_models(&seat).unwrap();
+    assert!(
+        known.iter().any(|entry| entry.id == "gpt-7-astra"),
+        "{known:?}"
+    );
+    let answer = availability(catalog, &config, "chatgpt/gpt-7-astra").await;
+    assert_eq!(answer["available"], true, "{answer}");
+    assert_eq!(server.requests.lock().len(), asked, "nothing was listed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn first_start_uses_a_healthy_local_catalog_despite_a_failed_listing() -> Result<()> {
     let broken = ModelServer::start("401 Unauthorized", "", "{}").await;

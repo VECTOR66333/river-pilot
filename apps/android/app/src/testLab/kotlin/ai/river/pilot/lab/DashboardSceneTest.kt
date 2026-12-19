@@ -79,6 +79,19 @@ class DashboardSceneTest {
     }
 
     @Test
+    fun cancellingTheMergeSheetPreservesTheReaderAndUnderlyingList() {
+        show("merge-commit")
+        tag("pr-method-merge").assertIsSelected()
+        tag("pr-merge-cancel").performClick()
+        tag("pr-merge-result").assertDoesNotExist()
+        tag("pr-merge").assertIsEnabled().performClick()
+        tag("pr-method-squash").assertIsSelected()
+        tag("pr-merge-cancel").performClick()
+        tag("pr-detail-done").performClick()
+        tag(dashboardReady("prs")).assertIsDisplayed()
+    }
+
+    @Test
     fun mergeChoiceAndOutcomeResetTogether() {
         show("merge-rebase")
         tag("pr-method-rebase").assertIsSelected()

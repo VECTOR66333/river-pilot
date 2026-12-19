@@ -56,20 +56,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,7 +72,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -337,7 +330,7 @@ internal class ThreadRowActions(
     val open: (ThreadKey) -> Unit,
     val peek: (ThreadKey) -> Unit,
     val rename: (ThreadKey) -> Unit,
-    val notifications: (ThreadKey) -> Unit,
+    val notifications: (ThreadKey) -> ThreadNotificationOptions?,
 )
 
 @Composable
@@ -353,10 +346,6 @@ fun ThreadListScreen(
     val selected = computers.selected
     var peek by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
     var renaming by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
-    var notifications by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
-    notifications?.let { key ->
-        ThreadNotificationDialog(model.alerts, key) { notifications = null }
-    }
     peek?.let { key ->
         // A split detail already retains its transcript. Dismissing Peek must not release it.
         if (model.route != key) RetainInboxTranscript(model.store, key)
@@ -364,7 +353,7 @@ fun ThreadListScreen(
     }
     renaming?.let { key -> RenameThreadDialog(model.store, key) { renaming = null } }
     val rows = remember(model, selected, placement) {
-        ThreadRowActions({ model.route }, model::selectThread, { peek = it }, { renaming = it }, { notifications = it })
+        ThreadRowActions({ model.route }, model::selectThread, { peek = it }, { renaming = it }, model.alerts::options)
     }
     val moves by model.store.placementUndo.moves.collectAsStateWithLifecycle()
     val busy = remember(moves) { moves.filter { it.pending || it.undoing }.mapTo(HashSet()) { it.key } }
@@ -845,11 +834,11 @@ internal fun PlacementConfirmDialog(
                 }
             "$prefix: ${unknownSubthreads.joinToString(", ")}"
         }
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = { if (!moving) onDismiss() },
-        title = { Text(if (confirmation.target == Placement.Retired) "Retire thread?" else "Move to Backlog?") },
+        title = if (confirmation.target == Placement.Retired) "Retire thread?" else "Move to Backlog?",
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (confirmation.target == Placement.Retired) {
                     // Phone snapshots omit `closable`, so explain both outcomes rather than guessing from local history.
                     Text("“$title” will leave this list. Threads without saved content are permanently deleted. You can restore saved threads on your computer.")
@@ -879,46 +868,32 @@ internal fun PlacementConfirmDialog(
                 }
             }
         },
-        confirmButton = {
-            TextButton(
-                enabled = !moving && !blocked,
-                colors =
-                    if (confirmation.target == Placement.Retired) {
-                        ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                    } else {
-                        ButtonDefaults.textButtonColors()
-                    },
-                onClick = {
-                    if (moving) return@TextButton
-                    moving = true
-                    refusal = null
-                    scope.launch {
-                        try {
-                            onConfirm()
-                            onDismiss()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            refusal = failure.message ?: "Could not update thread placement."
-                            moving = false
-                        }
+    ) {
+        DialogAction(stringResource(R.string.common_cancel), onDismiss, Modifier.testTag("placement-confirm-cancel"), enabled = !moving)
+        DialogAction(
+            if (moving) busyVerb else verb,
+            primary = true,
+            destructive = confirmation.target == Placement.Retired,
+            enabled = !moving && !blocked,
+            onClick = {
+                if (moving) return@DialogAction
+                moving = true
+                refusal = null
+                scope.launch {
+                    try {
+                        onConfirm()
+                        onDismiss()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        refusal = failure.message ?: "Could not update thread placement."
+                        moving = false
                     }
-                },
-                modifier = Modifier.testTag("placement-confirm-accept"),
-            ) {
-                Text(if (moving) busyVerb else verb)
-            }
-        },
-        dismissButton = {
-            TextButton(
-                enabled = !moving,
-                onClick = onDismiss,
-                modifier = Modifier.testTag("placement-confirm-cancel"),
-            ) {
-                Text(stringResource(R.string.common_cancel))
-            }
-        },
-    )
+                }
+            },
+            modifier = Modifier.testTag("placement-confirm-accept"),
+        )
+    }
 }
 
 @Composable
@@ -938,12 +913,12 @@ internal fun ThreadRowView(
     waiting: Int = 0,
     onPeek: (() -> Unit)? = null,
     onRename: (() -> Unit)? = null,
-    onNotifications: (() -> Unit)? = null,
+    onNotifications: (() -> ThreadNotificationOptions?)? = null,
     compact: Boolean = false,
     initialMenu: Boolean = false,
 ) {
     val thread = row.thread
-    var menu by remember(row.key, online) { mutableStateOf(initialMenu) }
+    var menu by remember(row.key) { mutableStateOf(ThreadMenuPage.Actions.takeIf { initialMenu }) }
     var actionWidth by remember { mutableIntStateOf(0) }
     val swipe = remember(row.key, online, thread.unread, thread.isRunning) { AnchoredDraggableState(false) }
     val anchors = remember(actionWidth) { DraggableAnchors { false at 0f; if (actionWidth > 0) true at -actionWidth.toFloat() } }
@@ -951,7 +926,7 @@ internal fun ThreadRowView(
     val scope = rememberCoroutineScope()
     fun closeActions() { scope.launch { swipe.animateTo(false) } }
     fun choose(action: () -> Unit) {
-        menu = false
+        menu = null
         closeActions()
         action()
     }
@@ -1007,11 +982,12 @@ internal fun ThreadRowView(
         }
         Box(
             Modifier.fillMaxWidth().offset { IntOffset(swipe.requireOffset().roundToInt(), 0) }
+                .then(if (menu != null) Modifier.background(RiverPilotPalette.card, RoundedCornerShape(20.dp)) else Modifier)
                 .then(if (isSelected) Modifier.background(RiverPilotPalette.ink.copy(alpha = 0.08f)).semantics { selected = true } else Modifier)
                 .combinedClickable(role = Role.Button, onClick = { if (swipe.settledValue) closeActions() else onOpen() },
                     onLongClickLabel = "Thread actions",
                     onLongClick =
-                        if (online || onPeek != null || onNotifications != null) ({ menu = true })
+                        if (online || onPeek != null || onNotifications != null) ({ menu = ThreadMenuPage.Actions })
                         else null,
                 )
                 .testTag("thread-${thread.id}").semantics {
@@ -1021,7 +997,8 @@ internal fun ThreadRowView(
                         if (onNotifications != null)
                             add(
                                 CustomAccessibilityAction(notificationLabel) {
-                                    choose(onNotifications)
+                                    closeActions()
+                                    menu = ThreadMenuPage.Notifications
                                     true
                                 }
                             )
@@ -1068,28 +1045,31 @@ internal fun ThreadRowView(
                 if (inlineTime) ThreadBadges(pullRequest, waiting, time)
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            if (onPeek != null) DropdownMenuItem(text = { Text(peekLabel) }, onClick = { choose(onPeek) })
-            if (onNotifications != null) ThreadNotificationMenuItem { choose(onNotifications) }
-            if (!online) return@DropdownMenu
-            if (onRename != null) RenameThreadMenuItem { choose(onRename) }
-            DropdownMenuItem(text = { Text(readLabel) }, onClick = changeRead)
-            if (thread.isRunning) DropdownMenuItem(text = { Text("Stop") }, onClick = stop)
-            for (move in moves) {
-                val retire = move.placement == Placement.Retired
-                DropdownMenuItem(
-                    text = { Text(placementLabel(move.placement)) },
-                    leadingIcon = if (retire) ({ Icon(Icons.Filled.Delete, null) }) else null,
-                    colors =
-                        if (retire)
-                            MenuDefaults.itemColors(
-                                textColor = MaterialTheme.colorScheme.error,
-                                leadingIconColor = MaterialTheme.colorScheme.error,
-                            )
-                        else MenuDefaults.itemColors(),
-                    enabled = move.enabled,
-                    onClick = { choosePlacement(move.placement) },
-                )
+        ThreadPopup(menu, onNotifications, { menu = it }) { choice ->
+            if (onPeek != null) ThreadMenuItem(ThreadGlyph.Peek, peekLabel) { choose(onPeek) }
+            if (online) {
+                ThreadMenuItem(if (thread.unread) ThreadGlyph.Read else ThreadGlyph.Unread, readLabel, onClick = changeRead)
+                if (thread.isRunning) ThreadMenuItem(ThreadGlyph.Stop, "Stop", onClick = stop)
+            }
+            if (choice != null || online && onRename != null) {
+                if (online || onPeek != null) ThreadMenuDivider()
+                if (choice != null) ThreadNotificationMenuItem(choice, "row-thread-alerts") {
+                    closeActions()
+                    menu = ThreadMenuPage.Notifications
+                }
+                if (online && onRename != null) RenameThreadMenuItem { choose(onRename) }
+            }
+            if (online && moves.isNotEmpty()) {
+                ThreadMenuDivider()
+                for (move in moves) {
+                    val glyph = when (move.placement) {
+                        Placement.Active -> ThreadGlyph.Active
+                        Placement.Backlog -> ThreadGlyph.Backlog
+                        Placement.Retired -> ThreadGlyph.Retire
+                    }
+                    ThreadMenuItem(glyph, placementLabel(move.placement), enabled = move.enabled,
+                        destructive = move.placement == Placement.Retired) { choosePlacement(move.placement) }
+                }
             }
         }
     }

@@ -26,6 +26,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -53,7 +54,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,12 +70,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,6 +91,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
@@ -113,23 +116,27 @@ private val rootControlPadding = (RiverPilotMetrics.touchTarget - rootControlSiz
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RootScreen(model: AppModel) {
-    model.offeredLink?.let { link -> OfferedLinkDialog(model, link) }
-    if (!model.connects) {
-        PairingScreen(model)
-        return
-    }
-    Column(Modifier.fillMaxSize()) {
-        // Non-blocking top banner while pairing another computer so already-paired computers stay usable.
-        PairingBanner(model)
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            PairedShell(model)
+    if (!model.connects) PairingScreen(model)
+    else {
+        val sheets = remember { mutableIntStateOf(0) }
+        CompositionLocalProvider(LocalSheetCount provides sheets) {
+            Column(Modifier.fillMaxSize()) {
+                // The Add computer wizard has its own progress UI.
+                val pairing = !model.showAddComputer && model.pairingState !is AppModel.PairingState.Idle
+                val overSheet = pairing && sheets.intValue > 0
+                if (pairing && !overSheet) PairingBanner(model)
+                PairedShell(model)
+                if (overSheet) PairingBanner(model, overSheet = true)
+            }
         }
     }
+    // A new link must be confirmed above the current destination, never behind it.
+    model.offeredLink?.let { link -> OfferedLinkDialog(model, link) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PairedShell(model: AppModel) {
+private fun ColumnScope.PairedShell(model: AppModel) {
     var placement by rememberSaveable { mutableStateOf(Placement.Active) }
     val screens = rememberSaveableStateHolder()
     val listWidth = rememberSaveable { mutableFloatStateOf(0f) }
@@ -146,58 +153,67 @@ private fun PairedShell(model: AppModel) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.dashboard.follow(model.store) }
     }
 
-    if (model.showSettings) {
-        BackHandler { model.showSettings = false }
-        SettingsScreen(model, onDone = { model.showSettings = false })
-        return
-    }
-    if (model.showAddComputer) {
-        BackHandler { model.closeAddComputer() }
-        AddComputerScreen(model, onBack = model::closeAddComputer)
-        return
-    }
-    model.selectedPR?.let { PullRequestDetail(model, it) { model.selectedPR = null } }
     fun closeInbox() {
         selectedRequest = null
         questions = false
     }
+    // Keep the tab composed, but release covered draft owners so edits flush to disk.
+    val utility = model.showSettings || model.showAddComputer
+    val visibleRoute = currentRoute.takeUnless { utility }
+    val covered = utility || (questions && currentRoute == null) || model.selectedPR != null
+    Box(Modifier.weight(1f).fillMaxWidth().then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
+        ThreadPanes(
+            allowSplit = model.selectedTab == AppTab.Threads && (!questions || visibleRoute == null),
+            detailOpen = visibleRoute != null,
+            preferredWidth = listWidth,
+            list = {
+                RootTabsShell(
+                    model = model,
+                    placement = placement,
+                    onPlacement = { placement = it },
+                    screens = screens,
+                    composing = composing && !utility,
+                    onComposing = { composing = it },
+                    onQuestions = { model.select(model.selectedTab); questions = true },
+                    cachedSearchIndex = cachedSearchIndex,
+                    onCachedSearchIndex = { cachedSearchIndex = it },
+                )
+            },
+            detail = {
+                if (visibleRoute == null) Text(stringResource(R.string.wide_select_thread), color = RiverPilotPalette.muted)
+                else RouteDetail(model, visibleRoute, screens) {
+                    closeInbox()
+                    model.showThreadListAfterMove()
+                }
+            },
+        )
+    }
     if (questions && currentRoute == null) {
         fun back() {
-            if (selectedRequest != null) selectedRequest = null else questions = false
+            if (selectedRequest != null) selectedRequest = null else closeInbox()
         }
-        BackHandler(onBack = ::back)
         InboxScaffold(selectedRequest != null, ::back, ::closeInbox) {
             screens.SaveableStateProvider("questions") {
                 QuestionsScreen(model, selectedRequest) { selectedRequest = it }
             }
         }
-        return
     }
-    ThreadPanes(
-        allowSplit = model.selectedTab == AppTab.Threads && !questions,
-        detailOpen = currentRoute != null,
-        preferredWidth = listWidth,
-        list = {
-            RootTabsShell(
-                model = model,
-                placement = placement,
-                onPlacement = { placement = it },
-                screens = screens,
-                composing = composing,
-                onComposing = { composing = it },
-                onQuestions = { model.select(model.selectedTab); questions = true },
-                cachedSearchIndex = cachedSearchIndex,
-                onCachedSearchIndex = { cachedSearchIndex = it },
-            )
-        },
-        detail = {
-            if (currentRoute == null) Text(stringResource(R.string.wide_select_thread), color = RiverPilotPalette.muted)
-            else RouteDetail(model, currentRoute, screens) {
-                closeInbox()
-                model.showThreadListAfterMove()
-            }
-        },
-    )
+    model.selectedPR?.let { PullRequestDetail(model, it) { model.selectedPR = null } }
+    if (model.showSettings) {
+        val done = {
+            model.closeAddComputer()
+            model.showSettings = false
+        }
+        PilotSheet(done, dismissOnBack = false) {
+            BackHandler(onBack = done)
+            SettingsScreen(model, onDone = done)
+        }
+    } else if (model.showAddComputer) {
+        PilotSheet(model::closeAddComputer, dismissOnBack = false) {
+            BackHandler(onBack = model::closeAddComputer)
+            AddComputerScreen(model, onBack = model::closeAddComputer)
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -208,21 +224,19 @@ internal fun InboxScaffold(
     onClose: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    Scaffold(topBar = {
-        TopAppBar(
-            expandedHeight = RiverPilotMetrics.topBarHeight,
-            title = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back)) } },
-            actions = {
-                if (selectedRequest) {
-                    IconButton(onClick = onClose, modifier = Modifier.testTag("needs-close")) {
-                        Icon(Icons.Filled.Close, stringResource(R.string.inbox_close))
-                    }
+    PilotSheet(onClose, dismissOnBack = !selectedRequest) {
+        BackHandler(enabled = selectedRequest, onBack = onBack)
+        val back = stringResource(R.string.inbox_back)
+        SheetHeader(
+            stringResource(R.string.inbox_title), onBack, label = if (selectedRequest) back else "Close",
+            navigationModifier = if (selectedRequest) Modifier.semantics { contentDescription = back } else Modifier,
+            trailing = if (!selectedRequest) null else ({
+                IconButton(onClick = onClose, modifier = Modifier.testTag("needs-close")) {
+                    Icon(Icons.Filled.Close, stringResource(R.string.inbox_close))
                 }
-            },
+            }),
         )
-    }) { padding ->
-        Box(Modifier.padding(padding).consumeWindowInsets(padding).imePadding()) { content() }
+        Box(Modifier.fillMaxSize().imePadding()) { content() }
     }
 }
 
@@ -665,9 +679,9 @@ private fun HostScopeDialog(
             Column { Text(label, style = MaterialTheme.typography.bodyMedium); if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted) }
         }
     }
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(if (isStop) R.string.sidebar_stop_confirm else R.string.sidebar_resume_threads)) },
+        title = stringResource(if (isStop) R.string.sidebar_stop_confirm else R.string.sidebar_resume_threads),
         text = {
             Column {
                 Text(stringResource(if (isStop) R.string.sidebar_stop_choose_computer else R.string.sidebar_resume_choose_computer))
@@ -687,13 +701,17 @@ private fun HostScopeDialog(
                 }
             }
         },
-        confirmButton = {
-            TextButton(onClick = { if (targets.isNotEmpty()) onConfirm(targets) }, enabled = targets.isNotEmpty(), modifier = Modifier.testTag("$prefix-confirm")) {
-                Text(stringResource(if (isStop) R.string.sidebar_stop else R.string.sidebar_resume), color = if (isStop) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
-    )
+    ) {
+        DialogAction(stringResource(R.string.common_cancel), onDismiss)
+        DialogAction(
+            stringResource(if (isStop) R.string.sidebar_stop else R.string.sidebar_resume),
+            onClick = { if (targets.isNotEmpty()) onConfirm(targets) },
+            enabled = targets.isNotEmpty(),
+            modifier = Modifier.testTag("$prefix-confirm"),
+            primary = true,
+            destructive = isStop,
+        )
+    }
 }
 
 /** Says what Stop All will do on `host` before it does it, as the desktop's confirmation does. */
@@ -706,13 +724,14 @@ private fun StopAllDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.sidebar_stop_confirm)) },
+        title = stringResource(R.string.sidebar_stop_confirm),
         text = { Text(StopAllReport.confirmation(listOf(host), allHosts, pairedNames, directHostIds)) },
-        confirmButton = { TextButton(onClick = onConfirm, modifier = Modifier.testTag("stop-all-confirm")) { Text(stringResource(R.string.sidebar_stop), color = MaterialTheme.colorScheme.error) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
-    )
+    ) {
+        DialogAction(stringResource(R.string.common_cancel), onDismiss)
+        DialogAction(stringResource(R.string.sidebar_stop), onConfirm, Modifier.testTag("stop-all-confirm"), primary = true, destructive = true)
+    }
 }
 
 @Composable

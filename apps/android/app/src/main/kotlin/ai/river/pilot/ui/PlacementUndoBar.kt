@@ -22,14 +22,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -66,13 +63,12 @@ import kotlinx.coroutines.delay
 internal fun PlacementErrors(history: PlacementUndo) {
     val errors by history.errors.collectAsStateWithLifecycle()
     if (errors.isEmpty()) return
-    AlertDialog(
+    CompactDialog(
         onDismissRequest = history::acknowledgeErrors,
-        text = {
-            Text(errors.joinToString("\n\n"), Modifier.verticalScroll(rememberScrollState()))
-        },
-        confirmButton = { TextButton(onClick = history::acknowledgeErrors) { Text("OK") } },
-    )
+        text = { Text(errors.joinToString("\n\n")) },
+    ) {
+        DialogAction("OK", history::acknowledgeErrors, primary = true)
+    }
 }
 
 /** Only the visible details, not the command receipts held by the undo history. */

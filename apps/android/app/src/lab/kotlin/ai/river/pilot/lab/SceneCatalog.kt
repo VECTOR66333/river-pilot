@@ -139,6 +139,7 @@ internal object SceneCatalog {
             Scene("draft", "Unsent message", Group.Conversation),
             Scene("attach", "Attachment menu", Group.Conversation),
             Scene("attached", "Staged document", Group.Conversation),
+            Scene("file-preview", "Attachment file preview", Group.Conversation),
             Scene("paste-failed", "Image access failed", Group.Conversation),
             Scene("model", "Change the live model", Group.Conversation),
             Scene("model-choice", "Different model selected", Group.Conversation),

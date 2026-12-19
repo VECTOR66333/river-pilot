@@ -5770,6 +5770,8 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("team.pair.cancel", Replay::Unsafe),
     ("team.pair.join", Replay::Unsafe),
     ("team.metrics", Replay::Safe),
+    ("team.directory.status", Replay::Safe),
+    ("team.directory.sync", Replay::Unsafe),
 ];
 
 /// Backend method `method`'s `Replay`; `None` for a name that is no method.

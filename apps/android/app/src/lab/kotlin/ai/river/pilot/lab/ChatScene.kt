@@ -5,6 +5,8 @@ import ai.river.pilot.ThreadAlertChoice
 import ai.river.pilot.kit.*
 import ai.river.pilot.lab.fixtures.ChatFixtures
 import ai.river.pilot.lab.fixtures.reviewNotes
+import ai.river.pilot.lab.fixtures.runNotes
+import ai.river.pilot.lab.fixtures.runNotesText
 import ai.river.pilot.ui.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
@@ -33,6 +35,7 @@ internal fun chatReady(id: String): String =
         "reconnected" -> "composer-model"
         "attach" -> "paste-image"
         "attached" -> "remove-attachment"
+        "file-preview" -> "attachment-preview-sheet"
         "paste-failed" -> "attach-status"
         "model" -> "model-sample-large"
         "model-choice" -> "model-sample-fast"
@@ -72,10 +75,10 @@ internal fun chatReady(id: String): String =
 
 private enum class Overlay {
     Attach,
+    FilePreview,
     Model,
     ForceStop,
     Rename,
-    Notifications,
     Offline,
 }
 
@@ -102,7 +105,14 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
                 else -> ""
             }
         )
-    var attachments by mutableStateOf(if (id == "attached") listOf(reviewNotes) else emptyList())
+    var attachments by
+        mutableStateOf(
+            when (id) {
+                "attached" -> listOf(reviewNotes)
+                "file-preview" -> listOf(runNotes)
+                else -> emptyList()
+            }
+        )
     var pasteFailed by mutableStateOf(id == "paste-failed")
     var showTimes by mutableStateOf(id == "timestamps")
     var finding by mutableStateOf(id.startsWith("find"))
@@ -110,11 +120,11 @@ private class SampleChat(val sample: ChatFixtures, quoteHeader: String) {
         mutableStateOf(
             when (id) {
                 "attach" -> Overlay.Attach
+                "file-preview" -> Overlay.FilePreview
                 "model",
                 "model-choice",
                 "model-none" -> Overlay.Model
                 "force-stop" -> Overlay.ForceStop
-                "thread-notifications" -> Overlay.Notifications
                 else -> null
             }
         )
@@ -257,11 +267,17 @@ internal fun ChatScene(id: String) {
                 onFind = { chat.finding = !chat.finding },
                 setUnread = { open("threads") },
                 openPr = openPr,
-                onAlerts = { chat.overlay = Overlay.Notifications },
+                notifications = { ThreadNotificationOptions(chat.alert, true) { chat.alert = it } },
                 onRename = { chat.overlay = Overlay.Rename },
                 onSettings = { open("settings") },
                 onChooseModel = { chat.overlay = Overlay.Model },
-                initiallyOpen = id == "chat-menu" || id == "running-menu",
+                initialMenu =
+                    when (id) {
+                        "chat-menu",
+                        "running-menu" -> ThreadMenuPage.Actions
+                        "thread-notifications" -> ThreadMenuPage.Notifications
+                        else -> null
+                    },
             ) { dismiss ->
                 if (chat.thread.isRunning) {
                     HorizontalDivider()
@@ -654,14 +670,20 @@ private fun ChatOverlay(chat: SampleChat, computer: String) {
                     dismiss()
                 },
             )
+        Overlay.FilePreview ->
+            AttachmentPreviewSheet(
+                runNotes,
+                ShownFilePreview.Text(runNotesText, null),
+                loading = false,
+                failed = null,
+                onDismiss = dismiss,
+            )
         Overlay.ForceStop -> ForceStopDialog(dismiss) { chat.stop(true) }
         Overlay.Rename ->
             RenameThreadForm(chat.sample.key, chat.thread.title, true, dismiss) {
                 chat.thread = chat.thread.copy(title = it)
                 true
             }
-        Overlay.Notifications ->
-            ThreadNotificationChoices(chat.alert, true, { chat.alert = it }, dismiss)
         Overlay.Offline ->
             OfflineSheetContent(
                 computer,

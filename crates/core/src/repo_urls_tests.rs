@@ -518,3 +518,515 @@ async fn lookup_via_git_remote_resolves_github_origin_without_gh() -> Result<()>
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn lookup_prefers_local_git_remote_and_respects_quota_pause_on_fallback() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let dir = tempfile::tempdir()?;
+    let run_git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    run_git(&["init", "-q"])?;
+    run_git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/widget.git",
+    ])?;
+
+    let cache = crate::repo_urls::CanonicalCache::default();
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+    let paused = Arc::new(AtomicBool::new(false));
+
+    // A standard GitHub origin remote canonicalizes once per distinct remote URL
+    // and reuses the canonical cache on subsequent lookups without invoking `gh`.
+    for _ in 0..3 {
+        let calls = gh_calls.clone();
+        let is_paused = paused.clone();
+        let url = crate::repo_urls::lookup_with_for_test(
+            dir.path().to_str().unwrap(),
+            None,
+            &cache,
+            move || is_paused.load(Ordering::SeqCst),
+            |_, slug| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let slug = slug.expect("local remote lookup passes owner/repo slug");
+                    Ok(format!(r#"{{"url":"https://github.com/{slug}"}}"#))
+                }
+            },
+        )
+        .await?;
+        assert_eq!(url, "https://github.com/acme/widget");
+    }
+    assert_eq!(
+        gh_calls.load(Ordering::SeqCst),
+        1,
+        "repeated lookups of the same remote must reuse the canonical cache"
+    );
+
+    // Without a GitHub origin (e.g. only an upstream remote), fallback uses gh
+    // when quota is available and skips gh when quota is paused.
+    run_git(&["remote", "remove", "origin"])?;
+    paused.store(true, Ordering::SeqCst);
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let paused_err = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/from-gh"}"#.to_owned()) }
+        },
+    )
+    .await
+    .expect_err("quota pause must skip the gh repo view fallback");
+    assert!(
+        format!("{paused_err:#}").contains("quota is low"),
+        "unexpected error: {paused_err:#}"
+    );
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+
+    paused.store(false, Ordering::SeqCst);
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let fallback_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, slug| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert!(slug.is_none());
+            async { Ok(r#"{"url":"https://github.com/acme/from-gh"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(fallback_url, "https://github.com/acme/from-gh");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 2);
+
+    // Without `gh-resolved`, match `gh`'s implicit precedence:
+    // `upstream` > `github` > `origin`, all resolved locally (even while quota is paused!).
+    paused.store(true, Ordering::SeqCst);
+    run_git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/contributor/widget.git",
+    ])?;
+    run_git(&[
+        "remote",
+        "add",
+        "github",
+        "https://github.com/mirror/widget.git",
+    ])?;
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let github_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/from-gh"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(github_url, "https://github.com/mirror/widget");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 2);
+
+    run_git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/acme/widget.git",
+    ])?;
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let implicit_upstream_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/from-gh"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(implicit_upstream_url, "https://github.com/acme/widget");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 2);
+
+    // Explicit `gh repo set-default` (`remote.origin.gh-resolved=base`)
+    // overrides implicit precedence locally without invoking `gh`.
+    run_git(&["config", "remote.origin.gh-resolved", "base"])?;
+    run_git(&["config", "remote.upstream.gh-resolved", "other"])?;
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let explicit_origin_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/from-gh"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(explicit_origin_url, "https://github.com/contributor/widget");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 2);
+
+    // Explicit `remote.upstream.gh-resolved=base` also resolves locally (and hits cache).
+    run_git(&["config", "remote.origin.gh-resolved", "other"])?;
+    run_git(&["config", "remote.upstream.gh-resolved", "base"])?;
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let upstream_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/from-gh"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(upstream_url, "https://github.com/acme/widget");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 2);
+
+    // A non-`base` gh-resolved override falls back to the quota-gated gh path.
+    run_git(&["config", "remote.upstream.gh-resolved", "acme/renamed"])?;
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let paused_override_err = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/renamed"}"#.to_owned()) }
+        },
+    )
+    .await
+    .expect_err("quota pause must gate gh fallback for non-base gh-resolved");
+    assert!(format!("{paused_override_err:#}").contains("quota is low"));
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 2);
+
+    paused.store(false, Ordering::SeqCst);
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let override_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/renamed"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(override_url, "https://github.com/acme/renamed");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 3);
+
+    // An alternate-SSH higher-priority remote (`upstream`) that the local parser
+    // cannot resolve must defer to the quota-gated `gh` fallback instead of
+    // silently falling through to `origin`.
+    run_git(&["config", "--unset-all", "remote.origin.gh-resolved"])?;
+    run_git(&["config", "--unset-all", "remote.upstream.gh-resolved"])?;
+    run_git(&[
+        "remote",
+        "set-url",
+        "upstream",
+        "ssh://git@ssh.github.com:443/acme/widget.git",
+    ])?;
+    paused.store(true, Ordering::SeqCst);
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let paused_alt_err = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/widget"}"#.to_owned()) }
+        },
+    )
+    .await
+    .expect_err("quota pause must refuse instead of substituting origin");
+    assert!(format!("{paused_alt_err:#}").contains("quota is low"));
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 3);
+
+    paused.store(false, Ordering::SeqCst);
+    let calls = gh_calls.clone();
+    let is_paused = paused.clone();
+    let alt_url = crate::repo_urls::lookup_with_for_test(
+        dir.path().to_str().unwrap(),
+        None,
+        &cache,
+        move || is_paused.load(Ordering::SeqCst),
+        |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(r#"{"url":"https://github.com/acme/widget"}"#.to_owned()) }
+        },
+    )
+    .await?;
+    assert_eq!(alt_url, "https://github.com/acme/widget");
+    assert_eq!(gh_calls.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transferred_repository_preserves_canonical_url_and_pr_references() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let wt1 = tempfile::tempdir()?;
+    let wt2 = tempfile::tempdir()?;
+    for dir in [wt1.path(), wt2.path()] {
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/old/widget.git",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    let cache = crate::repo_urls::CanonicalCache::default();
+    let gh_calls = Arc::new(AtomicUsize::new(0));
+
+    // Worktree 1 canonicalizes `old/widget` -> `new/widget` via a single `gh` call;
+    // worktree 2 sharing the same stale remote gets the canonical URL from the cache
+    // without calling `gh` again.
+    for dir in [wt1.path(), wt2.path()] {
+        let calls = gh_calls.clone();
+        let url = crate::repo_urls::lookup_with_for_test(
+            dir.to_str().unwrap(),
+            None,
+            &cache,
+            || false,
+            |_, slug| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(slug.as_deref(), Some("old/widget"));
+                async { Ok(r#"{"url":"https://github.com/new/widget"}"#.to_owned()) }
+            },
+        )
+        .await?;
+        assert_eq!(url, "https://github.com/new/widget");
+    }
+    assert_eq!(
+        gh_calls.load(Ordering::SeqCst),
+        1,
+        "multiple worktrees of one transferred repo must canonicalize with one gh call"
+    );
+
+    // After a restart (empty canonical cache) while quota is paused or `gh` fails,
+    // an existing cached canonical URL (both pre-upgrade `remote_url: None` and
+    // matching `remote_url: Some("https://github.com/old/widget")`) must be preserved
+    // rather than overwritten with the stale remote URL.
+    for prior in [
+        crate::repo_urls::CachedRepo {
+            url: Some("https://github.com/new/widget".into()),
+            remote_url: None,
+        },
+        crate::repo_urls::CachedRepo {
+            url: Some("https://github.com/new/widget".into()),
+            remote_url: Some("https://github.com/old/widget".into()),
+        },
+    ] {
+        let fresh_cache = crate::repo_urls::CanonicalCache::default();
+        let calls = gh_calls.clone();
+        let preserved = crate::repo_urls::lookup_with_for_test(
+            wt1.path().to_str().unwrap(),
+            Some(&prior),
+            &fresh_cache,
+            || true,
+            |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { anyhow::bail!("must not call gh while paused") }
+            },
+        )
+        .await?;
+        assert_eq!(preserved, "https://github.com/new/widget");
+        assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+
+        // With an attached `new/widget` PR, `widget#123` stays unambiguous in `pr_report`.
+        let known = crate::pr_report::Known {
+            workspace: Some(preserved),
+            prs: crate::pr_report::PrContext::Known(vec![
+                "https://github.com/new/widget/pull/1".into(),
+            ]),
+            listed: None,
+        };
+        assert_eq!(
+            crate::pr_report::mentions("See widget#123.", &known),
+            vec!["https://github.com/new/widget/pull/123"]
+        );
+    }
+
+    // If the workspace's local remote genuinely changes to a different repository
+    // while quota is paused, update to the new remote instead of keeping the old URL.
+    let status = std::process::Command::new("git")
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/other.git",
+        ])
+        .current_dir(wt1.path())
+        .status()?;
+    anyhow::ensure!(status.success());
+    let fresh_cache = crate::repo_urls::CanonicalCache::default();
+    let switched = crate::repo_urls::lookup_with_for_test(
+        wt1.path().to_str().unwrap(),
+        Some(&crate::repo_urls::CachedRepo {
+            url: Some("https://github.com/new/widget".into()),
+            remote_url: Some("https://github.com/old/widget".into()),
+        }),
+        &fresh_cache,
+        || true,
+        |_, _| async { anyhow::bail!("must not call gh while paused") },
+    )
+    .await?;
+    assert_eq!(switched, "https://github.com/acme/other");
+    Ok(())
+}
+
+#[test]
+fn sweep_skips_replicas_deleted_threads_and_resolved_retired_workspaces() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let mut peer = Store::open(peer_root.path())?;
+
+    let active = create(&mut store, "/work/active")?;
+    let retired_resolved = create(&mut store, "/work/retired-resolved")?;
+    let retired_new = create(&mut store, "/work/retired-new")?;
+    let deleted = create(&mut store, "/work/deleted")?;
+    let shared_retired = create(&mut store, "/work/shared")?;
+    let _shared_active = create(&mut store, "/work/shared")?;
+    let replica = create(&mut peer, "/Users/peer/work")?;
+
+    for id in [&retired_resolved, &retired_new, &shared_retired] {
+        store.conn.execute(
+            "UPDATE threads SET body = json_set(body, '$.placement', 'retired') WHERE id = ?1",
+            params![id],
+        )?;
+    }
+    store.mark_deleted(&deleted)?;
+    store.replica_put_thread(&peer.thread(&replica)?)?;
+
+    // Age previously resolved workspaces past the 5-minute TTL.
+    checked(
+        &store,
+        r#"[null,"/work/active"]"#,
+        Some("https://github.com/o/a"),
+        10,
+    )?;
+    checked(
+        &store,
+        r#"[null,"/work/retired-resolved"]"#,
+        Some("https://github.com/o/r"),
+        10,
+    )?;
+    checked(
+        &store,
+        r#"[null,"/work/shared"]"#,
+        Some("https://github.com/o/s"),
+        10,
+    )?;
+
+    let mut stale = store.claim_stale_repos(None)?;
+    stale.sort();
+    assert_eq!(
+        stale,
+        ["/work/active", "/work/retired-new", "/work/shared"],
+        "periodic sweep claims stale active/shared workspaces and unresolved retired ones, skipping replicas, deleted threads, and already-resolved retired-only workspaces"
+    );
+
+    // An interrupted claim (no URL recorded yet) on `/work/retired-new` is retried
+    // once the 5-minute TTL expires instead of being suppressed permanently.
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-6 minutes')) WHERE id=?1",
+        [r#"[null,"/work/retired-new"]"#],
+    )?;
+    assert_eq!(
+        store.claim_stale_repos(None)?,
+        ["/work/retired-new"],
+        "an interrupted retired-only claim must retry after TTL"
+    );
+
+    // A failed lookup on `/work/retired-new` backs off (1 failure -> 10m) and retries
+    // after backoff expires.
+    store.record_repo_lookups(&[(
+        "/work/retired-new".into(),
+        Err(anyhow::anyhow!("transient failure")),
+    )])?;
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-6 minutes')) WHERE id=?1",
+        [r#"[null,"/work/retired-new"]"#],
+    )?;
+    assert!(
+        store.claim_stale_repos(None)?.is_empty(),
+        "a failed retired-only lookup respects exponential backoff"
+    );
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-11 minutes')) WHERE id=?1",
+        [r#"[null,"/work/retired-new"]"#],
+    )?;
+    assert_eq!(
+        store.claim_stale_repos(None)?,
+        ["/work/retired-new"],
+        "a failed retired-only lookup retries once backoff expires"
+    );
+
+    // Once `/work/retired-new` resolves a URL, aging it past 5 minutes does not re-claim it.
+    store.record_repo_lookups(&[(
+        "/work/retired-new".into(),
+        Ok("https://github.com/o/new".into()),
+    )])?;
+    store.conn.execute(
+        "UPDATE repo_urls SET body=json_set(body,'$.checkedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 minutes'))",
+        [],
+    )?;
+    let mut second = store.claim_stale_repos(None)?;
+    second.sort();
+    assert_eq!(second, ["/work/active", "/work/shared"]);
+
+    // Explicit per-workspace refresh still works for a retired workspace when asked.
+    assert_eq!(
+        store.claim_stale_repos(Some("/work/retired-resolved"))?,
+        ["/work/retired-resolved"]
+    );
+    // And retired threads' cached URLs stay in `repo_urls()` for UI link resolution.
+    let urls = store.repo_urls()?;
+    assert_eq!(urls[&active], "https://github.com/o/a");
+    assert_eq!(urls[&retired_resolved], "https://github.com/o/r");
+    assert_eq!(urls[&retired_new], "https://github.com/o/new");
+    Ok(())
+}

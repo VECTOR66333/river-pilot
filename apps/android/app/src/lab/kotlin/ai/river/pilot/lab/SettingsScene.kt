@@ -10,6 +10,7 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.ui.AdvancedSettingsContent
 import ai.river.pilot.ui.ComputersContent
 import ai.river.pilot.ui.DraftRecoveryContent
+import ai.river.pilot.ui.PilotSheet
 import ai.river.pilot.ui.RecoveredDraftContent
 import ai.river.pilot.ui.RiverPilotTheme
 import ai.river.pilot.ui.SavedConversationsContent
@@ -108,95 +109,102 @@ internal fun SettingsScene(id: String) {
                 )
             }
         }
+    ThreadsScene("threads")
     val content: @Composable () -> Unit = {
-        if (licenses) {
-            BackHandler { licenses = false }
-            ThirdPartyLicensesContent(ThirdPartyNotices.State.Missing) { licenses = false }
-        } else {
-            SettingsScaffold(
-                advanced = advanced,
-                onBack = {
-                    advanced = false
-                    initialOverlay = null
-                },
-                onDone = { open("threads") },
-            ) { modifier ->
-                if (advanced) {
-                    Diagnostics(
-                        modifier,
-                        hosts.first(),
-                        cache,
-                        confirming = initialOverlay == "clear-cache",
-                        onClear = { cache = 0L },
-                        onReconnect = { offline = false },
-                    )
-                } else {
-                    SettingsFormContent(
-                        modifier = modifier,
-                        scroll = scroll,
-                        onAdvanced = {
-                            advanced = true
-                            initialOverlay = null
-                        },
-                        onLicenses = {
-                            licenses = true
-                            initialOverlay = null
-                        },
-                        notice = null,
-                        waiting = 0,
-                        drafts = {
-                            if (recovered) {
-                                RecoveredDraft(hosts.first(), initialOverlay == "recovered-text") {
-                                    recovered = false
+        PilotSheet(onDismiss = { open("threads") }, dismissOnBack = false) {
+            BackHandler { open("threads") }
+            if (licenses) {
+                BackHandler { licenses = false }
+                ThirdPartyLicensesContent(ThirdPartyNotices.State.Missing) { licenses = false }
+            } else {
+                SettingsScaffold(
+                    advanced = advanced,
+                    onBack = {
+                        advanced = false
+                        initialOverlay = null
+                    },
+                    onDone = { open("threads") },
+                ) { modifier ->
+                    if (advanced) {
+                        Diagnostics(
+                            modifier,
+                            hosts.first(),
+                            cache,
+                            confirming = initialOverlay == "clear-cache",
+                            onClear = { cache = 0L },
+                            onReconnect = { offline = false },
+                        )
+                    } else {
+                        SettingsFormContent(
+                            modifier = modifier,
+                            scroll = scroll,
+                            onAdvanced = {
+                                advanced = true
+                                initialOverlay = null
+                            },
+                            onLicenses = {
+                                licenses = true
+                                initialOverlay = null
+                            },
+                            notice = null,
+                            waiting = 0,
+                            drafts = {
+                                if (recovered) {
+                                    RecoveredDraft(
+                                        hosts.first(),
+                                        initialOverlay == "recovered-text",
+                                    ) {
+                                        recovered = false
+                                    }
                                 }
-                            }
-                        },
-                        computers = {
-                            ComputersContent(
-                                hosts = hosts,
-                                now = now,
-                                selected = selected,
-                                connectingId = null,
-                                busy = false,
-                                onSelect = { selected = it },
-                                onAddComputer = { open("add-computer") },
-                                onConnect = { open("pair-confirm") },
-                                onForget = { open("welcome") },
-                                onReconnect = { offline = false },
-                                initiallyForgetting =
-                                    "studio".takeIf { initialOverlay == "forget-computer" },
-                            )
-                        },
-                        alerts = {
-                            ThreadNotificationControls(
-                                allowed = allowed,
-                                enabled = alerts,
-                                needsYou = needs,
-                                replies = replies,
-                                onEnable = {
-                                    alerts = it
-                                    if (it) allowed = true
-                                },
-                                onNeedsYou = { needs = it },
-                                onReplies = { replies = it },
-                                onSettings = { allowed = true },
-                            )
-                        },
-                        updates = { UpdatesUnavailableRow() },
-                        appearance = appearance,
-                        onAppearance = { appearance = it },
-                        pureBlack = black,
-                        onPureBlack = { black = it },
-                        palette = palette,
-                        onPalette = { palette = it },
-                        readingPercent = reading,
-                        onReadingPercent = { reading = it },
-                        showRequestPill = pill,
-                        onRequestPill = { pill = it },
-                        foldIdleThreads = fold,
-                        onFoldIdleThreads = { fold = it },
-                        appearanceInitiallyOpen = initialOverlay == "appearance",
-                    )
+                            },
+                            computers = {
+                                ComputersContent(
+                                    hosts = hosts,
+                                    now = now,
+                                    selected = selected,
+                                    connectingId = null,
+                                    busy = false,
+                                    onSelect = { selected = it },
+                                    onAddComputer = { open("add-computer") },
+                                    onConnect = { open("pair-confirm") },
+                                    onForget = { open("welcome") },
+                                    onReconnect = { offline = false },
+                                    initiallyForgetting =
+                                        "studio".takeIf { initialOverlay == "forget-computer" },
+                                )
+                            },
+                            alerts = {
+                                ThreadNotificationControls(
+                                    allowed = allowed,
+                                    enabled = alerts,
+                                    needsYou = needs,
+                                    replies = replies,
+                                    onEnable = {
+                                        alerts = it
+                                        if (it) allowed = true
+                                    },
+                                    onNeedsYou = { needs = it },
+                                    onReplies = { replies = it },
+                                    onSettings = { allowed = true },
+                                )
+                            },
+                            updates = { UpdatesUnavailableRow() },
+                            appearance = appearance,
+                            onAppearance = { appearance = it },
+                            pureBlack = black,
+                            onPureBlack = { black = it },
+                            palette = palette,
+                            onPalette = { palette = it },
+                            readingPercent = reading,
+                            onReadingPercent = { reading = it },
+                            showRequestPill = pill,
+                            onRequestPill = { pill = it },
+                            foldIdleThreads = fold,
+                            onFoldIdleThreads = { fold = it },
+                            appearanceInitiallyOpen = initialOverlay == "appearance",
+                        )
+                    }
                 }
             }
         }

@@ -240,8 +240,8 @@ connections immediately, and
 
 ## Update checks
 
-**Check for updates automatically**, on by default and shown checked on the
-first-launch card, lets an installed River Pilot read this project's GitHub
+**Check for updates automatically**, on by default and changed in Settings →
+Privacy, lets an installed River Pilot read this project's GitHub
 releases over HTTPS soon after it starts and about every 15 minutes, so GitHub
 sees your IP address and app version (falling back to `GH_TOKEN`,
 `GITHUB_TOKEN`, or your `gh` sign-in only when GitHub won't serve the release

@@ -231,6 +231,14 @@ fn visible_warp(share: &TeamShare, thread_warp: Option<&str>) -> Option<String> 
     }
 }
 
+fn caller_version(db: &TeamSharingDb, caller: &ExternalCallerIdentity) -> Result<i64> {
+    if caller.email.is_some() || caller.verified_org {
+        db.applied_version()
+    } else {
+        db.share_set_version()
+    }
+}
+
 fn check_share_header(
     db: &TeamSharingDb,
     config: &TeamSharingConfig,
@@ -241,7 +249,7 @@ fn check_share_header(
     if config.iroh_enabled == Some(false) {
         return Ok(Err(AuthDenyReason::SharingOff));
     }
-    let version = db.share_set_version()?.max(db.applied_version()?);
+    let version = caller_version(db, caller)?;
     if min_ver.is_some_and(|req| version < req) {
         return Ok(Err(AuthDenyReason::StaleShareVersion {
             current_version: version,
@@ -741,7 +749,7 @@ impl ExternalTeamAuthContext {
         };
         let reader = core.state.reader.lock();
         let (pre_ver, candidates) = {
-            let ver = db.share_set_version()?.max(db.applied_version()?);
+            let ver = caller_version(&db, caller)?;
             let mut ids = Vec::new();
             for share in db.list_shares()? {
                 if share_admits_caller(&share, caller) {
@@ -765,10 +773,7 @@ impl ExternalTeamAuthContext {
             }
             Err(r) => return Ok(Err(r)),
         };
-        let share_set_version = fresh_db
-            .share_set_version()?
-            .max(fresh_db.applied_version()?)
-            .max(pre_ver);
+        let share_set_version = caller_version(&fresh_db, caller)?.max(pre_ver);
         let mut grants = Vec::new();
         for sid in candidates {
             let Some(share) = fresh_db.get_share(&sid)? else {

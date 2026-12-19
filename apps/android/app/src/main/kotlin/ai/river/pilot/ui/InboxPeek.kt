@@ -9,28 +9,18 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TranscriptState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -63,7 +54,6 @@ internal fun RetainInboxTranscript(store: ThreadStore, thread: ThreadKey) {
 }
 
 /** A preview never opens the thread, acknowledges unread messages or presents live controls. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun InboxPeek(
     model: AppModel,
@@ -89,7 +79,6 @@ internal fun InboxPeek(
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun InboxPeekContent(
     host: HostState?,
@@ -116,48 +105,35 @@ internal fun InboxPeekContent(
             else
                 tail.filterNot { it is TranscriptEntry.Message && it.item.id == pendingQuestion.id }
         }
-    ModalBottomSheet(
-        onDismissRequest = onClose,
-        containerColor = RiverPilotPalette.page,
-        sheetState =
-            rememberBottomSheetState(
-                SheetValue.Hidden,
-                setOf(SheetValue.Hidden, SheetValue.Expanded),
-            ),
-    ) {
-        Column(Modifier.fillMaxWidth().padding(pagePadding).testTag("thread-peek")) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    thread?.title ?: stringResource(R.string.conversation_title),
-                    Modifier.weight(1f).semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                IconButton(onClick = onClose, modifier = Modifier.testTag("peek-close")) {
-                    Icon(Icons.Filled.Close, stringResource(R.string.review_close_peek))
-                }
-            }
+    PilotSheet(onDismiss = onClose, expandable = true, fillViewport = true) {
+        Column(Modifier.fillMaxWidth().testTag("thread-peek")) {
+            val close = stringResource(R.string.review_close_peek)
+            SheetHeader(
+                thread?.title ?: stringResource(R.string.conversation_title),
+                onNavigate = onClose,
+                navigationModifier =
+                    Modifier.testTag("peek-close").semantics { contentDescription = close },
+            )
             LazyColumn(
                 Modifier.fillMaxWidth().weight(1f, fill = false).testTag("peek-transcript"),
+                contentPadding = pagePadding,
                 reverseLayout = true,
                 verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
             ) {
                 // The snapshot can have a pending question outside the loaded transcript page.
                 if (pendingQuestion != null)
                     item {
-                        Column(
-                            Modifier.fillMaxWidth()
-                                .background(RiverPilotPalette.card, RoundedCornerShape(14.dp))
-                                .padding(12.dp)
-                                .testTag("peek-pending-question"),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Caption(
-                                stringResource(R.string.review_pending_question),
-                                Modifier.semantics { heading() },
-                            )
-                            PeekText(pendingQuestion)
+                        SheetGroup(Modifier.testTag("peek-pending-question")) {
+                            Column(
+                                Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Caption(
+                                    stringResource(R.string.review_pending_question),
+                                    Modifier.semantics { heading() },
+                                )
+                                PeekText(pendingQuestion)
+                            }
                         }
                     }
                 if (transcript.error != null)
@@ -216,7 +192,11 @@ internal fun InboxPeekContent(
                     onClose()
                     onOpen()
                 },
-                modifier = Modifier.fillMaxWidth().testTag("peek-open-thread"),
+                modifier =
+                    Modifier.padding(pagePadding)
+                        .fillMaxWidth()
+                        .heightIn(min = RiverPilotMetrics.touchTarget)
+                        .testTag("peek-open-thread"),
             ) {
                 Text(stringResource(R.string.needs_open_thread))
             }

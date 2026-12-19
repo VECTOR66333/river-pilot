@@ -7,6 +7,28 @@ import kotlinx.serialization.json.put
 internal val reviewNotes =
     Attachment("/attachments/review.pdf", "Review notes.pdf", "application/pdf")
 
+internal val runNotes = Attachment("/attachments/run.md", "Run notes.md", "text/markdown")
+internal val runNotesText =
+    """
+    # Checkpoint review
+
+    Loss rose after the restart at step 48,000. The restored run repeated a shard from the previous epoch.
+
+    ## Validation loss
+
+    Step    Run   Replay
+    46k    2.18     2.18
+    47k    2.16     2.16
+    48k    2.42     2.15
+
+    ## Before the next restart
+
+    - Save the shard counter with the checkpoint.
+    - Compare the first batch after resume.
+    - Keep the previous checkpoint until validation passes.
+    """
+        .trimIndent()
+
 internal class ChatFixtures(val id: String, longText: Boolean) {
     private val restart = id.startsWith("question")
     private val approval = id == "approval-chat"

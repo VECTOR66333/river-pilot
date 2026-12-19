@@ -21,6 +21,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -48,25 +49,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
@@ -259,7 +256,7 @@ internal enum class QuestionPlacement {
     Sheet,
 }
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun QuestionContent(
     item: Item,
@@ -276,6 +273,7 @@ internal fun QuestionContent(
     history: @Composable () -> Unit,
     stepState: MutableIntState = rememberSaveable(item.id) { mutableIntStateOf(0) },
     initiallyReading: Boolean = false,
+    scrollActions: Boolean = false,
 ) {
     val docked = placement == QuestionPlacement.Docked
     val sending = draft.sending
@@ -288,51 +286,34 @@ internal fun QuestionContent(
     val current = questions.getOrNull(shown)
     var reading by rememberSaveable(item.id) { mutableStateOf(initiallyReading) }
     if (reading && docked && item.state == ItemState.Pending) {
-        ModalBottomSheet(
-            onDismissRequest = { reading = false },
-            sheetState =
-                rememberBottomSheetState(
-                    SheetValue.Hidden,
-                    setOf(SheetValue.Hidden, SheetValue.Expanded),
-                ),
-            containerColor = RiverPilotPalette.page,
-        ) {
+        PilotSheet(onDismiss = { reading = false }, locked = sending) {
             Column(Modifier.fillMaxWidth().imePadding().testTag("expanded-question")) {
-                Box(
-                    Modifier.fillMaxWidth()
-                        .heightIn(min = RiverPilotMetrics.touchTarget)
-                        .padding(horizontal = 8.dp)
-                ) {
-                    Text(
-                        stringResource(R.string.needs_kind_question),
-                        Modifier.align(Alignment.Center)
-                            .padding(horizontal = RiverPilotMetrics.touchTarget)
-                            .semantics { heading() },
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    IconButton(
-                        onClick = { reading = false },
-                        modifier =
-                            Modifier.align(Alignment.CenterEnd).testTag("close-question-sheet"),
-                    ) {
-                        Icon(Icons.Filled.Close, stringResource(R.string.work_close))
-                    }
-                }
-                QuestionContent(
-                    item,
-                    draft,
-                    online,
-                    allowSkip,
-                    QuestionPlacement.Sheet,
-                    dictatingAnswer,
-                    onChange,
-                    onAnswer,
-                    onDismiss,
-                    onExplain,
-                    explanation,
-                    history,
-                    stepState,
+                SheetHeader(
+                    stringResource(R.string.needs_kind_question),
+                    onNavigate = { reading = false },
+                    enabled = !sending,
+                    navigationModifier = Modifier.testTag("close-question-sheet"),
                 )
+                BoxWithConstraints {
+                    QuestionContent(
+                        item,
+                        draft,
+                        online,
+                        allowSkip,
+                        QuestionPlacement.Sheet,
+                        dictatingAnswer,
+                        onChange,
+                        onAnswer,
+                        onDismiss,
+                        onExplain,
+                        explanation,
+                        history,
+                        stepState,
+                        // On short screens the wrapped actions can otherwise take the entire
+                        // viewport.
+                        scrollActions = maxHeight < 400.dp * LocalDensity.current.fontScale,
+                    )
+                }
             }
         }
     }
@@ -342,6 +323,13 @@ internal fun QuestionContent(
     val sheet = placement == QuestionPlacement.Sheet
     val cardModifier =
         Modifier.fillMaxWidth()
+            .then(
+                if (scrollActions)
+                    Modifier.verticalScroll(
+                        androidx.compose.runtime.key(current?.id) { rememberScrollState() }
+                    )
+                else Modifier
+            )
             .then(
                 if (docked) Modifier.padding(horizontal = 14.dp).padding(bottom = 12.dp)
                 else if (sheet)
@@ -373,13 +361,13 @@ internal fun QuestionContent(
             val field = remember(question.id) { BringIntoViewRequester() }
             var writing by remember(question.id) { mutableStateOf(false) }
             val keyboard = WindowInsets.isImeVisible
-            LaunchedEffect(writing, keyboard) {
+            LaunchedEffect(writing, keyboard, scrollActions) {
                 if (!writing) return@LaunchedEffect
                 whole.bringIntoView()
                 field.bringIntoView()
             }
             val body =
-                if (placement == QuestionPlacement.Inline) Modifier
+                if (placement == QuestionPlacement.Inline || scrollActions) Modifier
                 else Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
             Column(
                 body.fillMaxWidth().bringIntoViewRequester(whole),
@@ -393,108 +381,135 @@ internal fun QuestionContent(
                 val request = draft.explanations[question.id]
                 if (request != null) explanation(request)
                 val options = question.options.orEmpty()
-                if (options.isNotEmpty()) {
-                    if (multiple) Note(stringResource(R.string.question_select_multiple))
-                    Column(if (multiple) Modifier else Modifier.selectableGroup()) {
-                        options.forEachIndexed { index, option ->
-                            if (index > 0)
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 32.dp),
-                                    thickness = 0.5.dp,
-                                    color = RiverPilotPalette.border,
-                                )
-                            val selected = option in answer.selected
-                            val choose = {
-                                val next =
-                                    when {
-                                        selected -> answer.selected - option
-                                        multiple -> answer.selected + option
-                                        else -> listOf(option)
-                                    }
-                                onChange(question.id, answer.copy(selected = next, skipped = null))
-                            }
-                            val action =
-                                if (multiple)
-                                    Modifier.toggleable(selected, !sending, Role.Checkbox) {
-                                        choose()
-                                    }
-                                else
-                                    Modifier.selectable(
-                                        selected,
-                                        !sending,
-                                        Role.RadioButton,
-                                        onClick = choose,
+                if (options.isNotEmpty() && multiple)
+                    Note(stringResource(R.string.question_select_multiple))
+                AnswerGroup(sheet) {
+                    if (options.isNotEmpty()) {
+                        Column(if (multiple) Modifier else Modifier.selectableGroup()) {
+                            options.forEachIndexed { index, option ->
+                                if (index > 0 && sheet) SettingsDivider()
+                                else if (index > 0)
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(start = 32.dp),
+                                        thickness = 0.5.dp,
+                                        color = RiverPilotPalette.border,
                                     )
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .then(action)
-                                    .heightIn(min = RiverPilotMetrics.touchTarget)
-                                    .testTag("option-$option")
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (multiple)
-                                    Checkbox(selected, onCheckedChange = null, enabled = !sending)
-                                else RadioButton(selected, onClick = null, enabled = !sending)
-                                Text(
-                                    option,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color =
+                                val selected = option in answer.selected
+                                val choose = {
+                                    val next =
+                                        when {
+                                            selected -> answer.selected - option
+                                            multiple -> answer.selected + option
+                                            else -> listOf(option)
+                                        }
+                                    onChange(
+                                        question.id,
+                                        answer.copy(selected = next, skipped = null),
+                                    )
+                                }
+                                val action =
+                                    if (multiple)
+                                        Modifier.toggleable(selected, !sending, Role.Checkbox) {
+                                            choose()
+                                        }
+                                    else
+                                        Modifier.selectable(
+                                            selected,
+                                            !sending,
+                                            Role.RadioButton,
+                                            onClick = choose,
+                                        )
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .then(action)
+                                        .heightIn(min = RiverPilotMetrics.touchTarget)
+                                        .testTag("option-$option")
+                                        .padding(
+                                            horizontal = if (sheet) 16.dp else 0.dp,
+                                            vertical = 8.dp,
+                                        ),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (!sheet) {
+                                        if (multiple)
+                                            Checkbox(
+                                                selected,
+                                                onCheckedChange = null,
+                                                enabled = !sending,
+                                            )
+                                        else
+                                            RadioButton(
+                                                selected,
+                                                onClick = null,
+                                                enabled = !sending,
+                                            )
+                                    }
+                                    val ink =
                                         if (sending) RiverPilotPalette.muted
-                                        else RiverPilotPalette.ink,
-                                )
+                                        else RiverPilotPalette.ink
+                                    Text(
+                                        option,
+                                        modifier = if (sheet) Modifier.weight(1f) else Modifier,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = ink,
+                                    )
+                                    if (sheet && selected)
+                                        Icon(Icons.Filled.Check, null, tint = ink)
+                                }
                             }
                         }
                     }
-                }
-                if (!docked || questions.size > 1) {
-                    val label =
-                        stringResource(
-                            if (options.isEmpty()) R.string.question_input
-                            else R.string.question_write_answer
-                        )
-                    BasicTextField(
-                        value = answer.text,
-                        onValueChange = { onChange(question.id, Answer(answer.selected, it)) },
-                        enabled = !sending,
-                        maxLines = 5,
-                        textStyle =
-                            MaterialTheme.typography.bodyMedium.copy(
-                                color = RiverPilotPalette.primaryText
-                            ),
-                        cursorBrush = SolidColor(RiverPilotPalette.ink),
-                        modifier =
-                            Modifier.fillMaxWidth()
-                                .bringIntoViewRequester(field)
-                                .onFocusChanged { writing = it.isFocused }
-                                .testTag("answer-text-${question.id}")
-                                .semantics { contentDescription = label },
-                        decorationBox = { editor ->
-                            Row(
+                    if (!docked || questions.size > 1) {
+                        if (sheet && options.isNotEmpty()) SettingsDivider()
+                        val label =
+                            stringResource(
+                                if (options.isEmpty()) R.string.question_input
+                                else R.string.question_write_answer
+                            )
+                        BasicTextField(
+                            value = answer.text,
+                            onValueChange = { onChange(question.id, Answer(answer.selected, it)) },
+                            enabled = !sending,
+                            maxLines = 5,
+                            textStyle =
+                                MaterialTheme.typography.bodyMedium.copy(
+                                    color = RiverPilotPalette.primaryText
+                                ),
+                            cursorBrush = SolidColor(RiverPilotPalette.ink),
+                            modifier =
                                 Modifier.fillMaxWidth()
-                                    .heightIn(min = RiverPilotMetrics.touchTarget),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Icon(
-                                    Icons.Filled.Edit,
-                                    null,
-                                    Modifier.size(20.dp).padding(2.dp),
-                                    tint = RiverPilotPalette.subtle,
-                                )
-                                Box(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                    if (answer.text.isEmpty())
-                                        Text(
-                                            label,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = RiverPilotPalette.muted,
-                                        )
-                                    editor()
+                                    .bringIntoViewRequester(field)
+                                    .onFocusChanged { writing = it.isFocused }
+                                    .testTag("answer-text-${question.id}")
+                                    .semantics { contentDescription = label },
+                            decorationBox = { editor ->
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .heightIn(min = RiverPilotMetrics.touchTarget)
+                                        .padding(horizontal = if (sheet) 16.dp else 0.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Edit,
+                                        null,
+                                        Modifier.size(20.dp).padding(2.dp),
+                                        tint = RiverPilotPalette.subtle,
+                                    )
+                                    Box(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                                        if (answer.text.isEmpty())
+                                            Text(
+                                                label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = RiverPilotPalette.muted,
+                                            )
+                                        editor()
+                                    }
                                 }
-                            }
-                        },
-                    )
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -545,7 +560,11 @@ internal fun QuestionContent(
             Button(
                 onClick = { if (last) onAnswer() else step++ },
                 enabled = canAnswer,
-                modifier = Modifier.widthIn(min = 112.dp).testTag(if (last) "answer" else "next"),
+                modifier =
+                    (if (sheet)
+                            Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget)
+                        else Modifier.widthIn(min = 112.dp))
+                        .testTag(if (last) "answer" else "next"),
                 colors =
                     ButtonDefaults.buttonColors(
                         disabledContainerColor = Color.Transparent,
@@ -562,6 +581,11 @@ internal fun QuestionContent(
             }
         }
     }
+}
+
+@Composable
+private fun AnswerGroup(sheet: Boolean, content: @Composable () -> Unit) {
+    if (sheet) SheetGroup { content() } else content()
 }
 
 @Composable

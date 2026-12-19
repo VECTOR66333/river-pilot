@@ -19,7 +19,6 @@ import ai.river.pilot.kit.title
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -37,21 +36,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,7 +66,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -273,7 +266,6 @@ internal fun workRows(
     return rows.distinctBy { it.id }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkSheet(
     model: AppModel,
@@ -367,7 +359,6 @@ internal fun WorkSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkSheetContent(
     members: List<Item>,
@@ -387,31 +378,13 @@ internal fun WorkSheetContent(
             duration == null -> stringResource(R.string.work_done)
             else -> stringResource(R.string.work_done_in, duration)
         }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState =
-            rememberBottomSheetState(
-                SheetValue.Hidden,
-                setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded),
-            ),
-        containerColor = RiverPilotPalette.card,
-    ) {
-        Box(
-            Modifier.fillMaxWidth()
-                .heightIn(min = RiverPilotMetrics.touchTarget)
-                .padding(horizontal = 8.dp)
-        ) {
-            Text(
-                title,
-                Modifier.align(Alignment.Center)
-                    .padding(horizontal = RiverPilotMetrics.touchTarget)
-                    .semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-            )
-            IconButton(onClick = onDismiss, modifier = Modifier.align(Alignment.CenterEnd)) {
-                Icon(Icons.Filled.Close, stringResource(R.string.work_close))
-            }
-        }
+    PilotSheet(onDismiss = onDismiss, expandable = true, fillViewport = true) {
+        val close = stringResource(R.string.work_close)
+        SheetHeader(
+            title,
+            onNavigate = onDismiss,
+            navigationModifier = Modifier.semantics { contentDescription = close },
+        )
         val workListState = rememberLazyListState()
         val entryId = entry.id
         val currentRows by rememberUpdatedState(rows)

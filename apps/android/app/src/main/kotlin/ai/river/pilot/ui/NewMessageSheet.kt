@@ -39,7 +39,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -117,7 +117,7 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
     val destination = NewMessageDestination(
         sortedHosts, choices, hosts.size > 1, options, recipientId, recipient,
         connected = connection == ConnectionState.Open,
-        queues = hostId != null && store.threadStarts.queues(hostId),
+        queuesStart = store.threadStarts::queues,
         queuesSends = recipient != null && store.queuesSends(recipient.key),
     )
     val attached = draftState.attachments
@@ -254,12 +254,19 @@ internal class NewMessageDestination(
     val recipientId: String?,
     val recipient: ThreadRow?,
     private val connected: Boolean,
-    val queues: Boolean,
+    private val queuesStart: (String) -> Boolean,
     private val queuesSends: Boolean,
 ) {
     val host = hosts.firstOrNull { it.id == options?.host }
     val warp = host?.warps?.firstOrNull { it.id == options?.warp }
+    val queues = options != null && queuesStart(options.host)
     val online = host?.hasCurrentSnapshot == true && connected
+    fun availability(candidate: HostState): ComputerAvailability = when {
+        candidate.snapshot?.capabilities?.newThreads != true -> ComputerAvailability.Unavailable
+        connected && candidate.hasCurrentSnapshot -> ComputerAvailability.Ready
+        queuesStart(candidate.id) -> ComputerAvailability.Queued
+        else -> ComputerAvailability.Unavailable
+    }
     val canStart = host?.snapshot?.capabilities?.newThreads == true && (online || queues)
     val canAttach = recipientId == null && canStart && online && host?.snapshot?.capabilities?.attachments == true
 
@@ -302,163 +309,153 @@ internal fun NewMessageDestination.NewMessageContent(
     val list = rememberLazyListState()
     var focusEditor by remember { mutableStateOf(false) }
     var warpMenu by remember { mutableStateOf(initialPanel == NewMessagePanel.Warps) }
-    ModalBottomSheet(
-        onDismissRequest = { if (!starting) onDismiss() },
-        sheetState = rememberBottomSheetState(SheetValue.Hidden, setOf(SheetValue.Hidden, SheetValue.Expanded)),
-        sheetGesturesEnabled = !starting,
-        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = !starting, shouldDismissOnClickOutside = !starting),
-    ) {
+    PilotSheet(onDismiss, expandable = true, locked = starting, fillViewport = true) {
         BoxWithConstraints(Modifier.fillMaxWidth().imePadding()) {
             val editorLimit = (maxHeight * 0.5f).coerceAtLeast(RiverPilotMetrics.touchTarget)
             Column(Modifier.fillMaxWidth()) {
-                CenterAlignedTopAppBar(
-                    expandedHeight = RiverPilotMetrics.topBarHeight,
-                    windowInsets = WindowInsets(0),
-                    title = {
-                        Text(stringResource(R.string.dock_new_message), Modifier.semantics { heading() },
-                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    },
-                    navigationIcon = { TextButton(onClick = cancel, enabled = !starting) { Text(stringResource(R.string.common_cancel)) } },
-                )
+                SheetHeader(stringResource(R.string.dock_new_message), cancel, label = stringResource(R.string.common_cancel), enabled = !starting)
                 val dismissOnScroll = rememberDismissKeyboardOnScroll()
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false).nestedScroll(dismissOnScroll).testTag("new-message-list"),
                     state = list,
                     contentPadding = PaddingValues(start = RiverPilotMetrics.pageMargin, end = RiverPilotMetrics.pageMargin, bottom = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     item {
-                        if (recipientId != null) {
-                            Row(
-                                Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget), horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(stringResource(R.string.conversation_recipient), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Surface(
-                                    onClick = { select(null) },
-                                    enabled = !starting,
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    modifier = Modifier.weight(1f, fill = false).testTag("clear-recipient"),
-                                ) {
+                        SheetGroup(Modifier.padding(vertical = 4.dp)) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                if (recipientId != null) {
                                     Row(
-                                        Modifier.padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget), horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(
-                                            recipient?.thread?.title?.ifBlank { stringResource(R.string.search_untitled) } ?: stringResource(R.string.conversation_unavailable),
-                                            Modifier.weight(1f, fill = false),
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Icon(Icons.Filled.Close, stringResource(R.string.conversation_change_recipient), Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
-                            if (recipient != null) Text(
-                                listOfNotNull(recipient.hostName, recipient.thread.cwd.takeIf { it.isNotBlank() }).joinToString(stringResource(R.string.conversation_detail_separator)),
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            Text(
-                                stringResource(if (canStart) R.string.conversation_new_thread else R.string.conversation_choose_thread),
-                                style = MaterialTheme.typography.titleSmall,
-                            )
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.weight(1f)) {
-                                    ComputerChoice(hosts, options, draftState.attempted, enabled = !locked && attached.isEmpty(), initialPanel = initialPanel) { id ->
-                                        choose(NewThreadOptions(id))
-                                    }
-                                }
-                                if (canStart && options != null && (warps.isNotEmpty() || warpId != null)) Box(Modifier.weight(1f)) {
-                                    TextButton(enabled = !locked, onClick = { warpMenu = true }) {
-                                        warp?.color?.let { color ->
-                                            Spacer(Modifier.padding(end = 6.dp).size(8.dp).background(StatusColors.warp(color), CircleShape))
-                                        }
-                                        Text(
-                                            warp?.name ?: stringResource(if (warpId == null) R.string.conversation_no_warp else R.string.conversation_warp_unavailable),
-                                            Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Icon(Icons.Filled.ArrowDropDown, contentDescription = stringResource(R.string.conversation_choose_warp), modifier = Modifier.size(18.dp))
-                                    }
-                                    DropdownMenu(expanded = warpMenu, onDismissRequest = { warpMenu = false }, modifier = Modifier.testTag("new-thread-warps")) {
-                                        DropdownMenuItem(text = { Text(stringResource(R.string.conversation_no_warp)) }, onClick = { choose(options.copy(warp = null)); warpMenu = false })
-                                        for (choice in warps) {
-                                            DropdownMenuItem(
-                                                leadingIcon = { Spacer(Modifier.size(8.dp).background(StatusColors.warp(choice.color), CircleShape)) },
-                                                text = { Text(choice.name) },
-                                                onClick = { choose(options.copy(warp = choice.id)); warpMenu = false },
-                                            )
+                                        Text(stringResource(R.string.conversation_recipient), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Surface(
+                                            onClick = { select(null) },
+                                            enabled = !starting,
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier.weight(1f, fill = false).testTag("clear-recipient"),
+                                        ) {
+                                            Row(
+                                                Modifier.padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    recipient?.thread?.title?.ifBlank { stringResource(R.string.search_untitled) } ?: stringResource(R.string.conversation_unavailable),
+                                                    Modifier.weight(1f, fill = false),
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Icon(Icons.Filled.Close, stringResource(R.string.conversation_change_recipient), Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
                                         }
                                     }
+                                    if (recipient != null) Text(
+                                        listOfNotNull(recipient.hostName, recipient.thread.cwd.takeIf { it.isNotBlank() }).joinToString(stringResource(R.string.conversation_detail_separator)),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    Text(
+                                        stringResource(if (canStart) R.string.conversation_new_thread else R.string.conversation_choose_thread),
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.weight(1f)) {
+                                            ComputerChoice(hosts, options, draftState.attempted, enabled = !locked && attached.isEmpty(), initialPanel = initialPanel, availability = ::availability) { id ->
+                                                choose(NewThreadOptions(id))
+                                            }
+                                        }
+                                        if (canStart && options != null && (warps.isNotEmpty() || warpId != null)) Box(Modifier.weight(1f)) {
+                                            TextButton(enabled = !locked, onClick = { warpMenu = true }) {
+                                                warp?.color?.let { color ->
+                                                    Spacer(Modifier.padding(end = 6.dp).size(8.dp).background(StatusColors.warp(color), CircleShape))
+                                                }
+                                                Text(
+                                                    warp?.name ?: stringResource(if (warpId == null) R.string.conversation_no_warp else R.string.conversation_warp_unavailable),
+                                                    Modifier.weight(1f, fill = false), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Icon(Icons.Filled.ArrowDropDown, contentDescription = stringResource(R.string.conversation_choose_warp), modifier = Modifier.size(18.dp))
+                                            }
+                                            DropdownMenu(expanded = warpMenu, onDismissRequest = { warpMenu = false }, modifier = Modifier.testTag("new-thread-warps")) {
+                                                DropdownMenuItem(text = { Text(stringResource(R.string.conversation_no_warp)) }, onClick = { choose(options.copy(warp = null)); warpMenu = false })
+                                                for (choice in warps) {
+                                                    DropdownMenuItem(
+                                                        leadingIcon = { Spacer(Modifier.size(8.dp).background(StatusColors.warp(choice.color), CircleShape)) },
+                                                        text = { Text(choice.name) },
+                                                        onClick = { choose(options.copy(warp = choice.id)); warpMenu = false },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (options != null && host != null && canStart) {
+                                        FolderChoice(listFolder, host, options, enabled = !locked, online = online, onChoose = choose, initialPanel = initialPanel)
+                                    }
                                 }
-                            }
-                            if (options != null && host != null && canStart) {
-                                FolderChoice(listFolder, host, options, enabled = !locked, online = online, onChoose = choose, initialPanel = initialPanel)
-                            }
-                        }
-                        if (recipientId == null) {
-                            AttachmentsRow(attached, onRemove = { if (!locked) onRemove(it) })
-                            val status = when {
-                                attacher?.busy == true -> stringResource(R.string.conversation_attaching)
-                                attacher?.error != null -> attacher.error
-                                options != null && !canStart && draftState.hasCreation -> "This computer is unavailable."
-                                queues && canStart -> "Offline. This thread will start when this computer reconnects."
-                                draftState.attempted && !failed && !starting -> stringResource(R.string.conversation_start_unconfirmed)
-                                else -> null
-                            }
-                            if (status != null) Text(status, Modifier.testTag("new-message-status"), style = MaterialTheme.typography.bodySmall)
-                        }
-                        RiverPilotTextField(
-                            value = draftState.text, onValueChange = {
-                                if (recipientId == null && !draftState.hasCreation && options != null && canStart) choose(options)
-                                onText(it)
-                            }, enabled = !starting && draftState.ready,
-                            placeholder = stringResource(
-                                when {
-                                    recipientId != null -> R.string.common_message
-                                    canStart -> R.string.conversation_new_thread_prompt
-                                    else -> R.string.conversation_choose_thread_prompt
-                                },
-                            ),
-                            modifier = Modifier.fillMaxWidth().heightIn(max = editorLimit).focusRequester(editor).testTag("new-message-text"),
-                            maxLines = 8,
-                            trailingIcon = {
-                                val label = stringResource(when {
-                                    starting -> R.string.conversation_starting
-                                    failed || draftState.attempted -> R.string.inbox_retry
-                                    queues && recipientId == null -> R.string.conversation_waiting_to_send
-                                    else -> R.string.common_send
-                                })
-                                FilledIconButton(
-                                    onClick = submit, enabled = sendable,
-                                    modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-message-send").semantics { contentDescription = label },
-                                ) {
-                                    if (starting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                                    else Icon(painterResource(R.drawable.ic_thread_arrow_up), contentDescription = null, modifier = Modifier.size(20.dp))
+                                if (recipientId == null) {
+                                    AttachmentsRow(attached, onRemove = { if (!locked) onRemove(it) })
+                                    val status = when {
+                                        attacher?.busy == true -> stringResource(R.string.conversation_attaching)
+                                        attacher?.error != null -> attacher.error
+                                        options != null && !canStart && draftState.hasCreation -> "This computer is unavailable."
+                                        queues && canStart -> "Offline. This thread will start when this computer reconnects."
+                                        draftState.attempted && !failed && !starting -> stringResource(R.string.conversation_start_unconfirmed)
+                                        else -> null
+                                    }
+                                    if (status != null) Text(status, Modifier.testTag("new-message-status"), style = MaterialTheme.typography.bodySmall)
                                 }
-                            },
-                        )
-                        draftProblem()
-                        if (failed) Text(
-                            if (optionsRefused && recipientId == null) "The computer refused these options. Check them or update River Pilot there."
-                            else stringResource(if (recipientId == null) R.string.conversation_start_unconfirmed else R.string.send_storage_failed),
-                            Modifier.padding(start = 12.dp, top = 4.dp).testTag("new-message-failed"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
-                        )
-                        if (focusEditor) LaunchedEffect(Unit) {
-                            editor.requestFocus()
-                            focusEditor = false
-                        }
-                        if (recipientId == null && options != null && host != null && canStart) {
-                            CreationChoices(modelPicker, initialPanel, host, options, enabled = !locked, online = online, onChoose = choose) {
-                                if (canAttach && attacher != null) {
-                                    IconButton(
-                                        onClick = { choose(options); attacher.attach() },
-                                        enabled = !locked && attached.size < NewThreadRequest.ATTACHMENT_LIMIT,
-                                        modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-thread-attach"),
-                                    ) { Icon(Icons.Filled.Add, stringResource(R.string.conversation_attach_files)) }
+                                RiverPilotTextField(
+                                    value = draftState.text, onValueChange = {
+                                        if (recipientId == null && !draftState.hasCreation && options != null && canStart) choose(options)
+                                        onText(it)
+                                    }, enabled = !starting && draftState.ready,
+                                    placeholder = stringResource(
+                                        when {
+                                            recipientId != null -> R.string.common_message
+                                            canStart -> R.string.conversation_new_thread_prompt
+                                            else -> R.string.conversation_choose_thread_prompt
+                                        },
+                                    ),
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = editorLimit).focusRequester(editor).testTag("new-message-text"),
+                                    maxLines = 8,
+                                    trailingIcon = {
+                                        val label = stringResource(when {
+                                            starting -> R.string.conversation_starting
+                                            failed || draftState.attempted -> R.string.inbox_retry
+                                            queues && recipientId == null -> R.string.conversation_waiting_to_send
+                                            else -> R.string.common_send
+                                        })
+                                        FilledIconButton(
+                                            onClick = submit, enabled = sendable,
+                                            modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-message-send").semantics { contentDescription = label },
+                                        ) {
+                                            if (starting) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                            else Icon(painterResource(R.drawable.ic_thread_arrow_up), contentDescription = null, modifier = Modifier.size(20.dp))
+                                        }
+                                    },
+                                )
+                                draftProblem()
+                                if (failed) Text(
+                                    if (optionsRefused && recipientId == null) "The computer refused these options. Check them or update River Pilot there."
+                                    else stringResource(if (recipientId == null) R.string.conversation_start_unconfirmed else R.string.send_storage_failed),
+                                    Modifier.padding(start = 12.dp, top = 4.dp).testTag("new-message-failed"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                                )
+                                if (focusEditor) LaunchedEffect(Unit) {
+                                    editor.requestFocus()
+                                    focusEditor = false
+                                }
+                                if (recipientId == null && options != null && host != null && canStart) {
+                                    CreationChoices(modelPicker, initialPanel, host, options, enabled = !locked, online = online, onChoose = choose) {
+                                        if (canAttach && attacher != null) {
+                                            IconButton(
+                                                onClick = { choose(options); attacher.attach() },
+                                                enabled = !locked && attached.size < NewThreadRequest.ATTACHMENT_LIMIT,
+                                                modifier = Modifier.size(RiverPilotMetrics.touchTarget).testTag("new-thread-attach"),
+                                            ) { Icon(Icons.Filled.Add, stringResource(R.string.conversation_attach_files)) }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -479,7 +476,7 @@ internal fun NewMessageDestination.NewMessageContent(
                         )
                     }
                     if (choices.isEmpty()) item { Text(stringResource(R.string.conversation_no_threads), style = MaterialTheme.typography.bodyMedium) }
-                    items(choices, key = { it.id }) { row ->
+                    itemsIndexed(choices, key = { _, row -> row.id }) { index, row ->
                         val selected = row.key == recipient?.key
                         Surface(
                             onClick = {
@@ -488,9 +485,11 @@ internal fun NewMessageDestination.NewMessageContent(
                                 list.requestScrollToItem(0)
                                 focusEditor = true
                             },
-                            enabled = !locked && attached.isEmpty() && !draftState.attempted, shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            enabled = !locked && attached.isEmpty() && !draftState.attempted,
+                            shape = groupShape(index == 0, index == choices.lastIndex),
+                            color = RiverPilotPalette.card,
                         ) {
+                            if (index > 0) SettingsDivider()
                             Row(
                                 Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget).padding(horizontal = 12.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),

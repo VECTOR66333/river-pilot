@@ -4,16 +4,8 @@ import ai.river.pilot.R
 import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,13 +15,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 
 @Composable
 internal fun RenameThreadMenuItem(onClick: () -> Unit) {
-    DropdownMenuItem(text = { Text(stringResource(R.string.thread_rename)) }, onClick = onClick)
+    ThreadMenuItem(ThreadGlyph.Rename, stringResource(R.string.thread_rename), onClick = onClick)
 }
 
 @Composable
@@ -56,63 +47,55 @@ internal fun RenameThreadForm(
     var saving by remember(key) { mutableStateOf(false) }
     var failed by remember(key) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val next = title.trim()
-    AlertDialog(
-        onDismissRequest = { if (!saving) onClose() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-        modifier = Modifier.padding(horizontal = RiverPilotMetrics.pageMargin),
-        title = { Text(stringResource(R.string.thread_rename_title)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                RiverPilotTextField(
-                    value = title,
-                    onValueChange = {
-                        title = it
-                        failed = false
-                    },
-                    placeholder = stringResource(R.string.thread_rename_field),
-                    enabled = !saving,
-                    modifier = Modifier.fillMaxWidth().testTag("rename-field"),
-                )
-                if (!saving && (!available || failed)) {
-                    Text(
-                        stringResource(
-                            if (available) R.string.thread_rename_failed
-                            else R.string.thread_rename_unavailable
-                        ),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
+    fun validTitle() =
+        title.trim().takeIf { !saving && available && it.isNotEmpty() && it != current }
+    fun submit() {
+        val next = validTitle() ?: return
+        saving = true
+        scope.launch {
+            if (save(next)) onClose()
+            else {
+                failed = true
+                saving = false
             }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = available && !saving && next.isNotEmpty() && next != current,
-                onClick = {
-                    if (!saving) {
-                        saving = true
-                        scope.launch {
-                            if (save(next)) onClose()
-                            else {
-                                failed = true
-                                saving = false
-                            }
-                        }
-                    }
+        }
+    }
+    CompactDialog(
+        onDismissRequest = { if (!saving) onClose() },
+        title = stringResource(R.string.thread_rename_title),
+        text = {
+            CompactDialogField(
+                value = title,
+                onValueChange = {
+                    title = it
+                    failed = false
                 },
-                modifier = Modifier.testTag("rename-save"),
-            ) {
+                placeholder = stringResource(R.string.thread_rename_field),
+                enabled = !saving,
+                clearLabel = stringResource(R.string.thread_rename_clear),
+                onDone = ::submit,
+                modifier = Modifier.testTag("rename-field"),
+            )
+            if (!saving && (!available || failed)) {
                 Text(
                     stringResource(
-                        if (saving) R.string.thread_rename_saving else R.string.conversation_save
-                    )
+                        if (available) R.string.thread_rename_failed
+                        else R.string.thread_rename_unavailable
+                    ),
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
         },
-        dismissButton = {
-            TextButton(onClick = onClose, enabled = !saving) {
-                Text(stringResource(R.string.common_cancel))
-            }
-        },
-    )
+    ) {
+        DialogAction(stringResource(R.string.common_cancel), onClose, enabled = !saving)
+        DialogAction(
+            stringResource(
+                if (saving) R.string.thread_rename_saving else R.string.conversation_save
+            ),
+            primary = true,
+            enabled = validTitle() != null,
+            onClick = ::submit,
+            modifier = Modifier.testTag("rename-save"),
+        )
+    }
 }

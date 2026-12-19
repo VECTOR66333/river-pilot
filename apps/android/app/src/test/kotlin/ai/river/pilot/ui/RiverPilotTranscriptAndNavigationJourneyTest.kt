@@ -414,7 +414,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         openInbox()
         waitFor("inbox-q1")
         compose.onNodeWithTag("inbox-ap1").assertIsDisplayed()
-        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Close").performClick()
         compose.onNodeWithTag("sidebar-options").performClick()
         compose.onNodeWithTag("show-request-pill").performClick()
         recreateModel(MobileFixtureHost(true, null))
@@ -447,7 +447,7 @@ class RiverPilotTranscriptAndNavigationJourneyTest : RiverPilotJourneyBase() {
         )
         pill.performClick()
         compose.onNodeWithTag("needs-filter-all").assertTextContains("All 3")
-        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Close").performClick()
         host.publishNeeds(emptyList())
         settled { model.store.needs.value[host.id]?.needs?.isEmpty() == true }
         pill.assertTextContains("2 need you")

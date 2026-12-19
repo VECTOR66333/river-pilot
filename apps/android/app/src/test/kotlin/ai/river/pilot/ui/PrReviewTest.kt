@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.R
+import ai.river.pilot.kit.CheckLog
 import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.MergeMethod
 import ai.river.pilot.kit.MobileDashboard
@@ -11,11 +12,18 @@ import ai.river.pilot.kit.PullRequestCheck
 import ai.river.pilot.kit.RiverPilotJson
 import android.app.Application
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -29,6 +37,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
@@ -36,13 +45,18 @@ import org.robolectric.annotation.GraphicsMode
 class PrReviewTest : RiverPilotJourneyBase() {
     private val url = "https://github.com/example/project/pull/42"
     private val merges = CopyOnWriteArrayList<JsonObject>()
+    @Volatile private lateinit var row: DashboardPR
     private val app
         get() = RuntimeEnvironment.getApplication()
 
-    private fun dashboard(checks: List<PullRequestCheck> = emptyList(), linked: Boolean = false) {
+    private fun dashboard(
+        checks: List<PullRequestCheck> = emptyList(),
+        linked: Boolean = false,
+        release: CompletableDeferred<Unit>? = null,
+    ) {
         connect()
         val reporter = if (linked) host.secondHost else host.id
-        val row =
+        row =
             DashboardPR(
                 id = "review",
                 url = url,
@@ -90,8 +104,10 @@ class PrReviewTest : RiverPilotJourneyBase() {
                         )
                     )
                 }
+                "pr_check_log" -> JsonPrimitive("lint failure")
                 "merge_pr" -> {
                     merges.add(args)
+                    release?.await()
                     JsonObject(emptyMap())
                 }
                 else -> null
@@ -117,8 +133,7 @@ class PrReviewTest : RiverPilotJourneyBase() {
                 PullRequestCheck("Links", "failed", required = false),
             )
         )
-        compose.onNodeWithTag("tab-PullRequests").performClick()
-        compose.onNodeWithTag("pr-review").performClick()
+        openDetail()
         fun top(name: String, status: String) =
             compose
                 .onNode(hasText(name) and hasText(status))
@@ -144,6 +159,130 @@ class PrReviewTest : RiverPilotJourneyBase() {
                 a < b
             }
         )
+        assertTrue(merges.isEmpty())
+    }
+
+    private fun openDetail() {
+        compose.onNodeWithTag("tab-PullRequests").performClick()
+        compose.onNodeWithTag("pr-review").performClick()
+    }
+
+    private fun refreshChecks() {
+        row = row.copy(lastCheckedAt = Instant.parse(row.lastCheckedAt).plusSeconds(1).toString())
+        host.changePullRequestTitle(row.title)
+        settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == row }
+    }
+
+    @Test
+    fun refreshPreservesLogAndSearchButNeverReusesConfirmation() {
+        dashboard(listOf(PullRequestCheck("Lint", "failed", required = false)))
+        openDetail()
+        compose.onNodeWithTag("pr-check-0").performClick()
+        waitFor("pr-log-search")
+        compose.onNodeWithText("Lint").assertIsDisplayed()
+        compose.onNodeWithTag("pr-log-search").performTextInput("failure")
+        refreshChecks()
+        compose.onNodeWithTag("pr-log-search").assertTextContains("failure")
+        compose.onNodeWithTag("pr-detail-done").performClick()
+        compose.onNodeWithTag("pr-merge").performClick()
+        compose.onNodeWithTag("pr-method-rebase").performClick()
+        refreshChecks()
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithTag("pr-merge").assertIsEnabled()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun backFromLogThenFromMethodsAndCancelReturnToTheSameDetail() {
+        dashboard(listOf(PullRequestCheck("Lint", "failed", required = false)))
+        openDetail()
+        compose.onNodeWithTag("pr-check-0").performClick()
+        compose.onNodeWithTag("pr-detail-done").assertTextEquals("Back")
+        backOnTheSheet()
+        compose.onNodeWithTag("pr-check-0").assertIsDisplayed()
+        val merge = compose.onNodeWithTag("pr-merge")
+        merge.performClick()
+        compose.onNodeWithTag("pr-method-rebase").performClick()
+        backOnTheSheet()
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        merge.assertIsDisplayed().performClick()
+        compose.onNodeWithTag("pr-method-squash").assertIsSelected()
+        compose.onNodeWithTag("pr-merge-cancel").performClick()
+        compose.onNodeWithTag("pr-detail-done").assertTextEquals("Close").performClick()
+        compose.onNodeWithTag("pr-detail").assertDoesNotExist()
+        compose.onNodeWithTag("pr-review").assertIsDisplayed()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun onlyNamedActionSubmitsOnceAndAnUnconfirmedReplyDoesNotRetry() {
+        val release = CompletableDeferred<Unit>()
+        dashboard(release = release)
+        openDetail()
+        val merge = compose.onNodeWithTag("pr-merge")
+        merge.performClick()
+        compose.onNodeWithTag("pr-method-rebase").performClick().assertIsSelected()
+        assertTrue(merges.isEmpty())
+        val confirm = compose.onNodeWithTag("pr-merge-confirm")
+        try {
+            confirm
+                .assertIsDisplayed()
+                .assertTextEquals(MergeMethod.Rebase.title)
+                .performSemanticsAction(SemanticsActions.OnClick) { click ->
+                    click()
+                    click()
+                }
+            settled { merges.isNotEmpty() }
+            confirm.assertDoesNotExist()
+            merge.assertIsNotEnabled()
+        } finally {
+            release.complete(Unit)
+        }
+        settled { model.dashboard.merges.value[url]?.pending == false }
+        compose.onNodeWithText(app.getString(R.string.pr_merge_unconfirmed)).assertIsDisplayed()
+        compose.onNodeWithTag("pr-merge-result").assertDoesNotExist()
+        merge.assertIsEnabled().performClick()
+        compose.onNodeWithTag("pr-merge-cancel").performClick()
+        assertEquals(JsonPrimitive("rebase"), merges.single()["method"])
+        assertEquals(JsonPrimitive(url), merges.single()["url"])
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h480dp")
+    fun narrowSheetAtDoubleSizeKeepsTheWarningAndNamedActionReachable() {
+        dashboard()
+        openDetail()
+        compose.onNodeWithTag("pr-merge").performScrollTo().performClick()
+        compose.runOnIdle { fontScale.floatValue = 2f }
+        val action = compose.onNodeWithTag("pr-merge-confirm")
+        action.assertIsNotDisplayed()
+        compose.onNodeWithTag("pr-method-merge").performScrollTo().performClick()
+        compose
+            .onNodeWithText(app.getString(R.string.pr_merge_warning))
+            .performScrollTo()
+            .assertIsDisplayed()
+        action.performScrollTo().assertIsDisplayed()
+        action.assertTextEquals(MergeMethod.Merge.title)
+        val label =
+            compose.onNode(
+                hasText(MergeMethod.Merge.title) and hasAnyAncestor(hasTestTag("pr-merge-confirm")),
+                useUnmergedTree = true,
+            )
+        assertFalse(label.layout().hasVisualOverflow)
+        compose.onNodeWithTag("pr-merge-cancel").assertIsDisplayed().performClick()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun offlineRevokesConfirmationAndLeavesReadOnlyDetail() {
+        dashboard()
+        openDetail()
+        compose.onNodeWithTag("pr-merge").performClick()
+        compose.onNodeWithTag("pr-merge-confirm").assertIsDisplayed()
+        host.publishOffline()
+        waitFor("pr-merge-confirm", present = false)
+        compose.onNodeWithTag("pr-merge").assertIsNotEnabled()
+        compose.onNodeWithTag("pr-copy-link").assertIsEnabled()
         assertTrue(merges.isEmpty())
     }
 
@@ -177,6 +316,12 @@ class PrReviewTest : RiverPilotJourneyBase() {
         compose.onNodeWithTag("open-need-review").performClick()
         compose.onNodeWithTag("pr-merge").performClick()
         compose.runOnIdle { fontScale.floatValue = 2f }
+        compose.onNodeWithText(url).performScrollTo().assertIsDisplayed()
+        val owner = checkNotNull(model.store.host(host.id)).name
+        compose
+            .onNodeWithText(app.getString(R.string.pr_merge_consequences, owner))
+            .performScrollTo()
+            .assertIsDisplayed()
         compose
             .onNodeWithText(app.getString(R.string.pr_merge_warning))
             .performScrollTo()
@@ -213,11 +358,48 @@ class PrReviewTest : RiverPilotJourneyBase() {
     }
 
     @Test
+    @Config(qualifiers = "w720dp-h400dp-land")
+    fun shortLogSheetKeepsMatchAboveKeyboardAtDoubleType() {
+        val log =
+            CheckLog(List(50) { "output $it" } + "lint failure", truncated = true, copyText = null)
+        compose.setContent {
+            RiverPilotTheme(readingPercent = 200) {
+                PilotSheet(onDismiss = {}) {
+                    SheetHeader("Failed steps", {}, label = "Back")
+                    Column(Modifier.imePadding()) { CheckLogContent(log, "Lint") }
+                }
+            }
+        }
+        val search = compose.onNodeWithTag("pr-log-search")
+        search.performClick()
+        compose.runOnUiThread {
+            val view = checkNotNull(ShadowDialog.getLatestDialog().window).decorView
+            val height = (view.resources.displayMetrics.density * 140).toInt()
+            ViewCompat.dispatchApplyWindowInsets(
+                view,
+                WindowInsetsCompat.Builder()
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, height))
+                    .build(),
+            )
+        }
+        search.assertIsDisplayed().performTextInput("failure")
+        settled { compose.onAllNodesWithText("lint failure").fetchSemanticsNodes().isNotEmpty() }
+        val hit = compose.onNodeWithText("lint failure").assertIsDisplayed().assertIsSelected()
+        assertTrue(hit.getBoundsInRoot().bottom <= 260.dp)
+        compose.onNodeWithTag("pr-log-match").performScrollTo().assertIsDisplayed()
+        search.performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun logSearchRevealsMatchesInsideWrappedLinesAtLargeTypeAndHidesIdleArrows() {
         val first = "x".repeat(1600) + "Failure"
         val second = "second failure"
         val lines = listOf(first) + List(60) { "output $it" } + second
-        compose.setContent { RiverPilotTheme(readingPercent = 200) { Column { LogSearch(lines) } } }
+        compose.setContent {
+            RiverPilotTheme(readingPercent = 200) {
+                Column { LogSearch(lines, checkName = "Lint") }
+            }
+        }
         val previous =
             compose.onNodeWithContentDescription(app.getString(R.string.pr_previous_match))
         val next = compose.onNodeWithContentDescription(app.getString(R.string.pr_next_match))

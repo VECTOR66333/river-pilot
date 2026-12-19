@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -152,41 +153,25 @@ fun RiverPilotTheme(
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
-    val colors = remember(context, dark, LocalConfiguration.current) {
+    val custom = remember(palette, dark, pureBlack) { palette.colors(dark, pureBlack) }
+    val scheme = remember(context, dark, LocalConfiguration.current, custom) {
         val base = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
             dark -> darkColorScheme()
             else -> lightColorScheme()
         }
-        val ink = if (dark) Color(0xFFEDECE6) else Color(0xFF252620)
-        val page = if (dark) Color(0xFF151613) else Color(0xFFFAF9F5)
-        val card = if (dark) Color(0xFF242521) else Color(0xFFF0EFEA)
-        val muted = if (dark) Color(0xFFC7C8BB) else Color(0xFF51534A)
-        base.copy(
-            primary = ink, onPrimary = page, secondary = muted, onSecondary = page,
-            secondaryContainer = if (dark) Color(0xFF45483F) else Color(0xFFDEE1D5),
-            onSecondaryContainer = ink,
-            primaryContainer = if (dark) Color(0xFF43473B) else Color(0xFFDFE4D3),
-            onPrimaryContainer = ink, inversePrimary = page,
-            background = page, onBackground = ink, surface = page, onSurface = ink,
-            surfaceTint = ink, surfaceVariant = card, onSurfaceVariant = muted,
-            inverseSurface = ink, inverseOnSurface = page,
-            surfaceContainerLowest = if (dark) Color(0xFF10110F) else Color.White,
-            surfaceContainerLow = if (dark) Color(0xFF1C1D1A) else Color(0xFFF6F5F0),
-            surfaceContainer = card,
-            surfaceContainerHigh = if (dark) Color(0xFF2B2C27) else Color(0xFFEAE9E3),
-            surfaceContainerHighest = if (dark) Color(0xFF34352F) else Color(0xFFE2E2DA),
-            outlineVariant = if (dark) Color(0xFF46483E) else Color(0xFFD6D7CC),
+        val ink = if (palette == PaletteChoice.Default) custom.ink else if (dark) Color(0xFFEDECE6) else Color(0xFF252620)
+        val page = if (palette == PaletteChoice.Default) custom.page else if (dark) Color(0xFF151613) else Color(0xFFFAF9F5)
+        custom.material(base).copy(
+            onSecondaryContainer = ink, onPrimaryContainer = ink, inversePrimary = page,
+            onBackground = ink, onSurface = ink, inverseSurface = ink, inverseOnSurface = page,
+            outline = if (palette == PaletteChoice.Default) custom.controlBorder else base.outline,
             tertiaryContainer = if (dark) Color(0xFF342A16) else Color(0xFFF6ECD6),
             onTertiaryContainer = if (dark) Color(0xFFF3DDA8) else Color(0xFF3A2600),
             errorContainer = if (dark) Color(0xFF331D18) else Color(0xFFF4E4DF),
             onErrorContainer = if (dark) Color(0xFFF7C9BD) else Color(0xFF4A1B12),
         )
     }
-    val custom = remember(palette, dark, pureBlack) {
-        if (palette == PaletteChoice.Default && !(dark && pureBlack)) null else palette.colors(dark, pureBlack)
-    }
-    val scheme = remember(colors, custom) { custom?.material(colors) ?: colors }
     val system = LocalDensity.current
     val reading = remember(system, readingPercent) {
         if (readingPercent == 100) system else Density(system.density, system.fontScale * readingPercent / 100f)
@@ -216,7 +201,9 @@ internal fun rememberDismissKeyboardOnScroll(): NestedScrollConnection {
     }
 }
 
-/** The inline search and message fields share a compact outline and keep their native IME actions. */
+internal enum class FieldStyle { Outlined, Search, Dialog }
+
+/** The search, dialog and message fields share their editing and accessibility behavior. */
 @Composable
 internal fun RiverPilotTextField(
     value: String,
@@ -228,13 +215,21 @@ internal fun RiverPilotTextField(
     leadingIcon: (@Composable () -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
-    filled: Boolean = false,
+    fieldStyle: FieldStyle = FieldStyle.Outlined,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val fill = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    val colors = if (filled) OutlinedTextFieldDefaults.colors(focusedContainerColor = fill, unfocusedContainerColor = fill,
-        unfocusedBorderColor = Color.Transparent, focusedBorderColor = MaterialTheme.colorScheme.outline) else OutlinedTextFieldDefaults.colors()
-    val style = if (filled) MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Normal) else MaterialTheme.typography.bodyMedium
+    val search = fieldStyle == FieldStyle.Search
+    val dialog = fieldStyle == FieldStyle.Dialog
+    val colors = if (fieldStyle == FieldStyle.Outlined) OutlinedTextFieldDefaults.colors() else {
+        val fill = if (dialog) RiverPilotPalette.colors.control else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+        OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = fill, unfocusedContainerColor = fill,
+            unfocusedBorderColor = Color.Transparent,
+            focusedBorderColor = if (dialog) RiverPilotPalette.colors.controlBorder else MaterialTheme.colorScheme.outline,
+        )
+    }
+    val style = if (search) MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Normal) else MaterialTheme.typography.bodyMedium
     val singleLine = maxLines == 1
     BasicTextField(
         value = value,
@@ -245,6 +240,7 @@ internal fun RiverPilotTextField(
         singleLine = singleLine,
         maxLines = maxLines,
         keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
         interactionSource = interaction,
         cursorBrush = SolidColor(colors.cursorColor),
         decorationBox = { innerTextField ->
@@ -262,8 +258,8 @@ internal fun RiverPilotTextField(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 container = {
                     OutlinedTextFieldDefaults.Container(
-                        enabled, false, interaction, modifier = if (filled) Modifier.padding(vertical = 2.dp) else Modifier,
-                        colors = colors, shape = MaterialTheme.shapes.extraLarge,
+                        enabled, false, interaction, modifier = if (search) Modifier.padding(vertical = 2.dp) else Modifier,
+                        colors = colors, shape = if (dialog) RoundedCornerShape(12.dp) else MaterialTheme.shapes.extraLarge,
                     )
                 },
             )

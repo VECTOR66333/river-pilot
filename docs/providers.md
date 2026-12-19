@@ -191,7 +191,11 @@ Only in a build whose `RIVER_PILOT_PROVIDER_SIGNIN` names `openai`
 none of it. The ChatGPT preset runs OpenAI's models on a ChatGPT plan's own
 quota through `https://chatgpt.com/backend-api/codex`, with the account River Pilot
 signs in to (**Settings → Providers → ChatGPT → Sign in with ChatGPT**). The
-sign-in uses the OAuth client the Codex CLI uses. A ChatGPT provider kept
+sign-in uses the OAuth client the Codex CLI uses. The model picker offers the
+preset's `fixed` models and, after them, the models the backend's own catalog
+(`/models`) lists for the signed-in plan, so a model OpenAI adds appears
+without a new River Pilot; while that catalog cannot be read, the fixed models
+are offered alone. A ChatGPT provider kept
 from such a build says, in a build without the sign-in, that it cannot be
 used there.
 

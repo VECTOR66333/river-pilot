@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -353,38 +354,40 @@ internal fun RequestReview(
             body()
         }
         HorizontalDivider(color = RiverPilotPalette.border)
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onList, modifier = Modifier.weight(1f).testTag("needs-all")) {
+            TextButton(onClick = onList, modifier = Modifier.testTag("needs-all")) {
                 Text(stringResource(R.string.review_all_requests))
             }
-            IconButton(
-                onClick = { onStep(-1) },
-                enabled = index > 0,
-                modifier = Modifier.testTag("needs-previous"),
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                    stringResource(R.string.review_previous),
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { onStep(-1) },
+                    enabled = index > 0,
+                    modifier = Modifier.testTag("needs-previous"),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        stringResource(R.string.review_previous),
+                    )
+                }
+                Text(
+                    stringResource(R.string.review_position, index + 1, count),
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelLarge,
                 )
-            }
-            Text(
-                stringResource(R.string.review_position, index + 1, count),
-                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.labelLarge,
-            )
-            IconButton(
-                onClick = { onStep(1) },
-                enabled = index + 1 < count,
-                modifier = Modifier.testTag("needs-next"),
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    stringResource(R.string.review_next),
-                )
+                IconButton(
+                    onClick = { onStep(1) },
+                    enabled = index + 1 < count,
+                    modifier = Modifier.testTag("needs-next"),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        stringResource(R.string.review_next),
+                    )
+                }
             }
         }
     }

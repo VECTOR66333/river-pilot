@@ -30,7 +30,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
@@ -138,7 +137,7 @@ abstract class RiverPilotJourneyBase {
 
     protected fun backOnTheSheet() =
         compose.runOnIdle {
-            (ShadowDialog.getLatestDialog() as ComponentDialog)
+            (ShadowDialog.getShownDialogs().last { it.isShowing } as ComponentDialog)
                 .onBackPressedDispatcher
                 .onBackPressed()
         }
@@ -279,8 +278,9 @@ abstract class RiverPilotJourneyBase {
     /** Accessibility uses touch bounds, which can be larger than the painted icon button. */
     protected fun accessibleTarget(node: SemanticsNodeInteraction) {
         node.assertIsDisplayed().assertHasClickAction()
-        val root = compose.onRoot().fetchSemanticsNode().boundsInRoot
-        val visible = node.fetchSemanticsNode().touchBoundsInRoot.intersect(root)
+        val target = node.fetchSemanticsNode()
+        val root = generateSequence(target) { it.parent }.last().boundsInRoot
+        val visible = target.touchBoundsInRoot.intersect(root)
         val minimum = 48f * compose.density.density
         assertTrue(
             "Visible touch target ${visible.size}, expected 48dp in each direction",

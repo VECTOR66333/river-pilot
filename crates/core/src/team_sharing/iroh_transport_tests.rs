@@ -2259,3 +2259,5316 @@ async fn outbox_worker_retries_after_reconcile_and_db_errors_without_parking() -
     ep_a.shut(Close::restarting()).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn directory_snapshot_core_reconciliation_and_version_domains() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let t_oss = create_thread(&core, "OSS peer thread")?;
+    let t_org = create_thread(&core, "Org thread")?;
+    let t_new = create_thread(&core, "Unsynced email thread")?;
+    let peer_ep = SecretKey::generate().public().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let (s_oss, s_org, s_new) = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_oss.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: peer_ep,
+            }],
+        })?;
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: Some("coord-org-1".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_org.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.set_applied_version(s2.version)?;
+        let s3 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_new.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "bob@example.com".into(),
+            }],
+        })?;
+        (s1, s2, s3)
+    };
+    let staff = super::ExternalCallerIdentity::hosted_staff(
+        SecretKey::generate().public().to_string(),
+        "bob@example.com",
+        "example.com",
+        Some("example.com"),
+    );
+    let _ = core.state.store.lock().enqueue_request(
+        &t_org,
+        "remote work".into(),
+        vec![],
+        vec![],
+        crate::delegation::Caller::external_team(&staff, &s_org.id, "ext-1"),
+        None,
+    )?;
+
+    let applied = super::apply_directory_reconciliation(
+        &core,
+        10,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_org.clone(),
+            revoked_version: 10,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    assert!(applied.changed);
+    assert_eq!(applied.revoked_share_ids, vec![s_org.id.clone()]);
+    assert!(core.state.store.lock().queued(Some(&t_org))?.is_empty());
+
+    let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+    assert!(db.get_share(&s_oss.id)?.is_some());
+    assert!(db.get_share(&s_org.id)?.is_none());
+    assert!(db.get_share(&s_new.id)?.is_some());
+    assert_eq!(db.applied_version()?, 10);
+    drop(db);
+
+    // Stale snapshot cannot resurrect a revoked share.
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        5,
+        &[super::DirectorySnapshotShare {
+            id: s_org.id.clone(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_org.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 5,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share(&s_org.id)?
+            .is_none()
+    );
+
+    // Decoupled Coordinator versions: local OSS edits advance local share_set_version > 20,
+    // yet Coordinator update (v2), narrowing (v3 -> cancels queued work), and revoke (v4) still apply,
+    // and Coordinator Org snapshot on an existing local Peers target NEVER overwrites it.
+    let t_dec = create_thread(&core, "Decoupled version thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        for _ in 0..20 {
+            db.upsert_share(UpsertShareInput {
+                id: Some(s_oss.id.clone()),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_oss.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Peers,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: s_oss.acl.clone(),
+            })?;
+        }
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        12,
+        &[super::DirectorySnapshotShare {
+            id: "coord-dec-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_dec.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 2,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let _ = core.state.store.lock().enqueue_request(
+        &t_dec,
+        "hosted write".into(),
+        vec![],
+        vec![],
+        crate::delegation::Caller::external_team(&staff, "coord-dec-1", "ext-narrow-1"),
+        None,
+    )?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        13,
+        &[
+            super::DirectorySnapshotShare {
+                id: "coord-dec-1".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_dec.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 3,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "coord-conflict-oss".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_oss.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Write,
+                writes_paused: false,
+                version: 99,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        ],
+        &[],
+    )
+    .await?;
+    assert!(core.state.store.lock().queued(Some(&t_dec))?.is_empty());
+    assert_eq!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share_by_target(ShareTargetKind::Thread, &t_oss)?
+            .unwrap()
+            .audience_kind,
+        AudienceKind::Peers
+    );
+    let rev_dec = super::apply_directory_reconciliation(
+        &core,
+        14,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_dec.clone(),
+            revoked_version: 4,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    assert_eq!(rev_dec.revoked_share_ids, vec!["coord-dec-1".to_owned()]);
+
+    // Empty email ACL revokes local access & cancels queued work; offline local revoke
+    // is never undone by an unchanged snapshot at the same remote version.
+    let t_em = create_thread(&core, "Empty ACL email thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        15,
+        &[super::DirectorySnapshotShare {
+            id: "coord-em-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_em.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 15,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let _ = core.state.store.lock().enqueue_request(
+        &t_em,
+        "email work".into(),
+        vec![],
+        vec![],
+        crate::delegation::Caller::external_team(&staff, "coord-em-1", "ext-em-1"),
+        None,
+    )?;
+    let em_empty = super::apply_directory_reconciliation(
+        &core,
+        16,
+        &[super::DirectorySnapshotShare {
+            id: "coord-em-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_em.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 16,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert_eq!(em_empty.revoked_share_ids, vec!["coord-em-1".to_owned()]);
+    assert!(core.state.store.lock().queued(Some(&t_em))?.is_empty());
+
+    let t_off = create_thread(&core, "Offline revoke thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        17,
+        &[super::DirectorySnapshotShare {
+            id: "coord-offrev-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_off.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 17,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let _ = rpcs::revoke_live(&core, "coord-offrev-1").await?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        17,
+        &[super::DirectorySnapshotShare {
+            id: "coord-offrev-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_off.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 17,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("coord-offrev-1")?
+            .is_none()
+    );
+
+    // Local `team_share_revocations` tombstones MUST be preserved on every directory removal
+    // (explicit revoke, empty email ACL) so formerly shared checkouts stay sandboxed across restarts.
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_revocation(ShareTargetKind::Thread, &t_dec)?
+                .is_some()
+        );
+        assert!(db.get_revocation(ShareTargetKind::Thread, &t_em)?.is_some());
+    }
+
+    // Automatic revocation (`on_thread_blocked` -> `revoke_by_target`) records atomic pending revoke
+    // + Coordinator tombstone so an unchanged remote snapshot can NEVER resurrect the blocked share!
+    let t_blk = create_thread(&core, "Auto-blocked thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        18,
+        &[super::DirectorySnapshotShare {
+            id: "coord-blk-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_blk.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 18,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    super::on_thread_blocked(dir.path(), &t_blk)?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        18,
+        &[super::DirectorySnapshotShare {
+            id: "coord-blk-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_blk.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 18,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("coord-blk-1")?
+            .is_none(),
+        "automatic on_thread_blocked revocation must never be resurrected by unchanged snapshot"
+    );
+
+    // Delayed sync completion for an older generation MUST NOT clear a newer pending restriction,
+    // AND offline re-sharing after remote revocation at v21 sends expected_version = Some(21) (NOT 20)!
+    let t_gen = create_thread(&core, "Generation & re-share thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        20,
+        &[super::DirectorySnapshotShare {
+            id: "coord-gen-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_gen.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 20,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let gen1 = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("coord-gen-1", false)?;
+        db.directory_pending_state(ShareTargetKind::Thread, &t_gen)?
+            .unwrap()
+            .pending_gen
+    };
+    let gen2 = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("coord-gen-1", true)?;
+        db.directory_pending_state(ShareTargetKind::Thread, &t_gen)?
+            .unwrap()
+            .pending_gen
+    };
+    assert!(gen2 > gen1);
+    assert!(
+        !TeamSharingDb::open(dir.path(), &core.state.host)?.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_gen,
+            gen1,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("coord-gen-1".into()),
+                version: Some(20),
+                revoked_version: None,
+            }),
+            "pause",
+        )?,
+        "stale older generation completion must NOT clear newer pending pause"
+    );
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .directory_pending_state(ShareTargetKind::Thread, &t_gen)?
+            .is_some()
+    );
+    // Newer remote snapshot (v25 > cur_remote 20) MUST NOT overwrite unacknowledged pending local pause!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        25,
+        &[super::DirectorySnapshotShare {
+            id: "coord-gen-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_gen.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 25,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("coord-gen-1")?
+            .unwrap()
+            .writes_paused,
+        "newer remote snapshot must not overwrite an unacknowledged local pending pause"
+    );
+
+    // Identical snapshot (no pending change) MUST be a no-op (`changed == false`) without bumping local version!
+    let t_noop = create_thread(&core, "Idempotent snapshot thread")?;
+    let noop_snap = vec![super::DirectorySnapshotShare {
+        id: "coord-noop-1".into(),
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_noop.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        emails: vec![],
+        permission: SharePermission::Read,
+        writes_paused: false,
+        version: 26,
+        created_at_ms: now,
+        updated_at_ms: now,
+    }];
+    let first = super::apply_directory_reconciliation(&core, 26, &noop_snap, &[]).await?;
+    assert!(first.changed);
+    let ver_before = TeamSharingDb::open_if_exists_read_only(dir.path())?
+        .unwrap()
+        .get_share("coord-noop-1")?
+        .unwrap()
+        .version;
+    let second = super::apply_directory_reconciliation(&core, 26, &noop_snap, &[]).await?;
+    assert!(
+        !second.changed,
+        "identical snapshot must report changed=false"
+    );
+    assert_eq!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("coord-noop-1")?
+            .unwrap()
+            .version,
+        ver_before,
+        "identical snapshot must not bump local share version"
+    );
+
+    // Local-only create -> revoke -> recreate (Coordinator never saw target) MUST NOT invent expected_version=Some(1)!
+    let t_local_only = create_thread(&core, "Local-only lifecycle thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_local_only.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let _ = db.revoke_share(&s.id)?;
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_local_only)?
+                .is_none(),
+            "revoking an unsynced local-only share must not leave a fake remote revoke pending"
+        );
+        let _ = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_local_only.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let pending = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_local_only)?
+            .unwrap();
+        assert_eq!(
+            pending.expected_version, None,
+            "recreating a never-synced target must send expected_version=None, never fabricated Some(1)"
+        );
+    }
+
+    // Legacy/rollback tombstone or `clear_move_entries` MUST NOT be resurrected by an older/unchanged snapshot!
+    let t_leg = create_thread(&core, "Legacy revoked thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_leg.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let _ = db.clear_move_entries()?;
+        assert!(db.get_share(&s.id)?.is_none());
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        27,
+        &[super::DirectorySnapshotShare {
+            id: "coord-leg-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_leg.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 27,
+            created_at_ms: now - 5_000,
+            updated_at_ms: now - 5_000,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("coord-leg-1")?
+            .is_none(),
+        "clear_move_entries / legacy tombstone must not be resurrected by older remote snapshot"
+    );
+
+    // Remote revokes at v28 (strictly > v25) -> offline local re-share must record pending expected_version = Some(28)!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        28,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_gen.clone(),
+            revoked_version: 28,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_gen.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let pending = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_gen)?
+            .expect("offline re-share must stay pending");
+        assert_eq!(
+            pending.expected_version,
+            Some(28),
+            "offline re-share retry must carry observed revocation version 28, not stale remote_version 25"
+        );
+    }
+
+    // OSS caller `list_grants_for_caller` and `evaluate_share_access` share the exact same
+    // version domain (`share_set_version`), even when `applied_version` (100) >> local version!
+    {
+        let dir2 = tempfile::tempdir()?;
+        let core2 = core_at(dir2.path())?;
+        let t_oss2 = create_thread(&core2, "OSS domain roundtrip")?;
+        let peer_id = SecretKey::generate().public().to_string();
+        let oss_caller = super::ExternalCallerIdentity::peer(peer_id.clone());
+        let s_oss2 = {
+            let mut db = TeamSharingDb::open(dir2.path(), &core2.state.host)?;
+            let s = db.upsert_share(UpsertShareInput {
+                id: None,
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_oss2.clone(),
+                host_ids: vec![core2.state.host.clone()],
+                audience_kind: AudienceKind::Peers,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: vec![super::AclRecipient {
+                    kind: RecipientKind::Peer,
+                    id: peer_id,
+                }],
+            })?;
+            db.set_applied_version(100)?;
+            s
+        };
+        let grants = super::ExternalTeamAuthContext
+            .list_grants_for_caller(&core2, &oss_caller)?
+            .expect("OSS list_grants succeeds");
+        assert!(grants.share_set_version < 100);
+        let db2 = TeamSharingDb::open_if_exists_read_only(dir2.path())?.unwrap();
+        assert!(
+            super::evaluate_share_access(
+                &core2.state.reader.lock(),
+                &db2,
+                &core2.state.config.lock().team_sharing,
+                super::ShareAccessRequest {
+                    caller: &oss_caller,
+                    share_id: &s_oss2.id,
+                    target_thread_id: &t_oss2,
+                    mode: super::ExternalAccessMode::Read,
+                    min_share_set_version: Some(grants.share_set_version),
+                },
+            )?
+            .is_ok(),
+            "OSS ListGrants share_set_version must round-trip cleanly into evaluate_share_access"
+        );
+    }
+
+    // Hosted freshness strictly compares against `applied_version`, NEVER local OSS `share_set_version`.
+    let req_ver = TeamSharingDb::open_if_exists_read_only(dir.path())?
+        .unwrap()
+        .applied_version()?
+        + 1;
+    let t_fresh = create_thread(&core, "Freshness check thread")?;
+    let s_fresh = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_fresh.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        while db.share_set_version()? <= req_ver {
+            db.upsert_share(UpsertShareInput {
+                id: Some(s_oss.id.clone()),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_oss.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Peers,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: s_oss.acl.clone(),
+            })?;
+        }
+        s
+    };
+    let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+    assert!(db.share_set_version()? > req_ver);
+    let deny = super::evaluate_share_access(
+        &core.state.reader.lock(),
+        &db,
+        &core.state.config.lock().team_sharing,
+        super::ShareAccessRequest {
+            caller: &staff,
+            share_id: &s_fresh.id,
+            target_thread_id: &t_fresh,
+            mode: super::ExternalAccessMode::Read,
+            min_share_set_version: Some(req_ver),
+        },
+    )?
+    .unwrap_err();
+    assert!(matches!(
+        deny,
+        super::AuthDenyReason::StaleShareVersion { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_snapshot_pending_conflicts_and_intersections() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    // 1. Concurrent local & remote ACL narrowing: remote removal is enforced immediately via
+    //    intersection AND `applied_version` MUST NOT advance past the unreconciled pending row!
+    let t_conc = create_thread(&core, "Concurrent ACL intersect thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        30,
+        &[super::DirectorySnapshotShare {
+            id: "coord-conc-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_conc.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec![
+                "alice@example.com".into(),
+                "bob@example.com".into(),
+                "carol@example.com".into(),
+            ],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 30,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let applied_before = TeamSharingDb::open_if_exists_read_only(dir.path())?
+        .unwrap()
+        .applied_version()?;
+    // Locally remove carol (keeping alice + bob), unsynced.
+    TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(UpsertShareInput {
+        id: Some("coord-conc-1".into()),
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_conc.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Emails,
+        permission: SharePermission::Write,
+        writes_paused: false,
+        acl: vec![
+            super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "alice@example.com".into(),
+            },
+            super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "bob@example.com".into(),
+            },
+        ],
+    })?;
+    let pre_int_gen = TeamSharingDb::open_if_exists_read_only(dir.path())?
+        .unwrap()
+        .directory_pending_state(ShareTargetKind::Thread, &t_conc)?
+        .unwrap()
+        .pending_gen;
+    // Remotely remove bob (keeping alice + carol) at v31 -> intersection keeps ONLY alice, bumps pending_gen, AND applied_version stays at 30!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        31,
+        &[super::DirectorySnapshotShare {
+            id: "coord-conc-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_conc.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "carol@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: true,
+            version: 31,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.get_share("coord-conc-1")?.unwrap();
+        assert_eq!(s.acl.len(), 1);
+        assert_eq!(s.acl[0].id, "alice@example.com");
+        assert_eq!(s.permission, SharePermission::Read);
+        assert!(s.writes_paused);
+        assert_eq!(
+            db.applied_version()?,
+            applied_before,
+            "applied_version must not advance while a pending local mutation diverges from remote"
+        );
+        // Conflict recovery + delayed ACK guard: pending_gen MUST advance so a delayed pre-intersection
+        // ACK (v30/v31 at `pre_int_gen`) cannot clear the reconciled pending mutation!
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_conc)?
+            .unwrap();
+        assert_eq!(p.expected_version, Some(31));
+        assert!(p.pending_gen > pre_int_gen);
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_conc,
+            pre_int_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("coord-conc-1".into()),
+                version: Some(30),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_conc)?
+                .is_some(),
+            "delayed pre-intersection upsert ACK must never clear reconciled pending mutation"
+        );
+    }
+
+    // 2. Rollback edit AND rollback revocation (simulated pre-3b-2a writer updating or deleting
+    //    team_shares without touching directory_share_versions) MUST be detected and preserved!
+    let t_rb = create_thread(&core, "Rollback restriction thread")?;
+    let t_rb_rev = create_thread(&core, "Rollback revocation thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        32,
+        &[
+            super::DirectorySnapshotShare {
+                id: "coord-rb-1".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_rb.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Write,
+                writes_paused: false,
+                version: 32,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "coord-rbrev-1".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_rb_rev.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 32,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        ],
+        &[],
+    )
+    .await?;
+    {
+        let raw = rusqlite::Connection::open(super::db_path(dir.path()))?;
+        raw.execute(
+            "UPDATE team_shares SET writes_paused=1, version=version+1 WHERE id='coord-rb-1'",
+            [],
+        )?;
+        // Simulate pre-3b-2a binary revoking a previously synced share (deletes row & writes local tombstone > synced_local_version).
+        let next_v: i64 = raw.query_row(
+            "SELECT CAST(value AS INTEGER)+1 FROM team_meta WHERE key='share_set_version'",
+            [],
+            |r| r.get(0),
+        )?;
+        raw.execute("DELETE FROM team_shares WHERE id='coord-rbrev-1'", [])?;
+        raw.execute(
+            "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) VALUES('thread',?1,?2,?3)",
+            rusqlite::params![&t_rb_rev, next_v, now],
+        )?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        33,
+        &[
+            super::DirectorySnapshotShare {
+                id: "coord-rb-1".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_rb.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Write,
+                writes_paused: false,
+                version: 33,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "coord-rbrev-1".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_rb_rev.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 33,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        ],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_share("coord-rb-1")?.unwrap().writes_paused,
+            "pause written during rollback to pre-3b-2a binary must be preserved across newer remote snapshot"
+        );
+        assert!(
+            db.get_share("coord-rbrev-1")?.is_none(),
+            "revocation written during rollback to pre-3b-2a binary must NEVER be resurrected by newer snapshot"
+        );
+        let p_rev = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_rb_rev)?
+            .expect("rollback revocation must queue pending Coordinator revoke");
+        assert_eq!(p_rev.pending_kind, "revoke");
+    }
+
+    // 3. Remote re-share (v35) after remote revocation (v34) orders strictly by Coordinator version
+    //    (even when remote re-share's updated_at_ms < local wall clock)!
+    let t_reshare = create_thread(&core, "Remote re-share ordering thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        34,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_reshare.clone(),
+            revoked_version: 34,
+            revoked_at_ms: now - 10_000,
+        }],
+    )
+    .await?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        35,
+        &[super::DirectorySnapshotShare {
+            id: "coord-reshare-1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_reshare.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 35,
+            created_at_ms: now - 9_000,
+            updated_at_ms: now - 9_000,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("coord-reshare-1")?
+            .is_some(),
+        "remote re-share with version > revoked_remote_version must apply regardless of local wall clock"
+    );
+
+    // 4. Revoking during an in-flight create (`ever_published = 1`) MUST retain pending revoke,
+    //    AND syncing only a Pause after an unsynced ACL narrowing MUST NOT clear pending Upsert!
+    let t_inflight = create_thread(&core, "In-flight create revoke thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_inflight.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let gen_inflight = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_inflight)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_inflight, gen_inflight)?);
+        let _ = db.revoke_share(&s.id)?;
+        // Stale generation claim after revoke MUST fail cleanly.
+        assert!(!db.claim_directory_publish(ShareTargetKind::Thread, &t_inflight, gen_inflight)?);
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_inflight)?
+            .expect("revoking while create is in flight must keep pending Coordinator revoke");
+        assert_eq!(p.pending_kind, "revoke");
+        assert!(
+            p.remote_share_id.is_empty(),
+            "in-flight create without ACK must not fabricate local UUID as server share_id"
+        );
+    }
+    let t_pause_acl = create_thread(&core, "Pause does not clear pending ACL thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_pause_acl.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "bob@example.com".into(),
+            }],
+        })?;
+        let _ = db.set_writes_paused(&s.id, true)?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_pause_acl)?
+            .unwrap();
+        assert_eq!(
+            p.pending_kind, "upsert",
+            "pausing an unsynced ACL edit must preserve pending_kind=upsert so Pause cannot clear it"
+        );
+    }
+
+    // 5. ACK-to-snapshot round trip: acknowledging an Upsert at v50 with server ID `srv-50`
+    //    MUST NOT cause the v50 snapshot to be skipped — snapshot replaces local UUID with `srv-50`
+    //    and applies remote policy!
+    let t_ack = create_thread(&core, "ACK to snapshot roundtrip thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let ack_gen = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_ack)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_ack,
+            ack_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-50".into()),
+                version: Some(50),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+        assert_ne!(s.id, "srv-50");
+    }
+    let applied_50 = super::apply_directory_reconciliation(
+        &core,
+        50,
+        &[super::DirectorySnapshotShare {
+            id: "srv-50".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: true,
+            version: 50,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(applied_50.changed);
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share("srv-50")?
+            .expect("snapshot must adopt server ID srv-50");
+        assert_eq!(s.permission, SharePermission::Read);
+        assert!(s.writes_paused);
+    }
+
+    // 6. Cross-audience pending divergence (Org vs cross-domain Emails) MUST fail closed!
+    let t_xaud = create_thread(&core, "Cross audience fail closed thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        51,
+        &[super::DirectorySnapshotShare {
+            id: "srv-51".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_xaud.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["bob@other.example".into()],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 51,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    // Local switches Emails(bob@other.example) -> Org (unsynced); remote snapshot still says Emails(bob@other.example) at v52.
+    TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(UpsertShareInput {
+        id: Some("srv-51".into()),
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_xaud.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![],
+    })?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        52,
+        &[super::DirectorySnapshotShare {
+            id: "srv-51".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_xaud.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["bob@other.example".into()],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 52,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_share_by_target(ShareTargetKind::Thread, &t_xaud)?
+                .is_none(),
+            "Org vs Emails pending divergence must fail closed rather than restoring cross-domain email access"
+        );
+        // Must promote pending mutation to `revoke` targeting `srv-51` so sync converges cleanly!
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_xaud)?
+            .expect("cross-audience fail-closed conflict must stay retryable as a revoke");
+        assert_eq!(p.pending_kind, "revoke");
+        assert_eq!(p.remote_share_id, "srv-51");
+    }
+
+    // 7. Delayed ACK from earlier create S1 (v60, gen1) arriving after revoke (v61) + re-share S2 (v62, gen3)
+    //    MUST NOT overwrite S2's authoritative `remote_share_id`!
+    let t_delay = create_thread(&core, "Delayed ACK revoke reshare thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_delay.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let gen1 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_delay)?
+            .unwrap()
+            .pending_gen;
+        let _ = db.claim_directory_publish(ShareTargetKind::Thread, &t_delay, gen1)?;
+        // Revoke S1 (ack v61), then re-share S2 (ack S2, v62), then modify S2 so pending row shows remote_share_id.
+        let _ = db.revoke_share(&s1.id)?;
+        let gen_rev = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_delay)?
+            .unwrap()
+            .pending_gen;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_delay,
+            gen_rev,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: None,
+                revoked_version: Some(61),
+            }),
+            "revoke",
+        )?;
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_delay.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let gen_s2 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_delay)?
+            .unwrap()
+            .pending_gen;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_delay,
+            gen_s2,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-S2".into()),
+                version: Some(62),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        // Now delayed ACK for S1 (v60, gen1) arrives!
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_delay,
+            gen1,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-S1".into()),
+                version: Some(60),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+        let _ = db.revoke_share(&s2.id)?;
+        let next_rev = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_delay)?
+            .unwrap();
+        assert_eq!(
+            next_rev.remote_share_id, "srv-S2",
+            "delayed S1 ACK must never redirect S2's subsequent revoke to deleted S1"
+        );
+    }
+
+    // 8. Delayed snapshot older than an ACK'd mutation (`v59` after ACK'd `v60` pause) MUST be
+    //    rejected, AND host membership removal (`host_ids: ["other-host"]`) or empty `host_ids: []`
+    //    MUST remove local access & cancel work without aborting unrelated snapshot items!
+    let t_stale_ack = create_thread(&core, "Delayed snapshot after ACK pause")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        70,
+        &[super::DirectorySnapshotShare {
+            id: "srv-70".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 70,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("srv-70", true)?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_stale_ack)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_stale_ack,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(72),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+    }
+    // Delayed v71 unpaused snapshot MUST NOT undo the ACK'd v72 pause!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        71,
+        &[super::DirectorySnapshotShare {
+            id: "srv-70".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 71,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("srv-70")?
+            .unwrap()
+            .writes_paused,
+        "delayed v71 snapshot must not undo ACK'd v72 pause"
+    );
+
+    // Host removal (`host_ids: ["other-host"]`) AND empty `host_ids: []` revoke local access
+    // without aborting unrelated shares in the same snapshot!
+    let t_other_host = create_thread(&core, "Other host share thread")?;
+    let t_empty_hosts = create_thread(&core, "Empty hosts share thread")?;
+    let t_valid_host = create_thread(&core, "Valid host sibling thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        73,
+        &[
+            super::DirectorySnapshotShare {
+                id: "srv-70".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_stale_ack.clone(),
+                host_ids: vec!["other-host".into()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Write,
+                writes_paused: false,
+                version: 73,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "srv-other".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_other_host.clone(),
+                host_ids: vec!["other-host".into()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 73,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "srv-empty".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_empty_hosts.clone(),
+                host_ids: vec![],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 73,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "srv-valid".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_valid_host.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 73,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        ],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_share("srv-70")?.is_none(),
+            "removing local host from host_ids must revoke local access"
+        );
+        assert!(
+            db.get_share("srv-other")?.is_none(),
+            "other-host share must not be imported locally"
+        );
+        assert!(
+            db.get_share("srv-empty")?.is_none(),
+            "empty host_ids must grant no local access"
+        );
+        assert!(
+            db.get_share("srv-valid")?.is_some(),
+            "empty host_ids must not abort unrelated shares in same snapshot"
+        );
+    }
+
+    // 9. Pending upsert with `[this_host, host-b]` intersected with remote snapshot removing `host-b`
+    //    MUST drop `host-b` from local `host_ids` before advancing `pending_expected_version`!
+    let t_host_int = create_thread(&core, "Pending host intersection thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        74,
+        &[super::DirectorySnapshotShare {
+            id: "srv-74".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_host_int.clone(),
+            host_ids: vec![core.state.host.clone(), "host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 74,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(UpsertShareInput {
+        id: Some("srv-74".into()),
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_host_int.clone(),
+        host_ids: vec![core.state.host.clone(), "host-b".into()],
+        audience_kind: AudienceKind::Org,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![],
+    })?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        75,
+        &[super::DirectorySnapshotShare {
+            id: "srv-74".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_host_int.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 75,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-74")?.unwrap();
+        assert_eq!(
+            s.host_ids,
+            vec![core.state.host.clone()],
+            "removing host-b remotely must be intersected into pending local share so flush never restores host-b"
+        );
+        assert_eq!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_host_int)?
+                .unwrap()
+                .expected_version,
+            Some(75)
+        );
+    }
+
+    // 10. Lost create ACK -> local Org -> Peers conversion -> snapshot supplies real Coordinator
+    //     server ID (`srv-lost-ack`) while preserving local Peers policy so revoke converges!
+    let t_lost = create_thread(&core, "Lost create ACK Org to Peers thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_lost.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_lost)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_lost, g)?);
+        // Create succeeded remotely as `srv-lost-ack` (v76), ACK lost; user switches to Peers!
+        let _ = db.upsert_share(UpsertShareInput {
+            id: Some(s.id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_lost.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: SecretKey::generate().public().to_string(),
+            }],
+        })?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        76,
+        &[super::DirectorySnapshotShare {
+            id: "srv-lost-ack".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_lost.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 76,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert_eq!(
+            db.get_share_by_target(ShareTargetKind::Thread, &t_lost)?
+                .unwrap()
+                .audience_kind,
+            AudienceKind::Peers,
+            "local Peers policy must remain intact"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_lost)?
+            .expect("pending revoke must be retained with real server ID");
+        assert_eq!(p.pending_kind, "revoke");
+        assert_eq!(p.remote_share_id, "srv-lost-ack");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_snapshot_pause_acks_and_stale_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let staff = super::ExternalCallerIdentity::hosted_staff(
+        SecretKey::generate().public().to_string(),
+        "bob@example.com",
+        "example.com",
+        Some("example.com"),
+    );
+
+    // 11. Delayed revoke ACK (v79) arriving after recreated local upsert ACK (v78) MUST STILL
+    //     let the subsequent v79 tombstone snapshot delete the recreated local share!
+    let t_del_rev = create_thread(&core, "Delayed revoke ACK tombstone thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_rev.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g1 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_rev)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_del_rev, g1)?);
+        let _ = db.revoke_share(&s1.id)?;
+        let g_rev = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_rev)?
+            .unwrap()
+            .pending_gen;
+        // Recreate locally and ACK upsert at v78, then earlier DELETE completes late at v79!
+        let _s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_rev.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g2 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_rev)?
+            .unwrap()
+            .pending_gen;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_del_rev,
+            g2,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-78".into()),
+                version: Some(78),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_del_rev,
+            g_rev,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: None,
+                revoked_version: Some(79),
+            }),
+            "revoke",
+        )?;
+    }
+    let applied_79 = super::apply_directory_reconciliation(
+        &core,
+        79,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_rev.clone(),
+            revoked_version: 79,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    assert!(applied_79.changed);
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share_by_target(ShareTargetKind::Thread, &t_del_rev)?
+            .is_none(),
+        "v79 tombstone snapshot must still revoke recreated local share even when delayed DELETE ACK already recorded revoked_remote_version=79"
+    );
+
+    // 12. Absence cleanup MUST NOT delete a recreated share whose observed ACK version (`v82`)
+    //     is newer than a delayed `v81` snapshot!
+    let t_abs = create_thread(&core, "Absence cleanup newer ACK thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        80,
+        &[super::DirectorySnapshotShare {
+            id: "srv-80".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_abs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 80,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.revoke_share("srv-80")?;
+        let _ = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_abs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_abs)?
+            .unwrap()
+            .pending_gen;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_abs,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-82".into()),
+                version: Some(82),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+    }
+    // Delayed v81 snapshot arrives with no active share for t_abs -> MUST NOT delete the v82 share!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        81,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_abs.clone(),
+            revoked_version: 81,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share_by_target(ShareTargetKind::Thread, &t_abs)?
+            .is_some(),
+        "delayed v81 absence cleanup must not delete a share already ACK'd at v82"
+    );
+
+    // 13. Pre-upgrade / rollback-created untracked non-Peers share MUST enter sync queue cleanly!
+    let t_pre = create_thread(&core, "Pre-upgrade untracked share thread")?;
+    {
+        let raw = rusqlite::Connection::open(super::db_path(dir.path()))?;
+        raw.execute(
+            "INSERT INTO team_shares(id,target_kind,target_id,host_ids_json,audience_kind,permission,writes_paused,version,created_at_ms,updated_at_ms) VALUES('pre-upg-1','thread',?1,?2,'org','read',0,99,?3,?3)",
+            rusqlite::params![&t_pre, serde_json::to_string(&vec![&core.state.host])?, now],
+        )?;
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.enqueue_untracked_directory_shares()?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_pre)?
+            .expect("pre-upgrade Org share must be enqueued for sync");
+        assert_eq!(p.pending_kind, "upsert");
+        assert_eq!(p.expected_version, None);
+    }
+
+    // 14. Pause-only ACK while ACL upsert is pending MUST NOT advance `pending_expected_version`,
+    //     rollback ACL narrowing behind a pending pause MUST promote to `upsert`,
+    //     unchanged already-applied snapshot MUST NOT overwrite a pending unpause,
+    //     and repeated already-applied tombstone MUST NOT erase an intentional offline pending re-share!
+    let t_r11 = create_thread(
+        &core,
+        "Pause ACK + rollback behind pause + unpause + reshare",
+    )?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        85,
+        &[super::DirectorySnapshotShare {
+            id: "srv-85".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_r11.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 85,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    // Pending unpause -> unchanged v85 snapshot arrives -> MUST keep writes_paused = false!
+    TeamSharingDb::open(dir.path(), &core.state.host)?.set_writes_paused("srv-85", false)?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        85,
+        &[super::DirectorySnapshotShare {
+            id: "srv-85".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_r11.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 85,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share("srv-85")?
+            .unwrap()
+            .writes_paused,
+        "unchanged v85 snapshot must not overwrite pending local unpause"
+    );
+
+    // Rollback narrowing behind a pending pause -> newer v86 snapshot arrives -> promotes to `upsert`!
+    {
+        let raw = rusqlite::Connection::open(super::db_path(dir.path()))?;
+        raw.execute(
+            "DELETE FROM team_share_acl WHERE share_id='srv-85' AND recipient_id='bob@example.com'",
+            [],
+        )?;
+        raw.execute(
+            "UPDATE team_shares SET version=version+1 WHERE id='srv-85'",
+            [],
+        )?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        86,
+        &[super::DirectorySnapshotShare {
+            id: "srv-85".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_r11.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 86,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_r11)?
+            .unwrap();
+        assert_eq!(
+            p.pending_kind, "upsert",
+            "rollback ACL narrowing behind pending pause must promote to full upsert"
+        );
+        // Delayed pause ACK from an older generation (`gen - 1`) at v87 MUST NOT advance
+        // pending upsert `expected_version` past 86!
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_r11,
+            p.pending_gen - 1,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(87),
+                revoked_version: None,
+            }),
+            "pause",
+        )?;
+        assert_eq!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_r11)?
+                .unwrap()
+                .expected_version,
+            Some(86),
+            "pause ACK (even from an older generation) must not advance pending upsert expected_version"
+        );
+    }
+
+    // 15. Skipped snapshot older than ACK'd v92 MUST withhold `applied_version` at v90!
+    let t_withhold = create_thread(&core, "Withhold applied_version on skipped snapshot")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        90,
+        &[super::DirectorySnapshotShare {
+            id: "srv-90".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_withhold.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 90,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("srv-90", true)?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_withhold)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_withhold,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(92),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+    }
+    let applied_pre = TeamSharingDb::open_if_exists_read_only(dir.path())?
+        .unwrap()
+        .applied_version()?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        91,
+        &[super::DirectorySnapshotShare {
+            id: "srv-90".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_withhold.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 91,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    // Applying the exact same delayed unpaused v91 snapshot a SECOND time MUST STILL preserve
+    // the newer ACK'd v92 write pause (never overwriting `writes_paused` back to `false`)!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        91,
+        &[super::DirectorySnapshotShare {
+            id: "srv-90".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_withhold.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 91,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .applied_version()?,
+        applied_pre,
+        "in-flight v91 snapshot older than ACK'd v92 must withhold applied_version"
+    );
+    {
+        // Even with omitted (`None`) or cached (`Some(90)`) minimum version, Bob's v91 removal MUST
+        // be enforced immediately while preserving the newer ACK'd v92 write pause!
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-90")?.unwrap();
+        assert!(s.writes_paused, "newer ACK'd v92 pause must remain intact");
+        assert_eq!(s.acl.len(), 1);
+        assert_eq!(s.acl[0].id, "alice@example.com");
+        for min_v in [None, Some(90)] {
+            assert!(
+                super::evaluate_share_access(
+                    &core.state.reader.lock(),
+                    &db,
+                    &core.state.config.lock().team_sharing,
+                    super::ShareAccessRequest {
+                        caller: &staff,
+                        share_id: "srv-90",
+                        target_thread_id: &t_withhold,
+                        mode: super::ExternalAccessMode::Read,
+                        min_share_set_version: min_v,
+                    },
+                )?
+                .is_err(),
+                "Bob must be denied immediately for min_ver={min_v:?} after v91 snapshot arrives"
+            );
+        }
+    }
+
+    // 15b. Removing THIS host from `host_ids` while host B remains during a pending pause MUST
+    //      remove local access WITHOUT converting the pending pause into a global Coordinator revoke!
+    let t_host_rm = create_thread(&core, "Local host removal during pending pause")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        92,
+        &[super::DirectorySnapshotShare {
+            id: "srv-hostrm".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_host_rm.clone(),
+            host_ids: vec![core.state.host.clone(), "host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 92,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    TeamSharingDb::open(dir.path(), &core.state.host)?.set_writes_paused("srv-hostrm", true)?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        93,
+        &[super::DirectorySnapshotShare {
+            id: "srv-hostrm".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_host_rm.clone(),
+            host_ids: vec!["host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 93,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(db.get_share("srv-hostrm")?.is_none());
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_host_rm)?
+                .is_none(),
+            "removing this host while host-b stays must clear pending pause rather than queuing global Revoke"
+        );
+    }
+
+    // 16. Pausing right after a rollback-written ACL narrowing MUST detect rollback & promote to `upsert`!
+    let t_rb_pause = create_thread(&core, "Pause after rollback ACL narrowing")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        93,
+        &[super::DirectorySnapshotShare {
+            id: "srv-93".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_rb_pause.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 93,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let raw = rusqlite::Connection::open(super::db_path(dir.path()))?;
+        raw.execute(
+            "DELETE FROM team_share_acl WHERE share_id='srv-93' AND recipient_id='bob@example.com'",
+            [],
+        )?;
+        raw.execute(
+            "UPDATE team_shares SET version=version+1 WHERE id='srv-93'",
+            [],
+        )?;
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("srv-93", true)?;
+        assert_eq!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_rb_pause)?
+                .unwrap()
+                .pending_kind,
+            "upsert",
+            "pause_if after rollback ACL edit must promote pending_kind to full upsert"
+        );
+    }
+
+    // 17. Matching-generation revoke ACK (v95) + offline re-share -> subsequent v95 tombstone MUST
+    //     preserve the intentional re-share!
+    let t_ack_del = create_thread(&core, "ACK'd delete followed by offline reshare")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        94,
+        &[super::DirectorySnapshotShare {
+            id: "srv-94".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ack_del.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 94,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.revoke_share("srv-94")?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_ack_del)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_ack_del,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: None,
+                revoked_version: Some(95),
+            }),
+            "revoke",
+        )?);
+        let _ = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ack_del.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        95,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ack_del.clone(),
+            revoked_version: 95,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share_by_target(ShareTargetKind::Thread, &t_ack_del)?
+            .is_some(),
+        "v95 tombstone for an already-ACK'd local deletion must not erase a deliberate subsequent re-share"
+    );
+
+    // Repeated already-applied tombstone (v90) MUST NOT erase an intentional offline pending re-share!
+    let t_reshare_retry = create_thread(&core, "Repeated tombstone preserves pending reshare")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        90,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_reshare_retry.clone(),
+            revoked_version: 90,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(UpsertShareInput {
+        id: None,
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_reshare_retry.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![],
+    })?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        90,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_reshare_retry.clone(),
+            revoked_version: 90,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_share_by_target(ShareTargetKind::Thread, &t_reshare_retry)?
+                .is_some(),
+            "repeated already-applied v90 tombstone must not delete intentional offline pending re-share"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_reshare_retry)?
+            .expect("pending re-share retry must stay queued");
+        assert_eq!(p.expected_version, Some(90));
+    }
+
+    // 18. Subsequent local ACL upsert AFTER a pause-only ACK (`v98` on top of reconciled `v96`)
+    //     MUST derive `expected_version = Some(96)` (from reconciled `policy_version`), NEVER `Some(98)`,
+    //     so unseen remote ACL removals at v97 trigger 409 conflict & reconciliation!
+    let t_pbase = create_thread(&core, "Pause ACK does not authorize unseen ACL overwrite")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        96,
+        &[super::DirectorySnapshotShare {
+            id: "srv-96".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_pbase.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 96,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("srv-96", true)?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_pbase)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_pbase,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(98),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+        let _ = db.upsert_share(UpsertShareInput {
+            id: Some("srv-96".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_pbase.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: true,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+            ],
+        })?;
+        assert_eq!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_pbase)?
+                .unwrap()
+                .expected_version,
+            Some(96),
+            "subsequent upsert after pause-only ACK at v98 must base expected_version on reconciled v96, not v98"
+        );
+    }
+
+    // 19. Share recreated during rollback after a remote revocation (v99) MUST enter the sync
+    //     queue on `enqueue_untracked_directory_shares` with `expected_version = Some(99)`!
+    let t_rb_recreate = create_thread(&core, "Rollback recreate after remote revoke")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        99,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_rb_recreate.clone(),
+            revoked_version: 99,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    {
+        let raw = rusqlite::Connection::open(super::db_path(dir.path()))?;
+        let next_v: i64 = raw.query_row(
+            "SELECT CAST(value AS INTEGER)+1 FROM team_meta WHERE key='share_set_version'",
+            [],
+            |r| r.get(0),
+        )?;
+        raw.execute(
+            "INSERT INTO team_shares(id,target_kind,target_id,host_ids_json,audience_kind,permission,writes_paused,version,created_at_ms,updated_at_ms) VALUES('rb-recreate-1','thread',?1,?2,'org','read',0,?3,?4,?4)",
+            rusqlite::params![&t_rb_recreate, serde_json::to_string(&vec![&core.state.host])?, next_v, now],
+        )?;
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.enqueue_untracked_directory_shares()?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_rb_recreate)?
+            .expect("rollback-recreated share over remote tombstone must be enqueued");
+        assert_eq!(p.pending_kind, "upsert");
+        assert_eq!(p.expected_version, Some(99));
+    }
+
+    // 20. Delayed host-removal snapshot (`v101` removing this host after ACK'd `v102` pause)
+    //     MUST record `synced_local_version` so `enqueue_untracked_directory_shares` does NOT
+    //     misread it as a rollback global revoke; AND a genuine rollback revocation while a
+    //     pause is pending MUST supersede the pending pause with `revoke`!
+    let t_stale_hrm = create_thread(&core, "Delayed host removal after pause ACK")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        100,
+        &[super::DirectorySnapshotShare {
+            id: "srv-100".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_hrm.clone(),
+            host_ids: vec![core.state.host.clone(), "host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 100,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("srv-100", true)?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_stale_hrm)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_stale_hrm,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(102),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        101,
+        &[super::DirectorySnapshotShare {
+            id: "srv-100".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_hrm.clone(),
+            host_ids: vec!["host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 101,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.enqueue_untracked_directory_shares()?;
+        assert!(db.get_share("srv-100")?.is_none());
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_stale_hrm)?
+                .is_none(),
+            "delayed host-removal tombstone must NOT trigger global DELETE for host-b"
+        );
+    }
+
+    let t_rb_over_pend = create_thread(&core, "Rollback revoke supersedes pending pause")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        103,
+        &[super::DirectorySnapshotShare {
+            id: "srv-103".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_rb_over_pend.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 103,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        TeamSharingDb::open(dir.path(), &core.state.host)?.set_writes_paused("srv-103", true)?;
+        let raw = rusqlite::Connection::open(super::db_path(dir.path()))?;
+        let next_v: i64 = raw.query_row(
+            "SELECT CAST(value AS INTEGER)+1 FROM team_meta WHERE key='share_set_version'",
+            [],
+            |r| r.get(0),
+        )?;
+        raw.execute("DELETE FROM team_shares WHERE id='srv-103'", [])?;
+        raw.execute(
+            "INSERT OR REPLACE INTO team_share_revocations(target_kind,target_id,revoked_version,revoked_at_ms) VALUES('thread',?1,?2,?3)",
+            rusqlite::params![&t_rb_over_pend, next_v, now],
+        )?;
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.enqueue_untracked_directory_shares()?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_rb_over_pend)?
+            .unwrap();
+        assert_eq!(
+            p.pending_kind, "revoke",
+            "rollback revocation must supersede an older pending pause"
+        );
+    }
+
+    // 21. Obsolete v104 Org snapshot arriving AFTER an ACK'd v105 Emails upsert MUST be skipped
+    //     (never revoking the valid v105 Emails share!), AND running the legacy pre-3b-2a
+    //     `clear_history_preserving_identity` SQL sequence MUST wipe `directory_share_versions` via trigger!
+    let t_obs = create_thread(&core, "Obsolete snapshot after full upsert ACK")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        104,
+        &[super::DirectorySnapshotShare {
+            id: "srv-104".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_obs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 104,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.upsert_share(UpsertShareInput {
+            id: Some("srv-104".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_obs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "alice@example.com".into(),
+            }],
+        })?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_obs)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_obs,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-104".into()),
+                version: Some(105),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        104,
+        &[super::DirectorySnapshotShare {
+            id: "srv-104".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_obs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 104,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share("srv-104")?
+            .expect("obsolete v104 Org snapshot must not revoke ACK'd v105 Emails share");
+        assert_eq!(s.audience_kind, AudienceKind::Emails);
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_obs)?
+                .is_none()
+        );
+    }
+
+    // Legacy pre-3b-2a history reset sequence (which does not know `directory_share_versions`)
+    // MUST still wipe every row from `directory_share_versions` via the `team_meta` trigger!
+    {
+        let dir_rst = tempfile::tempdir()?;
+        let core_rst = core_at(dir_rst.path())?;
+        let t_rst = create_thread(&core_rst, "Legacy reset trigger thread")?;
+        let _ = super::apply_directory_reconciliation(
+            &core_rst,
+            10,
+            &[super::DirectorySnapshotShare {
+                id: "srv-rst".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_rst,
+                host_ids: vec![core_rst.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 10,
+                created_at_ms: now,
+                updated_at_ms: now,
+            }],
+            &[],
+        )
+        .await?;
+        let raw = rusqlite::Connection::open(super::db_path(dir_rst.path()))?;
+        raw.execute_batch(
+            "DELETE FROM team_share_acl; DELETE FROM team_shares; DELETE FROM team_share_revocations; DELETE FROM remote_routes; DELETE FROM remote_request_routes; DELETE FROM team_reply_outbox; DELETE FROM share_activity; DELETE FROM team_meta;",
+        )?;
+        let leftover: i64 =
+            raw.query_row("SELECT count(*) FROM directory_share_versions", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(
+            leftover, 0,
+            "legacy pre-3b-2a history clear must empty directory_share_versions via trigger"
+        );
+    }
+
+    // 22. Delayed empty-ACL snapshot (`v111`) arriving while full upsert is pending + pause ACK'd at `v112`
+    //     MUST delete local share, clear pending upsert, and let subsequent authoritative `v112` snapshot
+    //     advance `applied_version` cleanly!
+    let t_stale_emp = create_thread(&core, "Delayed empty ACL after pause ACK")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        110,
+        &[super::DirectorySnapshotShare {
+            id: "srv-110".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_emp.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 110,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.upsert_share(UpsertShareInput {
+            id: Some("srv-110".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_emp.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "alice@example.com".into(),
+            }],
+        })?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_stale_emp)?
+            .unwrap()
+            .pending_gen;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_stale_emp,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(112),
+                revoked_version: None,
+            }),
+            "pause",
+        )?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        111,
+        &[super::DirectorySnapshotShare {
+            id: "srv-110".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_emp.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 111,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        112,
+        &[super::DirectorySnapshotShare {
+            id: "srv-110".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_stale_emp.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 112,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(db.get_share("srv-110")?.is_none());
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_stale_emp)?
+                .is_none(),
+            "delayed empty-ACL removal followed by authoritative v112 snapshot must clear pending state"
+        );
+        assert_eq!(db.applied_version()?, 112);
+    }
+
+    // 23. Delayed snapshot (`v114` replacing Alice with Bob) arriving after a pause-only ACK (`v115`)
+    //     with NO pending local ACL edit MUST fail closed locally WITHOUT queuing a global Revoke,
+    //     so the subsequent `v115` snapshot installs Bob's valid paused share cleanly!
+    let t_rep = create_thread(&core, "Delayed disjoint ACL after pause ACK")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        113,
+        &[super::DirectorySnapshotShare {
+            id: "srv-113".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_rep.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 113,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.set_writes_paused("srv-113", true)?;
+        let g = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_rep)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_rep,
+            g,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(115),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        114,
+        &[super::DirectorySnapshotShare {
+            id: "srv-113".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_rep.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 114,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(db.get_share("srv-113")?.is_none());
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_rep)?
+                .is_none(),
+            "delayed v114 snapshot with no local ACL edit must NOT manufacture a global Revoke"
+        );
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        115,
+        &[super::DirectorySnapshotShare {
+            id: "srv-113".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_rep.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 115,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share("srv-113")?
+            .expect("v115 must restore Bob's valid paused share");
+        assert!(s.writes_paused);
+        assert_eq!(s.acl.len(), 1);
+        assert_eq!(s.acl[0].id, "bob@example.com");
+    }
+
+    // 24. Pending local pause (no local ACL edit) + newer remote snapshot replacing Alice with Bob
+    //     MUST adopt Bob's read access while preserving `writes_paused=true` and `pending_kind='pause'`
+    //     — NEVER manufacturing a global Coordinator `Revoke`!
+    let t_p_rep = create_thread(&core, "Pending pause + remote ACL replacement")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        116,
+        &[super::DirectorySnapshotShare {
+            id: "srv-116".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p_rep.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 116,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    TeamSharingDb::open(dir.path(), &core.state.host)?.set_writes_paused("srv-116", true)?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        117,
+        &[super::DirectorySnapshotShare {
+            id: "srv-116".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p_rep.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 117,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share("srv-116")?
+            .expect("pending pause must not delete share when remote replaces Alice with Bob");
+        assert!(s.writes_paused, "local write pause must be preserved");
+        assert_eq!(s.acl.len(), 1);
+        assert_eq!(s.acl[0].id, "bob@example.com");
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p_rep)?
+            .expect("pending pause must remain queued");
+        assert_eq!(p.pending_kind, "pause");
+        assert_eq!(p.expected_version, Some(117));
+    }
+
+    // 25. Single reconciliation that resolves the last pending change (removing this host from
+    //     pending share A and introducing share B) MUST advance `applied_version` immediately so
+    //     callers of B do not hit `StaleShareVersion`!
+    let t_res_a = create_thread(&core, "Resolve pending host-removal thread A")?;
+    let t_res_b = create_thread(&core, "Freshly introduced thread B")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        120,
+        &[super::DirectorySnapshotShare {
+            id: "srv-120".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_res_a.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 120,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    // Make A locally pending via an unsynced edit.
+    TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(UpsertShareInput {
+        id: Some("srv-120".into()),
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_res_a.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Org,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![],
+    })?;
+    // One authoritative snapshot removes this host from A and introduces B at v=121.
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        121,
+        &[
+            super::DirectorySnapshotShare {
+                id: "srv-120".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_res_a.clone(),
+                host_ids: vec!["other-host".into()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Write,
+                writes_paused: false,
+                version: 121,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "srv-121".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_res_b.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 121,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        ],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(db.get_share("srv-120")?.is_none());
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_res_a)?
+                .is_none(),
+            "authoritative host removal must clear A's pending state"
+        );
+        assert_eq!(
+            db.applied_version()?,
+            121,
+            "freshness must advance immediately once the last pending change is resolved"
+        );
+        let ok = super::evaluate_share_access(
+            &core.state.reader.lock(),
+            &db,
+            &core.state.config.lock().team_sharing,
+            super::ShareAccessRequest {
+                caller: &staff,
+                share_id: "srv-121",
+                target_thread_id: &t_res_b,
+                mode: super::ExternalAccessMode::Read,
+                min_share_set_version: Some(121),
+            },
+        )?;
+        assert!(
+            ok.is_ok(),
+            "callers for share B must not receive StaleShareVersion after A resolves"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_snapshot_self_pause_reshare_and_history_clear_regressions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    // P2-1: Publish v5 (Read, a@x) -> pause ACK'd at v6 -> user edits to (Write, a@x + b@x)
+    // before next snapshot -> v6 snapshot arrives with identical base policy digest -> user's
+    // newer edit MUST be preserved and rebased to expected_version=6 (not overwritten by conflict!).
+    let t_p1 = create_thread(&core, "Edit after own pause ACK thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p1.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "a@example.com".into(),
+            }],
+        })?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p1)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_p1,
+            p.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-p1".into()),
+                version: Some(5),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        db.set_writes_paused(&s.id, true)?;
+        let pp = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p1)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_p1,
+            pp.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(6),
+                revoked_version: None,
+            }),
+            "pause",
+        )?;
+        // User edits to Write + adds b@example.com before v6 snapshot arrives.
+        db.upsert_share(UpsertShareInput {
+            id: Some(s.id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p1.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "a@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "b@example.com".into(),
+                },
+            ],
+        })?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        6,
+        &[super::DirectorySnapshotShare {
+            id: "srv-p1".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p1.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["a@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: true,
+            version: 6,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share_by_target(ShareTargetKind::Thread, &t_p1)?
+            .expect("share must survive own pause snapshot");
+        assert_eq!(s.permission, SharePermission::Write);
+        assert!(
+            !s.writes_paused,
+            "E1: unpausing and adding b@x after our own v6 pause ACK must preserve writes_paused=false"
+        );
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a@example.com", "b@example.com"]
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p1)?
+            .expect("pending edit must remain queued");
+        assert_eq!(p.pending_kind, "upsert");
+        assert_eq!(p.expected_version, Some(6));
+    }
+
+    // E2: publish v5 -> pause ACK'd at v6 -> set_writes_paused(false) -> add b@x -> v6 snapshot
+    // arrives -> MUST preserve BOTH writes_paused=false AND [a@x, b@x]!
+    let t_e2 = create_thread(&core, "Unpause then edit after own pause ACK thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_e2.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "a@example.com".into(),
+            }],
+        })?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_e2)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_e2,
+            p.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-e2".into()),
+                version: Some(5),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        db.set_writes_paused(&s.id, true)?;
+        let pp = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_e2)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_e2,
+            pp.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(6),
+                revoked_version: None,
+            }),
+            "pause",
+        )?;
+        db.set_writes_paused(&s.id, false)?;
+        db.upsert_share(UpsertShareInput {
+            id: Some(s.id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_e2.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "a@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "b@example.com".into(),
+                },
+            ],
+        })?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        6,
+        &[super::DirectorySnapshotShare {
+            id: "srv-e2".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_e2.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["a@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: true,
+            version: 6,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share_by_target(ShareTargetKind::Thread, &t_e2)?
+            .unwrap();
+        assert!(
+            !s.writes_paused,
+            "E2: set_writes_paused(false) then edit after own v6 pause ACK must stay unpaused"
+        );
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a@example.com", "b@example.com"]
+        );
+    }
+
+    // P2-2: Publish v5 -> pause ACK'd at v7 -> user unpauses offline (pending_kind="pause",
+    // writes_paused=false) -> v7 snapshot arrives with identical base policy digest -> local
+    // unpause MUST be preserved (NOT overwritten back to writes_paused=true!).
+    let t_p2 = create_thread(&core, "Pending unpause after own pause ACK thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p2.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "a@example.com".into(),
+            }],
+        })?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p2)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_p2,
+            p.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-p2".into()),
+                version: Some(5),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        db.set_writes_paused(&s.id, true)?;
+        let pp = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p2)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_p2,
+            pp.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(7),
+                revoked_version: None,
+            }),
+            "pause",
+        )?;
+        // User unpauses locally while offline.
+        db.set_writes_paused(&s.id, false)?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        7,
+        &[super::DirectorySnapshotShare {
+            id: "srv-p2".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p2.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["a@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 7,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share_by_target(ShareTargetKind::Thread, &t_p2)?
+            .unwrap();
+        assert!(
+            !s.writes_paused,
+            "pending local unpause must NOT be undone by snapshot of our own v7 pause"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p2)?
+            .expect("pending unpause must stay queued");
+        assert_eq!(p.pending_kind, "pause");
+        assert_eq!(p.expected_version, Some(7));
+    }
+    // Contrast: if remote ALSO changed ACL (added mallory) at v8 while unpause was pending,
+    // fail-closed MUST adopt the new ACL, keep writes_paused=true, and clear the stale unpause!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        8,
+        &[super::DirectorySnapshotShare {
+            id: "srv-p2".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p2.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["a@example.com".into(), "mallory@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 8,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-p2")?.unwrap();
+        assert!(
+            s.writes_paused,
+            "unseen remote ACL change must fail-closed paused"
+        );
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_p2)?
+                .is_none(),
+            "stale unpause matching remote paused state must be cleared"
+        );
+    }
+
+    // P1 emergency-pause guard: at v10, queue local pause (gen 1) then local unpause (gen 2,
+    // expected_version=10) BEFORE receiving ACKs; another host emergency-pauses at v11 and our
+    // delayed gen 1 pause ACKs at v12 -> v12 snapshot MUST NOT rebase the stale gen-2 unpause
+    // past v11/v12! Emergency pause MUST win fail-closed and clear the stale unpause!
+    let t_emerg = create_thread(&core, "Emergency pause beats stale unpause thread")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        10,
+        &[super::DirectorySnapshotShare {
+            id: "srv-emerg".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_emerg.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 10,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Gen 1: local pause (in-flight).
+        db.set_writes_paused("srv-emerg", true)?;
+        let gen1 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_emerg)?
+            .unwrap()
+            .pending_gen;
+        // Gen 2: local unpause queued before Gen 1's ACK arrives (authorized only at v10!).
+        db.set_writes_paused("srv-emerg", false)?;
+        // Another host paused at v11; Gen 1 delayed pause ACK arrives at v12!
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_emerg,
+            gen1,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(12),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        12,
+        &[super::DirectorySnapshotShare {
+            id: "srv-emerg".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_emerg.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 12,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-emerg")?.unwrap();
+        assert!(
+            s.writes_paused,
+            "stale unpause authorized only at v10 must NOT override v11/v12 emergency pause"
+        );
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_emerg)?
+                .is_none(),
+            "stale unpause superseded by v12 pause must be cleared"
+        );
+    }
+
+    // Delayed pause ACK arriving AFTER a newer paused ACL edit (v10 Alice -> pause gen 1 ->
+    // add Bob while keeping writes_paused=true gen 2 -> delayed gen 1 pause ACK at v11 ->
+    // v11 Alice snapshot) MUST preserve Bob and rebase expected_version=11!
+    let t_del_p = create_thread(&core, "Delayed pause ACK preserves paused Bob edit")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        10,
+        &[super::DirectorySnapshotShare {
+            id: "srv-del-p".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_p.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 10,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Gen 1: pause.
+        db.set_writes_paused("srv-del-p", true)?;
+        let gen1 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_p)?
+            .unwrap()
+            .pending_gen;
+        // Gen 2: add Bob while keeping writes_paused=true before Gen 1's ACK arrives.
+        db.upsert_share(UpsertShareInput {
+            id: Some("srv-del-p".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_p.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: true,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+            ],
+        })?;
+        // Gen 1's delayed pause ACK arrives at v11!
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_del_p,
+            gen1,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(11),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        11,
+        &[super::DirectorySnapshotShare {
+            id: "srv-del-p".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_p.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 11,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-del-p")?.unwrap();
+        assert!(s.writes_paused);
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["alice@example.com", "bob@example.com"],
+            "delayed pause ACK must retain policy digest so v11 snapshot preserves Bob"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_p)?
+            .unwrap();
+        assert_eq!(p.expected_version, Some(11));
+    }
+
+    // Out-of-order pause-then-upsert ACKs: at v10 (Alice), upsert adding Bob commits at v11
+    // and pause commits at v12; if pause v12 ACK arrives FIRST and upsert v11 ACK arrives SECOND,
+    // `policy_version` and `policy_digest` MUST still advance to v11 (Alice+Bob) so a subsequent
+    // local edit adding Carol survives the v12 snapshot!
+    let t_ooo = create_thread(&core, "Out-of-order pause v12 then upsert v11 ACK")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        10,
+        &[super::DirectorySnapshotShare {
+            id: "srv-ooo".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ooo.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 10,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Gen 1: local pause queued first.
+        db.set_writes_paused("srv-ooo", true)?;
+        let pause_gen = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_ooo)?
+            .unwrap()
+            .pending_gen;
+        // Gen 2: upsert adding Bob queued next.
+        db.upsert_share(UpsertShareInput {
+            id: Some("srv-ooo".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ooo.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+            ],
+        })?;
+        let upsert_gen = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_ooo)?
+            .unwrap()
+            .pending_gen;
+        // Pause ACK (`pause_gen`) at v12 arrives FIRST (out of order via concurrent sends).
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_ooo,
+            pause_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(12),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+        // Upsert ACK (`upsert_gen`) at v11 arrives SECOND!
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_ooo,
+            upsert_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-ooo".into()),
+                version: Some(11),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+        // User adds Carol before v12 snapshot arrives.
+        db.upsert_share(UpsertShareInput {
+            id: Some("srv-ooo".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ooo.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: true,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "carol@example.com".into(),
+                },
+            ],
+        })?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        12,
+        &[super::DirectorySnapshotShare {
+            id: "srv-ooo".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ooo.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 12,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-ooo")?.unwrap();
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["alice@example.com", "bob@example.com", "carol@example.com"],
+            "v11 upsert ACK arriving after v12 pause ACK must preserve Alice+Bob policy so Carol survives v12 snapshot"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_ooo)?
+            .unwrap();
+        assert_eq!(p.expected_version, Some(12));
+    }
+
+    // P2-3 + fail-closed revocation safety: Publish v5 -> local revoke (ACK lost) -> user
+    // re-shares thread (pending upsert) -> snapshot brings remote revocation v6 -> reconciliation
+    // MUST fail closed (never auto-republish over an unverified remote revocation!) AND MUST
+    // surface the conflict to the user via `revoked_pending_targets` + a Needs-you notice rather
+    // than discarding the user's share silently!
+    let t_p3 = create_thread(&core, "Lost revoke ACK then reshare thread")?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p3.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p3)?
+            .unwrap();
+        db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_p3,
+            p.pending_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-p3".into()),
+                version: Some(5),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        db.revoke_share(&s.id)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p3.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+    }
+    let rev_applied = super::apply_directory_reconciliation(
+        &core,
+        9,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p3.clone(),
+            revoked_version: 6,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    assert_eq!(
+        rev_applied.revoked_pending_targets,
+        vec![(ShareTargetKind::Thread, t_p3.clone())],
+        "conflict between pending local upsert and remote revocation must be reported explicitly"
+    );
+    assert!(
+        core.state
+            .notices
+            .lock()
+            .iter()
+            .any(|n| n.title.contains("revocation")
+                && n.text.contains("Lost revoke ACK then reshare thread")),
+        "user must receive a Needs-you notice when a remote revocation drops a pending share"
+    );
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .get_share_by_target(ShareTargetKind::Thread, &t_p3)?
+            .is_none(),
+        "remote revocation v6 must always fail closed instead of auto-republishing"
+    );
+
+    // Unpublished local re-share after an applied remote revocation: revoking it BEFORE
+    // publication MUST cancel cleanly locally (no stuck 404 revoke for an uncreated local UUID),
+    // while revoking AFTER `claim_directory_publish` (in-flight create) STILL queues a revoke!
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // t_p3 now has applied remote revocation v6. Re-share offline and cancel before publish!
+        let unpub = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p3.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.revoke_share(&unpub.id)?;
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_p3)?
+                .is_none(),
+            "revoking an unpublished re-share over an applied revocation must cancel locally"
+        );
+        // Contrast: re-share again, CLAIM publication (in-flight create), then revoke -> MUST queue revoke!
+        let claimed_re = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_p3.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let p_re = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p3)?
+            .unwrap();
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_p3, p_re.pending_gen)?);
+        db.revoke_share(&claimed_re.id)?;
+        let p_after = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_p3)?
+            .expect("revoking a claimed in-flight re-share must still queue a remote revoke");
+        assert_eq!(p_after.pending_kind, "revoke");
+        assert!(p_after.remote_share_id.is_empty());
+    }
+
+    // Obsolete v12 upsert ACK arriving AFTER a v13 revocation snapshot MUST NOT restore
+    // `ever_published=1`; a subsequent unpublished re-share + cancel must still clear locally!
+    let t_obs = create_thread(&core, "Obsolete ACK after revocation snapshot thread")?;
+    let obs_gen = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_obs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_obs)?
+            .unwrap();
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_obs, p.pending_gen)?);
+        p.pending_gen
+    };
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        13,
+        &[],
+        &[super::DirectorySnapshotRevocation {
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_obs.clone(),
+            revoked_version: 13,
+            revoked_at_ms: now,
+        }],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Delayed v12 upsert ACK arrives AFTER v13 revocation snapshot!
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_obs,
+            obs_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-obs-12".into()),
+                version: Some(12),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+        // Subsequent unpublished re-share + immediate cancel MUST cancel locally (ever_published stayed 0!).
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_obs.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.revoke_share(&s2.id)?;
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_obs)?
+                .is_none(),
+            "obsolete upsert ACK after v13 revocation must NOT leave ever_published=1"
+        );
+    }
+
+    // P1 overlapping-snapshot race: create + claim publish + local revoke while create is in
+    // flight -> an EARLIER empty snapshot arrives and clears the unconfirmed revoke ->
+    //  (a) if the late create ACK then arrives (`srv-race-1`, v18), `ack_directory_local_pending`
+    //      MUST immediately re-arm `pending_kind='revoke'` for `srv-race-1`!
+    //  (b) even if the late create ACK was ALSO lost and a later snapshot brings `srv-race-2`
+    //      (v19), reconciliation MUST block re-import and queue `pending_kind='revoke'` for `srv-race-2`!
+    let t_race_ack = create_thread(&core, "Overlapping empty snapshot then late create ACK")?;
+    let t_race_snap = create_thread(&core, "Overlapping empty snapshot then lost ACK snapshot")?;
+    let race_ack_gen = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_race_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g1 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_race_ack)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_race_ack, g1)?);
+        db.revoke_share(&s1.id)?;
+
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_race_snap.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g2 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_race_snap)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_race_snap, g2)?);
+        db.revoke_share(&s2.id)?;
+        g1
+    };
+    // Earlier empty snapshot S0 arrives at v17 (clears both unconfirmed revokes).
+    let _ = super::apply_directory_reconciliation(&core, 17, &[], &[]).await?;
+    // (a) Late create ACK arrives for t_race_ack -> MUST re-arm pending revoke for `srv-race-1`!
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_race_ack,
+            race_ack_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-race-1".into()),
+                version: Some(18),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_race_ack)?
+            .expect("late create ACK after local revoke + overlapping empty snapshot MUST re-arm pending revoke");
+        assert_eq!(p.pending_kind, "revoke");
+        assert_eq!(p.remote_share_id, "srv-race-1");
+    }
+    // (b) Later snapshot S1 brings BOTH `srv-race-1` (v18) and `srv-race-2` (v19, lost ACK) ->
+    // NEITHER may be re-imported, and BOTH must keep pending remote revokes!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        19,
+        &[
+            super::DirectorySnapshotShare {
+                id: "srv-race-1".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_race_ack.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 18,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+            super::DirectorySnapshotShare {
+                id: "srv-race-2".into(),
+                target_kind: ShareTargetKind::Thread,
+                target_id: t_race_snap.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                emails: vec![],
+                permission: SharePermission::Read,
+                writes_paused: false,
+                version: 19,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        ],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_share_by_target(ShareTargetKind::Thread, &t_race_ack)?
+                .is_none()
+        );
+        assert!(
+            db.get_share_by_target(ShareTargetKind::Thread, &t_race_snap)?
+                .is_none()
+        );
+        let p2 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_race_snap)?
+            .expect("subsequent snapshot after lost ACK + overlapping empty snapshot MUST queue revoke, never re-import");
+        assert_eq!(p2.pending_kind, "revoke");
+        assert_eq!(p2.remote_share_id, "srv-race-2");
+    }
+
+    // Delayed pause ACK arriving AFTER host-removal reconciliation (`[this_host, host-b]` -> `[host-b]`)
+    // MUST NOT queue a global remote revoke that would delete Host B's share on the Coordinator!
+    let t_host_rem = create_thread(&core, "Delayed ACK after host removal preserves Host B")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        14,
+        &[super::DirectorySnapshotShare {
+            id: "srv-host-ab".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_host_rem.clone(),
+            host_ids: vec![core.state.host.clone(), "host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: false,
+            version: 14,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    let pause_gen = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.set_writes_paused("srv-host-ab", true)?;
+        db.directory_pending_state(ShareTargetKind::Thread, &t_host_rem)?
+            .unwrap()
+            .pending_gen
+    };
+    // v16 snapshot removes this host while keeping host-b.
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        16,
+        &[super::DirectorySnapshotShare {
+            id: "srv-host-ab".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_host_rem.clone(),
+            host_ids: vec!["host-b".into()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Write,
+            writes_paused: true,
+            version: 16,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Delayed v15 pause ACK arrives after host removal -> MUST NOT queue a global revoke!
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_host_rem,
+            pause_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: None,
+                version: Some(15),
+                revoked_version: None,
+            }),
+            "pause",
+        )?);
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_host_rem)?
+                .is_none(),
+            "delayed ACK after host-removal reconciliation must NEVER queue a global revoke for Host B"
+        );
+    }
+
+    // Pit Crew P1 regression: create/claim -> revoke -> overlapping empty snapshot -> recreate ->
+    // cancel before publish -> late original create ACK -> snapshot MUST still re-arm remote revoke
+    // and NEVER re-import the revoked share!
+    let t_repeat = create_thread(&core, "Repeated create/cancel preserves earlier claim")?;
+    let orig_gen = {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        let s1 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_repeat.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        let g1 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_repeat)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.claim_directory_publish(ShareTargetKind::Thread, &t_repeat, g1)?);
+        db.revoke_share(&s1.id)?;
+        g1
+    };
+    // Overlapping earlier empty snapshot clears unconfirmed revoke (`cleared_unconfirmed_revoke = 1`).
+    let _ = super::apply_directory_reconciliation(&core, 17, &[], &[]).await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // User recreates and cancels locally before publish.
+        let s2 = db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_repeat.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        db.revoke_share(&s2.id)?;
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_repeat)?
+                .is_none(),
+            "unpublished second share cancel must not queue a bogus 404 revoke"
+        );
+        // Late original create ACK arrives -> MUST still re-arm pending revoke for `srv-repeat-orig`!
+        let _ = db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_repeat,
+            orig_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-repeat-orig".into()),
+                version: Some(18),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?;
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_repeat)?
+            .expect(
+                "late original create ACK after recreate/cancel MUST still re-arm remote revoke",
+            );
+        assert_eq!(p.pending_kind, "revoke");
+        assert_eq!(p.remote_share_id, "srv-repeat-orig");
+    }
+    // Subsequent snapshot carrying `srv-repeat-orig` MUST NOT restore access!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        19,
+        &[super::DirectorySnapshotShare {
+            id: "srv-repeat-orig".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_repeat.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            emails: vec![],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 18,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        assert!(
+            db.get_share_by_target(ShareTargetKind::Thread, &t_repeat)?
+                .is_none(),
+            "subsequent snapshot after recreate/cancel + original create ACK must never restore revoked share"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_repeat)?
+            .unwrap();
+        assert_eq!(p.pending_kind, "revoke");
+        assert_eq!(p.remote_share_id, "srv-repeat-orig");
+    }
+
+    // Delayed Gen-1 Upsert ACK (AND pause-promoted Gen-2 Upsert ACK!) arriving after a newer
+    // local edit (`Carol`) MUST retain the acknowledged generation's submitted policy digest so
+    // the resulting snapshot preserves Carol instead of intersecting Carol away!
+    let t_del_ack = create_thread(&core, "Delayed pause-promoted ACK preserves Gen-3 edit")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        11,
+        &[super::DirectorySnapshotShare {
+            id: "srv-del".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 11,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Gen 1: add Bob.
+        db.upsert_share(UpsertShareInput {
+            id: Some("srv-del".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+            ],
+        })?;
+        // Gen 2: pause promotes the pending upsert (advancing pending_gen while keeping Alice+Bob policy!).
+        db.set_writes_paused("srv-del", true)?;
+        let gen2 = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_ack)?
+            .unwrap()
+            .pending_gen;
+        // Gen 3: add Carol before Gen 2's ACK arrives.
+        db.upsert_share(UpsertShareInput {
+            id: Some("srv-del".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "carol@example.com".into(),
+                },
+            ],
+        })?;
+        // Gen 2's delayed ACK arrives at v12!
+        assert!(!db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_del_ack,
+            gen2,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-del".into()),
+                version: Some(12),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+    }
+    // Snapshot for Gen 2 (v12: Alice + Bob, paused) arrives -> MUST preserve Gen 3's Carol!
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        12,
+        &[super::DirectorySnapshotShare {
+            id: "srv-del".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_del_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: true,
+            version: 12,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-del")?.unwrap();
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["alice@example.com", "bob@example.com", "carol@example.com"],
+            "pause-promoted Gen-2 delayed ACK must retain Gen-2 digest so v12 snapshot preserves Gen-3's Carol"
+        );
+        let p = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_del_ack)?
+            .unwrap();
+        assert_eq!(p.expected_version, Some(12));
+    }
+
+    // Reconciliation intersection creating a new pending upsert generation MUST record the
+    // intersected policy digest so publishing it -> adding Carol -> receiving its snapshot
+    // recognizes the acknowledged policy and preserves Carol!
+    let t_int = create_thread(&core, "Intersection gen preserves subsequent Carol edit")?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        14,
+        &[super::DirectorySnapshotShare {
+            id: "srv-int".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_int.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into(), "bob@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 14,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    // Locally remove Carol-like/extra? Narrow locally to Alice + Dave while remote removes Dave/Bob -> intersection = Alice only!
+    TeamSharingDb::open(dir.path(), &core.state.host)?.upsert_share(UpsertShareInput {
+        id: Some("srv-int".into()),
+        target_kind: ShareTargetKind::Thread,
+        target_id: t_int.clone(),
+        host_ids: vec![core.state.host.clone()],
+        audience_kind: AudienceKind::Emails,
+        permission: SharePermission::Read,
+        writes_paused: false,
+        acl: vec![
+            super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "alice@example.com".into(),
+            },
+            super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "bob@example.com".into(),
+            },
+            super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "dave@example.com".into(),
+            },
+        ],
+    })?;
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        15,
+        &[super::DirectorySnapshotShare {
+            id: "srv-int".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_int.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 15,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        // Intersected generation (Alice only) is ACK'd at v16, then user adds Carol before v16 snapshot arrives!
+        let int_gen = db
+            .directory_pending_state(ShareTargetKind::Thread, &t_int)?
+            .unwrap()
+            .pending_gen;
+        assert!(db.ack_directory_local_pending(
+            ShareTargetKind::Thread,
+            &t_int,
+            int_gen,
+            Some(&super::DirectoryMutationAck {
+                share_id: Some("srv-int".into()),
+                version: Some(16),
+                revoked_version: None,
+            }),
+            "upsert",
+        )?);
+        db.upsert_share(UpsertShareInput {
+            id: Some("srv-int".into()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_int.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "carol@example.com".into(),
+                },
+            ],
+        })?;
+    }
+    let _ = super::apply_directory_reconciliation(
+        &core,
+        16,
+        &[super::DirectorySnapshotShare {
+            id: "srv-int".into(),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_int.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            emails: vec!["alice@example.com".into()],
+            permission: SharePermission::Read,
+            writes_paused: false,
+            version: 16,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }],
+        &[],
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db.get_share("srv-int")?.unwrap();
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["alice@example.com", "carol@example.com"],
+            "reconciliation-intersected generation must preserve policy digest so Carol survives v16 snapshot"
+        );
+    }
+
+    // P3-3: `write_meta` upsert MUST NOT fire `dir_share_versions_clear_on_reset` even when
+    // SQLite `recursive_triggers = ON`!
+    let t_trig = create_thread(&core, "Recursive triggers safety thread")?;
+    {
+        let raw = rusqlite::Connection::open(dir.path().join(super::db::DB_FILE))?;
+        raw.execute_batch("PRAGMA recursive_triggers = ON;")?;
+        let mut db = TeamSharingDb::open(dir.path(), &core.state.host)?;
+        db.upsert_share(UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_trig.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        })?;
+        // Trigger a second version bump (`write_meta` on existing key) with recursive_triggers ON!
+        let t_trig2 = create_thread(&core, "Recursive triggers second thread")?;
+        let raw_db = rusqlite::Connection::open(dir.path().join(super::db::DB_FILE))?;
+        raw_db.execute_batch("PRAGMA recursive_triggers = ON;")?;
+        raw_db.execute(
+            "INSERT INTO team_meta(key,value) VALUES('share_set_version','999') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )?;
+        let _ = t_trig2;
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_trig)?
+                .is_some(),
+            "updating team_meta must never fire AFTER DELETE trigger"
+        );
+    }
+
+    // `clear_history_preserving_identity` wipes all shares and directory tracking rows
+    // cleanly while preserving host identity (Coordinator-side revocation on history clear
+    // ships in PR 3b-2c alongside the HTTP directory client).
+    super::on_clear_local_history(dir.path(), true)?;
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .has_any_shares()?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_rpcs_default_off_org_to_peers_revoke_and_pending_mutation_flush() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let core = core_at(dir.path())?;
+    let root = dir.path().to_path_buf();
+    let revokes = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let upserts = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let fail_mut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lost_ack_upsert = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_sync = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let block_mut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut_entered = Arc::new(tokio::sync::Notify::new());
+    let mut_release = Arc::new(tokio::sync::Notify::new());
+    let syncs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_shares = Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::<
+        String,
+        super::DirectorySnapshotShare,
+    >::new()));
+    let server_ver = Arc::new(std::sync::atomic::AtomicI64::new(41));
+    let next_srv_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+
+    struct MockDir {
+        root: std::path::PathBuf,
+        revokes: Arc<parking_lot::Mutex<Vec<String>>>,
+        upserts: Arc<parking_lot::Mutex<Vec<String>>>,
+        fail_mut: Arc<std::sync::atomic::AtomicBool>,
+        lost_ack_upsert: Arc<std::sync::atomic::AtomicBool>,
+        fail_sync: Arc<std::sync::atomic::AtomicBool>,
+        block_mut: Arc<std::sync::atomic::AtomicBool>,
+        mut_entered: Arc<tokio::sync::Notify>,
+        mut_release: Arc<tokio::sync::Notify>,
+        syncs: Arc<std::sync::atomic::AtomicUsize>,
+        server_shares: Arc<
+            parking_lot::Mutex<std::collections::BTreeMap<String, super::DirectorySnapshotShare>>,
+        >,
+        server_ver: Arc<std::sync::atomic::AtomicI64>,
+        next_srv_id: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl super::TeamDirectory for MockDir {
+        fn id(&self) -> &'static str {
+            "mock-dir-3b2a"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.root
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn sync_share_mutation<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+            op: super::DirectoryShareMutation,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Option<super::DirectoryMutationAck>>>
+        {
+            let fail = self.fail_mut.load(Ordering::SeqCst);
+            let lost_ack = self.lost_ack_upsert.load(Ordering::SeqCst);
+            let block = self.block_mut.load(Ordering::SeqCst);
+            let entered = self.mut_entered.clone();
+            let release = self.mut_release.clone();
+            let upserts = self.upserts.clone();
+            let revokes = self.revokes.clone();
+            let server_shares = self.server_shares.clone();
+            let server_ver = self.server_ver.clone();
+            let next_srv_id = self.next_srv_id.clone();
+            Box::pin(async move {
+                if block {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                if fail && !lost_ack {
+                    return Err(anyhow::anyhow!("offline"));
+                }
+                let ack = match op {
+                    super::DirectoryShareMutation::Upsert {
+                        share,
+                        expected_version,
+                        ..
+                    } => {
+                        let mut srv = server_shares.lock();
+                        let existing = srv.values().find(|s| {
+                            s.target_kind == share.target_kind && s.target_id == share.target_id
+                        });
+                        if let Some(ex) = existing
+                            && expected_version != Some(ex.version)
+                        {
+                            return Err(anyhow::anyhow!(
+                                "409 conflict: expected {:?}, server at {}",
+                                expected_version,
+                                ex.version
+                            ));
+                        }
+                        let ver = server_ver.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sid = existing.map(|s| s.id.clone()).unwrap_or_else(|| {
+                            let n = next_srv_id.fetch_add(1, Ordering::SeqCst);
+                            format!("srv-share-{n}")
+                        });
+                        let now = chrono::Utc::now().timestamp_millis();
+                        srv.insert(
+                            sid.clone(),
+                            super::DirectorySnapshotShare {
+                                id: sid.clone(),
+                                target_kind: share.target_kind,
+                                target_id: share.target_id.clone(),
+                                host_ids: share.host_ids.clone(),
+                                audience_kind: share.audience_kind,
+                                emails: share.acl.iter().map(|r| r.id.clone()).collect(),
+                                permission: share.permission,
+                                writes_paused: share.writes_paused,
+                                version: ver,
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        drop(srv);
+                        upserts.lock().push(share.target_id);
+                        if lost_ack {
+                            return Err(anyhow::anyhow!("lost create ack"));
+                        }
+                        Some(super::DirectoryMutationAck {
+                            share_id: Some(sid),
+                            version: Some(ver),
+                            revoked_version: None,
+                        })
+                    }
+                    super::DirectoryShareMutation::Pause {
+                        share_id,
+                        writes_paused,
+                        expected_version,
+                    } => {
+                        let mut srv = server_shares.lock();
+                        let Some(entry) = srv.get_mut(&share_id) else {
+                            return Err(anyhow::anyhow!("404 share not found: {share_id}"));
+                        };
+                        if !writes_paused && expected_version != Some(entry.version) {
+                            return Err(anyhow::anyhow!(
+                                "409 conflict: unpause expected {:?}, server at {}",
+                                expected_version,
+                                entry.version
+                            ));
+                        }
+                        let ver = server_ver.fetch_add(1, Ordering::SeqCst) + 1;
+                        entry.writes_paused = writes_paused;
+                        entry.version = ver;
+                        Some(super::DirectoryMutationAck {
+                            share_id: None,
+                            version: Some(ver),
+                            revoked_version: None,
+                        })
+                    }
+                    super::DirectoryShareMutation::Revoke { share_id } => {
+                        if fail {
+                            return Err(anyhow::anyhow!("offline"));
+                        }
+                        let mut srv = server_shares.lock();
+                        if srv.remove(&share_id).is_none() {
+                            return Err(anyhow::anyhow!("404 share not found: {share_id}"));
+                        }
+                        let ver = server_ver.fetch_add(1, Ordering::SeqCst) + 1;
+                        revokes.lock().push(share_id);
+                        Some(super::DirectoryMutationAck {
+                            share_id: None,
+                            version: None,
+                            revoked_version: Some(ver),
+                        })
+                    }
+                };
+                Ok(ack)
+            })
+        }
+        fn sync_now<'a>(
+            &'a self,
+            core: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<super::DirectorySyncStatus>> {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Box::pin(async { Err(anyhow::anyhow!("directory sync down")) });
+            }
+            let ver = self.server_ver.load(Ordering::SeqCst);
+            let live: Vec<super::DirectorySnapshotShare> =
+                self.server_shares.lock().values().cloned().collect();
+            Box::pin(async move {
+                super::apply_directory_reconciliation(core, ver, &live, &[]).await?;
+                Ok(self.status(core))
+            })
+        }
+    }
+    struct MockMod(Arc<MockDir>);
+    impl crate::modules::ExtensionModule for MockMod {
+        fn id(&self) -> &'static str {
+            "mock-dir-3b2a-mod"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+    let _ = crate::modules::register(Arc::new(MockMod(Arc::new(MockDir {
+        root: root.clone(),
+        revokes: revokes.clone(),
+        upserts: upserts.clone(),
+        fail_mut: fail_mut.clone(),
+        lost_ack_upsert: lost_ack_upsert.clone(),
+        fail_sync: fail_sync.clone(),
+        block_mut: block_mut.clone(),
+        mut_entered: mut_entered.clone(),
+        mut_release: mut_release.clone(),
+        syncs: syncs.clone(),
+        server_shares: server_shares.clone(),
+        server_ver: server_ver.clone(),
+        next_srv_id: next_srv_id.clone(),
+    }))));
+
+    let wait_pending = |root: &std::path::Path, tid: &str, want_pending: bool| {
+        let root = root.to_path_buf();
+        let tid = tid.to_owned();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let is_p = TeamSharingDb::open_if_exists_read_only(&root)?
+                    .and_then(|db| {
+                        db.directory_pending_state(ShareTargetKind::Thread, &tid)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some();
+                if is_p == want_pending {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for pending={want_pending} on {tid}"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+
+    // Default OFF: status reports disabled, sync refused, zero directory calls.
+    let st_off = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.directory.status".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(st_off["hostedDirectoryEnabled"], false);
+    assert!(
+        handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "team.directory.sync".into(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(syncs.load(Ordering::SeqCst), 0);
+
+    // P2-4: Enable + simulate a HUNG Coordinator -> `upsert_live` MUST return immediately without
+    // awaiting the network, then release the gate and wait for background ACK to settle!
+    core.state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    block_mut.store(true, Ordering::SeqCst);
+    let t = create_thread(&core, "Switch thread")?;
+    let org_share = tokio::time::timeout(
+        Duration::from_secs(5),
+        rpcs::upsert_live(
+            &core,
+            None,
+            UpsertShareInput {
+                id: None,
+                target_kind: ShareTargetKind::Thread,
+                target_id: t.clone(),
+                host_ids: vec![core.state.host.clone()],
+                audience_kind: AudienceKind::Org,
+                permission: SharePermission::Read,
+                writes_paused: false,
+                acl: vec![],
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("upsert_live must NOT wait on a hung Coordinator")?
+    .0;
+    // Wait for background task to enter MockDir, then release it and wait for ACK!
+    tokio::time::timeout(Duration::from_secs(2), mut_entered.notified())
+        .await
+        .expect("background publish must reach MockDir");
+    block_mut.store(false, Ordering::SeqCst);
+    mut_release.notify_one();
+    wait_pending(dir.path(), &t, false).await?;
+
+    // Org -> Peers switch while offline marks pending, then `team.directory.sync` flushes Revoke!
+    fail_mut.store(true, Ordering::SeqCst);
+    let _ = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some(org_share.id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Peers,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Peer,
+                id: SecretKey::generate().public().to_string(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    assert!(revokes.lock().is_empty());
+    assert!(
+        !TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .list_pending_directory_sync()?
+            .is_empty()
+    );
+
+    // P2-2: Explicit `team.directory.sync` MUST return Err (and increment `directory_sync_err`,
+    // NOT `directory_sync_ok`) when flushing a pending mutation fails even if `sync_now` succeeds!
+    let ok_before_fail_flush = super::shared_metrics(dir.path())
+        .snapshot()
+        .directory_sync_ok;
+    let err_before_fail_flush = super::shared_metrics(dir.path())
+        .snapshot()
+        .directory_sync_err;
+    assert!(
+        handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "team.directory.sync".into(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await
+        .is_err(),
+        "team.directory.sync must fail when pending revoke publication fails even if sync_now succeeds"
+    );
+    assert_eq!(
+        super::shared_metrics(dir.path())
+            .snapshot()
+            .directory_sync_ok,
+        ok_before_fail_flush,
+        "failed mutation flush must NOT increment directory_sync_ok"
+    );
+    assert!(
+        super::shared_metrics(dir.path())
+            .snapshot()
+            .directory_sync_err
+            > err_before_fail_flush,
+        "failed mutation flush must increment directory_sync_err"
+    );
+
+    fail_mut.store(false, Ordering::SeqCst);
+    let synced = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.directory.sync".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert!(
+        synced["directories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "mock-dir-3b2a")
+    );
+    // Revoke MUST address the Coordinator's authoritative server-generated ID (`srv-share-1`),
+    // NOT the local UUID (`org_share.id`)!
+    assert_eq!(revokes.lock().as_slice(), &["srv-share-1".to_owned()]);
+    // P3-2: Verify `directory_sync_ok` incremented for every available directory and
+    // `directory_sync_err` increments on failure!
+    let ok_count = synced["directories"].as_array().unwrap().len() as u64;
+    assert!(ok_count >= 1);
+    assert_eq!(
+        super::shared_metrics(dir.path())
+            .snapshot()
+            .directory_sync_ok,
+        ok_before_fail_flush + ok_count
+    );
+    let err_before_sync_down = super::shared_metrics(dir.path())
+        .snapshot()
+        .directory_sync_err;
+    fail_sync.store(true, Ordering::SeqCst);
+    assert!(
+        handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "team.directory.sync".into(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        super::shared_metrics(dir.path())
+            .snapshot()
+            .directory_sync_err,
+        err_before_sync_down + 1
+    );
+    fail_sync.store(false, Ordering::SeqCst);
+
+    // Failed publication claim MUST prevent outbound publish so never-published shortcut on
+    // subsequent revocation stays truthful; once a durable claim succeeds, a lost create ACK
+    // STILL forces a remote revoke on subsequent revocation!
+    let upserts_before = upserts.lock().len();
+    let revokes_before = revokes.lock().len();
+    {
+        let raw = rusqlite::Connection::open(dir.path().join(super::db::DB_FILE))?;
+        raw.execute_batch(
+            "CREATE TRIGGER test_fail_claim BEFORE UPDATE OF ever_published ON directory_share_versions WHEN NEW.ever_published=1 BEGIN SELECT RAISE(ABORT,'injected claim failure'); END;",
+        )?;
+    }
+    let t_claim = create_thread(&core, "Failed claim thread")?;
+    let claimed_share = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_claim.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        },
+        None,
+    )
+    .await?
+    .0;
+    assert!(
+        handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "team.directory.sync".into(),
+                params: json!({}),
+            },
+            None,
+        )
+        .await
+        .is_err(),
+        "team.directory.sync must propagate durable publish claim failure"
+    );
+    assert_eq!(
+        upserts.lock().len(),
+        upserts_before,
+        "claim_directory_publish failure must prevent outbound publish on both upsert_live and sync"
+    );
+    // Revoke while `test_fail_claim` is still active (revoke never sets `ever_published=1`),
+    // so any late background task cannot race past the trigger: because nothing was ever
+    // published, the never-published shortcut clears pending state with zero remote revokes.
+    let _ = rpcs::revoke_live(&core, &claimed_share.id).await?;
+    {
+        let raw = rusqlite::Connection::open(dir.path().join(super::db::DB_FILE))?;
+        raw.execute_batch("DROP TRIGGER test_fail_claim;")?;
+    }
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .directory_pending_state(ShareTargetKind::Thread, &t_claim)?
+            .is_none(),
+        "unclaimed share revocation must take never-published shortcut"
+    );
+    assert_eq!(revokes.lock().len(), revokes_before);
+
+    // Case A: Claimed first publish FAILS before reaching Coordinator (never stored on server)
+    // -> revoke -> `team.directory.sync` confirms absence via `/shares/mine` and clears cleanly
+    // with ZERO 404 delete loops!
+    fail_mut.store(true, Ordering::SeqCst);
+    block_mut.store(true, Ordering::SeqCst);
+    let revokes_before_failed_create = revokes.lock().len();
+    let t_failed_create = create_thread(&core, "Failed first create recovery thread")?;
+    let failed_share = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_failed_create.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        },
+        None,
+    )
+    .await?
+    .0;
+    tokio::time::timeout(Duration::from_secs(2), mut_entered.notified())
+        .await
+        .expect("durable claim must precede MockDir entry");
+    block_mut.store(false, Ordering::SeqCst);
+    mut_release.notify_one();
+    let _ = rpcs::revoke_live(&core, &failed_share.id).await?;
+    fail_mut.store(false, Ordering::SeqCst);
+    let _ = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.directory.sync".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .directory_pending_state(ShareTargetKind::Thread, &t_failed_create)?
+            .is_none(),
+        "authoritative snapshot confirming absent first create must clear pending revoke without 404"
+    );
+    assert_eq!(revokes.lock().len(), revokes_before_failed_create);
+
+    // Case B: Claimed first publish SUCCEEDS on Coordinator (allocated server ID `srv-share-*`)
+    // with LOST create ACK -> revoke -> `team.directory.sync` discovers real server ID via
+    // `/shares/mine` and flushes `Revoke(srv-share-*)` cleanly in the same sync!
+    lost_ack_upsert.store(true, Ordering::SeqCst);
+    block_mut.store(true, Ordering::SeqCst);
+    let t_lost_ack = create_thread(&core, "Durable claim lost ACK thread")?;
+    let lost_share = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_lost_ack.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        },
+        None,
+    )
+    .await?
+    .0;
+    tokio::time::timeout(Duration::from_secs(2), mut_entered.notified())
+        .await
+        .expect("durable claim must precede MockDir entry");
+    block_mut.store(false, Ordering::SeqCst);
+    mut_release.notify_one();
+    let _ = rpcs::revoke_live(&core, &lost_share.id).await?;
+    let p_rev = TeamSharingDb::open_if_exists_read_only(dir.path())?
+        .unwrap()
+        .directory_pending_state(ShareTargetKind::Thread, &t_lost_ack)?
+        .expect("durably claimed share with lost create ACK must keep pending revoke");
+    assert_eq!(p_rev.pending_kind, "revoke");
+    assert!(p_rev.remote_share_id.is_empty());
+    lost_ack_upsert.store(false, Ordering::SeqCst);
+    let _ = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.directory.sync".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert!(
+        revokes
+            .lock()
+            .last()
+            .is_some_and(|id| id.starts_with("srv-share-")),
+        "lost-ACK revoke must discover and delete the Coordinator's server-generated ID"
+    );
+    assert!(
+        server_shares.lock().is_empty(),
+        "Coordinator must have zero leaked shares after lost-ACK revoke sync"
+    );
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir.path())?
+            .unwrap()
+            .directory_pending_state(ShareTargetKind::Thread, &t_lost_ack)?
+            .is_none()
+    );
+
+    // P3 serialization guard: rapid create + immediate revoke on the same target MUST execute
+    // serially (never letting Revoke overtake an in-flight Upsert to the Coordinator!).
+    block_mut.store(true, Ordering::SeqCst);
+    let revokes_before_serial = revokes.lock().len();
+    let t_serial = create_thread(&core, "Serialized create then revoke thread")?;
+    let serial_share = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_serial.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        },
+        None,
+    )
+    .await?
+    .0;
+    // Wait until Upsert has acquired the per-target lock and entered MockDir.
+    tokio::time::timeout(Duration::from_secs(2), mut_entered.notified())
+        .await
+        .expect("serial upsert must enter MockDir first");
+    // Revoke immediately while Upsert is still in flight!
+    let _ = rpcs::revoke_live(&core, &serial_share.id).await?;
+    // Revoke MUST NOT have entered MockDir yet because per-target lock serializes it behind Upsert!
+    tokio::task::yield_now().await;
+    assert_eq!(
+        revokes.lock().len(),
+        revokes_before_serial,
+        "revoke must wait behind in-flight upsert on the same target"
+    );
+    // Release Upsert -> ACK records server ID -> THEN Revoke runs and deletes that exact server ID!
+    block_mut.store(false, Ordering::SeqCst);
+    mut_release.notify_one();
+    wait_pending(dir.path(), &t_serial, false).await?;
+    assert_eq!(
+        revokes.lock().len(),
+        revokes_before_serial + 1,
+        "revoke must run strictly after upsert finishes"
+    );
+    assert!(
+        revokes
+            .lock()
+            .last()
+            .is_some_and(|id| id.starts_with("srv-share-")),
+        "serialized revoke must address the server ID returned by the completed upsert"
+    );
+    assert!(server_shares.lock().is_empty());
+
+    // End-to-end 409 conflict -> reconcile -> automatic retry through `team.directory.sync`:
+    // Publish Emails share [alice, bob, carol], simulate another host removing carol on server
+    // (bumping server version), locally remove bob (stale expected_version -> 409), then call
+    // `team.directory.sync` -> Pass 1 hits 409, `sync_now` intersects to [alice] and rebases
+    // `expected_version`, Pass 2 retries and converges server + local to [alice]!
+    let t_cas = create_thread(&core, "End-to-end 409 CAS conflict retry thread")?;
+    let cas_share = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_cas.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "bob@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "carol@example.com".into(),
+                },
+            ],
+        },
+        None,
+    )
+    .await?
+    .0;
+    wait_pending(dir.path(), &t_cas, false).await?;
+    // Simulate remote edit on Coordinator removing carol and bumping server version!
+    {
+        let mut srv = server_shares.lock();
+        let entry = srv
+            .values_mut()
+            .find(|s| s.target_id == t_cas)
+            .expect("CAS share must be live on MockDir");
+        entry.emails = vec!["alice@example.com".into(), "bob@example.com".into()];
+        entry.version = server_ver.fetch_add(1, Ordering::SeqCst) + 1;
+    }
+    // Local edit removes bob while offline/stale (expected_version is now behind server -> 409!).
+    fail_mut.store(true, Ordering::SeqCst);
+    let _ = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some(cas_share.id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_cas.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "alice@example.com".into(),
+                },
+                super::AclRecipient {
+                    kind: RecipientKind::Email,
+                    id: "carol@example.com".into(),
+                },
+            ],
+        },
+        None,
+    )
+    .await?;
+    fail_mut.store(false, Ordering::SeqCst);
+    // One `team.directory.sync` call hits 409 on Pass 1, reconciles intersection [alice], and
+    // converges on Pass 2 with 200 OK!
+    let _ = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.directory.sync".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    {
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let s = db
+            .get_share_by_target(ShareTargetKind::Thread, &t_cas)?
+            .unwrap();
+        assert_eq!(
+            s.acl.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["alice@example.com"]
+        );
+        assert!(
+            db.directory_pending_state(ShareTargetKind::Thread, &t_cas)?
+                .is_none()
+        );
+        let srv = server_shares.lock();
+        let srv_s = srv.values().find(|s| s.target_id == t_cas).unwrap();
+        assert_eq!(srv_s.emails, vec!["alice@example.com".to_owned()]);
+        // Post-Pass-2 reconciliation MUST already have aligned `team_shares.id` and `applied_version`
+        // with the Coordinator so an external read with the server's share ID and version succeeds
+        // IMMEDIATELY after this single `team.directory.sync` call!
+        assert_eq!(s.id, srv_s.id);
+        assert!(db.applied_version()? >= srv_s.version);
+        let staff_alice = super::ExternalCallerIdentity::hosted_staff(
+            SecretKey::generate().public().to_string(),
+            "alice@example.com",
+            "example.com",
+            Some("example.com"),
+        );
+        let auth = super::evaluate_share_access(
+            &core.state.reader.lock(),
+            &db,
+            &core.state.config.lock().team_sharing,
+            super::ShareAccessRequest {
+                caller: &staff_alice,
+                share_id: &srv_s.id,
+                target_thread_id: &t_cas,
+                mode: super::ExternalAccessMode::Read,
+                min_share_set_version: Some(srv_s.version),
+            },
+        )?;
+        assert!(
+            auth.is_ok(),
+            "external read with server share_id & version must succeed immediately after one sync"
+        );
+    }
+
+    // Lost create ACK recovery -> edit -> ONE `team.directory.sync` -> external read using the
+    // Coordinator's server-generated share ID & version MUST succeed immediately!
+    lost_ack_upsert.store(true, Ordering::SeqCst);
+    block_mut.store(true, Ordering::SeqCst);
+    let t_lost_read = create_thread(&core, "Lost create ACK recovery then external read")?;
+    let local_lost = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_lost_read.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "alice@example.com".into(),
+            }],
+        },
+        None,
+    )
+    .await?
+    .0;
+    tokio::time::timeout(Duration::from_secs(2), mut_entered.notified())
+        .await
+        .expect("lost-ack create must enter MockDir");
+    block_mut.store(false, Ordering::SeqCst);
+    mut_release.notify_one();
+    // Wait briefly for the lost-ack error to finish and release the per-target lock, then edit!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server_shares
+        .lock()
+        .values()
+        .all(|s| s.target_id != t_lost_read)
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    lost_ack_upsert.store(false, Ordering::SeqCst);
+    fail_mut.store(true, Ordering::SeqCst);
+    let _ = rpcs::upsert_live(
+        &core,
+        None,
+        UpsertShareInput {
+            id: Some(local_lost.id.clone()),
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_lost_read.clone(),
+            host_ids: vec![core.state.host.clone()],
+            audience_kind: AudienceKind::Emails,
+            permission: SharePermission::Write,
+            writes_paused: false,
+            acl: vec![super::AclRecipient {
+                kind: RecipientKind::Email,
+                id: "alice@example.com".into(),
+            }],
+        },
+        None,
+    )
+    .await?;
+    fail_mut.store(false, Ordering::SeqCst);
+    // Single `team.directory.sync`: Pass 1 hits 409, sync_now rebases, Pass 2 publishes Write,
+    // post-Pass-2 sync_now aligns local `team_shares.id` and `applied_version`!
+    let _ = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "team.directory.sync".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    {
+        let srv = server_shares.lock();
+        let srv_s = srv.values().find(|s| s.target_id == t_lost_read).unwrap();
+        let db = TeamSharingDb::open_if_exists_read_only(dir.path())?.unwrap();
+        let local = db
+            .get_share_by_target(ShareTargetKind::Thread, &t_lost_read)?
+            .unwrap();
+        assert_eq!(local.id, srv_s.id);
+        assert!(db.applied_version()? >= srv_s.version);
+        let staff_alice = super::ExternalCallerIdentity::hosted_staff(
+            SecretKey::generate().public().to_string(),
+            "alice@example.com",
+            "example.com",
+            Some("example.com"),
+        );
+        assert!(
+            super::evaluate_share_access(
+                &core.state.reader.lock(),
+                &db,
+                &core.state.config.lock().team_sharing,
+                super::ShareAccessRequest {
+                    caller: &staff_alice,
+                    share_id: &srv_s.id,
+                    target_thread_id: &t_lost_read,
+                    mode: super::ExternalAccessMode::Read,
+                    min_share_set_version: Some(srv_s.version),
+                },
+            )?
+            .is_ok(),
+            "external read with Coordinator server share_id & version MUST succeed after one sync"
+        );
+    }
+
+    // Discovery-only TeamDirectory (default `sync_share_mutation` returning `Ok(None)`) MUST NOT
+    // silently clear `local_pending` when no publishing provider is available!
+    let dir_ro = tempfile::tempdir()?;
+    let core_ro = core_at(dir_ro.path())?;
+    struct DiscoveryOnlyDir(std::path::PathBuf);
+    impl super::TeamDirectory for DiscoveryOnlyDir {
+        fn id(&self) -> &'static str {
+            "mock-discovery-only-3b2a"
+        }
+        fn is_available(&self, core: &crate::app::Core) -> bool {
+            core.state.root == self.0
+                && core
+                    .state
+                    .config
+                    .lock()
+                    .team_sharing
+                    .hosted_directory_enabled
+        }
+        fn list_peers<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryPeer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn list_shares<'a>(
+            &'a self,
+            _: &'a crate::app::Core,
+        ) -> river_pilot_harness::tools::BoxFuture<'a, Result<Vec<super::DirectoryShare>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+    struct DiscoveryOnlyMod(Arc<DiscoveryOnlyDir>);
+    impl crate::modules::ExtensionModule for DiscoveryOnlyMod {
+        fn id(&self) -> &'static str {
+            "mock-discovery-only-3b2a-mod"
+        }
+        fn team_directories(&self) -> Vec<Arc<dyn super::TeamDirectory>> {
+            vec![self.0.clone()]
+        }
+    }
+    let _ = crate::modules::register(Arc::new(DiscoveryOnlyMod(Arc::new(DiscoveryOnlyDir(
+        dir_ro.path().to_path_buf(),
+    )))));
+    core_ro
+        .state
+        .config
+        .lock()
+        .team_sharing
+        .hosted_directory_enabled = true;
+    let t_ro = create_thread(&core_ro, "Discovery-only pending thread")?;
+    let _ = rpcs::upsert_live(
+        &core_ro,
+        None,
+        UpsertShareInput {
+            id: None,
+            target_kind: ShareTargetKind::Thread,
+            target_id: t_ro.clone(),
+            host_ids: vec![core_ro.state.host.clone()],
+            audience_kind: AudienceKind::Org,
+            permission: SharePermission::Read,
+            writes_paused: false,
+            acl: vec![],
+        },
+        None,
+    )
+    .await?;
+    assert!(
+        TeamSharingDb::open_if_exists_read_only(dir_ro.path())?
+            .unwrap()
+            .directory_pending_state(ShareTargetKind::Thread, &t_ro)?
+            .is_some(),
+        "discovery-only provider returning Ok(None) must never clear local_pending"
+    );
+    Ok(())
+}

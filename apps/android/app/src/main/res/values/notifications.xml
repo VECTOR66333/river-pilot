@@ -11,7 +11,10 @@
     <string name="thread_alerts_default">Default</string>
     <string name="thread_alerts_always">Always notify</string>
     <string name="thread_alerts_mute">Mute</string>
-    <string name="thread_alerts_choices">Default follows your settings. Always notify also tells you when a turn ends without a reply.</string>
+    <string name="thread_notifications">Notifications</string>
+    <string name="thread_actions_back">Return to thread actions</string>
+    <string name="thread_alerts_follow">Follow your settings.</string>
+    <string name="thread_alerts_turns">Also alert when a turn ends without a reply.</string>
     <string name="thread_alerts_off">Notifications are off. Turn them on in Settings to receive alerts on this phone.</string>
     <string name="thread_alert_turn">A thread finished a turn.</string>
     <string name="thread_alert_stopped">A thread stopped.</string>
