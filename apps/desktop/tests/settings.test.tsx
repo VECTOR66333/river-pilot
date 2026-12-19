@@ -177,6 +177,52 @@ it('toggles next-message previews on this desktop without editing the host confi
   expect(action).not.toHaveBeenCalled();
 });
 
+it('distinguishes the same model on two providers and saves the chosen route', async () => {
+  const hosted = 'hosted-interactions/shared';
+  const gateway = {
+    id: 'gateway/shared',
+    model: 'shared',
+    providerName: 'Gateway',
+    api: 'interactions',
+  };
+  vi.mocked(backend).mockResolvedValue({
+    models: [
+      gateway,
+      { id: hosted, model: 'shared', group: 'hosted', groupName: 'Hosted', api: 'interactions' },
+    ],
+    errors: [],
+  });
+  const renderDefault = async (defaultModel: string, baseUrl: string) => {
+    await renderSettings({
+      ...defaultConfig,
+      providers: [{ ...defaultConfig.providers[0], baseUrl }],
+      defaultModel,
+    });
+    return container.querySelector<HTMLSelectElement>('select[data-search="defaultModel"]')!;
+  };
+  await go('Agent');
+  const picker = await renderDefault(gateway.id, 'https://defaults.test/v1');
+  expect(picker.selectedOptions[0].text).toBe('shared · Gateway');
+  expect([...picker.options].map((option) => option.text).sort()).toEqual([
+    'shared · Gateway',
+    'shared · Hosted',
+  ]);
+  await act(async () => {
+    picker.value = [...picker.options].find((option) => option.text === 'shared · Hosted')!.value;
+    picker.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(action).toHaveBeenCalledExactlyOnceWith({
+    action: 'set_config',
+    patch: { defaultModel: hosted },
+  });
+  // A saved model stays selected even if its provider stops listing it.
+  vi.mocked(backend).mockResolvedValue({ models: [gateway], errors: [] });
+  const refreshed = await renderDefault(hosted, 'https://unlisted.test/v1');
+  expect(refreshed.value).toBe(hosted);
+  expect(refreshed.selectedOptions[0].text).toBe(hosted);
+  expect([...refreshed.options].map((option) => option.value)).toContain(gateway.id);
+});
+
 it('keeps the configured completion model and offers only choices the host supports', async () => {
   vi.mocked(backend).mockResolvedValue({
     models: [

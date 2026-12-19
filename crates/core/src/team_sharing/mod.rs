@@ -11,6 +11,10 @@ pub mod dto;
 pub mod iroh_protocol;
 #[cfg(test)]
 mod iroh_tests;
+pub mod iroh_transport;
+#[cfg(test)]
+mod iroh_transport_tests;
+pub mod metrics;
 pub mod peers_config;
 pub mod routing;
 pub mod rpcs;
@@ -35,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use crate::{app::Core, model::Thread};
 
 pub use self::{
-    allowlist::*, auth::*, config::*, db::*, dto::*, iroh_protocol::*, peers_config::*, routing::*,
-    tool::*,
+    allowlist::*, auth::*, config::*, db::*, dto::*, iroh_protocol::*, iroh_transport::*,
+    metrics::*, peers_config::*, routing::*, tool::*,
 };
 
 pub const LOCAL_ONLY_FLAG: &str = "local_only";
@@ -717,6 +721,7 @@ pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> R
         river_pilot_net::CloseCode::TEAM_REVOKED,
         "Team history cleared",
     ));
+    clear_outbound_pool(root);
     Ok(())
 }
 

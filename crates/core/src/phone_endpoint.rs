@@ -766,6 +766,48 @@ pub fn host_endpoint_status() -> HostEndpointStatus {
     HostEndpointStatus::from_endpoint_state(&effective)
 }
 
+/// In-flight lease over the active unified Iroh endpoint's outbound dialer for
+/// `river-pilot/team/1`, participating in `ActiveEndpoint`'s `InFlightGuard`
+/// drain and `shutdown` cancellation before `endpoint.shut(close).await`.
+pub(crate) struct TeamDialLease {
+    pub(crate) dialer: Dialer,
+    shutdown: Option<ShutdownSignal>,
+    _in_flight: Option<InFlightGuard>,
+}
+
+impl TeamDialLease {
+    pub(crate) fn standalone(dialer: Dialer) -> Self {
+        Self {
+            dialer,
+            shutdown: None,
+            _in_flight: None,
+        }
+    }
+
+    pub(crate) async fn wait_shutdown(&mut self) {
+        match &mut self.shutdown {
+            Some(sig) => sig.wait().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Acquires an in-flight outbound [`TeamDialLease`] for `river-pilot/team/1`,
+/// or `None` when the unified endpoint is not running or is shutting down.
+pub(crate) fn dialer_for_team() -> Option<TeamDialLease> {
+    let active = CONTROL.active.lock().clone()?;
+    let in_flight = InFlightGuard::enter(&active);
+    if active.is_shutting_down() {
+        return None;
+    }
+    let dialer = active.dialer.lock().clone()?;
+    Some(TeamDialLease {
+        dialer,
+        shutdown: Some(active.shutdown_signal()),
+        _in_flight: Some(in_flight),
+    })
+}
+
 /// Whether the unified Iroh endpoint is currently `Ready` with an active
 /// outbound dialer.
 pub fn is_ready() -> bool {
@@ -1940,6 +1982,7 @@ fn sync_team_protocol_live(
         );
         endpoint.remove_protocol(crate::team_sharing::TEAM_ALPN, close.clone());
         crate::team_sharing::shared_lines(&core.state.root).revoke_all(&close);
+        crate::team_sharing::clear_outbound_pool(&core.state.root);
     }
     true
 }
@@ -1969,6 +2012,7 @@ async fn handle_wanted_change(
                 "Team sharing was turned off on this computer",
             );
             crate::team_sharing::shared_lines(&core.state.root).revoke_all(&close);
+            crate::team_sharing::clear_outbound_pool(&core.state.root);
         }
         return Some(if needs.phones {
             Close::new(
@@ -2284,6 +2328,7 @@ fn begin_shutdown(core: &Core) -> Option<Arc<ActiveEndpoint>> {
     if let Some(active) = &active {
         active.begin_shutdown();
     }
+    crate::team_sharing::clear_outbound_pool(&core.state.root);
     let (phones_changed, hosts_changed) = {
         let mut current = CONTROL.state.lock();
         let was_phones = current.phones_serving;

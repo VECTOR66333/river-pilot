@@ -1,4 +1,12 @@
-import { useContext, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  useContext,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { act, backend } from './api';
 import { copyText } from './clipboard';
@@ -26,7 +34,7 @@ import {
   type Thread,
 } from './types';
 import { useModelCatalog } from './model-catalog';
-import { modelEffort, modelEfforts } from './models';
+import { modelEffort, modelEfforts, rankModels } from './models';
 import type { Updates } from './UpdateControls';
 import type { ChatgptAccount } from './ChatgptControls';
 import { ProviderSettings } from './ProviderSettings';
@@ -312,7 +320,24 @@ export function Settings({
   const shown = (id: Page) => searching || section === id;
   const page = (id: Page) => ({ id, label: LABELS[id], searching });
   const catalog = useModelCatalog(config);
-  const models = catalog.list?.models.map((model) => model.id) ?? [];
+  // Use the thread picker's provider names, but save and search by the full model ID.
+  const modelLabels = useMemo(() => {
+    const rows = rankModels(catalog.list?.models ?? [], '', [], [], catalog.list?.providers);
+    return new Map(
+      rows.map(({ model, bare, group }) => [
+        model.id,
+        bare ? `${model.model} · ${group}` : model.id,
+      ]),
+    );
+  }, [catalog.list]);
+  const labelFor = (id: string) => modelLabels.get(id) ?? id;
+  const modelOption = (id: string) => (
+    <option key={id} value={id} data-search={id}>
+      {labelFor(id)}
+    </option>
+  );
+  const modelOptions = (saved: string) =>
+    [...new Set([saved, ...modelLabels.keys()])].map(modelOption);
   const [sounds, setSounds] = useState<string[]>([]);
   const [copiedBuild, setCopiedBuild] = useState(false);
   const [edits, setEdits] = useState(new Map<string, { path: string[]; value: unknown }>());
@@ -498,9 +523,7 @@ export function Settings({
           onChange={(event) => set(['nextMessage', 'model'], event.target.value)}
         >
           <option value="">Choose a model</option>
-          {[...options].sort().map((id) => (
-            <option key={id}>{id}</option>
-          ))}
+          {[...options].sort((a, b) => labelFor(a).localeCompare(labelFor(b))).map(modelOption)}
         </select>
       </label>
     );
@@ -936,9 +959,7 @@ export function Settings({
                       value={String(edits.get('defaultModel')?.value ?? config.defaultModel)}
                       onChange={(e) => set(['defaultModel'], e.target.value)}
                     >
-                      {[...new Set([config.defaultModel, ...models])].map((id) => (
-                        <option key={id}>{id}</option>
-                      ))}
+                      {modelOptions(config.defaultModel)}
                     </select>
                   </label>
                   <label>
@@ -960,9 +981,7 @@ export function Settings({
                       value={reviewer}
                       onChange={(e) => set(['review', 'model'], e.target.value)}
                     >
-                      {[...new Set([config.review.model, ...models])].map((id) => (
-                        <option key={id}>{id}</option>
-                      ))}
+                      {modelOptions(config.review.model)}
                     </select>
                   </label>
                   {reviewerEffort && (

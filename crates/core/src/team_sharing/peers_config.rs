@@ -181,8 +181,19 @@ impl TeamPeersConfig {
         let text = (!stamped.peers.is_empty())
             .then(|| toml::to_string_pretty(&stamped).context("encoding team-peers.toml"))
             .transpose()?;
+        // Seed the in-memory peer set BEFORE writing disk so a cold cache diffs the prior file.
+        let set = shared_peer_set(root, host_id);
         crate::config::write_side_file_or_remove(&Self::path(root), text.as_deref())?;
-        *shared_peer_set(root, host_id).write() = peer_set_from(&stamped);
+        let next = peer_set_from(&stamped);
+        let removed: Vec<EndpointId> = {
+            let mut g = set.write();
+            let dropped: Vec<EndpointId> = g.difference(&next).copied().collect();
+            *g = next;
+            dropped
+        };
+        for id in removed {
+            super::iroh_transport::evict_peer_in_all_transports(root, &id);
+        }
         Ok(())
     }
     pub fn has_any_peers_for_host(root: &Path, host_id: &str) -> Result<bool> {
@@ -235,6 +246,7 @@ pub fn remove_peers_file(root: &Path) -> Result<()> {
     if let Some(set) = PEER_SETS.lock().get(root).cloned() {
         set.write().clear();
     }
+    super::iroh_transport::clear_outbound_pool(root);
     Ok(())
 }
 
@@ -307,6 +319,7 @@ struct Offer {
 struct OfferState {
     active: Option<Offer>,
     peer_fails: HashMap<EndpointId, VecDeque<i64>>,
+    active_joins: usize,
 }
 
 impl OfferState {
@@ -402,7 +415,17 @@ impl TeamPairOffers {
     pub fn has_active(&self, now: i64) -> bool {
         let mut g = self.inner.lock();
         g.expire(now);
-        g.active.is_some()
+        g.active.is_some() || g.active_joins > 0
+    }
+
+    /// Holds an active pairing lease (used by inbound `on_pair` and outbound pairing dials)
+    /// so a 0-shares/0-peers host keeps the unified Iroh endpoint alive through confirmation
+    /// and `PairOk` flush, then tears it back down when dropped.
+    pub fn begin_join(self: &Arc<Self>) -> PairJoinGuard {
+        self.inner.lock().active_joins += 1;
+        PairJoinGuard {
+            offers: self.clone(),
+        }
     }
     pub fn pending(&self, now: i64) -> Option<PendingPairAttemptView> {
         let mut g = self.inner.lock();
@@ -515,6 +538,17 @@ impl TeamPairOffers {
     }
     pub fn cancel_offer(&self) -> bool {
         self.inner.lock().clear()
+    }
+}
+
+pub struct PairJoinGuard {
+    offers: Arc<TeamPairOffers>,
+}
+
+impl Drop for PairJoinGuard {
+    fn drop(&mut self) {
+        let mut g = self.offers.inner.lock();
+        g.active_joins = g.active_joins.saturating_sub(1);
     }
 }
 

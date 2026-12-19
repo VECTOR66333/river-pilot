@@ -275,7 +275,7 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
     let (sc, cap) = (a.scope.unwrap_or(All), a.limit.unwrap_or(50).clamp(1, 200));
     let hit = |h: &[&str]| q.is_empty() || h.iter().any(|s| s.to_ascii_lowercase().contains(&q));
     let allowed = crate::modules::readable_threads(&c.state.reader.lock(), caller)?;
-    let (mut shares, mut unreach) = (Vec::new(), Vec::new());
+    let (mut shares, mut unreach, mut unreach_peers) = (Vec::new(), Vec::new(), Vec::new());
     let me = ow.is_empty() || ow == "me" || ow == c.state.host.to_ascii_lowercase();
     if matches!(sc, All | Mine) && me {
         let st = c.state.reader.lock();
@@ -315,10 +315,42 @@ async fn list_tool(c: &Core, caller: &str, a: TeamShareArgs) -> Result<Value> {
                 }
             }
         }
+        if TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host).unwrap_or(false) {
+            match shared_transport(c).list_grants_across_peers().await {
+                Ok(rep) => {
+                    unreach_peers.extend(
+                        rep.unreachable
+                            .into_iter()
+                            .map(|u| json!({"peerId": u.peer_id, "error": u.error})),
+                    );
+                    let empty = Vec::new();
+                    for s in rep.grants {
+                        let sc_ok = sc == All || sc == Direct;
+                        let o_ok = ow.is_empty() || s.owner_id.to_ascii_lowercase().contains(&ow);
+                        let threads = rep
+                            .member_threads
+                            .get(&(s.owner_id.clone(), s.share_id.clone()))
+                            .unwrap_or(&empty);
+                        let matched = hit(&[&s.share_id, &s.target_id, &s.owner_id, &s.title])
+                            || threads.iter().any(|t| hit(&[&t.id, &t.title]));
+                        if sc_ok && o_ok && matched {
+                            let f = frame_share_listing_with_threads(&s, threads)?;
+                            shares.push(json!({"external": true, "framedListing": f}));
+                        }
+                    }
+                }
+                Err(e) => unreach_peers.push(json!({"error": e.to_string()})),
+            }
+        }
     }
     let truncated = shares.len() > cap;
     shares.truncate(cap);
-    Ok(json!({"shares": shares, "unreachableDirectories": unreach, "truncated": truncated}))
+    Ok(json!({
+        "shares": shares,
+        "unreachableDirectories": unreach,
+        "unreachablePeers": unreach_peers,
+        "truncated": truncated
+    }))
 }
 
 fn wid_of(st: &Store, w: &str) -> String {

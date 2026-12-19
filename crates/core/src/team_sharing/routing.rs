@@ -87,10 +87,22 @@ fn pick(c: &Core, who: &str, kind: &str, id: &str, send: bool) -> Result<Option<
         }
         st.host.clone()
     };
-    let tr = TRANSPORTS.get().and_then(|m| {
-        let g = m.read();
-        g.get(&Some(host)).or_else(|| g.get(&None)).cloned()
-    });
+    let tr = if r.namespace.starts_with("oss:") {
+        TRANSPORTS
+            .get()
+            .and_then(|m| m.read().get(&Some(host)).cloned())
+            .or_else(|| {
+                TeamPeersConfig::has_any_peers_for_host(&c.state.root, &c.state.host)
+                    .ok()
+                    .filter(|has| *has)
+                    .map(|_| shared_transport(c) as ExtT)
+            })
+    } else {
+        TRANSPORTS.get().and_then(|m| {
+            let g = m.read();
+            g.get(&Some(host)).or_else(|| g.get(&None)).cloned()
+        })
+    };
     let Some(tr) = tr else {
         bail!("No external transport for {} ({})", r.object_id, r.owner_id);
     };
@@ -109,6 +121,21 @@ pub fn frame_read_brief(peer: &str, share: &str, b: &ExternalBrief) -> Result<Va
 pub fn frame_share_listing(s: &DirectoryShare) -> Result<String> {
     let (raw, p, id) = (serde_json::to_string(s)?, &s.owner_id, &s.share_id);
     Ok(frame_external_context(ExtCtx::ShareListing, p, id, &raw))
+}
+pub fn frame_share_listing_with_threads(
+    s: &DirectoryShare,
+    threads: &[ExternalThreadSummary],
+) -> Result<String> {
+    if threads.is_empty() {
+        return frame_share_listing(s);
+    }
+    let raw = serde_json::to_string(&json!({"share": s, "threads": threads}))?;
+    Ok(frame_external_context(
+        ExtCtx::ShareListing,
+        &s.owner_id,
+        &s.share_id,
+        &raw,
+    ))
 }
 pub(crate) async fn try_read_ext_thread(c: &Core, who: &str, id: &str, req: &ReadThread) -> OptVal {
     let Some((r, t)) = pick(c, who, "thread", id, false)? else {

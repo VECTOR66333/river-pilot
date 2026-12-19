@@ -32,6 +32,9 @@ use super::{
     ExternalContextKind, ExternalGrantsList, ExternalReadThreadQuery, ExternalReadThreadResponse,
     ExternalTeamAuthContext, ExternalTurnInput, ExternalWarpThreads, TeamPeersConfig,
     TeamSharingDb, enqueue_external_turn, frame_external_context,
+    metrics::{
+        ConnRefuseReason, FrameRejectReason, RevokeRecheckPoint, TeamMetrics, inc, shared_metrics,
+    },
     peers_config::{
         PairDecision, TeamPairOffers, is_known_peer_in_memory, shared_offers, shared_peer_set,
     },
@@ -145,6 +148,8 @@ pub enum TeamResponse {
         version: u32,
         host_id: String,
         share_set_version: i64,
+        #[serde(default)]
+        supports_reply_delivery: bool,
     },
     PairOk {
         host_id: String,
@@ -185,25 +190,50 @@ async fn reject(send: &mut SendStream, conn: Unwelcomed, code: &str, msg: &str, 
 pub async fn read_frame<R: tokio::io::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
     recv: &mut R,
 ) -> Result<T> {
+    read_frame_counted(recv, None).await
+}
+
+async fn read_frame_counted<R: tokio::io::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+    recv: &mut R,
+    metrics: Option<&TeamMetrics>,
+) -> Result<T> {
+    let bump = |r| {
+        if let Some(m) = metrics {
+            m.record_frame_rejected(r);
+        }
+    };
     let mut len_buf = [0u8; 4];
     timeout(STEP_DEADLINE, recv.read_exact(&mut len_buf))
         .await
-        .map_err(|_| anyhow!("Frame length timeout"))??;
+        .map_err(|_| {
+            bump(FrameRejectReason::Timeout);
+            anyhow!("Frame length timeout")
+        })?
+        .inspect_err(|_| bump(FrameRejectReason::Truncated))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    ensure!(
-        len > 0 && len <= TEAM_MAX_FRAME_BYTES,
-        "Team frame {len} bytes exceeds {TEAM_MAX_FRAME_BYTES}"
-    );
+    if len == 0 || len > TEAM_MAX_FRAME_BYTES {
+        bump(if len == 0 {
+            FrameRejectReason::Empty
+        } else {
+            FrameRejectReason::Oversized
+        });
+        anyhow::bail!("Team frame {len} bytes exceeds {TEAM_MAX_FRAME_BYTES}");
+    }
     let mut body = Vec::with_capacity(len.min(8 * 1024));
     timeout(STEP_DEADLINE, recv.take(len as u64).read_to_end(&mut body))
         .await
-        .map_err(|_| anyhow!("Frame body timeout"))??;
-    ensure!(
-        body.len() == len,
-        "Truncated team frame ({} of {len} bytes)",
-        body.len()
-    );
-    serde_json::from_slice(&body).context("Decoding team frame")
+        .map_err(|_| {
+            bump(FrameRejectReason::Timeout);
+            anyhow!("Frame body timeout")
+        })?
+        .inspect_err(|_| bump(FrameRejectReason::Truncated))?;
+    if body.len() != len {
+        bump(FrameRejectReason::Truncated);
+        anyhow::bail!("Truncated team frame ({} of {len} bytes)", body.len());
+    }
+    serde_json::from_slice(&body)
+        .inspect_err(|_| bump(FrameRejectReason::Decode))
+        .context("Decoding team frame")
 }
 
 /// Writes `[u32 BE len][json]`, enforcing [`TEAM_MAX_FRAME_BYTES`].
@@ -297,7 +327,7 @@ pub fn shared_lines(root: &Path) -> Arc<TeamLines> {
     LINES.lock().entry(root.to_path_buf()).or_default().clone()
 }
 
-fn sharing_enabled(c: &Core) -> bool {
+pub(crate) fn sharing_enabled(c: &Core) -> bool {
     let cfg = c.state.config.lock();
     !cfg.shared_daemon.enabled
         && !c.state.peers.is_shared()
@@ -348,6 +378,7 @@ pub struct TeamProtocol {
     core: Core,
     lines: Arc<TeamLines>,
     offers: Arc<TeamPairOffers>,
+    metrics: Arc<TeamMetrics>,
 }
 
 impl TeamProtocol {
@@ -358,19 +389,27 @@ impl TeamProtocol {
             core: c.clone(),
             lines: shared_lines(&c.state.root),
             offers: shared_offers(&c.state.root),
+            metrics: shared_metrics(&c.state.root),
         })
     }
 
     async fn serve_conn(self: Arc<Self>, conn: Unwelcomed) {
         let remote = conn.remote_id();
         if !sharing_enabled(&self.core) {
+            self.metrics
+                .record_connection_refused(ConnRefuseReason::TeamOff);
             return conn.refuse(Close::new(CloseCode::TEAM_OFF, "Team sharing is off"));
         }
         let Ok(Ok((mut send, mut recv))) = timeout(STEP_DEADLINE, conn.accept_stream()).await
         else {
+            self.metrics
+                .record_connection_refused(ConnRefuseReason::BadHello);
             return conn.refuse(Close::new(CloseCode::BAD_HELLO, "No team hello in time"));
         };
-        let Ok(first) = read_frame::<_, TeamRequest>(&mut recv).await else {
+        let Ok(first) = read_frame_counted::<_, TeamRequest>(&mut recv, Some(&self.metrics)).await
+        else {
+            self.metrics
+                .record_connection_refused(ConnRefuseReason::BadHello);
             return conn.refuse(Close::new(CloseCode::BAD_HELLO, "Invalid team frame"));
         };
         match first {
@@ -390,6 +429,8 @@ impl TeamProtocol {
                 self.on_hello(conn, &mut send, remote).await;
             }
             TeamRequest::Hello { version, .. } => {
+                self.metrics
+                    .record_connection_refused(ConnRefuseReason::UnsupportedVersion);
                 reject(
                     &mut send,
                     conn,
@@ -400,6 +441,8 @@ impl TeamProtocol {
                 .await;
             }
             _ => {
+                self.metrics
+                    .record_connection_refused(ConnRefuseReason::BadHello);
                 reject(
                     &mut send,
                     conn,
@@ -423,6 +466,23 @@ impl TeamProtocol {
         relays: Vec<String>,
         addrs: Vec<String>,
     ) {
+        // Hold an endpoint demand lease across confirmation, peer persistence, and PairOk flush,
+        // then drop the lease and recompute endpoint demand even on early exit/disconnect.
+        struct PairLeaseDrop {
+            lease: Option<super::peers_config::PairJoinGuard>,
+            core: Core,
+        }
+        impl Drop for PairLeaseDrop {
+            fn drop(&mut self) {
+                self.lease.take();
+                crate::phones::configure(&self.core);
+            }
+        }
+        let _lease = PairLeaseDrop {
+            lease: Some(self.offers.begin_join()),
+            core: self.core.clone(),
+        };
+        inc(&self.metrics.pairing_attempts);
         let now = chrono::Utc::now().timestamp_millis();
         let (aid, relays, addrs, wait, rx) = match self
             .offers
@@ -430,6 +490,7 @@ impl TeamProtocol {
         {
             Ok(p) => p,
             Err(e) => {
+                self.metrics.record_pairing_error(&e);
                 return reject(
                     send,
                     conn,
@@ -444,10 +505,26 @@ impl TeamProtocol {
         info!(peer = %remote.fmt_short(), attempt = %aid, "team pairing awaits owner confirmation");
         let dec = tokio::select! {
             r = rx => r.unwrap_or(PairDecision::Denied),
-            _ = conn.closed_by_peer() => { self.offers.abort_pending_attempt(&aid); return; }
-            () = tokio::time::sleep(wait) => { self.offers.abort_pending_attempt(&aid); PairDecision::Denied }
+            _ = conn.closed_by_peer() => {
+                inc(&self.metrics.pairing_failed_disconnected);
+                self.offers.abort_pending_attempt(&aid);
+                return;
+            }
+            () = tokio::time::sleep(wait) => {
+                inc(&self.metrics.pairing_failed_expired);
+                self.offers.abort_pending_attempt(&aid);
+                return reject(
+                    send,
+                    conn,
+                    "pair_denied",
+                    "Pairing offer expired",
+                    CloseCode::TEAM_REVOKED,
+                )
+                .await;
+            }
         };
         let PairDecision::Allowed { local_name } = dec else {
+            inc(&self.metrics.pairing_failed_denied);
             return reject(
                 send,
                 conn,
@@ -478,6 +555,7 @@ impl TeamProtocol {
         .context("joining peer save")
         .and_then(|r| r);
         if let Err(e) = saved {
+            inc(&self.metrics.pairing_failed_save);
             warn!(peer = %remote.fmt_short(), error = %format!("{e:#}"), "saving paired teammate failed");
             return reject(
                 send,
@@ -488,6 +566,7 @@ impl TeamProtocol {
             )
             .await;
         }
+        inc(&self.metrics.pairing_succeeded);
         let _ = write_frame(
             send,
             &TeamResponse::PairOk {
@@ -507,6 +586,8 @@ impl TeamProtocol {
         remote: EndpointId,
     ) {
         if !peer_ok(&self.core, &remote) {
+            self.metrics
+                .record_connection_refused(ConnRefuseReason::Revoked);
             return reject(
                 send,
                 conn,
@@ -520,6 +601,10 @@ impl TeamProtocol {
         hit_gate("before_welcome", &self.core.state.host).await;
         // Revocation re-check #1: strictly BEFORE `Unwelcomed::welcome`.
         if !peer_ok(&self.core, &remote) {
+            self.metrics
+                .record_revocation_recheck(RevokeRecheckPoint::BeforeWelcome);
+            self.metrics
+                .record_connection_refused(ConnRefuseReason::Revoked);
             return reject(
                 send,
                 conn,
@@ -560,9 +645,14 @@ impl TeamProtocol {
         hit_gate("after_insert", &self.core.state.host).await;
         // Revocation re-check #2: strictly AFTER `TeamLines::insert` (closes TOCTOU gap).
         if !peer_ok(&self.core, &remote) {
+            self.metrics
+                .record_revocation_recheck(RevokeRecheckPoint::AfterInsert);
+            self.metrics
+                .record_connection_refused(ConnRefuseReason::Revoked);
             w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
             return;
         }
+        inc(&self.metrics.connections_welcomed);
         let ver = TeamSharingDb::open_if_exists_read_only(&self.core.state.root)
             .ok()
             .flatten()
@@ -572,6 +662,9 @@ impl TeamProtocol {
             version: TEAM_WIRE_VERSION,
             host_id: self.core.state.host.clone(),
             share_set_version: ver,
+            // Reply outbox delivery (`team_reply_outbox` + `user_version = 9`) lands in PR 3b-1c;
+            // keep false here so Request-kind `warp_send` fails closed until delivery is active.
+            supports_reply_delivery: false,
         };
         if write_frame(send, &ack).await.is_err() {
             return;
@@ -600,10 +693,12 @@ impl TeamProtocol {
         mut rx: RecvStream,
     ) {
         if !peer_ok(&self.core, &remote) {
+            self.metrics
+                .record_revocation_recheck(RevokeRecheckPoint::OnRpc);
             w.close(&Close::new(CloseCode::TEAM_REVOKED, "Peer revoked"));
             return;
         }
-        let req = match read_frame::<_, TeamRequest>(&mut rx).await {
+        let req = match read_frame_counted::<_, TeamRequest>(&mut rx, Some(&self.metrics)).await {
             Ok(r) => r,
             Err(e) => {
                 debug!(peer = %remote.fmt_short(), error = %format!("{e:#}"), "bad team RPC frame");
@@ -616,9 +711,10 @@ impl TeamProtocol {
             let _ = write_frame(&mut tx, &err_resp("busy", "Server busy")).await;
             return;
         };
-        let core = self.core.clone();
+        let (core, metrics) = (self.core.clone(), self.metrics.clone());
         let resp = match tokio::task::spawn_blocking(move || {
             if !peer_ok(&core, &remote) {
+                metrics.record_revocation_recheck(RevokeRecheckPoint::OnRpc);
                 return Ok(err_resp("revoked", "Peer revoked"));
             }
             dispatch_rpc(&core, &caller, req)
@@ -736,23 +832,29 @@ fn deliver_result_idempotent(
     remote_thread_id: &str,
     payload: Value,
 ) -> Result<TeamResponse> {
+    let metrics = shared_metrics(&c.state.root);
     let (recipient, emitted) = {
         let _g = super::rpcs::lock_share_mutations();
         let now = chrono::Utc::now().timestamp_millis();
         let Some(mut db) = TeamSharingDb::open_if_exists(&c.state.root)? else {
+            inc(&metrics.deliver_result_rejected_auth);
             return Ok(deny_resp(AuthDenyReason::ShareNotFound));
         };
         let Some(mut rt) = db.get_request_route(request_id)? else {
+            inc(&metrics.deliver_result_rejected_auth);
             return Ok(deny_resp(AuthDenyReason::ShareNotFound));
         };
         if rt.peer_id != caller.peer_id || rt.share_id != share_id {
+            inc(&metrics.deliver_result_rejected_auth);
             return Ok(deny_resp(AuthDenyReason::PeerNotAdmitted));
         }
         // Check `delivered` before deadline so a retry after a lost ACK or failed wake recovers cleanly.
         if rt.state == "delivered" {
+            inc(&metrics.deliver_result_idempotent_replay);
             (rt.caller_thread_id, None)
         } else {
             if now > rt.deadline_ms {
+                inc(&metrics.deliver_result_rejected_auth);
                 return Ok(deny_resp(AuthDenyReason::PeerNotAdmitted));
             }
             let raw = serde_json::to_string(
@@ -761,6 +863,7 @@ fn deliver_result_idempotent(
             let framed =
                 frame_external_context(ExternalContextKind::Reply, &caller.peer_id, share_id, &raw);
             if framed.len() > crate::delegation::MAX_EVENT_BYTES {
+                inc(&metrics.deliver_result_rejected_size);
                 return Ok(err_resp("bad_request", "Reply exceeds 64 KiB limit"));
             }
             // Synthetic `from` prevents a remote peer from spoofing any local thread ID or
@@ -787,12 +890,14 @@ fn deliver_result_idempotent(
                 Err(error) if error.is::<crate::store::Deleted>() => {
                     rt.state = "delivered".to_owned();
                     db.upsert_request_route(&rt)?;
+                    inc(&metrics.deliver_result_delivered);
                     return Ok(TeamResponse::ResultDelivered);
                 }
                 inserted => inserted?,
             }
             rt.state = "delivered".to_owned();
             db.upsert_request_route(&rt)?;
+            inc(&metrics.deliver_result_delivered);
             (rt.caller_thread_id, Some(ev))
         }
     };

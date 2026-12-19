@@ -227,6 +227,25 @@ fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn insert_routes_conn(conn: &Connection, routes: &[RemoteRoute]) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO remote_routes(namespace,root_share_id,version,object_kind,object_id,owner_id,host_id,expires_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?;
+    for r in routes {
+        stmt.execute(params![
+            &r.namespace,
+            &r.root_share_id,
+            r.version,
+            &r.object_kind,
+            &r.object_id,
+            &r.owner_id,
+            &r.host_id,
+            r.expires_at_ms
+        ])?;
+    }
+    Ok(())
+}
+
 fn bump_version(conn: &Connection) -> Result<i64> {
     let max_existing: i64 = conn.query_row(
         "SELECT max(coalesce((SELECT max(version) FROM team_shares),0), coalesce((SELECT max(revoked_version) FROM team_share_revocations),0))",
@@ -630,12 +649,62 @@ impl TeamSharingDb {
         Ok(out)
     }
 
-    pub fn upsert_remote_route(&mut self, r: &RemoteRoute) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO remote_routes(namespace,root_share_id,version,object_kind,object_id,owner_id,host_id,expires_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![&r.namespace, &r.root_share_id, r.version, &r.object_kind, &r.object_id, &r.owner_id, &r.host_id, r.expires_at_ms],
+    pub fn replace_remote_routes_for_owner(
+        &mut self,
+        namespace: &str,
+        owner_id: &str,
+        routes: &[RemoteRoute],
+        preserve_share_ids: &[String],
+        preserve_unlisted_shares: bool,
+        now_ms: i64,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2 AND expires_at_ms <= ?3",
+            params![namespace, owner_id, now_ms],
         )?;
+        let listed: BTreeSet<&str> = routes.iter().map(|r| r.root_share_id.as_str()).collect();
+        let active: BTreeSet<&str> = listed
+            .iter()
+            .copied()
+            .chain(preserve_share_ids.iter().map(String::as_str))
+            .collect();
+        let existing: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT DISTINCT root_share_id, object_kind FROM remote_routes WHERE namespace=?1 AND owner_id=?2",
+            )?
+            .query_map(params![namespace, owner_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (sid, kind) in existing {
+            if preserve_unlisted_shares && !listed.contains(sid.as_str()) {
+                continue;
+            }
+            let drop_row = if kind == "brief" {
+                !active.contains(sid.as_str())
+            } else {
+                !preserve_share_ids.contains(&sid)
+            };
+            if drop_row {
+                tx.execute(
+                    "DELETE FROM remote_routes WHERE namespace=?1 AND owner_id=?2 AND root_share_id=?3 AND object_kind=?4",
+                    params![namespace, owner_id, sid, kind],
+                )?;
+            }
+        }
+        insert_routes_conn(&tx, routes)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn upsert_remote_routes_batch(&mut self, routes: &[RemoteRoute]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        insert_routes_conn(&tx, routes)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_remote_route(&mut self, r: &RemoteRoute) -> Result<()> {
+        insert_routes_conn(&self.conn, std::slice::from_ref(r))
     }
 
     pub fn list_remote_routes(&self, namespace: &str) -> Result<Vec<RemoteRoute>> {
