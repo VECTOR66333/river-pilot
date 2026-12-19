@@ -24,7 +24,8 @@ inbox. The Threads badge also counts waiting threads when they outnumber open
 requests. Swipe a thread toward the start, or
 long-press it, then choose Read, Unread or Stop. Stop appears on running turns.
 
-Long-press a thread to move it to Backlog or retire it. If its computer supports
+Long-press a thread for **Peek latest**, or **Rename** if its computer advertises
+`titleEdits`. You can also move it to Backlog or retire it. If its computer supports
 `placementUndo`, the move starts immediately. Tap **Undo** above the dock or
 expand the summary to undo individual moves or the entire batch. After the bar
 closes, use **Review thread moves** in the sidebar menu. Each move stays available
@@ -35,33 +36,47 @@ Open **Retired** in the sidebar menu to browse retired threads or search by titl
 Threads with only a title appear under **Earlier**. Tap **Restore** to move one
 back to Active when its computer is online and supports placement changes.
 
-Docs shows your selected computer's Plans and Briefs as a grid of page cards,
-reading each document's start as its card comes on screen, with an illustrated
-empty state once the computer has answered. On supported computers, **Build**
-asks you to confirm the plan revision and the thread that will run it.
+Docs lists Plans and Briefs across computers or just the one you select. Each
+card loads its preview when it comes on screen. **Build** requires a supported,
+idle thread with an empty queue. Confirm the plan revision and thread before starting.
+
+Filter briefs by read status or archive them from the card menu. These marks
+stay on the phone. The reader arrows follow the list you opened, even when
+reading a brief removes it from **Unread**. Tap the source thread above the
+title or answer its pending questions below the brief. **Rich** renders text,
+cards, bars and tables without scripts, navigation or network loads. Switch to
+**Markdown** when both formats are available.
 
 Pull requests groups open PRs by what happens next. Open one to review checks,
 search a failed check’s log or continue on GitHub. When the computer supports
 merging, choose a method and confirm. A queued merge or one waiting for checks
-is distinct from a completed merge. Search opens on recent
-results and matches thread titles, PRs and results as you type. Returning from
-a thread or document restores the list or search that opened it.
+is distinct from a completed merge. You can copy the PR link or a check log.
+**Needs you** offers a separate merge confirmation for a ready PR with fresh status.
+
+Search opens on recent results. It matches threads, PRs, results, plans and
+briefs, including document summaries and owning thread titles. Back returns
+to the list or search that opened a thread or document.
 
 New message sends to an existing thread or starts one on a computer that advertises
 `newThreads`. Choose the computer, warp, folder, worktree and model, or keep the
-defaults. Attach files while connected. If the computer is away, a queued start
-waits on this phone for that computer. Reopening an unchanged draft and retrying
-after a lost reply uses the original request and thread IDs. Changing the draft
-or destination starts a new request.
+defaults. You can search recent folders from thread history. While connected,
+attach files or choose **Paste image** from the attachment menu.
+If the computer is away, a queued start waits on this phone for that computer.
+Reopening an unchanged draft and retrying after a lost reply uses the original
+request and thread IDs. Changing the draft or destination starts a new request.
 
 Inside a thread, pending questions and approvals appear above the composer,
 oldest first. Use the arrows to switch requests. An expanded single question
 uses the composer for your answer. Tap its header to write a message without
-losing your answer. Approvals leave the message box available. Stop is available
+losing your answer. **Explain** asks for clarification in the thread and leaves
+the question open. **Don’t answer** dismisses it on supported computers.
+Approvals leave the message box available. Stop is available
 during a running turn on a connected computer.
 
 ## What a thread offers
 
+- **Read code.** Choose **Wrap** for long lines or **Expand** for a full-screen view.
+  Copy keeps the original line breaks.
 - **Find and revisit messages.** Choose **Find in thread** to search the loaded
   conversation. Choose **Load earlier history** in the thread menu to search
   farther back. Drag the handle at the edge to jump between your turns.
@@ -150,9 +165,15 @@ The sidebar menu also offers these actions:
 
 ## Interface sizing
 
-At 840 dp or wider, **Threads** keeps the list beside the conversation. Choosing
-another row replaces the conversation without discarding the draft. Narrower
-windows show one screen at a time.
+At 840 dp or wider, drag the divider in **Threads** to resize the list beside
+the conversation. On a separating fold, the divider follows the hinge if both
+panes fit. Narrower windows show one screen at a time. Choosing another row
+keeps the previous draft.
+
+In Settings, preview the palette and text size. Text size scales relative to
+Android’s system setting. **Pure black** affects dark mode only. Check the
+**Waiting to send** count before clearing saved conversations. Clearing the
+local cache keeps queued messages and paired computers.
 
 Use the [iOS type roles and layout metrics](../ios/RiverPilot/Views/Theme.swift) as
 the reference for new screens. The [Android theme](app/src/main/kotlin/ai/river/pilot/ui/Common.kt)
@@ -369,10 +390,13 @@ certificate are refused.
 
 - **Local notifications.** Turn on **Thread notifications** in Settings to hear
   about new requests and finished replies while the app is in the background.
-  The first check establishes a baseline without alerting you. Android decides
-  when to check directly paired computers, so alerts can arrive late or not at
-  all. Notifications show no message text. Tap one to open the thread after the
-  app verifies it with its computer. No push service is involved.
+  Choose either category independently. In a thread’s menu, **Mute** silences
+  both and **Always notify** also covers turns that end without a reply. Neither
+  overrides the main switch or Android permissions. The first check establishes
+  a baseline without alerting you. Android decides when to check directly paired
+  computers, so alerts can arrive late or not at all. Notifications show no
+  message text. Tap one to open the thread after the app verifies it with its
+  computer. No push service is involved.
 - **Hub copies.** A paired computer can show a copy of an away computer’s
   threads. The copy may be out of date. You can read it, but it cannot accept
   actions or confirm delivery.

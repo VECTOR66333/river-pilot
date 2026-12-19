@@ -4,7 +4,12 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardSearch
+import ai.river.pilot.kit.DocRef
+import ai.river.pilot.kit.DocSegment
+import ai.river.pilot.kit.HostDocsState
 import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.SearchDocument
+import ai.river.pilot.kit.searchFolder
 import ai.river.pilot.kit.HostedHistory
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PullRequestStage
@@ -44,6 +49,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -147,6 +154,27 @@ fun SearchScreen(
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
+    val hostConnections by model.store.hostConnections.collectAsStateWithLifecycle()
+    val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
+    val docs by model.docs.hosts.collectAsStateWithLifecycle()
+    val documentHosts = hosts.filter { it.snapshot?.capabilities?.documents == true }
+    val ready = documentHosts.filter {
+        it.hasCurrentSnapshot && effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) == ConnectionState.Open
+    }
+    // Search can be the first tab to ask for documents. Never fetch bodies or wait on another host.
+    for (host in ready) key(host.id) {
+        LaunchedEffect(model, host.syncGeneration) { model.docs.refresh(model.store, host.id) }
+    }
+    val documents = remember(documentHosts, ready, docs) {
+        documentHosts.associate { host ->
+            val state = docs[host.id]
+            val current = host in ready && state?.listedGeneration == host.syncGeneration
+            host.id to HostDocsState(plans = state?.plans.orEmpty(), briefs = state?.briefs.orEmpty(),
+                loaded = current && state?.error == null)
+        }
+    }
+    val failedDocuments = ready.filter { docs[it.id]?.error != null }
+    val loadingDocuments = ready.any { docs[it.id]?.loaded != true && docs[it.id]?.error == null }
     val anyDashboardLoading =
         hosts.any { host ->
             connection == ConnectionState.Open &&
@@ -163,12 +191,13 @@ fun SearchScreen(
             model.dashboard.snapshot(host, model.store)?.history.orEmpty().map { HostedHistory(host.id, it) }
         })
     }
-    val index by produceState<DashboardSearch?>(cachedIndex, threads, prs, history, locale) {
-        val built = withContext(Dispatchers.Default) { DashboardSearch(threads, prs, history, locale) }
+    val index by produceState<DashboardSearch?>(cachedIndex, threads, prs, history, locale, documents) {
+        val built = withContext(Dispatchers.Default) { DashboardSearch(threads, prs, history, locale, documents) }
         value = built
         onIndexReady(built)
     }
-    val results = remember(index, query) { index?.matches(query) }
+    // Don't show a cached document from a forgotten computer while rebuilding the index.
+    val results = remember(index, query, documents) { index?.takeIf { it.documents == documents }?.matches(query) }
     val querying = query.isNotBlank()
     val zone = ZoneId.systemDefault()
     val now by produceState(java.time.Instant.now()) {
@@ -178,7 +207,10 @@ fun SearchScreen(
     val days = remember(history, zone) { HostedHistory.byDay(history, zone) }
     val scope = rememberCoroutineScope()
     val dismissOnScroll = rememberDismissKeyboardOnScroll()
-    Refreshable(onRefresh = { scope.launch { model.dashboard.refresh(model.store) } }) {
+    Refreshable(onRefresh = {
+        scope.launch { model.dashboard.refresh(model.store) }
+        for (host in ready) scope.launch { model.docs.refresh(model.store, host.id) }
+    }) {
         LazyColumn(Modifier.fillMaxSize().nestedScroll(dismissOnScroll), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
             item {
                 Column(Modifier.padding(bottom = 22.dp)) {
@@ -186,7 +218,7 @@ fun SearchScreen(
                     val count = results?.count
                     Text(if (querying && count != null) pluralStringResource(R.plurals.search_results, count, count) else stringResource(R.string.tab_search),
                         Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineLarge)
-                    if (!querying) Text(stringResource(R.string.search_detail), Modifier.padding(top = 4.dp),
+                    if (!querying) Text(stringResource(if (documentHosts.isEmpty()) R.string.search_detail else R.string.search_scope), Modifier.padding(top = 4.dp),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -205,9 +237,17 @@ fun SearchScreen(
                 model.store.resync()
                 scope.launch { model.dashboard.refresh(model.store) }
             }
+            items(failedDocuments, key = { "document-error/${it.id}" }) { host ->
+                TextButton(
+                    onClick = { scope.launch { model.docs.refresh(model.store, host.id) } },
+                    modifier = Modifier.testTag("search-retry-docs/${host.id}"),
+                ) { Text(stringResource(R.string.search_retry_documents, host.name)) }
+            }
             if (querying) {
                 if (results != null) {
-                    if (results.count == 0 && !anyDashboardLoading) item { Unavailable(stringResource(R.string.search_no_matches)) }
+                    if (results.count == 0 && !anyDashboardLoading && failedDocuments.isEmpty()) item {
+                        Unavailable(stringResource(if (loadingDocuments) R.string.docs_loading else R.string.search_no_matches))
+                    }
                     if (results.threads.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_threads), stringResource(R.string.dashboard_count, results.threads.size)) }
                         itemsIndexed(results.threads, key = { _, row -> "thread/${row.id}" }) { i, row ->
@@ -216,6 +256,7 @@ fun SearchScreen(
                                 listOfNotNull(
                                     row.hostName.takeIf { hosts.size > 1 },
                                     row.warpName,
+                                    row.searchFolder?.takeUnless { it == row.warpName },
                                     row.activity ?: stringResource(R.string.search_backlog).takeIf { row.thread.placement == Placement.Backlog },
                                 ).joinToString(" · "),
                                 first = i == 0, mark = row.mark, unread = row.thread.unread,
@@ -223,6 +264,8 @@ fun SearchScreen(
                         }
                         item { Spacer(Modifier.height(28.dp)) }
                     }
+                    documentRows(model, results.briefs, DocSegment.Briefs, hosts)
+                    documentRows(model, results.plans, DocSegment.Plans, hosts)
                     if (results.pullRequests.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_pull_requests), stringResource(R.string.dashboard_count, results.pullRequests.size)) }
                         itemsIndexed(results.pullRequests, key = { _, row -> "pr/${row.id}" }) { i, row -> PullRequestRow(model, row, first = i == 0) }
@@ -260,6 +303,27 @@ fun SearchScreen(
     }
 }
 
+private fun LazyListScope.documentRows(model: AppModel, rows: List<SearchDocument>, segment: DocSegment, hosts: List<HostState>) {
+    if (rows.isEmpty()) return
+    val plans = segment == DocSegment.Plans
+    item {
+        DashboardSectionLabel(stringResource(if (plans) R.string.docs_plans else R.string.docs_briefs), stringResource(R.string.dashboard_count, rows.size))
+    }
+    itemsIndexed(rows, key = { _, row -> "$segment/${row.ownerId}/${row.card.id}" }) { index, row ->
+        val card = row.card
+        val source = hosts.firstOrNull { it.id == row.ownerId }?.name?.takeIf { hosts.size > 1 }
+        SearchRow(
+            card.title.ifBlank { stringResource(R.string.search_untitled) },
+            listOfNotNull(source, card.thread?.takeIf { it.isNotBlank() }).joinToString(" · "),
+            first = index == 0, stamp = messageAge(card.at, sidebar = true), snippet = row.snippet,
+        ) {
+            if (plans) model.openPlan(row.hostId, card.id, row.ownerId)
+            else model.openBrief(row.hostId, card.id, listOf(DocRef(row.hostId, card.id, row.ownerId)))
+        }
+    }
+    item { Spacer(Modifier.height(28.dp)) }
+}
+
 private fun LazyListScope.historyRows(model: AppModel, rows: List<HostedHistory>, now: Instant, locale: Locale, zone: ZoneId) {
     itemsIndexed(rows, key = { _, row -> "result/${row.id}" }) { i, row ->
         val stamp = row.instant?.let { time ->
@@ -273,12 +337,15 @@ private fun LazyListScope.historyRows(model: AppModel, rows: List<HostedHistory>
                 else -> local.format(DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "MMMd"), locale))
             }
         }
-        SearchRow(row.entry.threadTitle.ifBlank { stringResource(R.string.search_untitled) }, row.entry.text, first = i == 0, stamp = stamp) { model.open(row.key) }
+        SearchRow(row.entry.threadTitle.ifBlank { stringResource(R.string.search_untitled) }, row.entry.text, first = i == 0, stamp = stamp, history = true) { model.open(row.key) }
     }
 }
 
 @Composable
-private fun SearchRow(title: String, detail: String, first: Boolean, mark: ThreadMark? = null, unread: Boolean = false, stamp: String? = null, onClick: () -> Unit) {
+private fun SearchRow(
+    title: String, detail: String, first: Boolean, mark: ThreadMark? = null, unread: Boolean = false,
+    stamp: String? = null, snippet: String? = null, history: Boolean = false, onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val status = mark?.localizedLabel()?.let { label ->
         if (unread && mark != ThreadMark.Unread) stringResource(R.string.dashboard_also_unread, label) else label
@@ -290,8 +357,10 @@ private fun SearchRow(title: String, detail: String, first: Boolean, mark: Threa
             .padding(horizontal = 2.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             StateMark(mark ?: ThreadMark.Quiet, Modifier.padding(top = 2.dp), unread = unread)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal, maxLines = if (mark == null) 1 else 2, overflow = TextOverflow.Ellipsis)
-                if (mark == null) HistoryPreview(detail) else if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall,
+                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal, maxLines = if (history) 1 else 2, overflow = TextOverflow.Ellipsis)
+                if (history) HistoryPreview(detail) else if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (snippet != null) Text(snippet, style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             if (mark != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)

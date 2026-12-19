@@ -2003,6 +2003,7 @@ async fn execute_inner(core: &Core, caller: &str, input: Value, from_peer: bool)
             if !stop_external.is_empty() {
                 crate::team_sharing::finish_revoked_external_turns(core, &stop_external).await;
             }
+            crate::phones::configure(core);
             emit_threads(core, &threads)?;
             emit_warps(core)?;
             Ok(json!({"dissolved":warp,"threads":threads.iter().map(summary).collect::<Vec<_>>()}))

@@ -24,7 +24,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -67,13 +66,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -129,6 +128,7 @@ fun RootScreen(model: AppModel) {
 private fun PairedShell(model: AppModel) {
     var placement by rememberSaveable { mutableStateOf(Placement.Active) }
     val screens = rememberSaveableStateHolder()
+    val listWidth = rememberSaveable { mutableFloatStateOf(0f) }
     val currentRoute = model.currentRoute
 
     var composing by rememberSaveable { mutableStateOf(false) }
@@ -173,34 +173,28 @@ private fun PairedShell(model: AppModel) {
         }
         return
     }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val split = maxWidth >= 840.dp && model.selectedTab == AppTab.Threads && !questions
-        val listWidth = (maxWidth * 0.4f).coerceIn(340.dp, 420.dp)
-        Row(Modifier.fillMaxSize()) {
-            if (split || currentRoute == null) {
-                Box(if (split) Modifier.width(listWidth) else Modifier.fillMaxSize()) {
-                    RootTabsShell(
-                        model = model,
-                        placement = placement,
-                        onPlacement = { placement = it },
-                        screens = screens,
-                        composing = composing,
-                        onComposing = { composing = it },
-                        onQuestions = { model.select(model.selectedTab); questions = true },
-                        cachedSearchIndex = cachedSearchIndex,
-                        onCachedSearchIndex = { cachedSearchIndex = it },
-                    )
-                }
-            }
-            if (split) VerticalDivider(color = RiverPilotPalette.border)
-            if (currentRoute != null || split) {
-                Box(Modifier.weight(1f).fillMaxSize().testTag("detail-pane"), contentAlignment = Alignment.Center) {
-                    if (currentRoute == null) Text("Select a thread", color = RiverPilotPalette.muted)
-                    else RouteDetail(model, currentRoute, screens)
-                }
-            }
-        }
-    }
+    ThreadPanes(
+        allowSplit = model.selectedTab == AppTab.Threads && !questions,
+        detailOpen = currentRoute != null,
+        preferredWidth = listWidth,
+        list = {
+            RootTabsShell(
+                model = model,
+                placement = placement,
+                onPlacement = { placement = it },
+                screens = screens,
+                composing = composing,
+                onComposing = { composing = it },
+                onQuestions = { model.select(model.selectedTab); questions = true },
+                cachedSearchIndex = cachedSearchIndex,
+                onCachedSearchIndex = { cachedSearchIndex = it },
+            )
+        },
+        detail = {
+            if (currentRoute == null) Text(stringResource(R.string.wide_select_thread), color = RiverPilotPalette.muted)
+            else RouteDetail(model, currentRoute, screens)
+        },
+    )
 }
 
 @Composable
@@ -343,7 +337,7 @@ private fun RootTabsShell(
             if (!keyboard) Column(Modifier.align(Alignment.BottomCenter), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (showPill) RequestPill(requests, onQuestions)
                 // A host can signal waiting threads without exposing their individual requests.
-                FloatingDock(tab, maxOf(waitingCount, requests), model::select, { onComposing(true) })
+                FloatingDock(tab, maxOf(waitingCount, requests), model::select, { onComposing(true) }, unreadBriefs = unreadBriefCount(model, hosts))
             }
         }
     }

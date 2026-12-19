@@ -477,7 +477,8 @@ impl ExternalGrantsList {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ExternalContextKind {
     ReadThread,
     ReadBrief,
@@ -545,9 +546,19 @@ fn escape_context_tags(payload: &str) -> String {
     out
 }
 
+/// Neutralizes local `[label](item:...)` and `[label](thread:...)` mention
+/// links so persisted external context never expands local private threads or
+/// items, even if an older binary consumes an unconsumed inbox event after a
+/// rollback or cross-host outbox delivery.
+fn neutralize_local_mentions(text: String) -> String {
+    text.replace("](item:", "] (item:")
+        .replace("](thread:", "] (thread:")
+}
+
 /// Frames remote teammate data (`read_thread`, `read_brief`, `DeliverResult`,
 /// or share listings) as untrusted external context when entering a local
-/// reader's turn, neutralizing embedded opening/closing context tags.
+/// reader's turn, neutralizing embedded opening/closing context tags and local
+/// mention links.
 pub fn frame_external_context(
     kind: ExternalContextKind,
     peer_id: &str,
@@ -562,7 +573,7 @@ pub fn frame_external_context(
         kind.as_str(),
         sanitize_attr(peer_id),
         sanitize_attr(share_id),
-        escape_context_tags(payload),
+        neutralize_local_mentions(escape_context_tags(payload)),
     )
 }
 

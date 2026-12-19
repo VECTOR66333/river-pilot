@@ -133,7 +133,7 @@ class SendOutboxAndTranscriptReaderTest {
         assertTrue(blocker.mkdir())
 
         pending.value = emptyMap()
-        outbox.deleted(key, send, index = 0)
+        outbox.deleted(key, send, index = 0) { error("Failed deletion reported as complete") }
         runCurrent()
 
         val restored = pending.value[key]?.single()

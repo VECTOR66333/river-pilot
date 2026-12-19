@@ -3,13 +3,17 @@ package ai.river.pilot.ui
 import ai.river.pilot.AppModel
 import ai.river.pilot.Appearance
 import ai.river.pilot.BuildConfig
+import ai.river.pilot.PaletteChoice
+import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.ThreadGrouping
+import ai.river.pilot.readingPercentRange
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +27,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -40,11 +47,14 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,14 +63,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.roundToInt
 
 @Composable
 internal fun SettingsForm(
@@ -102,8 +118,36 @@ internal fun SettingsForm(
             onSelect = model::chooseOrderingHost,
             onAddComputer = onAddComputer,
         )
+        SettingsSection {
+            SettingsRow(Modifier.clickable(role = Role.Button, onClick = onAdvanced)) {
+                Text("Advanced", Modifier.weight(1f))
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         SettingsSection("Appearance") {
             AppearancePicker(model.appearance, model::chooseAppearance)
+            SettingsDivider()
+            SettingsRow(
+                Modifier.testTag("pure-black").toggleable(
+                    value = model.pureBlack,
+                    role = Role.Switch,
+                    onValueChange = model::choosePureBlack,
+                ),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.settings_pure_black))
+                    Text(
+                        stringResource(R.string.settings_pure_black_detail),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = model.pureBlack, onCheckedChange = null)
+            }
+            SettingsDivider()
+            PalettePicker(model.palette, model.pureBlack, model::choosePalette)
+            SettingsDivider()
+            ReadingSizePicker(model.readingPercent, model::chooseReadingPercent)
             SettingsDivider()
             SettingsRow(
                 Modifier.testTag("fold-idle-threads")
@@ -125,11 +169,6 @@ internal fun SettingsForm(
             }
         }
         SettingsSection {
-            SettingsRow(Modifier.clickable(role = Role.Button, onClick = onAdvanced)) {
-                Text("Advanced", Modifier.weight(1f))
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            SettingsDivider()
             SettingsValue("Version", BuildConfig.VERSION_NAME)
             SettingsDivider()
             UpdatesSettingsRows(model.updates)
@@ -284,6 +323,82 @@ private fun ComputersSection(
             },
             dismissButton = { TextButton(onClick = { forgettingId = null }) { Text("Keep") } },
         )
+    }
+}
+
+@Composable
+private fun PalettePicker(current: PaletteChoice, pureBlack: Boolean, onSelect: (PaletteChoice) -> Unit) {
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    SettingsValue(stringResource(R.string.settings_theme), stringResource(current.label))
+    LazyRow(
+        Modifier.fillMaxWidth().selectableGroup().testTag("palette-picker"),
+        state = rememberLazyListState(initialFirstVisibleItemIndex = current.ordinal),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(PaletteChoice.entries) { choice ->
+            val selected = choice == current
+            val colors = remember(choice, dark, pureBlack) { choice.colors(dark, pureBlack) }
+            val shape = RoundedCornerShape(12.dp)
+            Column(
+                Modifier.testTag("palette-${choice.name}")
+                    .selectable(selected, role = Role.RadioButton, onClick = { onSelect(choice) })
+                    .padding(4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Column(
+                    Modifier.background(colors.page, shape)
+                        .border(if (selected) 2.dp else 1.dp, if (selected) colors.accent else colors.border, shape)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(Modifier.size(76.dp, 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.size(8.dp).background(colors.unread, CircleShape))
+                        Spacer(Modifier.padding(start = 6.dp).size(36.dp, 5.dp).background(colors.muted, CircleShape))
+                        if (selected) Icon(Icons.Filled.Check, null, Modifier.padding(start = 6.dp).size(18.dp), tint = colors.accent)
+                    }
+                    Box(Modifier.size(76.dp, 24.dp).background(colors.canvas, RoundedCornerShape(6.dp)).padding(5.dp)) {
+                        Spacer(Modifier.align(Alignment.CenterEnd).size(46.dp, 14.dp).background(colors.selected, CircleShape))
+                    }
+                }
+                Text(stringResource(choice.label), style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadingSizePicker(current: Int, onSelect: (Int) -> Unit) {
+    // Keep the slider still while dragging. Only its sample scales until the gesture finishes.
+    val slider = rememberSliderState(
+        value = current.toFloat(),
+        trackRange = readingPercentRange.first.toFloat()..readingPercentRange.last.toFloat(),
+        steps = readingPercentRange.count() - 2,
+    )
+    val preview = slider.value.roundToInt()
+    val label = stringResource(R.string.settings_reading_size)
+    val percent = stringResource(R.string.settings_reading_percent, preview)
+    SettingsValue(label, percent)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
+        Slider(
+            state = slider,
+            onValueChange = { slider.value = it },
+            onValueChangeFinished = { onSelect(slider.value.roundToInt()) },
+            modifier = Modifier.testTag("reading-size").semantics {
+                contentDescription = label
+                stateDescription = percent
+            },
+        )
+        val density = LocalDensity.current
+        CompositionLocalProvider(LocalDensity provides Density(density.density, density.fontScale * preview / current)) {
+            Text(
+                stringResource(R.string.settings_reading_sample),
+                modifier = Modifier.testTag("reading-sample").fillMaxWidth()
+                    .background(ConversationColors.page, RoundedCornerShape(12.dp)).padding(12.dp),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
     }
 }
 

@@ -1712,7 +1712,7 @@ pub fn apply(core: &Core, peer: &str, event: &str, payload: &Value) -> Result<()
         }
         crate::warps::DISSOLVED_WARPS => {
             let dissolved: Vec<String> = serde_json::from_value(payload.clone())?;
-            let (unwarped, stop_external) = {
+            let (unwarped, dissolved_any, stop_external) = {
                 let mut store = core.state.store.lock();
                 let outcome = if shared {
                     store.forget_dissolved_warps_for_shared_with_ids(peer, &dissolved)?
@@ -1736,8 +1736,11 @@ pub fn apply(core: &Core, peer: &str, event: &str, payload: &Value) -> Result<()
                         }
                     }
                 }
-                (unwarped, stop_external)
+                (unwarped, !accepted.is_empty(), stop_external)
             };
+            if dissolved_any {
+                crate::phones::configure(core);
+            }
             for tid in &stop_external.affected_threads {
                 let _ = crate::queue::emit(core, tid);
             }
@@ -2319,6 +2322,7 @@ pub fn apply_snapshot_known(
             unwarped,
             queue_changed,
             open_items_changed,
+            dissolved_warps,
             ..
         },
         replicas,
@@ -2357,6 +2361,9 @@ pub fn apply_snapshot_known(
             stop_external,
         )
     };
+    if !dissolved_warps.is_empty() {
+        crate::phones::configure(core);
+    }
     for tid in &stop_external.affected_threads {
         let _ = crate::queue::emit(core, tid);
     }

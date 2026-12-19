@@ -18,6 +18,7 @@
 use std::{cell::RefCell, marker::PhantomData, panic::Location, sync::Mutex};
 
 pub mod program;
+pub mod tool_scope_sweep;
 
 #[cfg(unix)]
 mod members;

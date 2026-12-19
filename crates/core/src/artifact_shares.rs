@@ -114,6 +114,10 @@ pub(crate) fn authorize_workflow_session(
 /// Default debounce window for file live-sync updates.
 const DEFAULT_LIVE_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// Quiet window used to confirm a modified file is no longer mid-save
+/// (e.g. an in-place `O_TRUNC` + `write` editor save) before live-sync uploads it.
+const LIVE_SYNC_FILE_STABILITY_WINDOW: Duration = Duration::from_millis(100);
+
 /// Backoff schedule for background remote revocation retries.
 const REVOKE_RETRY_DELAYS: &[Duration] = &[
     Duration::from_millis(250),
@@ -790,6 +794,53 @@ impl PreflightError {
     }
 }
 
+/// Metadata fingerprint of a regular file at read time, used to detect mid-read
+/// mutation and confirm post-read stability before live-sync uploads a changed file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStabilityStamp {
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: (i64, i64),
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(not(any(unix, windows)))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileStabilityStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+        Self {
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            #[cfg(unix)]
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            last_write_time: meta.last_write_time(),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+            #[cfg(not(any(unix, windows)))]
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
 /// Verified artifact produced by [`preflight_share`] before any provider sees bytes.
 #[derive(Clone, Debug)]
 pub struct PreflightArtifact {
@@ -805,6 +856,7 @@ pub struct PreflightArtifact {
     pub bytes: Vec<u8>,
     pub sha256: String,
     pub start_watermark: PrivacyWatermark,
+    file_stamp: Option<FileStabilityStamp>,
 }
 
 struct ActiveWatcher {
@@ -935,6 +987,8 @@ pub struct Shares {
     #[cfg(test)]
     before_live_sync_preflight_hook: SharesMutex<Option<GateHook>>,
     #[cfg(test)]
+    before_live_sync_stability_recheck_hook: SharesMutex<Option<GateHook>>,
+    #[cfg(test)]
     before_list_revalidate_hook: SharesMutex<Option<GateHook>>,
 }
 
@@ -970,6 +1024,8 @@ impl Default for Shares {
             before_park_revoke_hook: SharesMutex::default(),
             #[cfg(test)]
             before_live_sync_preflight_hook: SharesMutex::default(),
+            #[cfg(test)]
+            before_live_sync_stability_recheck_hook: SharesMutex::default(),
             #[cfg(test)]
             before_list_revalidate_hook: SharesMutex::default(),
         }
@@ -1250,6 +1306,16 @@ impl Shares {
         tokio::sync::oneshot::Sender<()>,
     ) {
         Self::arm_gate_hook(&self.before_live_sync_preflight_hook)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_before_live_sync_stability_recheck_hook(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Self::arm_gate_hook(&self.before_live_sync_stability_recheck_hook)
     }
 
     /// Remaining monotonic grace duration while an earlier uncertain upload
@@ -2424,6 +2490,7 @@ struct VerifiedFile {
     filename: String,
     content_type: &'static str,
     bytes: Vec<u8>,
+    stamp: FileStabilityStamp,
 }
 
 fn read_verified_file(
@@ -2555,6 +2622,7 @@ fn read_verified_file(
                 PreflightError::SecurityOrPrivacy(err)
             }
         })?;
+    let stamp_before = FileStabilityStamp::from_metadata(&metadata);
     let confine_to_workspace = must_confine_to_workspace || target_is_relative || lexically_in_cwd;
     verify_opened_handle_confinement(
         &file,
@@ -2572,7 +2640,8 @@ fn read_verified_file(
         )));
     }
     let mut bytes = Vec::with_capacity((metadata.len() as usize).min(1024 * 1024));
-    file.take(MAX_SHARE_BYTES as u64 + 1)
+    (&file)
+        .take(MAX_SHARE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("Reading shared file {}", canonical.display()))
         .map_err(|err| {
@@ -2585,6 +2654,23 @@ fn read_verified_file(
     if bytes.len() > MAX_SHARE_BYTES {
         return Err(PreflightError::SecurityOrPrivacy(anyhow!(
             "Artifact exceeds the {MAX_SHARE_BYTES} byte sharing limit"
+        )));
+    }
+    let after = file
+        .metadata()
+        .with_context(|| format!("Inspecting shared file {} after read", canonical.display()))
+        .map_err(|err| {
+            if expected_canonical_path.is_some() || is_transient_io_error(&err) {
+                PreflightError::Transient(err)
+            } else {
+                PreflightError::SecurityOrPrivacy(err)
+            }
+        })?;
+    let stamp_after = FileStabilityStamp::from_metadata(&after);
+    if stamp_after != stamp_before || bytes.len() as u64 != after.len() {
+        return Err(PreflightError::Transient(anyhow!(
+            "Shared file {} changed while reading; retry",
+            canonical.display()
         )));
     }
 
@@ -2601,6 +2687,7 @@ fn read_verified_file(
         filename,
         content_type,
         bytes,
+        stamp: stamp_before,
     })
 }
 
@@ -2861,6 +2948,7 @@ fn preflight_share_blocking(
         bytes,
         summary,
         extra_text,
+        file_stamp,
     ) = match target_kind {
         ShareTargetKind::File => {
             let effective_cwd = cwd
@@ -2902,6 +2990,7 @@ fn preflight_share_blocking(
                 verified.bytes,
                 String::new(),
                 None,
+                Some(verified.stamp),
             )
         }
         ShareTargetKind::Brief | ShareTargetKind::Plan => {
@@ -2925,6 +3014,7 @@ fn preflight_share_blocking(
                 serialized.bytes,
                 serialized.summary,
                 serialized.extra_text,
+                None,
             )
         }
     };
@@ -3017,6 +3107,7 @@ fn preflight_share_blocking(
         bytes,
         sha256,
         start_watermark,
+        file_stamp,
     })
 }
 
@@ -4626,6 +4717,16 @@ fn arm_file_watcher_or_pause(core: &Core, share: &ShareRecord) -> bool {
     }
 }
 
+pub(crate) fn should_wake_watcher_for_event_kind(kind: EventKind) -> bool {
+    match kind {
+        EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)) => {
+            true
+        }
+        EventKind::Access(_) => false,
+        _ => true,
+    }
+}
+
 pub(crate) fn start_file_watcher(core: &Core, share: &ShareRecord) -> Result<()> {
     if share.target_kind != ShareTargetKind::File
         || !share.live_sync
@@ -4661,7 +4762,7 @@ pub(crate) fn start_file_watcher(core: &Core, share: &ShareRecord) -> Result<()>
         }
         match event {
             Ok(event) => {
-                if matches!(event.kind, EventKind::Access(_)) {
+                if !should_wake_watcher_for_event_kind(event.kind) {
                     return;
                 }
                 if !event.need_rescan()
@@ -5272,6 +5373,52 @@ pub fn notify_providers_changed(core: &Core) {
     }
 }
 
+enum FileStability {
+    Stable,
+    Changed,
+    Stopped,
+}
+
+fn file_matches_stability_stamp(canonical: &Path, expected: &FileStabilityStamp) -> bool {
+    let Ok(meta) = fs_err::symlink_metadata(canonical) else {
+        return false;
+    };
+    if is_reparse_or_symlink(&meta) || !meta.file_type().is_file() {
+        return false;
+    }
+    FileStabilityStamp::from_metadata(&meta) == *expected
+}
+
+async fn confirm_file_stable(
+    core: &Core,
+    canonical: &Path,
+    read_stamp: &FileStabilityStamp,
+    settle: Duration,
+    stop: Option<&AtomicBool>,
+) -> FileStability {
+    if core.state.agent.shutting_down() || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return FileStability::Stopped;
+    }
+    if !settle.is_zero() {
+        tokio::time::sleep(settle).await;
+    }
+    if core.state.agent.shutting_down() || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return FileStability::Stopped;
+    }
+    #[cfg(test)]
+    pass_gate_hook(&core.state.shares.before_live_sync_stability_recheck_hook).await;
+    if core.state.agent.shutting_down() || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return FileStability::Stopped;
+    }
+    let path = canonical.to_path_buf();
+    let expected = read_stamp.clone();
+    match tokio::task::spawn_blocking(move || file_matches_stability_stamp(&path, &expected)).await
+    {
+        Ok(true) => FileStability::Stable,
+        Ok(false) | Err(_) => FileStability::Changed,
+    }
+}
+
 /// Runs one per-`source_key` serialized live-sync check and update for `share_id`.
 pub(crate) async fn sync_live_share(core: &Core, share_id: &str) -> Result<bool> {
     sync_live_share_with_stop(core, share_id, None).await
@@ -5341,6 +5488,42 @@ async fn sync_live_share_attempt(
         .await
         {
             Ok(ok) => {
+                if ok.sha256 != row.sha256
+                    && row.target_kind == ShareTargetKind::File
+                    && let (Some(canonical), Some(read_stamp)) =
+                        (ok.canonical_path.as_deref(), ok.file_stamp.as_ref())
+                {
+                    let settle =
+                        core.state.shares.debounce().min(
+                            LIVE_SYNC_FILE_STABILITY_WINDOW.saturating_mul((attempt + 1) as u32),
+                        );
+                    match confirm_file_stable(core, canonical, read_stamp, settle, stop).await {
+                        FileStability::Stable => {}
+                        FileStability::Stopped => return Ok(false),
+                        FileStability::Changed => {
+                            if attempt == LIVE_SYNC_TRANSIENT_RETRIES
+                                || core.state.agent.shutting_down()
+                                || stop.is_some_and(|s| s.load(Ordering::Acquire))
+                            {
+                                debug!(
+                                    share_id = %row.id,
+                                    "live-sync file kept changing across stability retries; deferring upload"
+                                );
+                                return Ok(false);
+                            }
+                            let still_active = {
+                                let reader = core.state.reader.lock();
+                                get_share(&reader, share_id)?
+                                    .is_some_and(|r| r.state == ShareState::Active && r.live_sync)
+                            };
+                            if !still_active {
+                                core.state.shares.stop_watcher(share_id);
+                                return Ok(false);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 preflight = Some(ok);
                 break;
             }

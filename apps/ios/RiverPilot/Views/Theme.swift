@@ -1,5 +1,6 @@
 import RiverPilotKit
 import SwiftUI
+import UIKit
 
 /// The app's colours, type, radii and status marks. Views take these from
 /// here and never name a system colour or a literal radius themselves.
@@ -304,7 +305,7 @@ struct StatusMark: View {
         ZStack {
             switch mark.shape {
             case .arc:
-                WorkingArc(unit: unit, spins: spins)
+                WorkingArc(unit: unit, spins: spins, colour: mark.tone.color)
             case .diamond:
                 RoundedRectangle(cornerRadius: unit)
                     .frame(width: 7.5 * unit, height: 7.5 * unit)
@@ -333,33 +334,117 @@ struct StatusMark: View {
     }
 }
 
-/// The working mark's arc. It turns on a clock of its own, so nothing around
-/// it is drawn again; it stops off screen (the list drops the row), in the
-/// background, and with Reduce Motion.
+/// The working mark's arc. While it turns, Core Animation turns it outside the
+/// app's own process, so a list full of working threads asks nothing of
+/// SwiftUI or the main thread frame by frame, and scrolls as an idle one does.
+/// Every arc keeps one clock, so they turn together, also through a list that
+/// reuses its rows. It is still in the background and with Reduce Motion.
 private struct WorkingArc: View {
     let unit: CGFloat
     let spins: Bool
+    let colour: Color
     @Environment(\.accessibilityReduceMotion) private var still
     @Environment(\.scenePhase) private var phase
 
-    /// One turn, in seconds.
-    private static let turn = 0.95
-
     var body: some View {
         if spins && !still {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: phase != .active)) { context in
-                let turns = context.date.timeIntervalSinceReferenceDate / Self.turn
-                arc.rotationEffect(.degrees(-45 + 360 * (turns - turns.rounded(.down))))
-            }
+            SpinningArc(side: 10 * unit, lineWidth: 2 * unit, colour: colour, turning: phase == .active)
+                .frame(width: 10 * unit, height: 10 * unit)
         } else {
-            arc.rotationEffect(.degrees(-45))
+            Circle().trim(from: 0, to: 0.75)
+                .stroke(style: StrokeStyle(lineWidth: 2 * unit, lineCap: .round))
+                .frame(width: 10 * unit, height: 10 * unit)
+                .rotationEffect(.degrees(-45))
         }
     }
+}
 
-    private var arc: some View {
-        Circle().trim(from: 0, to: 0.75)
-            .stroke(style: StrokeStyle(lineWidth: 2 * unit, lineCap: .round))
-            .frame(width: 10 * unit, height: 10 * unit)
+/// The turning arc: one shape layer, drawn once, under a rotation that runs
+/// on the render server.
+private struct SpinningArc: UIViewRepresentable {
+    let side: CGFloat
+    let lineWidth: CGFloat
+    let colour: Color
+    let turning: Bool
+    @Environment(\.self) private var environment
+
+    func makeUIView(context: Context) -> SpinningArcView { SpinningArcView() }
+
+    func updateUIView(_ view: SpinningArcView, context: Context) {
+        view.update(side: side, lineWidth: lineWidth, colour: colour.resolve(in: environment).cgColor, turning: turning)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SpinningArcView, context: Context) -> CGSize {
+        CGSize(width: side, height: side)
+    }
+}
+
+final class SpinningArcView: UIView {
+    /// One turn, in seconds.
+    static let turn: CFTimeInterval = 0.95
+    /// The clock every arc turns on, so arcs made at different times, or rows
+    /// a list reuses, stay in step.
+    static let epoch = CACurrentMediaTime()
+    private static let key = "turn"
+
+    private let arc = CAShapeLayer()
+    private var turning = false
+    private var drawn: (side: CGFloat, lineWidth: CGFloat)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        arc.fillColor = nil
+        arc.lineCap = .round
+        layer.addSublayer(arc)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(side: CGFloat, lineWidth: CGFloat, colour: CGColor, turning: Bool) {
+        arc.strokeColor = colour
+        if drawn?.side != side || drawn?.lineWidth != lineWidth {
+            drawn = (side, lineWidth)
+            arc.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            arc.lineWidth = lineWidth
+            let radius = (side - lineWidth) / 2
+            // Three quarters of a ring, its gap at the top, as the still arc.
+            arc.path = UIBezierPath(
+                arcCenter: CGPoint(x: side / 2, y: side / 2), radius: radius,
+                startAngle: -.pi / 4, endAngle: -.pi / 4 + 3 * .pi / 2, clockwise: true
+            ).cgPath
+        }
+        self.turning = turning
+        turn()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        arc.position = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        turn()
+    }
+
+    /// Starts the turn where it should be, or stops it off screen and while still.
+    private func turn() {
+        let wanted = turning && window != nil
+        let running = arc.animation(forKey: Self.key) != nil
+        if wanted, !running {
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.fromValue = 0
+            spin.toValue = 2 * Double.pi
+            spin.duration = Self.turn
+            spin.repeatCount = .infinity
+            spin.timingFunction = CAMediaTimingFunction(name: .linear)
+            spin.isRemovedOnCompletion = false
+            spin.beginTime = arc.convertTime(Self.epoch, from: nil)
+            arc.add(spin, forKey: Self.key)
+        } else if !wanted, running {
+            arc.removeAnimation(forKey: Self.key)
+        }
     }
 }
 

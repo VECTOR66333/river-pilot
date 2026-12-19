@@ -4,6 +4,7 @@ import ai.river.pilot.AppModel
 import ai.river.pilot.R
 import ai.river.pilot.kit.Action
 import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.DashboardPR
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.NewThreadOptions
@@ -22,6 +23,7 @@ import ai.river.pilot.kit.WarpSection
 import ai.river.pilot.kit.mark
 import ai.river.pilot.kit.placementActions
 import ai.river.pilot.kit.placementConfirmation
+import ai.river.pilot.kit.stage
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -316,10 +318,20 @@ fun ThreadListScreen(
     val knownHosts = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
     val host = if (unified) null else knownHosts.firstOrNull { it.id == selected }
     val shownHosts = if (unified) knownHosts else listOfNotNull(host)
+    var peek by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
+    var renaming by remember(selected, placement) { mutableStateOf<ThreadKey?>(null) }
+    peek?.let { key ->
+        // A split detail already retains its transcript. Dismissing Peek must not release it.
+        if (model.route != key) RetainInboxTranscript(model.store, key)
+        InboxPeek(model, key, onClose = { peek = null })
+    }
+    renaming?.let { key -> RenameThreadDialog(model.store, key) { renaming = null } }
     if (placement == Placement.Retired) {
-        RetiredThreads(model, shownHosts, bottomClearance, onShowActive)
+        RetiredThreads(model, shownHosts, bottomClearance, onShowActive, onPeek = { peek = it }, onRename = { renaming = it })
         return
     }
+    val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
+    val pullRequests = remember(hosts, boards) { latestThreadPRs(model.dashboard.pullRequests(model.store)) }
     val preferredHostId = remember(hosts, model.pairings) { model.unifiedOrderingHost(hosts) }
     val fallbackHostId =
         selected.takeIf { !unified && model.pairingFor(it) != null }
@@ -429,6 +441,10 @@ fun ThreadListScreen(
                                 row = row,
                                 isSelected = model.route == row.key,
                                 hubCopy = owner?.hubCopy == true,
+                                pullRequest = pullRequests[row.key],
+                                waiting = owner?.snapshot?.waitingByThread?.get(row.thread.id) ?: 0,
+                                onPeek = { peek = row.key },
+                                onRename = if (online && owner?.canRenameThread(row.thread.id) == true) ({ renaming = row.key }) else null,
                                 depth = member.depth,
                                 showHost = showHost,
                                 online = online,
@@ -763,6 +779,10 @@ internal fun ThreadRowView(
     onSetPlacement: ((Placement) -> Unit)? = null,
     isSelected: Boolean = false,
     hubCopy: Boolean = false,
+    pullRequest: DashboardPR? = null,
+    waiting: Int = 0,
+    onPeek: (() -> Unit)? = null,
+    onRename: (() -> Unit)? = null,
 ) {
     val thread = row.thread
     var menu by remember(row.key, online) { mutableStateOf(false) }
@@ -772,24 +792,32 @@ internal fun ThreadRowView(
     SideEffect { swipe.updateAnchors(anchors) }
     val scope = rememberCoroutineScope()
     fun closeActions() { scope.launch { swipe.animateTo(false) } }
-    fun perform(action: Action) {
+    fun choose(action: () -> Unit) {
         menu = false
         closeActions()
-        onAction(action)
+        action()
     }
-    fun choosePlacement(target: Placement) {
-        menu = false
-        closeActions()
-        onSetPlacement?.invoke(target)
-    }
+    val peekLabel = stringResource(R.string.thread_peek_latest)
+    val renameLabel = stringResource(R.string.thread_rename)
     val readLabel = if (thread.unread) "Mark as read" else "Mark as unread"
-    val changeRead = { perform(Action.SetUnread(thread.id, !thread.unread)) }
-    val stop = { perform(Action.Stop(thread.id)) }
+    val changeRead = { choose { onAction(Action.SetUnread(thread.id, !thread.unread)) } }
+    val stop = { choose { onAction(Action.Stop(thread.id)) } }
+    fun choosePlacement(target: Placement) = choose { onSetPlacement?.invoke(target) }
     val moves = remember(thread, canEditPlacement, pendingApproval, onSetPlacement != null) {
         if (onSetPlacement == null) emptyList() else placementActions(thread, canEditPlacement, pendingApproval)
     }
     val indent = threadIndent(depth)
     val windowWidth = LocalWindowInfo.current.containerSize.width
+    val prDescription = pullRequest?.let { pr ->
+        val stage = pr.stage.localizedTitle()
+        pr.number?.let { stringResource(R.string.thread_row_pr, it, stage) } ?: stringResource(R.string.thread_row_pr_status, stage)
+    }
+    val state = listOfNotNull(
+        row.mark.label,
+        if (thread.unread && row.mark != ThreadMark.Unread) stringResource(R.string.sidebar_unread) else null,
+        prDescription,
+        if (waiting > 0) pluralStringResource(R.plurals.threads_waiting, waiting, waiting) else null,
+    ).joinToString(", ")
     val inlineTime = with(LocalDensity.current) { windowWidth.toDp() - indent >= 300.dp && fontScale <= 1.3f }
     val time = messageAge(thread.lastUsedAt, sidebar = true)
     val detail = listOfNotNull(
@@ -817,10 +845,13 @@ internal fun ThreadRowView(
             Modifier.fillMaxWidth().offset { IntOffset(swipe.requireOffset().roundToInt(), 0) }
                 .then(if (isSelected) Modifier.background(RiverPilotPalette.ink.copy(alpha = 0.08f)).semantics { selected = true } else Modifier)
                 .combinedClickable(role = Role.Button, onClick = { if (swipe.settledValue) closeActions() else onOpen() },
-                    onLongClickLabel = "Thread actions", onLongClick = if (online) ({ menu = true }) else null)
+                    onLongClickLabel = "Thread actions", onLongClick = if (online || onPeek != null) ({ menu = true }) else null)
                 .testTag("thread-${thread.id}").semantics {
-                    stateDescription = if (thread.unread && row.mark != ThreadMark.Unread) "${row.mark.label}, unread" else row.mark.label
-                    if (online) customActions = buildList {
+                    stateDescription = state
+                    customActions = buildList {
+                        if (onPeek != null) add(CustomAccessibilityAction(peekLabel) { choose(onPeek); true })
+                        if (!online) return@buildList
+                        if (onRename != null) add(CustomAccessibilityAction(renameLabel) { choose(onRename); true })
                         add(CustomAccessibilityAction(readLabel) { changeRead(); true })
                         if (thread.isRunning) add(CustomAccessibilityAction("Stop") { stop(); true })
                         for (move in moves) {
@@ -840,11 +871,13 @@ internal fun ThreadRowView(
                     if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = RiverPilotPalette.muted,
                         maxLines = if (inlineTime) 1 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
                 }
-                if (inlineTime && time != null) Text(time, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    color = RiverPilotPalette.subtle, maxLines = 1)
+                ThreadBadges(pullRequest, waiting, time.takeIf { inlineTime })
             }
         }
-        DropdownMenu(expanded = menu && online, onDismissRequest = { menu = false }) {
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (onPeek != null) DropdownMenuItem(text = { Text(peekLabel) }, onClick = { choose(onPeek) })
+            if (!online) return@DropdownMenu
+            if (onRename != null) RenameThreadMenuItem { choose(onRename) }
             DropdownMenuItem(text = { Text(readLabel) }, onClick = changeRead)
             if (thread.isRunning) DropdownMenuItem(text = { Text("Stop") }, onClick = stop)
             for (move in moves) {

@@ -1,5 +1,6 @@
 package ai.river.pilot.kit
 
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,6 +12,7 @@ data class QuestionDraft(
     val answers: Map<String, Answer> = emptyMap(),
     val sending: Boolean = false,
     val error: String? = null,
+    val explanations: Map<String, String> = emptyMap(),
 )
 
 data class DraftKey(
@@ -37,6 +39,24 @@ class QuestionDrafts(
 
     init {
         scope.launch { store.hosts.collect(::prune) }
+        scope.launch {
+            store.discardedSends.collect { (thread, id) ->
+                for ((key, draft) in flow.value) {
+                    if (key.host == thread.host && key.thread == thread.thread && id in draft.explanations.values) {
+                        update(key) { it.copy(explanations = it.explanations.filterValues { request -> request != id }) }
+                    }
+                }
+            }
+        }
+    }
+
+    /** A command ACK may precede its chat echo. Only a discard permits another request. */
+    fun explain(host: String, item: Item, question: String, prompt: String) {
+        val key = key(host, item)
+        if (flow.value[key]?.explanations?.containsKey(question) == true) return
+        val request = UUID.randomUUID().toString()
+        update(key) { it.copy(explanations = it.explanations + (question to request)) }
+        store.send(host, item.threadId, prompt, request)
     }
 
     fun key(

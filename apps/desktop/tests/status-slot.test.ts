@@ -62,6 +62,28 @@ describe('status slot', () => {
     },
   );
 
+  it('shows work that resumed after the last visible message until fresh activity arrives', () => {
+    const message = { ...item('assistant'), doneAt: '2026-10-01T12:00:01.000Z' };
+    const approval = { ...item('approval', 'resolved'), doneAt: '2026-10-01T12:00:02.000Z' };
+    const running = [item('tool', 'running'), approval, message];
+    const finished = [item('tool'), approval, message];
+    expect(slot('running', running)).toBe('working');
+    expect(slot('running', finished)).toBe('working');
+    expect(slot('idle', finished)).toBe('none');
+    const after = '2026-10-01T12:00:03.000Z';
+    const fresh = { ...message, id: 'next', at: after, doneAt: after };
+    expect(slot('running', [...finished, fresh])).toBe('none');
+    expect(slot('running', [item('tool', 'running'), approval, fresh])).toBe('none');
+    const overlapping = { ...message, at: message.doneAt, doneAt: after };
+    expect(slot('running', [item('tool', 'running'), approval, overlapping])).toBe('working');
+    for (const kind of ['assistant', 'tool'] as const) {
+      const next = { ...item(kind, 'running'), id: 'next' };
+      expect(slot('running', [...finished, next])).toBe('none');
+    }
+    expect(slot('running', [approval, { ...message, display: 'background' }])).toBe('none');
+    expect(slot('running', [item('question', 'pending'), approval, message])).toBe('none');
+  });
+
   it('shows waiting states even after a reply', () => {
     expect(slot('waiting', [item('assistant')])).toBe('answer');
     expect(slot('delegating', [item('assistant')])).toBe('delegating');

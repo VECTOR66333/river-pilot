@@ -114,7 +114,12 @@ data class MergeAttempt(
     val ownerObservation: Instant? = null,
 )
 
-data class CheckLog(val lines: List<String>, val truncated: Boolean) {
+data class CheckLog(
+    val lines: List<String>,
+    val truncated: Boolean,
+    /** The complete host reply, without terminal styling or the viewer's line limits. */
+    val copyText: String?,
+) {
     companion object {
         private const val MAX_CHARS = 128 * 1024
         private const val MAX_LINES = 2000
@@ -128,10 +133,12 @@ data class CheckLog(val lines: List<String>, val truncated: Boolean) {
                 (obj?.get("log") ?: obj?.get("text") ?: reply) as? JsonPrimitive ?: return null
             if (!text.isString) return null
             val raw = text.content
-            var truncated = raw.length > MAX_CHARS
+            val oversized = raw.length > MAX_CHARS
+            var truncated = oversized
             val tail = ansi.replace(raw.takeLast(MAX_CHARS), "").trimEnd('\r', '\n')
-            if (tail.isEmpty()) return CheckLog(emptyList(), truncated)
+            if (tail.isEmpty()) return CheckLog(emptyList(), truncated, null)
             val lines = tail.lines()
+            val copyText = if (oversized) null else lines.joinToString("\n")
             if (lines.size > MAX_LINES) truncated = true
             val bounded =
                 lines.takeLast(MAX_LINES).map {
@@ -141,7 +148,7 @@ data class CheckLog(val lines: List<String>, val truncated: Boolean) {
                         it.take(MAX_LINE) + "…"
                     }
                 }
-            return CheckLog(bounded, truncated)
+            return CheckLog(bounded, truncated, copyText)
         }
     }
 }

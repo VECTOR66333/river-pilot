@@ -144,15 +144,7 @@ adj=$((adj + 100))
 { echo "$adj" > /proc/self/oom_score_adj; } 2>/dev/null
 exec "$@""#;
 
-/// The drop-in, in the user manager's runtime directory, that makes each
-/// start of a unit first stop the tool scopes bound to it, and fails the
-/// start when it cannot list them or one still holds a cgroup after the
-/// stop. Neither the stop's status nor a scope's state is the verdict: the
-/// stop fails on a scope that unloaded after the listing, and a scope that
-/// outlives its stop timeout ends `failed` with processes left.
-const SWEEP: &str = r#"[Service]
-ExecStartPre=/bin/sh -c 'bound=$$(systemctl --user show -p BoundBy --value %n) || exit 1; set --; for unit in $$bound; do case $$unit in river-pilot-tool-*) set -- "$$@" "$$unit";; esac; done; [ $$# -eq 0 ] && exit 0; systemctl --user stop "$$@"; cgroups=$$(systemctl --user show -p ControlGroup --value "$$@") || exit 1; for cgroup in $$cgroups; do echo "river-pilot-tool scopes still hold $$cgroups after stopping $$*" >&2; exit 1; done; systemctl --user reset-failed "$$@" 2>/dev/null; true'
-"#;
+use river_pilot_process::tool_scope_sweep::SWEEP;
 
 static SHARED: OnceLock<Option<Arc<Isolation>>> = OnceLock::new();
 
@@ -786,19 +778,12 @@ fn start(key: Option<&str>, manager: Manager) -> Result<Option<Arc<Isolation>>> 
 /// test beside a real daemon names its own (`RIVER_PILOT_TEST_USER_RUNTIME_DIR`),
 /// so nothing it starts reaches this machine's user manager or daemon.
 pub fn user_runtime_dir() -> PathBuf {
-    std::env::var_os("RIVER_PILOT_TEST_USER_RUNTIME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(
-            || PathBuf::from(format!("/run/user/{}", nix::unistd::getuid())),
-            PathBuf::from,
-        )
+    river_pilot_process::tool_scope_sweep::user_runtime_dir()
 }
 
 /// Where `sweep_on_start` puts its drop-in for `unit`.
 pub fn sweep_dropin(unit: &str) -> Result<PathBuf> {
-    Ok(user_runtime_dir().join(format!(
-        "systemd/user/{unit}.d/50-river-pilot-tool-scopes.conf"
-    )))
+    Ok(river_pilot_process::tool_scope_sweep::sweep_dropin(unit))
 }
 
 impl Isolation {
@@ -1632,15 +1617,46 @@ mod tests {
     /// Returns whether the start may go ahead and every `systemctl` call it
     /// made.
     fn sweep(bound: &str, gone: &str, alive: &str) -> (bool, String) {
+        let alive_paths: Vec<(String, String)> = alive
+            .split_whitespace()
+            .map(|unit| (unit.to_owned(), format!("/river-pilot-tools.slice/{unit}")))
+            .collect();
+        let alive_refs: Vec<(&str, &str)> = alive_paths
+            .iter()
+            .map(|(unit, path)| (unit.as_str(), path.as_str()))
+            .collect();
+        let empty_cgroup_root = tempfile::tempdir().unwrap();
+        let (started, calls, _) =
+            sweep_with(bound, gone, &alive_refs, Some(empty_cgroup_root.path()));
+        (started, calls)
+    }
+
+    /// Runs the drop-in's `ExecStartPre` with explicit `(unit, cgroup_path)`
+    /// mappings for scopes still reporting a `ControlGroup` after `stop`, and
+    /// an optional substitute directory for `/sys/fs/cgroup`. Returns
+    /// `(started, systemctl_calls, stderr)`.
+    fn sweep_with(
+        bound: &str,
+        gone: &str,
+        alive: &[(&str, &str)],
+        cgroup_root: Option<&Path>,
+    ) -> (bool, String, String) {
         let unit = "river-pilot-daemon.service";
         let line = SWEEP
             .lines()
             .find_map(|line| line.strip_prefix("ExecStartPre=/bin/sh -c '"))
             .and_then(|line| line.strip_suffix('\''))
             .expect("the drop-in runs one /bin/sh -c ExecStartPre");
-        let script = line.replace("$$", "$").replace("%n", unit);
+        let mut script = line.replace("$$", "$").replace("%n", unit);
+        if let Some(root) = cgroup_root {
+            script = script.replace("/sys/fs/cgroup", &root.display().to_string());
+        }
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls");
+        let mut cg_cases = String::new();
+        for (scope, cgroup) in alive {
+            cg_cases.push_str(&format!("'{scope}') echo '{cgroup}';;\n"));
+        }
         crate::fixture::executable(
             &dir.path().join("systemctl"),
             format!(
@@ -1648,7 +1664,9 @@ mod tests {
 echo "$*" >> '{log}'
 case "$*" in
 *"-p BoundBy"*) echo '{bound}';;
-*"-p ControlGroup"*) shift 5; for unit; do case " {alive} " in *" $unit "*) echo "/river-pilot-tools.slice/$unit";; *) echo;; esac; echo; done;;
+*"-p ControlGroup"*) shift 5; for unit; do case "$unit" in
+{cg_cases}*) echo;;
+esac; echo; done;;
 *" stop "*) shift 2; status=0; for unit; do case " {gone} " in *" $unit "*) echo "Failed to stop $unit: Unit $unit not loaded." >&2; status=5;; esac; done; exit $status;;
 esac
 "#,
@@ -1661,13 +1679,52 @@ esac
             dir.path().display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let status = StdCommand::new("/bin/sh")
+        let output = StdCommand::new("/bin/sh")
             .args(["-c", &script])
             .env("PATH", path)
-            .status()
+            .output()
             .unwrap();
         let calls = fs_err::read_to_string(&log).unwrap_or_default();
-        (status.success(), calls)
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), calls, stderr)
+    }
+
+    /// Returns a PID that this process cannot signal (`kill -0` fails): prefers
+    /// a live foreign-UID process returning `EPERM` (such as PID 1 on standard
+    /// non-root hosts, or another `/proc` entry in containers), and falls back
+    /// to a reaped child PID (`ESRCH`) in root or single-UID containers where
+    /// no `EPERM` target exists.
+    fn unkillable_pid() -> u32 {
+        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(1), None)
+            == Err(nix::errno::Errno::EPERM)
+        {
+            return 1;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = fs_err::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<i32>().ok())
+                    .filter(|&pid| pid > 0)
+                else {
+                    continue;
+                };
+                if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                    == Err(nix::errno::Errno::EPERM)
+                {
+                    return pid as u32;
+                }
+            }
+        }
+        let mut child = StdCommand::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let exited = child.id();
+        child.wait().unwrap();
+        exited
     }
 
     #[test]
@@ -1690,6 +1747,389 @@ esac
         let (started, calls) = sweep("other.service", "", "");
         assert!(started, "{calls}");
         assert!(!calls.contains("stop"), "{calls}");
+    }
+
+    #[test]
+    fn a_start_continues_when_surviving_scope_holds_only_unkillable_pids() {
+        let bound = "river-pilot-tool-a.scope river-pilot-tool-b.scope";
+        let unkillable = unkillable_pid();
+
+        // Direct unkillable (e.g. sudo/root) PID inside the surviving scope.
+        let root = tempfile::tempdir().unwrap();
+        let cg_a = root
+            .path()
+            .join("river-pilot-tools.slice/river-pilot-tool-a.scope");
+        fs_err::create_dir_all(&cg_a).unwrap();
+        fs_err::write(cg_a.join("cgroup.procs"), format!("{unkillable}\n")).unwrap();
+        fs_err::write(cg_a.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+
+        let (started, calls, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            started,
+            "a scope holding only unkillable PIDs must not wedge daemon startup: calls={calls} stderr={stderr}"
+        );
+        assert!(
+            calls.contains("stop river-pilot-tool-a.scope river-pilot-tool-b.scope\n"),
+            "{calls}"
+        );
+        assert!(
+            calls.contains("reset-failed river-pilot-tool-a.scope river-pilot-tool-b.scope\n"),
+            "{calls}"
+        );
+        assert!(
+            stderr.contains(&unkillable.to_string()) && stderr.contains("continuing start"),
+            "expected warning naming unkillable PID and continuing start, got: {stderr:?}"
+        );
+
+        // Unkillable PID inside a nested child cgroup of the scope.
+        let nested = cg_a.join("child");
+        fs_err::create_dir_all(&nested).unwrap();
+        fs_err::write(cg_a.join("cgroup.procs"), "").unwrap();
+        fs_err::write(nested.join("cgroup.procs"), format!("{unkillable}\n")).unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            started,
+            "nested unkillable PIDs must allow daemon startup: {stderr}"
+        );
+        assert!(stderr.contains("continuing start"), "{stderr:?}");
+
+        // Scope that finished emptying between `systemctl show` and inspection.
+        let emptied = tempfile::tempdir().unwrap();
+        let cg_empty = emptied
+            .path()
+            .join("river-pilot-tools.slice/river-pilot-tool-a.scope");
+        fs_err::create_dir_all(&cg_empty).unwrap();
+        fs_err::write(cg_empty.join("cgroup.procs"), "").unwrap();
+        fs_err::write(cg_empty.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(emptied.path()),
+        );
+        assert!(
+            started,
+            "a cgroup whose cgroup.events reports populated 0 must allow start: {stderr}"
+        );
+        assert!(
+            !stderr.contains("unkillable"),
+            "an empty cgroup should not warn about unkillable PIDs: {stderr:?}"
+        );
+
+        // On Linux without RIVER_PILOT_TEST_CGROUP_ROOT, verify the default
+        // `/sys/fs/cgroup` path against a real root-owned cgroup (PID 1).
+        #[cfg(target_os = "linux")]
+        if !nix::unistd::getuid().is_root()
+            && let Ok(proc1_cg) = fs_err::read_to_string("/proc/1/cgroup")
+            && let Some(real_cg) = proc1_cg
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .filter(|path| path.starts_with('/') && *path != "/")
+        {
+            let real_procs = Path::new("/sys/fs/cgroup")
+                .join(real_cg.trim_start_matches('/'))
+                .join("cgroup.procs");
+            if let Ok(text) = fs_err::read_to_string(&real_procs) {
+                let pids: Vec<i32> = text
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<i32>().ok())
+                    .collect();
+                if !pids.is_empty()
+                    && pids.iter().all(|&pid| {
+                        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                            == Err(nix::errno::Errno::EPERM)
+                    })
+                {
+                    let (started, _, stderr) = sweep_with(
+                        "river-pilot-tool-a.scope",
+                        "",
+                        &[("river-pilot-tool-a.scope", real_cg)],
+                        None,
+                    );
+                    assert!(
+                        started,
+                        "default /sys/fs/cgroup path should allow start for real root cgroup {real_cg}: {stderr}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_still_fails_when_surviving_scope_holds_killable_or_unknown_pids() {
+        let bound = "river-pilot-tool-a.scope river-pilot-tool-b.scope";
+        let unkillable = unkillable_pid();
+        let self_pid = std::process::id();
+
+        // Killable same-UID PID directly in cgroup.procs.
+        let root = tempfile::tempdir().unwrap();
+        let cg_a = root
+            .path()
+            .join("river-pilot-tools.slice/river-pilot-tool-a.scope");
+        let cg_b = root
+            .path()
+            .join("river-pilot-tools.slice/river-pilot-tool-b.scope");
+        fs_err::create_dir_all(&cg_a).unwrap();
+        fs_err::create_dir_all(&cg_b).unwrap();
+        fs_err::write(cg_a.join("cgroup.procs"), format!("{self_pid}\n")).unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "a live same-UID PID in a surviving scope must fail start: {stderr}"
+        );
+
+        // Mixed scope: unkillable PID plus live same-UID PID (no trailing newline).
+        fs_err::write(
+            cg_a.join("cgroup.procs"),
+            format!("{unkillable}\n{self_pid}"),
+        )
+        .unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "an unkillable PID must never mask a live same-UID PID in the same scope: {stderr}"
+        );
+
+        // Two scopes: first holds only unkillable PID, second holds killable PID.
+        fs_err::write(cg_a.join("cgroup.procs"), format!("{unkillable}\n")).unwrap();
+        fs_err::write(cg_b.join("cgroup.procs"), format!("{self_pid}\n")).unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[
+                (
+                    "river-pilot-tool-a.scope",
+                    "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+                ),
+                (
+                    "river-pilot-tool-b.scope",
+                    "/river-pilot-tools.slice/river-pilot-tool-b.scope",
+                ),
+            ],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "a second scope with a live same-UID PID must still fail start: {stderr}"
+        );
+        assert!(
+            !stderr.contains("continuing start"),
+            "a failed start must not print a continuing-start warning: {stderr:?}"
+        );
+
+        // Nested child cgroup holding a killable PID under a parent with only unkillable PID.
+        let nested = cg_a.join("child");
+        fs_err::create_dir_all(&nested).unwrap();
+        fs_err::write(nested.join("cgroup.procs"), format!("{self_pid}\n")).unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "a killable PID in a nested sub-cgroup must fail start: {stderr}"
+        );
+        fs_err::remove_dir_all(&nested).unwrap();
+
+        // Hidden dot-named child cgroup holding a killable PID.
+        let hidden = cg_a.join(".hidden");
+        fs_err::create_dir_all(&hidden).unwrap();
+        fs_err::write(hidden.join("cgroup.procs"), format!("{self_pid}\n")).unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "a killable PID in a dot-named sub-cgroup must fail start: {stderr}"
+        );
+        fs_err::remove_dir_all(&hidden).unwrap();
+
+        // Empty cgroup.procs while cgroup.events still says populated 1 (or is missing).
+        fs_err::write(cg_a.join("cgroup.procs"), "").unwrap();
+        fs_err::write(cg_a.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "populated 1 with no observed PIDs must fail closed: {stderr}"
+        );
+        fs_err::remove_file(cg_a.join("cgroup.events")).unwrap();
+        let (started, _, stderr) = sweep_with(
+            bound,
+            "",
+            &[(
+                "river-pilot-tool-a.scope",
+                "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+            )],
+            Some(root.path()),
+        );
+        assert!(
+            !started,
+            "empty cgroup.procs without readable cgroup.events must fail closed: {stderr}"
+        );
+
+        // Malformed cgroup.procs values (0, non-numeric, or out-of-range) must fail closed.
+        for bad in ["0\n", "not-a-pid\n", "-1\n", "99999999999\n"] {
+            fs_err::write(cg_a.join("cgroup.procs"), bad).unwrap();
+            let (started, _, stderr) = sweep_with(
+                bound,
+                "",
+                &[(
+                    "river-pilot-tool-a.scope",
+                    "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+                )],
+                Some(root.path()),
+            );
+            assert!(
+                !started,
+                "malformed cgroup.procs {bad:?} must fail closed: {stderr}"
+            );
+        }
+
+        // Non-absolute or parent-traversal cgroup path must fail closed.
+        for bad_cg in [
+            "river-pilot-tools.slice/river-pilot-tool-a.scope",
+            "/river-pilot-tools.slice/../river-pilot-tools.slice/river-pilot-tool-a.scope",
+        ] {
+            fs_err::write(cg_a.join("cgroup.procs"), format!("{unkillable}\n")).unwrap();
+            let (started, _, stderr) = sweep_with(
+                bound,
+                "",
+                &[("river-pilot-tool-a.scope", bad_cg)],
+                Some(root.path()),
+            );
+            assert!(
+                !started,
+                "unexpected cgroup path {bad_cg:?} must fail closed: {stderr}"
+            );
+        }
+
+        // Unreadable cgroup.procs must fail closed (for non-root users).
+        if !nix::unistd::getuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let procs = cg_a.join("cgroup.procs");
+            fs_err::write(&procs, format!("{unkillable}\n")).unwrap();
+            fs_err::set_permissions(&procs, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let (started, _, stderr) = sweep_with(
+                bound,
+                "",
+                &[(
+                    "river-pilot-tool-a.scope",
+                    "/river-pilot-tools.slice/river-pilot-tool-a.scope",
+                )],
+                Some(root.path()),
+            );
+            fs_err::set_permissions(&procs, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                !started,
+                "unreadable cgroup.procs must fail closed: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sweep_dropin_escapes_every_dollar_and_only_uses_percent_n() {
+        assert!(SWEEP.ends_with('\n'), "SWEEP must end with a newline");
+        assert!(
+            !SWEEP.contains("RIVER_PILOT_SWEEP_EOF"),
+            "SWEEP must not contain the SSH heredoc terminator"
+        );
+        for prev in river_pilot_process::tool_scope_sweep::PREVIOUS_SWEEPS {
+            assert!(
+                prev.ends_with('\n'),
+                "every PREVIOUS_SWEEPS entry must end with a newline"
+            );
+            assert!(
+                !prev.contains("RIVER_PILOT_PREV_SWEEP_"),
+                "PREVIOUS_SWEEPS entries must not contain the SSH heredoc terminator"
+            );
+        }
+        let line = SWEEP
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStartPre=/bin/sh -c '"))
+            .and_then(|line| line.strip_suffix('\''))
+            .expect("the drop-in runs one /bin/sh -c ExecStartPre");
+        assert!(
+            !line.contains('\''),
+            "ExecStartPre single-quoted body must not contain interior single quotes: {line}"
+        );
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'$' => {
+                    assert_eq!(
+                        bytes.get(i + 1),
+                        Some(&b'$'),
+                        "unescaped `$` at offset {i} in SWEEP: {line}"
+                    );
+                    i += 2;
+                }
+                b'%' => {
+                    assert_eq!(
+                        bytes.get(i + 1),
+                        Some(&b'n'),
+                        "unexpected systemd specifier `%{}` at offset {i} in SWEEP: {line}",
+                        bytes.get(i + 1).copied().map(char::from).unwrap_or('?')
+                    );
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
     }
 
     /// The tests that run tool scopes in a real user manager run only where

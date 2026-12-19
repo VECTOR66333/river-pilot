@@ -56,6 +56,17 @@ fn daemon_control() -> String {
     let unit = river_pilot_core::flavor::current()
         .installer
         .systemd_daemon_unit;
+    let dropin_name = river_pilot_installer::TOOL_SCOPE_SWEEP_DROPIN;
+    let sweep = river_pilot_installer::TOOL_SCOPE_SWEEP;
+    let mut prev_checks = String::new();
+    for (idx, prev) in river_pilot_installer::TOOL_SCOPE_PREVIOUS_SWEEPS
+        .iter()
+        .enumerate()
+    {
+        prev_checks.push_str(&format!(
+            "    if [ -z \"$stale\" ] && [ \"$(cat \"$dropin\" 2>/dev/null; printf x)\" = \"$(cat <<'RIVER_PILOT_PREV_SWEEP_{idx}_EOF'\n{prev}RIVER_PILOT_PREV_SWEEP_{idx}_EOF\nprintf x)\" ]; then\n      stale=1\n    fi\n"
+        ));
+    }
     format!(
         r#"unit=""
 user_runtime="${{RIVER_PILOT_TEST_USER_RUNTIME_DIR:-/run/user/$(id -u)}}"
@@ -64,6 +75,24 @@ if command -v systemctl >/dev/null 2>&1 && units show -p ExecStart --value {unit
   unit=1
   export XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-$user_runtime}}"
 fi
+refresh_sweep() (
+  dropin="$user_runtime/systemd/user/{unit}.d/{dropin_name}"
+  [ -e "$dropin" ] || [ -L "$dropin" ] || exit 0
+  stale=""
+  if [ -L "$dropin" ]; then
+    stale=1
+  else
+{prev_checks}  fi
+  if [ -n "$stale" ]; then
+    tmp="$dropin.tmp.$$"
+    cat > "$tmp" <<'RIVER_PILOT_SWEEP_EOF' || {{ rm -f "$tmp"; exit 1; }}
+{sweep}RIVER_PILOT_SWEEP_EOF
+    mv -f "$tmp" "$dropin" || {{ rm -f "$tmp"; exit 1; }}
+    units daemon-reload || exit 1
+  elif [ "$(units show -p NeedDaemonReload --value {unit} 2>/dev/null)" != "no" ]; then
+    units daemon-reload || exit 1
+  fi
+)
 stop() {{
   if [ -n "$unit" ]; then units stop {unit} || return 1; fi
   if [ -x "$b" ]; then "$b" stop >/dev/null || return 1; fi
@@ -74,8 +103,8 @@ start() {{
     printf '{{"running":false,"movedTo":%s}}\n' "$(tr -d '\n' < "$d/moved-to")"
     return 0
   fi
-  if [ "${{1:-}}" = idle ]; then if [ -n "$unit" ]; then units start {unit} || return 1; fi; return 0; fi
-  if [ -n "$unit" ]; then units start {unit} || return 1; else "$b" start >/dev/null || return 1; fi
+  if [ "${{1:-}}" = idle ]; then if [ -n "$unit" ]; then refresh_sweep || return 1; units start {unit} || return 1; fi; return 0; fi
+  if [ -n "$unit" ]; then refresh_sweep || return 1; units start {unit} || return 1; else "$b" start >/dev/null || return 1; fi
   i=0
   while [ $i -lt 60 ]; do
     out=$("$b" status 2>/dev/null || true)
@@ -1110,60 +1139,12 @@ exit 0
     )
 }
 
-/// Shell, after `DAEMON_CONTROL`, that stops the daemon, prints its status,
+/// Shell, after `daemon_control()`, that stops the daemon, prints its status,
 /// and fails unless it then reports stopped.
 const STOP_AND_CHECK: &str = r#"stop || exit 1
 out=$("$b" status)
 echo "$out"
 case "$out" in *'"running":true'*) echo "river-pilot-daemon still reports running after stop" >&2; exit 1;; esac
-"#;
-
-/// Shell that stops the daemon at `$b` through the systemd unit the
-/// installer writes when that unit runs `$b`, else through its own restart
-/// loop, and starts it the same way. `systemctl` always gets a default
-/// `XDG_RUNTIME_DIR`, and `$b` gets it only when the unit runs it, since the
-/// unit's daemon listens there; otherwise `$b` keeps the session's
-/// environment, so a daemon an older `river-pilot-daemon` started over ssh is
-/// found on the socket it chose. `stop` fails when either way of stopping
-/// fails. A unit serving another data directory
-/// is left alone. `river-pilot-daemon stop` alone would be undone by
-/// `Restart=always`, and a restart loop beside the unit's daemon would only
-/// fight it for the store. `stop` also ends a restart loop an earlier
-/// install left beside the unit. `start idle` is for a store just marked
-/// moved: the unit is started so it serves again once a move clears the
-/// marker, and a restart-loop daemon is left stopped, since `river-pilot-daemon
-/// start` waits for a status an idling daemon never gives. `start` without
-/// `idle` does the same for a store marked moved and prints
-/// `{"running":false,"movedTo":<marker>}`; otherwise it waits up to 60 s for
-/// the daemon to report running and prints its status.
-#[cfg(test)]
-const DAEMON_CONTROL: &str = r#"unit=""
-user_runtime="${RIVER_PILOT_TEST_USER_RUNTIME_DIR:-/run/user/$(id -u)}"
-units() { XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$user_runtime}" systemctl --user "$@"; }
-if command -v systemctl >/dev/null 2>&1 && units show -p ExecStart --value river-pilot-daemon.service 2>/dev/null | grep -qF "=$b "; then
-  unit=1
-  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$user_runtime}"
-fi
-stop() {
-  if [ -n "$unit" ]; then units stop river-pilot-daemon.service || return 1; fi
-  if [ -x "$b" ]; then "$b" stop >/dev/null || return 1; fi
-}
-start() {
-  if [ "${1:-}" != idle ] && [ -f "$d/moved-to" ]; then
-    start idle
-    printf '{"running":false,"movedTo":%s}\n' "$(tr -d '\n' < "$d/moved-to")"
-    return 0
-  fi
-  if [ "${1:-}" = idle ]; then if [ -n "$unit" ]; then units start river-pilot-daemon.service; fi; return 0; fi
-  if [ -n "$unit" ]; then units start river-pilot-daemon.service; else "$b" start >/dev/null; fi
-  i=0
-  while [ $i -lt 60 ]; do
-    out=$("$b" status 2>/dev/null || true)
-    case "$out" in *'"running":true'*) echo "$out"; return 0;; esac
-    i=$((i+1)); sleep 1
-  done
-  echo "$out"; return 1
-}
 "#;
 
 /// A host that can take a move, as `probe_move_support` found it.
@@ -1443,7 +1424,7 @@ pub async fn download_snapshot(
     .with_context(|| format!("downloading {} from {}", snapshot.name, target.name))
 }
 
-/// Starts or stops the daemon on the host the way `DAEMON_CONTROL` does, or
+/// Starts or stops the daemon on the host the way `daemon_control()` does, or
 /// asks for its status, and returns the status it then reports. Waits up
 /// to `PROBE_DEADLINE` for the host, a Tailscale SSH check included; each
 /// line ssh writes to stderr goes to `report`.
@@ -1957,13 +1938,16 @@ pub fn seed(config: &Config) -> Result<String> {
             serde_json::to_value(provider)
         })
         .collect::<Result<_, _>>()?;
-    let seed = json!({
-        "defaultModel": config.default_model,
+    let mut seed = json!({
         "defaultEffort": config.default_effort,
         "providers": providers,
         "signIns": config.sign_ins,
         "keepAwake": false,
     });
+    // A fresh host can choose from its own providers unless the user chose a model.
+    if config.default_model_explicit {
+        seed["defaultModel"] = json!(config.default_model);
+    }
     Ok(toml::to_string_pretty(&seed)?)
 }
 
@@ -2046,9 +2030,10 @@ mod tests {
             &systemctl,
             "#!/bin/sh\ncase \"$2\" in show) if [ -n \"$UNIT_EXE\" ]; then echo \"{ path=$UNIT_EXE ; argv[]=$UNIT_EXE run ; }\"; fi;; *) printf '%s' \"$XDG_RUNTIME_DIR\";; esac\n",
         )?;
+        let control = daemon_control();
         let seen = |unit_exe: &str| -> Result<String> {
             let script = format!(
-                "b=/srv/river-pilot/daemon/current/river-pilot-daemon\nd=/srv/river-pilot\n{DAEMON_CONTROL}printf '%s|' \"${{XDG_RUNTIME_DIR-unset}}\"; units is-active river-pilot-daemon.service"
+                "b=/srv/river-pilot/daemon/current/river-pilot-daemon\nd=/srv/river-pilot\n{control}printf '%s|' \"${{XDG_RUNTIME_DIR-unset}}\"; units is-active river-pilot-daemon.service"
             );
             let output = std::process::Command::new("sh")
                 .args(["-c", &script])
@@ -2074,6 +2059,199 @@ mod tests {
             format!("unset|{runtime}"),
             "a unit for another data directory is not this daemon's"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_control_refreshes_stale_sweep_dropin_before_starting_unit() -> Result<()> {
+        let previous_sweep = river_pilot_installer::TOOL_SCOPE_PREVIOUS_SWEEPS[0];
+        let runtime = tempfile::tempdir()?;
+        let unit = river_pilot_core::flavor::current()
+            .installer
+            .systemd_daemon_unit;
+        let dropin = runtime.path().join(format!(
+            "systemd/user/{unit}.d/{}",
+            river_pilot_installer::TOOL_SCOPE_SWEEP_DROPIN
+        ));
+        fs_err::create_dir_all(dropin.parent().unwrap())?;
+        fs_err::write(&dropin, previous_sweep)?;
+
+        let bin = tempfile::tempdir()?;
+        let log = bin.path().join("calls");
+        let systemctl = bin.path().join("systemctl");
+        river_pilot_harness::fixture::executable(
+            &systemctl,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+*"-p ExecStart"*) echo "{{ path=/srv/river-pilot/daemon/current/river-pilot-daemon ; argv[]=/srv/river-pilot/daemon/current/river-pilot-daemon run ; }}";;
+*"-p NeedDaemonReload"*) echo "no";;
+esac
+"#,
+                log = log.display()
+            ),
+        )?;
+
+        let control = daemon_control();
+        let script = format!(
+            "b=/srv/river-pilot/daemon/current/river-pilot-daemon\nd=/srv/river-pilot\n{control}start idle"
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", runtime.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "start idle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs_err::read_to_string(&dropin)?,
+            river_pilot_installer::TOOL_SCOPE_SWEEP
+        );
+        let calls = fs_err::read_to_string(&log)?;
+        let reload_idx = calls
+            .find("daemon-reload")
+            .expect("stale drop-in must trigger daemon-reload");
+        let start_idx = calls
+            .find(&format!("start {unit}"))
+            .expect("unit must be started");
+        assert!(
+            reload_idx < start_idx,
+            "daemon-reload must happen before start: {calls}"
+        );
+
+        // Current drop-in with NeedDaemonReload=no skips daemon-reload.
+        fs_err::write(&log, "")?;
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", runtime.path())
+            .output()?;
+        assert!(output.status.success());
+        let calls = fs_err::read_to_string(&log)?;
+        assert!(
+            !calls.contains("daemon-reload"),
+            "up-to-date loaded drop-in must not trigger daemon-reload: {calls}"
+        );
+
+        // An unknown newer hook written by a newer daemon is preserved untouched.
+        let future_hook = "[Service]\nExecStartPre=/bin/sh -c 'future-hook'\n";
+        fs_err::write(&dropin, future_hook)?;
+        fs_err::write(&log, "")?;
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", runtime.path())
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(fs_err::read_to_string(&dropin)?, future_hook);
+        let calls = fs_err::read_to_string(&log)?;
+        assert!(
+            !calls.contains("daemon-reload"),
+            "unknown newer hook must not be downgraded or force reload: {calls}"
+        );
+
+        // Caller shell variables (especially `prev`, the upgrade rollback target)
+        // must survive `refresh_sweep` when a drop-in exists and `start` fails.
+        let data_dir = tempfile::tempdir()?;
+        let old_build = data_dir.path().join("daemon/old-build");
+        let new_build = data_dir.path().join("daemon/new-build");
+        fs_err::create_dir_all(&old_build)?;
+        fs_err::create_dir_all(&new_build)?;
+        let current_link = data_dir.path().join("daemon/current");
+        std::os::unix::fs::symlink(&old_build, &current_link)?;
+        let fail_bin = tempfile::tempdir()?;
+        let fail_log = fail_bin.path().join("calls");
+        let failing_systemctl = fail_bin.path().join("systemctl");
+        river_pilot_harness::fixture::executable(
+            &failing_systemctl,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+*"-p ExecStart"*) echo "{{ path={cur}/river-pilot-daemon ; argv[]={cur}/river-pilot-daemon run ; }}";;
+*"-p NeedDaemonReload"*) echo "no";;
+*" start "*) exit 1;;
+esac
+"#,
+                log = fail_log.display(),
+                cur = current_link.display()
+            ),
+        )?;
+        fs_err::write(&dropin, previous_sweep)?;
+        let rollback_script = format!(
+            "d='{}'\nb=\"$d/daemon/current/river-pilot-daemon\"\n{control}\
+prev=$(readlink \"$d/daemon/current\")\n\
+ln -sfn \"$d/daemon/new-build\" \"$d/daemon/current\"\n\
+if start idle; then\n  exit 99\nelse\n  ln -sfn \"$prev\" \"$d/daemon/current\"\nfi\n\
+printf '%s' \"$prev\"\n",
+            data_dir.path().display()
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &rollback_script])
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", fail_bin.path().display()),
+            )
+            .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", runtime.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "rollback script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            old_build.display().to_string(),
+            "refresh_sweep must not clobber the caller's `prev` rollback target"
+        );
+        assert_eq!(
+            fs_err::read_link(&current_link)?,
+            old_build,
+            "failed start under a managed unit with an existing drop-in must restore the previous build"
+        );
+
+        // Absent drop-in is not created and does not trigger daemon-reload.
+        fs_err::remove_file(&dropin)?;
+        fs_err::write(&log, "")?;
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", runtime.path())
+            .output()?;
+        assert!(output.status.success());
+        assert!(!dropin.exists());
+        let calls = fs_err::read_to_string(&log)?;
+        assert!(
+            !calls.contains("daemon-reload"),
+            "absent drop-in must not trigger daemon-reload: {calls}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_seed_preserves_the_difference_between_no_choice_and_choosing_the_builtin_model()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("config.toml");
+        let config = river_pilot_core::config::load(&path)?;
+        fs_err::write(&path, seed(&config)?)?;
+        assert!(!river_pilot_core::config::load(&path)?.default_model_explicit);
+        let model = format!("hosted/{}", config.default_model);
+        let chosen = river_pilot_core::config::patch_file(&path, json!({"defaultModel": model}))?;
+        fs_err::write(&path, seed(&chosen)?)?;
+        let loaded = river_pilot_core::config::load(&path)?;
+        assert!(loaded.default_model_explicit);
+        assert_eq!(loaded.default_model, model);
         Ok(())
     }
 

@@ -386,10 +386,8 @@ fn notify(
     let state = &core.state;
     let attention = {
         let store = state.store.lock();
-        if message.is_none()
-            && store
-                .thread(thread_id)
-                .is_ok_and(|thread| thread.sleep.is_some())
+        if let Ok(thread) = store.thread(thread_id)
+            && (thread.deleted || (message.is_none() && thread.sleep.is_some()))
         {
             return;
         }
@@ -453,7 +451,8 @@ fn notify(
         )
     };
     let title = match title {
-        Ok(title) => title,
+        Ok(Some(title)) => title,
+        Ok(None) => return,
         Err(error) => {
             warn!(
                 thread_id,
@@ -538,7 +537,7 @@ pub fn reminder(core: &Core, thread_id: &str, body: &str) {
         return;
     }
     match notification_title(&state.store.lock(), thread_id) {
-        Ok(title) => core.platform.show_notification(
+        Ok(Some(title)) => core.platform.show_notification(
             &title,
             body,
             &sound,
@@ -547,6 +546,7 @@ pub fn reminder(core: &Core, thread_id: &str, body: &str) {
                 item_id: None,
             }),
         ),
+        Ok(None) => {}
         Err(error) => warn!(
             error = format!("{error:#}"),
             "building reminder notification title"
@@ -554,12 +554,15 @@ pub fn reminder(core: &Core, thread_id: &str, body: &str) {
     }
 }
 
-fn notification_title(store: &Store, thread_id: &str) -> Result<String> {
+fn notification_title(store: &Store, thread_id: &str) -> Result<Option<String>> {
     let thread = store.thread(thread_id)?;
-    Ok(match thread.warp {
+    if thread.deleted {
+        return Ok(None);
+    }
+    Ok(Some(match thread.warp {
         Some(warp) => format!("{} · {}", store.warp(&warp)?.name, thread.title),
         None => thread.title,
-    })
+    }))
 }
 
 /// Where the system alert sounds are and how they play: the system sounds
@@ -1047,20 +1050,22 @@ mod tests {
                 remote: None,
             },
         )?;
-        assert_eq!(notification_title(&store, &id)?, thread.title);
+        assert_eq!(notification_title(&store, &id)?, Some(thread.title.clone()));
         let warp = store.create_warp("Desktop polish")?;
         store.assign_warp(&id, Some(&warp.id))?;
         assert_eq!(
             notification_title(&store, &id)?,
-            format!("{} · {}", warp.name, thread.title)
+            Some(format!("{} · {}", warp.name, thread.title))
         );
         let renamed = store.update_warp(&warp.id, Some("Interface fixes"), None)?;
         assert_eq!(
             notification_title(&store, &id)?,
-            format!("{} · {}", renamed.name, thread.title)
+            Some(format!("{} · {}", renamed.name, thread.title))
         );
         store.assign_warp(&id, None)?;
-        assert_eq!(notification_title(&store, &id)?, thread.title);
+        assert_eq!(notification_title(&store, &id)?, Some(thread.title));
+        store.mark_deleted(&id)?;
+        assert_eq!(notification_title(&store, &id)?, None);
         Ok(())
     }
 
@@ -1445,6 +1450,87 @@ mod tests {
         );
 
         core.state.agent.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleted_threads_emit_no_notifications_or_reminders() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let (deleted_id, live_id) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        for (id, title) in [(&deleted_id, "Deleted"), (&live_id, "Live")] {
+            store.create(
+                id,
+                title,
+                Workspace {
+                    cwd: root.path().to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+        }
+        store.mark_deleted(&deleted_id)?;
+        let mut config = Config::default();
+        config.notifications.on_idle = true;
+        config.notifications.on_waiting = true;
+        let state = State::new(
+            Install {
+                root: root.path().to_path_buf(),
+                resource_dir: root.path().to_path_buf(),
+                system_config_dir: root.path().to_path_buf(),
+                version: "test".into(),
+            },
+            store,
+            config,
+            None,
+        )?;
+        let window = Arc::new(Broadcast::default());
+        let core = Core::new(Arc::new(state), window.clone(), window.clone());
+        let mut frames = window.subscribe();
+        let mut alerted = || {
+            std::iter::from_fn(|| frames.try_recv().ok())
+                .filter_map(|line| {
+                    let frame: Value = serde_json::from_str(&line).ok()?;
+                    (frame["platform"] == "notification")
+                        .then(|| frame["target"]["threadId"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+        };
+        let urgent = |id: &str| -> Result<RuntimeEvent> {
+            Ok(RuntimeEvent::Notification {
+                item: Box::new(
+                    NotifyUser {
+                        message: "Secret notification".into(),
+                        priority: Priority::Urgent,
+                        needs: Vec::new(),
+                    }
+                    .into_item(id)?,
+                ),
+                input_id: String::new(),
+                priority: Priority::Urgent,
+            })
+        };
+        let waiting = RuntimeEvent::Status {
+            status: Status::Waiting,
+            turn: false,
+            failed_on: None,
+        };
+        input_needed(&core, &deleted_id, None);
+        runtime_event(&core, &deleted_id, &waiting, None);
+        runtime_event(&core, &deleted_id, &urgent(&deleted_id)?, None);
+        super::reminder(&core, &deleted_id, "Secret reminder");
+        assert_eq!(
+            alerted(),
+            Vec::<String>::new(),
+            "deleted thread must emit zero desktop/broadcast notifications or reminders"
+        );
+        super::reminder(&core, &live_id, "Live reminder");
+        assert_eq!(alerted(), vec![live_id]);
         Ok(())
     }
 

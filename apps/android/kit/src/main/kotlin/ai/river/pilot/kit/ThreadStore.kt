@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -61,6 +62,8 @@ data class HostState(
 ) {
     /** Older hosts can rename warps but place moves by stored member, not displayed root. */
     val canMoveWarps: Boolean get() = snapshot?.capabilities?.warpEdits == true && snapshot.capabilities.rootWarpMoves == true
+
+    fun canRenameThread(id: String): Boolean = hasCurrentSnapshot && snapshot?.capabilities?.titleEdits == true && id in snapshot.owned
 
     /** This host's latest snapshot has been confirmed on the current connection. */
     val hasCurrentSnapshot: Boolean get() = online && !hubCopy && !syncing && error == null && syncGeneration > 0 && snapshot != null
@@ -563,6 +566,8 @@ class ThreadStore(
     private val cacheRestoredFlow = MutableStateFlow(storageDirectory == null)
     private val transcriptsFlow = MutableStateFlow<Map<ThreadKey, TranscriptState>>(emptyMap())
     private val pendingFlow = MutableStateFlow<Map<ThreadKey, List<PendingSend>>>(emptyMap())
+    private val discards = MutableSharedFlow<Pair<ThreadKey, String>>()
+    internal val discardedSends: Flow<Pair<ThreadKey, String>> = discards
     private val revisionFlow = MutableStateFlow(0)
 
     val connection: StateFlow<ConnectionState> = connectionFlow
@@ -1440,7 +1445,7 @@ class ThreadStore(
     suspend fun listDocuments(host: String): HostDocuments {
         if (host(host)?.snapshot?.capabilities?.documents != true) throw StoreError.DocumentsUnsupported()
         val plansRaw = relay.call(host, "plans")
-        val decodedPlans = withContext(work) { DocumentsDecoder.decodePlans(plansRaw) }
+        val decodedPlans = withContext(work) { DocumentsDecoder.decodePlans(plansRaw, host) }
         val briefsRaw = relay.call(host, "read_brief", JsonObject(emptyMap()))
         val decodedBriefs = withContext(work) { DocumentsDecoder.decodeBriefs(briefsRaw, decodedPlans.threadIndex) }
         return HostDocuments(plans = decodedPlans.plans, briefs = decodedBriefs)
@@ -1498,6 +1503,9 @@ class ThreadStore(
         action: Action,
     ) {
         if (action is Action.MoveWarp && host(host)?.canMoveWarps != true) throw StoreError.HostNotReady()
+        if (action is Action.SetTitle && (readySync(host) == null || host(host)?.canRenameThread(action.threadId) != true)) {
+            throw StoreError.HostNotReady()
+        }
         try {
             if (action is Action.MoveWarp || action is Action.UpdateWarp) {
                 if (syncs[host]?.ready != true) throw StoreError.HostNotReady()
@@ -2135,7 +2143,11 @@ class ThreadStore(
         val current = pendingFlow.value[key].orEmpty()
         val removed = current.firstOrNull { it.id == id } ?: return
         setPending(key, current.filterNot { it.id == id }, persist = false)
-        if (removed.commandId != null) outbox?.deleted(key, removed, current.indexOf(removed))
+        if (removed.commandId != null && outbox != null) {
+            outbox.deleted(key, removed, current.indexOf(removed)) { discards.emit(key to id) }
+        } else {
+            scope.launch { discards.emit(key to id) }
+        }
     }
 
     private fun prunePending(key: ThreadKey) {

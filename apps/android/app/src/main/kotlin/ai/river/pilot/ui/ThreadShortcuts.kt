@@ -1,10 +1,15 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.R
+import ai.river.pilot.kit.DashboardPR
+import ai.river.pilot.kit.HostedPR
+import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.stage
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.heightIn
@@ -13,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -25,11 +31,52 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+
+internal fun latestThreadPRs(rows: List<HostedPR>): Map<ThreadKey, DashboardPR> =
+    rows
+        .groupBy { it.threadKey }
+        .mapValues { (_, copies) -> copies.maxBy { it.pr.lastCheckedAt.orEmpty() }.pr }
+
+@Composable
+internal fun ThreadBadges(pr: DashboardPR?, waiting: Int, time: String? = null) {
+    if (time == null && pr == null && waiting <= 0) return
+    // Share one trailing column so badges don't take the title's space on narrow screens.
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (time != null)
+            Text(
+                time,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = RiverPilotPalette.subtle,
+                maxLines = 1,
+            )
+        if (pr == null && waiting <= 0) return@Column
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (pr != null) {
+                val tint = pr.stage.tint
+                Icon(painterResource(R.drawable.ic_pull_request), null, Modifier.size(16.dp), tint)
+                Spacer(Modifier.size(6.dp).background(tint, CircleShape))
+            }
+            if (waiting > 0) {
+                Badge(
+                    Modifier.clearAndSetSemantics {},
+                    containerColor = RiverPilotPalette.needsYou,
+                    contentColor = RiverPilotPalette.needsYouInk,
+                ) {
+                    Text(waiting.toString(), maxLines = 1)
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun ChiefButton(unread: Boolean, onClick: () -> Unit) {

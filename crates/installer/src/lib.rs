@@ -46,6 +46,10 @@ pub use install::{Event, cancel_go_back, retire_replaced_here};
 #[cfg(unix)]
 pub use launcher::{foreign as foreign_launcher, path as launcher_path};
 pub use release::{AccessError, REPOSITORY, published_manifest, repository, verify};
+pub use river_pilot_process::tool_scope_sweep::{
+    DROPIN_NAME as TOOL_SCOPE_SWEEP_DROPIN, PREVIOUS_SWEEPS as TOOL_SCOPE_PREVIOUS_SWEEPS,
+    SWEEP as TOOL_SCOPE_SWEEP,
+};
 pub use state::{
     Behind, Build, BuildId, Channel, GoBack, Health, Paths, Pending, Staged, State, Target,
     Transaction, hidden_sibling_staging, is_in_bundle_or_staging, legacy_staging, mark_healthy,

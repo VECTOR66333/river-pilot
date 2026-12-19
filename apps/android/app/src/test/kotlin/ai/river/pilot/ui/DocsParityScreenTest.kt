@@ -1,0 +1,382 @@
+package ai.river.pilot.ui
+
+import ai.river.pilot.AppModel
+import ai.river.pilot.AppRoute
+import ai.river.pilot.AppTab
+import ai.river.pilot.PairingPreferences
+import ai.river.pilot.kit.BriefDetail
+import ai.river.pilot.kit.BriefSummary
+import ai.river.pilot.kit.Capabilities
+import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.DirectPairing
+import ai.river.pilot.kit.DocRef
+import ai.river.pilot.kit.HostInfo
+import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.PlanDetail
+import ai.river.pilot.kit.PlanSummary
+import ai.river.pilot.kit.QueuedMessage
+import ai.river.pilot.kit.RelayTransport
+import ai.river.pilot.kit.RelayUpdate
+import ai.river.pilot.kit.RiverPilotAddress
+import ai.river.pilot.kit.RiverPilotThread
+import ai.river.pilot.kit.Snapshot
+import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.toJson
+import android.app.Application
+import androidx.compose.ui.test.assertContentDescriptionContains
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
+class DocsParityScreenTest {
+    @get:Rule val compose = createComposeRule()
+    private val relay = DocsRelay()
+    private lateinit var model: AppModel
+
+    private class DocsRelay : RelayTransport {
+        override val url = "fixture"
+        override val updates = Channel<RelayUpdate>(Channel.UNLIMITED)
+        override val hostConnections = MutableStateFlow(emptyMap<String, ConnectionState>())
+        override val openUpdate = RelayUpdate.State(ConnectionState.Open)
+        val computers = listOf(HostInfo("a", "Desk", 1, "1"), HostInfo("b", "Laptop", 1, "1"))
+        var failList = false
+        var failRead = false
+        val calls = CopyOnWriteArrayList<Pair<String, String>>()
+
+        override suspend fun start() {
+            updates.send(openUpdate)
+            updates.send(RelayUpdate.Hosts(computers))
+        }
+
+        override suspend fun close() {
+            updates.close()
+        }
+
+        override suspend fun networkSwitched() = false
+
+        override suspend fun reconnectNow(fresh: Boolean) = false
+
+        override suspend fun call(host: String, name: String, args: JsonElement): JsonElement {
+            calls += host to name
+            val id = args.jsonObject["id"]?.jsonPrimitive?.content
+            return when (name) {
+                "snapshot" -> {
+                    val threads =
+                        listOf("waiting", "queued", "idle").map { thread ->
+                            RiverPilotThread(
+                                thread,
+                                thread,
+                                "",
+                                "",
+                                Placement.Active,
+                                status =
+                                    if (thread == "waiting") ThreadStatus.Waiting
+                                    else ThreadStatus.Idle,
+                                unread = false,
+                            )
+                        }
+                    Snapshot(
+                            threads,
+                            emptyList(),
+                            listOf(QueuedMessage("q", "queued", "later", "queued")),
+                            emptyMap(),
+                            capabilities = Capabilities(documents = true, buildPlan = true),
+                        )
+                        .toJson()
+                }
+                "plans" -> {
+                    if (failList && host == "b") throw IOException("private failure")
+                    listOf(PlanSummary("p$host", "Plan $host")).toJson()
+                }
+                "plan" ->
+                    PlanDetail(
+                            checkNotNull(id),
+                            "Plan $host",
+                            text = "Plan on $host",
+                            state = "active",
+                            revision = 2,
+                            threadId = id,
+                        )
+                        .toJson()
+                "read_brief" -> {
+                    if (id == null)
+                        listOf(BriefSummary("r$host", "Report $host", revision = 1.0)).toJson()
+                    else {
+                        check(id == "r$host")
+                        if (failRead) throw IOException("private failure")
+                        BriefDetail(
+                                id,
+                                "Report $host",
+                                text = "Read from $host",
+                                revision = 1.0,
+                                threadId = "idle",
+                                at = "2025-01-01T10:00:00Z",
+                                html = if (host == "a") "<h2>Comparison</h2>" else null,
+                            )
+                            .toJson()
+                    }
+                }
+                else -> JsonObject(emptyMap())
+            }
+        }
+    }
+
+    private fun start(scoped: String? = null, plan: String? = null, tab: AppTab = AppTab.Docs) {
+        val app = RuntimeEnvironment.getApplication() as Application
+        PairingPreferences(app)
+            .saveAll(
+                relay.computers.map { host ->
+                    DirectPairing(
+                        null,
+                        RiverPilotAddress.Iroh(
+                            host.id.repeat(64),
+                            listOf("https://relay.invalid/"),
+                            Lookup.Public,
+                            emptyList(),
+                        ),
+                        host.id,
+                        host.name,
+                        "test-${host.id}",
+                    )
+                }
+            )
+        model = AppModel(app, relayClient = relay, routes = { error("No live routes") })
+        model.chooseOrderingHost("a")
+        model.select(tab)
+        if (plan != null) model.openPlan("a", plan)
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent {
+            RiverPilotTheme {
+                if (scoped != null) DocsScreen(model, 16.dp, hostId = scoped) else RootScreen(model)
+            }
+        }
+    }
+
+    private fun waitFor(tag: String) {
+        compose.waitUntil(10_000) {
+            ShadowLooper.idleMainLooper()
+            compose.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @After
+    fun close() {
+        if (::model.isInitialized) runBlocking { model.close() }
+    }
+
+    @Test
+    fun multipleComputersRetryIndependentlyAndSelectionKeepsTheRightRoute() {
+        relay.failList = true
+        start()
+        waitFor("docs-error")
+        waitFor("plan-pa")
+        compose.onNodeWithTag("plan-pa").assertContentDescriptionContains("Desk", substring = true)
+        compose.onNodeWithText("private failure", substring = true).assertDoesNotExist()
+        relay.failList = false
+        compose.onNodeWithTag("docs-error").performClick()
+        waitFor("plan-pb")
+        compose
+            .onNodeWithTag("plan-pb")
+            .assertContentDescriptionContains("Laptop", substring = true)
+        compose.onNodeWithTag("docs-computer").performClick()
+        compose.onNodeWithTag("docs-computer-b").performClick()
+        compose.onNodeWithTag("plan-pa").assertDoesNotExist()
+        compose.onNodeWithTag("plan-pb").performClick()
+        assertEquals(AppRoute.Plan("b", "pb"), model.currentRoute)
+        waitFor("plan-detail")
+        compose.onNodeWithText("Plan on b").assertIsDisplayed()
+        compose.onNodeWithTag("doc-back").performClick()
+        compose.onNodeWithTag("docs-computer").performClick()
+        compose.onNodeWithTag("docs-computer-all").performClick()
+        compose.onNodeWithTag("plan-pa").assertIsDisplayed()
+        assertEquals("a", model.orderingHost)
+    }
+
+    @Test
+    fun chatScopeNeverAsksTheOtherComputer() {
+        start(scoped = "b")
+        waitFor("plan-pb")
+        compose.onNodeWithTag("docs-computer").assertDoesNotExist()
+        compose.onNodeWithTag("docs-briefs").performClick()
+        compose.onNodeWithTag("brief-rb").performClick()
+        assertEquals(AppRoute.Brief("b", "rb"), model.currentRoute)
+        assertTrue(
+            relay.calls.none { (host, name) ->
+                host == "a" && name in setOf("plans", "plan", "read_brief")
+            }
+        )
+    }
+
+    @Test
+    fun aFilteredListWithoutTheRequestedBriefStillOpensItWithoutPaging() {
+        start()
+        waitFor("plan-pa")
+        compose.runOnIdle { model.openBrief("a", "ra", listOf(DocRef("b", "rb"))) }
+        waitFor("brief-detail")
+        assertEquals(DocRef("a", "ra"), (model.currentRoute as AppRoute.Brief).ref)
+        compose.onNodeWithTag("brief-next").assertDoesNotExist()
+        compose.onNodeWithTag("brief-previous").assertDoesNotExist()
+    }
+
+    @Test
+    fun forgettingAnotherComputerPrunesItsPagesAndInvalidatesOldPagerCallbacks() {
+        start()
+        waitFor("plan-pa")
+        waitFor("plan-pb")
+        compose.onNodeWithTag("docs-briefs").performClick()
+        compose.onNodeWithTag("brief-ra").performClick()
+        waitFor("brief-next")
+        compose.runOnIdle {
+            val previous = model.currentRoute as AppRoute.Brief
+            val cached = checkNotNull(previous.lastRead)
+            model.forget("b")
+            model.pageBrief(previous, 1)
+            val current = model.currentRoute as AppRoute.Brief
+            assertEquals("a", current.pages.single().host)
+            assertTrue(current.lastRead === cached)
+        }
+        compose.onNodeWithTag("brief-next").assertDoesNotExist()
+        compose.onNodeWithTag("doc-back").performClick()
+        assertEquals(null, model.currentRoute)
+    }
+
+    @Test
+    fun readAcrossComputersInTheOriginalUnreadOrderWithoutStackingPages() {
+        start()
+        waitFor("plan-pa")
+        waitFor("plan-pb")
+        compose.onNodeWithTag("docs-briefs").performClick()
+        compose.onNodeWithTag("brief-filter-Unread").performClick()
+        compose.onNodeWithTag("brief-ra").performClick()
+        waitFor("brief-detail")
+        compose.onNodeWithTag("brief-previous").assertIsNotEnabled()
+        compose.onNodeWithText("1 of 2").assertIsDisplayed()
+        compose.waitUntil(10_000) {
+            compose
+                .onAllNodes(androidx.compose.ui.test.hasText("Comparison"))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("Markdown").performClick()
+        compose.onNodeWithText("Read from a").assertIsDisplayed()
+        compose.runOnIdle { model.restoreNavigation(model.saveNavigation()) }
+        compose.onNodeWithTag("brief-owner").performClick()
+        relay.failRead = true
+        compose.runOnIdle { model.back() }
+        compose.waitUntil(10_000) {
+            compose
+                .onAllNodes(androidx.compose.ui.test.hasText("Read from a"))
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithText("Read from a").assertIsDisplayed()
+        relay.failRead = false
+        compose.onNodeWithTag("brief-next").performClick()
+        waitFor("brief-detail")
+        compose
+            .onNodeWithTag("brief-source")
+            .assertTextContains("Laptop · Updated", substring = true)
+        compose.onNodeWithText("Read from b").assertIsDisplayed()
+        compose.onNodeWithTag("brief-next").assertIsNotEnabled()
+        compose.onNodeWithText("2 of 2").assertIsDisplayed()
+        compose.onNodeWithTag("brief-previous").performClick()
+        waitFor("brief-detail")
+        compose.onNodeWithTag("brief-owner").performClick()
+        assertEquals(AppRoute.Thread(ai.river.pilot.kit.ThreadKey("a", "idle")), model.currentRoute)
+        compose.runOnIdle { model.back() }
+        compose.onNodeWithTag("doc-back").performClick()
+        assertEquals(null, model.currentRoute)
+        compose.onNodeWithTag("brief-filter-Unread").assertTextContains("Unread 0")
+    }
+
+    @Test
+    fun filtersAndBadgeTrackReadArchiveAndFailedOpens() {
+        start(tab = AppTab.Threads)
+        compose.waitUntil(10_000) {
+            ShadowLooper.idleMainLooper()
+            model.docs.hosts.value.values.count { it.loaded } == 2
+        }
+        compose.onNodeWithTag("docs-unread", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue(relay.calls.none { it.second == "plan" })
+        compose.onNodeWithTag("tab-Docs").performClick()
+        waitFor("plan-pa")
+        waitFor("plan-pb")
+        compose.onNodeWithTag("docs-briefs").performClick()
+        compose.onNodeWithTag("brief-filter-Unread").assertTextContains("Unread 2").performClick()
+        compose.onNodeWithTag("docs-unread", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("brief-actions-a|ra").performClick()
+        compose.onNodeWithText("Archive").performClick()
+        compose.onNodeWithTag("brief-ra").assertDoesNotExist()
+        compose.onNodeWithTag("brief-filter-Archived").assertTextContains("Archived 1")
+        relay.failRead = true
+        compose.onNodeWithTag("brief-rb").performClick()
+        waitFor("doc-detail-error")
+        compose.onNodeWithTag("doc-back").performClick()
+        compose.onNodeWithTag("brief-filter-Unread").assertTextContains("Unread 1")
+        relay.failRead = false
+        compose.onNodeWithTag("brief-rb").performClick()
+        waitFor("brief-detail")
+        compose.onNodeWithText("Read from b").assertIsDisplayed()
+        assertEquals(listOf(DocRef("b", "rb")), (model.currentRoute as AppRoute.Brief).pages)
+        compose.onNodeWithTag("doc-back").performClick()
+        compose.onNodeWithTag("brief-filter-Unread").assertTextContains("Unread 0")
+        compose.onNodeWithTag("docs-unread", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("brief-filter-All").performClick()
+        compose.onNodeWithTag("brief-actions-b|rb").performClick()
+        compose.onNodeWithText("Mark as unread").performClick()
+        compose.onNodeWithTag("docs-unread", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("brief-actions-b|rb").performClick()
+        compose.onNodeWithText("Mark as read").performClick()
+        compose.onNodeWithTag("brief-filter-Archived").performClick()
+        compose.onNodeWithTag("brief-actions-a|ra").performClick()
+        compose.onNodeWithText("Unarchive").performClick()
+        compose.onNodeWithTag("brief-filter-Unread").assertTextContains("Unread 1").performClick()
+        compose.onNodeWithTag("brief-ra").assertIsDisplayed()
+        compose.onNodeWithTag("brief-rb").assertDoesNotExist()
+    }
+
+    @Test
+    fun buildExplainsWaitingAndQueuedOwnersButEnablesAnIdleOwner() {
+        start(plan = "waiting")
+        waitFor("plan-build")
+        compose.onNodeWithTag("plan-build").assertIsNotEnabled()
+        compose.onNodeWithTag("plan-build-caption").assertTextContains("waiting", substring = true)
+        compose.runOnUiThread { model.openPlan("a", "queued") }
+        waitFor("plan-build")
+        compose.onNodeWithTag("plan-build").assertIsNotEnabled()
+        compose.onNodeWithTag("plan-build-caption").assertTextContains("queued", substring = true)
+        compose.runOnUiThread { model.openPlan("a", "idle") }
+        waitFor("plan-build")
+        compose.onNodeWithTag("plan-build").assertIsEnabled()
+        assertTrue(relay.calls.none { it.second == "build_plan" })
+    }
+}

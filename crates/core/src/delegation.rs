@@ -811,6 +811,7 @@ impl Store {
         };
         let sources: Vec<(&str, &str)> = events
             .iter()
+            .filter(|event| !event.from.starts_with("external:"))
             .map(|event| (event.from.as_str(), event.text.as_str()))
             .collect();
         let referenced = crate::mentions::referenced_context(self, owner, &sources)?;
@@ -2924,6 +2925,7 @@ impl Store {
             &self.conn,
             "SELECT DISTINCT json_quote(w.subscriber) FROM watches w JOIN threads t ON t.id=w.subscriber
                 WHERE w.subscriber!=?1 AND json_extract(t.body,'$.placement')!='retired'
+                AND json_extract(t.body,'$.deleted') IS NOT 1
                 AND ((w.scope='thread' AND w.target=?1) OR (w.scope='warp' AND w.target=?2) OR w.scope='all')
                 ORDER BY w.subscriber",
             params![id, warp],
@@ -2939,6 +2941,7 @@ impl Store {
             &self.conn,
             "SELECT DISTINCT json_quote(w.subscriber) FROM watches w JOIN threads t ON t.id=w.subscriber
                 WHERE w.subscriber!=?1 AND json_extract(t.body,'$.placement')!='retired'
+                AND json_extract(t.body,'$.deleted') IS NOT 1
                 AND w.scope=?2 AND w.target=?3 ORDER BY w.subscriber",
             params![id, scope_name(scope), target],
         )?
@@ -2956,8 +2959,8 @@ impl Store {
     }
 
     /// Turns recorded creations and joins into digests, skipping `by` (the
-    /// thread that caused them) and threads that are no longer top-level or
-    /// are out of a warp.
+    /// thread that caused them) and threads that are deleted, no longer
+    /// top-level, or out of a warp.
     pub fn flush_watch_outbox(&mut self, by: Option<&str>) -> Result<Vec<(String, PeerEvent)>> {
         let mut digests = Vec::new();
         let mut seen: Vec<(String, Settled)> = Vec::new();
@@ -2967,6 +2970,9 @@ impl Store {
             }
             seen.push((id.clone(), settled.clone()));
             let thread = self.thread(&id)?;
+            if thread.deleted {
+                continue;
+            }
             let subscribers = match (&settled, &thread.parent, &thread.warp) {
                 (Settled::Created, None, _) => self.subscribers(WatchScope::All, "", &id)?,
                 (Settled::Joined, _, Some(warp)) => {
@@ -3197,15 +3203,19 @@ impl Store {
             ),
             None => format!("Watched thread \"{}\" ({id}{warp}) {label}.", thread.title),
         };
-        let allowed_watchers: Vec<String> = watchers
-            .into_iter()
-            .filter(|subscriber| {
-                crate::modules::readable_threads(self, subscriber)
-                    .ok()
-                    .flatten()
-                    .is_none_or(|allowed| allowed.contains(id))
-            })
-            .collect();
+        let mut allowed_watchers = Vec::with_capacity(watchers.len());
+        for subscriber in watchers {
+            if self.deleted(&subscriber)? {
+                continue;
+            }
+            let allowed = crate::modules::readable_threads(self, &subscriber)
+                .ok()
+                .flatten()
+                .is_none_or(|allowed| allowed.contains(id));
+            if allowed {
+                allowed_watchers.push(subscriber);
+            }
+        }
         if allowed_watchers.is_empty() {
             return Ok(Vec::new());
         }

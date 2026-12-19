@@ -5032,9 +5032,7 @@ pub(crate) async fn checked_out(machine: &Machine, operation: &Operation, path: 
 
 async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value> {
     let config = state.config.lock().clone();
-    // The default model, named or not, is one a configured provider serves
-    // as far as is known (`Catalog::served_default`): creating a thread
-    // never waits on a provider.
+    // The desktop sends the default explicitly. Other clients can omit it.
     let model = match input["model"]
         .as_str()
         .map(str::trim)
@@ -5059,6 +5057,8 @@ async fn model_settings(state: &State, id: &str, input: &Value) -> Result<Value>
             {
                 state.catalog.refresh_listing(&config);
                 name
+            } else if config.default_model_explicit && name == config.default_model {
+                state.catalog.qualify_default(&config).await?
             } else {
                 state.catalog.resolve(&config, &name).await?.unwrap_or(name)
             }

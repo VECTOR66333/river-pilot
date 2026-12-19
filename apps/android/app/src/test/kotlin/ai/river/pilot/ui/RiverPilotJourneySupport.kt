@@ -322,6 +322,10 @@ class MobileFixtureHost(
     /** Optional per-host snapshot transform `(hostId, baseSnapshot) -> snapshot`. */
     @Volatile var snapshotOverride: ((String, JsonObject) -> JsonObject)? = null
     @Volatile var replyToCommand: ((String, JsonObject) -> JsonElement)? = null
+    /** Return null to use the fixture's normal reply. */
+    @Volatile
+    var replyToCall: (suspend (host: String, call: String, args: JsonObject) -> JsonElement?)? =
+        null
     val imageReads = LinkedBlockingQueue<JsonObject>()
     val bodyReads = LinkedBlockingQueue<JsonObject>()
 
@@ -819,8 +823,12 @@ class MobileFixtureHost(
     override suspend fun send(text: String) {
         val frame = RiverPilotJson.parseToJsonElement(text).jsonObject
         val args = frame.getValue("args").jsonObject
+        val call = frame.getValue("call").jsonPrimitive.content
+        replyToCall?.invoke(frame.getValue("host").jsonPrimitive.content, call, args)?.let {
+            return answer(frame, it)
+        }
         val result: JsonElement =
-            when (frame.getValue("call").jsonPrimitive.content) {
+            when (call) {
                 "snapshot" -> {
                     val targetHost = frame.getValue("host").jsonPrimitive.content
                     if (holdSecondSnapshot && targetHost != id) return

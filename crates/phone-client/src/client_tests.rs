@@ -151,6 +151,10 @@ enum Seen {
     Closed(Option<u16>),
 }
 
+/// One-shot pause gate `(reached, resume)` used by tests to hold the stand-in's
+/// reader mid-frame.
+type PauseGate = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
+
 struct StandIn {
     answer: Mutex<Answer>,
     /// Pongs are held back while set.
@@ -173,9 +177,22 @@ struct StandIn {
     /// Fields set over the welcome's, as JSON, for a test of what a phone
     /// makes of them.
     welcome: Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// One-shot pause in the stand-in's reader right after reading the first
+    /// byte of the next frame from the phone, so a test can drop a pending
+    /// client write mid-frame deterministically.
+    pause_next_read: PauseGate,
 }
 
 impl StandIn {
+    /// Pauses the next session read after its first byte arrives; returns
+    /// `(reached, resume)`.
+    fn pause_next_read(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let reached = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        *self.pause_next_read.lock() = Some((reached.clone(), resume.clone()));
+        (reached, resume)
+    }
+
     /// Sends `control` on every welcomed connection.
     fn push(&self, control: &DaemonControl) {
         self.push_raw(&serde_json::to_vec(control).unwrap());
@@ -217,6 +234,7 @@ impl Protocol for StandIn {
             pinged: self.pinged.clone(),
             connections: self.connections.clone(),
             welcome: self.welcome.lock().clone(),
+            pause_next_read: self.pause_next_read.clone(),
         };
         Box::pin(serve(
             connection, answer, allow, seen, settings, silent, extra,
@@ -232,6 +250,7 @@ struct Extra {
     pinged: Arc<Notify>,
     connections: Arc<Mutex<Vec<river_pilot_net::iroh::endpoint::Connection>>>,
     welcome: serde_json::Map<String, serde_json::Value>,
+    pause_next_read: PauseGate,
 }
 
 async fn send(send: &mut SendStream, control: &DaemonControl) {
@@ -354,12 +373,48 @@ async fn session(
     silent: Arc<std::sync::atomic::AtomicBool>,
     extra: Extra,
 ) {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     let quic = welcomed.connection().clone();
     extra.connections.lock().push(quic.clone());
+    // `read_frame` is not cancel-safe: read on a dedicated task so selecting on
+    // outbound `settings` never drops an in-progress frame read mid-stream.
+    let (frames_tx, mut frames) = mpsc::channel(64);
+    let pause_next_read = extra.pause_next_read.clone();
+    let _reader = AbortOnDrop(tokio::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        const LIMIT: usize = 8 << 20;
+        loop {
+            let pause = pause_next_read.lock().take();
+            let frame = if let Some((reached, resume)) = pause {
+                let mut first = [0u8; 1];
+                if rx.read_exact(&mut first).await.is_err() {
+                    return;
+                }
+                reached.notify_one();
+                resume.notified().await;
+                let mut chained = (&first[..]).chain(&mut rx);
+                read_frame(&mut chained, LIMIT).await
+            } else {
+                read_frame(&mut rx, LIMIT).await
+            };
+            let Ok(Some(frame)) = frame else {
+                return;
+            };
+            if frames_tx.send(frame).await.is_err() {
+                return;
+            }
+        }
+    }));
     loop {
         tokio::select! {
-            frame = read_frame(&mut rx, 1 << 20) => {
-                let Ok(Some(frame)) = frame else {
+            frame = frames.recv() => {
+                let Some(frame) = frame else {
                     let code = CloseCode::of(&quic.closed().await);
                     let _ = seen.send(Seen::Closed(code.map(CloseCode::get)));
                     return;
@@ -429,6 +484,7 @@ impl Daemon {
             pinged: Arc::default(),
             connections: Arc::default(),
             welcome: Mutex::default(),
+            pause_next_read: Arc::default(),
         });
         let settings = Connections {
             phones: Some(true),
@@ -2473,6 +2529,10 @@ async fn seeded_session_chaos_bursts_dropped_pings_and_disconnects_never_deadloc
                             }
                         }
                     }
+                    let mut dropped = Box::pin(session.ping());
+                    let _ = at_once(&mut dropped);
+                    drop(dropped);
+                    assert_eq!(session.pending_pings(), 0);
                     within(session.ping()).await.unwrap();
                 }
             }
@@ -2509,6 +2569,79 @@ async fn seeded_session_chaos_bursts_dropped_pings_and_disconnects_never_deadloc
             }
         }
     }
+    phone.shutdown();
+    within(phone.closed()).await;
+}
+
+/// Dropping a `send()` future while its frame is suspended mid-write under QUIC
+/// flow-control backpressure must not leave a truncated frame on the stream or
+/// deadlock subsequent frames and pings on the still-live session.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_send_mid_frame_never_corrupts_or_deadlocks_the_session() {
+    let mut daemon = Daemon::new(Answer::Welcome {
+        transport_known: true,
+    })
+    .await;
+    let (reached, resume) = daemon.stand_in.pause_next_read();
+    let phone = PhoneClient::without_network_check(
+        crate::new_transport_secret(),
+        CountingSigner::new(),
+        device(),
+        EndpointConfig {
+            port_mapping: false,
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    let dial = phone.connect(daemon.address(), None);
+    let (session, _) = welcomed(&dial).await;
+    daemon.hello().await;
+
+    // Exceed QUIC's default 1.25 MiB stream receive window so `write_frame`
+    // cannot finish while the stand-in holds the stream after byte 1.
+    let big = "x".repeat(4 * 1024 * 1024);
+    let big_len = big.len();
+    let send_task = {
+        let session = session.clone();
+        tokio::spawn(async move { session.send(big).await })
+    };
+    within(reached.notified()).await;
+    send_task.abort();
+    let _ = send_task.await;
+    {
+        // Dropping a ping queued behind the in-flight frame must also clean up
+        // its pending entry and leave stream framing intact.
+        let mut ping = Box::pin(session.ping());
+        assert!(at_once(&mut ping).is_none());
+    }
+    assert_eq!(session.pending_pings(), 0);
+    resume.notify_one();
+
+    // Drain the completed frame, then verify pings and further frames still
+    // flow cleanly on the same session.
+    loop {
+        match within(session.recv()).await.unwrap() {
+            SessionEvent::PathChanged { .. } => {}
+            SessionEvent::Frame { text } => {
+                assert_eq!(text.len(), big_len);
+                break;
+            }
+            other => panic!("expected echoed frame, got {other:?}"),
+        }
+    }
+    within(session.ping()).await.unwrap();
+    within(session.send("after-drop".into())).await.unwrap();
+    loop {
+        match within(session.recv()).await.unwrap() {
+            SessionEvent::PathChanged { .. } => {}
+            SessionEvent::Frame { text } => {
+                assert_eq!(text, "after-drop");
+                break;
+            }
+            other => panic!("expected after-drop echo, got {other:?}"),
+        }
+    }
+    session.shutdown();
     phone.shutdown();
     within(phone.closed()).await;
 }

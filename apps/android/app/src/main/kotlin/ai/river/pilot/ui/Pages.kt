@@ -18,7 +18,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import ai.river.pilot.kit.RiverPilotAddress
@@ -69,13 +68,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.launch
-import java.io.IOException
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
-import kotlinx.coroutines.CancellationException
 
 @Composable
 internal fun Caption(
@@ -251,18 +247,17 @@ internal fun NeedCardView(
             HostActionButton(stringResource(R.string.needs_restore), stringResource(R.string.needs_restoring), "restore-need-${need.id}", reachable) { model.store.act(card.hostId, need.dismissal(false)) }
             return@Column
         }
+        if (need.isPullRequest) NeedPullRequest(model, card, reachable)
         ThreadLinks(model, card.threadKey) { NeedDetails(need) }
         if (need.memory) Caption(stringResource(R.string.needs_memory))
         if (need.legacy) Caption(stringResource(R.string.needs_legacy))
         if (linkFailed) Caption(stringResource(R.string.needs_browser_failed), color = MaterialTheme.colorScheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            need.link?.takeIf { !need.isPullRequest || ai.river.pilot.kit.githubPullRequest(it, need.pr?.number) }?.let { link ->
+            (if (need.isPullRequest) need.pullRequestLink else need.link)?.let { link ->
                 TextButton(
                     modifier = Modifier.testTag("open-need-${need.id}"),
                     onClick = {
-                        val row = if (need.isPullRequest) model.dashboard.pullRequests(model.store).firstOrNull {
-                            it.pr.url == link && it.threadKey == card.threadKey && ai.river.pilot.kit.githubPullRequest(link, it.pr.number)
-                        } else null
+                        val row = if (need.isPullRequest) model.dashboard.pullRequests(model.store).singleOrNull(card::matches) else null
                         if (row != null) model.selectedPR = row
                         else linkFailed =
                             try {
@@ -459,14 +454,15 @@ fun SettingsScreen(
 @Composable
 private fun SavedConversations(model: AppModel) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var size by remember { mutableStateOf<Long?>(null) }
-    var clearing by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    suspend fun readSize() {
+    val pending by model.store.pending.collectAsStateWithLifecycle()
+    val waiting = pending.values.sumOf { it.size }
+    val clearJob = model.cacheClearJob
+    var size by remember(model, clearJob) { mutableStateOf<Long?>(null) }
+    var confirming by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(model, clearJob) {
+        clearJob?.join()
         size = model.store.savedCacheBytes()
     }
-    LaunchedEffect(model) { readSize() }
     Column {
         Heading(stringResource(R.string.settings_saved_conversations))
         size?.let {
@@ -479,27 +475,35 @@ private fun SavedConversations(model: AppModel) {
                 ),
             )
         }
+        Column(Modifier.testTag("outbox-count").semantics(mergeDescendants = true) {}) {
+            Field(stringResource(R.string.settings_waiting_to_send), waiting.toString())
+        }
         TextButton(
-            enabled = !clearing && (size ?: 0L) > 0,
-            onClick = {
-                clearing = true
-                scope.launch {
-                    try {
-                        model.store.clearSavedCache()
-                        readSize()
-                        failed = false
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (problem: IOException) {
-                        model.store.error.value = problem.message
-                        failed = true
-                    } finally {
-                        clearing = false
-                    }
-                }
+            modifier = Modifier.testTag("clear-cache"),
+            enabled = (size ?: 0L) > 0,
+            onClick = { confirming = true },
+        ) { Text(stringResource(if (clearJob?.isActive == true) R.string.settings_clearing else R.string.settings_clear_cache)) }
+        Caption(stringResource(if (model.cacheClearFailed) R.string.settings_clear_failed else R.string.settings_cache_explanation))
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text(stringResource(R.string.settings_clear_cache_title)) },
+            text = { Text(stringResource(R.string.settings_clear_cache_detail, waiting)) },
+            confirmButton = {
+                TextButton(
+                    modifier = Modifier.testTag("clear-cache-confirm"),
+                    enabled = (size ?: 0L) > 0,
+                    onClick = {
+                        confirming = false
+                        model.clearSavedCache()
+                    },
+                ) { Text(stringResource(R.string.settings_clear_cache), color = MaterialTheme.colorScheme.error) }
             },
-        ) { Text(stringResource(if (clearing) R.string.settings_clearing else R.string.settings_clear_cache)) }
-        Caption(stringResource(if (failed) R.string.settings_clear_failed else R.string.settings_cache_explanation))
+            dismissButton = {
+                TextButton(onClick = { confirming = false }) { Text(stringResource(R.string.common_cancel)) }
+            },
+        )
     }
 }
 

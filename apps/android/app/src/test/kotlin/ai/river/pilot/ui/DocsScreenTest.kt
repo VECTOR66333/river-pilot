@@ -10,12 +10,17 @@ import ai.river.pilot.kit.Direct
 import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
+import ai.river.pilot.kit.Item
+import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ItemRequest
+import ai.river.pilot.kit.ItemState
 import ai.river.pilot.kit.Lookup
 import ai.river.pilot.kit.MergeMethod
 import ai.river.pilot.kit.MergeOutcome
 import ai.river.pilot.kit.PairingClaim
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.PlanDetail
+import ai.river.pilot.kit.Question
 import ai.river.pilot.kit.RelayClient
 import ai.river.pilot.kit.RelayRequest
 import ai.river.pilot.kit.RiverPilotAddress
@@ -103,13 +108,14 @@ class DocsScreenTest {
         documentsSupported: Boolean?,
         capabilities: Capabilities = Capabilities(documents = documentsSupported),
         threads: List<RiverPilotThread> = emptyList(),
+        items: List<Item> = emptyList(),
         onCall: suspend (name: String, args: JsonObject) -> JsonElement?,
     ): AppModel {
         PairingPreferences(app).saveAll(listOf(pairing))
         val snapshot =
             Snapshot(
                 threads = threads,
-                items = emptyList(),
+                items = items,
                 queued = emptyList(),
                 alerts = emptyMap(),
                 capabilities = capabilities,
@@ -196,6 +202,64 @@ class DocsScreenTest {
             status = ThreadStatus.Idle,
             unread = false,
         )
+
+    @Test
+    fun briefAnswersOnlyTheOwningThreadsPendingQuestion() {
+        val answers = CopyOnWriteArrayList<JsonObject>()
+        val question = Question("choice", "Which route?", listOf("North", "South"))
+        val pending =
+            Item(
+                id = "request",
+                threadId = owner.id,
+                kind = ItemKind.Question,
+                text = question.question,
+                state = ItemState.Pending,
+                request = ItemRequest("request", true, listOf(question)),
+            )
+        val other = owner.copy(id = "other")
+        val model =
+            modelWithResponder(
+                true,
+                Capabilities(documents = true, questionBatches = true),
+                listOf(owner, other),
+                listOf(
+                    pending,
+                    pending.copy(id = "done", state = ItemState.Resolved),
+                    pending.copy(id = "another", threadId = other.id),
+                    pending.copy(id = "approval", kind = ItemKind.Approval),
+                ),
+            ) { call, args ->
+                when (call) {
+                    "read_brief" ->
+                        buildJsonObject {
+                            put("id", "route")
+                            put("threadId", owner.id)
+                            put("text", "Road conditions")
+                        }
+                    "answer_question" -> buildJsonObject {}.also { answers.add(args) }
+                    else -> buildJsonObject {}
+                }
+            }
+        model.openBrief(hostId, "route")
+        compose.runOnUiThread { model.store.start() }
+        compose.setContent { RiverPilotTheme { RootScreen(model) } }
+        settled {
+            compose.onAllNodes(hasTestTag("brief-detail")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("answer").assertIsNotEnabled()
+        compose.onNodeWithTag("option-North").performScrollTo().performClick()
+        assertEquals(0, answers.size)
+        compose.onNodeWithTag("answer").performScrollTo().performClick()
+        settled { answers.isNotEmpty() }
+        val sent = answers.single()
+        assertEquals(owner.id, sent.getValue("threadId").jsonPrimitive.content)
+        assertEquals(pending.id, sent.getValue("id").jsonPrimitive.content)
+        val choice = sent.getValue("answers").jsonObject.getValue(question.id).jsonObject
+        assertEquals(
+            RiverPilotJson.parseToJsonElement("""["North"]"""),
+            choice.getValue("selected"),
+        )
+    }
 
     @Test
     fun buildOnlySendsConfirmedRevisionAndReloadsAfterRefusal() {

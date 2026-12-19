@@ -310,9 +310,10 @@ pub fn reconcile_host_identity(root: &Path, host_id: &str) -> Result<bool> {
 }
 
 fn reconcile_host_identity_unlocked(root: &Path, host_id: &str) -> Result<bool> {
+    let peers_wiped = super::reconcile_peers_host_identity(root, host_id)?;
     let path = db_path(root);
     if !path.exists() {
-        return Ok(false);
+        return Ok(peers_wiped);
     }
     let mismatch = {
         let conn = open_conn(
@@ -331,7 +332,7 @@ fn reconcile_host_identity_unlocked(root: &Path, host_id: &str) -> Result<bool> 
         super::sync_active_shares_fence_at(root)?;
         return Ok(true);
     }
-    Ok(false)
+    Ok(peers_wiped)
 }
 
 impl TeamSharingDb {

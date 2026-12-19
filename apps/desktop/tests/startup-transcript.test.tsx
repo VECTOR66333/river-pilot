@@ -673,6 +673,24 @@ it('holds a quick new thread asked for before startup loaded, then makes it in t
   expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
 });
 
+it('waits for the saved model after a failed startup read instead of using the window defaults', async () => {
+  creatingQuietly();
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  pressNewThread();
+  const recovered = startup();
+  await act(async () => pending.snapshot.reject(new Error('fixture bootstrap read failed')));
+  expect(createsOf()).toHaveLength(0);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+
+  const defaultModel = 'hosted/vendor/model-1';
+  await act(async () => {
+    recovered.complete(undefined, undefined, [], [], undefined, { defaultModel });
+  });
+  expect(createsOf()).toHaveLength(1);
+  expect(createsOf()[0][2]).toMatchObject({ model: defaultModel });
+});
+
 it('opens the folder dialog for a held quick new thread when startup brings no workspace', async () => {
   creatingQuietly();
   const pending = startup();

@@ -525,6 +525,32 @@ class PhoneStorageTest {
     }
 
     @Test
+    fun failedExplanationDeletionDoesNotEnableAnotherSend() = runTest {
+        val directory = temporary.newFolder()
+        val harness = Harness(this, storageDirectory = directory)
+        harness.connect(this)
+        val question = harness.mac().snapshot!!.items.first { it.kind == ItemKind.Question }
+        val thread = ThreadKey(Fixtures.MAC, question.threadId)
+        val drafts = QuestionDrafts(harness.store, backgroundScope)
+        val draftKey = drafts.key(thread.host, question)
+        harness.store.apply(RelayUpdate.Hosts(emptyList()))
+        drafts.explain(thread.host, question, "q1", "Clarify")
+        runCurrent()
+        val request = drafts.drafts.value.getValue(draftKey).explanations.getValue("q1")
+        val blocked = directory.walkTopDown().single { it.name == "outbox.json" }.resolveSibling("outbox.json.tmp")
+        assertTrue(blocked.mkdir())
+        harness.store.discardPending(thread, request)
+        runCurrent()
+        drafts.explain(thread.host, question, "q1", "Clarify")
+        runCurrent()
+        assertEquals(request, harness.store.pending.value.getValue(thread).single().id)
+        assertTrue(blocked.delete())
+        harness.store.discardPending(thread, request)
+        runCurrent()
+        assertTrue(drafts.drafts.value.getValue(draftKey).explanations.isEmpty())
+    }
+
+    @Test
     fun failedDeletionRemainsVisibleUntilDiskAcceptsIt() = runTest {
         val directory = temporary.newFolder()
         val harness = Harness(this, storageDirectory = directory)

@@ -311,13 +311,18 @@ pub(crate) fn configure_locked(core: &Core) {
     if listen.is_none() && !phones_on {
         CONTROL.offers.clear_with(&Refusal::new(CLOSE_OFF, "off"));
     }
-    let needs =
-        (phones_on || ssh_inbound || ssh_outbound).then(|| crate::phone_endpoint::EndpointNeeds {
+    let team_on = !shared_daemon
+        && !core.state.peers.is_shared()
+        && crate::team_sharing::team_iroh_wanted(core);
+    let needs = (phones_on || ssh_inbound || ssh_outbound || team_on).then(|| {
+        crate::phone_endpoint::EndpointNeeds {
             settings: connections.unwrap_or_default(),
             phones: phones_on,
             ssh_inbound,
             ssh_outbound,
-        });
+            team: team_on,
+        }
+    });
     crate::phone_endpoint::want(core, needs);
     CONTROL.listen.send_if_modified(|current| {
         let changed = *current != listen;

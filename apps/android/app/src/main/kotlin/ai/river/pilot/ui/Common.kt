@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.PaletteChoice
 import ai.river.pilot.R
 import ai.river.pilot.kit.Attachment
 import ai.river.pilot.kit.Attention
@@ -20,6 +21,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -36,6 +39,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -73,6 +82,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -93,11 +103,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 
@@ -129,7 +143,13 @@ private val riverPilotTypography = Typography(
 )
 
 @Composable
-fun RiverPilotTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+fun RiverPilotTheme(
+    dark: Boolean = isSystemInDarkTheme(),
+    palette: PaletteChoice = PaletteChoice.Default,
+    pureBlack: Boolean = false,
+    readingPercent: Int = 100,
+    content: @Composable () -> Unit,
+) {
     val context = LocalContext.current
     val colors = remember(context, dark, LocalConfiguration.current) {
         val base = when {
@@ -162,8 +182,18 @@ fun RiverPilotTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable 
             onErrorContainer = if (dark) Color(0xFFF7C9BD) else Color(0xFF4A1B12),
         )
     }
-    MaterialExpressiveTheme(colorScheme = colors, typography = riverPilotTypography) {
-        ProvideTextStyle(riverPilotTypography.bodyMedium, content)
+    val custom = remember(palette, dark, pureBlack) {
+        if (palette == PaletteChoice.Default && !(dark && pureBlack)) null else palette.colors(dark, pureBlack)
+    }
+    val scheme = remember(colors, custom) { custom?.material(colors) ?: colors }
+    val system = LocalDensity.current
+    val reading = remember(system, readingPercent) {
+        if (readingPercent == 100) system else Density(system.density, system.fontScale * readingPercent / 100f)
+    }
+    CompositionLocalProvider(LocalPilotColors provides custom, LocalDensity provides reading) {
+        MaterialExpressiveTheme(colorScheme = scheme, typography = riverPilotTypography) {
+            ProvideTextStyle(riverPilotTypography.bodyMedium, content)
+        }
     }
 }
 
@@ -407,58 +437,7 @@ private fun MarkdownBlockView(block: MarkdownBlock) {
                     else -> MaterialTheme.typography.titleSmall
                 }.copy(fontWeight = FontWeight.Bold),
             )
-        is MarkdownBlock.Code -> {
-            val context = LocalContext.current
-            var copied by remember(block.text) { mutableStateOf(false) }
-            LaunchedEffect(copied) {
-                if (copied) {
-                    delay(1_500)
-                    copied = false
-                }
-            }
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-            ) {
-                DisableSelection {
-                    Row(
-                        Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            block.language.orEmpty(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        TextButton(
-                            onClick = {
-                                runCatching {
-                                    context.getSystemService(ClipboardManager::class.java)
-                                        .setPrimaryClip(ClipData.newPlainText(block.language ?: "code", block.text))
-                                    copied = true
-                                }
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.heightIn(min = 32.dp),
-                        ) {
-                            Text(
-                                stringResource(if (copied) R.string.message_code_copied else R.string.message_code_copy),
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    }
-                }
-                Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    MarkableText(
-                        block, AnnotatedString(block.text), MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                    )
-                }
-            }
-        }
+        is MarkdownBlock.Code -> CodeBlock(block)
         is MarkdownBlock.Quote ->
             Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
@@ -490,6 +469,87 @@ private fun MarkdownBlockView(block: MarkdownBlock) {
                 }
             }
         MarkdownBlock.Rule -> HorizontalDivider(Modifier.fillMaxWidth())
+    }
+}
+
+@Composable
+private fun CodeBlock(block: MarkdownBlock.Code) {
+    var wrapped by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+        CodeHeader(block, wrapped, onWrap = { wrapped = !wrapped }, expanded = false) { expanded = true }
+        CodeText(block, wrapped)
+    }
+    if (expanded) {
+        Dialog(onDismissRequest = { expanded = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).testTag("expanded-code")) {
+                CodeHeader(block, wrapped, onWrap = { wrapped = !wrapped }, expanded = true) { expanded = false }
+                SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    CodeText(block, wrapped)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CodeText(block: MarkdownBlock.Code, wrapped: Boolean) {
+    val horizontal = rememberScrollState()
+    Box(if (wrapped) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
+        MarkableText(
+            block, AnnotatedString(block.text), MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CodeHeader(
+    block: MarkdownBlock.Code,
+    wrapped: Boolean,
+    onWrap: () -> Unit,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val context = LocalContext.current
+    var copied by remember(block.text) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_500)
+            copied = false
+        }
+    }
+    DisableSelection {
+        FlowRow(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp), horizontalArrangement = Arrangement.End) {
+            Text(
+                block.language.orEmpty(), Modifier.weight(1f).align(Alignment.CenterVertically), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val style = MaterialTheme.typography.labelMedium
+            val padding = PaddingValues(horizontal = 6.dp)
+            TextButton(onClick = onWrap, contentPadding = padding) {
+                Text(stringResource(if (wrapped) R.string.code_unwrap else R.string.code_wrap), style = style)
+            }
+            if (!expanded) TextButton(onClick = onToggle, contentPadding = padding) {
+                Text(stringResource(R.string.code_expand), style = style)
+            }
+            TextButton(
+                onClick = {
+                    runCatching {
+                        context.getSystemService(ClipboardManager::class.java)
+                            .setPrimaryClip(ClipData.newPlainText(block.language ?: "code", block.text))
+                        copied = true
+                    }
+                },
+                contentPadding = padding,
+            ) {
+                Text(stringResource(if (copied) R.string.message_code_copied else R.string.message_code_copy), style = style)
+            }
+            if (expanded) IconButton(onClick = onToggle) {
+                Icon(Icons.Filled.Close, stringResource(R.string.code_close))
+            }
+        }
     }
 }
 

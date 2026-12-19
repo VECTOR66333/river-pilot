@@ -128,6 +128,12 @@ impl MockShareProvider {
         self.publishes.lock().len() + self.updates.lock().len()
     }
 
+    fn uploaded_payloads(&self) -> Vec<ShareUpload> {
+        let mut out = self.publishes.lock().clone();
+        out.extend(self.updates.lock().iter().cloned());
+        out
+    }
+
     fn revoke_calls(&self) -> Vec<ShareRevoke> {
         self.revokes.lock().clone()
     }
@@ -608,6 +614,39 @@ async fn mark_private_auto_revokes_stops_sync_and_recovers_after_crash_from_tomb
     Ok(())
 }
 
+fn atomic_replace_file(target: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    let parent = target
+        .parent()
+        .expect("atomic_replace_file target must have a parent directory");
+    let tmp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
+    fs_err::write(&tmp, contents.as_ref())?;
+    #[cfg(windows)]
+    {
+        // On Windows NTFS, `MoveFileExW` onto a path currently held open by a
+        // background reconcile read can return `PermissionDenied` transiently.
+        for attempt in 0..20 {
+            match fs_err::rename(&tmp, target) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt + 1 < 20 =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    let _ = fs_err::remove_file(&tmp);
+                    return Err(err.into());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Err(err) = fs_err::rename(&tmp, target) {
+        let _ = fs_err::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Required Test 3:
 // `live_sync_preflight_failure_stops_sync_and_auto_revokes`
@@ -654,6 +693,22 @@ async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()>
     }
 
     let pub_tid = create_thread(&core, "Public Work", ws.path())?;
+    let assert_no_forbidden_bytes_uploaded = |provider: &MockShareProvider| {
+        for upload in provider.uploaded_payloads() {
+            let text = String::from_utf8_lossy(&upload.bytes);
+            assert!(
+                !text.contains(priv_pr_url)
+                    && !text.contains(&priv_tid)
+                    && !text.contains("Secret Merger Planning")
+                    && !text.contains("PRIVATE KEY MATERIAL")
+                    && !text.contains("PROTECTED SSH KEY CONTENT"),
+                "forbidden bytes were uploaded in share {} rev {}: {:?}",
+                upload.share_id,
+                upload.revision,
+                text
+            );
+        }
+    };
 
     // Subcase A: Injecting a #30936 withheld thread ID / PR URL into a live-synced file.
     let doc_a = ws.path().join("doc-a.md");
@@ -677,8 +732,9 @@ async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()>
     assert_eq!(provider.upload_count(), 1);
     assert!(core.state.shares.is_watching(&share_a));
 
-    // Inject the private PR URL into the live-synced file and trigger live-sync.
-    fs_err::write(
+    // Atomically replace the live-synced file with a leaked edit so disk state
+    // never passes through an intermediate truncated 0-byte file, and trigger live-sync.
+    atomic_replace_file(
         &doc_a,
         format!("# Leaked edit\nSee {priv_pr_url} and thread {priv_tid}\n"),
     )?;
@@ -708,11 +764,17 @@ async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()>
         "injecting withheld PR/thread ref into live-synced file must auto-revoke share"
     );
     assert!(!core.state.shares.is_watching(&share_a));
+    assert_no_forbidden_bytes_uploaded(&provider);
     assert_eq!(
         provider.upload_count(),
         1,
         "bad bytes containing withheld PR/thread ref must NEVER be uploaded"
     );
+    assert!(
+        provider.updates.lock().is_empty(),
+        "no live-sync update should occur when replacing clean v1 with withheld ref"
+    );
+    assert_eq!(provider.publishes.lock()[0].bytes, b"# Clean Version 1\n");
     assert!(
         provider
             .revoke_calls()
@@ -748,8 +810,9 @@ async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()>
         assert_eq!(provider.upload_count(), 2);
         assert!(core.state.shares.is_watching(&share_b));
 
-        fs_err::remove_file(&doc_b)?;
-        std::os::unix::fs::symlink(&ssh_key, &doc_b)?;
+        let tmp_link = ws.path().join(format!(".tmp-link-{}", Uuid::new_v4()));
+        std::os::unix::fs::symlink(&ssh_key, &tmp_link)?;
+        fs_err::rename(&tmp_link, &doc_b)?;
         (share_b, None)
     };
     #[cfg(windows)]
@@ -867,10 +930,15 @@ async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()>
         "swapping live-synced file to ProtectedDirs symlink must stop sync and auto-revoke"
     );
     assert!(!core.state.shares.is_watching(&share_b));
+    assert_no_forbidden_bytes_uploaded(&provider);
     assert_eq!(
         provider.upload_count(),
         2,
         "ProtectedDirs symlink bytes must NEVER be uploaded"
+    );
+    assert!(
+        provider.updates.lock().is_empty(),
+        "no live-sync update should occur when swapping clean doc-b to a ProtectedDirs symlink"
     );
     assert!(
         provider
@@ -961,6 +1029,7 @@ async fn live_sync_preflight_failure_stops_sync_and_auto_revokes() -> Result<()>
         revoked_c,
         "brief update mentioning withheld thread title must auto-revoke share"
     );
+    assert_no_forbidden_bytes_uploaded(&provider);
     assert_eq!(
         provider.upload_count(),
         4,
@@ -6572,6 +6641,9 @@ async fn live_sync_retries_transient_provider_unavailable_and_upload_error_witho
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
+        // Advance paused virtual time past the post-read file-stability quiet window once the
+        // blocking preflight finishes (total advance stays well below the 5s second retry).
+        tokio::time::advance(Duration::from_millis(10)).await;
     }
     assert!(
         file_synced,
@@ -13242,5 +13314,196 @@ async fn peer_revoke_and_list_reauthorize_after_mid_flight_private_or_delegation
     );
 
     owner.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_sync_waits_for_file_stability_before_uploading_truncated_or_partial_write()
+-> Result<()> {
+    use notify::event::{AccessKind, AccessMode, DataChange, EventKind, ModifyKind};
+
+    // Watcher event filter must wake on `Close(Write)` (Linux `IN_CLOSE_WRITE`) while still
+    // ignoring read-only opens/closes so our own preflight reads never re-trigger the watcher.
+    assert!(crate::artifact_shares::should_wake_watcher_for_event_kind(
+        EventKind::Access(AccessKind::Close(AccessMode::Write))
+    ));
+    assert!(!crate::artifact_shares::should_wake_watcher_for_event_kind(
+        EventKind::Access(AccessKind::Close(AccessMode::Read))
+    ));
+    assert!(!crate::artifact_shares::should_wake_watcher_for_event_kind(
+        EventKind::Access(AccessKind::Open(AccessMode::Any))
+    ));
+    assert!(crate::artifact_shares::should_wake_watcher_for_event_kind(
+        EventKind::Modify(ModifyKind::Data(DataChange::Any))
+    ));
+
+    let root = tempfile::tempdir()?;
+    let ws = tempfile::tempdir()?;
+    let (core, events) = make_core(root.path())?;
+    let provider = MockShareProvider::new("cloud-a", "Cloud Provider A");
+    core.state.shares.set_test_providers(vec![provider.clone()]);
+
+    let priv_tid = create_thread(&core, "Secret Stability Thread", ws.path())?;
+    let priv_pr_url = "https://github.com/acme/private-repo/pull/9911";
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&priv_tid, "private", true)?;
+        store.save_pr(
+            &priv_tid,
+            json!({
+                "id": priv_pr_url,
+                "url": priv_pr_url,
+                "owner": "acme",
+                "name": "private-repo",
+                "number": 9911,
+                "state": "OPEN",
+                "title": "Secret Stability PR",
+                "threadId": priv_tid,
+            }),
+        )?;
+    }
+
+    let pub_tid = create_thread(&core, "Public Stability Thread", ws.path())?;
+    let doc = ws.path().join("in-place.md");
+    fs_err::write(&doc, "# Clean V1\n")?;
+    let created = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "in-place.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_id = created["share"]["id"].as_str().unwrap().to_owned();
+    core.state.shares.stop_watcher(&share_id);
+    assert_eq!(provider.upload_count(), 1);
+
+    // 1. Clean edit following an in-place truncate (`O_TRUNC` -> `write`): preflight reads the
+    //    0-byte intermediate file, then the writer finishes before stability re-check. Live-sync
+    //    must discard the 0-byte read and upload ONLY `# Complete V2\n`.
+    fs_err::write(&doc, "")?;
+    let (entered, release) = core
+        .state
+        .shares
+        .arm_before_live_sync_stability_recheck_hook();
+    let sync_core = core.clone();
+    let sync_share_id = share_id.clone();
+    let sync_task = tokio::spawn(async move { sync_live_share(&sync_core, &sync_share_id).await });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("timed out waiting for stability recheck gate on truncated clean edit")?;
+    fs_err::write(&doc, "# Complete V2\n")?;
+    let _ = release.send(());
+    assert!(
+        sync_task.await??,
+        "stabilized clean edit after intermediate truncate must upload"
+    );
+    assert_eq!(provider.upload_count(), 2);
+    {
+        let updates = provider.updates.lock();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].bytes, b"# Complete V2\n",
+            "truncated 0-byte intermediate state must never be uploaded"
+        );
+    }
+
+    // 2. Withheld secret edit following an in-place truncate: preflight reads the 0-byte
+    //    intermediate file, then the writer finishes writing the withheld PR URL / thread ID
+    //    before stability re-check. Live-sync must discard the 0-byte read, re-preflight the
+    //    secret bytes, auto-revoke, and upload NEITHER the 0-byte file NOR the secret.
+    fs_err::write(&doc, "")?;
+    let (entered2, release2) = core
+        .state
+        .shares
+        .arm_before_live_sync_stability_recheck_hook();
+    let sync_core2 = core.clone();
+    let sync_share_id2 = share_id.clone();
+    let sync_task2 =
+        tokio::spawn(async move { sync_live_share(&sync_core2, &sync_share_id2).await });
+    tokio::time::timeout(Duration::from_secs(5), entered2)
+        .await
+        .expect("timed out waiting for stability recheck gate on truncated secret edit")?;
+    fs_err::write(
+        &doc,
+        format!("# Leaked V3\nSee {priv_pr_url} and {priv_tid}\n"),
+    )?;
+    let _ = release2.send(());
+    assert!(
+        !sync_task2.await??,
+        "withheld edit following intermediate truncate must fail preflight and not upload"
+    );
+    events
+        .wait_until(
+            "auto-revoke after truncated secret write",
+            || {
+                get_share(&core.state.store.lock(), &share_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.state == ShareState::Revoked)
+            },
+            || {
+                format!(
+                    "state={:?}",
+                    get_share(&core.state.store.lock(), &share_id)
+                        .ok()
+                        .flatten()
+                        .map(|r| r.state)
+                )
+            },
+        )
+        .await;
+    assert_eq!(
+        provider.upload_count(),
+        2,
+        "neither the intermediate 0-byte state nor the withheld ref may be uploaded"
+    );
+    for upload in provider.uploaded_payloads() {
+        let text = String::from_utf8_lossy(&upload.bytes);
+        assert!(
+            !upload.bytes.is_empty(),
+            "empty truncated bytes were uploaded"
+        );
+        assert!(
+            !text.contains(priv_pr_url) && !text.contains(&priv_tid),
+            "withheld ref leaked in upload: {text:?}"
+        );
+    }
+
+    // 3. A file that is genuinely emptied and remains stable still live-syncs as 0 bytes.
+    let doc_empty = ws.path().join("genuinely-empty.md");
+    fs_err::write(&doc_empty, "# Non-empty\n")?;
+    let created_empty = handle(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: pub_tid.clone(),
+            operation: "share_create".into(),
+            input: Some(json!({
+                "provider": "cloud-a",
+                "targetKind": "file",
+                "targetRef": "genuinely-empty.md",
+                "liveSync": true,
+            })),
+        },
+    )
+    .await?;
+    let share_empty = created_empty["share"]["id"].as_str().unwrap().to_owned();
+    core.state.shares.stop_watcher(&share_empty);
+    fs_err::write(&doc_empty, "")?;
+    assert!(
+        sync_live_share(&core, &share_empty).await?,
+        "genuinely emptied file that stays stable must still live-sync"
+    );
+    assert_eq!(provider.updates.lock().last().unwrap().bytes, b"");
+
+    core.state.agent.shutdown();
     Ok(())
 }

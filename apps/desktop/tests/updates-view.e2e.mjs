@@ -458,4 +458,30 @@ describe('Transcript spans', () => {
     assert.equal(settled.active, null, JSON.stringify(settled));
     assert.match(settled.text, /^\d+ events? · Worked for \S+$/, settled.text);
   });
+
+  it('shows Working below the waiting message after a file write is approved', async () => {
+    const threadId = randomUUID();
+    const setEdits = (edits) =>
+      invoke('act', { action: { action: 'set_config', patch: { policy: { edits } } } });
+    const previous = (await invoke('snapshot')).config.policy.edits;
+    await setEdits('ask');
+    try {
+      await create(threadId, 'Approve a file');
+      await $(`.thread-row[data-thread="${threadId}"] .thread-select`).click();
+      await invoke('act', {
+        action: { action: 'send', id: threadId, prompt: 'write approval fixture' },
+      });
+      await $('button=Allow once').waitForDisplayed();
+      await $('.message.assistant [aria-label="Fork from this message"]').waitForExist();
+      await $('button=Allow once').click();
+      await browser.waitUntil(() => gateWaiting('write-reply'));
+      const working = $('.status-slot [data-status-current="working"]');
+      await working.waitForDisplayed();
+      await release('write-reply');
+      await browser.waitUntil(async () => (await thread(threadId)).status === 'idle');
+      await working.waitForExist({ reverse: true });
+    } finally {
+      await setEdits(previous);
+    }
+  });
 });

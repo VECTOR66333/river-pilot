@@ -1,0 +1,16 @@
+<resources>
+    <string name="palette_default">Default</string>
+    <string name="palette_river_pilot">River Pilot</string>
+    <string name="palette_sakura">Sakura</string>
+    <string name="palette_clearwater">Clearwater</string>
+    <string name="palette_genesis">Genesis</string>
+    <string name="settings_theme">Theme</string>
+    <string name="settings_pure_black">Pure black</string>
+    <string name="settings_pure_black_detail">Use a black background in dark mode.</string>
+    <string name="settings_reading_size">Text size</string>
+    <string name="settings_reading_percent">%1$d%%</string>
+    <string name="settings_reading_sample">All checks passed. Ready to open the pull request?</string>
+    <string name="settings_waiting_to_send">Waiting to send</string>
+    <string name="settings_clear_cache_title">Clear the local cache?</string>
+    <string name="settings_clear_cache_detail">This removes saved conversations from this phone. Paired computers and queued messages are kept.\n\nWaiting to send: %1$d</string>
+</resources>

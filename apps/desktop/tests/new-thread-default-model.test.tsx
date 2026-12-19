@@ -320,11 +320,12 @@ it('clamps NewThread effort against the dialog’s currently selected host catal
     throw new Error(`Unexpected operation: ${operation}`);
   });
 
-  await act(async () => {
+  const renderLocal = (loadingSettings: boolean) =>
     root.render(
       <NewThread
+        loadingSettings={loadingSettings}
         config={{ ...defaultConfig, defaultModel: modelId, defaultEffort: 'xhigh' }}
-        model={modelId}
+        model={loadingSettings ? defaultConfig.defaultModel : modelId}
         effort="xhigh"
         threads={[]}
         warps={[]}
@@ -333,7 +334,7 @@ it('clamps NewThread effort against the dialog’s currently selected host catal
         close={vi.fn()}
       />,
     );
-  });
+  await act(async () => renderLocal(true));
   await act(async () => {
     await Promise.resolve();
     await Promise.resolve();
@@ -363,6 +364,12 @@ it('clamps NewThread effort against the dialog’s currently selected host catal
     titleInput.dispatchEvent(new Event('input', { bubbles: true }));
   });
   const form = container.querySelector<HTMLFormElement>('form.new-thread-form')!;
+  // The dialog opens immediately, but cannot submit the placeholder model.
+  await act(async () => {
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  expect(createdInputs).toHaveLength(0);
+  await act(async () => renderLocal(false));
   await act(async () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   });

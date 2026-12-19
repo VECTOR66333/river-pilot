@@ -107,12 +107,19 @@ others; your own providers open **Settings → Providers**. Either way only
 adds providers, so the other can be added later, and setup ends once a
 configured provider answers.
 
-The default model (`defaultModel`) is one a configured provider serves. When
-none lists the one set, first run replaces it as it ends, and a new thread
-takes in its place: the recommended model of the first-run preset you signed
-in to, else of the first configured provider (each preset's
-`recommendedModel`), else the first chat model that provider lists. These are
-the starting entries, as `config.toml` holds them:
+Choose **Settings → Agent → Model for new threads** to set `defaultModel`.
+New threads keep that model even if the provider stops listing it. If it’s
+unavailable, you can pick another model for one thread without changing the
+default. If you edit `config.toml` directly, use an exact model ID, not a
+nickname. Include the provider (`provider/model`) to pin `gpt-5.5` or
+`claude-opus-5-5`. Older installers wrote those bare IDs even when you
+hadn’t chosen a model, so River Pilot treats them as automatic.
+
+If you haven’t chosen a model and no provider lists the built-in default,
+River Pilot looks for a provider’s recommended model or another available
+chat model. It doesn’t save that choice to `config.toml`.
+
+These are the starting entries in `config.toml`:
 
 ```toml
 [[providers]]

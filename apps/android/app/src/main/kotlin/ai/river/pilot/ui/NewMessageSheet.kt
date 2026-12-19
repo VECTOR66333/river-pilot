@@ -115,8 +115,12 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
     val online = host?.hasCurrentSnapshot == true && connection == ConnectionState.Open
     val canStart = host?.snapshot?.capabilities?.newThreads == true && (online || queues)
     val attached = draftState.attachments
+    val canAttach = recipientId == null && canStart && online && host?.snapshot?.capabilities?.attachments == true
     val attacher = if (draftState.ready && hostId != null) {
-        rememberAttacher(store, hostId, NewThreadRequest.ATTACHMENT_LIMIT - attached.size) { file ->
+        rememberAttacher(
+            store, hostId, enabled = canAttach,
+            room = NewThreadRequest.ATTACHMENT_LIMIT - attached.size,
+        ) { file ->
             if (draftState.creation?.host == hostId) draftState.attachments = draftState.attachments + file
         }
     } else null
@@ -291,7 +295,7 @@ fun NewMessageSheet(model: AppModel, initial: NewThreadOptions? = null, onDismis
                     }
                     if (recipientId == null && options != null && host != null && canStart) item {
                         CreationChoices(model, host, options, enabled = !locked, online = online, onChoose = ::choose)
-                        if (online && host.snapshot?.capabilities?.attachments == true && attacher != null) {
+                        if (canAttach && attacher != null) {
                             TextButton(
                                 onClick = { choose(options); attacher.attach() },
                                 enabled = !locked && attached.size < NewThreadRequest.ATTACHMENT_LIMIT,

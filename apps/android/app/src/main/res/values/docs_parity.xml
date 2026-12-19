@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="docs_other_computer">Another computer</string>
+    <string name="docs_retry_computer">Retry %1$s</string>
+    <string name="docs_brief_load_failed">Could not open this brief.</string>
+    <string name="docs_filter_all">All %1$d</string>
+    <string name="docs_filter_unread">Unread %1$d</string>
+    <string name="docs_filter_archived">Archived %1$d</string>
+    <string name="docs_all_archived">Every brief is archived.</string>
+    <string name="docs_all_read">You’ve read every brief.</string>
+    <string name="docs_no_archived">No archived briefs.</string>
+    <string name="docs_archive">Archive</string>
+    <string name="docs_unarchive">Unarchive</string>
+    <string name="docs_brief_actions">Actions for %1$s</string>
+    <plurals name="docs_unread_briefs">
+        <item quantity="one">%1$d unread brief</item>
+        <item quantity="other">%1$d unread briefs</item>
+    </plurals>
+    <string name="docs_build_waiting">The thread is waiting for an answer. Answer it and let the thread finish before building.</string>
+    <string name="docs_build_busy">Wait for the thread to finish before building.</string>
+    <string name="docs_build_queued">Wait for the thread’s queued requests to finish before building.</string>
+    <string name="docs_build_inactive">Activate the thread and finish workspace setup before building.</string>
+
+    <string name="brief_body_unavailable">Open this brief on your computer to read its contents.</string>
+    <string name="brief_body_rich">Rich</string>
+    <string name="brief_body_markdown">Markdown</string>
+    <string name="brief_previous">Previous brief</string>
+    <string name="brief_next">Next brief</string>
+    <string name="brief_position">%1$d of %2$d</string>
+    <string name="brief_updated">Updated %1$s</string>
+
+    <string name="search_scope">Threads, briefs, plans, pull requests and results.</string>
+    <string name="search_retry_documents">Document results incomplete. Retry %1$s</string>
+</resources>

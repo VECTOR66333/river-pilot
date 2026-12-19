@@ -310,6 +310,10 @@ fun ThreadScreen(
                             Icon(Icons.Filled.Search, stringResource(R.string.find_in_thread))
                         }
                         var menu by remember(key) { mutableStateOf(false) }
+                        var choosingAlerts by rememberSaveable(key.host, key.thread) { mutableStateOf(false) }
+                        if (choosingAlerts) ThreadNotificationDialog(model.alerts, key) { choosingAlerts = false }
+                        var renaming by remember(key) { mutableStateOf(false) }
+                        if (renaming) RenameThreadDialog(store, key) { renaming = false }
                         Box {
                             IconButton(onClick = { menu = true }, enabled = !changingReadState, modifier = Modifier.testTag("thread-menu")) {
                                 if (changingReadState) {
@@ -333,6 +337,14 @@ fun ThreadScreen(
                                         },
                                         modifier = Modifier.testTag("menu-open-pr"),
                                     )
+                                }
+                                if (key.host in pairedHostIds) DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.thread_alerts)) },
+                                    onClick = { menu = false; choosingAlerts = true },
+                                    modifier = Modifier.testTag("menu-thread-alerts"),
+                                )
+                                if (host.id == key.host && host.canRenameThread(key.thread) && connection == ConnectionState.Open) {
+                                    RenameThreadMenuItem { menu = false; renaming = true }
                                 }
                                 DropdownMenuItem(text = { Text(stringResource(R.string.nav_settings)) }, onClick = { menu = false; onSettings() })
                                 // Only where the computer sent the thread's settings: the picker sends all three back.
@@ -1294,8 +1306,10 @@ private fun ConversationComposerBar(
     val keyboard = LocalSoftwareKeyboardController.current
     if (single == null && queueFailed) Text(stringResource(R.string.send_storage_failed), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
     if (single == null) MessageDraftProblem(draftState)
-    val attacher = rememberAttacher(store, key.host) { draftState.attachments = draftState.attachments + it }
     val canAttach = single == null && snapshot.capabilities?.attachments == true
+    val attacher = rememberAttacher(store, key.host, enabled = canAttach && draftState.ready && online) {
+        draftState.attachments = draftState.attachments + it
+    }
     val sendable = draftState.canSubmit && (draft.isNotBlank() || attached.isNotEmpty()) && !attacher.busy && (online || store.queuesSends(key))
 
     fun sendMessage(delivery: Delivery) {

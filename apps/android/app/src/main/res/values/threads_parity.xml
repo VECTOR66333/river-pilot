@@ -1,0 +1,15 @@
+<resources>
+    <string name="thread_row_pr">Pull request %1$d, %2$s</string>
+    <string name="thread_row_pr_status">Pull request, %1$s</string>
+    <string name="thread_peek_latest">Peek latest</string>
+    <string name="thread_rename">Rename…</string>
+    <string name="thread_rename_title">Rename thread</string>
+    <string name="thread_rename_field">Title</string>
+    <string name="thread_rename_saving">Saving…</string>
+    <string name="thread_rename_failed">Couldn’t save the title. Check the connection and try again.</string>
+    <string name="thread_rename_unavailable">This computer is unavailable for renaming. Reconnect or update River Pilot on the computer.</string>
+    <string name="thread_archive_options">Options for %1$s</string>
+    <string name="wide_select_thread">Select a thread</string>
+    <string name="wide_list_width">Thread list width</string>
+    <string name="wide_list_width_value">%1$d dp</string>
+</resources>

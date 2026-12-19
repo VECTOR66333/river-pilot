@@ -8,6 +8,10 @@ mod auth_dto_tests;
 pub mod config;
 pub mod db;
 pub mod dto;
+pub mod iroh_protocol;
+#[cfg(test)]
+mod iroh_tests;
+pub mod peers_config;
 pub mod routing;
 pub mod rpcs;
 #[cfg(test)]
@@ -30,7 +34,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{app::Core, model::Thread};
 
-pub use self::{allowlist::*, auth::*, config::*, db::*, dto::*, routing::*, tool::*};
+pub use self::{
+    allowlist::*, auth::*, config::*, db::*, dto::*, iroh_protocol::*, peers_config::*, routing::*,
+    tool::*,
+};
 
 pub const LOCAL_ONLY_FLAG: &str = "local_only";
 pub const EVENT: &str = "river-pilot-team-shares-changed";
@@ -695,12 +702,22 @@ pub(crate) fn sync_active_shares_fence_at(root: &Path) -> Result<()> {
 
 pub(crate) fn on_clear_local_history(root: &Path, keep_host_identity: bool) -> Result<()> {
     let _g = rpcs::lock_share_mutations();
-    if keep_host_identity && let Some(mut db) = TeamSharingDb::open_if_exists(root)? {
-        db.clear_history_preserving_identity()?;
+    if keep_host_identity {
+        if let Some(mut db) = TeamSharingDb::open_if_exists(root)? {
+            db.clear_history_preserving_identity()?;
+        }
     } else {
         db::remove_sidecars(root)?;
+        remove_peers_file(root)?;
     }
-    sync_active_shares_fence_at(root)
+    sync_active_shares_fence_at(root)?;
+    // Update-then-revoke order: clear persisted/cached authorization BEFORE revoking live lines.
+    shared_offers(root).cancel_offer();
+    shared_lines(root).revoke_all(&river_pilot_net::Close::new(
+        river_pilot_net::CloseCode::TEAM_REVOKED,
+        "Team history cleared",
+    ));
+    Ok(())
 }
 
 pub(crate) fn on_thread_purged(root: &Path, thread_id: &str) -> Result<()> {
@@ -2138,18 +2155,20 @@ pub fn enqueue_external_turn(
                 input.external_request_id
             );
         } else {
-            let (msg, _) = store.enqueue_request(
-                input.thread_id,
-                framed,
-                Vec::new(),
-                Vec::new(),
-                crate::delegation::Caller::external_team(
-                    input.caller,
-                    input.share_id,
-                    input.external_request_id,
-                ),
-                Some(request_uuid),
-            )?;
+            let (msg, _) = store.with_durable_commit(|store| {
+                store.enqueue_request(
+                    input.thread_id,
+                    framed,
+                    Vec::new(),
+                    Vec::new(),
+                    crate::delegation::Caller::external_team(
+                        input.caller,
+                        input.share_id,
+                        input.external_request_id,
+                    ),
+                    Some(request_uuid),
+                )
+            })?;
             (msg.id, true)
         }
     };

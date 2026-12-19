@@ -488,6 +488,8 @@ data class Capabilities(
     val queueAfterTurn: Boolean? = null,
     val mergePr: Boolean? = null,
     val buildPlan: Boolean? = null,
+    /** Only hosts that advertise this accept `set_title` from a phone. */
+    val titleEdits: Boolean? = null,
 )
 
 /** One model of the `models` result, with the choices the desktop's picker offers for it. */
@@ -758,6 +760,11 @@ data class Snapshot(
         sidebarThreads.orEmpty().associateByFirst { it.id }
     }
 
+    /** Count pending requests and alerts once per owner snapshot, not once per visible row. */
+    val waitingByThread: Map<String, Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        items.asSequence().filter { it.isPendingRequest }.groupingBy { it.threadId }.eachCountTo(alerts.toMutableMap())
+    }
+
     val threadsWithApproval: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         items.asSequence().filter { it.kind == ItemKind.Approval && it.isPendingRequest }.map { it.threadId }.toSet()
     }
@@ -869,6 +876,8 @@ sealed interface Action {
 
     data class SetUnread(val threadId: String, val unread: Boolean) : Action
 
+    data class SetTitle(val threadId: String, val title: String) : Action
+
     data class SetPlacement(val threadId: String, val placement: Placement) : Action
 
     data class CancelTool(val threadId: String, val call: String) : Action
@@ -965,6 +974,11 @@ sealed interface Action {
                         put("action", "set_unread")
                         put("id", action.threadId)
                         put("unread", action.unread)
+                    }
+                    is SetTitle -> {
+                        put("action", "set_title")
+                        put("id", action.threadId)
+                        put("title", action.title)
                     }
                     is SetPlacement -> {
                         put("action", "set_placement")

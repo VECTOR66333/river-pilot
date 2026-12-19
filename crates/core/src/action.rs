@@ -1369,6 +1369,7 @@ pub(crate) async fn dispatch_with_receipt(
                     );
                 } else {
                     let _ = crate::team_sharing::rpcs::sync_share_fence(core);
+                    crate::phones::configure(core);
                 }
             }
             if !revoked.is_empty() {
@@ -1598,6 +1599,7 @@ pub(crate) async fn dispatch_with_receipt(
             if !stop_external.is_empty() {
                 crate::team_sharing::finish_revoked_external_turns(core, &stop_external).await;
             }
+            crate::phones::configure(core);
             crate::warps::emit_warps(core)?;
             crate::warps::emit_threads(core, &threads)?;
             if !matches!(actor, Actor::Peer(_)) {

@@ -68,6 +68,7 @@ export function NewThread({
   model,
   effort,
   config,
+  loadingSettings,
   initialHost,
   extensionMetadata,
 }: {
@@ -84,6 +85,7 @@ export function NewThread({
   model: string;
   effort: string;
   config: Config;
+  loadingSettings?: boolean;
   extensionMetadata?: ExtensionMetadata | null;
 }) {
   const hosts = useHosts();
@@ -328,6 +330,7 @@ export function NewThread({
     }
   }
   const ready =
+    !loadingSettings &&
     Boolean(project) &&
     projectInput.trim() === project?.root &&
     Boolean(cwd) &&
@@ -544,7 +547,7 @@ export function NewThread({
           <ImportSessions
             key={project?.root}
             candidates={candidates}
-            disabled={saving || !cwd}
+            disabled={saving || loadingSettings || !cwd}
             importSession={(candidate) => void importSession(candidate)}
           />
         )}

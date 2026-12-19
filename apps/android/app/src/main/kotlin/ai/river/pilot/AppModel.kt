@@ -1,8 +1,10 @@
 package ai.river.pilot
 
 import ai.river.pilot.kit.ApkDownloadClient
+import ai.river.pilot.kit.BriefDetail
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardStore
+import ai.river.pilot.kit.DocRef
 import ai.river.pilot.kit.DocsStore
 import ai.river.pilot.kit.Direct
 import ai.river.pilot.kit.DirectLink
@@ -68,6 +70,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -106,12 +109,26 @@ sealed interface AppRoute {
         override val host: String get() = key.host
     }
 
-    data class Plan(override val host: String, val id: String) : AppRoute
+    data class Plan(override val host: String, val id: String, val owner: String = host) : AppRoute
 
-    data class Brief(override val host: String, val id: String) : AppRoute
+    data class Brief(override val host: String, val id: String, val pages: List<DocRef> = listOf(DocRef(host, id))) : AppRoute {
+        val ref = pages.firstOrNull { it.host == host && it.id == id } ?: DocRef(host, id)
+        // The stack owns the body, never the saved-state Bundle or an unbounded cache.
+        internal var lastRead: BriefDetail? = null
+    }
 }
 
 enum class Appearance { System, Light, Dark }
+
+enum class PaletteChoice(@get:StringRes val label: Int) {
+    Default(R.string.palette_default),
+    RiverPilot(R.string.palette_river_pilot),
+    Sakura(R.string.palette_sakura),
+    Clearwater(R.string.palette_clearwater),
+    Genesis(R.string.palette_genesis),
+}
+
+internal val readingPercentRange = 85..130 step 5
 
 /** The unpaired computer an Add a computer flow was opened for. */
 data class PairingTarget(
@@ -172,7 +189,9 @@ class AppModel(
     )
 
     val dashboard = DashboardStore()
-    val docs = DocsStore()
+    val docs = DocsStore(preferences.getString("brief-marks", null)) { marks ->
+        preferences.edit { putString("brief-marks", marks) }
+    }
     var selectedPR by mutableStateOf<HostedPR?>(null)
 
     // Confirmed actions live beyond the screen that submitted them.
@@ -398,6 +417,48 @@ class AppModel(
     fun chooseAppearance(value: Appearance) {
         appearance = value
         preferences.edit { putString("appearance", value.name) }
+    }
+
+    var palette by mutableStateOf(PaletteChoice.entries.firstOrNull { it.name == preferences.getString("palette", null) } ?: PaletteChoice.Default)
+        private set
+    var pureBlack by mutableStateOf(preferences.getBoolean("pureBlack", false))
+        private set
+    var readingPercent by mutableIntStateOf(preferences.getInt("readingPercent", 100).takeIf { it in readingPercentRange } ?: 100)
+        private set
+
+    fun choosePalette(value: PaletteChoice) {
+        palette = value
+        preferences.edit { putString("palette", value.name) }
+    }
+
+    fun choosePureBlack(value: Boolean) {
+        pureBlack = value
+        preferences.edit { putBoolean("pureBlack", value) }
+    }
+
+    fun chooseReadingPercent(value: Int) {
+        require(value in readingPercentRange)
+        readingPercent = value
+        preferences.edit { putInt("readingPercent", value) }
+    }
+
+    var cacheClearJob by mutableStateOf<Job?>(null)
+        private set
+    var cacheClearFailed by mutableStateOf(false)
+        private set
+
+    // A confirmed clear must finish even if the row scrolls away or Settings closes.
+    fun clearSavedCache() {
+        if (cacheClearJob?.isActive == true) return
+        cacheClearFailed = false
+        cacheClearJob = scope.launch {
+            try {
+                store.clearSavedCache()
+            } catch (problem: IOException) {
+                store.error.value = problem.message
+                cacheClearFailed = true
+            }
+        }
     }
 
     /** Settings covers every other screen, so opening a thread closes it. */
@@ -1144,7 +1205,14 @@ class AppModel(
         if (selectedPR?.hostId == hostId || selectedPR?.threadKey?.host == hostId) selectedPR = null
         dashboard.forget(hostId)
         for (tab in paths.keys.toList()) {
-            paths[tab] = paths[tab].orEmpty().filterNot { it.host == hostId }
+            paths[tab] = paths[tab].orEmpty().mapNotNull { route ->
+                when {
+                    route.host == hostId -> null
+                    route is AppRoute.Brief && route.pages.any { it.host == hostId } ->
+                        route.copy(pages = route.pages.filterNot { it.host == hostId }).also { it.lastRead = route.lastRead }
+                    else -> route
+                }
+            }
         }
     }
 
@@ -1306,6 +1374,13 @@ class AppModel(
             target.hostName?.let { putString("pairingTargetHostName", it) }
         }
         for ((tab, stack) in paths) {
+            putStringArrayList("owners_${tab.name}", ArrayList(stack.map {
+                when (it) {
+                    is AppRoute.Plan -> it.owner
+                    is AppRoute.Brief -> it.ref.owner
+                    is AppRoute.Thread -> it.host
+                }
+            }))
             putStringArrayList(
                 "routes_${tab.name}",
                 ArrayList(
@@ -1322,19 +1397,28 @@ class AppModel(
     }
 
     internal fun restoreNavigation(state: Bundle) {
+        // Activity recreation retains the application model. Keep the open reader and
+        // its frozen page order without parceling document bodies or an entire library.
+        val retained = paths.toMap()
         paths.clear()
         for (tab in AppTab.entries) {
             val typed = state.getStringArrayList("routes_${tab.name}")
             if (typed != null) {
+                val owners = state.getStringArrayList("owners_${tab.name}")
                 paths[tab] =
-                    typed.chunked(3).mapNotNull { parts ->
-                        val kind = parts.getOrNull(0) ?: return@mapNotNull null
-                        val host = parts.getOrNull(1) ?: return@mapNotNull null
-                        val id = parts.getOrNull(2) ?: return@mapNotNull null
+                    typed.chunked(3).mapIndexedNotNull { index, parts ->
+                        val kind = parts.getOrNull(0) ?: return@mapIndexedNotNull null
+                        val host = parts.getOrNull(1) ?: return@mapIndexedNotNull null
+                        val id = parts.getOrNull(2) ?: return@mapIndexedNotNull null
+                        val owner = owners?.getOrNull(index) ?: host
                         when (kind) {
                             "thread" -> AppRoute.Thread(ThreadKey(host, id))
-                            "plan" -> AppRoute.Plan(host, id)
-                            "brief" -> AppRoute.Brief(host, id)
+                            "plan" -> AppRoute.Plan(host, id, owner)
+                            "brief" -> {
+                                val ref = DocRef(host, id, owner)
+                                (retained[tab]?.getOrNull(index) as? AppRoute.Brief)?.takeIf { it.ref == ref }
+                                    ?: AppRoute.Brief(host, id, listOf(ref))
+                            }
                             else -> null
                         }
                     }
@@ -1408,12 +1492,19 @@ class AppModel(
         openRoute(AppRoute.Thread(key))
     }
 
-    fun openPlan(hostId: String, id: String) {
-        openRoute(AppRoute.Plan(hostId, id))
+    fun openPlan(hostId: String, id: String, owner: String = hostId) {
+        openRoute(AppRoute.Plan(hostId, id, owner))
     }
 
-    fun openBrief(hostId: String, id: String) {
-        openRoute(AppRoute.Brief(hostId, id))
+    fun openBrief(hostId: String, id: String, pages: List<DocRef> = listOf(DocRef(hostId, id))) {
+        openRoute(AppRoute.Brief(hostId, id, pages))
+    }
+
+    /** Replace the reader so Back returns to the grid, not every previously read page. */
+    internal fun pageBrief(route: AppRoute.Brief, index: Int) {
+        val next = route.pages.getOrNull(index) ?: return
+        if (currentRoute != route) return
+        paths[selectedTab] = paths[selectedTab].orEmpty().dropLast(1) + route.copy(host = next.host, id = next.id)
     }
 
     private fun openRoute(destination: AppRoute) {

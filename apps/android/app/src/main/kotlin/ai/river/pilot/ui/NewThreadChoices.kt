@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.R
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.ModelList
 import ai.river.pilot.kit.NewThreadOptions
@@ -15,18 +16,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -207,6 +216,23 @@ internal fun CreationChoices(
         }
 }
 
+/** Keep recency within each group, but put exact folder names ahead of path matches. */
+internal fun recentFolderMatches(recent: List<String>, query: String): List<String> {
+    val term = query.trim()
+    if (term.isEmpty()) return recent.take(12)
+    val (exact, other) =
+        recent
+            .filter { it.contains(term, ignoreCase = true) }
+            .partition {
+                it.trimEnd('/', '\\')
+                    .substringAfterLast('/')
+                    .substringAfterLast('\\')
+                    .equals(term, ignoreCase = true)
+            }
+    return exact + other
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FolderPicker(
     store: ThreadStore,
@@ -220,8 +246,11 @@ private fun FolderPicker(
     var attempt by remember { mutableIntStateOf(0) }
     var folder by remember(path, attempt, online) { mutableStateOf<RemoteFolder?>(null) }
     var failed by remember(path, attempt, online) { mutableStateOf(false) }
-    var recent by remember { mutableStateOf<List<String>>(emptyList()) }
-    LaunchedEffect(host.id) {
+    var query by remember(host.id) { mutableStateOf("") }
+    var recent by remember(host.id) { mutableStateOf<List<String>>(emptyList()) }
+    val matches = remember(recent, query) { recentFolderMatches(recent, query) }
+    // Take one list per picker session, including the first snapshot on a cold connection.
+    LaunchedEffect(host.id, host.snapshot != null) {
         recent =
             withContext(Dispatchers.Default) {
                 host.snapshot
@@ -231,7 +260,6 @@ private fun FolderPicker(
                     .map { it.cwd }
                     .filter { it.isNotBlank() }
                     .distinct()
-                    .take(12)
             }
     }
     LaunchedEffect(host.id, path, attempt, online) {
@@ -245,14 +273,52 @@ private fun FolderPicker(
         }
     }
     val current = folder
-    AlertDialog(
+    val list = rememberLazyListState()
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("Folder") },
-        text = {
+        sheetState =
+            rememberBottomSheetState(
+                SheetValue.Hidden,
+                setOf(SheetValue.Hidden, SheetValue.Expanded),
+            ),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().imePadding().padding(horizontal = RiverPilotMetrics.pageMargin),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Folder", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+                if (query.isBlank()) {
+                    TextButton(
+                        enabled = current != null,
+                        onClick = { current?.let { onChoose(it.path) } },
+                    ) {
+                        Text("Use this folder")
+                    }
+                }
+            }
+            RiverPilotTextField(
+                query,
+                {
+                    query = it
+                    list.requestScrollToItem(0)
+                },
+                stringResource(R.string.folder_search_recent),
+                Modifier.fillMaxWidth().testTag("recent-folder-search"),
+            )
             LazyColumn(
-                Modifier.heightIn(max = 400.dp),
+                Modifier.fillMaxWidth().heightIn(max = 400.dp),
+                state = list,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (query.isNotBlank()) {
+                    if (matches.isEmpty()) item { Text(stringResource(R.string.folder_no_matches)) }
+                    items(matches) { used ->
+                        TextButton(onClick = { onChoose(used) }) { Text(used) }
+                    }
+                    return@LazyColumn
+                }
                 item { TextButton(onClick = { onChoose(null) }) { Text("Use default folder") } }
                 if (current != null) {
                     item { Text(current.path) }
@@ -276,19 +342,10 @@ private fun FolderPicker(
                 else if (online) item { Text("Loading folders…") }
                 if (recent.isNotEmpty())
                     item { Text("Recent folders", style = MaterialTheme.typography.titleSmall) }
-                items(recent) { used -> TextButton(onClick = { onChoose(used) }) { Text(used) } }
+                items(matches) { used -> TextButton(onClick = { onChoose(used) }) { Text(used) } }
             }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = current != null,
-                onClick = { current?.let { onChoose(it.path) } },
-            ) {
-                Text("Use this folder")
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+        }
+    }
 }
 
 @Composable

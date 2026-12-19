@@ -1,0 +1,239 @@
+package ai.river.pilot.ui
+
+import ai.river.pilot.kit.DashboardPR
+import ai.river.pilot.kit.MobileDashboard
+import ai.river.pilot.kit.Need
+import ai.river.pilot.kit.NeedPR
+import ai.river.pilot.kit.PullRequestCheck
+import ai.river.pilot.kit.RiverPilotJson
+import ai.river.pilot.kit.ThreadKey
+import android.app.Application
+import android.content.ClipboardManager
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
+class NeedsParityJourneyTest : RiverPilotJourneyBase() {
+    private val url = "https://github.com/example/mobile/pull/19"
+    private val merges = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+    private val release = CompletableDeferred<Unit>()
+    private val log = "first\n" + "a".repeat(3000) + "\n" + "body\n".repeat(2100) + "last"
+    @Volatile private lateinit var pr: DashboardPR
+    private lateinit var need: Need
+
+    private fun review(mergeSupported: Boolean = true, failed: Boolean = false) {
+        connect()
+        pr =
+            DashboardPR(
+                id = "row",
+                url = url,
+                number = 19,
+                threadId = host.waitingThread,
+                threadTitle = host.waitingTitle,
+                title = "Live dashboard title",
+                state = "OPEN",
+                checks = if (failed) "failed" else "passed",
+                reviewDecision = "APPROVED",
+                autoMerge = false,
+                lastCheckedAt = Instant.now().toString(),
+                checkDetails =
+                    if (failed) listOf(PullRequestCheck("test", "failed", required = true))
+                    else emptyList(),
+            )
+        need =
+            Need(
+                id = "pr",
+                kind = "pr_approval",
+                title = "Review the change",
+                url = url,
+                threadId = host.waitingThread,
+                version = "v1",
+                pr = NeedPR(url = url, number = 19, title = "Earlier title", readyToMerge = true),
+            )
+        host.needs = listOf(need)
+        host.snapshotOverride = { _, snapshot ->
+            val capabilities =
+                snapshot.getValue("capabilities").jsonObject +
+                    ("mergePr" to JsonPrimitive(mergeSupported))
+            JsonObject(snapshot + ("capabilities" to JsonObject(capabilities)))
+        }
+        host.replyToCall = { computer, call, args ->
+            when (call) {
+                "dashboard" ->
+                    RiverPilotJson.encodeToJsonElement(
+                        MobileDashboard(
+                            listOf(pr),
+                            emptyList(),
+                            totalPRs = 1,
+                            moreHistory = false,
+                            truncated = false,
+                        )
+                    )
+                "merge_pr" -> {
+                    merges.add(computer to args)
+                    release.await()
+                    buildJsonObject { put("outcome", "queued") }
+                }
+                "pr_check_log" ->
+                    buildJsonObject {
+                        put("check", "test")
+                        put("log", log)
+                    }
+                else -> null
+            }
+        }
+        compose.runOnIdle { model.store.resync(host.id) }
+        settled {
+            model.store.needs.value[host.id]?.needs == listOf(need) &&
+                model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr &&
+                model.dashboard.currentGenerations.value[host.id] ==
+                    model.store.host(host.id)?.syncGeneration
+        }
+        openInbox()
+        compose.onNodeWithTag("needs-filter-pullRequests").performScrollTo().performClick()
+        compose.onNodeWithTag("need-pr").performClick()
+    }
+
+    @Test
+    fun liveEvidenceAndSharedConfirmationSendOnlyTheChosenMethodOnce() {
+        review()
+        compose.onNodeWithText("example/mobile #19").assertIsDisplayed()
+        compose.onNodeWithText(pr.title).assertIsDisplayed()
+        compose.onNodeWithText("Checks passed").assertIsDisplayed()
+        compose.onNodeWithText("Approved").assertIsDisplayed()
+        val merge = compose.onNodeWithTag("merge-need-pr")
+        merge.performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        merge.performClick()
+        compose.onNodeWithTag("pr-method-rebase").performClick()
+        assertTrue(merges.isEmpty())
+        try {
+            compose.onNodeWithTag("pr-merge-confirm").performClick()
+            settled { merges.isNotEmpty() }
+            merge.assertIsNotEnabled()
+        } finally {
+            release.complete(Unit)
+        }
+        waitFor("pr-merge-result")
+        assertEquals(
+            host.id to
+                buildJsonObject {
+                    put("threadId", host.waitingThread)
+                    put("url", url)
+                    put("method", "rebase")
+                },
+            merges.single(),
+        )
+        assertNull(host.acted("dismiss_need"))
+    }
+
+    @Test
+    fun changingTheNeedOrItsChecksInvalidatesConfirmationAndDismissStaysSeparate() {
+        review()
+        val merge = compose.onNodeWithTag("merge-need-pr")
+        merge.performClick()
+        compose.onNodeWithTag("pr-merge-confirm").assertIsDisplayed()
+        host.publishNeeds(listOf(need.copy(version = "v2")))
+        waitFor("pr-merge-confirm", present = false)
+        waitFor("merge-need-pr")
+        merge.performClick()
+        pr = pr.copy(checks = "failed", title = "Updated title")
+        host.changePullRequestTitle(pr.title)
+        settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr }
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithText("Checks failed").assertIsDisplayed()
+        merge.assertDoesNotExist()
+        compose.onNodeWithTag("dismiss-need-pr").performClick()
+        assertEquals("v2", text(acted("dismiss_need"), "version"))
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun expiredObservationRevokesConfirmationEvenWithPassingChecks() {
+        review()
+        compose.onNodeWithTag("merge-need-pr").performClick()
+        compose.onNodeWithTag("pr-merge-confirm").assertIsDisplayed()
+        pr = pr.copy(lastCheckedAt = Instant.now().minusSeconds(601).toString())
+        host.changePullRequestTitle(pr.title)
+        settled { model.dashboard.pullRequests(model.store).singleOrNull()?.pr == pr }
+        compose.onNodeWithTag("pr-merge-confirm").assertDoesNotExist()
+        compose.onNodeWithTag("merge-need-pr").assertDoesNotExist()
+        compose.onNodeWithText("Checks passed").assertDoesNotExist()
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun readOnlyHostShowsChecksButNeverOffersMerge() {
+        review(mergeSupported = false)
+        compose.onNodeWithText("Checks passed").assertIsDisplayed()
+        compose.onNodeWithTag("merge-need-pr").assertDoesNotExist()
+        compose.onNodeWithTag("open-need-pr").assertIsEnabled()
+        host.publishOffline()
+        waitFor("needs-offline")
+        compose.onNodeWithText("Checks passed").assertDoesNotExist()
+        compose.onNodeWithTag("dismiss-need-pr").assertIsNotEnabled()
+    }
+
+    @Test
+    fun detailCopiesCanonicalLinkAndWholeLogBeyondLineAndViewportLimits() {
+        review(failed = true)
+        val clipboard =
+            RuntimeEnvironment.getApplication().getSystemService(ClipboardManager::class.java)
+        compose.onNodeWithTag("open-need-pr").performClick()
+        compose.onNodeWithTag("pr-copy-link").performScrollTo().performClick()
+        assertEquals(url, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        compose.onNodeWithTag("pr-check-0").performScrollTo().performClick()
+        waitFor("pr-copy-log")
+        compose.onNodeWithText("Showing a shortened log.").assertIsDisplayed()
+        compose.onNodeWithTag("pr-copy-log").performClick()
+        assertEquals(log, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        assertTrue(merges.isEmpty())
+    }
+
+    @Test
+    fun peekRendersTableCellsAndFencedCodeWithoutOpeningTheConversation() {
+        connect()
+        val key = ThreadKey(host.id, host.waitingThread)
+        openInbox()
+        compose.onNodeWithTag("needs-filter-questions").performClick()
+        compose.onNodeWithTag("needs-peek").performClick()
+        settled { model.store.transcript(key).loaded }
+        host.publishItem(
+            key.thread,
+            "tail",
+            "assistant",
+            "| Step | Status |\n| --- | --- |\n| Build | **Passed** |\n\n```sh\nmake test\n```",
+            250,
+        )
+        settled { model.store.transcript(key).items.any { it.id == "tail" } }
+        for (cell in listOf("Step", "Status", "Build", "Passed", "make test")) {
+            compose.onNodeWithText(cell).assertIsDisplayed()
+        }
+        compose.onNodeWithTag("peek-close").performClick()
+        assertNull(model.route)
+        assertTrue(host.readChanges.isEmpty() && host.answers.isEmpty())
+    }
+}

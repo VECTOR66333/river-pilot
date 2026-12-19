@@ -54,6 +54,9 @@ pub struct Config {
     #[serde(skip_deserializing)]
     pub keybindings: Keybindings,
     pub default_model: String,
+    /// A saved choice, not the automatic default older installers wrote.
+    #[serde(skip)]
+    pub default_model_explicit: bool,
     pub default_effort: String,
     pub default_workspace: String,
     pub policy: Policy,
@@ -1666,6 +1669,7 @@ impl Default for Config {
             keys: Keybindings::default().legacy_keys(),
             keybindings: Keybindings::default(),
             default_model: "claude-opus-5-5".to_owned(),
+            default_model_explicit: false,
             default_effort: "high".to_owned(),
             default_workspace: String::new(),
             policy: Policy {
@@ -2373,7 +2377,14 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     } else {
         crate::provider::Source::Defaults
     };
+    // Older installers wrote one of these two bare IDs even when nobody
+    // chose a model. Settings saves a provider-qualified ID for either one.
+    // Check the file before merging in the current build's default.
+    let explicit = settings["defaultModel"].as_str().is_some_and(|model| {
+        !model.trim().is_empty() && !matches!(model, "gpt-5.5" | "claude-opus-5-5")
+    });
     let mut config: Config = from_config(merge(base, settings))?;
+    config.default_model_explicit = explicit;
     config.provider_source = source;
     config.validate_models()?;
     crate::provider::validate(&config.providers)?;

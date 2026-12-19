@@ -352,6 +352,25 @@ private fun QuestionContent(
                 if (docked)
                     DockedQuestionPrompt(question.question, requestSurface) { reading = true }
                 else MarkdownView(question.question)
+                val request = draft.explanations[question.id]
+                if (request != null) {
+                    val key = ThreadKey(hostId, item.threadId)
+                    val pending by
+                        remember(store, key) { store.observePending(key) }
+                            .collectAsStateWithLifecycle(
+                                remember(store, key) { store.pending.value[key].orEmpty() }
+                            )
+                    val send = pending.firstOrNull { it.id == request }
+                    Note(
+                        stringResource(
+                            when {
+                                send == null -> R.string.question_explain_sent
+                                send.error != null -> R.string.question_explain_retry
+                                else -> R.string.question_explain_pending
+                            }
+                        )
+                    )
+                }
                 val options = question.options.orEmpty()
                 if (options.isNotEmpty()) {
                     if (multiple) Note(stringResource(R.string.question_select_multiple))
@@ -465,6 +484,14 @@ private fun QuestionContent(
             )
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             val last = shown == questions.lastIndex
+            val prompt = stringResource(R.string.question_explain_prompt, question.question)
+            TextButton(
+                onClick = { drafts.explain(hostId, item, question.id, prompt) },
+                enabled = online && !sending && question.id !in draft.explanations,
+                modifier = Modifier.testTag("explain"),
+            ) {
+                Text(stringResource(R.string.question_explain))
+            }
             if (host?.questionBatches == true) {
                 TextButton(
                     onClick = {

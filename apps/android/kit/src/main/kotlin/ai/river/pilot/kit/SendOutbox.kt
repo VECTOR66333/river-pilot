@@ -118,10 +118,11 @@ internal class SendOutbox(
     }
 
     /** A failed deletion on disk still exists after relaunch; put it back so it remains actionable. */
-    fun deleted(key: ThreadKey, removed: PendingSend, index: Int) {
+    fun deleted(key: ThreadKey, removed: PendingSend, index: Int, onDeleted: suspend () -> Unit) {
         scope.launch {
             if (save(key) || (loaded && removed.commandId !in savedCommands.value)) {
                 drain(key)
+                onDeleted()
             } else {
                 val current = pending.value[key].orEmpty().toMutableList()
                 if (current.none { it.id == removed.id }) {

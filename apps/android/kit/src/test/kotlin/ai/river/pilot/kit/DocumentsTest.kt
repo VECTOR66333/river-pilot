@@ -32,6 +32,20 @@ class DocumentsTest {
     }
 
     @Test
+    fun formerOwnerOmitsUnstampedPlanReplicasButKeepsTaggedPeerPlans() {
+        val response =
+            RiverPilotJson.parseToJsonElement(
+                """{"threads":[{"id":"t","host":"mini","title":"Moved"}],
+               "plans":[{"id":"p","threadId":"t"}, {"id":"peer","host":"mini","threadId":"t"}]}"""
+            )
+        val desk = DocumentsDecoder.decodePlans(response, "desk")
+        val mini = DocumentsDecoder.decodePlans(response, "mini")
+        assertEquals(listOf("peer"), desk.plans.map { it.id })
+        assertEquals("Moved", desk.plans.single().threadTitle)
+        assertEquals(listOf("p", "peer"), mini.plans.map { it.id })
+    }
+
+    @Test
     fun decodesPlansAndBriefsResolvesThreadsAndOmitsTrashed() {
         val plansPayload = buildJsonObject {
             putJsonArray("plans") {

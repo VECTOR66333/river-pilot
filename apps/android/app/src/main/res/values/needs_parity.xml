@@ -1,0 +1,10 @@
+<resources>
+    <string name="peek_more">Open the thread to read the full message.</string>
+    <string name="pr_copy_link">Copy link</string>
+    <string name="pr_copy_log">Copy log</string>
+    <string name="pr_log_oversized">This log is too large to copy.</string>
+    <string name="pr_status_unavailable">Current pull request status unavailable.</string>
+    <string name="pr_merge">Merge…</string>
+    <string name="pr_merging">Merging…</string>
+    <string name="pr_merge_unconfirmed">Merge not confirmed. Check GitHub before trying again.</string>
+</resources>

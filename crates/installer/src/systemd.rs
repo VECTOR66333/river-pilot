@@ -44,9 +44,10 @@ pub enum Startup {
     Failed(String),
 }
 
-/// Writes the daemon unit and the hourly heal timer, reloads systemd when
-/// they changed, and enables them. The daemon itself is (re)started by
-/// `restart_daemon` once a build is in place.
+/// Writes the daemon unit and the hourly heal timer, refreshes any existing
+/// runtime tool-scope sweep drop-in, reloads systemd when they changed, and
+/// enables them. The daemon itself is (re)started by `restart_daemon` once a
+/// build is in place.
 pub fn ensure(paths: &Paths, installer: &Path) -> Result<()> {
     let hostname = fs_err::read_to_string("/proc/sys/kernel/hostname")?;
     let offset = heal_offset(&format!("{}\n{}", hostname.trim(), paths.home.display()));
@@ -58,16 +59,115 @@ pub fn ensure(paths: &Paths, installer: &Path) -> Result<()> {
             changed = true;
         }
     }
-    if changed {
-        systemctl(&["daemon-reload"])?;
-        info!(directory = %paths.systemd_unit("").display(), "wrote the river-pilot-daemon systemd units");
-    }
     let daemon_unit = daemon_unit_name();
+    #[cfg(unix)]
+    let dropin_status = sync_sweep_dropin_file(
+        &river_pilot_process::tool_scope_sweep::sweep_dropin(daemon_unit),
+    )?;
+    #[cfg(unix)]
+    let dropin_needs_reload = dropin_status == SweepDropinStatus::Updated
+        || (!changed
+            && dropin_status == SweepDropinStatus::Unchanged
+            && need_daemon_reload(daemon_unit, systemctl_output));
+    #[cfg(not(unix))]
+    let dropin_needs_reload = false;
+    if changed || dropin_needs_reload {
+        systemctl(&["daemon-reload"])?;
+        if changed {
+            info!(directory = %paths.systemd_unit("").display(), "wrote the river-pilot-daemon systemd units");
+        }
+        #[cfg(unix)]
+        if dropin_status == SweepDropinStatus::Updated {
+            info!(
+                unit = daemon_unit,
+                "refreshed river-pilot tool-scope sweep drop-in"
+            );
+        }
+    }
     let heal_timer = heal_timer_name();
     systemctl(&["enable", daemon_unit])?;
     systemctl(&["enable", "--now", heal_timer])
         .with_context(|| format!("Scheduling the hourly {heal_timer}"))?;
     Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepDropinStatus {
+    Absent,
+    Unchanged,
+    Updated,
+}
+
+/// Replaces an already-installed runtime tool-scope sweep drop-in only when it
+/// matches a known older hook (or is a symlink). Leaves an absent drop-in
+/// untouched, and never downgrades an unknown newer hook written by a newer
+/// daemon before installer promotion completes.
+#[cfg(unix)]
+fn sync_sweep_dropin_file(dropin: &Path) -> Result<SweepDropinStatus> {
+    let meta = match fs_err::symlink_metadata(dropin) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SweepDropinStatus::Absent);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let sweep = river_pilot_process::tool_scope_sweep::SWEEP;
+    let is_superseded = meta.file_type().is_symlink()
+        || fs_err::read_to_string(dropin)
+            .ok()
+            .is_some_and(|text| river_pilot_process::tool_scope_sweep::is_superseded_sweep(&text));
+    if is_superseded {
+        write_atomic(dropin, sweep.as_bytes())?;
+        return Ok(SweepDropinStatus::Updated);
+    }
+    Ok(SweepDropinStatus::Unchanged)
+}
+
+#[cfg(unix)]
+fn need_daemon_reload(
+    daemon_unit: &str,
+    mut run_systemctl: impl FnMut(&[&str]) -> Result<String>,
+) -> bool {
+    run_systemctl(&["show", "-p", "NeedDaemonReload", "--value", daemon_unit])
+        .map_or(true, |out| out.trim() != "no")
+}
+
+/// Ensures any existing runtime tool-scope sweep drop-in for `daemon_unit`
+/// carries the current `SWEEP` hook and is loaded by `systemd --user` before
+/// `start` or `restart` runs `ExecStartPre=`.
+#[cfg(unix)]
+fn refresh_sweep_dropin(daemon_unit: &str) -> Result<bool> {
+    let dropin = river_pilot_process::tool_scope_sweep::sweep_dropin(daemon_unit);
+    refresh_sweep_dropin_with(&dropin, daemon_unit, systemctl_output)
+}
+
+#[cfg(unix)]
+fn refresh_sweep_dropin_with<F>(
+    dropin: &Path,
+    daemon_unit: &str,
+    mut run_systemctl: F,
+) -> Result<bool>
+where
+    F: FnMut(&[&str]) -> Result<String>,
+{
+    let status = sync_sweep_dropin_file(dropin)?;
+    if status == SweepDropinStatus::Absent {
+        return Ok(false);
+    }
+    let needs_reload =
+        status == SweepDropinStatus::Updated || need_daemon_reload(daemon_unit, &mut run_systemctl);
+    if needs_reload {
+        run_systemctl(&["daemon-reload"])?;
+    }
+    if status == SweepDropinStatus::Updated {
+        info!(
+            unit = daemon_unit,
+            path = %dropin.display(),
+            "refreshed river-pilot tool-scope sweep drop-in before starting daemon"
+        );
+    }
+    Ok(needs_reload)
 }
 
 /// Stops the hourly heal and removes its units; the daemon keeps running.
@@ -131,23 +231,29 @@ fn unit_of(load_state: &str) -> DaemonUnit {
 
 /// Starts the daemon's unit if it is not running: nothing for one that runs.
 pub fn start_daemon() -> Result<()> {
+    let daemon_unit = daemon_unit_name();
+    #[cfg(unix)]
+    refresh_sweep_dropin(daemon_unit)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "run to completion: systemctl asks systemd to start the daemon's user unit; it starts no process itself"
     )]
     let mut command = Command::new("systemctl");
-    command.args(["--user", "start", daemon_unit_name()]);
+    command.args(["--user", "start", daemon_unit]);
     process::output(command, RESTART_TIMEOUT).context("Starting river-pilot-daemon")?;
     Ok(())
 }
 
 pub fn restart_daemon() -> Result<()> {
+    let daemon_unit = daemon_unit_name();
+    #[cfg(unix)]
+    refresh_sweep_dropin(daemon_unit)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "run to completion: systemctl asks systemd to restart the daemon's user unit; it starts no process itself"
     )]
     let mut command = Command::new("systemctl");
-    command.args(["--user", "restart", daemon_unit_name()]);
+    command.args(["--user", "restart", daemon_unit]);
     process::output(command, RESTART_TIMEOUT).context("Restarting river-pilot-daemon")?;
     Ok(())
 }
@@ -348,14 +454,19 @@ WantedBy=timers.target
     ]
 }
 
-fn systemctl(args: &[&str]) -> Result<()> {
+fn systemctl_output(args: &[&str]) -> Result<String> {
     #[expect(
         clippy::disallowed_methods,
         reason = "run to completion: systemctl manages the daemon's systemd user unit; it starts no process itself"
     )]
     let mut command = Command::new("systemctl");
     command.arg("--user").args(args);
-    process::output(command, Duration::from_secs(60))?;
+    let output = process::output(command, Duration::from_secs(60))?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+fn systemctl(args: &[&str]) -> Result<()> {
+    systemctl_output(args)?;
     Ok(())
 }
 
@@ -478,5 +589,230 @@ mod tests {
             paths.systemd_unit(DAEMON_UNIT),
             Path::new("/home/ada/.config/systemd/user/river-pilot-daemon.service")
         );
+    }
+
+    #[cfg(unix)]
+    fn unkillable_pid() -> u32 {
+        use rustix::process::{Pid, test_kill_process};
+        if test_kill_process(Pid::INIT) == Err(rustix::io::Errno::PERM) {
+            return 1;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = fs_err::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(raw) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<i32>().ok())
+                    .filter(|&pid| pid > 0)
+                    .and_then(Pid::from_raw)
+                else {
+                    continue;
+                };
+                if test_kill_process(raw) == Err(rustix::io::Errno::PERM) {
+                    return raw.as_raw_nonzero().get() as u32;
+                }
+            }
+        }
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let exited = child.id();
+        child.wait().unwrap();
+        exited
+    }
+
+    #[cfg(unix)]
+    fn run_loaded_sweep(dropin_text: &str, cgroup_root: &Path, survivor_scope: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        let line = dropin_text
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStartPre=/bin/sh -c '"))
+            .and_then(|line| line.strip_suffix('\''))
+            .expect("drop-in must contain one /bin/sh -c ExecStartPre");
+        let script = line
+            .replace("$$", "$")
+            .replace("%n", DAEMON_UNIT)
+            .replace("/sys/fs/cgroup", &cgroup_root.display().to_string());
+        let bin = tempfile::tempdir().unwrap();
+        let systemctl_bin = bin.path().join("systemctl");
+        fs_err::write(
+            &systemctl_bin,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+*"-p BoundBy"*) echo '{survivor_scope}';;
+*"-p ControlGroup"*) echo '/river-pilot-tools.slice/{survivor_scope}'; echo;;
+*" stop "*) exit 0;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs_err::set_permissions(&systemctl_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("PATH", path)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_sweep_dropin_replaces_previous_hook_and_unblocks_restart_with_eperm_survivor() {
+        let previous_sweep = river_pilot_process::tool_scope_sweep::PREVIOUS_SWEEPS[0];
+        let survivor_scope = "river-pilot-tool-survivor.scope";
+        let unkillable = unkillable_pid();
+
+        // Surviving scope cgroup holding an unkillable (EPERM) process.
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let cg_dir = cgroup_root
+            .path()
+            .join("river-pilot-tools.slice")
+            .join(survivor_scope);
+        fs_err::create_dir_all(&cg_dir).unwrap();
+        fs_err::write(cg_dir.join("cgroup.procs"), format!("{unkillable}\n")).unwrap();
+        fs_err::write(cg_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+
+        // Runtime drop-in left behind by an installation running the previous build.
+        let runtime = tempfile::tempdir().unwrap();
+        let dropin = runtime.path().join(format!(
+            "systemd/user/{DAEMON_UNIT}.d/{}",
+            river_pilot_process::tool_scope_sweep::DROPIN_NAME
+        ));
+        fs_err::create_dir_all(dropin.parent().unwrap()).unwrap();
+        fs_err::write(&dropin, previous_sweep).unwrap();
+
+        // Simulated systemd manager state: only updates `loaded` on `daemon-reload`.
+        let mut loaded = previous_sweep.to_owned();
+        let mut calls: Vec<String> = Vec::new();
+
+        // Baseline: with the previous hook still loaded, starting fails against the survivor.
+        assert!(
+            !run_loaded_sweep(&loaded, cgroup_root.path(), survivor_scope),
+            "previous hook must reproduce the restart wedge against an unkillable survivor"
+        );
+
+        // Installer refreshes the drop-in and reloads systemd BEFORE restarting the unit.
+        let refreshed = refresh_sweep_dropin_with(&dropin, DAEMON_UNIT, |args| {
+            calls.push(args.join(" "));
+            if args == ["daemon-reload"] {
+                loaded = fs_err::read_to_string(&dropin)?;
+                return Ok(String::new());
+            }
+            if args.starts_with(&["show", "-p", "NeedDaemonReload"]) {
+                let on_disk = fs_err::read_to_string(&dropin)?;
+                return Ok(if on_disk == loaded { "no\n" } else { "yes\n" }.to_owned());
+            }
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(refreshed);
+        assert_eq!(
+            fs_err::read_to_string(&dropin).unwrap(),
+            river_pilot_process::tool_scope_sweep::SWEEP
+        );
+        assert_eq!(calls, vec!["daemon-reload"]);
+
+        // Now starting executes the reloaded replacement hook and succeeds.
+        assert!(
+            run_loaded_sweep(&loaded, cgroup_root.path(), survivor_scope),
+            "reloaded replacement hook must unblock daemon startup with an unkillable survivor"
+        );
+
+        // Second call with current hook already loaded does not reload again.
+        calls.clear();
+        let refreshed = refresh_sweep_dropin_with(&dropin, DAEMON_UNIT, |args| {
+            calls.push(args.join(" "));
+            if args.starts_with(&["show", "-p", "NeedDaemonReload"]) {
+                return Ok("no\n".to_owned());
+            }
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(!refreshed);
+        assert_eq!(
+            calls,
+            vec![format!("show -p NeedDaemonReload --value {DAEMON_UNIT}")]
+        );
+
+        // If a prior run updated the file on disk but exited before daemon-reload,
+        // NeedDaemonReload=yes still triggers daemon-reload before start.
+        calls.clear();
+        let refreshed = refresh_sweep_dropin_with(&dropin, DAEMON_UNIT, |args| {
+            calls.push(args.join(" "));
+            if args.starts_with(&["show", "-p", "NeedDaemonReload"]) {
+                return Ok("yes\n".to_owned());
+            }
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(refreshed);
+        assert_eq!(
+            calls,
+            vec![
+                format!("show -p NeedDaemonReload --value {DAEMON_UNIT}"),
+                "daemon-reload".to_owned(),
+            ]
+        );
+
+        // A symlinked drop-in is replaced atomically with a regular file and reloaded.
+        let target = runtime.path().join("other.conf");
+        fs_err::write(&target, river_pilot_process::tool_scope_sweep::SWEEP).unwrap();
+        fs_err::remove_file(&dropin).unwrap();
+        std::os::unix::fs::symlink(&target, &dropin).unwrap();
+        calls.clear();
+        let refreshed = refresh_sweep_dropin_with(&dropin, DAEMON_UNIT, |args| {
+            calls.push(args.join(" "));
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(refreshed);
+        assert!(
+            !fs_err::symlink_metadata(&dropin)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(calls, vec!["daemon-reload"]);
+
+        // An unknown newer hook written by a newer daemon is never downgraded.
+        let future_hook = "[Service]\nExecStartPre=/bin/sh -c 'future-hook'\n";
+        fs_err::write(&dropin, future_hook).unwrap();
+        calls.clear();
+        let refreshed = refresh_sweep_dropin_with(&dropin, DAEMON_UNIT, |args| {
+            calls.push(args.join(" "));
+            if args.starts_with(&["show", "-p", "NeedDaemonReload"]) {
+                return Ok("no\n".to_owned());
+            }
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(!refreshed);
+        assert_eq!(fs_err::read_to_string(&dropin).unwrap(), future_hook);
+        assert_eq!(
+            calls,
+            vec![format!("show -p NeedDaemonReload --value {DAEMON_UNIT}")]
+        );
+
+        // An absent drop-in is left untouched with zero systemctl calls.
+        fs_err::remove_file(&dropin).unwrap();
+        calls.clear();
+        let refreshed = refresh_sweep_dropin_with(&dropin, DAEMON_UNIT, |args| {
+            calls.push(args.join(" "));
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(!refreshed);
+        assert!(!dropin.exists());
+        assert!(calls.is_empty());
     }
 }

@@ -147,16 +147,21 @@ internal fun InboxPeek(model: AppModel, key: ThreadKey, onClose: () -> Unit) {
                             Column(Modifier.fillMaxWidth()) {
                                 Caption(stringResource(label))
                                 SelectionContainer {
-                                    Text(
-                                        text.take(2048),
-                                        maxLines = 12,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontFamily =
-                                            if (item.kind == ItemKind.Approval) FontFamily.Monospace
-                                            else null,
-                                    )
+                                    val preview = text.take(2048)
+                                    if (item.kind == ItemKind.Approval) {
+                                        // Never interpret a command as Markdown.
+                                        Text(
+                                            preview,
+                                            maxLines = 12,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    } else {
+                                        MarkdownView(preview)
+                                    }
                                 }
+                                if (text.length > 2048) Caption(stringResource(R.string.peek_more))
                             }
                         }
                     }

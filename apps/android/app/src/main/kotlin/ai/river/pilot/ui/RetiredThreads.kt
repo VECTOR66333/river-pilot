@@ -9,6 +9,7 @@ import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.cleanHostDisplayName
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,9 +40,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -93,6 +103,8 @@ internal fun RetiredThreads(
     hosts: List<HostState>,
     bottomClearance: Dp,
     onShowActive: () -> Unit,
+    onPeek: (ThreadKey) -> Unit,
+    onRename: (ThreadKey) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val restoring = remember { mutableStateMapOf<ThreadKey, Boolean>() }
@@ -194,6 +206,11 @@ internal fun RetiredThreads(
                     val host = owners.getValue(key.host)
                     val online = isHostConnected(host, connection, connections, statuses)
                     val chosen = model.route == key
+                    val waiting = host.snapshot?.waitingByThread?.get(key.thread) ?: 0
+                    val label =
+                        if (waiting > 0)
+                            pluralStringResource(R.plurals.threads_waiting, waiting, waiting)
+                        else null
                     Column(
                         Modifier.fillMaxWidth()
                             .background(
@@ -205,7 +222,10 @@ internal fun RetiredThreads(
                             Column(
                                 Modifier.weight(1f)
                                     .clickable { model.selectThread(key) }
-                                    .semantics { selected = chosen }
+                                    .semantics {
+                                        selected = chosen
+                                        if (label != null) stateDescription = label
+                                    }
                                     .testTag("thread-${key.thread}")
                                     .padding(12.dp)
                             ) {
@@ -228,6 +248,7 @@ internal fun RetiredThreads(
                                     color = RiverPilotPalette.muted,
                                 )
                             }
+                            ThreadBadges(pr = null, waiting = waiting)
                             if (
                                 online &&
                                     host.canRestore(key) &&
@@ -239,6 +260,32 @@ internal fun RetiredThreads(
                                     modifier = Modifier.testTag("restore-${key.thread}"),
                                 ) {
                                     Text(if (restoring[key] == true) "Restoring…" else "Restore")
+                                }
+                            }
+                            Box {
+                                var menu by remember(key) { mutableStateOf(false) }
+                                IconButton(onClick = { menu = true }) {
+                                    Icon(
+                                        Icons.Filled.MoreVert,
+                                        stringResource(R.string.thread_archive_options, entry.title),
+                                    )
+                                }
+                                DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(stringResource(R.string.thread_peek_latest))
+                                        },
+                                        onClick = {
+                                            menu = false
+                                            onPeek(key)
+                                        },
+                                    )
+                                    if (online && host.canRenameThread(key.thread)) {
+                                        RenameThreadMenuItem {
+                                            menu = false
+                                            onRename(key)
+                                        }
+                                    }
                                 }
                             }
                         }

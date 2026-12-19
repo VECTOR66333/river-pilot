@@ -277,16 +277,32 @@ OOM-killed inside the slice: the kernel never charges it to
 (memory limit N GB, ...)`. A running command never outlives the daemon that
 started it. Each scope has `BindsTo=` and `After=` on the daemon's unit, so
 stopping the unit or a crash stops its scopes first. At startup the daemon
-writes a runtime drop-in, `/run/user/<uid>/systemd/user/river-pilot-daemon.service.d/50-river-pilot-tool-scopes.conf`,
-whose `ExecStartPre=` stops every tool scope still bound to the unit, so
-every later start waits until the old commands are gone, whichever build
-it runs; `systemctl restart` alone does not stop bound units. A daemon not
-run by a unit relies on a watcher in each scope, in its own session, that
-SIGKILLs the scope once the daemon's pid is gone. The installed unit also sets
+writes a runtime drop-in,
+`/run/user/<uid>/systemd/user/river-pilot-daemon.service.d/50-river-pilot-tool-scopes.conf`,
+whose `ExecStartPre=` stops every tool scope still bound to the unit, so every
+later start waits until the old commands are gone, whichever build it runs;
+`systemctl restart` alone does not stop bound units. If a scope's cgroup still
+exists after the stop because it holds only processes the user manager cannot
+signal (for example, a `root` process started via `sudo`), `ExecStartPre=` logs
+a warning and lets the daemon start instead of looping indefinitely, while still
+failing closed if any signalable or unreadable process remains (same-user
+processes the kernel cannot terminate, such as one stuck in uninterruptible
+sleep `D` state, still pass `kill -0` and block the start). Before starting or
+restarting the daemon unit, the updated installer and SSH remote launcher
+refresh any known older runtime drop-in and reload `systemd --user` (without
+downgrading a hook written by a newer daemon). Because an older installer's
+hourly heal promotes its replacement only after the daemon stays up, a host
+already wedged on the older hook beside a surviving `root` process cannot
+recover through that timer alone; recover it by running the current `install.sh`
+(or `river-pilot-installer install --daemon` with the updated helper), running
+`river-pilot daemon install <host>` from an updated client, removing the drop-in
+and running `systemctl --user daemon-reload`, or rebooting. A daemon not run by
+a unit relies on a watcher in each scope, in its own session, that SIGKILLs the
+scope once the daemon's pid is gone. The installed unit also sets
 `OOMPolicy=continue`, so an OOM kill of anything still in the daemon's own
-cgroup does not stop the daemon. Without a user manager (macOS, most
-containers) tool commands run in River Pilot's own process tree, and River Pilot logs
-why once at startup.
+cgroup does not stop the daemon. Without a user manager (macOS, most containers)
+tool commands run in River Pilot's own process tree, and River Pilot logs why
+once at startup.
 
 `just daemon` cross-compiles the daemon for Linux x86_64 and aarch64 with
 `cargo-zigbuild` into `~/.local/share/river-pilot/daemon-dev`, where `just dev`

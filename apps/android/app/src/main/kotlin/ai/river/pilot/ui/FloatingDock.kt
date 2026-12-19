@@ -44,7 +44,7 @@ private val dockHeight = RiverPilotMetrics.touchTarget + pillInset * 2
 internal val floatingDockClearance = bottomGap + dockHeight + 8.dp
 
 @Composable
-internal fun FloatingDock(tab: AppTab, waitingCount: Int, onTab: (AppTab) -> Unit, onNewMessage: () -> Unit, modifier: Modifier = Modifier) {
+internal fun FloatingDock(tab: AppTab, waitingCount: Int, onTab: (AppTab) -> Unit, onNewMessage: () -> Unit, modifier: Modifier = Modifier, unreadBriefs: Int = 0) {
     val colors = MaterialTheme.colorScheme
     val outline = BorderStroke(0.5.dp, colors.outlineVariant)
     Row(
@@ -59,15 +59,21 @@ internal fun FloatingDock(tab: AppTab, waitingCount: Int, onTab: (AppTab) -> Uni
                 for (entry in AppTab.entries) {
                     val selected = entry == tab
                     val waiting = entry == AppTab.Threads && waitingCount > 0
-                    val waitingLabel = if (waiting) pluralStringResource(R.plurals.threads_waiting, waitingCount, waitingCount) else null
+                    val unread = entry == AppTab.Docs && unreadBriefs > 0
+                    val badgeLabel = when {
+                        waiting -> pluralStringResource(R.plurals.threads_waiting, waitingCount, waitingCount)
+                        unread -> pluralStringResource(R.plurals.docs_unread_briefs, unreadBriefs, unreadBriefs)
+                        else -> null
+                    }
                     Box(
                         Modifier.weight(1f).height(RiverPilotMetrics.touchTarget).clip(CircleShape)
                             .background(if (selected) colors.secondaryContainer else Color.Transparent)
                             .selectable(selected, role = Role.Tab, onClick = { onTab(entry) })
-                            .testTag("tab-${entry.name}").semantics { if (waitingLabel != null) stateDescription = waitingLabel },
+                            .testTag("tab-${entry.name}").semantics { if (badgeLabel != null) stateDescription = badgeLabel },
                         contentAlignment = Alignment.Center,
                     ) {
                         BadgedBox(badge = {
+                            if (unread) Badge(Modifier.testTag("docs-unread"), containerColor = RiverPilotPalette.unread)
                             if (waiting) Badge(Modifier.clearAndSetSemantics {}, containerColor = RiverPilotPalette.needsYou, contentColor = RiverPilotPalette.needsYouInk) {
                                 Text(waitingCount.toString(), style = MaterialTheme.typography.labelSmall)
                             }

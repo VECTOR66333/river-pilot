@@ -59,7 +59,7 @@ class ThreadRefreshService : JobService() {
             scope.launch {
                 try {
                     val model = (application as RiverPilotApplication).refreshModel
-                    if (model.alerts.enabled && model.connects && model.alerts.allowed()) {
+                    if (model.alerts.active && model.alerts.allowed()) {
                         model.refreshAlerts()
                     } else {
                         scheduleThreadRefresh(this@ThreadRefreshService, false)

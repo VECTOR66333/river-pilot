@@ -4055,3 +4055,57 @@ fn trailing_empty_assistant_items_do_not_replace_the_real_reply_id() -> Result<(
     assert_eq!(events[0].text, "Found the root cause and proposed a fix.");
     Ok(())
 }
+
+#[test]
+fn flush_watch_outbox_and_digest_skip_deleted_threads_and_subscribers() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let live_watcher = thread(&mut store)?;
+    let deleted_watcher = thread(&mut store)?;
+    store.subscribe(&live_watcher, WatchScope::All, None)?;
+    store.subscribe(&deleted_watcher, WatchScope::All, None)?;
+    store.mark_deleted(&deleted_watcher)?;
+
+    let deleted_new = thread(&mut store)?;
+    let live_new = thread(&mut store)?;
+    store.watch_created(&deleted_new);
+    store.watch_created(&live_new);
+    store.mark_deleted(&deleted_new)?;
+
+    let digests = store.flush_watch_outbox(None)?;
+    assert_eq!(digests.len(), 1);
+    assert_eq!(digests[0].0, live_watcher);
+    assert_eq!(digests[0].1.from, live_new);
+    assert!(
+        !store.watchers(&live_new)?.contains(&deleted_watcher),
+        "deleted subscriber must not appear in watchers"
+    );
+
+    // A stalled worker whose active caller was marked deleted still delivers to
+    // live watchers without failing the digest batch on the deleted caller.
+    let worker = thread(&mut store)?;
+    let deleted_caller = thread(&mut store)?;
+    accept(
+        &mut store,
+        &worker,
+        Caller::Thread {
+            thread: deleted_caller.clone(),
+        },
+    )?;
+    store.mark_deleted(&deleted_caller)?;
+    let mut stalled_worker = store.thread(&worker)?;
+    stalled_worker.status = Status::Idle;
+    stalled_worker.active_turn = false;
+    store.save_thread(&stalled_worker)?;
+    let stalled = store.watch_event(&worker, Status::Running, &status_event(Status::Idle))?;
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0].0, live_watcher);
+    assert_eq!(stalled[0].1.from, worker);
+    assert!(
+        store
+            .watch_digest(&deleted_new, crate::delegation::Settled::Retired)
+            .is_err(),
+        "direct watch_digest on a deleted thread stays rejected via writable()"
+    );
+    Ok(())
+}

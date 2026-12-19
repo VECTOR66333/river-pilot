@@ -27,17 +27,33 @@ export function slotStatus({
 }): SlotStatus {
   if (status === 'running' && compacting) return 'compacting';
   if (status === 'running' && retry) return 'retry';
+  const last = items.findLast((item) => item.kind !== 'assistant' || item.text.trim());
+  // Approvals resolve in place. The tool and its decision can both sit above
+  // a message that began streaming while waiting, so show progress below it.
+  const messageAt =
+    last?.kind === 'assistant' && last.display !== 'background' && (last.at ?? last.doneAt);
+  const resumed =
+    status === 'running' &&
+    messageAt &&
+    items.some(
+      (item) =>
+        item.kind === 'approval' &&
+        item.state === 'resolved' &&
+        item.doneAt &&
+        item.doneAt > messageAt,
+    );
   const activeEntry = items.some(
     (item) =>
-      ['tool', 'reasoning', 'approval', 'question', 'error'].includes(item.kind) &&
-      (item.state === 'running' || item.state === 'pending'),
+      (item.state === 'running' || item.state === 'pending') &&
+      (item.kind === 'tool'
+        ? !resumed
+        : ['reasoning', 'approval', 'question', 'error'].includes(item.kind)),
   );
   if (sending) return status === 'running' && activeEntry ? 'none' : 'working';
   if (status === 'delegating' && waits) return 'waits';
   if (!['running', 'waiting', 'delegating'].includes(status) || activeEntry) return 'none';
-  const last = items.findLast((item) => item.kind !== 'assistant' || item.text.trim());
   const hasWork = last && ['reasoning', 'tool', 'compaction', 'assistant'].includes(last.kind);
-  if (status === 'running' && hasWork) return 'none';
+  if (status === 'running' && hasWork && !resumed) return 'none';
   return status === 'delegating' ? 'delegating' : status === 'waiting' ? 'answer' : 'working';
 }
 

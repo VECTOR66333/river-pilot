@@ -1,0 +1,15 @@
+<resources>
+    <string name="question_explain">Explain</string>
+    <string name="question_explain_prompt">Could you briefly clarify the trade-offs for this question before I answer: “%1$s”?</string>
+    <string name="question_explain_pending">Requesting an explanation…</string>
+    <string name="question_explain_sent">Look for the explanation in the thread. You can still answer here.</string>
+    <string name="question_explain_retry">Retry the explanation request in the thread.</string>
+    <string name="code_wrap">Wrap</string>
+    <string name="code_unwrap">Unwrap</string>
+    <string name="code_expand">Expand</string>
+    <string name="code_close">Close code</string>
+    <string name="attach_paste_image">Paste image</string>
+    <string name="attach_paste_unavailable">Couldn’t attach the clipboard image. Try again or choose a file.</string>
+    <string name="folder_search_recent">Search recent folders</string>
+    <string name="folder_no_matches">No matching recent folders</string>
+</resources>

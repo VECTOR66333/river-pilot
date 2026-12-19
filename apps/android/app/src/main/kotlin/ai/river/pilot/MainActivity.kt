@@ -49,7 +49,12 @@ class MainActivity : ComponentActivity() {
                 val style = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { darkBars }
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
-            RiverPilotTheme(dark) { RootScreen(model) }
+            RiverPilotTheme(
+                dark = dark,
+                palette = model.palette,
+                pureBlack = model.pureBlack,
+                readingPercent = model.readingPercent,
+            ) { RootScreen(model) }
         }
     }
 

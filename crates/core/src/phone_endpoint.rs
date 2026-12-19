@@ -180,6 +180,9 @@ pub(crate) struct EndpointNeeds {
     /// Keep the endpoint up for outbound `river-pilot/ssh/1` dialing (configured
     /// `[[dial]]` routes or an active probe/reach lease).
     pub(crate) ssh_outbound: bool,
+    /// Serve `river-pilot/team/1` (`TeamProtocol`) while shares, paired peers,
+    /// or an active pairing offer exist and team sharing is not turned off.
+    pub(crate) team: bool,
 }
 
 impl EndpointNeeds {
@@ -1520,7 +1523,16 @@ pub(crate) async fn supervise(core: Core) {
             endpoint.shut(close).await;
             continue;
         }
-        let effective = wanted_after_start.needs.unwrap_or(needs);
+        let effective = wanted_after_start.needs.unwrap_or(needs.clone());
+        if effective.team != needs.team
+            && !sync_team_protocol_live(&core, &endpoint, needs.team, effective.team)
+        {
+            if let Some(active) = begin_shutdown(&core) {
+                active.wait_in_flight(crate::phone_server::DRAIN).await;
+            }
+            endpoint.shut(Close::restarting()).await;
+            continue;
+        }
         let close = tokio::select! {
             // A halt or a change of settings that comes with the loss keeps
             // the close it asked for.
@@ -1879,6 +1891,9 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
             move || state.upgrade()?.control_socket.lock().clone(),
         ));
     }
+    if needs.team {
+        options = options.protocol(crate::team_sharing::TeamProtocol::for_core(core));
+    }
     #[cfg(test)]
     let options = match TEST_RELAY_ROOT.lock().clone() {
         Some(root) => options.trust_test_root(root),
@@ -1906,10 +1921,33 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     Ok(endpoint)
 }
 
+fn sync_team_protocol_live(
+    core: &Core,
+    endpoint: &Endpoint,
+    was_team: bool,
+    want_team: bool,
+) -> bool {
+    if !was_team && want_team {
+        if let Err(error) = endpoint.add_protocol(crate::team_sharing::TeamProtocol::for_core(core))
+        {
+            warn!(error = %format!("{error:#}"), "adding TeamProtocol live failed; restarting endpoint");
+            return false;
+        }
+    } else if was_team && !want_team {
+        let close = Close::new(
+            CloseCode::TEAM_OFF,
+            "Team sharing was turned off on this computer",
+        );
+        endpoint.remove_protocol(crate::team_sharing::TEAM_ALPN, close.clone());
+        crate::team_sharing::shared_lines(&core.state.root).revoke_all(&close);
+    }
+    true
+}
+
 /// Handles a `wanted` change observed while serving `needs` at `revision`:
-/// returns `None` when the running endpoint stays up (same revision, or adding
-/// `PhoneProtocol` live with unchanged network settings), or `Some(close)` to
-/// restart or stop it.
+/// returns `None` when the running endpoint stays up (same revision, live
+/// `river-pilot/team/1` add/remove, or adding `PhoneProtocol` live with
+/// unchanged network settings), or `Some(close)` to restart or stop it.
 #[expect(
     clippy::too_many_arguments,
     reason = "one wanted transition's live endpoint context"
@@ -1925,24 +1963,40 @@ async fn handle_wanted_change(
     started_generation: u64,
 ) -> Option<Close> {
     let Some(now_needs) = now.needs else {
+        if needs.team {
+            let close = Close::new(
+                CloseCode::TEAM_OFF,
+                "Team sharing was turned off on this computer",
+            );
+            crate::team_sharing::shared_lines(&core.state.root).revoke_all(&close);
+        }
         return Some(if needs.phones {
             Close::new(
                 CloseCode::PHONES_OFF,
                 "Phones were turned off on this River Pilot",
             )
+        } else if needs.team && !needs.uses_ssh() {
+            Close::new(
+                CloseCode::TEAM_OFF,
+                "Team sharing was turned off on this computer",
+            )
         } else {
             Close::restarting()
         });
     };
-    // Same revision (e.g. picked port saved, or ssh_outbound toggled while
-    // already serving): keep the running endpoint as is.
+    // Same revision (e.g. picked port saved, ssh_outbound toggled, or
+    // `river-pilot/team/1` mounted/unmounted live): keep active phone/link
+    // connections untouched with zero endpoint restart.
     if now.revision == *revision {
+        if !sync_team_protocol_live(core, endpoint, needs.team, now_needs.team) {
+            return Some(Close::restarting());
+        }
         *needs = now_needs;
         return None;
     }
-    // Adding `river-pilot/phone/1` to an already-running host-link endpoint
+    // Adding `river-pilot/phone/1` to an already-running host-link/team endpoint
     // with unchanged network settings: register `PhoneProtocol` live via
-    // `set_alpns` so active host links never drop.
+    // `set_alpns` so active host links and team sessions never drop.
     if can_add_phones_live(needs, &now_needs, endpoint.port()) {
         let state = halt.borrow_and_update().clone();
         if state.close.is_some() || state.generation != started_generation {
@@ -1956,6 +2010,9 @@ async fn handle_wanted_change(
         }
         if let Err(error) = endpoint.add_protocol(build_phone_protocol(core)) {
             warn!(error = %format!("{error:#}"), "adding PhoneProtocol live failed; restarting endpoint");
+            return Some(Close::restarting());
+        }
+        if !sync_team_protocol_live(core, endpoint, needs.team, now_needs.team) {
             return Some(Close::restarting());
         }
         *revision = now.revision;
@@ -2705,6 +2762,7 @@ mod tests {
             phones: true,
             ssh_inbound: true,
             ssh_outbound: false,
+            team: false,
             settings: raw_settings.clone(),
         };
         let incompatible = Connections {
@@ -2724,6 +2782,7 @@ mod tests {
                 phones: true,
                 ssh_inbound: true,
                 ssh_outbound: false,
+                team: false,
                 settings: incompatible.clone(),
             }),
             resolve_hosted,
@@ -2738,6 +2797,7 @@ mod tests {
                 phones: false,
                 ssh_inbound: true,
                 ssh_outbound: false,
+                team: false,
                 settings: incompatible.clone(),
             }),
             resolve_hosted,
@@ -2758,6 +2818,7 @@ mod tests {
                 phones: true,
                 ssh_inbound: false,
                 ssh_outbound: false,
+                team: false,
                 settings: incompatible.clone(),
             }),
             resolve_hosted,

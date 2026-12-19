@@ -2574,6 +2574,118 @@ async fn new_threads_never_take_a_default_no_configured_provider_serves() {
 }
 
 #[tokio::test]
+async fn new_threads_keep_the_saved_model_across_restarts_and_partial_listings()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("config.toml");
+    let saved = "chosen/vendor/model-1";
+    fs_err::write(&path, format!("defaultModel = {saved:?}\n"))?;
+    let earlier = core_in(root.path(), crate::config::load(&path)?, None);
+    // After an update the first provider lists the built-in default, but the
+    // chosen provider's first successful response is empty.
+    let fallback = ModelServer::serving(&[("claude-opus-5-5", "x")]).await;
+    let empty = ModelServer::serving(&[]).await;
+    let providers = [
+        Provider::new(
+            "first",
+            Api::Responses,
+            &fallback.base_url,
+            Credential::None,
+        ),
+        Provider::new("chosen", Api::Responses, &empty.base_url, Credential::None),
+    ];
+    crate::config::patch_file(&path, json!({"providers": providers}))?;
+    let config = crate::config::load(&path)?;
+    let core = next_start(earlier, root.path(), &config).await?;
+    let list = crate::app::models(&config, &core.state.catalog, true).await?;
+    assert_eq!(ids(&list), ["first/claude-opus-5-5"]);
+    assert_eq!(
+        crate::remote_control::phone_models(&config, list)["defaultModel"],
+        saved
+    );
+    // Desktop sends the configured id. A phone can omit it.
+    assert_eq!(create(&core, root.path(), saved).await?["model"], saved);
+    assert_eq!(
+        create_without_model(&core, root.path()).await?["model"],
+        saved
+    );
+    let updated = crate::config::patch_file(&path, json!({"defaultEffort": "low"}))?;
+    assert_eq!(updated.default_model, saved);
+    let previous: Config = toml::from_str(&fs_err::read_to_string(&path)?)?;
+    assert_eq!(previous.default_model, saved);
+    Ok(())
+}
+
+async fn create_without_model(core: &Core, cwd: &std::path::Path) -> anyhow::Result<Value> {
+    crate::workflow::execute(
+        core,
+        &uuid::Uuid::new_v4().to_string(),
+        "create",
+        json!({"title": "New thread", "cwd": cwd, "humanCreated": true}),
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_older_installer_seed_keeps_automatic_selection_until_a_model_is_chosen()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("config.toml");
+    let server = ModelServer::serving(&[("available", "x")]).await;
+    let provider = Provider::new("hosted", Api::Responses, &server.base_url, Credential::None);
+    for (saved, expected) in [
+        ("claude-opus-5-5", "hosted/available"),
+        ("gpt-5.5", "hosted/available"),
+        ("hosted/claude-opus-5-5", "hosted/claude-opus-5-5"),
+        ("hosted/gpt-5.5", "hosted/gpt-5.5"),
+        ("gpt-5.5-custom", "gpt-5.5-custom"),
+        ("my-model", "my-model"),
+    ] {
+        let file = toml::to_string_pretty(&json!({
+            "defaultModel": saved, "defaultEffort": "high", "keepAwake": false,
+            "signIns": {}, "providers": [&provider],
+        }))?;
+        fs_err::write(&path, &file)?;
+        let config = crate::config::load(&path)?;
+        let (dir, core) = core_with(config.clone(), None);
+        let catalog = &core.state.catalog;
+        crate::app::models(&config, catalog, true).await?;
+        assert_eq!(
+            catalog.served_default(&config, Asking::Known).await,
+            expected
+        );
+        assert_eq!(create(&core, dir.path(), saved).await?["model"], expected);
+        assert_eq!(
+            create_without_model(&core, dir.path()).await?["model"],
+            expected
+        );
+        assert_eq!(fs_err::read_to_string(&path)?, file);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_model_id_is_not_a_nickname_for_a_similarly_named_model() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("config.toml");
+    let server = ModelServer::serving(&[("model-10", "x")]).await;
+    let provider = Provider::new("hosted", Api::Responses, &server.base_url, Credential::None);
+    crate::config::patch_file(&path, json!({"providers": [provider]}))?;
+    for (saved, expected) in [
+        ("model-1", "model-1"),
+        ("hosted/model-1", "hosted/model-1"),
+        ("old/model-10", "old/model-10"),
+        ("model-10", "hosted/model-10"),
+    ] {
+        let config = crate::config::patch_file(&path, json!({"defaultModel": saved}))?;
+        let (dir, core) = core_with(config, None);
+        assert_eq!(create(&core, dir.path(), saved).await?["model"], expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_composer_hears_whether_a_thread_s_model_is_served_and_what_to_offer() {
     let server = ModelServer::serving(&[("hosted-a", "x"), ("hosted-b", "x")]).await;
     let other = ModelServer::serving(&[("other-a", "x")]).await;
@@ -3603,6 +3715,15 @@ async fn a_refused_first_message_keeps_its_local_title_and_offers_sharing() -> R
         core.state.store.lock().thread(&id)?.title,
         crate::model::title_from(prompt)
     );
+    let page = core.state.store.lock().transcript_page(&id, None)?;
+    let errors: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "error")
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(errors, ["Review data sharing before you try again."]);
     let notices = core.state.notices.lock();
     assert!(
         notices.iter().any(
@@ -3631,14 +3752,15 @@ async fn a_refusal_a_signed_in_account_can_fix_offers_the_fix() {
     let error = turn(&client, &all.hosted_model()).await.unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "Sharing is required. (sharing_required)"
+        "Review data sharing before you try again."
     );
     refuse(
         TERMS_REQUIRED,
         "New terms apply.",
         Some("https://terms.example/"),
     );
-    turn(&client, &all.hosted_model()).await.unwrap_err();
+    let error = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert_eq!(format!("{error:#}"), "New terms apply. (terms_required)");
     let account = all.hosted.preset.sign_in.as_str();
     let notices = all.core.state.notices.lock().clone();
     assert_eq!(notices.len(), 2, "{notices:?}");
@@ -3649,6 +3771,22 @@ async fn a_refusal_a_signed_in_account_can_fix_offers_the_fix() {
     assert!(notices[1].text.starts_with("New terms apply. "));
     // Neither was retried.
     assert_eq!(all.hosted.service.lock().inference.len(), 2);
+}
+
+#[tokio::test]
+async fn a_sharing_refusal_without_a_review_action_keeps_its_diagnostic() {
+    let all = Coexisting::new(false).await;
+    let client = RoutedClient::new(all.core.clone());
+    *all.vendor("custom").refusal.lock() = Some(answer(
+        "403 Forbidden",
+        "",
+        &json!({"error": {"code": SHARING_REQUIRED, "message": "Sharing is required.", "retryable": false}}),
+    ));
+    let error = turn(&client, "custom/custom-model").await.unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "Sharing is required. (sharing_required)"
+    );
 }
 
 #[tokio::test]

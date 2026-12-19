@@ -65,15 +65,15 @@ import androidx.compose.ui.util.lerp
 
 internal object ConversationColors {
     private val dark: Boolean @Composable get() = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val page: Color @Composable get() = if (dark) Color(0xFF141414) else Color(0xFFFAFAF9)
-    val bubble: Color @Composable get() = if (dark) Color(0xFF2A2A2A) else Color(0xFFEDEDEB)
-    val card: Color @Composable get() = if (dark) Color(0xFF222222) else Color.White
-    val control: Color @Composable get() = if (dark) Color(0xFF303030) else Color(0xFFF5F5F3)
-    val controlBorder: Color @Composable get() = if (dark) Color(0xFF444444) else Color(0xFFDCDED9)
+    val page: Color @Composable get() = RiverPilotPalette.colors.canvas
+    val bubble: Color @Composable get() = RiverPilotPalette.colors.selected
+    val card: Color @Composable get() = LocalPilotColors.current?.card ?: if (dark) Color(0xFF222222) else Color.White
+    val control: Color @Composable get() = LocalPilotColors.current?.inset ?: if (dark) Color(0xFF303030) else Color(0xFFF5F5F3)
+    val controlBorder: Color @Composable get() = LocalPilotColors.current?.border ?: if (dark) Color(0xFF444444) else Color(0xFFDCDED9)
     val answer: Color @Composable get() = if (dark) Color(0xFF1B2433) else Color(0xFFF5F9FF)
     val answerBorder: Color @Composable get() = RiverPilotPalette.unread.copy(alpha = if (dark) 0.35f else 0.30f)
-    val code: Color @Composable get() = if (dark) Color(0xFF2B2B2B) else Color(0xFFF0F0EE)
-    val send: Color @Composable get() = if (dark) Color(0xFFE3E3E3) else Color(0xFF303030)
+    val code: Color @Composable get() = LocalPilotColors.current?.inset ?: if (dark) Color(0xFF2B2B2B) else Color(0xFFF0F0EE)
+    val send: Color @Composable get() = RiverPilotPalette.colors.accent
 }
 
 /**

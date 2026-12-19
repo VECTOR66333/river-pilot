@@ -59,7 +59,7 @@ pub enum SessionEvent {
 /// session, leaving those frames with the old one.
 pub struct Session {
     connection: Connection,
-    send: tokio::sync::Mutex<SendStream>,
+    outbound: mpsc::Sender<Outbound>,
     /// What `recv()` hands over.
     inbox: tokio::sync::Mutex<Inbox>,
     /// The place for the app's next frame, which `recv()` frees.
@@ -86,6 +86,12 @@ pub struct Session {
     sealed: Cancel,
 }
 
+/// A frame queued for the session's dedicated writer task.
+struct Outbound {
+    frame: Vec<u8>,
+    done: oneshot::Sender<bool>,
+}
+
 /// What `recv()` reads: the reader's events, and the session's path, which
 /// it tells as one change, the latest, however many came since it last did.
 struct Inbox {
@@ -106,6 +112,7 @@ impl Session {
         mut reported: Reported,
     ) -> Arc<Self> {
         let (events_tx, events) = mpsc::unbounded_channel();
+        let (outbound, outbound_rx) = mpsc::channel(1);
         let over = Arc::new(Mutex::new(None));
         let room = Arc::new(Room::default());
         // A client's shutdown closes the session's connection at once.
@@ -121,7 +128,7 @@ impl Session {
         let sealed = Cancel::default();
         let session = Arc::new(Self {
             connection: connection.clone(),
-            send: tokio::sync::Mutex::new(send),
+            outbound,
             inbox: tokio::sync::Mutex::new(Inbox {
                 events,
                 path: path.clone(),
@@ -141,6 +148,7 @@ impl Session {
             sealed: sealed.clone(),
         });
         let runtime = inner.runtime.clone();
+        runtime.spawn(write(send, outbound_rx, cancel.clone(), sealed.clone()));
         runtime.spawn(read(
             recv,
             connection.clone(),
@@ -374,18 +382,34 @@ impl Session {
         if self.cancel.is_cancelled() || self.sealed.is_cancelled() {
             return Err(PhoneError::Cancelled);
         }
+        let (done, written) = oneshot::channel();
+        let queued = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(PhoneError::Cancelled),
+            () = self.sealed.cancelled() => return Err(PhoneError::Cancelled),
+            queued = self.outbound.send(Outbound { frame, done }) => queued,
+        };
+        if queued.is_err() {
+            return Err(
+                if self.cancel.is_cancelled() || self.sealed.is_cancelled() {
+                    PhoneError::Cancelled
+                } else {
+                    self.ended().await
+                },
+            );
+        }
         let written = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(PhoneError::Cancelled),
             () = self.sealed.cancelled() => return Err(PhoneError::Cancelled),
-            written = async {
-                let mut send = self.send.lock().await;
-                write_frame(&mut *send, &frame).await
-            } => written,
+            written = written => written,
         };
         match written {
-            Ok(()) => Ok(()),
-            Err(_) => Err(self.ended().await),
+            Ok(true) => Ok(()),
+            _ if self.cancel.is_cancelled() || self.sealed.is_cancelled() => {
+                Err(PhoneError::Cancelled)
+            }
+            _ => Err(self.ended().await),
         }
     }
 
@@ -482,6 +506,38 @@ impl Room {
         #[cfg(test)]
         self.held.fetch_sub(1, Ordering::SeqCst);
         self.free.add_permits(1);
+    }
+}
+
+/// Writes the phone's frames on one task so dropping a `send()` or `ping()`
+/// future (such as on a cancelled [`crate::Race`]) never cuts a frame in half
+/// on a live stream.
+async fn write(
+    mut send: SendStream,
+    mut outbound: mpsc::Receiver<Outbound>,
+    cancel: Cancel,
+    sealed: Cancel,
+) {
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = sealed.cancelled() => return,
+            next = outbound.recv() => next,
+        };
+        let Some(Outbound { frame, done }) = next else {
+            return;
+        };
+        let ok = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = sealed.cancelled() => return,
+            written = write_frame(&mut send, &frame) => written.is_ok(),
+        };
+        let _ = done.send(ok);
+        if !ok {
+            return;
+        }
     }
 }
 

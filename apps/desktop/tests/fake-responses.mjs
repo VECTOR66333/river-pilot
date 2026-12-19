@@ -1319,6 +1319,16 @@ const server = createServer((req, res) => {
       res.end();
       return;
     }
+    if (prompt === 'write approval fixture') {
+      const waiting = outputs.some((output) => output.includes('still running'));
+      if (outputs.length && !waiting && !(await waitForGate('write-reply', res))) return;
+      const events = outputs.length
+        ? textEvents(waiting ? 'Waiting for permission to write.' : 'The file is ready.')
+        : callEvents('write_file', { path: 'approved.txt', content: 'Ready.\n' });
+      sse(res, [...events, completed()]);
+      res.end();
+      return;
+    }
     if (prompt === 'updates live prose fixture') {
       const hasFinal = input.some(
         (item) =>

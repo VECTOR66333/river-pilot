@@ -82,9 +82,14 @@ data class DashboardMatches(
     val threads: List<ThreadRow>,
     val pullRequests: List<HostedPR>,
     val results: List<HostedHistory>,
+    val briefs: List<SearchDocument>,
+    val plans: List<SearchDocument>,
 ) {
-    val count: Int get() = threads.size + pullRequests.size + results.size
+    val count: Int get() = threads.size + pullRequests.size + results.size + briefs.size + plans.size
 }
+
+val ThreadRow.searchFolder: String?
+    get() = thread.cwd.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
 
 /** Normalize the cached records once, then do bounded matching locally as the user types. */
 class DashboardSearch(
@@ -92,20 +97,49 @@ class DashboardSearch(
     prs: List<HostedPR>,
     history: List<HostedHistory>,
     private val locale: Locale = Locale.getDefault(),
+    val documents: Map<String, HostDocsState> = emptyMap(),
 ) {
     private val marks = Regex("\\p{M}+")
     private fun normalized(text: String) =
         Normalizer.normalize(text.lowercase(locale), Normalizer.Form.NFKD).replace(marks, "")
 
     private val threadTitles = threads.map { it to listOf(normalized(it.thread.title)) }
-    private val pullRequests = prs.map { it to listOfNotNull(normalized(it.pr.title), it.pr.number?.let { n -> "#$n" }) }
+    private val placements = threads.map { it to listOfNotNull(it.warpName, it.searchFolder).map(::normalized) }
+    private val owners = threads.associate { it.key to it.thread.title }
+    private val briefs = documentIndex(DocSegment.Briefs)
+    private val plans = documentIndex(DocSegment.Plans)
+    private val pullRequests = prs.map { row ->
+        row to listOfNotNull(row.pr.title, row.pr.number?.let { "#$it" }, row.pr.threadTitle, owners[row.threadKey]).map(::normalized)
+    }
+    private val addresses = prs.associate { it.id to normalized(it.pr.url) }
     private val results = history.map { it to listOf(normalized(it.entry.text), normalized(it.entry.threadTitle)) }
+
+    private fun documentIndex(segment: DocSegment) = documents.searchDocuments(segment, owners)
+        .map { doc -> IndexedDocument(doc, ::normalized) }
 
     fun matches(query: String): DashboardMatches {
         val needle = normalized(query.trim())
-        fun <T> matching(records: List<Pair<T, List<String>>>): List<T> =
+        fun <T> matching(records: List<Pair<T, List<String>>>, extra: (T) -> Boolean = { false }): List<T> =
             if (needle.isEmpty()) emptyList()
-            else records.asSequence().filter { (_, fields) -> fields.any { needle in it } }.take(25).map { it.first }.toList()
-        return DashboardMatches(matching(threadTitles), matching(pullRequests), matching(results))
+            else records.asSequence().filter { (row, fields) -> fields.any { needle in it } || extra(row) }
+                .take(LIMIT).map { it.first }.toList()
+        fun documents(records: List<IndexedDocument>) = if (needle.isEmpty()) emptyList()
+            else records.asSequence().mapNotNull { it.match(needle) }.take(LIMIT).toList()
+        val titled = matching(threadTitles)
+        val threads = if (titled.size == LIMIT) titled else
+            (titled + matching(placements)).distinctBy { it.key }.take(LIMIT)
+        // Words common to every PR address shouldn't crowd out title and owner matches.
+        val address = '/' in needle
+        return DashboardMatches(
+            threads,
+            matching(pullRequests) { address && needle in addresses.getValue(it.id) },
+            matching(results),
+            documents(briefs),
+            documents(plans),
+        )
+    }
+
+    private companion object {
+        const val LIMIT = 25
     }
 }

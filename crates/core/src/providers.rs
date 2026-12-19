@@ -445,23 +445,21 @@ pub(crate) fn sync_session_source(
     }
 }
 
-/// Publishes `notice` only if `scope_key`'s explicit epoch is still
-/// `expected_epoch` (and, when `refusal` is provided for a refusal/pause
-/// notice, that specific `refusal_generation` is still active and neither
-/// recovered nor superseded by a newer refusal), checked atomically under
-/// the canonical `account_epochs -> notices -> SharedBackoff` lock order.
+/// Returns true if the notice was published. The account epoch and any
+/// refusal must still be current: neither recovered nor superseded. Check
+/// both under the `account_epochs -> notices -> SharedBackoff` lock order.
 fn show_status_notice_for_epoch(
     core: &Core,
     scope_key: &str,
     expected_epoch: u64,
     refusal: Option<(&SharedBackoff, Option<u64>)>,
     notice: crate::errors::Notice,
-) {
+) -> bool {
     {
         let entries = core.state.catalog.account_epochs.lock();
         let current_epoch = entries.get(scope_key).map_or(1, |entry| entry.epoch);
         if current_epoch != expected_epoch {
-            return;
+            return false;
         }
         let mut notices = core.state.notices.lock();
         if let Some((backoff, refusal_generation)) = refusal {
@@ -470,12 +468,13 @@ fn show_status_notice_for_epoch(
                 None => backoff.has_unrecovered_refusal(),
             };
             if !still_current {
-                return;
+                return false;
             }
         }
         crate::errors::insert_notice_locked(&mut notices, notice);
     }
     crate::errors::emit_notices(core);
+    true
 }
 
 /// Withdraws any status notice for `notice_tag` only if `scope_key`'s explicit
@@ -1191,13 +1190,13 @@ impl Catalog {
         }
     }
 
-    /// The model new threads take by default: `defaultModel` while a
-    /// configured provider serves it, or while a provider that might could
-    /// not be asked, else the one `recommended` picks. A default nothing
-    /// serves, such as the built-in one with only a hosted sign-in set up,
-    /// would fail every turn. `asking` lists providers not listed yet; else
-    /// only what is known already counts, and it never waits.
+    /// A listing can be incomplete after a restart. Only substitute a
+    /// recommendation for the built-in default or a deployment handle,
+    /// never for a model the user chose.
     pub async fn served_default(&self, config: &Config, asking: Asking) -> String {
+        if config.default_model_explicit && !handle_reference(config, &config.default_model) {
+            return config.default_model.clone();
+        }
         self.served_default_before(
             config,
             asking,
@@ -1206,6 +1205,24 @@ impl Catalog {
         .await
     }
 
+    /// Qualify a saved bare id only on an exact match. Unlike a typed
+    /// nickname, it must not resolve to a similar model when absent.
+    pub(crate) async fn qualify_default(&self, config: &Config) -> Result<String> {
+        let model = &config.default_model;
+        if crate::provider::split(&config.providers, model).is_some() {
+            return Ok(model.clone());
+        }
+        let ids = self.listed(config).await?;
+        Ok(config
+            .providers
+            .iter()
+            .map(|provider| format!("{}/{model}", provider.id))
+            .find(|reference| ids.contains(reference))
+            .unwrap_or_else(|| model.clone()))
+    }
+
+    /// A served alternative for automatic selection or for the composer
+    /// to offer when the configured model is unavailable.
     async fn served_default_before(
         &self,
         config: &Config,
@@ -2776,19 +2793,27 @@ impl ResponsesClient for RoutedClient {
                         }) = error.downcast_ref()
                         {
                             if !self.probing {
-                                show_status_notice_for_epoch(
+                                let card = refusal_card(
+                                    &provider,
+                                    &route.provider,
+                                    code,
+                                    message,
+                                    url.as_deref(),
+                                );
+                                let offers_sharing = card.sharing.is_some();
+                                let shown = show_status_notice_for_epoch(
                                     &self.core,
                                     &scope_key,
                                     epoch,
                                     Some((&backoff, *refusal_generation)),
-                                    refusal_card(
-                                        &provider,
-                                        &route.provider,
-                                        code,
-                                        message,
-                                        url.as_deref(),
-                                    ),
+                                    card,
                                 );
+                                if shown && offers_sharing {
+                                    return Err(RequestError::Terminal(
+                                        "Review data sharing before you try again.".into(),
+                                    )
+                                    .into());
+                                }
                             }
                             if code == CLIENT_REQUIRED {
                                 return Err(RequestError::Refused {

@@ -1,6 +1,7 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.R
 import ai.river.pilot.kit.CheckLog
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.HostedPR
@@ -11,6 +12,11 @@ import ai.river.pilot.kit.PullRequestTarget
 import ai.river.pilot.kit.badges
 import ai.river.pilot.kit.githubPullRequest
 import ai.river.pilot.kit.mergeObstacle
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -24,8 +30,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -34,6 +42,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** Held above the lists: the result remains visible even when a merge removes the row. */
@@ -149,15 +158,26 @@ internal fun PullRequestDetail(model: AppModel, opened: HostedPR, dismiss: () ->
                                     target != null && obstacle == null && attempt?.pending != true,
                                 modifier = Modifier.fillMaxWidth().testTag("pr-merge"),
                             ) {
-                                Text(if (attempt?.pending == true) "Merging…" else "Merge…")
+                                Text(
+                                    stringResource(
+                                        if (attempt?.pending == true) R.string.pr_merging
+                                        else R.string.pr_merge
+                                    )
+                                )
                             }
                             if (obstacle != null) Caption(obstacle)
                             else if (attempt?.pending == false)
-                                Caption("Merge not confirmed. Check GitHub before trying again.")
+                                Caption(stringResource(R.string.pr_merge_unconfirmed))
                         }
                         FlowRow {
-                            if (githubPullRequest(pr.url, pr.number))
+                            if (githubPullRequest(pr.url, pr.number)) {
                                 GithubLink(pr.url, "Open on GitHub")
+                                CopyPrText(
+                                    stringResource(R.string.pr_copy_link),
+                                    pr.url,
+                                    "pr-copy-link",
+                                )
+                            }
                             TextButton(
                                 onClick = {
                                     dismiss()
@@ -224,6 +244,37 @@ internal fun PullRequestDetail(model: AppModel, opened: HostedPR, dismiss: () ->
 }
 
 @Composable
+private fun CopyPrText(label: String, text: String, tag: String, sensitive: Boolean = false) {
+    val context = LocalContext.current
+    var copied by remember(text) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+    TextButton(
+        onClick = {
+            copied =
+                runCatching {
+                        val clip = ClipData.newPlainText(label, text)
+                        if (sensitive && Build.VERSION.SDK_INT >= 33) {
+                            clip.description.extras =
+                                PersistableBundle().apply {
+                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                        }
+                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                    }
+                    .isSuccess
+        },
+        modifier = Modifier.testTag(tag),
+    ) {
+        Text(if (copied) stringResource(R.string.message_code_copied) else label)
+    }
+}
+
+@Composable
 private fun GithubLink(url: String, title: String) {
     val handler = LocalUriHandler.current
     var failed by remember(url) { mutableStateOf(false) }
@@ -234,7 +285,7 @@ private fun GithubLink(url: String, title: String) {
 }
 
 @Composable
-private fun MergeConfirmation(
+internal fun MergeConfirmation(
     target: PullRequestTarget,
     computer: String,
     onDismiss: () -> Unit,
@@ -304,6 +355,15 @@ private fun CheckLogView(model: AppModel, target: PullRequestTarget, check: Pull
         GithubLink(target.row.pr.url, "Open on GitHub")
     } else {
         if (content.truncated) Caption("Showing a shortened log.")
+        val copyText = content.copyText
+        if (copyText != null) {
+            CopyPrText(
+                stringResource(R.string.pr_copy_log),
+                copyText,
+                "pr-copy-log",
+                sensitive = true,
+            )
+        } else Caption(stringResource(R.string.pr_log_oversized))
         val state = rememberLazyListState()
         var matches by remember { mutableStateOf<List<Int>>(emptyList()) }
         var selected by remember(query) { mutableIntStateOf(0) }

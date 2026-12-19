@@ -3532,19 +3532,17 @@ export function App() {
     window.addEventListener(NEW_THREAD_ON, open);
     return () => window.removeEventListener(NEW_THREAD_ON, open);
   }, [fail]);
-  // A quick new thread asked for before the startup snapshot gave this window
-  // its config and threads waits for them: deciding sooner would open the
-  // folder dialog for a default workspace that has only not arrived yet. It
-  // says so at once, and goes on as soon as the window has loaded, where a
-  // thread without a workspace still opens the dialog. Nothing else waits.
+  // Wait for the first successful snapshot, not just the end of the first
+  // attempt. Until then the window has placeholder model and folder settings.
   // The held ask, with what reports it where it acts (`createQuick`'s `acted`).
   const heldNewThread = useRef<{ acted?: () => void } | null>(null);
   /** New Thread; `acted` reports it, where it opens the folder dialog or starts a thread. */
   const newThread = useCallback(
     (acted?: () => void) => {
-      if (!initialized) {
+      if (!loaded) {
         // Asked again while held: one thread starts once loaded, reported once.
         heldNewThread.current ??= { acted };
+        if (initialized) void reloadRef.current().catch(fail);
         showToast(
           'Opening a new thread once River Pilot has loaded',
           document.querySelector<HTMLElement>('.status-bar'),
@@ -3553,14 +3551,20 @@ export function App() {
       }
       void createQuick(undefined, undefined, false, undefined, true, acted).catch(fail);
     },
-    [initialized, createQuick, fail],
+    [initialized, loaded, createQuick, fail],
   );
+  // A failed first read need not mean the link dropped. Retry once for a
+  // pending create rather than depending on a reconnect that may never come.
+  useEffect(() => {
+    if (initialized && !loaded && (heldNewThread.current || creating))
+      void reloadRef.current().catch(fail);
+  }, [initialized, loaded, creating, fail]);
   useEffect(() => {
     const held = heldNewThread.current;
-    if (!initialized || !held) return;
+    if (!loaded || !held) return;
     heldNewThread.current = null;
     void createQuick(undefined, undefined, false, undefined, true, held.acted).catch(fail);
-  }, [initialized, createQuick, fail]);
+  }, [loaded, createQuick, fail]);
   const nativeNewThread = useEffectEvent(newThread);
   const nativeNewThreadDialog = useEffectEvent(() =>
     openPlace('menu', creating !== false, () => setCreating({})),
@@ -6333,6 +6337,7 @@ export function App() {
       {importing && <ImportDialog close={() => setImporting(false)} />}
       {creating && !workspaceRequired && (
         <NewThread
+          loadingSettings={!loaded}
           importSessions={() => {
             setCreating(false);
             setImporting(true);

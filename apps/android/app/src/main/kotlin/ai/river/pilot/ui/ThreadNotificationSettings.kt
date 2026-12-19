@@ -2,6 +2,9 @@ package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
 import ai.river.pilot.R
+import ai.river.pilot.ThreadAlertChoice
+import ai.river.pilot.ThreadAlerts
+import ai.river.pilot.kit.ThreadKey
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,7 +12,14 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,8 +64,20 @@ internal fun ThreadNotificationSettings(model: AppModel) {
                 }
             }
         ) {
-            Text(stringResource(R.string.thread_alerts_setting), Modifier.weight(1f))
+            Text(stringResource(R.string.thread_alerts_master), Modifier.weight(1f))
             Switch(checked = alerts.enabled, onCheckedChange = null)
+        }
+        if (alerts.enabled) {
+            AlertSwitch("notify-needs-you", R.string.thread_alerts_needs_you, alerts.needsYou) {
+                alerts.categories(it, alerts.finishedReplies)
+            }
+            AlertSwitch(
+                "notify-replies",
+                R.string.thread_alerts_finished_replies,
+                alerts.finishedReplies,
+            ) {
+                alerts.categories(alerts.needsYou, it)
+            }
         }
         if (blocked) {
             TextButton(
@@ -70,4 +92,57 @@ internal fun ThreadNotificationSettings(model: AppModel) {
             }
         }
     }
+}
+
+@Composable
+private fun AlertSwitch(tag: String, label: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
+    SettingsDivider()
+    SettingsRow(
+        Modifier.testTag(tag).toggleable(checked, role = Role.Switch, onValueChange = onChange)
+    ) {
+        Text(stringResource(label), Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@Composable
+internal fun ThreadNotificationDialog(alerts: ThreadAlerts, key: ThreadKey, dismiss: () -> Unit) {
+    val selected = alerts.choice(key) ?: return
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.thread_alerts)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+                Text(
+                    stringResource(
+                        if (alerts.enabled) R.string.thread_alerts_choices
+                        else R.string.thread_alerts_off
+                    )
+                )
+                for (choice in ThreadAlertChoice.entries) {
+                    val label =
+                        when (choice) {
+                            ThreadAlertChoice.Default -> R.string.thread_alerts_default
+                            ThreadAlertChoice.Always -> R.string.thread_alerts_always
+                            ThreadAlertChoice.Mute -> R.string.thread_alerts_mute
+                        }
+                    SettingsRow(
+                        Modifier.testTag("thread-alert-$choice").selectable(
+                            selected == choice,
+                            role = Role.RadioButton,
+                        ) {
+                            alerts.choose(key, choice)
+                            dismiss()
+                        }
+                    ) {
+                        RadioButton(selected == choice, onClick = null)
+                        Text(stringResource(label))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = dismiss) { Text(stringResource(R.string.common_cancel)) }
+        },
+    )
 }

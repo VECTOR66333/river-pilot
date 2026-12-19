@@ -141,6 +141,7 @@ async fn mutate<T>(c: &Core, f: impl FnOnce(&mut Store, bool) -> MutOut<T>) -> R
         if !rev.is_empty() {
             finish_revoked_external_turns(c, &rev).await;
         }
+        crate::phones::configure(c);
         let _ = c.emit(EVENT, json!({"shareSetVersion": ver}));
     }
     Ok((val, ver))

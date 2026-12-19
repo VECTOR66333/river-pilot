@@ -6282,10 +6282,7 @@ async fn backend_method(
     let state = &core.state;
     match method {
         "dismiss_welcome" => {
-            // First run is over. The default model stays as the file has
-            // it: only a model the user picks is saved, and a default no
-            // provider serves yet gives way to one that is, thread by thread
-            // (`Catalog::served_default`), until a provider serves it.
+            // First run never writes a recommendation over the user's model.
             state.store.lock().dismiss_welcome()?;
             Ok(json!({}))
         }

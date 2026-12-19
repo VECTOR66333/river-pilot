@@ -1,24 +1,34 @@
 package ai.river.pilot.ui
 
 import ai.river.pilot.AppModel
+import ai.river.pilot.AppRoute
+import ai.river.pilot.AppTab
 import ai.river.pilot.R
 import ai.river.pilot.kit.BriefDetail
+import ai.river.pilot.kit.BriefFilter
 import ai.river.pilot.kit.BriefSummary
 import ai.river.pilot.kit.BuildAttempt
+import ai.river.pilot.kit.BuildBlock
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DocCard
 import ai.river.pilot.kit.DocPreview
 import ai.river.pilot.kit.DocSegment
+import ai.river.pilot.kit.HostDocsState
+import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.ListedDoc
 import ai.river.pilot.kit.PlanBuild
 import ai.river.pilot.kit.PlanDetail
 import ai.river.pilot.kit.PlanSummary
-import ai.river.pilot.kit.ThreadGrouping
 import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.listedDocs
+import ai.river.pilot.kit.ownerHostName
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -55,11 +65,16 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,6 +89,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -106,6 +122,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -142,57 +159,70 @@ fun DocsScreen(
     var segment by segmentState
     val scope = rememberCoroutineScope()
 
-    val resolvedHostId =
-        remember(hostId, hosts, model.orderingHost, model.pairings) {
-            hostId
-                ?: model.selectedHost(hosts)?.id
-                ?: model.orderingHost.takeIf {
-                    !ThreadGrouping.isAllHosts(it) && model.isDirectlyPaired(it)
-                }
-                ?: model.pairings.firstOrNull()?.hostId
+    val marks by model.docs.marks.collectAsStateWithLifecycle()
+    var filter by rememberSaveable { mutableStateOf(BriefFilter.All) }
+    var selection by rememberSaveable { mutableStateOf<String?>(null) }
+    val known = remember(hosts, model.pairings) { model.knownComputerEntries(hosts) }
+    // Chat owns its scope. The root's picker never changes the Threads tab's selection.
+    val selected = hostId ?: selection?.takeIf { id -> known.any { it.id == id } }
+    val sources = known.filter { hostId == null || it.id == hostId }
+    val ids = sources.map { it.id }
+    val loaded = preloadedPlans != null || ids.any { docsByHost[it]?.loaded == true }
+    val supported = loaded || sources.any { it.snapshot?.capabilities?.documents == true }
+    val waiting = sources.any { it.snapshot == null } || (hostId != null && sources.isEmpty())
+    val ready =
+        sources.filter {
+            preloadedPlans == null &&
+                it.hasCurrentSnapshot &&
+                it.snapshot?.capabilities?.documents == true &&
+                effectiveHostConnection(it.id, connection, hostConnections, pairingStatuses) ==
+                    ConnectionState.Open
         }
-    val host =
-        remember(hosts, resolvedHostId) {
-            resolvedHostId?.let { id -> hosts.firstOrNull { it.id == id } }
-        }
-    val hostReady =
-        preloadedPlans != null ||
-            (host != null &&
-                host.hasCurrentSnapshot &&
-                effectiveHostConnection(host.id, connection, hostConnections, pairingStatuses) ==
-                    ConnectionState.Open)
-    val supported = preloadedPlans != null || host?.snapshot?.capabilities?.documents == true
-    val waiting = preloadedPlans == null && resolvedHostId != null && host?.snapshot == null
-
-    val hostDocs = resolvedHostId?.let { docsByHost[it] }
-    val plans = preloadedPlans ?: hostDocs?.plans.orEmpty()
-    val briefs = preloadedBriefs ?: hostDocs?.briefs.orEmpty()
-    val loaded = preloadedPlans != null || (hostDocs?.loaded == true)
-    val error = if (preloadedPlans != null) null else hostDocs?.error
-
-    fun refreshIfReady() {
-        val target = resolvedHostId ?: return
-        if (preloadedPlans != null || !supported) return
-        if (hostReady) {
-            scope.launch { model.docs.refresh(model.store, target) }
-        } else {
-            model.store.resync(target)
-        }
+    val failed = ready.filter { docsByHost[it.id]?.error != null }
+    for (source in ready) key(source.id) {
+        LaunchedEffect(source.syncGeneration) { model.docs.refresh(model.store, source.id) }
     }
-
-    LaunchedEffect(resolvedHostId, supported, hostReady, host?.syncGeneration, preloadedPlans) {
-        if (preloadedPlans == null && supported && hostReady && resolvedHostId != null) {
-            model.docs.refresh(model.store, resolvedHostId)
+    fun refreshIfReady() {
+        if (preloadedPlans != null) return
+        for (source in sources) {
+            if (source in ready) scope.launch { model.docs.refresh(model.store, source.id) }
+            else if (!source.hasCurrentSnapshot) model.store.resync(source.id)
         }
     }
 
     val large = LocalDensity.current.fontScale >= 1.5f
     val gridState = rememberRootGridState(onHeaderScrolled)
-    val cards =
-        remember(segment, plans, briefs) {
-            if (segment == DocSegment.Plans) plans.map(DocCard::fromPlan)
-            else briefs.map(DocCard::fromBrief)
+    // Preview arrivals do not invalidate the merged and sorted list.
+    val rows =
+        ids.map {
+            if (segment == DocSegment.Plans) docsByHost[it]?.plans else docsByHost[it]?.briefs
         }
+    val live =
+        ready
+            .filter {
+                docsByHost[it.id]?.let { state ->
+                    state.listedGeneration == it.syncGeneration && state.error == null
+                } == true
+            }
+            .mapTo(mutableSetOf()) { it.id }
+    val listed =
+        remember(segment, ids, rows, preloadedPlans, preloadedBriefs, selected, live) {
+            if (preloadedPlans != null) {
+                val id = selected.orEmpty()
+                mapOf(id to HostDocsState(preloadedPlans, preloadedBriefs.orEmpty()))
+                    .listedDocs(listOf(id), segment)
+            } else
+                docsByHost.listedDocs(ids, segment, live).filter {
+                    selected == null || it.owner == selected
+                }
+        }
+    val cards =
+        remember(listed, segment, filter, marks) {
+            if (segment == DocSegment.Plans) listed else listed.filter { marks.shows(filter, it) }
+        }
+    val fallback = stringResource(R.string.docs_other_computer)
+    fun name(id: String): String =
+        known.ownerHostName(id, pairedName = model.pairingFor(id)?.hostName) ?: fallback
 
     Refreshable(onRefresh = ::refreshIfReady) {
         LazyVerticalGrid(
@@ -211,20 +241,62 @@ fun DocsScreen(
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        stringResource(R.string.tab_docs),
-                        modifier =
-                            Modifier.padding(top = 2.dp, bottom = 10.dp).semantics { heading() },
-                        style = MaterialTheme.typography.headlineLarge,
-                        color = RiverPilotPalette.ink,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            stringResource(R.string.tab_docs),
+                            modifier =
+                                Modifier.weight(1f).padding(top = 2.dp, bottom = 10.dp).semantics {
+                                    heading()
+                                },
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = RiverPilotPalette.ink,
+                        )
+                        if (hostId == null && known.size > 1 && preloadedPlans == null) {
+                            DocsPicker(known, selected, ::name) { selection = it }
+                        }
+                    }
                     if (supported) {
                         DocsSegmentSwitch(segment = segment, onChange = { segment = it })
+                        if (segment == DocSegment.Briefs && listed.isNotEmpty()) {
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()).selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                for (option in BriefFilter.entries) {
+                                    val label =
+                                        when (option) {
+                                            BriefFilter.All -> R.string.docs_filter_all
+                                            BriefFilter.Unread -> R.string.docs_filter_unread
+                                            BriefFilter.Archived -> R.string.docs_filter_archived
+                                        }
+                                    val count =
+                                        remember(listed, marks, option) {
+                                            listed.count { marks.shows(option, it) }
+                                        }
+                                    FilterChip(
+                                        filter == option,
+                                        { filter = option },
+                                        { Text(stringResource(label, count)) },
+                                        modifier = Modifier.testTag("brief-filter-$option"),
+                                    )
+                                }
+                            }
+                        }
+                        for (source in failed) {
+                            TextButton(
+                                onClick = {
+                                    scope.launch { model.docs.refresh(model.store, source.id) }
+                                },
+                                modifier = Modifier.testTag("docs-error"),
+                            ) {
+                                Text(stringResource(R.string.docs_retry_computer, name(source.id)))
+                            }
+                        }
                     }
                 }
             }
             when {
-                !supported && waiting -> {
+                (!supported && waiting) || (supported && !loaded && ready.isEmpty()) -> {
                     item(key = "waiting", span = { GridItemSpan(maxLineSpan) }) {
                         Unavailable(
                             title = stringResource(R.string.docs_loading),
@@ -236,7 +308,7 @@ fun DocsScreen(
                         )
                     }
                 }
-                !supported && resolvedHostId != null -> {
+                !supported && sources.isNotEmpty() -> {
                     item(key = "unsupported", span = { GridItemSpan(maxLineSpan) }) {
                         Unavailable(
                             title = stringResource(R.string.docs_update_title),
@@ -260,28 +332,8 @@ fun DocsScreen(
                         )
                     }
                 }
-                error != null && !loaded -> {
-                    item(key = "error", span = { GridItemSpan(maxLineSpan) }) {
-                        Column(
-                            Modifier.fillMaxWidth().padding(top = 36.dp).testTag("docs-error"),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                error,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = RiverPilotPalette.error,
-                                textAlign = TextAlign.Center,
-                            )
-                            if (resolvedHostId != null) {
-                                TextButton(onClick = ::refreshIfReady) {
-                                    Text(stringResource(R.string.inbox_retry))
-                                }
-                            }
-                        }
-                    }
-                }
-                !loaded -> {
+                cards.isEmpty() &&
+                    ready.any { docsByHost[it.id]?.loaded != true && it !in failed } -> {
                     item(key = "loading", span = { GridItemSpan(maxLineSpan) }) {
                         Row(
                             Modifier.fillMaxWidth().padding(top = 60.dp).testTag("docs-loading"),
@@ -298,30 +350,58 @@ fun DocsScreen(
                         }
                     }
                 }
-                cards.isEmpty() -> {
+                cards.isEmpty() && failed.isEmpty() -> {
                     item(key = "empty-${segment.name}", span = { GridItemSpan(maxLineSpan) }) {
-                        DocsEmpty(segment)
+                        if (listed.isEmpty()) DocsEmpty(segment)
+                        else {
+                            val message =
+                                when (filter) {
+                                    BriefFilter.All -> R.string.docs_all_archived
+                                    BriefFilter.Unread -> R.string.docs_all_read
+                                    BriefFilter.Archived -> R.string.docs_no_archived
+                                }
+                            Text(
+                                stringResource(message),
+                                Modifier.fillMaxWidth().padding(top = 36.dp),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
                     }
                 }
                 else -> {
-                    items(cards, key = { "${segment.name}-${it.id}" }) { card ->
+                    items(cards, key = { "${segment.name}-${it.key}" }) { doc ->
+                        val source = doc.ref.host
+                        val card = doc.card
                         val preview =
-                            preloadedPreviews[card.id] ?: hostDocs?.preview(segment, card.version)
-                        if (preloadedPlans == null && resolvedHostId != null && hostReady) {
-                            // Read as its card comes on screen, so a long list opens at once.
-                            LaunchedEffect(resolvedHostId, segment, card.version, hostReady) {
-                                model.docs.loadPreview(model.store, resolvedHostId, segment, card)
+                            preloadedPreviews[card.id]
+                                ?: docsByHost[source]?.preview(segment, card.version)
+                        ready
+                            .firstOrNull { it.id == source }
+                            ?.let {
+                                LaunchedEffect(source, segment, card.version, it.syncGeneration) {
+                                    model.docs.loadPreview(model.store, source, segment, card)
+                                }
                             }
-                        }
-                        val prefix = if (segment == DocSegment.Plans) "plan" else "brief"
+                        val brief = segment == DocSegment.Briefs
+                        val prefix = if (brief) "brief" else "plan"
+                        val archived = brief && marks.archived(doc)
+                        val unread = brief && marks.unread(doc)
                         DocCardView(
                             card = card,
                             preview = preview,
+                            computer =
+                                if (selected == null && (known.size > 1 || doc.owner != source))
+                                    name(doc.owner)
+                                else null,
+                            unread = unread && !archived,
+                            actions =
+                                if (brief) ({ BriefActions(doc, unread, archived, model) })
+                                else null,
                             onClick = {
-                                if (resolvedHostId != null) {
-                                    if (segment == DocSegment.Plans)
-                                        model.openPlan(resolvedHostId, card.id)
-                                    else model.openBrief(resolvedHostId, card.id)
+                                if (source.isNotEmpty()) {
+                                    if (brief) {
+                                        model.openBrief(source, card.id, cards.map { it.ref })
+                                    } else model.openPlan(source, card.id, doc.owner)
                                 }
                             },
                             modifier = Modifier.testTag("$prefix-${card.id}"),
@@ -329,6 +409,132 @@ fun DocsScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Badge the last known lists without subscribing the dock to each preview. */
+@Composable
+internal fun unreadBriefCount(model: AppModel, hosts: List<HostState>): Int {
+    // Fill the badge before the first visit. Docs and Search refresh their own lists.
+    if (model.selectedTab != AppTab.Docs && model.selectedTab != AppTab.Search) {
+        for (host in hosts) key(host.id) {
+            if (host.hasCurrentSnapshot && host.snapshot?.capabilities?.documents == true) {
+                LaunchedEffect(host.syncGeneration) {
+                    if (model.docs.state(host.id).listedGeneration != host.syncGeneration) {
+                        model.docs.refresh(model.store, host.id)
+                    }
+                }
+            }
+        }
+    }
+    val docs = model.docs.hosts.collectAsStateWithLifecycle()
+    val marks by model.docs.marks.collectAsStateWithLifecycle()
+    val ids = hosts.map { it.id }
+    val lists by
+        remember(docs, ids) {
+            derivedStateOf {
+                ids.associateWith { HostDocsState(briefs = docs.value[it]?.briefs.orEmpty()) }
+            }
+        }
+    val live =
+        hosts
+            .filter { host ->
+                host.hasCurrentSnapshot &&
+                    docs.value[host.id]?.let {
+                        it.error == null && it.listedGeneration == host.syncGeneration
+                    } == true
+            }
+            .mapTo(mutableSetOf()) { it.id }
+    val briefs = remember(lists, live) { lists.listedDocs(ids, DocSegment.Briefs, live) }
+    return remember(briefs, marks) { briefs.count { marks.shows(BriefFilter.Unread, it) } }
+}
+
+@Composable
+private fun DocsPicker(
+    hosts: List<HostState>,
+    selected: String?,
+    name: (String) -> String,
+    choose: (String?) -> Unit,
+) {
+    val all = stringResource(R.string.sidebar_all_computers)
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(
+            onClick = { open = true },
+            modifier = Modifier.testTag("docs-computer").widthIn(max = 190.dp),
+        ) {
+            Text(
+                selected?.let(name) ?: all,
+                Modifier.weight(1f, fill = false),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(Icons.Filled.KeyboardArrowDown, null)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text(all) },
+                onClick = {
+                    open = false
+                    choose(null)
+                },
+                modifier = Modifier.testTag("docs-computer-all"),
+            )
+            for (host in hosts) {
+                DropdownMenuItem(
+                    text = { Text(name(host.id)) },
+                    onClick = {
+                        open = false
+                        choose(host.id)
+                    },
+                    modifier = Modifier.testTag("docs-computer-${host.id}"),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BriefActions(doc: ListedDoc, unread: Boolean, archived: Boolean, model: AppModel) {
+    var open by remember(doc.key) { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = { open = true },
+            modifier = Modifier.testTag("brief-actions-${doc.key}"),
+        ) {
+            Icon(Icons.Filled.MoreVert, stringResource(R.string.docs_brief_actions, doc.card.title))
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        stringResource(
+                            if (unread) R.string.conversation_mark_read
+                            else R.string.conversation_mark_unread
+                        )
+                    )
+                },
+                onClick = {
+                    open = false
+                    model.docs.toggleRead(doc)
+                },
+                modifier = Modifier.testTag("brief-toggle-read"),
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        stringResource(
+                            if (archived) R.string.docs_unarchive else R.string.docs_archive
+                        )
+                    )
+                },
+                onClick = {
+                    open = false
+                    model.docs.toggleArchive(doc)
+                },
+                modifier = Modifier.testTag("brief-toggle-archive"),
+            )
         }
     }
 }
@@ -561,6 +767,9 @@ private fun SketchParagraph(widths: List<Dp>, lineColor: Color) {
 private fun DocCardView(
     card: DocCard,
     preview: DocPreview?,
+    computer: String?,
+    unread: Boolean,
+    actions: (@Composable () -> Unit)?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -581,33 +790,56 @@ private fun DocCardView(
         }
     val statusColor = if (card.completed) RiverPilotPalette.success else RiverPilotPalette.muted
     val accessibilityLabel =
-        listOfNotNull(card.title, card.thread, statusWords, changed).joinToString(", ")
+        listOfNotNull(card.title, card.thread, computer, statusWords, changed).joinToString(", ")
+    val unreadLabel = stringResource(R.string.sidebar_unread)
 
     Column(
         modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).semantics(
             mergeDescendants = true
         ) {
             contentDescription = accessibilityLabel
+            if (unread) stateDescription = unreadLabel
         },
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         DocCardPage(
             title = card.title,
             preview = preview,
+            bold = actions == null || unread,
             modifier =
                 Modifier.fillMaxWidth()
                     .height(196.dp)
                     .padding(bottom = 7.dp)
                     .clearAndSetSemantics {},
         )
-        Text(
-            card.thread ?: card.title,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = RiverPilotPalette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (unread) {
+                Spacer(
+                    Modifier.padding(end = 5.dp)
+                        .size(8.dp)
+                        .background(RiverPilotPalette.unread, CircleShape)
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    card.thread ?: card.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (unread) FontWeight.Bold else FontWeight.Medium,
+                    color = RiverPilotPalette.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (computer != null)
+                    Text(
+                        computer,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RiverPilotPalette.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+            }
+            actions?.invoke()
+        }
         if (statusWords != null || changed != null) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -639,7 +871,12 @@ private fun DocCardView(
 
 /** Print at a page's scale: its size is the drawing's, fading cleanly at its foot. */
 @Composable
-private fun DocCardPage(title: String, preview: DocPreview?, modifier: Modifier = Modifier) {
+private fun DocCardPage(
+    title: String,
+    preview: DocPreview?,
+    bold: Boolean,
+    modifier: Modifier = Modifier,
+) {
     val pageShape = RoundedCornerShape(14.dp)
     val ink = RiverPilotPalette.ink
     val muted = RiverPilotPalette.muted
@@ -681,7 +918,7 @@ private fun DocCardPage(title: String, preview: DocPreview?, modifier: Modifier 
                 title,
                 fontSize = 11.sp,
                 lineHeight = 14.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = if (bold) FontWeight.Bold else FontWeight.Medium,
                 color = ink,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
@@ -872,8 +1109,13 @@ fun PlanDetailScreen(
         error = null
         refreshing = true
         try {
+            val matches = model.docs.state(hostId).plans.filter { it.id == planId }
+            val listed =
+                matches.firstOrNull { (it.host ?: hostId) == hostId } ?: matches.singleOrNull()
+            val owner = (model.currentRoute as? AppRoute.Plan)?.owner ?: listed?.host ?: hostId
+            check(matches.isEmpty() || (listed != null && (listed.host ?: hostId) == owner))
             val result = model.store.plan(hostId, planId)
-            check(result.id == planId && (result.host == null || result.host == hostId))
+            check(result.id == planId && (result.host ?: hostId) == owner)
             detail = result
             verified = true
         } catch (cancelled: CancellationException) {
@@ -906,6 +1148,9 @@ fun PlanDetailScreen(
                     host?.snapshot?.capabilities?.buildPlan == true,
                     refreshing,
                     plan.isBuilding(host),
+                    host
+                        ?.takeIf { verified && plan.threadId in it.snapshot?.owned.orEmpty() }
+                        ?.let(plan::buildBlock),
                     onReload = { retryToken++ },
                 )
             }
@@ -1092,6 +1337,7 @@ private fun PlanBuildBar(
     capable: Boolean,
     refreshing: Boolean,
     building: Boolean,
+    block: BuildBlock?,
     onReload: () -> Unit,
 ) {
     val starting = attempt?.status == BuildAttempt.Status.Starting
@@ -1120,6 +1366,10 @@ private fun PlanBuildBar(
                 !ready -> "Reconnect to the computer to build this plan."
                 !capable -> "Update River Pilot on the computer to build plans."
                 refreshing -> "Checking the latest revision…"
+                block == BuildBlock.Waiting -> stringResource(R.string.docs_build_waiting)
+                block == BuildBlock.Busy -> stringResource(R.string.docs_build_busy)
+                block == BuildBlock.Queued -> stringResource(R.string.docs_build_queued)
+                block == BuildBlock.Inactive -> stringResource(R.string.docs_build_inactive)
                 attempt?.status == BuildAttempt.Status.Unconfirmed &&
                     attempt.target.revision != plan.revision ->
                     "The plan changed. Review this revision before building."
@@ -1129,7 +1379,15 @@ private fun PlanBuildBar(
                 else -> null
             }
         notice?.let { Caption(it, Modifier.testTag("plan-build-caption")) }
-        if (target == null && !starting && ready && capable && !refreshing && !building) {
+        if (
+            target == null &&
+                (block == null || block == BuildBlock.Unverified) &&
+                !starting &&
+                ready &&
+                capable &&
+                !refreshing &&
+                !building
+        ) {
             TextButton(onClick = onReload) { Text("Reload plan") }
         }
     }
@@ -1192,8 +1450,12 @@ fun BriefDetailScreen(
                 ConnectionState.Open
     val unsupported = host?.snapshot != null && host.snapshot?.capabilities?.documents != true
 
-    var detail by remember(hostId, briefId, preloaded) { mutableStateOf(preloaded) }
-    var loading by remember(hostId, briefId, preloaded) { mutableStateOf(preloaded == null) }
+    val loadFailed = stringResource(R.string.docs_brief_load_failed)
+    val route =
+        (model.currentRoute as? AppRoute.Brief)?.takeIf { it.host == hostId && it.id == briefId }
+    var detail by
+        remember(route, hostId, briefId, preloaded) { mutableStateOf(preloaded ?: route?.lastRead) }
+    var loading by remember(route, hostId, briefId, preloaded) { mutableStateOf(detail == null) }
     var error by remember(hostId, briefId) { mutableStateOf<String?>(null) }
     var retryToken by remember(hostId, briefId) { mutableIntStateOf(0) }
 
@@ -1227,13 +1489,12 @@ fun BriefDetailScreen(
         if (detail == null) loading = true
         error = null
         try {
-            detail = model.store.brief(hostId, briefId)
+            detail = model.docs.readBrief(model.store, hostId, briefId, route?.ref?.owner)
+            route?.lastRead = detail
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Exception) {
-            if (detail == null) {
-                error = "Could not load brief: ${failure.message ?: failure.javaClass.simpleName}"
-            }
+        } catch (_: Exception) {
+            if (detail == null) error = loadFailed
         }
         loading = false
     }
@@ -1245,6 +1506,7 @@ fun BriefDetailScreen(
             CenterAlignedTopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = RiverPilotPalette.page),
                 expandedHeight = RiverPilotMetrics.topBarHeight,
+                actions = { if (route != null) BriefNavigation(model, route.ref) },
                 title = {
                     Text(
                         detail?.title ?: stringResource(R.string.docs_brief_title),
@@ -1294,11 +1556,46 @@ fun BriefDetailScreen(
                 }
                 detail != null -> {
                     val brief = detail!!
+                    val ownerId = brief.host ?: route?.ref?.owner ?: hostId
+                    val listed =
+                        model.docs.state(hostId).briefs.firstOrNull {
+                            it.id == brief.id && (it.host ?: hostId) == ownerId
+                        }
+                    val computer = hosts.firstOrNull { it.id == ownerId }
+                    val threadId = brief.threadId ?: listed?.threadId
+                    val thread = threadId?.let { computer?.thread(it) }
                     val content: @Composable () -> Unit = {
                         Column(
                             Modifier.fillMaxWidth().testTag("brief-detail"),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
+                            Column {
+                                val title =
+                                    thread?.title ?: brief.threadTitle ?: listed?.threadTitle
+                                if (!title.isNullOrBlank()) {
+                                    if (threadId != null && thread != null) {
+                                        TextButton(
+                                            onClick = { model.open(ThreadKey(ownerId, threadId)) },
+                                            modifier = Modifier.testTag("brief-owner"),
+                                        ) {
+                                            Text(title)
+                                        }
+                                    } else Caption(title)
+                                }
+                                val age = messageAge(brief.at ?: listed?.at)
+                                Caption(
+                                    listOfNotNull(
+                                            hosts.ownerHostName(
+                                                ownerId,
+                                                threadId,
+                                                model.pairingFor(ownerId)?.hostName,
+                                            ) ?: stringResource(R.string.docs_other_computer),
+                                            age?.let { stringResource(R.string.brief_updated, it) },
+                                        )
+                                        .joinToString(" · "),
+                                    Modifier.testTag("brief-source"),
+                                )
+                            }
                             brief.title
                                 ?.takeIf { it.isNotBlank() }
                                 ?.let { title ->
@@ -1318,17 +1615,41 @@ fun BriefDetailScreen(
                                         color = RiverPilotPalette.muted,
                                     )
                                 }
-                            brief.text
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { body ->
-                                    HorizontalDivider(color = RiverPilotPalette.border)
-                                    SelectionContainer { MarkdownView(body) }
+                            key(hostId, briefId) { BriefBody(brief.html, brief.text) }
+                            // The document supplies no controls. Only the owning computer's
+                            // live snapshot can offer a question, using the thread's draft.
+                            val owner = brief.threadId
+                            val snapshot = computer?.snapshot
+                            if (
+                                computer?.hasCurrentSnapshot == true &&
+                                    effectiveHostConnection(
+                                        ownerId,
+                                        connection,
+                                        hostConnections,
+                                        pairingStatuses,
+                                    ) == ConnectionState.Open &&
+                                    brief.id == briefId &&
+                                    owner != null &&
+                                    snapshot != null &&
+                                    owner in snapshot.owned
+                            ) {
+                                for (item in snapshot.items) {
+                                    if (
+                                        item.threadId == owner &&
+                                            item.kind == ItemKind.Question &&
+                                            item.isPendingRequest &&
+                                            !item.request?.questions.isNullOrEmpty()
+                                    ) {
+                                        key(ownerId, owner, item.id) {
+                                            QuestionCard(item, ownerId, model.store, model.drafts)
+                                        }
+                                    }
                                 }
+                            }
                         }
                     }
-                    val threadId = brief.threadId
                     if (threadId != null) {
-                        ThreadLinks(model, ThreadKey(hostId, threadId), content)
+                        ThreadLinks(model, ThreadKey(ownerId, threadId), content)
                     } else {
                         content()
                     }
